@@ -259,6 +259,37 @@ enum RehearsalInstancePredicates {
         }
     }
 
+    /// Pure classifier for `send_message`'s composer-cleared gate ONLY (leaves shared `isEmpty`
+    /// untouched for other steps). Preserves existing `nil` / `""` / placeholder equality semantics
+    /// while additionally accepting whitespace / newline / narrow explicit zero-width strings
+    /// (`isWhitespaceOrZeroWidthOnly`). Compares the already-captured `rawValue` against a lazily
+    /// read `placeholderValue: String?` in memory so `.value` is NEVER re-read. `readAXPlaceholder`
+    /// is invoked ONLY when `rawValue` is a non-empty, non-whitespace `String`: `nil`, `""`, and
+    /// whitespace-only return early, and non-`String` values (`NSNumber`, etc.) can never equal a
+    /// `String?` placeholder under Foundation equality so they return `.notEmpty` without an extra
+    /// AX read.
+    static func classifySendComposerEmpty(
+        rawValue: Any?,
+        readAXPlaceholder: () -> String?
+    ) -> RehearsalComposerEmptyBy {
+        guard let rawValue else {
+            return .nilValue
+        }
+        guard let str = rawValue as? String else {
+            return .notEmpty
+        }
+        if str.isEmpty {
+            return .empty
+        }
+        if isWhitespaceOrZeroWidthOnly(str) {
+            return .whitespace
+        }
+        guard let placeholder = readAXPlaceholder(), !placeholder.isEmpty else {
+            return .notEmpty
+        }
+        return str == placeholder ? .placeholder : .notEmpty
+    }
+
     static var homeComposer: NSPredicate {
         composer(
             exact: RehearsalInstanceCopy.homeInputPlaceholder + RehearsalInstanceCopy.voiceHomePlaceholder,
@@ -1873,6 +1904,28 @@ enum RehearsalComposerMatchKind: String, CaseIterable, Equatable {
     case ambiguous
 }
 
+/// Closed classification of `send_message`'s strict decisive composer-cleared check, emitted on
+/// EVERY `step=send_message` record immediately after any send/composer/issue diagnostic group
+/// and before any optional `issues_before=...`. Always `unknown` on `skipped`, `test_issue`,
+/// `not_hittable`, or when no strict poll cleanly reached the composer check.
+enum RehearsalComposerEmptyBy: String, CaseIterable, Equatable {
+    case nilValue = "nil"
+    case empty
+    case placeholder
+    case whitespace
+    case notEmpty = "not_empty"
+    case unknown
+
+    var isEmpty: Bool {
+        switch self {
+        case .nilValue, .empty, .placeholder, .whitespace:
+            return true
+        case .notEmpty, .unknown:
+            return false
+        }
+    }
+}
+
 /// Closed diagnostic group appended to `send_message failed/no_bubble` ONLY when
 /// `source == .probe && firstUnmet == .composerCleared`, immediately after `send_trace=...`
 /// and before any optional `issues_before=...`. Never prints, interpolates, or stores raw AX text.
@@ -2295,6 +2348,7 @@ enum RehearsalRecordFormatter {
         observation: RehearsalOpenInstanceObservation? = nil,
         openConversationDiagnostic: RehearsalOpenConversationDiagnostic? = nil,
         sendMessageDiagnostic: RehearsalSendMessageDiagnostic? = nil,
+        sendComposerEmptyBy: RehearsalComposerEmptyBy? = nil,
         stepIssue: RehearsalStepIssueDiagnostic? = nil,
         agentBubble: RehearsalAgentBubble? = nil,
         issuesBefore: Int? = nil
@@ -2322,8 +2376,18 @@ enum RehearsalRecordFormatter {
         } else {
             suffix = ""
         }
+        let sendEmptyBySuffix: String
+        if step == .sendMessage {
+            let forcedUnknown = result == .skipped
+                || (result == .failed && (detail == .testIssue || detail == .notHittable))
+                || (result == .failed && detail == .noBubble && sendMessageDiagnostic?.source == .wait)
+            let effectiveEmptyBy: RehearsalComposerEmptyBy = forcedUnknown ? .unknown : (sendComposerEmptyBy ?? .unknown)
+            sendEmptyBySuffix = " composer_empty_by=\(effectiveEmptyBy.rawValue)"
+        } else {
+            sendEmptyBySuffix = ""
+        }
         let issuesBeforeSuffix = issuesBefore.map { " issues_before=\(clampIssuesBefore($0))" } ?? ""
-        return "[rehearsal] step=\(step.rawValue) result=\(result.rawValue) ms=\(clampedMs) detail=\(detail.rawValue)\(suffix)\(issuesBeforeSuffix)"
+        return "[rehearsal] step=\(step.rawValue) result=\(result.rawValue) ms=\(clampedMs) detail=\(detail.rawValue)\(suffix)\(sendEmptyBySuffix)\(issuesBeforeSuffix)"
     }
 }
 // END REHEARSAL RECORD FORMATTER
@@ -3128,11 +3192,20 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return result.outcome
         }
         var sendMessageDiag: RehearsalSendMessageDiagnostic?
+        var sendComposerEmptyBy: RehearsalComposerEmptyBy = .unknown
         step(
             .sendMessage,
             sendMessageDiagnostic: { outcome in
                 guard outcome.0 == .failed, outcome.1 == .noBubble else { return nil }
                 return sendMessageDiag
+            },
+            sendComposerEmptyBy: { outcome in
+                if outcome.0 == .skipped
+                    || (outcome.0 == .failed && (outcome.1 == .testIssue || outcome.1 == .notHittable))
+                {
+                    return .unknown
+                }
+                return sendComposerEmptyBy
             }
         ) {
             let baseline = activeStepIssueBaseline ?? issueCount
@@ -3175,6 +3248,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             // both lie within that checkpoint's bounded 2s monotonic window.
             let sent = awaitCondition(30, abort: { issueCount != baseline }) {
                 guard issueCount == baseline else { return false }
+                sendComposerEmptyBy = .unknown
                 let checkpoint = trace.beginStrictPollCheckpoint(
                     startElapsed: ProcessInfo.processInfo.systemUptime - sendReturnedAt
                 )
@@ -3206,7 +3280,18 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     return recordPending(.unknown)
                 }
                 guard issueCount == baseline else { return false }
-                if !isEmpty(emptied) {
+                let rawComposerValue = emptied.value
+                guard issueCount == baseline else { return false }
+                let emptyBy = RehearsalInstancePredicates.classifySendComposerEmpty(
+                    rawValue: rawComposerValue,
+                    readAXPlaceholder: {
+                        guard issueCount == baseline else { return nil }
+                        return emptied.placeholderValue
+                    }
+                )
+                guard issueCount == baseline else { return false }
+                sendComposerEmptyBy = emptyBy
+                if !emptyBy.isEmpty {
                     return recordPending(.composerCleared)
                 }
                 guard issueCount == baseline else { return false }
@@ -3395,6 +3480,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         observation: (Outcome) -> OpenInstanceObservation? = { _ in nil },
         openConversationDiagnostic: (Outcome) -> OpenConversationDiagnostic? = { _ in nil },
         sendMessageDiagnostic: (Outcome) -> RehearsalSendMessageDiagnostic? = { _ in nil },
+        sendComposerEmptyBy: (Outcome) -> RehearsalComposerEmptyBy? = { _ in nil },
         agentBubble: (Outcome) -> RehearsalAgentBubble? = { _ in nil },
         acceptedIssueCountForPassedWithIssue: () -> Int? = { nil },
         _ run: () -> Outcome
@@ -3460,6 +3546,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             observation: resolvedObservation,
             openConversationDiagnostic: openConversationDiagnostic(outcome),
             sendMessageDiagnostic: sendMessageDiagnostic(outcome),
+            sendComposerEmptyBy: sendComposerEmptyBy(outcome),
             stepIssue: stepIssue,
             agentBubble: agentBubble(outcome),
             issuesBefore: recordIssuesBefore
@@ -5565,10 +5652,18 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 }
             }
             guard let matched, active() else { return .unknown }
-            let empty = isEmpty(matched.element)
+            let raw = matched.element.value
+            guard active() else { return .unknown }
+            let emptyBy = RehearsalInstancePredicates.classifySendComposerEmpty(
+                rawValue: raw,
+                readAXPlaceholder: {
+                    guard active() else { return nil }
+                    return matched.element.placeholderValue
+                }
+            )
             guard active() else { return .unknown }
             locatedComposer = matched
-            return empty ? .true : .false
+            return emptyBy.isEmpty ? .true : .false
         }
 
         let markerRead: Int?

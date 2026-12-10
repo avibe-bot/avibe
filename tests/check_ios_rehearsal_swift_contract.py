@@ -30,7 +30,7 @@ SIGNIN_PREFIX = (
 # Even before excluding impossible combinations, the global physical bound suffices.
 # The widest Swift Send row includes a continued issue, longest trace, a
 # non-text value, unread placeholder and comparisons, and a known text-field match.
-SEND_LINE_BUDGET = 570
+SEND_LINE_BUDGET = 598
 CONVERSATION_LINE_BUDGET = 672
 
 

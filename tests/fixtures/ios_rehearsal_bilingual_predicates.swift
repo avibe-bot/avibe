@@ -1074,9 +1074,9 @@ struct RehearsalBilingualPredicatesFixture {
         let earlyWaitDiag = RehearsalSendMessageDiagnostic.earlyCreateFailed(trace5: .sheetOpen, trace15: .unknown)
         let earlyWaitLine = RehearsalRecordFormatter.formatRecord(
             step: .sendMessage, result: .failed, ms: 8_400, detail: .noBubble,
-            sendMessageDiagnostic: earlyWaitDiag, issuesBefore: 1
+            sendMessageDiagnostic: earlyWaitDiag, sendComposerEmptyBy: .unknown, issuesBefore: 1
         )
-        precondition(earlyWaitLine == "[rehearsal] step=send_message result=failed ms=8400 detail=no_bubble source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_static=unknown create_failed=true first_unmet=create_failed send_trace=5:sheet_open,15:unknown,30:unknown issues_before=1", earlyWaitLine)
+        precondition(earlyWaitLine == "[rehearsal] step=send_message result=failed ms=8400 detail=no_bubble source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_static=unknown create_failed=true first_unmet=create_failed send_trace=5:sheet_open,15:unknown,30:unknown composer_empty_by=unknown issues_before=1", earlyWaitLine)
 
         let timeoutProbeDiag = RehearsalSendMessageDiagnostic.fromTimeoutProbe(
             sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 15,
@@ -1084,9 +1084,9 @@ struct RehearsalBilingualPredicatesFixture {
         )
         let timeoutProbeLine = RehearsalRecordFormatter.formatRecord(
             step: .sendMessage, result: .failed, ms: 30_100, detail: .noBubble,
-            sendMessageDiagnostic: timeoutProbeDiag, issuesBefore: nil
+            sendMessageDiagnostic: timeoutProbeDiag, sendComposerEmptyBy: .whitespace, issuesBefore: nil
         )
-        precondition(timeoutProbeLine == "[rehearsal] step=send_message result=failed ms=30100 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=true marker_static=9 create_failed=false first_unmet=unknown send_trace=5:sheet_open,15:marker,30:ready", timeoutProbeLine)
+        precondition(timeoutProbeLine == "[rehearsal] step=send_message result=failed ms=30100 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=true marker_static=9 create_failed=false first_unmet=unknown send_trace=5:sheet_open,15:marker,30:ready composer_empty_by=whitespace", timeoutProbeLine)
 
         // 14. Deferred composer detail on `source=probe` + `first_unmet=composer_cleared`:
         //     UTF-8 byte length buckets, pure in-memory known chat placeholder matching,
@@ -1279,7 +1279,8 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(RehearsalSendComposerDiagnostic.classifyMatchKind(textViewCount: 0, textFieldCount: 0, locatedKind: .textView) == .noMatch)
         precondition(RehearsalSendComposerDiagnostic.classifyMatchKind(textViewCount: -1, textFieldCount: 0, locatedKind: .textView) == nil)
 
-        // Wire order & omission of optional `composer_match_kind` + presence guard on non-`composer_cleared`.
+        // Wire order & omission of optional `composer_match_kind` + `composer_empty_by` placement
+        // + presence guard on non-`composer_cleared`.
         let composerClearedLine = RehearsalRecordFormatter.formatRecord(
             step: .sendMessage, result: .failed, ms: 30_050, detail: .noBubble,
             sendMessageDiagnostic: .fromTimeoutProbe(
@@ -1287,9 +1288,10 @@ struct RehearsalBilingualPredicatesFixture {
                 createFailed: .false, trace5: .sheetOpen, trace15: .composerCleared,
                 composerDiagnostic: evalEmptyNoPh
             ),
+            sendComposerEmptyBy: .notEmpty,
             issuesBefore: 1
         )
-        precondition(composerClearedLine == "[rehearsal] step=send_message result=failed ms=30050 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=false marker_static=0 create_failed=false first_unmet=composer_cleared send_trace=5:sheet_open,15:composer_cleared,30:composer_cleared value_state=empty placeholder_state=absent equals_ax_placeholder=unknown matches_known_chat_placeholder=false equals_draft=false value_contains_marker=false composer_len=0 value_whitespace_only=true value_len_exact=0 issues_before=1", composerClearedLine)
+        precondition(composerClearedLine == "[rehearsal] step=send_message result=failed ms=30050 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=false marker_static=0 create_failed=false first_unmet=composer_cleared send_trace=5:sheet_open,15:composer_cleared,30:composer_cleared value_state=empty placeholder_state=absent equals_ax_placeholder=unknown matches_known_chat_placeholder=false equals_draft=false value_contains_marker=false composer_len=0 value_whitespace_only=true value_len_exact=0 composer_empty_by=not_empty issues_before=1", composerClearedLine)
         precondition(!composerClearedLine.contains("composer_match_kind="))
 
         let markerUnmetWithPassedComposer = RehearsalRecordFormatter.formatRecord(
@@ -1299,21 +1301,59 @@ struct RehearsalBilingualPredicatesFixture {
                 createFailed: .false, trace5: .sheetOpen, trace15: .marker,
                 composerDiagnostic: evalKnownNoPh
             ),
+            sendComposerEmptyBy: .whitespace,
             issuesBefore: nil
         )
         precondition(!markerUnmetWithPassedComposer.contains("value_state=") && !markerUnmetWithPassedComposer.contains("composer_len="), markerUnmetWithPassedComposer)
+        precondition(markerUnmetWithPassedComposer.hasSuffix(" composer_empty_by=whitespace"), markerUnmetWithPassedComposer)
+
+        // 15. `send_message` whitespace/zero-width predicate fix (`classifySendComposerEmpty`) and
+        //     `composer_empty_by` emission across all `send_message` outcomes.
+        var placeholderChecks = 0
+        precondition(P.classifySendComposerEmpty(rawValue: nil, readAXPlaceholder: { placeholderChecks += 1; return "Type a message…" }) == .nilValue)
+        precondition(P.classifySendComposerEmpty(rawValue: 42, readAXPlaceholder: { placeholderChecks += 1; return "42" }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: "", readAXPlaceholder: { placeholderChecks += 1; return "" }) == .empty)
+        precondition(P.classifySendComposerEmpty(rawValue: "\n", readAXPlaceholder: { placeholderChecks += 1; return "\n" }) == .whitespace)
+        precondition(P.classifySendComposerEmpty(rawValue: " \t\r\n\u{00A0}\u{3000}", readAXPlaceholder: { placeholderChecks += 1; return " " }) == .whitespace)
+        precondition(P.classifySendComposerEmpty(rawValue: "\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}\n ", readAXPlaceholder: { placeholderChecks += 1; return "\u{200B}" }) == .whitespace)
+        precondition(placeholderChecks == 0, "nil/non-String/empty/whitespace must not trigger placeholder AX read")
+
+        precondition(P.classifySendComposerEmpty(rawValue: "Type a message…", readAXPlaceholder: { placeholderChecks += 1; return "Type a message…" }) == .placeholder)
+        precondition(placeholderChecks == 1)
+        precondition(P.classifySendComposerEmpty(rawValue: "Type a message…", readAXPlaceholder: { nil }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: "Type a message…", readAXPlaceholder: { "" }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: "Type a message…", readAXPlaceholder: { "Other placeholder" }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: composerDraft, readAXPlaceholder: { "Type a message…" }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: "x", readAXPlaceholder: { "Type a message…" }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: "\u{200B}中", readAXPlaceholder: { nil }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: "\n你好 ", readAXPlaceholder: { nil }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: "\u{0007}", readAXPlaceholder: { nil }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: "\u{00AD}", readAXPlaceholder: { nil }) == .notEmpty)
+        precondition(P.classifySendComposerEmpty(rawValue: "\u{202E}", readAXPlaceholder: { nil }) == .notEmpty)
+
+        let earlyWaitForcedUnknown = RehearsalRecordFormatter.formatRecord(
+            step: .sendMessage, result: .failed, ms: 8_400, detail: .noBubble,
+            sendMessageDiagnostic: earlyWaitDiag, sendComposerEmptyBy: .notEmpty, issuesBefore: 1
+        )
+        precondition(earlyWaitForcedUnknown.hasSuffix(" composer_empty_by=unknown issues_before=1"), earlyWaitForcedUnknown)
+
+        let passedWhitespaceLine = RehearsalRecordFormatter.formatRecord(
+            step: .sendMessage, result: .passed, ms: 250, detail: .ok,
+            sendMessageDiagnostic: timeoutProbeDiag, sendComposerEmptyBy: .whitespace, issuesBefore: 1
+        )
+        precondition(passedWhitespaceLine == "[rehearsal] step=send_message result=passed ms=250 detail=ok composer_empty_by=whitespace issues_before=1", passedWhitespaceLine)
 
         for (res, det) in [
-            (RehearsalResult.passed, RehearsalDetail.ok),
-            (.failed, .notHittable),
+            (RehearsalResult.failed, RehearsalDetail.notHittable),
             (.failed, .testIssue),
             (.skipped, .afterFailure),
         ] {
             let line = RehearsalRecordFormatter.formatRecord(
                 step: .sendMessage, result: res, ms: 10, detail: det,
-                sendMessageDiagnostic: timeoutProbeDiag, issuesBefore: 1
+                sendMessageDiagnostic: timeoutProbeDiag, sendComposerEmptyBy: .whitespace, issuesBefore: 1
             )
             precondition(!line.contains("source=") && !line.contains("send_trace=") && !line.contains("value_state="), line)
+            precondition(line.hasSuffix(" composer_empty_by=unknown issues_before=1"), line)
         }
 
         print("bilingual-predicates=ok")

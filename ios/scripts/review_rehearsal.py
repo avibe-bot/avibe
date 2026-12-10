@@ -122,6 +122,7 @@ LINE = re.compile(
     + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_FRAME for key in CONVERSATION_FRAMES)
     + rb")?"
     + rb"(?:" + SEND_DIAGNOSTICS + rb")?"
+    rb"(?: composer_empty_by=(nil|empty|placeholder|whitespace|not_empty|unknown))?"
     rb"(?: issues_before=([1-9][0-9]?))?"
 )
 VOICE_STEP = "voice_transcribe"
@@ -394,7 +395,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             (field or b"").decode("ascii") for field in match.groups()
         )
         page = tail[:len(PAGE_FIELDS)]
-        agent_bubble, *diagnostics, issues_before = tail[len(PAGE_FIELDS):]
+        agent_bubble, *diagnostics, empty_by, issues_before = tail[len(PAGE_FIELDS):]
         conversation = diagnostics[:len(CONVERSATION_FIELDS)]
         send_start = len(CONVERSATION_FIELDS)
         composer_start = send_start + len(SEND_FIELDS)
@@ -456,6 +457,12 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             valid = valid and bool(composer[0]) == needs_composer
             if needs_composer:
                 valid = valid and valid_composer_fields(composer)
+        valid = valid and bool(empty_by) == (step == "send_message")
+        if step == "send_message":
+            if result == "passed":
+                valid = valid and empty_by in {"nil", "empty", "placeholder", "whitespace"}
+            elif not needs_send or send[0] == "wait":
+                valid = valid and empty_by == "unknown"
         count = int(issues_before) if issues_before else 0
         if continued:
             valid = valid and count >= max(1, last_issues)
@@ -486,7 +493,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
                 ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation),
-                *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer), ("issues_before", issues_before),
+                *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer),
+                ("composer_empty_by", empty_by), ("issues_before", issues_before),
             ) if value
         )
         records[step] = (result, int(ms), detail, suffix)
@@ -616,6 +624,8 @@ def render_report(directory: Path, preflight: str, status: str, xcode_wait: str 
     for step in STEPS:
         result, ms, detail, observation = (records.get(step, ("failed", 0, "missing_evidence", "")) if ui_ran
                                            else ("skipped", 0, "after_failure", ""))
+        if step == "send_message" and step not in records:
+            observation = " composer_empty_by=unknown"
         if result in ("failed", "passed_with_issue") and ui_failure == "none":
             ui_failure = step
         rows.append(f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{observation}\n")

@@ -280,6 +280,10 @@ struct RehearsalStepContractFixture {
                         firstPhase: .stepBody
                     )
                     : nil
+                let sendEmptyBy: RehearsalComposerEmptyBy? =
+                    step == .sendMessage
+                    ? ((result == .passed && detail == .ok) ? .whitespace : ((result == .failed && detail == .noBubble) ? .empty : .unknown))
+                    : nil
                 for ms in msBounds {
                     print(RehearsalRecordFormatter.formatRecord(
                         step: step,
@@ -288,6 +292,7 @@ struct RehearsalStepContractFixture {
                         detail: detail,
                         openConversationDiagnostic: openConvDiag,
                         sendMessageDiagnostic: sendDiag,
+                        sendComposerEmptyBy: sendEmptyBy,
                         stepIssue: stepIssue
                     ))
                 }
@@ -940,6 +945,10 @@ struct RehearsalStepContractFixture {
                     : nil
                 let stepIssue: RehearsalStepIssueDiagnostic? =
                     (result == .failed && detail == .testIssue) ? continuedStepIssue : nil
+                let sendEmptyBy: RehearsalComposerEmptyBy? =
+                    step == .sendMessage
+                    ? ((result == .passed && detail == .ok) ? .whitespace : ((result == .failed && detail == .noBubble) ? .empty : .unknown))
+                    : nil
                 print(RehearsalRecordFormatter.formatRecord(
                     step: step,
                     result: result,
@@ -947,6 +956,7 @@ struct RehearsalStepContractFixture {
                     detail: detail,
                     openConversationDiagnostic: openConvDiag,
                     sendMessageDiagnostic: sendDiag,
+                    sendComposerEmptyBy: sendEmptyBy,
                     stepIssue: stepIssue,
                     issuesBefore: 1
                 ))
@@ -1759,18 +1769,46 @@ struct RehearsalStepContractFixture {
         ]
 
         for sample in diagSamples {
+            let emptyBy: RehearsalComposerEmptyBy
+            if sample.diag.source == .wait {
+                emptyBy = .unknown
+            } else if sample.diag.firstUnmet == .composerCleared {
+                emptyBy = .notEmpty
+            } else if sample.diag.firstUnmet == .marker || sample.diag.trace30 == .ready {
+                emptyBy = .whitespace
+            } else {
+                emptyBy = .unknown
+            }
             print(RehearsalRecordFormatter.formatRecord(
                 step: .sendMessage,
                 result: .failed,
                 ms: sample.ms,
                 detail: .noBubble,
                 sendMessageDiagnostic: sample.diag,
+                sendComposerEmptyBy: emptyBy,
                 issuesBefore: sample.issuesBefore
             ))
         }
 
-        // 6. Presence guard: passed / other failures / skipped `send_message` rows NEVER emit
-        //    the `no_bubble` diagnostic group even when a non-nil struct is passed.
+        // 6. Passed `send_message` across all 4 positive `composer_empty_by` reasons (incl. `whitespace`)
+        //    + presence guard proving non-`no_bubble` outcomes emit NO send/composer diagnostic group
+        //    and non-pass/non-no_bubble outcomes force `composer_empty_by=unknown`.
+        for reason in [
+            RehearsalComposerEmptyBy.nilValue,
+            .empty,
+            .placeholder,
+            .whitespace,
+        ] {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .sendMessage,
+                result: .passed,
+                ms: 42,
+                detail: .ok,
+                sendMessageDiagnostic: defaultSendMessageDiag,
+                sendComposerEmptyBy: reason,
+                issuesBefore: reason == .whitespace ? 1 : nil
+            ))
+        }
         let guardStepIssue = RehearsalStepIssueDiagnostic(
             issueType: .system,
             issueClass: .snapshotTimeout,
@@ -1780,8 +1818,7 @@ struct RehearsalStepContractFixture {
             firstPhase: .stepBody
         )
         for (result, detail) in [
-            (RehearsalResult.passed, RehearsalDetail.ok),
-            (.failed, .notHittable),
+            (RehearsalResult.failed, RehearsalDetail.notHittable),
             (.failed, .testIssue),
             (.skipped, .afterFailure),
         ] {
@@ -1791,6 +1828,7 @@ struct RehearsalStepContractFixture {
                 ms: 42,
                 detail: detail,
                 sendMessageDiagnostic: defaultSendMessageDiag,
+                sendComposerEmptyBy: .whitespace,
                 stepIssue: (result == .failed && detail == .testIssue) ? guardStepIssue : nil,
                 issuesBefore: nil
             ))
