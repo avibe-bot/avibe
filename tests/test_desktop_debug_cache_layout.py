@@ -248,3 +248,60 @@ def test_pack_best_tier_falls_back_on_byte_limits_and_works_without_xz_binary(tm
         names = set(tar.getnames())
     assert any('build/syn/' in name for name in names)
     assert not any('build/tauri/' in name for name in names)
+
+
+def test_write_tar_xz_manifest_uses_lf_only_without_cr_bytes(tmp_path, monkeypatch):
+    from scripts import desktop_debug_cache as cache
+
+    target_root = tmp_path / 'target'
+    dep = target_root / 'debug/build/syn/0123456789abcdef/out/libsyn-0123456789abcdef.rlib'
+    dep.parent.mkdir(parents=True)
+    dep.write_bytes(b'!<arch>\nfixture')
+
+    captured_manifests: list[bytes] = []
+    real_popen = cache.subprocess.Popen
+
+    def spy_popen(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == 'tar' and '-T' in cmd:
+            manifest_path = Path(cmd[cmd.index('-T') + 1])
+            captured_manifests.append(manifest_path.read_bytes())
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setenv('COPYFILE_DISABLE', '1')
+    monkeypatch.setattr(cache.subprocess, 'Popen', spy_popen)
+
+    out_archive = tmp_path / 'lf-only.tar.xz'
+    cache.write_tar_xz([target_root / 'debug/build/syn'], out_archive, target_root=target_root)
+    assert len(captured_manifests) == 1
+    assert b'\r' not in captured_manifests[0]
+    assert captured_manifests[0] == b'debug/build/syn\n'
+
+
+def test_pack_best_tier_fails_closed_when_all_tiers_exceed_max_uncompressed_bytes(tmp_path, monkeypatch):
+    from scripts import desktop_debug_cache as cache
+
+    repo = Path(__file__).resolve().parents[1]
+    lock = repo / 'desktop/Cargo.lock'
+    profile = tmp_path / 'target/debug'
+    unit = '0123456789abcdef'
+    for rel, content in {
+        f'build/syn/{unit}/fingerprint/lib-syn': b'c78d9beeaa991ab0',
+        f'build/syn/{unit}/out/libsyn-{unit}.rlib': b'!<arch>\n' + (b'x' * 4096),
+    }.items():
+        target = profile / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    monkeypatch.setenv('COPYFILE_DISABLE', '1')
+    out_archive = tmp_path / 'oversize.tar.xz'
+    out_archive.write_bytes(b'stale')
+    with pytest.raises(SystemExit, match='max_uncompressed_bytes'):
+        cache.pack_best_tier(
+            lock=lock,
+            profile=profile,
+            output_path=out_archive,
+            runner_os='macOS',
+            max_bytes=199_000_000,
+            max_uncompressed_bytes=1024,
+        )
+    assert not out_archive.exists()

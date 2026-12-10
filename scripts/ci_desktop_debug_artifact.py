@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
 import json
+import lzma
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -63,6 +64,7 @@ STEP_TIMESTAMP_SKEW_SECONDS = 10
 ARCHIVE_MAX_BYTES = 199_000_000
 ARTIFACT_MAX_BYTES = 200_000_000
 ARCHIVE_MAX_UNCOMPRESSED_BYTES = 2_000_000_000
+ARCHIVE_MAX_STREAM_OVERHEAD_BYTES = 64_000_000
 ARTIFACT_LIST_PER_PAGE = 100
 MAX_RUN_CHECKS = 5
 MAX_JOB_PAGES = 5
@@ -585,38 +587,94 @@ def _remove_path(path: Path) -> None:
         shutil.rmtree(path)
 
 
+class _BoundedStream:
+    """Wrap a decompressed stream and fail closed once total bytes read exceed limit."""
+
+    def __init__(self, stream, limit: int) -> None:
+        self._stream = stream
+        self._limit = limit
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if self.bytes_read > self._limit:
+            raise ValueError('Decompressed tar stream exceeds safety limit')
+        remaining = self._limit - self.bytes_read
+        if size is None or size < 0:
+            to_read = min(remaining + 1, 1024 * 1024)
+        else:
+            to_read = min(size, remaining + 1)
+        data = self._stream.read(to_read)
+        self.bytes_read += len(data)
+        if self.bytes_read > self._limit:
+            raise ValueError('Decompressed tar stream exceeds safety limit')
+        return data
+
+
 def _validate_and_extract_tar_xz(archive: Path, *, stage_dir: Path | None = None) -> int:
     """Validate that archive is a safe xz tar under debug/ (and optionally stage in one pass)."""
     total_uncompressed = 0
     regular_files = 0
     seen_regular_paths: set[str] = set()
+    seen_file_paths: set[str] = set()
+    seen_dir_paths: set[str] = set()
+    seen_parent_dirs: set[str] = set()
+    stream_limit = ARCHIVE_MAX_UNCOMPRESSED_BYTES + min(
+        ARCHIVE_MAX_STREAM_OVERHEAD_BYTES,
+        max(65_536, ARCHIVE_MAX_UNCOMPRESSED_BYTES // 8),
+    )
     stage_tmp: Path | None = None
     if stage_dir is not None:
         stage_dir.parent.mkdir(parents=True, exist_ok=True)
         stage_tmp = Path(tempfile.mkdtemp(prefix='desktop-debug-stage-', dir=stage_dir.parent))
     try:
-        with tarfile.open(archive, 'r:xz') as tar:
-            for member in tar:
-                if not (member.isreg() or member.isdir() or member.islnk()):
-                    raise ValueError(f'Unsafe tar member type for {member.name!r}')
-                member_path = _normalize_debug_member_path(member.name)
-                if member.isreg():
-                    if member.size < 0:
-                        raise ValueError(f'Negative tar member size: {member.name!r}')
-                    total_uncompressed += member.size
-                    if total_uncompressed > ARCHIVE_MAX_UNCOMPRESSED_BYTES:
-                        raise ValueError('Uncompressed tar payload exceeds safety limit')
-                    seen_regular_paths.add(member_path)
-                    regular_files += 1
-                elif member.islnk():
-                    target_path = _normalize_debug_member_path(member.linkname)
-                    if target_path == member_path or target_path not in seen_regular_paths:
-                        raise ValueError(f'Unsafe tar hard link {member.name!r} -> {member.linkname!r}')
-                    regular_files += 1
-                if stage_tmp is not None:
-                    tar.extract(member, path=stage_tmp, filter='data')
-                    if member.isdir() and os.name != 'nt':
-                        os.chmod(stage_tmp / member_path, (member.mode | 0o700) & 0o755)
+        with lzma.open(archive, 'rb') as raw_xz:
+            bounded = _BoundedStream(raw_xz, stream_limit)
+            with tarfile.open(fileobj=bounded, mode='r|') as tar:
+                for member in tar:
+                    if member.issparse() or member.type == tarfile.GNUTYPE_SPARSE:
+                        raise ValueError(f'Unsafe sparse tar member: {member.name!r}')
+                    if not (member.isreg() or member.isdir() or member.islnk()):
+                        raise ValueError(f'Unsafe tar member type for {member.name!r}')
+                    if member.mode & 0o6000:
+                        raise ValueError(f'Unsafe setuid/setgid tar member mode for {member.name!r}')
+                    member_path = _normalize_debug_member_path(member.name)
+                    ancestors = [
+                        parent.as_posix()
+                        for parent in PurePosixPath(member_path).parents
+                        if parent.as_posix() != '.'
+                    ]
+                    if any(anc in seen_file_paths for anc in ancestors):
+                        raise ValueError(f'Tar member collides with existing file path: {member.name!r}')
+                    if member.isdir():
+                        if member_path in seen_file_paths or member_path in seen_dir_paths:
+                            raise ValueError(f'Duplicate or colliding tar directory: {member.name!r}')
+                        seen_dir_paths.add(member_path)
+                    else:
+                        if (
+                            member_path in seen_file_paths
+                            or member_path in seen_dir_paths
+                            or member_path in seen_parent_dirs
+                        ):
+                            raise ValueError(f'Duplicate or colliding tar member path: {member.name!r}')
+                        if member.isreg():
+                            if member.size < 0:
+                                raise ValueError(f'Negative tar member size: {member.name!r}')
+                            if total_uncompressed + member.size > ARCHIVE_MAX_UNCOMPRESSED_BYTES:
+                                raise ValueError('Uncompressed tar payload exceeds safety limit')
+                            total_uncompressed += member.size
+                            seen_regular_paths.add(member_path)
+                            regular_files += 1
+                        else:
+                            target_path = _normalize_debug_member_path(member.linkname)
+                            if target_path == member_path or target_path not in seen_regular_paths:
+                                raise ValueError(f'Unsafe tar hard link {member.name!r} -> {member.linkname!r}')
+                            regular_files += 1
+                        seen_file_paths.add(member_path)
+                    seen_parent_dirs.update(ancestors)
+                    if stage_tmp is not None:
+                        tar.extract(member, path=stage_tmp, filter='data')
+                        if member.isdir() and os.name != 'nt':
+                            os.chmod(stage_tmp / member_path, (member.mode | 0o700) & 0o755)
         if regular_files == 0:
             raise ValueError('Archive contains no regular files under debug/')
         if stage_tmp is not None:

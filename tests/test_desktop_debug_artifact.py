@@ -819,6 +819,14 @@ def test_real_producer_archive_through_artifact_zip_verify_and_stage(tmp_path, m
     'tar_hardlink_unseen_target',
     'tar_hardlink_to_dir',
     'tar_hardlink_self',
+    'tar_sparse',
+    'tar_setuid',
+    'tar_setgid',
+    'tar_duplicate_file',
+    'tar_duplicate_dir',
+    'tar_dir_then_file_collision',
+    'tar_file_then_child_collision',
+    'tar_child_then_parent_file_collision',
     'tar_empty',
     'tar_corrupt',
 ])
@@ -868,6 +876,50 @@ def test_unpack_rejects_tampered_or_unsafe_downloads_and_clears_stale_archive(tm
                     later = tarfile.TarInfo('debug/build/later')
                     later.size = 4
                     tar.addfile(later, io.BytesIO(b'data'))
+            elif mode == 'tar_sparse':
+                info = tarfile.TarInfo('debug/deps/sparse.rlib')
+                info.type = tarfile.GNUTYPE_SPARSE
+                info.size = 0
+                tar.addfile(info)
+            elif mode in {'tar_setuid', 'tar_setgid'}:
+                info = tarfile.TarInfo('debug/deps/liba.rlib')
+                info.size = 8
+                info.mode = 0o4755 if mode == 'tar_setuid' else 0o2755
+                tar.addfile(info, io.BytesIO(b'!<arch>\n'))
+            elif mode == 'tar_duplicate_file':
+                for payload in (b'!<arch>\n', b'overwrite'):
+                    info = tarfile.TarInfo('debug/deps/liba.rlib')
+                    info.size = len(payload)
+                    tar.addfile(info, io.BytesIO(payload))
+            elif mode == 'tar_duplicate_dir':
+                for _ in range(2):
+                    info = tarfile.TarInfo('debug/deps')
+                    info.type = tarfile.DIRTYPE
+                    tar.addfile(info)
+                reg = tarfile.TarInfo('debug/deps/liba.rlib')
+                reg.size = 8
+                tar.addfile(reg, io.BytesIO(b'!<arch>\n'))
+            elif mode == 'tar_dir_then_file_collision':
+                d = tarfile.TarInfo('debug/deps')
+                d.type = tarfile.DIRTYPE
+                tar.addfile(d)
+                f = tarfile.TarInfo('debug/deps')
+                f.size = 8
+                tar.addfile(f, io.BytesIO(b'!<arch>\n'))
+            elif mode == 'tar_file_then_child_collision':
+                f = tarfile.TarInfo('debug/deps')
+                f.size = 8
+                tar.addfile(f, io.BytesIO(b'!<arch>\n'))
+                child = tarfile.TarInfo('debug/deps/liba.rlib')
+                child.size = 8
+                tar.addfile(child, io.BytesIO(b'!<arch>\n'))
+            elif mode == 'tar_child_then_parent_file_collision':
+                child = tarfile.TarInfo('debug/deps/liba.rlib')
+                child.size = 8
+                tar.addfile(child, io.BytesIO(b'!<arch>\n'))
+                parent = tarfile.TarInfo('debug/deps')
+                parent.size = 8
+                tar.addfile(parent, io.BytesIO(b'!<arch>\n'))
             elif mode == 'tar_empty':
                 info = tarfile.TarInfo('debug')
                 info.type = tarfile.DIRTYPE
@@ -909,6 +961,78 @@ def test_unpack_rejects_tampered_or_unsafe_downloads_and_clears_stale_archive(tm
         )
     assert not output_archive.exists()
     assert not stale_stage.exists()
+
+
+def test_unpack_bounded_stream_rejects_zero_byte_header_flood(tmp_path, monkeypatch):
+    # Hundreds of 0-byte members have total_uncompressed == 0, but their raw
+    # tar header blocks exceed the bounded decompressed stream ceiling.
+    monkeypatch.setattr(mod, 'ARCHIVE_MAX_UNCOMPRESSED_BYTES', 4096)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:xz') as tar:
+        for i in range(200):
+            info = tarfile.TarInfo(f'debug/deps/f{i:04d}')
+            info.size = 0
+            tar.addfile(info, io.BytesIO(b''))
+    dl_dir, digest, size = _build_real_zip(tmp_path, buf.getvalue())
+    output_archive = tmp_path / 'desktop-debug-deps.tar.xz'
+    stage_dir = tmp_path / 'desktop-debug-staged'
+    with pytest.raises(ValueError, match='Decompressed tar stream exceeds safety limit'):
+        mod.unpack_verified_artifact(
+            download_dir=dl_dir,
+            output_archive=output_archive,
+            expected_digest=digest,
+            expected_size=size,
+            stage_dir=stage_dir,
+        )
+    assert not output_archive.exists()
+    assert not stage_dir.exists()
+
+
+@pytest.mark.parametrize('fail_copy', [False, True])
+def test_reuse_step_handles_cross_device_exdev_atomically(tmp_path, monkeypatch, fail_copy):
+    import errno
+
+    workflow = yaml.safe_load((ROOT / '.github/workflows/desktop-shell.yml').read_text(encoding='utf-8'))
+    step = next(s for s in workflow['jobs']['shell']['steps'] if s.get('id') == 'reuse')
+
+    consumer = tmp_path / 'desktop'
+    consumer.mkdir()
+    runner_temp = tmp_path / 'temp'
+    staged_debug = runner_temp / 'desktop-debug-staged' / 'debug'
+    (staged_debug / 'deps').mkdir(parents=True)
+    (staged_debug / 'deps' / 'liba.rlib').write_bytes(b'!<arch>\nfixture')
+    summary = tmp_path / 'summary'
+
+    real_rename = Path.rename
+
+    def exdev_on_staged_rename(self: Path, target):
+        if self == staged_debug:
+            raise OSError(errno.EXDEV, 'Invalid cross-device link')
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, 'rename', exdev_on_staged_rename)
+    if fail_copy:
+        def boom_copytree(_src, dst, **_kwargs):
+            Path(dst).mkdir(parents=True, exist_ok=True)
+            (Path(dst) / 'partial').write_bytes(b'half')
+            raise OSError('simulated disk full')
+
+        monkeypatch.setattr(shutil, 'copytree', boom_copytree)
+
+    monkeypatch.chdir(consumer)
+    monkeypatch.setenv('RUNNER_TEMP', str(runner_temp))
+    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))
+    monkeypatch.setenv('RESTORE_SOURCE', 'artifact')
+
+    if fail_copy:
+        with pytest.raises(OSError, match='simulated disk full'):
+            exec(step['run'], {})
+        assert not (consumer / 'target/debug').exists()
+        assert list((consumer / 'target').iterdir()) == []
+    else:
+        exec(step['run'], {})
+        assert (consumer / 'target/debug/deps/liba.rlib').read_bytes() == b'!<arch>\nfixture'
+        assert not (runner_temp / 'desktop-debug-staged').exists()
 
 
 def test_gh_api_json_forces_utf8_and_wraps_decode_errors(monkeypatch):

@@ -214,16 +214,25 @@ jobs:
         env:
           RESTORE_SOURCE: ${{ steps.artifact-unpack.outputs.ready == 'true' && 'artifact' || 'cache' }}
         run: |
-          import os, pathlib, shutil, tarfile, tempfile
+          import errno, os, pathlib, shutil, tarfile, tempfile
           temp_root = pathlib.Path(os.environ['RUNNER_TEMP'])
           source = os.environ.get('RESTORE_SOURCE', 'cache')
           staged_root = temp_root / 'desktop-debug-staged'
           staged_debug = staged_root / 'debug'
           if source == 'artifact' and staged_debug.is_dir():
-              if pathlib.Path('target/debug').exists():
+              target_debug = pathlib.Path('target/debug')
+              if target_debug.exists():
                   raise FileExistsError('target/debug already exists')
               pathlib.Path('target').mkdir(exist_ok=True)
-              shutil.move(str(staged_debug), 'target/debug')
+              try:
+                  staged_debug.rename(target_debug)
+              except OSError as exc:
+                  if exc.errno != errno.EXDEV:
+                      raise
+                  with tempfile.TemporaryDirectory(dir='target') as staging:
+                      copied = pathlib.Path(staging, 'debug')
+                      shutil.copytree(staged_debug, copied, symlinks=False)
+                      copied.rename(target_debug)
               shutil.rmtree(staged_root, ignore_errors=True)
           else:
               xz_archive = temp_root / 'desktop-debug-deps.tar.xz'

@@ -196,7 +196,8 @@ def write_tar_xz(paths: list[Path], output_path: Path, *, target_root: Path = Pa
     with tempfile.TemporaryDirectory(prefix='desktop-cache-pack-', dir=output_path.parent) as tmp_dir:
         tmp_root = Path(tmp_dir)
         manifest = tmp_root / 'members.txt'
-        manifest.write_text(members, encoding='utf-8')
+        # Always write LF-only bytes so MSYS2 GNU `tar -T` on Windows never sees `\r`.
+        manifest.write_bytes(members.encode('utf-8'))
         tmp_archive = tmp_root / 'archive.tar.xz'
 
         tar_err_path = tmp_root / 'tar.stderr'
@@ -277,21 +278,22 @@ def pack_best_tier(
     tiers = selected_root_tiers(runner_os)
     target_root = profile.parent
     last_idx = len(tiers) - 1
+    output_path.unlink(missing_ok=True)
     for idx, roots in enumerate(tiers):
         names = package_names(lock, runner_os=runner_os, roots=roots)
         paths = archive_paths(profile, names)
         raw_bytes = uncompressed_bytes(paths)
-        if max_uncompressed_bytes is not None and raw_bytes > max_uncompressed_bytes and idx < last_idx:
+        if max_uncompressed_bytes is not None and raw_bytes > max_uncompressed_bytes:
             print(
                 f'Desktop Cargo pack: tier {idx + 1}/{len(tiers)} raw_bytes={raw_bytes} '
-                f'exceeds max_uncompressed_bytes={max_uncompressed_bytes}; trying smaller tier.',
+                f'exceeds max_uncompressed_bytes={max_uncompressed_bytes}; skipping tier.',
                 file=sys.stderr,
             )
             continue
         compressed = write_tar_xz(paths, output_path, target_root=target_root)
         fits_compressed = max_bytes is None or compressed <= max_bytes
         fits_uncompressed = max_uncompressed_bytes is None or raw_bytes <= max_uncompressed_bytes
-        if (fits_compressed and fits_uncompressed) or idx == last_idx:
+        if fits_uncompressed and (fits_compressed or idx == last_idx):
             print(
                 f'Desktop Cargo pack: tier={idx + 1}/{len(tiers)} packages={len(names)} '
                 f'raw_bytes={raw_bytes} compressed_bytes={compressed}',
@@ -304,7 +306,8 @@ def pack_best_tier(
             f'exceeds max_bytes={max_bytes}; trying smaller tier.',
             file=sys.stderr,
         )
-    raise SystemExit('No cache tier available; leaving cache cold.')
+    output_path.unlink(missing_ok=True)
+    raise SystemExit('All cache tiers exceed max_uncompressed_bytes; leaving cache cold.')
 
 
 def main(argv: list[str] | None = None) -> None:
