@@ -591,5 +591,6 @@ scenarios:
       - tests/test_input_terminal_source.py::test_authenticated_session_wins_over_hint
       - tests/test_input_origins.py::test_turn_origin_follows_admitted_input_not_session_or_retry_click
       - tests/test_input_origins.py::test_ambiguous_initial_batch_and_unrelated_harness_runs_have_no_here
+      - tests/test_input_origins.py::test_unwritten_turn_origin_survives_detach_and_retained_input_retry
 next_priority:
   - MESSAGE-DELIVERY-342

@@ -1,3 +1,5 @@
+import pytest
+
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
 from storage import input_origins, message_deliveries as deliveries
 from storage.db import create_sqlite_engine
@@ -94,4 +96,39 @@ def test_ambiguous_initial_batch_and_unrelated_harness_runs_have_no_here(tmp_pat
         assert input_origins.for_run(conn, "run-a", session_id="a").here == "device-a"
         assert input_origins.for_run(conn, "run-task", session_id="a") == input_origins.InputOrigin(
             "a", None, ("delivery-task",), None,
+        )
+
+
+@pytest.mark.parametrize("second_device", ["device-a", "device-b"])
+def test_unwritten_turn_origin_survives_detach_and_retained_input_retry(tmp_path, second_device):
+    """MESSAGE-DELIVERY-343: exact historical start membership survives reassignment."""
+    engine = create_sqlite_engine(tmp_path / "state.sqlite")
+    metadata.create_all(engine)
+    with engine.begin() as conn:
+        _session(conn, "a")
+        first = _input(conn, "a", "delivery-a", here="device-a")
+        second = _input(conn, "a", "delivery-b", here=second_device)
+        _turn(conn, "a", "unwritten", first, second)
+        expected_device = "device-a" if second_device == "device-a" else None
+        expected = input_origins.InputOrigin("a", "unwritten", (first["id"], second["id"]), expected_device)
+        assert input_origins.for_turn(conn, "unwritten", session_id="a") == expected
+        requeued = [
+            deliveries.record_definitive_attempt(
+                conn, row["id"], expected_version=row["version"],
+                expected_states=("claimed",), outcome="not_written", next_state="queued",
+            )
+            for row in deliveries.initial_deliveries_for_turn(conn, "unwritten")
+        ]
+        assert deliveries.terminalize_turn(
+            conn, "unwritten", outcome="not_written", settled_by="terminal_result",
+            evidence_kind="definitive_prewrite_failure",
+        )["changed"]
+        assert not deliveries.initial_deliveries_for_turn(conn, "unwritten")
+        assert input_origins.for_turn(conn, "unwritten", session_id="a") == expected
+        unrelated = _input(conn, "a", "delivery-unrelated", here="unrelated-device")
+        assert unrelated["id"] not in expected.delivery_ids
+        _turn(conn, "a", "retry", *requeued)
+        assert input_origins.for_turn(conn, "unwritten", session_id="a") == expected
+        assert input_origins.for_turn(conn, "retry", session_id="a") == input_origins.InputOrigin(
+            "a", "retry", expected.delivery_ids, expected_device,
         )

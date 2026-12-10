@@ -64,6 +64,8 @@ def for_turn(conn: Connection, turn_id: str, *, session_id: str) -> InputOrigin 
         if turn is None or turn["session_id"] != session_id:
             return None
         rows = deliveries.initial_deliveries_for_turn(conn, turn_id)
+        if not rows:
+            rows = deliveries.historical_initial_deliveries(conn, turn)
         if not rows or rows[0]["id"] != turn["initial_delivery_id"]:
             return None
         if any(row["session_id"] != session_id for row in rows):
