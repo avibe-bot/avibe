@@ -10818,16 +10818,16 @@ AVAULT_SYSTEM_SECRETS_MIN_VERSION = "0.1.15"
 # in `deliver run`/`inject`) requires avault >= 0.1.16. Older binaries ignore
 # unknown fields on `deliver run`/`inject` and would inject the raw TOTP seed.
 AVAULT_TOTP_MIN_VERSION = "0.1.16"
-AVAULT_VERSION = "0.1.15"
+AVAULT_VERSION = "0.1.16"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
-    "linux-arm64": ("a6e27e92479b45ede22d10dea37e2730891695e423948a8c7d99021557b1a3a3", 3410310),
-    "linux-x64": ("5ec638ff49daf750dd7ae092e56de7b14aabe2d67a71016edf28220bc3f87dcc", 3754614),
-    "macos-arm64": ("26cce2e8831f9faf8ea39fd711b512d812765b2f1dcee1641e933d430ab0443f", 1647144),
-    "macos-x64": ("d0b24c5525e5043bf29b197b1a27853dc9b35ab421c241abb0fab2e79add2820", 1788643),
-    "windows-arm64": ("39a514bdcb6b9bfb30016304ced402b8ad535e49e0154956296251a4529213b8", 1414746),
-    "windows-x64": ("07a48113f44ba76f73a718d6f4ed312db065d165d39b854844fffa839200d7f6", 1508507),
+    "linux-arm64": ("b4d2ef9fcbf35f01ea272e0935bb5f3efc66df42f57731afef2ebec5e3f89fbd", 3440702),
+    "linux-x64": ("facc2ae36cefbdf42cad7aeff731c8547728d02bf866aa504c40d6e49812ad5f", 3781549),
+    "macos-arm64": ("f2e17eb0fa7749df391deecd8fe70c679d722be60afb06c2b93293ad285cb69a", 1673511),
+    "macos-x64": ("60ad697b490ef2156840a675deeb766d838241031ff146b78abb1d242de48383", 1818955),
+    "windows-arm64": ("35d9136285749f43bdc239b501622b702b5bc884715b48f3d4460befb1e13898", 1438316),
+    "windows-x64": ("9fe892fcf59201ba2b007ae1ef6dd5c4bccf7d23af83637b09547e830efdfe62", 1533514),
 }
 
 
