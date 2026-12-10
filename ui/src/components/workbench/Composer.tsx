@@ -2540,17 +2540,29 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     [uploadFilesRef],
   );
   const canPasteMentionFiles = mediaEnabled && !disabled && !voiceDraftReadOnly;
-
+  const editorPlaceholder = busyControls ? busyPlaceholder ?? t('chat.compose.placeholderBusy') : idlePlaceholder;
   const inputControl = (
     <>
         {useMentions ? (
-          // Loaded with the chat page, so this does not suspend there; the
-          // boundary only keeps a late editor from blanking the page around it.
-          <Suspense fallback={null}>
+          // Reserve the single-line MentionEditor height (min-h-9, 36 px) while
+          // the lazy editor chunk loads so opening a chat does not shrink the
+          // transcript viewport after its initial pin-to-bottom.
+          <Suspense
+            fallback={(
+              <div
+                aria-hidden="true"
+                className="relative min-h-9 min-w-0 flex-1 py-2 text-[13px] leading-5"
+              >
+                <div className="pointer-events-none absolute inset-x-0 top-2 truncate select-none text-[13px] leading-5 text-muted">
+                  {editorPlaceholder}
+                </div>
+              </div>
+            )}
+          >
           <DeferredMentionEditor
             ref={mentionRef}
             className="flex-1"
-            placeholder={busyControls ? busyPlaceholder ?? t('chat.compose.placeholderBusy') : idlePlaceholder}
+            placeholder={editorPlaceholder}
             disabled={disabled || voiceDraftReadOnly}
             autoFocus={autoFocus}
             initialText={initialDraft}
@@ -2604,7 +2616,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             // button was inert). Fixed here so every caller inherits it.
             disabled={disabled}
             readOnly={voiceDraftReadOnly}
-            placeholder={busyControls ? busyPlaceholder ?? t('chat.compose.placeholderBusy') : idlePlaceholder}
+            placeholder={editorPlaceholder}
             className="max-h-40 min-h-9 min-w-0 flex-1 resize-none bg-transparent py-2 text-[13px] leading-5 text-foreground outline-none placeholder:text-muted"
           />
         )}
