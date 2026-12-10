@@ -565,11 +565,22 @@ def catalog_model_id(model_id: str) -> str:
     return text.strip()
 
 
-def catalog_row_value(index: Mapping[str, tuple[str, ...]], model_id: str) -> tuple[str, ...] | None:
-    """A per-model catalog list for ``model_id``: its own row's, else the row's its spelling folds to."""
+def _effort_catalog_ids(model_id: str) -> tuple[str, ...]:
+    """Most specific first. These fallbacks describe efforts, not price, name or route identity."""
+    folded = catalog_model_id(model_id)
+    stem, _, suffix = folded.rpartition("-")
+    ids = [model_id, folded]
+    if stem and suffix in {"minimal", "low", "medium", "high", "xhigh"}:
+        ids.append(stem)
+        folded = stem
+    if folded.endswith("-tiered"):
+        ids.append(folded.removesuffix("-tiered"))
+    return tuple(dict.fromkeys(ids))
 
-    value = index.get(model_id)
-    return value if value is not None else index.get(catalog_model_id(model_id))
+
+def catalog_row_value(index: Mapping[str, tuple[str, ...]], model_id: str) -> tuple[str, ...] | None:
+    """The nearest declared effort row; an explicit empty list wins over any fallback."""
+    return next((index[key] for key in _effort_catalog_ids(model_id) if key in index), None)
 
 
 def load_bundled_catalog(path: Path | None = None) -> dict[str, Any]:
@@ -1788,8 +1799,12 @@ def _antigravity_sources(
                     or merged_entry["label"] == entry["id"]
                 ) and meta.get("label"):
                     merged_entry["label"] = meta["label"]
-                if "reasoning_efforts" not in merged_entry and "reasoning_efforts" in meta:
-                    merged_entry["reasoning_efforts"] = list(meta["reasoning_efforts"])
+            if "reasoning_efforts" not in merged_entry:
+                for key in _effort_catalog_ids(entry["id"]):
+                    declaration = metadata_by_id.get(key, {})
+                    if "reasoning_efforts" in declaration:
+                        merged_entry["reasoning_efforts"] = list(declaration["reasoning_efforts"])
+                        break
             enriched_live.append(merged_entry)
         return [("local", enriched_live)]
 

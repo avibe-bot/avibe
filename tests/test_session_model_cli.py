@@ -310,7 +310,8 @@ def test_antigravity_direct_models_use_authoritative_live_menu(monkeypatch, tmp_
     record_antigravity_live_models(cfg, {
         "configOptions": [{
             "id": "model", "category": "model", "currentValue": "gemini-4-neon",
-            "options": [{"value": "gemini-4-neon"}, {"value": "claude-sonnet-5-5"}],
+            "options": [{"value": "gemini-4-neon"}, {"value": "claude-sonnet-5-5"},
+                        {"value": "gemini-4-hydrogen-tiered-xhigh"}],
         }],
     })
     _seed(engine, "sesag", backend="antigravity", model="gemini-4-neon", effort=None)
@@ -329,7 +330,11 @@ def test_antigravity_direct_models_use_authoritative_live_menu(monkeypatch, tmp_
     code, menu = _run(cli.cmd_session_models, ["session", "models", "--session-id", "sesag"], capsys)
     assert code == 0, menu
     assert not any("only Gemini models" in note for note in menu["notes"])
-    assert api.route_menu_options("antigravity", hub_agent_reader=_hub_reader)["authoritative"] is True
+    direct = api.route_menu_options("antigravity", hub_agent_reader=_hub_reader)
+    assert direct["authoritative"] is True
+    alias = next(row for row in direct["models"] if row["value"] == "gemini-4-hydrogen-tiered-xhigh")
+    assert alias["reasoning_efforts"] == ["low", "medium", "high", "xhigh"]
+    assert next(row for row in menu["models"] if row["value"] == alias["value"])["reasoning_efforts"] == alias["reasoning_efforts"]
 
     status, err = _update(capsys, "sesag", "--model", "gemini-4-carbon-medium")
     assert status == 1 and err["code"] == "session_model_unavailable"

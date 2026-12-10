@@ -43,6 +43,12 @@ def test_upstream_reasoning_signal_uses_only_the_protocol_default(
         ("anthropic", "anthropic/claude-fable-5-2", ("reasoning",), ("low", "medium", "high", "xhigh", "max"), "upstream"),
         ("openai_responses", "gpt-6.1-terra", None, ("none", "low", "medium", "high", "xhigh", "max"), "catalog"),
         ("openai_responses", "openai/gpt-6.1-terra", None, ("none", "low", "medium", "high", "xhigh", "max"), "catalog"),
+        # Engine wire IDs can encode an effort. Only a known base supplies a ladder.
+        *(("openai_chat", f"gemini-4-hydrogen-{suffix}", None, ("low", "medium", "high", "xhigh"), "catalog")
+          for suffix in ("high", "low", "medium", "xhigh", "tiered-high", "tiered-xhigh")),
+        ("openai_chat", "gemini-3.8-flash-tiered", None, ("low", "medium", "high"), "catalog"),
+        ("openai_chat", "gemini-4-hydrogen-sonar", None, (), None),
+        ("openai_chat", "unknown-model-tiered-xhigh", None, (), None),
         # A snapshot, a context tag or a provider prefix names the same row.
         ("anthropic", "claude-opus-5-20260724", None, ("low", "medium", "high", "xhigh", "max"), "catalog"),
         ("anthropic", "anthropic/claude-opus-5[1m]", None, ("low", "medium", "high", "xhigh", "max"), "catalog"),

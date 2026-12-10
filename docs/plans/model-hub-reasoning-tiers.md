@@ -60,7 +60,11 @@ shape and treats everything else as "not carried":
   date, a context tag or a provider prefix folds to
   (`backend_model_catalog.catalog_model_id`, the one folding owner, which
   pricing also uses): `claude-opus-5-20260724` and `anthropic/claude-opus-5[1m]`
-  are `claude-opus-5`.
+  are `claude-opus-5`. For effort metadata only, a missing row can also inherit
+  from a known model after removing a trailing effort and/or `-tiered`:
+  `gemini-4-hydrogen-tiered-xhigh` takes Hydrogen's four levels, not a new
+  identity or price. The Antigravity menu uses the same fallback when its
+  own row does not declare efforts. Unknown suffixes such as `-sonar` do not match.
 - Rows a released build derived by older rules (3.2.0 matched only exact ids
   and never bounded the protocol list) are derived again once at controller
   startup (`ModelHubService.reconcile_source_reasoning_tiers`): every `catalog`
