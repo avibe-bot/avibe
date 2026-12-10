@@ -1,0 +1,330 @@
+"""Disposable, credential-scoped declaration from ordinary Gemini subscription discovery.
+
+The transport inventory and old catalogs remain rc14 documents. The picker is a
+view; invocation consults the exact Source again, never a merged picker ladder.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from functools import lru_cache
+import json
+import logging
+from pathlib import Path
+
+from config.paths import get_state_dir
+from config.v2_config import ModelHubConfig, ModelHubRouteHopConfig, ModelHubSourceConfig
+from .capability_evidence import identity_digest
+from .events import contains_credential_material
+from .identifiers import canonical_model_id
+from .state_file import write_state_document
+
+
+def _path(source: ModelHubSourceConfig) -> Path | None:
+    if not (
+        source.kind == "subscription"
+        and source.vendor == "gemini"
+        and source.supply_channel == "hub"
+        and source.credential_ref
+    ):
+        return None
+    digest = identity_digest(source).split(":")[1]
+    return get_state_dir() / "model-hub" / "family-listings" / source.id / (digest + ".json")
+
+
+def _safe(value):
+    return isinstance(value, str) and canonical_model_id(value) == value and not contains_credential_material(value)
+
+
+@dataclass(frozen=True)
+class Member:
+    id: str
+    family_id: str | None
+    family_level: str | None
+    family_default: bool
+    tier_roles: tuple[str, ...]
+
+    @classmethod
+    def parse(cls, row):
+        mid, family, level = row["id"], row.get("family_id"), row.get("family_level")
+        roles = row.get("tier_roles", ())
+        if (
+            not _safe(mid)
+            or family is not None
+            and not _safe(family)
+            or level is not None
+            and not _safe(level)
+            or not isinstance(roles, (list, tuple))
+            or not all(_safe(role) for role in roles)
+        ):
+            raise ValueError("invalid listing")
+        return cls(mid, family, level, row.get("family_default") is True, tuple(roles))
+
+
+@lru_cache(maxsize=128)
+def _load(path, signature):
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    result = {}
+    for key in ("first_candidate", "latest"):
+        item = doc.get(key)
+        if item is not None:
+            status = item["status"]
+            if status not in ("legacy", "unavailable", "complete"):
+                raise ValueError("invalid listing status")
+            result[key] = {"status": status, "models": [Member.parse(r).__dict__ for r in item["models"]]}
+    return result
+
+
+def evidence(source: ModelHubSourceConfig) -> dict:
+    """Read only the active binding's sanitized document; a missing file is pending, not empty."""
+    path = _path(source)
+    if path is not None:
+        try:
+            stat = path.stat()
+            return _load(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+    return {}
+
+
+def record_listing(source: ModelHubSourceConfig, listing) -> None:
+    path = _path(source)
+    if path is None:
+        return
+    status = getattr(listing, "family_status", None)
+    if status not in ("unavailable", "complete"):
+        status = "legacy"
+    try:
+        models = []
+        for row in listing:
+            values = {key: getattr(row, key, None) for key in ("id", "family_id", "family_level", "family_default")}
+            values["tier_roles"] = getattr(row, "tier_roles", ())
+            models.append(Member.parse(values).__dict__)
+        latest = {"status": status, "models": models}
+        old = evidence(source)
+        doc = {
+            "latest": latest,
+            "first_candidate": old.get("first_candidate") or (latest if status != "legacy" else None),
+        }
+        if doc != old:
+            write_state_document(path, doc)
+    except (OSError, ValueError, TypeError):
+        logging.getLogger(__name__).warning("Could not retain family listing for %s", source.id)
+
+
+def registration_ids(source):
+    latest = evidence(source).get("latest") or {}
+    if latest.get("status") in ("complete", "unavailable"):
+        return frozenset(r["id"] for r in latest["models"])
+    return None
+
+
+def active_rows(source):
+    latest = evidence(source).get("latest") or {}
+    if latest.get("status") != "complete":
+        return {}
+    ids = {model.id for model in source.models if not model.retired}
+    return {r["id"]: Member(**r) for r in latest["models"] if r["id"] in ids}
+
+
+def project_source(source):
+    facts = active_rows(source)
+    if not facts:
+        return source
+    levels = {}
+    for row in facts.values():
+        if row.family_id and row.family_level:
+            levels.setdefault(row.family_id, []).append(row.family_level)
+    rows = []
+    seen = set()
+    for model in source.models:
+        member = facts.get(model.id)
+        family = member.family_id if member and member.family_id else model.id
+        if family not in levels or model.retired:
+            rows.append(model)
+        elif family not in seen:
+            seen.add(family)
+            rows.append(
+                replace(
+                    model,
+                    id=family,
+                    display_name=None,
+                    reasoning_efforts=levels[family],
+                    reasoning_efforts_source="upstream",
+                )
+            )
+    return replace(source, models=rows)
+
+
+class FamilyMenu:
+    """A single read view; aliases describe the first actual supplier of an old selection."""
+
+    def __init__(self, config, backend, *, display_aliases=True):
+        agent = config.agents[backend]
+        sources = {s.id: s for s in config.sources}
+        self.levels = {}
+        self.has_registration = False
+        self.registered = {}
+        self.aliases = {}
+        self.facts = {}
+        self.menu_ids = {}
+        for sid in agent.sources.order if agent.mode == "hub" else ():
+            source = sources.get(sid)
+            if source is None or not ModelHubConfig.source_eligible_for_backend(source, backend):
+                continue
+            ids = registration_ids(source)
+            if ids is not None:
+                self.registered[sid] = ids
+                self.has_registration = True
+            facts = active_rows(source)
+            if facts:
+                self.facts[sid] = facts
+            for m in facts.values():
+                if m.family_id and m.family_level:
+                    self.aliases.setdefault(m.id, (m.family_id, m.family_level))
+                    levels = self.levels.setdefault(m.family_id, [])
+                    if m.family_level not in levels:
+                        levels.append(m.family_level)
+        if self.levels and display_aliases:
+            # An old exact route (including a manual override or health fallback) is still its owner.
+            from .resolver import resolve_model_hub_turn
+
+            for model in agent.models:
+                if model.id not in self.aliases:
+                    continue
+                route = resolve_model_hub_turn(config, backend, model.id)
+                for sid, target in route.source_model_ids:
+                    member = self.facts.get(sid, {}).get(target)
+                    visible = member.family_id if member and member.family_id else model.id
+                    self.menu_ids.setdefault(model.id, {})[visible] = None
+                if route.source:
+                    actual = self.facts.get(route.source.id, {}).get(route.target_model)
+                    if actual and actual.family_id:
+                        self.aliases[model.id] = (actual.family_id, actual.family_level)
+                    else:
+                        self.aliases.pop(model.id, None)
+
+    def suppliers(self, config, family):
+        sources = {s.id: s for s in config.sources}
+        return [
+            {"source_id": sid, "source_name": sources[sid].display_name, "model_id": row.id}
+            for sid, facts in self.facts.items()
+            for row in facts.values()
+            if row.family_id == family or row.id == family
+        ]
+
+    def display(self, mid):
+        return self.aliases.get(mid, (mid, None))
+
+    def project(self, config, backend):
+        if not self.levels:
+            return config
+        agent = config.agents[backend]
+        rows = []
+        seen = set()
+        for model in agent.models:
+            family, _ = self.display(model.id)
+            # A transport id may describe different families on two Sources.
+            families = self.menu_ids.get(model.id) or dict.fromkeys(
+                m.family_id for facts in self.facts.values() if (m := facts.get(model.id)) and m.family_id
+            )
+            for fid in families or [family]:
+                if fid in seen:
+                    continue
+                seen.add(fid)
+                rows.append(
+                    replace(
+                        model, id=fid, display_name=None, reasoning_efforts=self.levels[fid], supports_reasoning=True
+                    )
+                    if fid in self.levels
+                    else model
+                )
+        return replace(
+            config,
+            sources=[project_source(s) for s in config.sources],
+            agents={**config.agents, backend: replace(agent, models=rows)},
+        )
+
+    def expand_catalog_edit(self, config, backend, baseline, desired):
+        """Translate a grouped catalog diff, not its display values, back to stored rows."""
+        if not self.levels:
+            return baseline, desired
+        from dataclasses import fields
+
+        stored = config.agents[backend].models
+        projected = {m.id: m for m in self.project(config, backend).agents[backend].models}
+        base = {m.id: m for m in baseline}
+        # Ungrouped/old clients still submit the exact catalog they read.
+        grouped = {fid for fid in self.levels if fid in base and fid in projected}
+        if not grouped:
+            return baseline, desired
+
+        def expand(seq):
+            rows = {}
+            for model in seq:
+                if model.id not in grouped:
+                    rows[model.id] = model
+                    continue
+                changes = {
+                    f.name: getattr(model, f.name)
+                    for f in fields(model)
+                    if f.name not in {"id", "reasoning_efforts", "supports_reasoning"}
+                    and getattr(model, f.name) != getattr(base[model.id], f.name)
+                }
+                for raw in stored:
+                    if raw.id == model.id or any(
+                        (m := facts.get(raw.id)) and m.family_id == model.id for facts in self.facts.values()
+                    ):
+                        rows[raw.id] = replace(raw, **changes) if changes else raw
+            return list(rows.values())
+
+        return expand(baseline), expand(desired)
+
+    def route(self, config, backend, family, effort):
+        """None = ordinary exact selection. Empty = family has no qualifying hop."""
+        if family not in self.levels:
+            return None
+        agent = config.agents[backend]
+        if not any(
+            model.id == family
+            or any((m := rows.get(model.id)) and m.family_id == family for rows in self.facts.values())
+            for model in agent.models
+        ):
+            return ()
+        manual = agent.routes.get(family)
+        order = [hop.source_id for hop in manual.hops] if manual and manual.hops else agent.sources.order
+        sources = {s.id: s for s in config.sources}
+        result = []
+        for sid in order:
+            facts = self.facts.get(sid, {})
+            members = [m for m in facts.values() if m.family_id == family]
+            target = next((m.id for m in members if (m.family_level == effort if effort else m.family_default)), None)
+            if target is None and not effort and sid in sources:
+                # A literal ID on a different Source is an independent target, not an alias.
+                if (sid not in self.registered or family in self.registered[sid]) and any(
+                    m.id == family and not m.retired and m.provenance == "discovered" for m in sources[sid].models
+                ):
+                    target = family
+            if target:
+                result.append(ModelHubRouteHopConfig(sid, target))
+        return tuple(result)
+
+
+def main() -> None:
+    """Read retained evidence only; no service, adapter, engine, or upstream."""
+    from .service import V2ModelHubConfigStore
+
+    print(
+        json.dumps(
+            [
+                {"source_id": s.id, "first_candidate": None, "latest": None, **evidence(s)}
+                for s in V2ModelHubConfigStore().load().sources
+                if _path(s) is not None
+            ],
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

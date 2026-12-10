@@ -51,6 +51,7 @@ class ModelHubRequest(dict[str, Any]):
         buffer_responses: bool = False,
         source_probe: bool = False,
         speed: str | None = None,
+        family_effort: str | None = None,
         thread_calls: frozenset[tuple[str,str]] = frozenset(),
         plain_thread_recovery: bool = False,
     ) -> None:
@@ -74,6 +75,7 @@ class ModelHubRequest(dict[str, Any]):
         # vendor's fast tier where that exact hop offers one (fast_mode.py).
         self.source_probe = source_probe  # local-only; not part of the wire payload
         self.speed = speed
+        self.family_effort = family_effort
         self.thread_calls = thread_calls
         self.plain_thread_recovery = plain_thread_recovery
 
@@ -84,7 +86,7 @@ class ModelHubRequest(dict[str, Any]):
             payload, protocol=self.protocol, headers=self.headers,
             primary_origin=self.primary_origin, pinned_hop=self.pinned_hop,
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
-            buffer_responses=self.buffer_responses, source_probe=self.source_probe,
+            buffer_responses=self.buffer_responses, source_probe=self.source_probe, family_effort=self.family_effort,
             plain_thread_recovery=self.plain_thread_recovery,
         )
 

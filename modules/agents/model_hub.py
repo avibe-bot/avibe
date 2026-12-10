@@ -21,6 +21,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
 from core.agent_session_context import session_speed_for_context
+from core.handlers.model_hub.families import FamilyMenu
 from core.handlers.model_hub.capability_evidence import identity_digest
 from core.handlers.model_hub.native_refusal import NativeRefusal, PendingFirstBind
 from core.handlers.model_hub.fast_mode import normalized_speed
@@ -344,6 +345,7 @@ async def resolve_model_hub_launch(
     config: Any = None,
     turn_id: Optional[str] = None,
     speed: Any = _CONTEXT_SPEED,
+    family_effort: str | None = None,
 ) -> ModelHubLaunch:
     """``speed`` is the processing tier this resolution asks for (``"fast"``, or None for standard).
 
@@ -380,6 +382,7 @@ async def resolve_model_hub_launch(
                 process_scope=process_scope,
                 turn_id=turn_id,
                 **snapshot,
+                **({'family_effort': family_effort} if family_effort and isinstance(router, ModelHubRuntimeRouter) else {}),
                 **({"speed": speed} if speed is not None else {}),
             )
             # Only live dispatch has the typed initiator and claimed Delivery. Generic hop resolution
@@ -937,15 +940,24 @@ class ModelHubRuntimeRouter:
         requested_model: str,
         *,
         supply_channel: Literal["hub"] | None = None,
+        family_effort: str | None = None,
+        menu_preview: bool = False,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         now = self.service.now()
         unavailable_source_ids = self._unavailable_native_source_ids(config, backend)
         live_recovery = self.service.recovery_annotations(config)
+        menu = await asyncio.to_thread(FamilyMenu, config, backend, display_aliases=False)
+        effort = family_effort
+        if menu_preview and requested_model in menu.levels:
+            # Overlay construction is not a Turn and never sends this representative.
+            effort = menu.levels[requested_model][0]
+        hops = menu.route(config, backend, requested_model, effort)
         resolution = await asyncio.to_thread(
             lambda: resolve_model_hub_turn(
                 config,
                 backend,
                 requested_model,
+                declared_hops=hops,
                 now=now,
                 unavailable_source_ids=unavailable_source_ids,
                 supply_channel=supply_channel,
@@ -961,7 +973,7 @@ class ModelHubRuntimeRouter:
                 resolution, channel="hub", source=first.source,
                 target_model=first.model_id or requested_model,
             )
-        return config, resolution
+        return (menu.project(config, backend) if hops is not None else config), resolution
 
     @staticmethod
     def _route_key(launch: ModelHubLaunch) -> tuple[BackendName, str]:
@@ -1015,6 +1027,7 @@ class ModelHubRuntimeRouter:
         request_scoped: bool | None = None,
         primary_identity: str | None = None,
         speed: str | None = None,
+        family_effort: str | None = None,
     ) -> tuple[str, str]:
         if self.turn_gateway is not None:
             return await self.turn_gateway.endpoint(
@@ -1034,6 +1047,7 @@ class ModelHubRuntimeRouter:
                 **({"primary_origin": primary_origin} if primary_origin is not None else {}),
                 **({"primary_identity": primary_identity} if primary_identity is not None else {}),
                 **({"hosted_tools": hosted_tools} if hosted_tools is not None else {}),
+                **({'family_effort': family_effort} if family_effort is not None else {}),
                 **({"speed": speed} if speed is not None else {}),
             )
         await self.service._ensure_engine_synced()
@@ -1385,6 +1399,7 @@ class ModelHubRuntimeRouter:
         turn_id: Optional[str] = None,
         config: ModelHubConfig | None = None,
         speed: Optional[str] = None,
+        family_effort: str | None = None,
     ) -> ModelHubLaunch:
         """``speed`` is the processing tier this resolution asks for (``"fast"`` or None).
 
@@ -1405,6 +1420,7 @@ class ModelHubRuntimeRouter:
             config,
             backend,
             requested_model,
+            family_effort=family_effort,
         )
         if resolution.channel == "direct":
             launch = self._direct_launch(backend, requested_model)
@@ -1497,6 +1513,7 @@ class ModelHubRuntimeRouter:
                 # The executor endpoint runs only what the turn froze.
                 hosted_tools=frozen,
                 speed=normalized_speed(speed),
+                family_effort=(family_effort or '') if backend == 'vibey' and resolution.declared_family else None,
             )
             if self.turn_gateway is None:
                 prefix = await self._source_prefix(source.id)
@@ -1681,7 +1698,12 @@ class ModelHubRuntimeRouter:
         agent = config.agents["opencode"]
         if agent.mode == "direct":
             return None
+        # Keep exact persisted OpenCode handles live while offering the family handle to new Turns.
+        menu = await asyncio.to_thread(FamilyMenu, config, 'opencode')
+        projected_agent = menu.project(config, 'opencode').agents['opencode']
         checked = tuple(agent.menu.checked if agent.menu is not None else ())
+        overlay_models = {m.id: m for m in [*agent.models, *projected_agent.models]}
+        checked = tuple(dict.fromkeys([*checked, *(m.id for m in projected_agent.models if m.id in menu.levels)]))
         gateway_base_url, gateway_token = await self._gateway_credentials(
             "opencode",
             process_scope="opencode:shared-server",
@@ -1714,14 +1736,12 @@ class ModelHubRuntimeRouter:
         available_identifiers: list[str] = []
         launches: list[ModelHubLaunch] = []
         for identifier in dict.fromkeys(checked):
-            backend_model = next(
-                model for model in agent.models if model.id == identifier
-            )
-            config, resolution = await self._resolve_turn(
+            backend_model = overlay_models[identifier]
+            _, resolution = await self._resolve_turn(
                 config,
                 "opencode",
                 identifier,
-                supply_channel="hub",
+                supply_channel="hub", menu_preview=True,
             )
             overlay_provider_id, provider = ensure_provider(
                 backend_model.native_protocol or ""

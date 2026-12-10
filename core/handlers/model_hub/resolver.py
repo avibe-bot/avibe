@@ -113,6 +113,7 @@ class ModelHubTurnResolution:
     provider: str | None = None
     recoverable_source_ids: tuple[str, ...] = ()
     supply_status: SupplyStatus | None = None
+    declared_family: bool = False
 
     def self_healing_hops(self, supply_channel: str | None) -> tuple[ExactHopInspection, ...]:
         """Blocked hops that may become runnable unattended, for recovery control.
@@ -603,6 +604,7 @@ def resolve_model_hub_turn(
     excluded_runnable_sources: frozenset[str] = frozenset(),
     excluded_runnable_hops: frozenset[tuple[str, str]] = frozenset(),
     live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
+    declared_hops: tuple[ModelHubRouteHopConfig, ...] | None = None,
 ) -> ModelHubTurnResolution:
     """Annotate the effective route without changing its membership or tier."""
 
@@ -629,6 +631,9 @@ def resolve_model_hub_turn(
             )
 
     route = effective_model_route(config, backend, requested_model)
+    if declared_hops is not None:
+        # Substitution is scoped to this request, before inspection, failover and admission.
+        route = replace(route, hops=declared_hops, route_origin='manual' if route.manual_override else 'automatic')
 
     inspected_hops = tuple(
         inspect_exact_hop(
@@ -733,6 +738,7 @@ def resolve_model_hub_turn(
     return ModelHubTurnResolution(
         backend=backend,
         channel=channel,
+        declared_family=declared_hops is not None,
         requested_model=requested_model,
         target_model=target_model or requested_model,
         source=first,

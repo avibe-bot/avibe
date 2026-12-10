@@ -1124,7 +1124,7 @@ class VibeyAgent(BaseAgent):
                 # Every resolution names the Turn: the loop's later model calls run in their own tasks.
                 launch = await resolve_model_hub_launch(
                     self.controller, BACKEND, route.model, process_scope=scope, context=context,
-                    turn_id=turn.turn_id, speed=route.speed,
+                    turn_id=turn.turn_id, speed=route.speed, family_effort=route.reasoning_effort,
                 )
             except Exception as error:
                 turn.refusal = launch_refusal_copy(self.controller, error)

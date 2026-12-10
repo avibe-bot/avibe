@@ -9710,6 +9710,7 @@ def route_menu_options(
             "mode": "hub",
             "models": models,
             "source": "model_hub",
+            **({'family_selections': hub_agent['family_selections']} if hub_agent.get('family_selections') else {}),
             "live": True,
             "authoritative": True,
         }

@@ -693,6 +693,7 @@ class ModelHubTurnGateway:
         primary_origin: HopOrigin | None = None,
         primary_identity: str | None = None,
         hosted_tools: TurnHostedTools | None = None,
+        family_effort: str | None = None,
         speed: str | None = None,
     ) -> tuple[str, str]:
         if backend not in MODEL_HUB_BACKENDS:
@@ -743,6 +744,7 @@ class ModelHubTurnGateway:
                     primary_origin=primary_origin,
                     primary_identity=primary_identity,
                     hosted_tools=hosted_tools,
+                    family_effort=family_effort,
                     speed=speed,
                 )
             except PreparedGatewayRouteConflict:
@@ -1403,6 +1405,7 @@ class ModelHubTurnGateway:
                         thread_calls=thread_calls,
                         plain_thread_recovery=execution.plain_thread_recovery,
                         primary_origin=terminalizer.primary_origin,
+                        family_effort=terminalizer.family_effort,
                         pinned_hop=(
                             terminalizer.pinned_hop(pin_source_id, pin_model_id) if pin_source_id else None
                         ),

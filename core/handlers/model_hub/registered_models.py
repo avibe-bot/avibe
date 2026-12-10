@@ -6,6 +6,7 @@ from typing import Mapping
 
 from config.v2_config import ModelHubConfig
 
+from .families import registration_ids
 
 RegisteredModels = Mapping[str, frozenset[str]]
 
@@ -18,13 +19,14 @@ def registered_picker_config(config: ModelHubConfig, registered: RegisteredModel
     the Source lists it. Removing a row here leaves manual routes intact.
     The projection is never saved or used to classify an engine failure.
     """
-    if registered is None:
-        return config
     sources = []
     changed = False
     for source in config.sources:
-        if source.supply_channel == "hub" and source.protocol != "search" and source.id in registered:
-            ids = registered[source.id]
+        ids = registration_ids(source)
+        if registered is not None and source.id in registered:
+            live = registered[source.id]
+            ids = live if ids is None else live.intersection(ids)
+        if source.supply_channel == "hub" and source.protocol != "search" and ids is not None:
             models = [model for model in source.models if model.provenance == "manual" or model.retired or model.id in ids]
             if len(models) != len(source.models):
                 source = replace(source, models=models)

@@ -6125,8 +6125,7 @@ def cmd_agent_default(args):
 def _agent_models_current(agent, options: dict) -> dict:
     """Echo an Agent's currently-set model/effort and whether they remain valid."""
     by_value = {entry.get("value"): entry for entry in _with_removed_entries(options)}
-    model = agent.model
-    effort = agent.reasoning_effort
+    model, effort = _family_selection(options, agent.model, agent.reasoning_effort)
     # An OpenCode Agent may store a bare model id that routes through the configured
     # default provider; normalize it to the catalog's provider/model key before lookup
     # so a valid bare-id Agent is not reported as unknown.
@@ -9833,7 +9832,13 @@ def _with_removed_entries(menu: dict) -> list[dict]:
         return entries
 
 
+def _family_selection(menu: dict, model, effort):
+    # A stored exact member represents its declared level regardless of a stale catalog effort.
+    return (menu.get('family_selections') or {}).get(model, (model, effort))
+
+
 def _menu_entry(menu: dict, model: Optional[str]) -> Optional[dict]:
+    model, _ = _family_selection(menu, model, None)
     if not model:
         return None
     entry = next((entry for entry in menu.get("models") or [] if entry.get("value") == model), None)
@@ -9936,6 +9941,15 @@ def _check_session_route(
             notes.append(f"the last fast response on '{target_model}' did not confirm it ran at the fast tier")
     elif speed is None and model and current.get("speed") == "fast" and not (entry and entry.get("fast")):
         notes.append(f"'{model}' has no fast tier, so the Session runs at the standard tier until fast is available")
+    old_model = current.get('model')
+    family, old_level = _family_selection(menu, old_model, None)
+    if family != old_model and (model is None or model == family):
+        if model == family and reasoning_effort == old_level:
+            # Echoing the visible selection is not a migration of the saved row.
+            writes.pop('model', None)
+            writes.pop('reasoning_effort', None)
+        elif reasoning_effort and reasoning_effort != old_level:
+            writes['model'] = family
     if speed:
         writes["speed"] = "fast" if speed == "fast" else None
     return writes, notes
@@ -9959,6 +9973,7 @@ def cmd_session_models(args):
         _agent, backend, current = _session_route(payload, _agent_store(read_only=True))
         current["turn_running"] = turn_running
         menu = _route_menu(backend, hub_agent_reader=_remote_hub_agent_reader(), help_command=help_command)
+        current['model'], current['reasoning_effort'] = _family_selection(menu, current['model'], current['reasoning_effort'])
         notes = [
             "Changes apply from the running Turn's next model request; there is no need to wait for it or stop it."
             if _route_applies_from(backend) == "next_request"
