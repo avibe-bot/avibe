@@ -1723,3 +1723,198 @@ describe('AgentRoutePicker direct assistant_trial catalog', () => {
     expect(fallbackView.container.textContent).not.toContain(rawId);
   });
 });
+
+describe('AgentRoutePicker stale unrouteable selected model', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    hubMode = 'direct';
+    hubUnread = false;
+    directTrialPayload = undefined;
+    catalogReasoning = {};
+    catalogMenus = {};
+    catalogLabels = {};
+    catalogFast = [];
+    catalogFastUnconfirmed = [];
+    catalogReads = 0;
+    deferReads = false;
+    pendingReads.length = 0;
+  });
+
+  const STALE_ROUTE: AgentRouteValue = {
+    agent_name: 'claude',
+    agent_id: 'agt-claude',
+    agent_backend: 'claude',
+    agent_variant: 'claude',
+    model: 'gemini-3.8-flash-high',
+    reasoning_effort: 'high',
+  };
+  const hubCatalog = (models: PickerAgentCatalog['catalog_models']): PickerAgentCatalog => ({
+    backend: 'claude',
+    mode: 'hub',
+    catalog_models: models,
+  });
+
+  it.each(['compact', 'columns'] as const)(
+    'keeps an already selected stale model visible to change in %s mode without silently replacing it',
+    async (presentation) => {
+      hubMode = 'hub';
+      directTrialPayload = hubCatalog([
+        { id: 'gemini-3.8-flash-high', display_name: 'Gemini 3.8 Flash High', reasoning_efforts: ['low', 'high'], routeable: false },
+        { id: 'gemini-3.8-flash-tiered', display_name: 'Gemini 3.8 Flash Tiered', reasoning_efforts: ['low', 'high'], routeable: true },
+      ]);
+      const onWrite = vi.fn();
+      const user = userEvent.setup();
+      render(<OptimisticOwner presentation={presentation} initial={STALE_ROUTE} onWrite={onWrite} />);
+
+      // Closed trigger keeps the stale model; nothing is silently replaced on load.
+      expect(screen.getByRole('button', { name: /gemini-3\.8-flash-high/ })).toBeTruthy();
+      expect(onWrite).not.toHaveBeenCalled();
+
+      await user.click(screen.getByRole('button', { name: /gemini-3\.8-flash-high/ }));
+      const modelHeading = await screen.findByText('chat.picker.model');
+      const modelScope = within(modelHeading.parentElement as HTMLElement);
+
+      // The already-selected stale choice stays shown as the active row, alongside only routeable options.
+      const staleRow = await modelScope.findByRole('button', { name: 'gemini-3.8-flash-high' });
+      const routeableRow = modelScope.getByRole('button', { name: /Gemini 3\.8 Flash Tiered/ });
+      expect(staleRow.className).toContain('text-cyan-ink');
+      expect(routeableRow.className).not.toContain('text-cyan-ink');
+      expect(staleRow.compareDocumentPosition(routeableRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+      // Clicking the stale row itself closes without mutating the route.
+      await user.click(staleRow);
+      expect(onWrite).not.toHaveBeenCalled();
+      expect(screen.queryByText('chat.picker.model')).toBeNull();
+      expect(screen.getByRole('button', { name: /gemini-3\.8-flash-high/ })).toBeTruthy();
+
+      // Reopen and switch to the routeable model; the stale model is no longer offered afterward.
+      await user.click(screen.getByRole('button', { name: /gemini-3\.8-flash-high/ }));
+      const reopenedScope = within((await screen.findByText('chat.picker.model')).parentElement as HTMLElement);
+      await user.click(await reopenedScope.findByRole('button', { name: /Gemini 3\.8 Flash Tiered/ }));
+      expect(onWrite).toHaveBeenCalledWith({ model: 'gemini-3.8-flash-tiered' });
+
+      await user.keyboard('{Escape}');
+      await user.click(screen.getByRole('button', { name: /Gemini 3\.8 Flash Tiered|gemini-3\.8-flash-tiered/ }));
+      const afterSwitchScope = within((await screen.findByText('chat.picker.model')).parentElement as HTMLElement);
+      expect(await afterSwitchScope.findByRole('button', { name: /Gemini 3\.8 Flash Tiered/ })).toBeTruthy();
+      expect(afterSwitchScope.queryByRole('button', { name: /gemini-3\.8-flash-high/ })).toBeNull();
+    },
+  );
+
+  it('keeps an already selected stale model visible even when no routeable models remain', async () => {
+    hubMode = 'hub';
+    directTrialPayload = hubCatalog([
+      { id: 'gemini-3.8-flash-high', display_name: 'Gemini 3.8 Flash High', reasoning_efforts: ['high'], routeable: false },
+    ]);
+    const onWrite = vi.fn();
+    const user = userEvent.setup();
+    render(<OptimisticOwner presentation="compact" initial={STALE_ROUTE} onWrite={onWrite} />);
+
+    await user.click(screen.getByRole('button', { name: /gemini-3\.8-flash-high/ }));
+    const modelScope = within((await screen.findByText('chat.picker.model')).parentElement as HTMLElement);
+    const staleRow = await modelScope.findByRole('button', { name: 'gemini-3.8-flash-high' });
+    expect(staleRow.className).toContain('text-cyan-ink');
+    expect(modelScope.queryByText('chat.picker.noModels')).toBeNull();
+
+    await user.click(staleRow);
+    expect(onWrite).not.toHaveBeenCalled();
+  });
+
+  it('keeps an agent-locked stale inherited model visible without mutating on click', async () => {
+    hubMode = 'hub';
+    directTrialPayload = hubCatalog([
+      { id: 'gemini-3.8-flash-high', display_name: 'Gemini 3.8 Flash High', reasoning_efforts: ['low'], routeable: false },
+      { id: 'gemini-3.8-flash-tiered', display_name: 'Gemini 3.8 Flash Tiered', reasoning_efforts: ['low'], routeable: true },
+    ]);
+    const staleAgent = agent({
+      id: 'agt-bot',
+      name: 'bot-agent',
+      display_name: 'Bot',
+      backend: 'claude',
+      model: 'gemini-3.8-flash-high',
+      reasoning_effort: null,
+    });
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          agentLocked
+          value={{
+            agent_name: 'bot-agent',
+            agent_id: 'agt-bot',
+            agent_backend: 'claude',
+            agent_variant: 'claude',
+            model: null,
+            reasoning_effort: null,
+          }}
+          agents={[staleAgent]}
+          onChange={onChange}
+        />
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /gemini-3\.8-flash-high/ }));
+    const modelScope = within((await screen.findByText('chat.picker.model')).parentElement as HTMLElement);
+    const staleRow = await modelScope.findByRole('button', { name: 'gemini-3.8-flash-high' });
+    expect(staleRow.className).toContain('text-cyan-ink');
+    await user.click(staleRow);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('does not auto-select a newly added model when Hub echoes it as unrouteable', async () => {
+    hubMode = 'hub';
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const supply = { backend: 'claude', mode: 'hub', menu_kind: 'fixed', cli_present: true, catalog_models: [] };
+    const addedUnrouteable = {
+      ...supply,
+      catalog_models: [{
+        id: 'gemini-3.8-flash-high',
+        display_name: null,
+        origin: 'provider',
+        models_dev_id: null,
+        context_window: null,
+        max_output_tokens: null,
+        input_modalities: ['text'],
+        output_modalities: ['text'],
+        supports_tools: true,
+        supports_reasoning: true,
+        reasoning_efforts: ['high'],
+        locked: false,
+        routeable: false,
+      }],
+    };
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(supply as never);
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+      builtin: [],
+      in_list: [],
+      providers: [{
+        id: 'gemini-3.8-flash-high',
+        display_name: null,
+        reasoning_efforts: [],
+        origin: 'provider',
+        suppliers: [{ source_id: 'src_a', source_name: 'Relay', model_id: 'gemini-3.8-flash-high' }],
+      }],
+    });
+    vi.spyOn(modelsApi, 'searchModelsDev').mockResolvedValue([]);
+    vi.spyOn(modelsApi, 'putAgentModels').mockResolvedValue(addedUnrouteable as never);
+
+    render(
+      <ToastContext.Provider value={{ showToast: vi.fn() }}>
+        <HubPicker role="owner" onChange={onChange} />
+      </ToastContext.Provider>,
+    );
+    await openMenu(user);
+    await user.click(await screen.findByRole('button', { name: 'chat.picker.addModel' }));
+
+    const dialog = within(await screen.findByRole('dialog', { name: 'settings.models.gateway.picker.title' }));
+    await user.click(await dialog.findByRole('checkbox', { name: /gemini-3\.8-flash-high/ }));
+    await user.click(dialog.getByRole('button', { name: 'settings.models.gateway.picker.confirm' }));
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    expect(onChange).not.toHaveBeenCalled();
+  });
+});

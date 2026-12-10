@@ -481,4 +481,77 @@ describe('NewAgentDialog', () => {
       reasoning_effort: selectOff ? 'none' : 'medium',
     })));
   });
+
+  it('refreshes Hub routeable options when opening the model picker and never auto-selects an unrouteable addition', async () => {
+    modelCatalog = {
+      models: ['gemini-3.8-flash-high', 'gemini-3.8-flash-tiered'],
+      reasoningOptions: {
+        'gemini-3.8-flash-high': [{ value: 'high', label: 'High' }],
+        'gemini-3.8-flash-tiered': [{ value: 'high', label: 'High' }],
+      },
+      effortMenus: {
+        'gemini-3.8-flash-high': { omitted: [], not_on: {} },
+        'gemini-3.8-flash-tiered': { omitted: [], not_on: {} },
+      },
+    };
+    apiRef.current = {
+      createVibeAgent: vi.fn(),
+      readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue({ backend: 'claude', mode: 'hub' }),
+    };
+    const supply = { backend: 'claude', mode: 'hub', menu_kind: 'fixed', cli_present: true, catalog_models: [] };
+    const savedUnrouteable = {
+      ...supply,
+      catalog_models: [{
+        id: 'gemini-3.8-flash-high',
+        display_name: null,
+        origin: 'manual',
+        models_dev_id: null,
+        context_window: null,
+        max_output_tokens: null,
+        input_modalities: ['text'],
+        output_modalities: ['text'],
+        supports_tools: true,
+        supports_reasoning: true,
+        reasoning_efforts: ['high'],
+        locked: false,
+        routeable: false,
+      }],
+    };
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(supply as never);
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({ builtin: [], providers: [], in_list: [] });
+    vi.spyOn(modelsApi, 'searchModelsDev').mockResolvedValue([]);
+    vi.spyOn(modelsApi, 'putAgentModels').mockResolvedValue(savedUnrouteable as never);
+
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <ToastContext.Provider value={{ showToast: vi.fn() }}>
+          <MemoryRouter>
+            <NewAgentDialog open onClose={vi.fn()} onCreated={vi.fn()} />
+          </MemoryRouter>
+        </ToastContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    // Before the combobox opens, Hub narrows routeable options to tiered only.
+    modelCatalog = {
+      models: ['gemini-3.8-flash-tiered'],
+      reasoningOptions: { 'gemini-3.8-flash-tiered': [{ value: 'high', label: 'High' }] },
+      effortMenus: { 'gemini-3.8-flash-tiered': { omitted: [], not_on: {} } },
+    };
+    fireEvent.click(screen.getByRole('combobox'));
+    expect(screen.queryByRole('option', { name: 'gemini-3.8-flash-high' })).toBeNull();
+    expect(screen.getByRole('option', { name: 'gemini-3.8-flash-tiered' })).toBeTruthy();
+
+    // Adding a model whose echoed Hub row is routeable=false does not select it.
+    fireEvent.click(await screen.findByText('chat.picker.addModel'));
+    const added = within(await screen.findByRole('dialog', { name: /^settings\.models\.gateway\.picker\.title/ }));
+    await waitFor(() => expect((added.getByLabelText('settings.models.gateway.picker.search') as HTMLInputElement).disabled).toBe(false));
+    fireEvent.change(added.getByLabelText('settings.models.gateway.picker.search'), { target: { value: 'gemini-3.8-flash-high' } });
+    fireEvent.click(await added.findByRole('button', { name: /settings\.models\.gateway\.picker\.customFromQuery/ }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /^settings\.models\.gateway\.picker\.title/ })).toBeNull());
+
+    expect(screen.getByRole('combobox').textContent).not.toContain('gemini-3.8-flash-high');
+  });
 });
