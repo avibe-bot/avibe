@@ -1614,17 +1614,19 @@ scenarios:
       covers: the page side, offering exactly the ways an answer names, email alone before any read, and the last ones kept when an answer names none
       test: "ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-185 not read"
   - id: AUTH-SETUP-186
-    name: A personal or shared organization instance owner pairs a fake health device with route-scoped credentials and local-only reads
+    name: A represented instance owner can erase retained Health; only a personal instance can read or sync it
     status: covered
     kind: authorization
     layer: scenario
     backend: mobile
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_mobile_health_fake_device_connect_read_and_revoke_closed_loop
     reason: >-
-      Instance-side checks cover the represented caller, retained Health metrics and
-      erasure for personal and organization installations, including email-only and
-      subject-based predecessor records. Native link and consent presentation are
-      covered by the App tests; instance consent and retry by test_device_health_consent.py.
+      Instance-side checks cover the represented caller and retained data erasure
+      for both instance kinds, including email-only and subject-based predecessor
+      records. Personal Health metrics survive adoption; an organization link
+      publishes no Health grant and cannot read or sync. Native link and consent
+      presentation are covered by the App tests; instance consent and retry by
+      test_device_health_consent.py.
   - id: AUTH-SETUP-914
     name: The initiating owner browser completes a personal installation claim without disclosing the pairing key
     status: covered

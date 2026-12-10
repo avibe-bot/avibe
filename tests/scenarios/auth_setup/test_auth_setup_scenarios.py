@@ -447,7 +447,7 @@ def _auth_released_enrollment(instance_kind, stable_owner, tagged_device_seed, p
 def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
     monkeypatch, instance_kind, stable_owner, _auth_released_enrollment,
 ):
-    """AUTH-SETUP-186: the represented owner adopts, reads and erases the released enrollment."""
+    """AUTH-SETUP-186: the represented owner can erase retained Health; only personal can read it."""
     from core.caller_context import caller_env_for_platform_payload
     from core.handlers import devices
     from core.mobile_health_contract import MobileError
@@ -518,31 +518,41 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
     assert adopted['device_id'] == did
     manifest = devices.report_manifest(token, dict(contract=1, app_version='1', os_version='1', timezone='UTC',
                                       capabilities={'health':'available'}), open_source=open_paired_source)
-    assert manifest['grant_id'] and days() == before
+    assert bool(manifest.get('grant_id')) is (instance_kind == 'personal')
+    assert days() == before
     projection['access']['owner']['email'] = 'changed@example.test'
     with invocation_authority(cli._cli_invocation_authority()):
         ctx = devices.invocation()
         assert ctx.authority.is_remote and ctx.authority.subject == subject and ctx.session_id == session_id
-        assert devices.health_status(ctx)['read_allowed']
-        metrics = devices.health_read(ctx, ['steps', 'sleep', 'heart_rate', 'resting_heart_rate', 'hrv'],
-                                      start='2026-11-18', end='2026-11-18')['metrics']
-        assert metrics['steps']['items'][0]['value'] == {'count': 987654321}
-        assert metrics['sleep']['items'][0]['value']['in_bed_minutes'] is None
-        assert metrics['heart_rate']['items'][0]['value'] == {'min_bpm': 50, 'average_bpm': 72.5, 'max_bpm': 140}
-        assert metrics['resting_heart_rate']['items'][0]['value'] == {'bpm': 55}
-        assert metrics['hrv']['items'][0]['value'] == {'sdnn_ms': 42.5} and not metrics['hrv']['confirmation_required']
+        if instance_kind == 'organization':
+            for operation, args in [(devices.health_status, ()), (devices.health_read, (['steps'],))]:
+                with pytest.raises(MobileError) as refused:
+                    operation(ctx, *args)
+                assert (refused.value.status, refused.value.code) == (409, 'health_unavailable_on_organization')
+            assert days() == before
+        else:
+            assert devices.health_status(ctx)['read_allowed']
+            metrics = devices.health_read(ctx, ['steps', 'sleep', 'heart_rate', 'resting_heart_rate', 'hrv'],
+                                          start='2026-11-18', end='2026-11-18')['metrics']
+            assert metrics['steps']['items'][0]['value'] == {'count': 987654321}
+            assert metrics['sleep']['items'][0]['value']['in_bed_minutes'] is None
+            assert metrics['heart_rate']['items'][0]['value'] == {'min_bpm': 50, 'average_bpm': 72.5, 'max_bpm': 140}
+            assert metrics['resting_heart_rate']['items'][0]['value'] == {'bpm': 55}
+            assert metrics['hrv']['items'][0]['value'] == {'sdnn_ms': 42.5} and not metrics['hrv']['confirmation_required']
         assert devices.erase_health(ctx) == {'purged': True}
     from tests.test_mobile_health import upload_payload
     stale_upload = dict(upload_payload(seq=22, day='2026-11-18', names=['steps']),
-                        grant_id=manifest['grant_id'], stream='recent')
+                        grant_id=manifest.get('grant_id', '0' * 32), stream='recent')
     with pytest.raises(MobileError) as retired:
         devices.upload_health_days(token, stale_upload, open_source=open_paired_source)
-    assert (retired.value.status, retired.value.code) == (409, 'grant_retired')
+    assert (retired.value.status, retired.value.code) == (
+        409, 'grant_retired' if instance_kind == 'personal' else 'health_unavailable_on_organization')
     assert days() == [] and b'987654321' not in store.path.read_bytes()
     with store.transaction(read_only=True) as db:
         assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
         audits = [dict(row) for row in db.execute('SELECT * FROM accesses')]
-    assert any(r['operation'] == 'health.read' and r['caller'] == '伙伴' and r['session_id'] == session_id for r in audits)
+    assert any(r['operation'] == 'health.read' and r['caller'] == '伙伴' and r['session_id'] == session_id
+               for r in audits) is (instance_kind == 'personal')
     assert '987654321' not in json.dumps(audits)
 
 
