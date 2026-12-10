@@ -10,7 +10,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
 
 import en from '../../i18n/en.json';
-import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { WorkbenchMessage } from '../../context/ApiContext';
 import {
   InstanceAuthorizationContext,
   type InstanceAuthorizationValue,
@@ -63,13 +63,6 @@ const render = (ui: ReactElement, instanceKind: InstanceKind | null) =>
     </I18nextProvider>,
   );
 
-const session = {
-  id: 'ses_01J8XK5M8T',
-  scope_id: 'scope-1',
-  status: 'active',
-  metadata: {},
-} as unknown as WorkbenchSession;
-
 const humanMessage = (over: Partial<WorkbenchMessage> = {}): WorkbenchMessage =>
   ({
     id: 'msg_human',
@@ -87,7 +80,7 @@ const humanMessage = (over: Partial<WorkbenchMessage> = {}): WorkbenchMessage =>
   }) as unknown as WorkbenchMessage;
 
 const row = (message: WorkbenchMessage, instanceKind: InstanceKind | null) =>
-  render(<MessageRow message={message} session={session} messageFontSize={13} />, instanceKind);
+  render(<MessageRow message={message} messageFontSize={13} />, instanceKind);
 
 // The same row as a real reader sees it: the reader's principal comes from the
 // session payload through the production provider, not from a hand-built value.
@@ -97,7 +90,7 @@ const rowAs = (message: WorkbenchMessage, reader: SessionInfo) =>
       <ToastProvider>
         <MemoryRouter>
           <InstanceAuthorizationProvider session={reader}>
-            <MessageRow message={message} session={session} messageFontSize={13} />
+            <MessageRow message={message} messageFontSize={13} />
           </InstanceAuthorizationProvider>
         </MemoryRouter>
       </ToastProvider>

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect } from 'react';
+import { createContext, use, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { InboxSession } from './ApiContext';
 import type { UnreadByCategory } from '../lib/notificationPreferences';
@@ -61,7 +61,226 @@ export interface InboxState {
  *  (the Unread tab, which shows nothing else). */
 export type InboxLoadMoreGoal = 'any' | 'unread';
 
+/** Write / lifecycle callbacks for the Inbox — stable references that do not
+ *  change on unread or feed updates. Provided directly via
+ *  `WorkbenchInboxActionsContext` so Render 1 and mount effects receive real
+ *  callbacks immediately. */
+export interface WorkbenchInboxActions {
+  refresh: () => Promise<void>;
+  loadMore: (goal?: InboxLoadMoreGoal) => Promise<void>;
+  markRead: (sessionId: string, untilMessageId?: string) => Promise<boolean>;
+  activateFeed: () => () => void;
+}
+
 export const WorkbenchInboxContext = createContext<InboxState | undefined>(undefined);
+export const WorkbenchInboxActionsContext = createContext<WorkbenchInboxActions | undefined>(undefined);
+
+export interface WorkbenchInboxTrackedStore {
+  getSnapshot: () => InboxState;
+  subscribe: (listener: () => void) => () => void;
+  update: (next: InboxState) => void;
+}
+
+const INITIAL_INBOX_STATE: InboxState = {
+  inboxSessions: [],
+  unreadBySession: {},
+  unreadLoaded: false,
+  totalUnread: 0,
+  unreadSessions: 0,
+  unreadByCategory: { bot: 0, session: 0 },
+  badgeTotal: 0,
+  nextCursor: null,
+  feedStatus: 'pending',
+  loading: false,
+  loadingMore: false,
+  refresh: async () => undefined,
+  loadMore: async () => undefined,
+  markRead: async () => false,
+  activateFeed: () => () => undefined,
+};
+
+export function createWorkbenchInboxTrackedStore(
+  initial?: Partial<InboxState>,
+): WorkbenchInboxTrackedStore {
+  let current: InboxState = initial ? { ...INITIAL_INBOX_STATE, ...initial } : INITIAL_INBOX_STATE;
+  const listeners = new Set<() => void>();
+
+  return {
+    getSnapshot: () => current,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    update: (next) => {
+      if (Object.is(current, next)) return;
+      current = next;
+      for (const listener of Array.from(listeners)) {
+        listener();
+      }
+    },
+  };
+}
+
+export const WorkbenchInboxStoreContext = createContext<WorkbenchInboxTrackedStore | null>(null);
+
+const ACTION_KEYS = new Set<PropertyKey>(['refresh', 'loadMore', 'markRead', 'activateFeed']);
+
+interface TrackedInboxRenderPass {
+  proxy: InboxState;
+  finish: () => { snapshot: InboxState; accessed: ReadonlySet<PropertyKey> };
+}
+
+function createTrackedInboxRenderPass(
+  store: WorkbenchInboxTrackedStore,
+  actions: WorkbenchInboxActions | undefined,
+): TrackedInboxRenderPass {
+  const snapshot = store.getSnapshot();
+  const accessed = new Set<PropertyKey>();
+  let recording = true;
+
+  const proxy = new Proxy(snapshot, {
+    get(_target, prop, receiver) {
+      // Action callbacks come straight from WorkbenchInboxActionsContext so
+      // Render 1 and child mount effects immediately see the real handlers
+      // rather than initial placeholder stubs.
+      if (actions && ACTION_KEYS.has(prop)) {
+        return Reflect.get(actions, prop, receiver);
+      }
+      if (recording) {
+        accessed.add(prop);
+        return Reflect.get(snapshot, prop, receiver);
+      }
+      // Post-commit reads (event handlers, effects, test probes) always read
+      // the live snapshot without mutating the render subscription set.
+      return Reflect.get(store.getSnapshot(), prop, receiver);
+    },
+    has(_target, prop) {
+      return Reflect.has(recording ? snapshot : store.getSnapshot(), prop);
+    },
+    ownKeys() {
+      return Reflect.ownKeys(recording ? snapshot : store.getSnapshot());
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      return Reflect.getOwnPropertyDescriptor(recording ? snapshot : store.getSnapshot(), prop);
+    },
+  });
+
+  return {
+    proxy,
+    finish: () => {
+      recording = false;
+      return { snapshot, accessed };
+    },
+  };
+}
+
+interface TrackedInboxReader {
+  store: WorkbenchInboxTrackedStore;
+  subscribe: (onStoreChange: () => void) => () => void;
+  getVersion: () => number;
+  commitRender: (pass: TrackedInboxRenderPass) => void;
+}
+
+const NOOP_SUBSCRIBE = () => () => undefined;
+const ZERO_VERSION = () => 0;
+
+function hasTrackedInboxDiff(
+  fromSnapshot: InboxState,
+  toSnapshot: InboxState,
+  keys: ReadonlySet<PropertyKey>,
+): boolean {
+  if (Object.is(fromSnapshot, toSnapshot)) return false;
+  for (const key of keys) {
+    if (!Object.is(Reflect.get(fromSnapshot, key), Reflect.get(toSnapshot, key))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createTrackedInboxReader(store: WorkbenchInboxTrackedStore): TrackedInboxReader {
+  let committedSnapshot = store.getSnapshot();
+  let committedKeys: ReadonlySet<PropertyKey> = new Set();
+  let lastChecked = committedSnapshot;
+  let version = 0;
+  let notifyStoreChange: (() => void) | null = null;
+
+  const getVersion = (): number => {
+    const latest = store.getSnapshot();
+    if (!Object.is(lastChecked, latest)) {
+      lastChecked = latest;
+      if (hasTrackedInboxDiff(committedSnapshot, latest, committedKeys)) {
+        version += 1;
+      }
+    }
+    return version;
+  };
+
+  const subscribe = (onStoreChange: () => void): (() => void) => {
+    notifyStoreChange = onStoreChange;
+    const unsubscribe = store.subscribe(() => {
+      const before = version;
+      if (getVersion() !== before) {
+        onStoreChange();
+      }
+    });
+    return () => {
+      if (notifyStoreChange === onStoreChange) notifyStoreChange = null;
+      unsubscribe();
+    };
+  };
+
+  const commitRender = (pass: TrackedInboxRenderPass): void => {
+    const { snapshot, accessed } = pass.finish();
+    committedSnapshot = snapshot;
+    committedKeys = accessed;
+    const latest = store.getSnapshot();
+    lastChecked = latest;
+    if (hasTrackedInboxDiff(snapshot, latest, accessed)) {
+      version += 1;
+      notifyStoreChange?.();
+    }
+  };
+
+  return { store, subscribe, getVersion, commitRender };
+}
+
+function useTrackedInboxStore(
+  store: WorkbenchInboxTrackedStore | null,
+  actions: WorkbenchInboxActions | undefined,
+): InboxState | null {
+  const [reader, setReader] = useState<TrackedInboxReader | null>(() =>
+    store ? createTrackedInboxReader(store) : null,
+  );
+  const activeReader =
+    store === null
+      ? null
+      : reader && reader.store === store
+        ? reader
+        : createTrackedInboxReader(store);
+  if (activeReader !== reader) {
+    setReader(activeReader);
+  }
+  useSyncExternalStore(
+    activeReader ? activeReader.subscribe : NOOP_SUBSCRIBE,
+    activeReader ? activeReader.getVersion : ZERO_VERSION,
+    activeReader ? activeReader.getVersion : ZERO_VERSION,
+  );
+
+  // Per-render tracking pass pinned to this render's snapshot: aborted React 19
+  // concurrent renders cannot pollute subscriptions, and conditional keys that
+  // stop being read are pruned on commit.
+  const renderPass = store ? createTrackedInboxRenderPass(store, actions) : null;
+
+  useLayoutEffect(() => {
+    if (!activeReader || !renderPass) return;
+    activeReader.commitRender(renderPass);
+  });
+
+  return renderPass ? renderPass.proxy : null;
+}
 
 /** Read the shared Inbox state.
  *
@@ -69,17 +288,25 @@ export const WorkbenchInboxContext = createContext<InboxState | undefined>(undef
  *  a session's own dot) and never renders ``inboxSessions``. That is what keeps
  *  the 30-row page off routes that show no feed; declaring what you read, rather
  *  than which route you are on, is what keeps the rule true for a route added
- *  later. */
+ *  later.
+ *
+ *  Inside `<WorkbenchInboxProvider>`, property reads are tracked so consumers
+ *  such as `AppShell` (`{ totalUnread }`) do not re-render on unrelated
+ *  `inboxSessions` or per-session unread churn. */
 export const useWorkbenchInbox = (options?: { feed?: boolean }): InboxState => {
-  const ctx = useContext(WorkbenchInboxContext);
+  const store = useContext(WorkbenchInboxStoreContext);
+  const actions = useContext(WorkbenchInboxActionsContext);
+  const tracked = useTrackedInboxStore(store, actions);
+  const fallback = tracked ? undefined : use(WorkbenchInboxContext);
   const feed = options?.feed ?? true;
-  const activateFeed = ctx?.activateFeed;
+  const activateFeed = actions?.activateFeed ?? fallback?.activateFeed;
   useEffect(() => {
     if (!feed || !activateFeed) return;
     return activateFeed();
   }, [activateFeed, feed]);
-  if (ctx === undefined) {
+  if (tracked) return tracked;
+  if (fallback === undefined) {
     throw new Error('useWorkbenchInbox must be used inside <WorkbenchInboxProvider>');
   }
-  return ctx;
+  return fallback;
 };

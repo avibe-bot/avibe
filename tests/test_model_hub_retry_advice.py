@@ -549,8 +549,9 @@ async def test_local_registration_failure_keeps_its_identity_with_http_receipt(p
     async with _engine(respond) as (client, requests):
         outcome, body = await _invoke(client, protocol, False)
 
-    assert outcome.kind is RawOutcomeKind.NETWORK_ERROR
-    assert outcome.error_code == "engine_down"
+    assert outcome.kind is RawOutcomeKind.HTTP_ERROR
+    assert outcome.local_model_unregistered
+    assert outcome.error_code is None  # No upstream supplied a code.
     assert outcome.http_status == 400
     assert outcome.retry_after == "60"
     assert outcome.response_received_at is not None

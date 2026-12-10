@@ -21,7 +21,7 @@ const titlesHold = async (page: Page, lang: 'en' | 'zh') => {
   await expect(page.locator('[data-quota-window="seven_day_cowork"] .model-hub-quota-row-title strong')).toHaveText(SPAN[lang]);
   for (const title of await page.locator('.model-hub-quota-row-title').all()) await expect(title).not.toContainText(/_/);
   const stress = page.locator('[data-quota-window="x"] .model-hub-quota-row-title strong');
-  const name = 'Unrecognised Upstream Limit Name Unrecognised Upstream Limit Name';
+  const name = 'Unrecognised Upstream Limit Name '.repeat(3).trim();
   await expect(stress).toHaveAttribute('title', name);
   await expect(page.locator('[data-quota-window="x"] [role="meter"]')).toHaveAccessibleName(new RegExp(`^${name}`));
   expect(await stress.evaluate((el) => el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis')).toBe(true);

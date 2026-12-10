@@ -1976,7 +1976,7 @@ class MessageHandler(BaseHandler):
         hub_agent = None
         if backend in MODEL_HUB_BACKENDS and callable(read_sources):
             try:
-                hub_agent = await read_sources(backend)
+                hub_agent = await read_sources(backend, for_picker=False)
             except Exception:
                 logger.debug("Model Hub menu unavailable for %s", backend, exc_info=True)
 

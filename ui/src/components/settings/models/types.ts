@@ -588,6 +588,7 @@ export type ResolutionReason =
   // Non-self-healing causes mirror the source-state detail vocabulary.
   | 'credential_expired'
   | 'request_refused'
+  | 'model_unavailable'
   | 'credential_revoked'
   | 'balance_exhausted'
   | 'account_banned'

@@ -44,7 +44,7 @@
 // a message can change element without leaving the transcript: a Harness row
 // that an older page turns into a group member is re-mounted inside the group,
 // or folded into its collapsed head. ``resolveScrollAnchor`` follows it there.
-import { placeIn, shiftOf } from './layoutBox';
+import { hasActiveMotion, placeIn, shiftOf } from './layoutBox';
 
 export type ScrollAnchor = {
   el: HTMLElement;
@@ -85,12 +85,44 @@ export const pickScrollAnchor = (
   // so it can never restore anything.
   const firstRow = children.findIndex(isTranscriptRow);
   if (firstRow < 0) return null;
+  // Departing ghost clones (lib/transcriptMotion `ghostOf`) are `inert` and
+  // `position: absolute` appended to the tail — exclude them from the flow range
+  // so binary search only probes normal vertical-flow children.
+  let end = children.length - 1;
+  while (end >= firstRow && children[end].hasAttribute('inert')) end -= 1;
+  if (end < firstRow) return null;
+
+  // Binary search for the first child whose bottom extends past `viewport.top`
+  // (~O(log N) rect reads instead of O(N) on long transcripts). If a probed
+  // element is animating (its drawn rect can deviate from flow order), fall
+  // back to a linear scan from `lo` so exact semantics are preserved.
+  let lo = firstRow;
+  let hi = end;
+  let cachedIndex = -1;
+  let cachedRect: DOMRect | null = null;
+  if (hi - lo > 6) {
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const el = children[mid];
+      if (el.hasAttribute('inert') || isAnimating(el)) break;
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom <= viewport.top) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+        cachedIndex = mid;
+        cachedRect = rect;
+      }
+    }
+  }
+
   let straddling: { el: HTMLElement; rect: DOMRect } | null = null;
-  for (let i = firstRow; i < children.length; i += 1) {
+  for (let i = lo; i <= end; i += 1) {
     const el = children[i];
-    const rect = el.getBoundingClientRect();
+    if (el.hasAttribute('inert') || isAnimating(el)) continue;
+    const rect = i === cachedIndex && cachedRect ? cachedRect : el.getBoundingClientRect();
     // Entirely above the viewport top — scrolled past, not what the reader sees.
-    if (rect.bottom <= viewport.top || isAnimating(el)) continue;
+    if (rect.bottom <= viewport.top) continue;
     if (rect.top < viewport.top) {
       straddling ??= { el, rect };
       continue;
@@ -127,6 +159,9 @@ export const anchorForTouched = (
  *  it is drawn, from `contentTop`. */
 export const topInContent = (el: Element, contentTop: number, content?: Element, rect?: DOMRect): number => {
   if (!content || !content.contains(el)) return (rect ?? el.getBoundingClientRect()).top - contentTop;
+  if (!hasActiveMotion(content)) {
+    return (rect ?? el.getBoundingClientRect()).top - contentTop - shiftOf(itemIn(content, el));
+  }
   return placeIn(content, el, itemIn(content, el));
 };
 
@@ -147,7 +182,7 @@ function anchorAt(el: HTMLElement, rect: DOMRect, contentTop: number, content?: 
   const row = el.dataset.messageId !== undefined ? el : el.querySelector<HTMLElement>('[data-message-id]');
   if (row?.dataset.messageId) {
     anchor.rowId = row.dataset.messageId;
-    anchor.rowTop = topInContent(row, contentTop, content);
+    anchor.rowTop = row === el ? anchor.top : topInContent(row, contentTop, content);
   } else if (el.dataset.harnessMembers) {
     // A group head stands for its members; should the group dissolve, its
     // first message's row takes the head's place.

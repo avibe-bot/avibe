@@ -292,6 +292,7 @@ MACHINE_ERROR_FAMILY_FIXTURES = {
         "validation_error",
         "context_length_exceeded",
         "model_not_found",
+        "unknown_model",
         "not_found_error",
     ),
     "server": (

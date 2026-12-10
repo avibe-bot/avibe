@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import { createRef } from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
@@ -9,13 +10,14 @@ import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContex
 import { BotsContext, type BotsState } from '../../context/BotsContext';
 import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
 import { ToastContext } from '../../context/ToastContext';
+import { WindowManagerProvider } from '../../context/WindowManagerProvider';
 import { WorkbenchInboxContext, type InboxState } from '../../context/WorkbenchInboxContext';
 import { DENIED_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { isMidTurnReplyMessage } from '../../lib/chatMessageTypes';
 import type { Bot } from '../../lib/bots';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
-import { ChatHeaderBar, MessageRow } from './ChatPage';
+import { ChatHeaderBar, Transcript } from './ChatPage';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -154,7 +156,9 @@ function wrap(ui: React.ReactNode, bot = makeBot()) {
         <ToastContext.Provider value={{ showToast: vi.fn() }}>
           <InstanceAuthorizationContext.Provider value={authValue}>
             <WorkbenchInboxContext.Provider value={inboxValue}>
-              <BotsContext.Provider value={botsState}>{ui}</BotsContext.Provider>
+              <WindowManagerProvider>
+                <BotsContext.Provider value={botsState}>{ui}</BotsContext.Provider>
+              </WindowManagerProvider>
             </WorkbenchInboxContext.Provider>
           </InstanceAuthorizationContext.Provider>
         </ToastContext.Provider>
@@ -165,10 +169,18 @@ function wrap(ui: React.ReactNode, bot = makeBot()) {
 
 beforeEach(async () => {
   await i18n.changeLanguage('en');
+  if (typeof globalThis.ResizeObserver === 'undefined') {
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+  }
 });
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -218,11 +230,31 @@ describe('temporary mid-Turn reply marker above Bot bubbles', () => {
       metadata: { author_backend: 'vibey', output_id: 'terminal' },
     });
 
+    const followingTailRef = createRef<boolean>() as React.MutableRefObject<boolean>;
+    followingTailRef.current = true;
     const { container } = wrap(
-      <>
-        <MessageRow message={midTurn} session={botSession} />
-        <MessageRow message={ordinaryFinal} session={botSession} />
-      </>,
+      <Transcript
+        messages={[midTurn, ordinaryFinal]}
+        session={botSession}
+        agentDisplayName={null}
+        working={false}
+        hasOlder={false}
+        loadingOlder={false}
+        onLoadOlder={async () => true}
+        needsLatestReload={false}
+        onReloadLatest={async () => true}
+        jumpTarget={null}
+        onJumpHandled={() => {}}
+        highlightedId={null}
+        messageFontSize={14}
+        onQuickReply={() => {}}
+        provisionRequestsByMessage={new Map()}
+        onVaultRequestResolved={() => {}}
+        onQuoteSelection={() => {}}
+        onAskInNewSession={() => {}}
+        readOnly={false}
+        followingTailRef={followingTailRef}
+      />,
     );
 
     const midRow = container.querySelector('[data-message-id="msg_mid"]')!;

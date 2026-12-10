@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect } from 'react';
+import { createContext, use, useContext, useEffect } from 'react';
 
 import type { ProjectDefaultAgent, WorkbenchProject, WorkbenchSession, WorkbenchSessionCreate } from './ApiContext';
 
@@ -113,6 +113,7 @@ export interface WorkbenchProjectsTree extends WorkbenchProjectsActions {
 }
 
 export const WorkbenchProjectsContext = createContext<WorkbenchProjectsTree | null>(null);
+export const WorkbenchProjectsActionsContext = createContext<WorkbenchProjectsActions | null>(null);
 
 /** Read the shared projects/sessions tree.
  *
@@ -140,7 +141,9 @@ export function useWorkbenchProjectsTree(options?: { active?: boolean }): Workbe
  *  not. The writes themselves are unconditional — they patch whatever is
  *  cached — so a document that only mutates issues no bootstrap at all. */
 export function useWorkbenchProjectsActions(): WorkbenchProjectsActions {
-  const ctx = useContext(WorkbenchProjectsContext);
-  if (!ctx) throw new Error('useWorkbenchProjectsActions must be used within a WorkbenchProjectsProvider');
-  return ctx;
+  const actions = useContext(WorkbenchProjectsActionsContext);
+  if (actions) return actions;
+  const fallback = use(WorkbenchProjectsContext);
+  if (!fallback) throw new Error('useWorkbenchProjectsActions must be used within a WorkbenchProjectsProvider');
+  return fallback;
 }

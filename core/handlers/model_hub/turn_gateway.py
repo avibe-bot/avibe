@@ -44,6 +44,7 @@ from .provenance import (
     REQUEST_NONFALLBACK_TURN_OUTCOME,
     TurnOutcomeProjectionInput,
     TurnCorrelationRegistry,
+    produce_turn_outcome,
     project_turn_outcome_copy,
     render_turn_outcome_copy,
 )
@@ -932,7 +933,8 @@ class ModelHubTurnGateway:
         if self._authorized_token(request, backend) is None:
             return self._error_response(status=401, code="authentication_error")
         try:
-            models = self.service.backend_catalog_models(backend)
+            registered = await self.service.picker_registrations()
+            models = await asyncio.to_thread(self.service.backend_catalog_models, backend, registered=registered)
         except ModelHubError as exc:
             return self._error_response(status=exc.status, code=exc.code)
         rows = [
@@ -1437,6 +1439,9 @@ class ModelHubTurnGateway:
             turn_outcome = exc.turn_outcome
             if turn_outcome is None and exc.code == "engine_down":
                 turn_outcome = ENGINE_DOWN_TURN_OUTCOME
+            elif turn_outcome is None and exc.code == "model_unavailable":
+                # A typed refusal with no attempt identity: never borrow the launch Source.
+                turn_outcome = produce_turn_outcome("turn.model_unavailable", unavailable_model=resolution_model)
             if turn_outcome is not None and turn_outcome.discriminator == "engine_down":
                 turn_outcome = replace(turn_outcome, local_error_detail=exc.local_error_detail)
                 terminalizer.engine_down(local_error_detail=exc.local_error_detail)

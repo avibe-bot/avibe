@@ -47,7 +47,11 @@ import { recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHa
 import i18next from 'i18next';
 
 import { openLinkInNewContext } from './pwaNavigation';
-import { getVaultSandboxAppearance, type VaultSandboxAppearance } from './vaultSandboxAppearance';
+import {
+  getVaultSandboxAppearance,
+  registerVaultSandboxAppearanceSink,
+  type VaultSandboxAppearance,
+} from './vaultSandboxAppearance';
 import { getVaultSandboxPolicy, refreshVaultSandboxPolicy, type VaultSessionPolicy } from './vaultSandboxPolicy';
 import { buildVaultConfirmSurface, type VaultConfirmSurface } from './vaultConfirmSurface';
 import {
@@ -541,6 +545,7 @@ export class VaultSandboxClient {
   private surfaceRefreshTimer: number | null = null;
   private destroyed = false;
   private cancelReady: (() => void) | null = null;
+  private unregisterAppearanceSink: (() => void) | null = null;
 
   private constructor(iframe: HTMLIFrameElement) {
     this.iframe = iframe;
@@ -586,6 +591,9 @@ export class VaultSandboxClient {
       await client.handshake();
       if (generation !== clientGeneration) throw new VaultSandboxError('sandbox_reset', 'Sandbox client was reset during creation', true);
       activeClient = client;
+      client.unregisterAppearanceSink = registerVaultSandboxAppearanceSink((appearance) => {
+        if (activeClient === client) client.setAppearance(appearance);
+      });
       return client;
     } catch (error) {
       client.destroy();
@@ -1112,6 +1120,8 @@ export class VaultSandboxClient {
     if (this.destroyed) return;
     this.destroyed = true;
     clients.delete(this);
+    this.unregisterAppearanceSink?.();
+    this.unregisterAppearanceSink = null;
     this.cancelReady?.();
     window.removeEventListener('message', this.handleMessage);
     for (const [, pending] of this.pending) {

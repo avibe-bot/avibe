@@ -62,7 +62,7 @@ for (const [name, pressMs] of [['A click', 40], ['A slow click', HOLD_MS - 100]]
       };
     })).toEqual({ mouseup: true, click: true, collapsed: true, inEditor: true, caretShown: true });
     // Nothing was recorded or noted.
-    await expect(page.getByText(en.voice.composer.releaseToSend, { exact: true })).toHaveCount(0);
+    await expect(page.locator('[data-voice-hint]')).toHaveCount(0);
     await expect(page.getByRole('status').filter({ hasText: en.voice.composer.tooShort })).toHaveCount(0);
   });
 }

@@ -24,7 +24,7 @@ vi.hoisted(() => {
 });
 
 import en from '../../i18n/en.json';
-import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { WorkbenchMessage } from '../../context/ApiContext';
 import { ToastProvider } from '../../context/ToastProvider';
 import { FileViewerContext } from '../ui/file-viewer-context';
 import { ImageViewerContext } from '../ui/image-viewer-context';
@@ -55,22 +55,6 @@ const render = (ui: ReactElement) =>
     </I18nextProvider>,
   );
 
-const session = (): WorkbenchSession =>
-  ({
-    id: 'ses_01J8XK5M8T',
-    scope_id: 'scope-1',
-    project_id: 'proj-1',
-    title: 'Model Hub',
-    agent_id: 'agt-1',
-    agent_name: 'claude',
-    agent_backend: 'claude_code',
-    status: 'active',
-    agent_status: 'idle',
-    created_at: '2026-07-27T04:00:00Z',
-    updated_at: '2026-07-27T04:00:00Z',
-    metadata: {},
-  }) as WorkbenchSession;
-
 // Exactly what ``core/handlers/message_handler`` records for a screenshot and a
 // log pasted into an IM channel: a media token and a mimetype, no URL.
 const IM_CONTENT = {
@@ -98,7 +82,7 @@ describe('attachment identity survives delivery', () => {
       <QueueRow item={message('queued')} onRemove={() => undefined} onRecall={() => undefined} />,
     );
     const delivered = render(
-      <MessageRow message={message('message')} session={session()} messageFontSize={13} />,
+      <MessageRow message={message('message')} sessionAgentName="claude" sessionAgentBackend="claude_code" messageFontSize={13} />,
     );
 
     // The same media object, named the same way on both sides. Before this
@@ -152,7 +136,8 @@ describe('attachment identity survives delivery', () => {
             } as WorkbenchMessage['content'],
           } as WorkbenchMessage
         }
-        session={session()}
+        sessionAgentName="claude"
+        sessionAgentBackend="claude_code"
         messageFontSize={13}
       />,
     );
@@ -174,7 +159,8 @@ describe('attachment identity survives delivery', () => {
     const delivered = render(
       <MessageRow
         message={{ ...message('message'), content: remote } as WorkbenchMessage}
-        session={session()}
+        sessionAgentName="claude"
+        sessionAgentBackend="claude_code"
         messageFontSize={13}
       />,
     );

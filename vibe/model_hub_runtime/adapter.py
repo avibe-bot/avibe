@@ -2448,6 +2448,19 @@ class CLIProxyEngineAdapter:
             )
         return projected
 
+    async def registered_source_models(self) -> dict[str, frozenset[str]] | None:
+        # Snapshot before sending the worker and fence the event-loop handoff:
+        # a reload can keep the same process and port but replace the binding.
+        bindings = self.supervisor.registry_bindings()
+        if bindings is None:
+            return None
+        timeout = _ENGINE_MODEL_LISTING_TIMEOUT_SECONDS
+        try:
+            listing = await asyncio.wait_for(asyncio.to_thread(bindings.read, timeout), timeout)
+        except (EngineClientError, OSError, asyncio.TimeoutError):
+            return None
+        return listing if self.supervisor.registry_bindings() is bindings else None
+
     @engine_operation
     async def gateway_token(self) -> str:
         connection = await self._engine_call(self.supervisor.ensure_running)
