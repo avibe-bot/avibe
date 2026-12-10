@@ -50,6 +50,7 @@ def test_oauth_inventory_matches_installed_wheel():
 async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, frontend, upstream, model, authorities):
     seen = []
     controls = []
+    stages = []
     key = f'synthetic-ordinary-{provider}'
     if provider == 'claude':
         key = f'sk-ant-oat-{key}'
@@ -58,7 +59,9 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
     upstream_model = model
 
     async def peer(request):
+        stages.append('headers')
         raw = await request.read()
+        stages.append('read')
         if request.headers.get('Content-Encoding', '').lower() == 'gzip' and raw.startswith(b'\x1f\x8b'):
             raw = gzip.decompress(raw)
         body = json.loads(raw) if raw else {}
@@ -112,9 +115,19 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
             source = _source(source_id, 'Synthetic subscription', vendor=vendor, protocol=frontend, model_id=model)
             source.kind = 'subscription'
             source.billing = 'monthly'
-            source.credential_ref = adapter.state_store.stage_oauth_credential(source_id, vendor, auth_name, credentials)
-            await adapter.activate_oauth_credential(source.credential_ref)
-            turns = await _exercise(tmp_path, adapter, source, frontend, seen)
+            if provider in {'claude', 'codex'}:
+                source.credential_ref = adapter.state_store.stage_oauth_credential(source_id, vendor, auth_name, credentials)
+                await adapter.activate_oauth_credential(source.credential_ref)
+            else:
+                # Resume the persisted Hub OAuth ownership, whose browser/device grant is populated by CPA.
+                source.credential_ref = adapter.state_store.bind_oauth_credential(source_id, vendor, auth_name)
+                bound = adapter.state_store.credential_metadata(source.credential_ref)
+                adapter.state_store.write_oauth_auth_file(auth_name, {**credentials, 'prefix': bound['prefix']})
+            try:
+                turns = await _exercise(tmp_path, adapter, source, frontend, seen)
+            except TimeoutError:
+                pytest.fail(f'fixture timed out: proxy={dial[:8]} peer_stages={stages[:8]} '
+                            f'inference_requests={len(seen)} control_requests={len(controls)}', pytrace=False)
     _write_row(f'oauth-{vendor}-{frontend}', turns)
     assert 'rejected' not in dial, 'unexpected authority, refused locally'
     if authorities:
