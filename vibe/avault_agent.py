@@ -566,7 +566,7 @@ class AvaultAgentManager:
                 sock.settimeout(0.5)
                 sock.connect(str(self.socket_path))
                 peer_pid = _socket_peer_pid(sock)
-                if peer_pid is not None and peer_pid != expected_pid:
+                if peer_pid != expected_pid:
                     return None
                 _write_frame(sock, json.dumps({"type": "pubkey"}).encode("utf-8"))
                 response = _read_json_frame(sock)
@@ -630,8 +630,11 @@ def _socket_peer_pid(sock: socket.socket) -> int | None:
             # SOL_LOCAL (0), LOCAL_PEERPID (0x002) -> int32 pid
             return struct.unpack("i", sock.getsockopt(0, 0x002, 4))[0]
         if sys.platform.startswith("linux"):
-            # SO_PEERCRED (17) -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }
-            return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, 17, 12))[0]
+            # SO_PEERCRED -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+            so_peercred = getattr(socket, "SO_PEERCRED", None)
+            if so_peercred is None:
+                return None
+            return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, so_peercred, 12))[0]
     except OSError:
         return None
     return None
@@ -653,36 +656,6 @@ def _remove_stale_agent_socket(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         return
-
-
-@contextmanager
-def avault_agent_socket_lock(socket_path: Path, *, create_parent: bool = False) -> Iterator[None]:
-    """Acquire the interprocess lock for ``socket_path`` without creating a manager."""
-    if fcntl is None:
-        yield
-        return
-    parent = socket_path.parent
-    if create_parent:
-        parent.mkdir(parents=True, exist_ok=True)
-    elif not parent.is_dir():
-        yield
-        return
-    lock_path = socket_path.with_name(f"{socket_path.name}.lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
 
 
 def _binary_identity(binary: str) -> dict[str, Any] | None:

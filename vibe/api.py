@@ -10905,33 +10905,36 @@ def _managed_avault_release_satisfies_ready_minimum() -> bool:
 
 
 def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
-    from vibe.avault_agent import AvaultAgentManager, avault_agent_socket_lock, default_agent_socket_path
+    from vibe.avault_agent import AvaultAgentManager, _socket_is_connectable, default_agent_socket_path
 
     with _AVAULT_AGENT_MANAGER_LOCK:
-        manager = _AVAULT_AGENT_MANAGER
-    socket_path = manager.socket_path if manager is not None else default_agent_socket_path()
-    lock_cm = (
-        manager.lifecycle_lock(create_parent=False)
-        if manager is not None and hasattr(manager, "lifecycle_lock")
-        else avault_agent_socket_lock(socket_path, create_parent=False)
+        existing_manager = _AVAULT_AGENT_MANAGER
+    socket_path = existing_manager.socket_path if existing_manager is not None else default_agent_socket_path()
+    # Always own the interprocess lock through a single manager instance so
+    # nested serves_current_binary() calls reuse its re-entrant lock instead of
+    # blocking on a second exclusive flock of the same file.
+    manager = (
+        existing_manager
+        if existing_manager is not None and hasattr(existing_manager, "lifecycle_lock")
+        else AvaultAgentManager(
+            socket_path=socket_path,
+            binary_resolver=_require_avault_path,
+            store_args=_avault_store_args,
+            command_env=_command_env_for,
+        )
     )
     try:
-        with lock_cm:
+        with manager.lifecycle_lock(create_parent=False):
             # If another process or concurrent pubkey call already rotated the resident
             # agent onto the newly installed binary, do not wipe that fresh generation.
-            probe = (
-                manager
-                if manager is not None and hasattr(manager, "serves_current_binary")
-                else AvaultAgentManager(
-                    socket_path=socket_path,
-                    binary_resolver=_require_avault_path,
-                    store_args=_avault_store_args,
-                    command_env=_command_env_for,
-                )
-            )
-            live_fp = probe._socket_fingerprint() if hasattr(probe, "_socket_fingerprint") else None
-            if live_fp is not None and _manager_serves_current_binary(probe, fingerprint=live_fp):
-                return
+            if hasattr(manager, "serves_current_binary") and manager.serves_current_binary():
+                live_fp = manager._socket_fingerprint() if hasattr(manager, "_socket_fingerprint") else None
+                if live_fp is not None and _manager_serves_current_binary(manager, fingerprint=live_fp):
+                    return
+                # An inconclusive probe (busy/timeout) against a live listener whose sidecar
+                # already matches the new binary is not evidence of a stale agent; defer cleanup.
+                if live_fp is None and _socket_is_connectable(socket_path):
+                    return
 
             identity_path = socket_path.with_name(f"{socket_path.name}.binary.json")
             had_agent = False
@@ -10941,13 +10944,10 @@ def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
                     had_agent = True
                 except FileNotFoundError:
                     continue
-            if manager is not None:
-                try:
-                    manager.reset()
-                except Exception:  # noqa: BLE001
-                    logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
-            else:
-                identity_path.unlink(missing_ok=True)
+            try:
+                manager.reset()
+            except Exception:  # noqa: BLE001
+                logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
             try:
                 _quarantine_resident_agent_socket(socket_path)
             except Exception:  # noqa: BLE001

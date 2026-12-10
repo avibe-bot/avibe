@@ -1378,29 +1378,24 @@ def test_fetch_successor_handles_nondefault_field_sibling_grant_and_reset_during
     assert len(delivered) == 1
     assert delivered[0]["name"] == "ACCOUNT.token"
 
-    # --- Case 2: sibling request satisfied by another request's covering grant that resets ---
+    # --- Case 2: qualified non-default field (ACCOUNT.token) approved as a SIBLING grant that resets ---
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
-            conn,
-            name="SIBLING_KEY",
-            protection="protected",
-            sealed=_sealed("sib"),
-            policy={"allowed_hosts": ["api.example.com"]},
-        )
         owner_req = vault_service.create_access_request(
             conn,
-            "SIBLING_KEY",
+            "ACCOUNT",
+            source_selector={"env": ["ACCOUNT.token"]},
             purpose="fetch",
             requester={"source": "cli", "session_id": "ses_sib"},
             delivery={"mode": "fetch", "host": "api.example.com", "method": "POST", "session_id": "ses_sib"},
         )
 
     sib_seen: set[str] = {owner_req["id"]}
-    sib_delivered: list[str] = []
+    sib_delivered: list[dict] = []
 
     def approve_via_owner_grant_then_reset():
-        # Wait for sibling request created by cmd_vault_fetch, approve via owner_req's covering grant
-        # (so vault_grants.request_id == owner_req["id"], NOT sibling_req["id"]!), then reset cache!
+        # Wait for sibling request created by cmd_vault_fetch for ACCOUNT.token, approve via
+        # owner_req's covering grant (vault_grants.request_id == owner_req["id"], NOT sibling_req["id"]),
+        # then reset cache so the sibling's grant is traced via request-approved-by-grant audit grant_id!
         deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
         while time.monotonic() < deadline:
             with cli._open_vault_engine().begin() as conn:
@@ -1408,7 +1403,7 @@ def test_fetch_successor_handles_nondefault_field_sibling_grant_and_reset_during
                     req
                     for req in vault_service.list_requests(conn, status="pending")
                     if req.get("request_type") == "access"
-                    and req.get("secret_name") == "SIBLING_KEY"
+                    and req.get("secret_name") == "ACCOUNT"
                     and req["id"] not in sib_seen
                 ]
                 if pending:
@@ -1430,7 +1425,7 @@ def test_fetch_successor_handles_nondefault_field_sibling_grant_and_reset_during
                     req
                     for req in vault_service.list_requests(conn, status="pending")
                     if req.get("request_type") == "access"
-                    and req.get("secret_name") == "SIBLING_KEY"
+                    and req.get("secret_name") == "ACCOUNT"
                     and req["id"] not in sib_seen
                 ]
                 if pending:
@@ -1442,14 +1437,14 @@ def test_fetch_successor_handles_nondefault_field_sibling_grant_and_reset_during
     monkeypatch.setattr(
         api,
         "avault_agent_deliver_fetch",
-        lambda **kw: (sib_delivered.append(kw["grant_id"]) or {"status": 200, "headers": {}, "body": '{"sibling_ok":true}'}),
+        lambda **kw: (sib_delivered.append(kw) or {"status": 200, "headers": {}, "body": '{"sibling_ok":true}'}),
     )
 
     t_sib = threading.Thread(target=approve_via_owner_grant_then_reset)
     t_sib.start()
     code_sib = cli.cmd_vault_fetch(
         _ns(
-            auth="SIBLING_KEY",
+            auth="ACCOUNT.token",
             url="https://api.example.com/v1/sib",
             method="POST",
             session_id="ses_sib",
@@ -1462,3 +1457,48 @@ def test_fetch_successor_handles_nondefault_field_sibling_grant_and_reset_during
     assert code_sib == 0, out_sib.err
     assert out_sib.out == '{"sibling_ok":true}'
     assert len(sib_delivered) == 1
+    assert sib_delivered[0]["name"] == "ACCOUNT.token"
+
+    # --- Negative case: unrelated overlapping one-shot grant resets while caller's own grant is still hydrating ---
+    from core.handlers.vault_requests import _request_has_cache_reset_grant
+
+    with cli._open_vault_engine().begin() as conn:
+        other_req = vault_service.create_access_request(
+            conn,
+            "ACCOUNT",
+            source_selector={"env": ["ACCOUNT.token"]},
+            purpose="fetch",
+            requester={"source": "cli", "session_id": "ses_overlap"},
+            delivery={"mode": "fetch", "host": "api.example.com", "method": "POST", "session_id": "ses_overlap"},
+        )
+        other_grant = vault_service.create_grant(
+            conn,
+            member_names=["ACCOUNT"],
+            source_selector={"env": ["ACCOUNT.token"]},
+            purpose="fetch",
+            session_id="ses_overlap",
+            request_id=other_req["id"],
+            grant_duration="one-time",
+            cache_ready=False,
+        )
+        vault_service.expire_grant(conn, other_grant["id"], reason="grant-expired-agent-cache-reset")
+
+        live_req = vault_service.create_access_request(
+            conn,
+            "ACCOUNT",
+            source_selector={"env": ["ACCOUNT.token"]},
+            purpose="fetch",
+            requester={"source": "cli", "session_id": "ses_overlap"},
+            delivery={"mode": "fetch", "host": "api.example.com", "method": "POST", "session_id": "ses_overlap"},
+        )
+        vault_service.create_grant(
+            conn,
+            member_names=["ACCOUNT"],
+            source_selector={"env": ["ACCOUNT.token"]},
+            purpose="fetch",
+            session_id="ses_overlap",
+            request_id=live_req["id"],
+            cache_ready=False,
+        )
+        live_req_row = vault_service.get_request(conn, live_req["id"], audience=vault_service.REQUEST_AUDIENCE_AGENT)
+        assert _request_has_cache_reset_grant(conn, live_req_row) is False

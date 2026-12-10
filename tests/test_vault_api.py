@@ -3827,6 +3827,205 @@ def test_reset_holds_lifecycle_lock_until_old_grants_expire_so_new_generation_su
     assert new_status == "active"
 
 
+def test_install_reset_with_no_local_manager_does_not_deadlock_and_preserves_current_agent(tmp_path, monkeypatch):
+    """Regression for installer self-deadlock when _AVAULT_AGENT_MANAGER is None:
+    acquiring one manager's re-entrant lifecycle_lock must not deadlock on a live inherited
+    current agent, and must preserve that agent and its active grant."""
+    import shutil
+    import socket
+    import tempfile
+    import threading
+    from vibe import avault_agent as avault_agent_mod
+    from vibe.avault_agent import _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.16-installed", encoding="utf-8")
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-inst-none-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(8)
+            listener.settimeout(0.05)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    header = conn.recv(4)
+                    if len(header) < 4:
+                        continue
+                    length = int.from_bytes(header, "big")
+                    _ = conn.recv(length)
+                    body = json.dumps({"ok": True, "result": {"public_key": "pk-new", "fingerprint": "fp-new"}}).encode("utf-8")
+                    conn.sendall(len(body).to_bytes(4, "big") + body)
+
+    srv = threading.Thread(target=_serve, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+    try:
+        ident = _binary_identity(str(binary))
+        assert ident is not None
+        ident["store_args"] = []
+        ident["fingerprint"] = "fp-new"
+        identity_path = socket_path.with_name(f"{socket_path.name}.binary.json")
+        identity_path.write_text(json.dumps(ident), encoding="utf-8")
+
+        with api._vault_engine().begin() as conn:
+            vault_service.create_secret(
+                conn,
+                name="INSTALL_NONE_KEY",
+                protection="protected",
+                sealed=_sealed("inst_none"),
+                policy={"allowed_hosts": ["api.example.com"]},
+            )
+            req = vault_service.create_access_request(
+                conn,
+                "INSTALL_NONE_KEY",
+                purpose="fetch",
+                requester={"session_id": "ses_in"},
+                delivery={"session_id": "ses_in", "mode": "fetch"},
+            )
+            grant = vault_service.create_grant(
+                conn,
+                member_names=["INSTALL_NONE_KEY"],
+                source_selector={"env": ["INSTALL_NONE_KEY"]},
+                purpose="fetch",
+                session_id="ses_in",
+                request_id=req["id"],
+            )
+
+        monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
+        monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: socket_path)
+        monkeypatch.setattr(api, "_require_avault_path", lambda: str(binary))
+        monkeypatch.setattr(api, "_avault_store_args", lambda: [])
+
+        done = threading.Event()
+        errors: list[BaseException] = []
+
+        def _run_reset() -> None:
+            try:
+                api._reset_avault_agent_after_binary_change(reason="install_avault")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=_run_reset, daemon=True)
+        worker.start()
+        assert done.wait(2.0), "_reset_avault_agent_after_binary_change deadlocked when _AVAULT_AGENT_MANAGER is None"
+        assert errors == []
+        assert socket_path.exists()
+        assert identity_path.exists()
+        with api._vault_engine().connect() as conn:
+            status = conn.execute(
+                select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == grant["id"])
+            ).scalar_one()
+        assert status == "active"
+    finally:
+        stop.set()
+        srv.join(2.0)
+        shutil.rmtree(socket_dir, ignore_errors=True)
+
+
+def test_install_reset_defers_when_current_sidecar_listener_is_busy(tmp_path, monkeypatch):
+    """If the sidecar already matches the installed binary and the socket is live/connectable
+    but a pubkey probe times out / is busy, installer cleanup must not destroy that fresh agent."""
+    import shutil
+    import socket
+    import tempfile
+    import threading
+    from vibe.avault_agent import AvaultAgentManager, _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.16-busy", encoding="utf-8")
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-inst-busy-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+    mgr = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve_busy() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(8)
+            listener.settimeout(0.05)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    header = conn.recv(4)
+                    if len(header) < 4:
+                        continue
+                    length = int.from_bytes(header, "big")
+                    _ = conn.recv(length)
+                    body = json.dumps({"ok": False, "error": "agent busy at capacity"}).encode("utf-8")
+                    conn.sendall(len(body).to_bytes(4, "big") + body)
+
+    srv = threading.Thread(target=_serve_busy, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+    try:
+        ident = _binary_identity(str(binary))
+        assert ident is not None
+        ident["store_args"] = []
+        ident["fingerprint"] = "fp-busy-current"
+        mgr.binary_identity_path.write_text(json.dumps(ident), encoding="utf-8")
+
+        with api._vault_engine().begin() as conn:
+            vault_service.create_secret(
+                conn,
+                name="BUSY_CURRENT_KEY",
+                protection="protected",
+                sealed=_sealed("busy"),
+                policy={"allowed_hosts": ["api.example.com"]},
+            )
+            req = vault_service.create_access_request(
+                conn,
+                "BUSY_CURRENT_KEY",
+                purpose="fetch",
+                requester={"session_id": "ses_busy"},
+                delivery={"session_id": "ses_busy", "mode": "fetch"},
+            )
+            grant = vault_service.create_grant(
+                conn,
+                member_names=["BUSY_CURRENT_KEY"],
+                source_selector={"env": ["BUSY_CURRENT_KEY"]},
+                purpose="fetch",
+                session_id="ses_busy",
+                request_id=req["id"],
+            )
+
+        reset_calls: list[bool] = []
+        monkeypatch.setattr(mgr, "reset", lambda: reset_calls.append(True))
+        monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", mgr)
+
+        api._reset_avault_agent_after_binary_change(reason="install_avault")
+
+        assert reset_calls == []
+        assert socket_path.exists()
+        assert mgr.binary_identity_path.exists()
+        with api._vault_engine().connect() as conn:
+            status = conn.execute(
+                select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == grant["id"])
+            ).scalar_one()
+        assert status == "active"
+    finally:
+        stop.set()
+        srv.join(2.0)
+        shutil.rmtree(socket_dir, ignore_errors=True)
+
+
 def test_agent_deliver_run_reuses_resident_agent_socket(monkeypatch):
     seen_timeout = []
     seen_kwargs = []

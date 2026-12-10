@@ -661,3 +661,54 @@ def test_ensure_running_refuses_to_spawn_over_busy_inherited_listener(tmp_path, 
     finally:
         stop.set()
         thread.join(2.0)
+
+
+def test_socket_fingerprint_fails_closed_on_mismatched_or_unavailable_peer_pid(tmp_path, monkeypatch):
+    """When verifying a newly launched child by expected_pid, only an exact peer PID match
+    is accepted; both a different PID and an unavailable (None) kernel attestation fail closed."""
+    from vibe import avault_agent as avault_agent_mod
+
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-pid-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(8)
+            listener.settimeout(0.05)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    header = conn.recv(4)
+                    if len(header) < 4:
+                        continue
+                    length = int.from_bytes(header, "big")
+                    _ = conn.recv(length)
+                    _write_frame(conn, {"ok": True, "result": {"public_key": "pk", "fingerprint": "fp-child"}})
+
+    srv = threading.Thread(target=_serve, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+    try:
+        manager = AvaultAgentManager(socket_path=socket_path)
+
+        # Matching peer PID -> accepted.
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 4242)
+        assert manager._socket_fingerprint(expected_pid=4242) == "fp-child"
+
+        # Different peer PID -> rejected without reading/accepting.
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 9999)
+        assert manager._socket_fingerprint(expected_pid=4242) is None
+
+        # Unavailable kernel attestation (None) -> rejected (fail closed).
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
+        assert manager._socket_fingerprint(expected_pid=4242) is None
+    finally:
+        stop.set()
+        srv.join(2.0)

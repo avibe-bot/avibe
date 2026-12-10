@@ -7966,6 +7966,7 @@ def _approve_sibling_access_requests_for_grant(
     conn: Connection,
     *,
     request_id: str,
+    grant_id: str | None = None,
     members: list[str],
     session_id: str | None,
     purpose: str,
@@ -8023,6 +8024,7 @@ def _approve_sibling_access_requests_for_grant(
             secret_name=row.get("secret_name"),
             delivery={"request_type": "access", "session_id": target_session_id},
             request_id=row["id"],
+            grant_id=grant_id,
         )
         approved += 1
     return approved
@@ -8237,6 +8239,7 @@ def create_grant(
         _approve_sibling_access_requests_for_grant(
             conn,
             request_id=request_id,
+            grant_id=grant_id,
             members=members,
             session_id=session_id,
             purpose=purpose,
