@@ -2781,193 +2781,6 @@ struct RehearsalPortraitWindow: Equatable {
     }
 }
 
-/// Pure-Foundation secure-field gate, 2 MiB PNG validation, mutually exclusive `screens.status`
-/// sidecar state machine, and atomic runner-private publisher for `testReviewerPath()` failure
-/// screenshots (`previous_step.png` staged in memory after `agent_reply` passes,
-/// `account_step_failed.png` captured immediately after `account_and_data` fails). Never emits
-/// stdout lines or `XCTAttachment`s.
-enum RehearsalFailureScreenshots {
-    static let previousStepFilename = "previous_step.png"
-    static let accountStepFailedFilename = "account_step_failed.png"
-    static let statusFilename = "screens.status"
-    static let strictIssueMarkerLine = "[rehearsal-screenshot-issue] strict=true"
-    static let maxImageBytes = 2 * 1024 * 1024
-    static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-
-    enum SecureFieldCheck: Equatable {
-        case count(Int)
-        case unreadable
-    }
-
-    enum ShotResult: Equatable {
-        case captured(Data)
-        case secureFieldPresent
-        case secureFieldUnreadable
-        case captureUnavailable
-    }
-
-    enum Status: String, CaseIterable, Equatable {
-        case ready
-        case secureFieldPresent = "secure_field_present"
-        case secureFieldUnreadable = "secure_field_unreadable"
-        case captureUnavailable = "capture_unavailable"
-
-        var fileLine: String { "\(rawValue)\n" }
-    }
-
-    struct PublishPlan: Equatable {
-        let status: Status
-        let previousStepPNG: Data?
-        let accountStepFailedPNG: Data?
-    }
-
-    /// Reads `REHEARSAL_SCREENS_DIR` (unprefixed by XCTest from
-    /// `TEST_RUNNER_REHEARSAL_SCREENS_DIR`) with `TEST_RUNNER_REHEARSAL_SCREENS_DIR` fallback.
-    static func resolveDirectoryPath(environment: [String: String]) -> String? {
-        if let direct = environment["REHEARSAL_SCREENS_DIR"], !direct.isEmpty {
-            return direct
-        }
-        if let prefixed = environment["TEST_RUNNER_REHEARSAL_SCREENS_DIR"], !prefixed.isEmpty {
-            return prefixed
-        }
-        return nil
-    }
-
-    static func isValidPNG(_ data: Data) -> Bool {
-        data.count >= pngSignature.count
-            && data.count <= maxImageBytes
-            && data.starts(with: pngSignature)
-    }
-
-    /// Gates a single screenshot at its own point in time strictly on
-    /// `app.secureTextFields.count == 0` before calling `readPNG`, and enforces PNG signature plus
-    /// `<= 2 MiB`. Any unreadable/negative count fails closed as `.secureFieldUnreadable` and any
-    /// positive count fails closed as `.secureFieldPresent` without calling `readPNG`.
-    static func evaluateShot(
-        secureFieldCheck: SecureFieldCheck,
-        readPNG: () -> Data?
-    ) -> ShotResult {
-        switch secureFieldCheck {
-        case .unreadable:
-            return .secureFieldUnreadable
-        case .count(let n):
-            guard n >= 0 else { return .secureFieldUnreadable }
-            if n > 0 { return .secureFieldPresent }
-        }
-        guard let data = readPNG(), isValidPNG(data) else {
-            return .captureUnavailable
-        }
-        return .captured(data)
-    }
-
-    /// Combines the staged `previous_step` shot (if any) and `account_step_failed` shot into a
-    /// mutually exclusive `screens.status` + PNG publish plan. Each shot is gated at its own time;
-    /// if both PNGs are publishable, status is `.ready` with the pair.
-    /// Otherwise no PNGs are published and status prioritizes
-    /// `.secureFieldPresent` > `.secureFieldUnreadable` > `.captureUnavailable`.
-    static func makePublishPlan(
-        previous: ShotResult?,
-        accountFailed: ShotResult
-    ) -> PublishPlan {
-        let prevData: Data? = {
-            if case .captured(let d) = previous, isValidPNG(d) { return d }
-            return nil
-        }()
-        let failedData: Data? = {
-            if case .captured(let d) = accountFailed, isValidPNG(d) { return d }
-            return nil
-        }()
-        if let prevData, let failedData {
-            return PublishPlan(
-                status: .ready,
-                previousStepPNG: prevData,
-                accountStepFailedPNG: failedData
-            )
-        }
-        let nonCaptured = [previous, accountFailed].compactMap { $0 }
-        let status: Status
-        if nonCaptured.contains(.secureFieldPresent) {
-            status = .secureFieldPresent
-        } else if nonCaptured.contains(.secureFieldUnreadable) {
-            status = .secureFieldUnreadable
-        } else {
-            status = .captureUnavailable
-        }
-        return PublishPlan(status: status, previousStepPNG: nil, accountStepFailedPNG: nil)
-    }
-
-    /// Atomically publishes valid PNG(s) and `screens.status` into `directoryPath`. Removes any
-    /// stale PNGs of those two fixed names first; if either write fails, leaves zero PNGs
-    /// and writes the non-`ready` status; on any I/O error removes PNGs and returns silently with
-    /// zero stdout output.
-    @discardableResult
-    static func publish(
-        plan: PublishPlan,
-        toDirectory directoryPath: String
-    ) -> Status? {
-        guard !directoryPath.isEmpty else { return nil }
-        let fm = FileManager.default
-        let dirURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
-        let prevURL = dirURL.appendingPathComponent(previousStepFilename)
-        let failedURL = dirURL.appendingPathComponent(accountStepFailedFilename)
-        let statusURL = dirURL.appendingPathComponent(statusFilename)
-
-        func removeAllPNGs() {
-            try? fm.removeItem(at: prevURL)
-            try? fm.removeItem(at: failedURL)
-        }
-
-        do {
-            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        } catch {
-            return nil
-        }
-        removeAllPNGs()
-        try? fm.removeItem(at: statusURL)
-
-        var wrotePrev = false
-        var wroteFailed = false
-        if let prevData = plan.previousStepPNG, isValidPNG(prevData) {
-            do {
-                try prevData.write(to: prevURL, options: .atomic)
-                wrotePrev = true
-            } catch {
-                try? fm.removeItem(at: prevURL)
-            }
-        }
-        if let failedData = plan.accountStepFailedPNG, isValidPNG(failedData) {
-            do {
-                try failedData.write(to: failedURL, options: .atomic)
-                wroteFailed = true
-            } catch {
-                try? fm.removeItem(at: failedURL)
-            }
-        }
-
-        let effectiveStatus: Status
-        if plan.status == .ready {
-            if wrotePrev && wroteFailed {
-                effectiveStatus = .ready
-            } else {
-                removeAllPNGs()
-                effectiveStatus = .captureUnavailable
-            }
-        } else {
-            removeAllPNGs()
-            effectiveStatus = plan.status
-        }
-
-        do {
-            try Data(effectiveStatus.fileLine.utf8).write(to: statusURL, options: .atomic)
-            return effectiveStatus
-        } catch {
-            removeAllPNGs()
-            try? fm.removeItem(at: statusURL)
-            return nil
-        }
-    }
-}
-
 /// Pure-Foundation best-effort checkpoint scheduler for `send_message` (`+5`, `+15`, `+30`).
 /// Each nominal checkpoint has a short 2s monotonic window (`[5, 7]`, `[15, 17]`, `[30, 32]`).
 /// In-wait checkpoints (`+5`, `+15`) are derived strictly from clean pending polls of the original
@@ -3255,7 +3068,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private enum ObservationScope {
         case diagnostic(IssueFlag)
         case mainPageSample(MainSampleTracker)
-        case screenshotSideEffect(MainSampleTracker)
     }
 
     private final class IssueFlag: @unchecked Sendable {
@@ -3447,15 +3259,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 let first = tracker.markStrictFromRecordOverride(summarizeStrictIssue(issue))
                 recordStrictIssue(first)
             }
-        case .screenshotSideEffect(let tracker):
-            // Preserve strict XCTest delivery via `super.record(issue)` (never swallowed by
-            // `issueMatcher` when non-whitelisted), without mutating `issueCount`, `runFirstIssue`,
-            // or the locked step outcome so screenshot reads never corrupt original failure evidence.
-            if Self.isToleratedOpenInstanceAXIssue(issue) {
-                tracker.markTolerated()
-            } else {
-                _ = tracker.markStrictFromRecordOverride(summarizeStrictIssue(issue))
-            }
         }
         super.record(issue)
     }
@@ -3504,14 +3307,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         pendingBetweenStepsStrictIssue = nil
         activeStep = nil
         let env = ProcessInfo.processInfo.environment
-        let screensDirPath = RehearsalFailureScreenshots.resolveDirectoryPath(environment: env)
-        var previousStepShot: RehearsalFailureScreenshots.ShotResult?
-        var emittedScreenshotStrictIssueMarker = false
-        func emitScreenshotStrictIssueMarkerOnce() {
-            guard !emittedScreenshotStrictIssueMarker else { return }
-            emittedScreenshotStrictIssueMarker = true
-            print(RehearsalFailureScreenshots.strictIssueMarkerLine)
-        }
         let app = XCUIApplication(bundleIdentifier: avibeBundleID)
         let web = app.webViews.firstMatch
         let marker = "rehearsal-" + UUID().uuidString.lowercased().prefix(8)
@@ -4026,17 +3821,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             return (.failed, .noBubble)
         }
-        step(
-            .agentReply,
-            agentBubble: { _ in .unknown },
-            onFinalize: { outcome in
-                guard outcome.0 == .passed, screensDirPath != nil else { return }
-                previousStepShot = captureGuardedScreenshot(
-                    in: app,
-                    onStrictIssue: emitScreenshotStrictIssueMarkerOnce
-                )
-            }
-        ) {
+        step(.agentReply, agentBubble: { _ in .unknown }) {
             let baseline = activeStepIssueBaseline ?? issueCount
             guard issueCount == baseline else { return (.failed, .testIssue) }
             if awaitCondition(120, abort: { issueCount != baseline }, { markerCount(marker, in: web) >= 2 && issueCount == baseline }) {
@@ -4086,35 +3871,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return waitForWorkbench(app) && issueCount == baseline ? (.passed, .ok) : (.failed, .wrongLanding)
         }
         var accountAndDataDiag: RehearsalAccountAndDataDiagnostic?
-        var accountFailureCaptureDone = false
-        func publishAccountFailureScreenshotsIfNeeded() {
-            guard !accountFailureCaptureDone else { return }
-            accountFailureCaptureDone = true
-            let stagedPrevious = previousStepShot
-            previousStepShot = nil
-            guard let screensDirPath, !screensDirPath.isEmpty else { return }
-            let failedShot = captureGuardedScreenshot(
-                in: app,
-                onStrictIssue: emitScreenshotStrictIssueMarkerOnce
-            )
-            let plan = RehearsalFailureScreenshots.makePublishPlan(
-                previous: stagedPrevious,
-                accountFailed: failedShot
-            )
-            RehearsalFailureScreenshots.publish(plan: plan, toDirectory: screensDirPath)
-        }
         step(
             .accountAndData,
             accountAndDataDiagnostic: { outcome in
                 guard outcome.0 == .failed else { return nil }
                 return accountAndDataDiag ?? .allUnknown
-            },
-            onFinalize: { outcome in
-                if outcome.0 == .failed {
-                    publishAccountFailureScreenshotsIfNeeded()
-                } else {
-                    previousStepShot = nil
-                }
             }
         ) {
             let baseline = activeStepIssueBaseline ?? issueCount
@@ -4127,9 +3888,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             ) -> Outcome {
                 let lockedOutcome: Outcome = issueCount == baseline ? (.failed, detail) : (.failed, .testIssue)
                 let effectiveStage: RehearsalAccountFailureStage = lockedOutcome.1 == .testIssue ? .strictIssue : stage
-                // Capture `account_step_failed.png` immediately after locking failure and BEFORE
-                // the post-failure diagnostic AX queries run.
-                publishAccountFailureScreenshotsIfNeeded()
                 accountAndDataDiag = observeFailedAccountAndData(
                     stage: effectiveStage,
                     targetKind: targetKind,
@@ -4249,7 +4007,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         accountAndDataDiagnostic: (Outcome) -> RehearsalAccountAndDataDiagnostic? = { _ in nil },
         agentBubble: (Outcome) -> RehearsalAgentBubble? = { _ in nil },
         acceptedIssueCountForPassedWithIssue: () -> Int? = { nil },
-        onFinalize: (Outcome) -> Void = { _ in },
         _ run: () -> Outcome
     ) {
         let start = ProcessInfo.processInfo.systemUptime
@@ -4321,7 +4078,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             agentBubble: agentBubble(outcome),
             issuesBefore: recordIssuesBefore
         ))
-        onFinalize(outcome)
     }
 
     private func signIn(_ app: XCUIApplication, web: XCUIElement, password: String) -> Outcome {
@@ -4939,71 +4695,6 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         text("Signed in as", in: web).exists
             && web.buttons["Sign out on this device"].firstMatch.exists
             && web.buttons["Account and data"].firstMatch.exists
-    }
-
-    /// Captures one runner-private PNG screenshot strictly after verifying
-    /// `app.secureTextFields.count == 0` at the capture instant, using `XCUIScreen.main.screenshot()`
-    /// without adding any `XCTAttachment` or public record output. Uses `.screenshotSideEffect` with
-    /// only the established transient AX whitelist so non-whitelisted strict issues remain delivered
-    /// to XCTest unabsorbed (and emit the constant private `[rehearsal-screenshot-issue] strict=true`
-    /// marker once via `onStrictIssue`) while never mutating `issueCount`, `runFirstIssue`, or step
-    /// verdicts.
-    private func captureGuardedScreenshot(
-        in app: XCUIApplication,
-        onStrictIssue: () -> Void
-    ) -> RehearsalFailureScreenshots.ShotResult {
-        let secureCheckSample = runScreenshotSideEffectRead(onStrictIssue: onStrictIssue) { tracker -> Int? in
-            guard tracker.shouldContinue else { return nil }
-            let count = app.secureTextFields.count
-            guard tracker.shouldContinue else { return nil }
-            return count
-        }
-        let secureCheck: RehearsalFailureScreenshots.SecureFieldCheck = secureCheckSample.map { .count($0) } ?? .unreadable
-        return RehearsalFailureScreenshots.evaluateShot(secureFieldCheck: secureCheck) {
-            runScreenshotSideEffectRead(onStrictIssue: onStrictIssue) { tracker -> Data? in
-                guard tracker.shouldContinue else { return nil }
-                let data = XCUIScreen.main.screenshot().pngRepresentation
-                guard tracker.shouldContinue else { return nil }
-                return data
-            }
-        }
-    }
-
-    private func runScreenshotSideEffectRead<T>(
-        onStrictIssue: () -> Void,
-        _ body: (MainSampleTracker) -> T?
-    ) -> T? {
-        let tracker = MainSampleTracker()
-        let options = XCTExpectedFailure.Options()
-        options.isStrict = false
-        options.issueMatcher = { issue in
-            if Self.isToleratedOpenInstanceAXIssue(issue) {
-                tracker.markTolerated()
-                return true
-            }
-            tracker.markStrictFromMatcher(self.summarizeStrictIssue(issue))
-            return false
-        }
-        let continuing = continueAfterFailure
-        continueAfterFailure = true
-        defer { continueAfterFailure = continuing }
-        let result = XCTExpectFailure(
-            "rehearsal failure screenshot read tolerates only whitelisted transient AX snapshot issues",
-            options: options
-        ) {
-            let previousScope = activeObservationScope
-            activeObservationScope = .screenshotSideEffect(tracker)
-            defer { activeObservationScope = previousScope }
-            return body(tracker)
-        }
-        if tracker.strictIssueSeen {
-            onStrictIssue()
-            return nil
-        }
-        if tracker.toleratedIssueSeen {
-            return nil
-        }
-        return result
     }
 
     private enum AccountDiagTarget {
