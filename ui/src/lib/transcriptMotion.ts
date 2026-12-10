@@ -34,7 +34,7 @@
 // fades what enters and what leaves, in place, and nothing glides.
 import { Component, useCallback, useRef } from 'react';
 
-import { atOneMoment, layoutBoxIn, noteShift } from './layoutBox';
+import { atOneMoment, hasActiveMotion, layoutBoxIn, noteShift, setActiveDiscloseMotion, trackActiveMotion } from './layoutBox';
 import { canAnimate, curveOf, motionTiming, prefersReducedMotion, readMotionMs, readMotionNumber, springTiming, timeToProgress, type MotionTiming } from './motion';
 
 /** How a departing element leaves. */
@@ -60,6 +60,22 @@ export const SIDE_ATTRIBUTE = 'data-transcript-side';
 /** Marks what a disclosure opens (a chip's panel, a Harness row's body, the running card's full view, a
  *  Harness group's opened member and collapse bar): it shows itself when the reader opens it. */
 export const REVEAL_ATTRIBUTE = 'data-transcript-reveal';
+
+/** Mounted `[data-transcript-reveal]` elements registered by ref so `capture` /
+ *  `afterCommit` avoid walking the entire transcript DOM via `querySelectorAll`
+ *  on every commit. */
+const mountedReveals = new Set<HTMLElement>();
+
+/** Ref callback to register a `[data-transcript-reveal]` element. Disconnected
+ *  nodes are pruned automatically when read. */
+export function registerRevealNode(node: HTMLElement | null): void {
+  if (node) mountedReveals.add(node);
+}
+
+/** True while any glide, entrance, or disclosure motion is active inside `column`. */
+export function hasActiveTranscriptMotion(column: Element | null | undefined): boolean {
+  return hasActiveMotion(column);
+}
 /** How long after a tap on a disclosure control what it opens still counts as opened by it. */
 const DISCLOSURE_WINDOW_MS = 1000;
 /** What takes the place of the turn at work starts once that has faded this far (its copy at 10%
@@ -158,14 +174,16 @@ function glide(column: HTMLElement, dy: number, tokens: Tokens) {
   column.style.willChange = 'transform';
   const animation = column.animate([{ transform: `translateY(${from}px)` }, { transform: 'translateY(0px)' }], timing);
   animation.id = GLIDE;
+  trackActiveMotion(column, animation);
   void animation.finished.then(() => { column.style.willChange = ''; }, () => {});
 }
 
 /** One element's entrance: a transform on the content spring and a fade, optionally a beat late. */
-function enter(el: HTMLElement, tokens: Tokens, { origin, from, fade, delay = 0 }: { origin: string; from: string; fade: MotionTiming; delay?: number }) {
+function enter(column: HTMLElement, el: HTMLElement, tokens: Tokens, { origin, from, fade, delay = 0 }: { origin: string; from: string; fade: MotionTiming; delay?: number }) {
   el.style.transformOrigin = origin;
   el.animate([{ opacity: 0 }, { opacity: 1 }], { ...fade, delay, fill: 'backwards' });
   const rise = el.animate([{ transform: from }, { transform: 'none' }], { ...tokens.rise, delay, fill: 'backwards' });
+  trackActiveMotion(column, rise);
   void rise.finished.then(() => { el.style.transformOrigin = ''; }, () => {});
 }
 
@@ -253,7 +271,7 @@ const SAMPLE_MS = 1000 / 120;
  *  `translate`, sampled from the sum and started on the shared disclosure clock so it stays in lockstep with
  *  the `clip-path` reveal/fold edge in both Chromium and WebKit. Shares that are over at no offset are let go,
  *  and so is the animation and inline `translate` once the sum has settled at none. */
-function redraw(row: HTMLElement) {
+function redraw(column: HTMLElement, row: HTMLElement) {
   const shares = sharesOf.get(row) ?? new Set<Share>();
   const now = clockNow();
   for (const share of shares) if (shareOver(share, now) && Math.abs(share.to) < 0.01) shares.delete(share);
@@ -263,6 +281,7 @@ function redraw(row: HTMLElement) {
     drawing.delete(row);
     sharesOf.delete(row);
     row.style.translate = '';
+    setActiveDiscloseMotion(column, row, false);
     return;
   }
   const list = [...shares];
@@ -273,6 +292,7 @@ function redraw(row: HTMLElement) {
   const steps = Math.max(1, Math.ceil(spanMs / SAMPLE_MS));
   const sum = (time: number) => list.reduce((total, share) => total + shareAt(share, time), 0);
   row.style.translate = `0 var(${DISCLOSE_Y_VAR}, 0px)`;
+  setActiveDiscloseMotion(column, row, true);
   const keyframes = Array.from({ length: steps + 1 }, (_, step) => ({
     offset: step / steps,
     [DISCLOSE_Y_VAR]: `${sum(sampleStart + (spanMs * step) / steps)}px`,
@@ -283,13 +303,13 @@ function redraw(row: HTMLElement) {
   previous?.cancel();
   drawing.set(row, animation);
   if (!hold && list.every((share) => Math.abs(share.to) < 0.01)) {
-    void animation.finished.then(() => { if (drawing.get(row) === animation) redraw(row); }, () => {});
+    void animation.finished.then(() => { if (drawing.get(row) === animation) redraw(column, row); }, () => {});
   }
 }
 
 /** Gives the disclosure whose shares `owner` holds the share `share` in `row` instead of the one it had there
  *  (`null`: none), and redraws the row. */
-function setShare(owner: Map<HTMLElement, Share>, row: HTMLElement, share: Share | null) {
+function setShare(column: HTMLElement, owner: Map<HTMLElement, Share>, row: HTMLElement, share: Share | null) {
   const shares = sharesOf.get(row) ?? new Set<Share>();
   const old = owner.get(row);
   if (old) shares.delete(old);
@@ -300,7 +320,7 @@ function setShare(owner: Map<HTMLElement, Share>, row: HTMLElement, share: Share
     owner.delete(row);
   }
   sharesOf.set(row, shares);
-  redraw(row);
+  redraw(column, row);
 }
 
 /** What stands for a disclosure closed (a chip's pill, a group's folded card), drawn while it is open by an
@@ -744,7 +764,7 @@ function play(entry: Disclosing, from: State, closing: boolean, duration: number
     }
     // Its share in each row below, from where it has them now; what other disclosures add goes on as it was.
     entry.rows.forEach((row, index) => {
-      setShare(entry.moves, row, { start, duration, from: from.rows[index] ?? 0, to: closing ? -(entry.rise - (entry.owned?.get(row) ?? 0)) : 0, curve: curveOf(curve), hold: closing });
+      setShare(entry.column, entry.moves, row, { start, duration, from: from.rows[index] ?? 0, to: closing ? -(entry.rise - (entry.owned?.get(row) ?? 0)) : 0, curve: curveOf(curve), hold: closing });
     });
   }
   const fading = entry.nodes;
@@ -913,7 +933,7 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
       const share = entry.moves.get(row);
       return share ? shareAt(share, now) : 0;
     });
-    for (const row of entry.rows) if (!rows.includes(row)) setShare(entry.moves, row, null);
+    for (const row of entry.rows) if (!rows.includes(row)) setShare(column, entry.moves, row, null);
     Object.assign(entry, { rows, trail, rise: measure.rise, keep: measure.keep, open: measure.height + EDGE_PAD });
   } else {
     const { height, keep, rise, copy } = measureFold(column, nodes, stays, next);
@@ -976,7 +996,7 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
         taken.set(row, (taken.get(row) ?? 0) + delta);
         noteShift(row, -delta);
         const own = settled.moves.get(row);
-        if (own) setShare(settled.moves, row, { ...own, from: own.from + delta, to: own.to + delta });
+        if (own) setShare(column, settled.moves, row, { ...own, from: own.from + delta, to: own.to + delta });
       }
       if (moved) drawClips(column);
       return;
@@ -994,7 +1014,7 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
       // The layout put it `shrink` further up; the fold showed that as movement (and what is left glides).
       if (known && row.isConnected) noteShift(row, -shrink);
       const glides = known && row.isConnected && Math.abs(left) >= 0.5;
-      setShare(settled.moves, row, glides ? { start: now, duration: tokens.discloseOpen.duration, from: left, to: 0, curve: curveOf(tokens.discloseOpen.easing), hold: false } : null);
+      setShare(column, settled.moves, row, glides ? { start: now, duration: tokens.discloseOpen.duration, from: left, to: 0, curve: curveOf(tokens.discloseOpen.easing), hold: false } : null);
     });
     // Any clip still active around or below what closed goes on with what it covers.
     drawClips(column);
@@ -1041,7 +1061,7 @@ function resettle(entry: Disclosing, delta: number, viewportBottom: number, toke
   entry.settles.push(settles);
   for (const row of rows) {
     noteShift(row, delta);
-    setShare(settles, row, { start: now, duration: tokens.discloseOpen.duration, from: -delta, to: 0, curve: curveOf(tokens.discloseOpen.easing), hold: false });
+    setShare(column, settles, row, { start: now, duration: tokens.discloseOpen.duration, from: -delta, to: 0, curve: curveOf(tokens.discloseOpen.easing), hold: false });
   }
   const opened = entry.open;
   entry.open += delta;
@@ -1068,8 +1088,15 @@ function lastSettled(column: HTMLElement): HTMLElement | null {
 }
 
 /** Calls `onBefore` in every commit that renders it, before React changes the document (FLIP's First).
- *  The transcript renders it with `useTranscriptMotion`'s `capture`. */
-export class BeforeCommit extends Component<{ onBefore: () => void }> {
+ *  The transcript renders it with `useTranscriptMotion`'s `capture`. When `token` is supplied, chrome-only
+ *  commits whose `token` is unchanged skip `getSnapshotBeforeUpdate` entirely. */
+export class BeforeCommit extends Component<{ onBefore: () => void; token?: unknown }> {
+  shouldComponentUpdate(nextProps: { onBefore: () => void; token?: unknown }) {
+    if (this.props.token !== undefined || nextProps.token !== undefined) {
+      return nextProps.token !== this.props.token || nextProps.onBefore !== this.props.onBefore;
+    }
+    return true;
+  }
   getSnapshotBeforeUpdate() {
     this.props.onBefore();
     return null;
@@ -1202,10 +1229,20 @@ export function useTranscriptMotion({
       opening.current = { item: pending.item, next, extent: (next ? layoutBox(column, next).top : box.bottom) - box.top };
     }
     // What open disclosures are still loading (a skeleton, `aria-busy`), and how tall they are now.
+    // Every reveal mounted before React mutates the DOM is already in `shownReveals.current`
+    // (0–2 nodes vs scanning the whole transcript DOM with `querySelectorAll`).
     loading.current = new Map();
-    if (column) {
-      for (const node of Array.from(column.querySelectorAll<HTMLElement>(`[${REVEAL_ATTRIBUTE}]`))) {
-        if (node.getAttribute('aria-hidden') !== 'true' && node.querySelector('[aria-busy="true"]')) loading.current.set(node, node.getBoundingClientRect().height);
+    if (column && shownReveals.current.size > 0) {
+      for (const node of shownReveals.current) {
+        if (
+          node instanceof HTMLElement
+          && node.isConnected
+          && column.contains(node)
+          && node.getAttribute('aria-hidden') !== 'true'
+          && node.querySelector('[aria-busy="true"]')
+        ) {
+          loading.current.set(node, node.getBoundingClientRect().height);
+        }
       }
     }
   }, [scrollRef, columnRef, pinnedRef, sessionId]);
@@ -1226,7 +1263,37 @@ export function useTranscriptMotion({
     const previous = seen.current;
     seen.current = { session: sessionId, rows: new Set(items) };
     // What a disclosure opens that the transcript had not shown before this commit.
-    const reveals = column ? Array.from(column.querySelectorAll<HTMLElement>(`[${REVEAL_ATTRIBUTE}]`)) : [];
+    // Collect active `[data-transcript-reveal]` nodes from our lightweight ref
+    // registry, previously seen reveals, direct column items (Harness collapse
+    // bar / members), and the tapped disclosure item — avoiding a full-transcript
+    // `column.querySelectorAll` over 30k+ DOM nodes on every commit.
+    const revealSet = new Set<HTMLElement>();
+    if (column) {
+      for (const node of shownReveals.current) {
+        if (node instanceof HTMLElement && node.isConnected && column.contains(node) && node.hasAttribute(REVEAL_ATTRIBUTE)) {
+          revealSet.add(node);
+        }
+      }
+      for (const node of mountedReveals) {
+        if (!node.isConnected) {
+          mountedReveals.delete(node);
+          continue;
+        }
+        if (column.contains(node) && node.hasAttribute(REVEAL_ATTRIBUTE)) {
+          revealSet.add(node);
+        }
+      }
+      for (const item of items) {
+        if (item.hasAttribute(REVEAL_ATTRIBUTE)) revealSet.add(item);
+      }
+      const tappedItem = disclosure.current?.item;
+      if (tappedItem && tappedItem.isConnected && column.contains(tappedItem)) {
+        for (const node of tappedItem.querySelectorAll<HTMLElement>(`[${REVEAL_ATTRIBUTE}]`)) {
+          revealSet.add(node);
+        }
+      }
+    }
+    const reveals = Array.from(revealSet);
     const newReveals = reveals.filter((node) => !shownReveals.current.has(node));
     shownReveals.current = new Set(reveals);
     // What this commit started closing (a disclosure leaving in place is aria-hidden while it does).
@@ -1351,7 +1418,7 @@ export function useTranscriptMotion({
       if (item === reply) {
         // The body grows from where the bubble's body was (its top-left corner), and the rest fades in.
         bodyOf(item).forEach((part, index) => {
-          if (index === 0 && !reduced) enter(part, tokens, { origin: 'top left', from: `scale(${tokens.scaleEnter})`, fade: tokens.fadeInBase });
+          if (index === 0 && !reduced) enter(column, part, tokens, { origin: 'top left', from: `scale(${tokens.scaleEnter})`, fade: tokens.fadeInBase });
           else part.animate([{ opacity: 0 }, { opacity: 1 }], { ...(reduced ? tokens.fadeInFast : tokens.fadeInBase), fill: 'backwards' });
         });
       } else if (reduced || handover) {
@@ -1359,7 +1426,7 @@ export function useTranscriptMotion({
         item.animate([{ opacity: 0 }, { opacity: 1 }], { ...fade, delay: handoff, fill: 'backwards' });
       } else if (onRight(item)) {
         // From the composer: up from behind its edge, out of the corner nearest it.
-        enter(item, tokens, {
+        enter(column, item, tokens, {
           origin: 'bottom right',
           from: `translateY(${tokens.offset}px) scale(${tokens.scaleEnter})`,
           fade: tokens.fadeInFast,
@@ -1367,7 +1434,7 @@ export function useTranscriptMotion({
         });
       } else {
         // In place, out of its top-left corner; the turn at work trails what started it by a beat.
-        enter(item, tokens, {
+        enter(column, item, tokens, {
           origin: 'top left',
           from: `scale(${tokens.scaleEnter})`,
           fade: tokens.fadeInBase,

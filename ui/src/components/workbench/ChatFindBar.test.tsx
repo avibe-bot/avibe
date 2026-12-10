@@ -122,4 +122,45 @@ describe('ChatFindBar', () => {
     expect(mark).not.toBeNull();
     expect(mark?.textContent).toBe('report');
   });
+
+  it('toggles active Find occurrence in-place without remounting Markdown DOM nodes', () => {
+    void i18n.changeLanguage('en');
+    const content = 'alpha beta alpha **al**pha\n\n```ts\nconst x = 1;\n```';
+    const { container, rerender } = render(
+      <Markdown content={content} findQuery="alpha" findActiveOccurrence={0} />,
+    );
+    const paragraphBefore = container.querySelector('p');
+    const preBefore = container.querySelector('pre');
+    const marksBefore = Array.from(container.querySelectorAll<HTMLElement>('mark[data-chat-find-occ]'));
+    expect(marksBefore.length).toBeGreaterThanOrEqual(4);
+    expect(container.querySelectorAll('mark[data-chat-find-mark="active"]')).toHaveLength(1);
+    expect(marksBefore[0].getAttribute('data-chat-find-mark')).toBe('active');
+
+    // Stepping to occurrence 2 (which spans **al**pha across two <mark> nodes) updates
+    // active classes in-place without recreating <p>, <pre>, or <mark> DOM nodes.
+    rerender(<Markdown content={content} findQuery="alpha" findActiveOccurrence={2} />);
+    expect(container.querySelector('p')).toBe(paragraphBefore);
+    expect(container.querySelector('pre')).toBe(preBefore);
+    const marksAfter = Array.from(container.querySelectorAll<HTMLElement>('mark[data-chat-find-occ]'));
+    expect(marksAfter).toHaveLength(marksBefore.length);
+    for (let i = 0; i < marksBefore.length; i += 1) {
+      expect(marksAfter[i]).toBe(marksBefore[i]);
+    }
+    expect(marksAfter[0].getAttribute('data-chat-find-mark')).toBe('match');
+    const activeAfter = Array.from(container.querySelectorAll<HTMLElement>('mark[data-chat-find-mark="active"]'));
+    expect(activeAfter).toHaveLength(2);
+    expect(activeAfter.map((el) => el.textContent).join('')).toBe('alpha');
+
+    // Updating metadata props (readOnly / localFileWorkdir) keeps CodeBlock <pre> mounted in-place.
+    rerender(
+      <Markdown
+        content={content}
+        findQuery="alpha"
+        findActiveOccurrence={2}
+        readOnly
+        localFileWorkdir="/tmp/workspace"
+      />,
+    );
+    expect(container.querySelector('pre')).toBe(preBefore);
+  });
 });

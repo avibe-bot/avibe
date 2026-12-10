@@ -99,6 +99,7 @@ export function remarkDefinitionSpans() {
       // The first definition of an identifier is the one a reference resolves to.
       if (!definitions.has(node.identifier)) definitions.set(node.identifier, [start, end]);
     });
+    if (definitions.size === 0) return;
     eachNode(tree as MdastNode, (node) => {
       if (node.type !== 'linkReference' && node.type !== 'imageReference') return;
       const span = typeof node.identifier === 'string' ? definitions.get(node.identifier) : undefined;

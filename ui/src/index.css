@@ -1523,6 +1523,12 @@ pre,
   animation: msg-highlight 3s ease-out forwards;
 }
 
+/* Isolate per-message layout/style recalculation across long transcripts without
+   clipping paint (rails/shadows) or enabling content-visibility:auto (WebKit anchor drift). */
+[data-testid='chat-transcript'] [data-message-id] {
+  contain: layout style;
+}
+
 /* Markdown rendering for agent replies (react-markdown output). No Tailwind
    typography plugin is installed, so the raw element tree is styled against
    theme tokens. Scoped to .vr-markdown so it never leaks elsewhere. */

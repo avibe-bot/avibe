@@ -141,6 +141,57 @@ describe('pickScrollAnchor', () => {
       top: 152 - CONTENT_TOP,
     });
   });
+
+  it('binary-searches long transcripts in O(log N) rect reads with exact parity for straddling, animating, and ghost rows', () => {
+    let rectReads = 0;
+    const rows = Array.from({ length: 300 }, (_, index) => {
+      const top = (index - 250) * 72 - 10; // row 250 straddles viewport.top=0 (-10..50); row 251 starts at 62
+      const el = document.createElement('div');
+      el.dataset.messageId = `m${index}`;
+      el.getBoundingClientRect = () => {
+        rectReads += 1;
+        return { top, bottom: top + 60, height: 60 } as DOMRect;
+      };
+      return el;
+    });
+    // Append an inert absolute departing ghost at the tail (same as transcriptMotion ghostOf).
+    const ghost = document.createElement('div');
+    ghost.setAttribute('inert', '');
+    ghost.getBoundingClientRect = () => {
+      rectReads += 1;
+      return { top: 5, bottom: 65, height: 60 } as DOMRect;
+    };
+    const column = document.createElement('div');
+    column.getBoundingClientRect = () => ({ top: -18000, bottom: 3600, height: 21600 }) as DOMRect;
+    column.append(...rows, ghost);
+
+    const anchor = pickScrollAnchor([...rows, ghost], VIEWPORT, -18000, column);
+    expect(anchor).toMatchObject({
+      el: rows[251],
+      rowId: 'm251',
+      top: 62 - -18000,
+      rowTop: 62 - -18000,
+    });
+    // Binary search on 300 rows takes ~9 probes + 1-2 neighbor reads (vs ~252 linear reads).
+    expect(rectReads).toBeLessThanOrEqual(20);
+
+    // Tall row 250 straddling the entire viewport: falls back to straddling row 250.
+    rows[250].getBoundingClientRect = () => ({ top: -100, bottom: 1200, height: 1300 }) as DOMRect;
+    rows[251].getBoundingClientRect = () => ({ top: 1212, bottom: 1272, height: 60 }) as DOMRect;
+    expect(pickScrollAnchor([...rows, ghost], VIEWPORT, -18000, column)).toMatchObject({
+      el: rows[250],
+      rowId: 'm250',
+    });
+
+    // Animating row at 250 is skipped cleanly in favor of row 251.
+    rows[250].getBoundingClientRect = () => ({ top: 10, bottom: 70, height: 60 }) as DOMRect;
+    rows[250].getAnimations = () => [{ playState: 'running' } as Animation];
+    rows[251].getBoundingClientRect = () => ({ top: 82, bottom: 142, height: 60 }) as DOMRect;
+    expect(pickScrollAnchor([...rows, ghost], VIEWPORT, -18000, column)).toMatchObject({
+      el: rows[251],
+      rowId: 'm251',
+    });
+  });
 });
 
 describe('anchorForTouched', () => {

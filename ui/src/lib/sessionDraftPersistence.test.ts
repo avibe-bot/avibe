@@ -772,4 +772,68 @@ describe('SessionDraftPersistence', () => {
     )).toBe('');
     expect(first.peek('session-a')).toBeNull();
   });
+
+  it('coalesces subsequent keystrokes in-place without scanning localStorage or rotating mutation keys', () => {
+    vi.useFakeTimers();
+    try {
+      const storage = new MemoryStorage();
+      for (let i = 0; i < 40; i += 1) storage.setItem(`unrelated.key.${i}`, 'value');
+      const keySpy = vi.spyOn(storage, 'key');
+      const setSpy = vi.spyOn(storage, 'setItem');
+      const removeSpy = vi.spyOn(storage, 'removeItem');
+
+      const cache = localCache(storage);
+      const persistence = new SessionDraftPersistence(cache);
+
+      // First keystroke initializes the tab-owned mutation key synchronously.
+      persistence.cache('session-a', 'h');
+      expect(setSpy).toHaveBeenCalledTimes(1);
+      expect(removeSpy).not.toHaveBeenCalled();
+
+      keySpy.mockClear();
+      setSpy.mockClear();
+      removeSpy.mockClear();
+
+      // Rapid subsequent keystrokes stay O(1) in memory: zero key() scans, zero removeItem, zero immediate setItem.
+      for (const next of ['he', 'hel', 'hell', 'hello', 'hello world']) {
+        persistence.cache('session-a', next);
+      }
+      expect(persistence.peek('session-a')).toBe('hello world');
+      expect(keySpy).not.toHaveBeenCalled();
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(removeSpy).not.toHaveBeenCalled();
+
+      // Coalesced timer flushes once in-place under the same mutationId.
+      vi.advanceTimersByTime(150);
+      expect(setSpy).toHaveBeenCalledTimes(1);
+      expect(removeSpy).not.toHaveBeenCalled();
+      expect(cache.read('session-a')).toMatchObject({
+        text: 'hello world',
+        dirty: true,
+        mutationId: 'mutation-1',
+      });
+
+      // Switching sessions flushes the previous session synchronously before writing the new one.
+      setSpy.mockClear();
+      persistence.cache('session-a', 'hello world!');
+      expect(setSpy).not.toHaveBeenCalled();
+      persistence.cache('session-b', 'other chat');
+      expect(cache.read('session-a')).toMatchObject({ text: 'hello world!', dirty: true });
+      expect(cache.read('session-b')).toMatchObject({ text: 'other chat', dirty: true });
+
+      // Sending (optimistic empty clear) flushes synchronously so a crash never revives the sent draft.
+      persistence.cache('session-a', '');
+      expect(cache.read('session-a')).toMatchObject({ text: '', dirty: true });
+
+      // discardAll cancels pending coalesced timers so no ghost draft is written after sign-out.
+      persistence.cache('session-b', 'other chat edited');
+      persistence.discardAll();
+      setSpy.mockClear();
+      vi.advanceTimersByTime(500);
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(cache.read('session-b')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
