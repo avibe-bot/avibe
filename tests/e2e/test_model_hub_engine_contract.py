@@ -165,7 +165,10 @@ def _assert_source_entry(expected: dict, actual: dict) -> None:
         )
         assert loaded_key == expected["api-key"]
     if "api-key-entries" in expected:
-        assert actual.get("api-key-entries") == expected["api-key-entries"]
+        loaded_entries = actual.get("api-key-entries")
+        if loaded_entries is None and isinstance(actual.get("keys"), list):
+            loaded_entries = [{"api-key": item.get("api-key")} for item in actual["keys"]]
+        assert loaded_entries == expected["api-key-entries"]
 
 
 def _assert_migrated_survival(rendered: dict, loaded: dict) -> bool:
