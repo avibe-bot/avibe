@@ -8301,11 +8301,18 @@ def expire_active_grants(
     *,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     reason: str = "grant-expired-agent-cache-reset",
+    resident_agent_only: bool = False,
 ) -> int:
     rows = [
         dict(row)
         for row in conn.execute(select(vault_grants).where(vault_grants.c.status.in_(ACTIVE_GRANT_STATES))).mappings()
     ]
+    if resident_agent_only:
+        rows = [
+            row
+            for row in rows
+            if not _grant_members_are_standard_secrets(conn, _grant_member_names(row))
+        ]
     return _expire_grant_rows(conn, rows, cache=cache, reason=reason)
 
 

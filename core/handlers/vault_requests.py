@@ -25,14 +25,17 @@ def _arguments(request: ControlRequest) -> Namespace:
         "auth": "", "url": "", "method": "GET", "header": None,
         "body_b64": None, "input_error": None, "session_id": None,
         "caller_pid": None, "approval_wait": None, "no_approval_wait": False,
-        "provision_request_id": None,
+        "provision_request_id": None, "prior_approval_request_id": None,
     }
     if request.operation == "vault.fetch.await":
         defaults = {"request_id": "", "timeout": 0.0, "session_id": None}
     if request.arguments.keys() - defaults.keys():
         raise ValueError("Unknown Vault fetch arguments")
     values = {**defaults, **request.arguments}
-    for key in ("auth", "url", "method", "body_b64", "session_id", "request_id", "provision_request_id"):
+    for key in (
+        "auth", "url", "method", "body_b64", "session_id",
+        "request_id", "provision_request_id", "prior_approval_request_id",
+    ):
         if key in values and values[key] is not None and not isinstance(values[key], str):
             raise ValueError("Invalid Vault fetch arguments")
     for key in ("approval_wait", "timeout"):
@@ -57,6 +60,57 @@ def _arguments(request: ControlRequest) -> Namespace:
         except (ValueError, binascii.Error) as exc:
             raise ValueError("Invalid Vault fetch body") from exc
     return Namespace(**values)
+
+
+def _is_cache_reset_successor(
+    engine,
+    prior_request_id: str | None,
+    *,
+    secret_name: str,
+    session_id: str | None,
+    replacement_id: str | None,
+) -> bool:
+    """Whether ``replacement_id`` succeeds an approved fetch whose grant was reset in cache."""
+    from sqlalchemy import select
+    from storage import vault_service
+
+    if not prior_request_id or not replacement_id or prior_request_id == replacement_id:
+        return False
+    try:
+        with engine.connect() as conn:
+            prior = vault_service.get_request(conn, prior_request_id, audience=vault_service.REQUEST_AUDIENCE_AGENT)
+            if (
+                prior.get("request_type") != "access"
+                or prior.get("status") != "approved"
+                or (prior.get("delivery") or {}).get("mode") != "fetch"
+                or prior.get("secret_name") != secret_name
+            ):
+                return False
+            prior_session = (prior.get("delivery") or {}).get("session_id") or (prior.get("requester") or {}).get("session_id")
+            if session_id and prior_session and prior_session != session_id:
+                return False
+            expired_grant_ids = [
+                str(row["id"])
+                for row in conn.execute(
+                    select(vault_service.vault_grants.c.id).where(
+                        vault_service.vault_grants.c.request_id == prior_request_id,
+                        vault_service.vault_grants.c.status == "expired",
+                    )
+                ).mappings()
+            ]
+            if not expired_grant_ids:
+                return False
+            reset_event = conn.execute(
+                select(vault_service.vault_audit.c.id).where(
+                    vault_service.vault_audit.c.grant_id.in_(expired_grant_ids),
+                    vault_service.vault_audit.c.event.in_(
+                        ("grant-expired-agent-cache-reset", "grant-expired-agent-cache-missing")
+                    ),
+                ).limit(1)
+            ).first()
+            return reset_event is not None
+    except Exception:
+        return False
 
 
 def _fetch(args: Namespace, engine) -> dict[str, Any]:
@@ -173,6 +227,28 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                     text = f"secret '{args.auth}' not found" if code == "secret_not_found" else str(exc)
                     error = cli.TaskCliError(text, code=code, help_command=HELP)
                     break
+        if (
+            not handoff_started
+            and isinstance(error, cli.TaskCliError)
+            and error.code == "approval_required"
+            and isinstance(error.details, dict)
+            and error.details.get("request_id")
+            and _is_cache_reset_successor(
+                engine,
+                getattr(args, "prior_approval_request_id", None),
+                secret_name=name,
+                session_id=args.session_id,
+                replacement_id=error.details.get("request_id"),
+            )
+        ):
+            error = cli.TaskCliError(
+                str(error),
+                code=error.code,
+                hint=error.hint,
+                help_command=error.help_command,
+                example=error.example,
+                details={**error.details, "replacement": True},
+            )
         payload = cli._task_error_payload(error, help_command=HELP)
         response = result(payload, execution=execution)
         # Only an explicit pre-handoff approval result (nothing executed) permits continuation.

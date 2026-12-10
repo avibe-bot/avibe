@@ -13192,7 +13192,12 @@ def cmd_vault_fetch(args):
         arguments["input_error"] = _task_error_payload(exc, help_command=help_command)
     response = _vault_control_request("vault.fetch", arguments, timeout=125.0)
     approval = response.get("approval")
-    if approval is not None and response["execution"] == "not_executed" and response["payload"].get("code") == "approval_required":
+    if (
+        approval is not None
+        and not original_no_approval_wait
+        and response["execution"] == "not_executed"
+        and response["payload"].get("code") == "approval_required"
+    ):
         waited_replacement = bool((response["payload"].get("details") or {}).get("replacement"))
         while approval is not None:
             response = _wait_for_vault_fetch_approval(args, approval)
@@ -13210,7 +13215,12 @@ def cmd_vault_fetch(args):
             # The previous fetch proved no handoff. Continue once with the same
             # bytes and canonical record; allow at most one replacement-card wait
             # when avault rejects the grant pre-handoff (execution == "not_executed").
-            arguments.update(auth=approval["auth"], no_approval_wait=True, approval_wait=None)
+            arguments.update(
+                auth=approval["auth"],
+                no_approval_wait=True,
+                approval_wait=None,
+                prior_approval_request_id=approval["request_id"],
+            )
             if "provision_request_id" in approval:
                 arguments["provision_request_id"] = approval["provision_request_id"]
             response = _vault_control_request("vault.fetch", arguments, timeout=125.0)

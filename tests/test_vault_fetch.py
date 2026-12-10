@@ -804,9 +804,13 @@ def _wire_fake_resident_agent_manager(
             return None if self._alive else 0
 
     def _spawn_locked() -> None:
+        from vibe.avault_agent import _binary_identity
+
         manager.binary_identity_path.unlink(missing_ok=True)
         manager._spawned_binary = manager._binary_resolver()
+        manager._spawned_identity = _binary_identity(manager._spawned_binary)
         manager._spawned_store_args = manager._store_args()
+        manager._spawned_fingerprint = None
         gen = f"{binary.read_text(encoding='utf-8')}-{len(servers)}"
         server = _StatefulResidentAgentServer(socket_path, generation=gen).start()
         servers.append(server)
@@ -828,7 +832,9 @@ def _wire_fake_resident_agent_manager(
     return manager
 
 
-def _approve_pending_fetch_through_resident_agent(*, session_id: str, seen_request_ids: set[str]) -> dict:
+def _approve_pending_fetch_through_resident_agent(
+    *, session_id: str, seen_request_ids: set[str], secret_name: str = "PROTECTED_WRITE_TOKEN"
+) -> dict:
     from vibe import api
 
     deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
@@ -845,15 +851,26 @@ def _approve_pending_fetch_through_resident_agent(*, session_id: str, seen_reque
             req = pending[0]
             seen_request_ids.add(req["id"])
             pubkey = api.avault_agent_pubkey()
+            option = req["card"]["grant_options"][0]
             with cli._open_vault_engine().begin() as conn:
-                grant = _grant_from_request(conn, req, session_id=session_id)
+                # Mirror production create_vault_grant: create pending-cache grant first,
+                # relay DEKs into the verified resident agent, then publish readiness.
+                grant = vault_service.create_grant(
+                    conn,
+                    member_names=option["member_snapshot"],
+                    source_selector=option["source_selector"],
+                    purpose=option["purpose"],
+                    session_id=session_id,
+                    request_id=req["id"],
+                    cache_ready=False,
+                )
             api.avault_agent_grant(
                 grant_id=grant["id"],
                 purpose="fetch",
                 ttl_secs=300,
                 deks=[
                     {
-                        "name": "SUPABASE_OPS_WRITE_TOKEN",
+                        "name": secret_name,
                         "dek_blindbox": {"scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "e", "ct": "c"},
                         "approval": {"nonce": "bm9uY2UtMTIzNDU2", "expires_at_unix": 4102444800},
                     }
@@ -879,7 +896,7 @@ def test_stale_resident_agent_after_upgrade_rotates_before_approval_and_delivers
     manager = _wire_fake_resident_agent_manager(tmp_path, monkeypatch, binary=binary, store_args=[], servers=servers)
 
     # Seed a stale pre-rc11 resident agent (legacy binary.json lacking store_args -> defaults to ["--store", "file"])
-    # still listening on avault.sock, matching the 03:16 -> 11:18 rc11 upgrade state on macOS.
+    # still listening on avault.sock, matching the pre-rc11 -> rc11 upgrade state on macOS.
     stale_server = _StatefulResidentAgentServer(manager.socket_path, generation="stale-pre-rc11").start()
     servers.append(stale_server)
     legacy_identity = _binary_identity(str(binary))
@@ -890,10 +907,10 @@ def test_stale_resident_agent_after_upgrade_rotates_before_approval_and_delivers
     with cli._open_vault_engine().begin() as conn:
         vault_service.create_secret(
             conn,
-            name="SUPABASE_OPS_WRITE_TOKEN",
+            name="PROTECTED_WRITE_TOKEN",
             protection="protected",
-            sealed=_sealed("supabase_write"),
-            policy={"allowed_hosts": ["api.supabase.com"]},
+            sealed=_sealed("protected_write"),
+            policy={"allowed_hosts": ["api.example.com"]},
         )
 
     approved: dict = {}
@@ -907,8 +924,8 @@ def test_stale_resident_agent_after_upgrade_rotates_before_approval_and_delivers
     try:
         code = cli.cmd_vault_fetch(
             _ns(
-                auth="SUPABASE_OPS_WRITE_TOKEN",
-                url="https://api.supabase.com/v1/projects/x/keys",
+                auth="PROTECTED_WRITE_TOKEN",
+                url="https://api.example.com/v1/projects/x/keys",
                 method="POST",
                 session_id="ses_ops",
                 approval_wait=APPROVAL_POLL_TIMEOUT,
@@ -948,10 +965,10 @@ def test_binary_upgrade_between_two_fetches_rotates_and_waits_for_replacement_ap
     with cli._open_vault_engine().begin() as conn:
         vault_service.create_secret(
             conn,
-            name="SUPABASE_OPS_WRITE_TOKEN",
+            name="PROTECTED_WRITE_TOKEN",
             protection="protected",
-            sealed=_sealed("supabase_write"),
-            policy={"allowed_hosts": ["api.supabase.com"]},
+            sealed=_sealed("protected_write"),
+            policy={"allowed_hosts": ["api.example.com"]},
         )
 
     seen_ids: set[str] = set()
@@ -967,8 +984,8 @@ def test_binary_upgrade_between_two_fetches_rotates_and_waits_for_replacement_ap
         t1.start()
         code1 = cli.cmd_vault_fetch(
             _ns(
-                auth="SUPABASE_OPS_WRITE_TOKEN",
-                url="https://api.supabase.com/v1/projects/x/keys",
+                auth="PROTECTED_WRITE_TOKEN",
+                url="https://api.example.com/v1/projects/x/keys",
                 method="POST",
                 session_id="ses_ops",
                 approval_wait=APPROVAL_POLL_TIMEOUT,
@@ -993,8 +1010,8 @@ def test_binary_upgrade_between_two_fetches_rotates_and_waits_for_replacement_ap
         t2.start()
         code2 = cli.cmd_vault_fetch(
             _ns(
-                auth="SUPABASE_OPS_WRITE_TOKEN",
-                url="https://api.supabase.com/v1/projects/x/keys",
+                auth="PROTECTED_WRITE_TOKEN",
+                url="https://api.example.com/v1/projects/x/keys",
                 method="POST",
                 session_id="ses_ops",
                 approval_wait=APPROVAL_POLL_TIMEOUT,
@@ -1147,3 +1164,83 @@ def test_fetch_waits_for_replacement_card_after_midflight_pre_handoff_reset_and_
     assert cap_calls["count"] == 2
     assert err_cap["code"] == "approval_required"
     assert err_cap["details"]["request_id"].startswith("vrq_")
+
+
+def test_fetch_recovers_when_another_request_resets_cache_before_retry_resolves_grant(capfd, monkeypatch):
+    """If another request expires this caller's approved grant in DB via grant-expired-agent-cache-reset
+    after the first await succeeds and before the retry resolves its grant, the successor card is marked
+    as a replacement and cmd_vault_fetch waits once and delivers."""
+    from vibe import api
+
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="GH_PAT_RACE",
+            protection="protected",
+            sealed=_sealed("gh_pat_race"),
+            policy={"allowed_hosts": ["api.example.com"]},
+        )
+
+    seen_ids: set[str] = set()
+    real_wait = cli._wait_for_vault_fetch_approval
+    wait_count = {"n": 0}
+
+    def wait_and_simulate_other_request_reset(args, approval):
+        wait_count["n"] += 1
+        res = real_wait(args, approval)
+        if wait_count["n"] == 1:
+            # Another concurrent request resets the resident agent cache before our retry runs.
+            with cli._open_vault_engine().begin() as conn:
+                vault_service.expire_active_grants(
+                    conn,
+                    reason="grant-expired-agent-cache-reset",
+                    resident_agent_only=True,
+                )
+        return res
+
+    def approve_two():
+        for _ in range(2):
+            deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
+            while time.monotonic() < deadline:
+                with cli._open_vault_engine().begin() as conn:
+                    pending = [
+                        req
+                        for req in vault_service.list_requests(conn, status="pending")
+                        if req.get("request_type") == "access"
+                        and req.get("secret_name") == "GH_PAT_RACE"
+                        and req["id"] not in seen_ids
+                    ]
+                    if pending:
+                        req = pending[0]
+                        seen_ids.add(req["id"])
+                        _grant_from_request(conn, req, session_id="ses_race")
+                        break
+                time.sleep(0.01)
+
+    delivered: list[str] = []
+
+    def deliver_fetch(**kwargs):
+        delivered.append(kwargs["grant_id"])
+        return {"status": 200, "headers": {}, "body": '{"race_recovered":true}'}
+
+    monkeypatch.setattr(cli, "_wait_for_vault_fetch_approval", wait_and_simulate_other_request_reset)
+    monkeypatch.setattr(api, "avault_agent_deliver_fetch", deliver_fetch)
+
+    approver = threading.Thread(target=approve_two)
+    approver.start()
+    code = cli.cmd_vault_fetch(
+        _ns(
+            auth="GH_PAT_RACE",
+            url="https://api.example.com/v1/items",
+            method="POST",
+            session_id="ses_race",
+            approval_wait=APPROVAL_POLL_TIMEOUT,
+        )
+    )
+    approver.join(timeout=APPROVAL_POLL_TIMEOUT)
+    captured = capfd.readouterr()
+
+    assert code == 0, captured.err
+    assert captured.out == '{"race_recovered":true}'
+    assert wait_count["n"] == 2
+    assert len(delivered) == 1

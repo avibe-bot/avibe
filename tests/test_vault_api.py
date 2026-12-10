@@ -3533,27 +3533,143 @@ def test_agent_grant_rejects_mismatched_resident_agent_before_relay(monkeypatch)
 def test_agent_deliver_fetch_marks_missing_grant_as_pre_handoff(monkeypatch):
     from vibe.avault_agent import AvaultAgentError
 
-    class FakeClient:
-        def deliver_fetch(self, **kwargs):
-            raise AvaultAgentError("grant is missing or expired")
-
     class FakeManager:
+        def __init__(self, message: str) -> None:
+            self._message = message
+
         def serves_current_binary(self):
             return True
 
         def client(self, *, timeout=None):
+            msg = self._message
+
+            class FakeClient:
+                def deliver_fetch(self, **kwargs):
+                    raise AvaultAgentError(msg)
+
+                def deliver_run(self, **kwargs):
+                    raise AvaultAgentError(msg)
+
             return FakeClient()
 
     monkeypatch.setattr(api, "_require_avault_fetch_surface", lambda _feature, floor=None: None)
-    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
 
-    with pytest.raises(api.AvaultPreHandoffError, match="grant is missing or expired"):
-        api.avault_agent_deliver_fetch(
+    for wire_frame in ("grant is missing or expired", "open failed: grant does not cover secret"):
+        monkeypatch.setattr(api, "_avault_agent_manager", lambda m=wire_frame: FakeManager(m))
+        with pytest.raises(api.AvaultPreHandoffError):
+            api.avault_agent_deliver_fetch(
+                grant_id="vgr_missing",
+                name="GRANT_KEY",
+                sealed=_sealed(),
+                request=dict(_FETCH_REQUEST),
+            )
+
+    # Named open coverage rejection on deliver.run is pre-handoff.
+    monkeypatch.setattr(
+        api, "_avault_agent_manager", lambda: FakeManager("open failed for API_KEY: grant does not cover secret")
+    )
+    with pytest.raises(api.AvaultPreHandoffError):
+        api.avault_agent_deliver_run(
             grant_id="vgr_missing",
-            name="GRANT_KEY",
-            sealed=_sealed(),
-            request=dict(_FETCH_REQUEST),
+            secrets=[{"name": "API_KEY", "env": "API_KEY", "envelope": _sealed()}],
+            command=["true"],
         )
+
+    # Post-egress / wrapped upstream errors MUST NOT be misclassified as pre-handoff.
+    for uncertain in (
+        "fetch request failed: grant is missing or expired",
+        "upstream returned: grant does not cover secret",
+        "resident avault agent predates the installed avault binary",
+    ):
+        monkeypatch.setattr(api, "_avault_agent_manager", lambda m=uncertain: FakeManager(m))
+        with pytest.raises(api.AvaultError) as exc:
+            api.avault_agent_deliver_fetch(
+                grant_id="vgr_live",
+                name="GRANT_KEY",
+                sealed=_sealed(),
+                request=dict(_FETCH_REQUEST),
+            )
+        assert not isinstance(exc.value, api.AvaultPreHandoffError)
+
+
+def test_resident_agent_reset_preserves_standard_tier_approvals_and_expires_protected(tmp_path, monkeypatch):
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="STD_ASK_KEY",
+            protection="standard",
+            sealed=_sealed("std"),
+            policy={"always_ask": True, "allowed_hosts": ["api.example.com"]},
+        )
+        vault_service.create_secret(
+            conn,
+            name="PROT_KEY",
+            protection="protected",
+            sealed=_sealed("prot"),
+            policy={"allowed_hosts": ["api.example.com"]},
+        )
+        std_req = vault_service.create_access_request(
+            conn, "STD_ASK_KEY", purpose="fetch", requester={"session_id": "ses_mix"}, delivery={"session_id": "ses_mix", "mode": "fetch"}
+        )
+        prot_req = vault_service.create_access_request(
+            conn, "PROT_KEY", purpose="fetch", requester={"session_id": "ses_mix"}, delivery={"session_id": "ses_mix", "mode": "fetch"}
+        )
+        std_grant = vault_service.create_grant(
+            conn,
+            member_names=["STD_ASK_KEY"],
+            source_selector={"env": ["STD_ASK_KEY"]},
+            purpose="fetch",
+            session_id="ses_mix",
+            request_id=std_req["id"],
+            grant_duration="one-time",
+        )
+        prot_grant = vault_service.create_grant(
+            conn,
+            member_names=["PROT_KEY"],
+            source_selector={"env": ["PROT_KEY"]},
+            purpose="fetch",
+            session_id="ses_mix",
+            request_id=prot_req["id"],
+        )
+
+    class FakeManager:
+        def __init__(self) -> None:
+            self.socket_path = tmp_path / "missing.sock"
+            self.reset = Mock()
+
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
+    api._fail_closed_resident_agent_after_release_failure()
+
+    with api._vault_engine().connect() as conn:
+        std_status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == std_grant["id"])
+        ).scalar_one()
+        prot_status = conn.execute(
+            select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == prot_grant["id"])
+        ).scalar_one()
+    assert std_status == "active"
+    assert prot_status == "expired"
+
+
+def test_delayed_release_failure_does_not_wipe_rotated_agent_generation(tmp_path, monkeypatch):
+    reset_mock = Mock()
+    socket_path = tmp_path / "avault.sock"
+
+    class RotatedManager:
+        def __init__(self) -> None:
+            self.socket_path = socket_path
+            self.reset = reset_mock
+
+        def recorded_identity(self):
+            return {"binary": "/bin/avault", "fingerprint": "fp-new-gen"}
+
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: RotatedManager())
+    api._fail_closed_resident_agent_after_release_failure(
+        expected_identity={"binary": "/bin/avault", "fingerprint": "fp-old-gen"}
+    )
+
+    reset_mock.assert_not_called()
 
 
 def test_agent_deliver_run_reuses_resident_agent_socket(monkeypatch):

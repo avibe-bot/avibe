@@ -437,3 +437,150 @@ def test_agent_manager_ensure_current_binary_rotates_legacy_store_args_and_skips
     assert mismatches == ["rotated"]
     assert spawns == [[], []]
     assert manager.serves_current_binary() is True
+
+
+def test_agent_manager_rejects_binary_swap_during_startup_and_rotates(tmp_path, monkeypatch):
+    from vibe.avault_agent import AvaultAgentBinaryMismatchError, _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.15")
+    socket_path = Path(tempfile.mkdtemp(prefix="avault-swap-", dir="/tmp")) / "s"
+    manager = AvaultAgentManager(
+        socket_path=socket_path,
+        binary_resolver=lambda: str(binary),
+        store_args=lambda: [],
+    )
+    terminated: list[str] = []
+    spawn_generations: list[str] = []
+
+    class MockProcess:
+        def __init__(self, gen: str) -> None:
+            self.gen = gen
+            self.alive = True
+
+        def poll(self):
+            return None if self.alive else 0
+
+    def _spawn() -> None:
+        manager.binary_identity_path.unlink(missing_ok=True)
+        manager._spawned_binary = manager._binary_resolver()
+        manager._spawned_identity = _binary_identity(manager._spawned_binary)
+        manager._spawned_store_args = manager._store_args()
+        gen = binary.read_text()
+        spawn_generations.append(gen)
+        manager._process = MockProcess(gen)
+
+    def _wait() -> None:
+        # Simulate atomic binary replacement between exec and socket readiness on the first spawn.
+        if len(spawn_generations) == 1:
+            binary.write_text("avault-0.1.16-replaced-mid-spawn")
+        manager._spawned_fingerprint = f"fp-{len(spawn_generations)}"
+
+    def _term() -> None:
+        proc = manager._process
+        manager._process = None
+        if proc is not None:
+            proc.alive = False
+            terminated.append(proc.gen)
+
+    monkeypatch.setattr(manager, "_spawn_locked", _spawn)
+    monkeypatch.setattr(manager, "_wait_for_socket_locked", _wait)
+    monkeypatch.setattr(manager, "_terminate_process_locked", _term)
+    monkeypatch.setattr(manager, "_socket_fingerprint", lambda: manager._spawned_fingerprint if manager._process else None)
+
+    # Direct ensure_running() must refuse to record the new binary's identity for the old child.
+    with pytest.raises(AvaultAgentBinaryMismatchError):
+        manager.ensure_running()
+    assert terminated == ["avault-0.1.15"]
+    assert not manager.binary_identity_path.exists()
+    assert manager.serves_current_binary() is False
+
+    # ensure_current_binary() cleanly starts the new binary and records its matching identity.
+    mismatches: list[bool] = []
+    manager.ensure_current_binary(on_mismatch=lambda: mismatches.append(True))
+    assert spawn_generations == ["avault-0.1.15", "avault-0.1.16-replaced-mid-spawn"]
+    assert manager.serves_current_binary(fingerprint="fp-2") is True
+
+
+def test_two_independent_managers_serialize_rotation_across_shared_socket(tmp_path, monkeypatch):
+    from vibe.avault_agent import _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.15")
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-xproc-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+
+    # Two independent managers (modeling Web UI process + Controller process sharing one socket).
+    web_mgr = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+    ctrl_mgr = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
+
+    # Seed legacy pre-rc11 sidecar without store_args.
+    legacy = _binary_identity(str(binary))
+    assert legacy is not None
+    web_mgr.binary_identity_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    live_fp = {"value": "fp-stale"}
+    web_started = threading.Event()
+    allow_web_finish = threading.Event()
+    spawns: list[str] = []
+    mismatches: list[str] = []
+
+    class MockProcess:
+        def poll(self):
+            return None
+
+    def _wire(mgr: AvaultAgentManager, label: str, *, pause_in_spawn: bool = False) -> None:
+        def _spawn() -> None:
+            mgr.binary_identity_path.unlink(missing_ok=True)
+            mgr._spawned_binary = mgr._binary_resolver()
+            mgr._spawned_identity = _binary_identity(mgr._spawned_binary)
+            mgr._spawned_store_args = mgr._store_args()
+            if pause_in_spawn:
+                web_started.set()
+                assert allow_web_finish.wait(2.0)
+            live_fp["value"] = f"fp-fresh-{label}"
+            mgr._spawned_fingerprint = live_fp["value"]
+            spawns.append(label)
+            mgr._process = MockProcess()
+
+        monkeypatch.setattr(mgr, "_spawn_locked", _spawn)
+        monkeypatch.setattr(mgr, "_wait_for_socket_locked", lambda: None)
+        monkeypatch.setattr(mgr, "_socket_fingerprint", lambda: live_fp["value"])
+
+    _wire(web_mgr, "web", pause_in_spawn=True)
+    _wire(ctrl_mgr, "ctrl")
+
+    def run_web() -> None:
+        def _web_mismatch() -> None:
+            mismatches.append("web")
+            web_mgr.reset()
+            live_fp["value"] = None
+
+        web_mgr.ensure_current_binary(on_mismatch=_web_mismatch)
+
+    t_web = threading.Thread(target=run_web)
+    t_web.start()
+    assert web_started.wait(2.0)
+
+    ctrl_done = threading.Event()
+    ctrl_result: dict[str, bool] = {}
+
+    def run_ctrl() -> None:
+        # Controller waits on the shared cross-process lock, then sees web's fresh generation!
+        with ctrl_mgr.lifecycle_lock(create_parent=False):
+            ctrl_result["serves_current"] = ctrl_mgr.serves_current_binary(fingerprint=live_fp["value"])
+        ctrl_done.set()
+
+    t_ctrl = threading.Thread(target=run_ctrl)
+    t_ctrl.start()
+    time.sleep(0.05)
+    assert not ctrl_done.is_set(), "controller must block on the cross-process socket lock while web rotates"
+    allow_web_finish.set()
+    t_web.join(2.0)
+    t_ctrl.join(2.0)
+
+    assert not t_web.is_alive() and not t_ctrl.is_alive()
+    assert spawns == ["web"]
+    assert mismatches == ["web"]
+    assert ctrl_result == {"serves_current": True}
+    assert ctrl_mgr.serves_current_binary(fingerprint="fp-fresh-web") is True
