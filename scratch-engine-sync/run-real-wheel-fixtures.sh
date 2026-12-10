@@ -19,7 +19,8 @@ fi
 cd "$work/harness"
 status=0
 env -i PATH="$PATH" HOME="$work/$side/home" XDG_CONFIG_HOME="$work/$side/xdg" \
-  PYTHONDONTWRITEBYTECODE=1 MATRIX_ROWS="$work/$side/rows" VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH="$work/$side/local.json" \
+  PYTHONDONTWRITEBYTECODE=1 MATRIX_ROWS="$work/$side/rows" MATRIX_CLAUDE_STACK="${MATRIX_CLAUDE_STACK:-0}" \
+  VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH="$work/$side/local.json" \
   bash "$root/scripts/ci_loopback_only.sh" "$work/venv/bin/python" -m pytest -p no:cacheprovider \
   -m e2e_model_hub --tb=short --show-capture=no --basetemp="$work/$side/pytest-tmp" \
   --junitxml="$work/$side/status.xml" tests/e2e/test_sync_grouping_ordinary.py tests/e2e/test_sync_grouping_oauth.py \

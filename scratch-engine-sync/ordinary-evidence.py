@@ -1,6 +1,7 @@
 """Redact ordinary-turn captures and record blocking leaf-level differences."""
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -48,6 +49,19 @@ def evidence(junit, rows, status):
             }],
             'inference_requests': int(diag['inference_requests']), 'control_requests': int(diag['control_requests']),
         }
+        stack = file.with_suffix('.private-stack')
+        if stack.is_file():
+            # Export only allowlisted Go function symbols, not arguments or full goroutine traces.
+            allowed = re.compile(r'^((?:github\.com/router-for-me/CLIProxyAPI/v8/[\w./-]+|net/http)\.'
+                                 r'(?:\(\*?\w+\)\.)?[\w.-]+)\(')
+            symbols = []
+            for thread in stack.read_text(errors='replace').split('\n\ngoroutine '):
+                if not any(marker in thread for marker in ('claude_executor', 'ordered_conn.go', 'utls_client.go')):
+                    continue
+                functions = [match[1] for line in thread.splitlines() if (match := allowed.match(line))]
+                if functions:
+                    symbols.append(functions[:20])
+            transport[file.stem]['engine_stack_symbols'] = symbols[:12]
     return {'pytest_exit': status, 'cases': cases, 'captured': captured, 'transport': transport}
 
 
