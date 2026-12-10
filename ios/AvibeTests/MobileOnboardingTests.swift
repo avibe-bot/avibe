@@ -7322,11 +7322,12 @@ final class MobileOnboardingTests: XCTestCase {
         let defaults = makeDefaults()
         let initial = FakeMobileAuthTransport()
         initial.session = snapshot(accountID: "account-1")
-        let first = makeCoordinator(defaults: defaults, transports: [initial])
+        let first = makeCoordinator(defaults: defaults, transports: [initial, FakeMobileAuthTransport()])
         first.activateAccountSurface()
         _ = try await first.bootstrap()
-        _ = try first.openInstance(id: "instance-1")
-        let expectedOrigin = try XCTUnwrap(WebOrigin(url: try XCTUnwrap(first.selectedInstance?.url))).serialized
+        _ = try first.selectInstance(id: "instance-1")
+        let selectedURL = try XCTUnwrap(first.selectedInstance?.url)
+        let expectedOrigin = try XCTUnwrap(WebOrigin(url: selectedURL)).serialized
 
         // Cold relaunch restoring the cached snapshot from disk: `confirmedListedOrigin`
         // MUST stay `.unconfirmed` until avibe.bot answers in this process.
@@ -7338,7 +7339,7 @@ final class MobileOnboardingTests: XCTestCase {
         var relaunchedRef: MobileSessionCoordinator?
         let relaunched = makeCoordinator(
             defaults: defaults,
-            transports: [refreshTransport, FakeMobileAuthTransport()],
+            transports: [refreshTransport, FakeMobileAuthTransport(), FakeMobileAuthTransport()],
             onHealthAccountEvent: { event in
                 switch event {
                 case .authenticated:
@@ -7401,17 +7402,17 @@ final class MobileOnboardingTests: XCTestCase {
         let defaults2 = makeDefaults()
         let seedTransport = FakeMobileAuthTransport()
         seedTransport.session = snapshot(accountID: "account-1")
-        let seeded = makeCoordinator(defaults: defaults2, transports: [seedTransport])
+        let seeded = makeCoordinator(defaults: defaults2, transports: [seedTransport, FakeMobileAuthTransport()])
         seeded.activateAccountSurface()
         _ = try await seeded.bootstrap()
-        _ = try seeded.openInstance(id: "instance-1")
+        _ = try seeded.selectInstance(id: "instance-1")
 
         var observedDuringUnconfirmedLogout: DeviceListedOrigin?
         var observedDuringUnconfirmedPushCleanup: DeviceListedOrigin?
         var unconfirmedRef: MobileSessionCoordinator?
         let unconfirmed = makeCoordinator(
             defaults: defaults2,
-            transports: [FakeMobileAuthTransport(), FakeMobileAuthTransport()],
+            transports: [FakeMobileAuthTransport(), FakeMobileAuthTransport(), FakeMobileAuthTransport()],
             onHealthAccountEvent: { event in
                 if case .signedOut(explicit: true) = event {
                     observedDuringUnconfirmedLogout = unconfirmedRef?.confirmedListedOrigin(
