@@ -1,13 +1,14 @@
 // Settings › Models: Source list (SourceDetailPanel) and Add Model (BackendModelPickerDialog)
-// comparing absent family declarations vs explicitly server-declared model families.
+// comparing three distinct server-projected states:
+// 1. Known-picker (`picker: "no"` excluded server-side): one declared family row with plain ID
+//    and four effort chips; excluded tiered/Sonar rows do not appear (including when configured).
+// 2. Unknown-picker (`picker: "unknown"` preserved server-side with family declaration): declared
+//    family row plus preserved exact IDs (`-tiered-high`, `-tiered-xhigh`, `-sonar`) ungrouped.
+// 3. Absent family declarations: raw listed IDs verbatim in the pre-existing Model ID / compact
+//    one-line layouts with zero frontend parsing or grouping.
 //
 // All model inventories below are synthetic fixtures (no live catalog, credentials, or account
-// labels). Both surfaces render the shipped components directly: when the server supplies
-// `family_efforts`, ordinary effort variants render as one row showing the display name, plain
-// declared ID beneath it, and separate localized effort chips; tiered routes and nameless Sonar
-// carry no `family_efforts`, are never grouped by display name, and keep full IDs legible on
-// phones. When `family_efforts` is absent, every raw listed ID renders verbatim with zero
-// frontend re-parsing or grouping.
+// labels). Both surfaces render the shipped components directly from the server contract.
 import { BackendModelPickerDialog } from '@/components/settings/models/BackendModelPickerDialog';
 import { SourceDetailPanel } from '@/components/settings/models/SourceDetailPanel';
 import type { TrackSourceMutation } from '@/components/settings/models/mutationSettlement';
@@ -37,7 +38,7 @@ const rawModel = (
   ...extra,
 });
 
-// Synthetic Gemini Hub subscription Source without family declarations (7 raw rows).
+// 3. Absent family declarations: 7 raw listed rows verbatim.
 const geminiAbsentSource: Source = source(GEMINI_SOURCE.id, {
   kind: 'subscription',
   vendor: 'gemini',
@@ -60,16 +61,24 @@ const geminiAbsentSource: Source = source(GEMINI_SOURCE.id, {
   adopted_by: [{ backend: 'vibey', menu_model: 'gemini-4-hydrogen-high' }],
 });
 
-// Synthetic Gemini Hub subscription Source with server-projected `family_efforts` (4 rows).
-const geminiDeclaredSource: Source = {
+const declaredFamilyRow = rawModel('gemini-4-hydrogen', {
+  display_name: 'Gemini 4 Hydrogen',
+  reasoning_efforts: HYDROGEN_EFFORTS,
+  reasoning_efforts_source: 'upstream',
+  family_efforts: HYDROGEN_EFFORTS,
+});
+
+// 1. Known-picker (`picker: "no"` already excluded server-side): one family row only.
+const geminiKnownPickerSource: Source = {
+  ...geminiAbsentSource,
+  models: [declaredFamilyRow],
+};
+
+// 2. Unknown-picker (`picker: "unknown"` preserved server-side with family declaration): 4 rows.
+const geminiUnknownPickerSource: Source = {
   ...geminiAbsentSource,
   models: [
-    rawModel('gemini-4-hydrogen', {
-      display_name: 'Gemini 4 Hydrogen',
-      reasoning_efforts: HYDROGEN_EFFORTS,
-      reasoning_efforts_source: 'upstream',
-      family_efforts: HYDROGEN_EFFORTS,
-    }),
+    declaredFamilyRow,
     rawModel('gemini-4-hydrogen-tiered-high', {
       display_name: 'Gemini 4 Hydrogen',
       reasoning_efforts: HYDROGEN_EFFORTS,
@@ -103,7 +112,7 @@ const rawCandidate = (
   ...extra,
 });
 
-// Add Model candidates when family declaration is absent/unknown (7 raw rows verbatim).
+// 3. Add Model when family declaration is absent (7 raw rows verbatim).
 const absentPickerApi = {
   ...baseApi,
   '/api/session': { remote: false },
@@ -137,32 +146,48 @@ const declaredFamilyCandidate = rawCandidate('gemini-4-hydrogen', 'Gemini 4 Hydr
   ],
 });
 
-const tieredAndSonarCandidates: ModelCandidate[] = [
+const unknownPickerExtraCandidates: ModelCandidate[] = [
   rawCandidate('gemini-4-hydrogen-tiered-high', 'Gemini 4 Hydrogen', { reasoning_efforts: HYDROGEN_EFFORTS }),
   rawCandidate('gemini-4-hydrogen-tiered-xhigh', 'Gemini 4 Hydrogen', { reasoning_efforts: HYDROGEN_EFFORTS }),
   rawCandidate('gemini-4-hydrogen-sonar', null),
 ];
 
-const declaredPickerApi = {
+// 1a. Known-picker (`picker: "no"` excluded server-side), family not yet added: 1 row only.
+const knownPickerApi = {
   ...baseApi,
   '/api/session': { remote: false },
   '/api/models/agents/vibey/models/candidates': ok({
     candidates: {
       builtin: [],
-      providers: [declaredFamilyCandidate, ...tieredAndSonarCandidates],
+      providers: [declaredFamilyCandidate],
       in_list: [],
     },
   }),
 };
 
-const declaredPickerConfiguredApi = {
+// 1b. Known-picker (`picker: "no"` excluded server-side), family already configured:
+//     none of the three excluded rows reappear as new candidates.
+const knownPickerConfiguredApi = {
   ...baseApi,
   '/api/session': { remote: false },
   '/api/models/agents/vibey/models/candidates': ok({
     candidates: {
       builtin: [],
-      providers: tieredAndSonarCandidates,
+      providers: [],
       in_list: [declaredFamilyCandidate],
+    },
+  }),
+};
+
+// 2. Unknown-picker (`picker: "unknown"` preserved server-side with family declaration): 4 rows.
+const unknownPickerApi = {
+  ...baseApi,
+  '/api/session': { remote: false },
+  '/api/models/agents/vibey/models/candidates': ok({
+    candidates: {
+      builtin: [],
+      providers: [declaredFamilyCandidate, ...unknownPickerExtraCandidates],
+      in_list: [],
     },
   }),
 };
@@ -210,7 +235,39 @@ const pickerDesktop = { width: 1000, height: 820 };
 const pickerPhone = { width: 390, height: 844 };
 
 const designFrames = frames([
-  // ── Settings › Models › Source list (absent vs known family) ───────────
+  // ── Settings › Models › Source list (known-picker vs unknown-picker vs absent) ──
+  {
+    name: 'source-declared',
+    title: '供应商模型列表 · 已知可选状态（仅 1 条显式系列行，桌面）',
+    ...sourceDesktop,
+    status: 'shipped',
+    fixtures: { api: sourceApi },
+    render: renderSource(geminiKnownPickerSource),
+  },
+  {
+    name: 'source-declared-phone',
+    title: '供应商模型列表 · 已知可选状态（仅 1 条显式系列行，手机）',
+    ...sourcePhone,
+    status: 'shipped',
+    fixtures: { api: sourceApi },
+    render: renderSource(geminiKnownPickerSource),
+  },
+  {
+    name: 'source-unknown-picker',
+    title: '供应商模型列表 · 可选状态未知（显式系列 + 保留的 3 条精确 ID，桌面）',
+    ...sourceDesktop,
+    status: 'shipped',
+    fixtures: { api: sourceApi },
+    render: renderSource(geminiUnknownPickerSource),
+  },
+  {
+    name: 'source-unknown-picker-phone',
+    title: '供应商模型列表 · 可选状态未知（显式系列 + 保留的 3 条精确 ID，手机）',
+    ...sourcePhone,
+    status: 'shipped',
+    fixtures: { api: sourceApi },
+    render: renderSource(geminiUnknownPickerSource),
+  },
   {
     name: 'source-absent',
     title: '供应商模型列表 · 无系列声明（7 条原始 ID，桌面）',
@@ -227,24 +284,56 @@ const designFrames = frames([
     fixtures: { api: sourceApi },
     render: renderSource(geminiAbsentSource),
   },
-  {
-    name: 'source-declared',
-    title: '供应商模型列表 · 显式系列声明（名称 + 声明 ID + 独立强度，tiered/Sonar 独立，桌面）',
-    ...sourceDesktop,
-    status: 'shipped',
-    fixtures: { api: sourceApi },
-    render: renderSource(geminiDeclaredSource),
-  },
-  {
-    name: 'source-declared-phone',
-    title: '供应商模型列表 · 显式系列声明（名称 + 声明 ID + 独立强度，tiered/Sonar 独立，手机）',
-    ...sourcePhone,
-    status: 'shipped',
-    fixtures: { api: sourceApi },
-    render: renderSource(geminiDeclaredSource),
-  },
 
-  // ── Settings › Models › Add Model (absent vs known family) ─────────────
+  // ── Settings › Models › Add Model (known-picker vs configured vs unknown-picker vs absent) ──
+  {
+    name: 'picker-declared',
+    title: '添加模型 · 已知可选状态（仅 1 条显式系列候选，桌面）',
+    ...pickerDesktop,
+    status: 'shipped',
+    fixtures: { api: knownPickerApi },
+    render: renderPicker(emptyListed),
+  },
+  {
+    name: 'picker-declared-phone',
+    title: '添加模型 · 已知可选状态（仅 1 条显式系列候选，手机）',
+    ...pickerPhone,
+    status: 'shipped',
+    fixtures: { api: knownPickerApi },
+    render: renderPicker(emptyListed),
+  },
+  {
+    name: 'picker-declared-configured',
+    title: '添加模型 · 已知可选状态且系列已配置（排除项不重现，桌面）',
+    ...pickerDesktop,
+    status: 'shipped',
+    fixtures: { api: knownPickerConfiguredApi },
+    render: renderPicker(configuredListed),
+  },
+  {
+    name: 'picker-declared-configured-phone',
+    title: '添加模型 · 已知可选状态且系列已配置（排除项不重现，手机）',
+    ...pickerPhone,
+    status: 'shipped',
+    fixtures: { api: knownPickerConfiguredApi },
+    render: renderPicker(configuredListed),
+  },
+  {
+    name: 'picker-unknown-picker',
+    title: '添加模型 · 可选状态未知（显式系列 + 保留的 3 条精确 ID，桌面）',
+    ...pickerDesktop,
+    status: 'shipped',
+    fixtures: { api: unknownPickerApi },
+    render: renderPicker(emptyListed),
+  },
+  {
+    name: 'picker-unknown-picker-phone',
+    title: '添加模型 · 可选状态未知（显式系列 + 保留的 3 条精确 ID，手机）',
+    ...pickerPhone,
+    status: 'shipped',
+    fixtures: { api: unknownPickerApi },
+    render: renderPicker(emptyListed),
+  },
   {
     name: 'picker-absent',
     title: '添加模型 · 无系列声明（7 条原始候选，桌面）',
@@ -260,40 +349,6 @@ const designFrames = frames([
     status: 'shipped',
     fixtures: { api: absentPickerApi },
     render: renderPicker(emptyListed),
-  },
-  {
-    name: 'picker-declared',
-    title: '添加模型 · 显式系列声明（名称 + 声明 ID + 独立强度，tiered/Sonar 独立，桌面）',
-    ...pickerDesktop,
-    status: 'shipped',
-    fixtures: { api: declaredPickerApi },
-    render: renderPicker(emptyListed),
-  },
-  {
-    name: 'picker-declared-phone',
-    title: '添加模型 · 显式系列声明（名称 + 声明 ID + 独立强度，tiered/Sonar 独立，手机）',
-    ...pickerPhone,
-    status: 'shipped',
-    fixtures: { api: declaredPickerApi },
-    render: renderPicker(emptyListed),
-  },
-
-  // ── Supplementary: Add Model when family is already configured ─────────
-  {
-    name: 'picker-declared-configured',
-    title: '添加模型 · 显式系列声明（系列已配置，仅留两条 tiered 与 Sonar，桌面）',
-    ...pickerDesktop,
-    status: 'shipped',
-    fixtures: { api: declaredPickerConfiguredApi },
-    render: renderPicker(configuredListed),
-  },
-  {
-    name: 'picker-declared-configured-phone',
-    title: '添加模型 · 显式系列声明（系列已配置，仅留两条 tiered 与 Sonar，手机）',
-    ...pickerPhone,
-    status: 'shipped',
-    fixtures: { api: declaredPickerConfiguredApi },
-    render: renderPicker(configuredListed),
   },
 ]);
 
