@@ -345,6 +345,7 @@ jobs:
           python3 scripts/model_hub_engine_qualification.py compare-released \
             --role "$ROLE" --released "$work_record/$ROLE.json" --wheel "$WHEEL" \
             --candidate-manifest "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG/model-hub-engine-manifest.json" \
+            --provenance "$run/provenance.json" \
             --baseline "$baseline/junit/junit.xml" --baseline-exit "$BASE_EXIT" \
             --candidate "$run/junit/junit.xml" --candidate-exit "$HEAD_EXIT" \
             --components "$RUNNER_TEMP/failure-components.json" \
