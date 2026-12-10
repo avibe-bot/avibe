@@ -1,6 +1,6 @@
 import { useAppLaunch } from '../../apps/useAppLaunch';
 import type { TranslationKey } from '@/i18n/types';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { isValidElement, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -126,6 +126,20 @@ const STATUS_DOT_CLASS: Record<string, string> = {
   idle: 'bg-muted',
 };
 
+const EMPTY_UNREAD: Record<string, number> = {};
+
+function shallowEqualDragHandle(a?: ProjectDragHandle, b?: ProjectDragHandle): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a) as Array<keyof ProjectDragHandle>;
+  const keysB = Object.keys(b) as Array<keyof ProjectDragHandle>;
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.is(a[key], b[key])) return false;
+  }
+  return true;
+}
+
 // One session row under a project. Left-click opens the chat; the hover-revealed
 // ⋯ (and right-click anywhere on the row) opens the shared session action menu —
 // see sessionActions.tsx, which owns the items and the writes for every surface.
@@ -136,15 +150,14 @@ const STATUS_DOT_CLASS: Record<string, string> = {
 export const SessionRow: React.FC<{
   projectId: string;
   session: WorkbenchSession;
+  active?: boolean;
   unread: number;
   canChat: boolean;
   canManageMetadata: boolean;
-}> = ({ projectId, session, unread, canChat, canManageMetadata }) => {
+}> = memo(({ projectId, session, active = false, unread, canChat, canManageMetadata }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { renameSession } = useWorkbenchProjectsActions();
-  const location = useLocation();
-  const active = location.pathname === `/chat/${session.id}`;
   const [menuOpen, setMenuOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(session.title ?? '');
@@ -175,6 +188,8 @@ export const SessionRow: React.FC<{
     },
   });
   const pinAction = actions.find((action) => action.id === 'pin');
+  const archiveDialogOpen = isValidElement<{ open?: boolean }>(archiveDialog) && Boolean(archiveDialog.props.open);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
 
   useEffect(() => {
     if (renaming) inputRef.current?.focus();
@@ -305,17 +320,20 @@ export const SessionRow: React.FC<{
           )}
         </div>
       </PopoverAnchor>
-      <SessionActionMenuContent
-        actions={actions}
-        label={t('workbench.sessionActions')}
-        align="start"
-        onClose={() => setMenuOpen(false)}
-      />
+      {canManageMetadata && menuOpen && (
+        <SessionActionMenuContent
+          actions={actions}
+          label={t('workbench.sessionActions')}
+          align="start"
+          onClose={closeMenu}
+        />
+      )}
     </Popover>
-    {archiveDialog}
+    {archiveDialogOpen && archiveDialog}
     </>
   );
-};
+});
+SessionRow.displayName = 'SessionRow';
 
 // The Sessions under an expanded project (ui/design: sidebar/workbench-sidebar/
 // loading-sessions). Mounted per expansion, so a window that opens already loaded
@@ -324,14 +342,15 @@ export const SessionRow: React.FC<{
 const ProjectSessionList: React.FC<{
   projectId: string;
   sessions: WorkbenchSession[] | null;
+  activeSessionId: string | null;
   loading: boolean;
   loadingMore: boolean;
   hasMore: boolean;
-  onLoadMore: () => void;
+  onLoadMore: (projectId: string) => void;
   unreadBySession: Record<string, number>;
   canChat: boolean;
   canManageMetadata: boolean;
-}> = ({ projectId, sessions, loading, loadingMore, hasMore, onLoadMore, unreadBySession, canChat, canManageMetadata }) => {
+}> = memo(({ projectId, sessions, activeSessionId, loading, loadingMore, hasMore, onLoadMore, unreadBySession, canChat, canManageMetadata }) => {
   const { t } = useTranslation();
   const showSkeleton = loading && sessions === null;
   const handover = useSkeletonHandover(showSkeleton);
@@ -348,6 +367,7 @@ const ProjectSessionList: React.FC<{
               key={session.id}
               projectId={projectId}
               session={session}
+              active={activeSessionId === session.id}
               unread={unreadBySession[session.id] || 0}
               canChat={canChat}
               canManageMetadata={canManageMetadata}
@@ -360,7 +380,7 @@ const ProjectSessionList: React.FC<{
         <button
           type="button"
           data-flip-id={`more:${projectId}`}
-          onClick={onLoadMore}
+          onClick={() => onLoadMore(projectId)}
           className="flex items-center gap-1.5 rounded-md py-1.5 pl-[30px] pr-2.5 text-left text-[11px] font-medium text-muted transition hover:bg-wash hover:text-foreground"
         >
           <ChevronDown className="size-3" />
@@ -369,20 +389,20 @@ const ProjectSessionList: React.FC<{
       )}
     </div>
   );
-};
+});
+ProjectSessionList.displayName = 'ProjectSessionList';
 
-// One project row + (when expanded) the session list under it
-// (ui/design: sidebar/workbench-sidebar/unread-expanded).
-const ProjectRow: React.FC<{
+interface ProjectRowProps {
   project: WorkbenchProject;
   expanded: boolean;
   sessions: WorkbenchSession[] | null;
+  activeSessionId: string | null;
   loading: boolean;
   loadingMore: boolean;
   hasMore: boolean;
-  onLoadMore: () => void;
-  onToggle: () => void;
-  onCreateSession: () => void;
+  onLoadMore: (projectId: string) => void;
+  onToggle: (projectId: string) => void;
+  onCreateSession: (projectId: string) => Promise<void> | void;
   creatingSession: boolean;
   canChat: boolean;
   canManageMetadata: boolean;
@@ -394,15 +414,47 @@ const ProjectRow: React.FC<{
   /** Whether the current runtime policy admits saving a Project's AGENTS.md. */
   canEditAgentsMd: boolean;
   unreadBySession: Record<string, number>;
-  onRename: (next: string) => Promise<void>;
+  onRename: (projectId: string, next: string) => Promise<void>;
   dragHandle?: ProjectDragHandle;
-  onArchive: () => Promise<void>;
+  onArchive: (projectId: string) => Promise<void>;
   /** The fade a row takes when the list it is in follows a skeleton. */
   className?: string;
-}> = ({
+}
+
+function areProjectRowPropsEqual(prev: ProjectRowProps, next: ProjectRowProps): boolean {
+  return (
+    prev.project === next.project &&
+    prev.expanded === next.expanded &&
+    prev.sessions === next.sessions &&
+    prev.activeSessionId === next.activeSessionId &&
+    prev.loading === next.loading &&
+    prev.loadingMore === next.loadingMore &&
+    prev.hasMore === next.hasMore &&
+    prev.onLoadMore === next.onLoadMore &&
+    prev.onToggle === next.onToggle &&
+    prev.onCreateSession === next.onCreateSession &&
+    prev.creatingSession === next.creatingSession &&
+    prev.canChat === next.canChat &&
+    prev.canManageMetadata === next.canManageMetadata &&
+    prev.canManageProjects === next.canManageProjects &&
+    prev.canArchive === next.canArchive &&
+    prev.canOpenInEditor === next.canOpenInEditor &&
+    prev.canEditAgentsMd === next.canEditAgentsMd &&
+    prev.unreadBySession === next.unreadBySession &&
+    prev.onRename === next.onRename &&
+    prev.onArchive === next.onArchive &&
+    prev.className === next.className &&
+    shallowEqualDragHandle(prev.dragHandle, next.dragHandle)
+  );
+}
+
+// One project row + (when expanded) the session list under it
+// (ui/design: sidebar/workbench-sidebar/unread-expanded).
+const ProjectRow: React.FC<ProjectRowProps> = memo(({
   project,
   expanded,
   sessions,
+  activeSessionId,
   loading,
   loadingMore,
   hasMore,
@@ -431,6 +483,9 @@ const ProjectRow: React.FC<{
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [agentsMdOpen, setAgentsMdOpen] = useState(false);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const openAgentsMd = useCallback(() => setAgentsMdOpen(true), []);
+  const closeAgentsMd = useCallback(() => setAgentsMdOpen(false), []);
 
   useEffect(() => {
     if (renaming) renameInputRef.current?.focus();
@@ -445,7 +500,7 @@ const ProjectRow: React.FC<{
       setRenameDraft(project.display_name);
       return;
     }
-    await onRename(trimmed);
+    await onRename(project.id, trimmed);
     setRenaming(false);
   };
 
@@ -492,7 +547,7 @@ const ProjectRow: React.FC<{
           <button
             {...dragHandle}
             type="button"
-            onClick={onToggle}
+            onClick={() => onToggle(project.id)}
             aria-expanded={expanded}
             className="project-drag-header flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
@@ -525,6 +580,7 @@ const ProjectRow: React.FC<{
                   <Ellipsis className="size-3" />
                 </button>
               </PopoverTrigger>
+              {menuOpen && (
               <PopoverContent
                 align="end"
                 data-settings-interaction-owner="true"
@@ -589,7 +645,7 @@ const ProjectRow: React.FC<{
                       const ok = window.confirm(
                         t('workbench.projectArchiveConfirm', { name: project.display_name }),
                       );
-                      if (ok) await onArchive();
+                      if (ok) await onArchive(project.id);
                     }}
                     className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[12px] text-pink-ink transition hover:bg-pink/[0.08]"
                   >
@@ -598,12 +654,13 @@ const ProjectRow: React.FC<{
                   </button>
                 )}
               </PopoverContent>
+              )}
             </Popover>}
             {canChat && <button
               type="button"
               data-settings-interaction-owner="true"
               aria-label={t('workbench.addSession')}
-              onClick={onCreateSession}
+              onClick={() => void onCreateSession(project.id)}
               disabled={creatingSession}
               className={clsx(
                 'flex size-5 shrink-0 items-center justify-center rounded-md text-muted transition',
@@ -621,6 +678,7 @@ const ProjectRow: React.FC<{
         <ProjectSessionList
           projectId={project.id}
           sessions={sessions}
+          activeSessionId={activeSessionId}
           loading={loading}
           loadingMore={loadingMore}
           hasMore={hasMore}
@@ -631,43 +689,34 @@ const ProjectRow: React.FC<{
         />
       )}
 
-      {canManageProjects && (
-        <>
-          <ProjectSettingsDialog
-            project={project}
-            open={settingsOpen}
-            onClose={() => setSettingsOpen(false)}
-          />
-          <ProjectAgentsMdDialog
-            project={project}
-            open={agentsMdOpen}
-            onClose={() => setAgentsMdOpen(false)}
-          />
-        </>
+      {canManageProjects && settingsOpen && (
+        <ProjectSettingsDialog
+          project={project}
+          open={settingsOpen}
+          onClose={closeSettings}
+          onEditAgentsMd={openAgentsMd}
+        />
+      )}
+      {canManageProjects && agentsMdOpen && (
+        <ProjectAgentsMdDialog
+          project={project}
+          open={agentsMdOpen}
+          onClose={closeAgentsMd}
+        />
       )}
     </div>
   );
-};
+}, areProjectRowPropsEqual);
+ProjectRow.displayName = 'ProjectRow';
 
-export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOpenSearch }) => {
+// Isolated Inbox trigger + hover popover so hovering the Inbox icon or receiving
+// pending request updates never re-renders the project/session tree below it.
+const SidebarInboxControl: React.FC<{
+  canChat: boolean;
+  surfaceActive: boolean;
+}> = memo(({ canChat, surfaceActive }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const surfaceActive = useRouteSurfaceActive();
-  const authorizeRouteAction = useUnsavedChangesActionGuard();
-  const {
-    capabilities,
-  } = useInstanceAuthorization();
-  const canUseApps = capabilities.can_chat;
-  const canManageProjects = capabilities.can_manage_projects;
-  const canChat = capabilities.can_chat;
-  const canCreateProject = canCreateLocalProject(capabilities);
-  const capabilityNav = CAPABILITY_NAV.filter(({ to }) => {
-    if (to === '/harness') return capabilities.can_chat;
-    if (to === '/agents') return capabilities.can_use_agents;
-    if (to === '/skills') return capabilities.can_use_skills;
-    if (to === '/vaults') return capabilities.can_use_vault_secrets;
-    return false;
-  });
   const {
     totalUnread,
     badgeTotal,
@@ -683,41 +732,8 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
   });
   // Warm the conversations the reader is most likely to open next.
   useChatPrefetch(inboxSessions, surfaceActive && !inboxLoading);
-  // Projects/sessions tree — shared with the mobile ProjectsPage via the provider
-  // (one EventSource + one cache, not a per-component reimplementation). The
-  // sidebar owns only its inbox popover + the New Project dialog trigger.
-  const {
-    projects,
-    projectsError,
-    sessionsOf,
-    isExpanded,
-    toggleExpanded,
-    loadMore,
-    creatingSession,
-    createSessionForProject,
-    renameProject,
-    archiveProject,
-    reorderProjects,
-    isReorderingProjects,
-  } = useWorkbenchProjectsTree({ active: surfaceActive });
-  // The list's skeleton, and the fade its rows take where it was.
-  const projectsSkeleton = projects === null && !projectsError;
-  // The tree as its motion follows it (M7): projects and the sessions shown under
-  // them. A session a turn moves to the top of its project moves; the rows around
-  // it glide. Reordering or opening a project, or its first page of sessions
-  // arriving, is a different tree: no motion (dragging animates itself).
-  const tree = treeMotion(projects, (projectId) => {
-    const open = isExpanded(projectId);
-    const state = open ? sessionsOf(projectId) : null;
-    return { open, rows: state?.sessions ?? null, more: !!state?.cursor && !state.loadingMore };
-  });
-  const projectsHandover = useSkeletonHandover(projectsSkeleton);
   const [popoverOpen, setPopoverOpen] = useState(false);
   const closeTimer = useRef<number | null>(null);
-  const [showNewProject, setShowNewProject] = useState(false);
-  // Both groups remember, per browser, whether the user left them open.
-  const [capabilitiesOpen, setCapabilitiesOpen] = useSidebarSectionOpen('capabilities');
-  const [projectsOpen, setProjectsOpen] = useSidebarSectionOpen('projects');
 
   // Small open/close delays so the popover doesn't flicker as the cursor
   // brushes through the inbox row on its way somewhere else, and survives
@@ -773,6 +789,154 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
   }, [badgeCount]);
   const quietUnread = !badge && totalUnread > 0;
 
+  return (
+    <Popover open={popoverOpen} onOpenChange={(open) => { if (!open) setPopoverOpen(false); }}>
+      <PopoverAnchor asChild>
+        <div className="ml-auto shrink-0" onMouseEnter={openPopover} onMouseLeave={queueClose}>
+          <NavLink
+            to="/inbox"
+            aria-label={
+              waitingRequests > 0
+                ? badgeTotal > 0
+                  ? t('workbench.inbox.navUnreadAndRequests', {
+                    count: badgeTotal,
+                    requests: t('workbench.inbox.pendingRequestCount', { count: waitingRequests }),
+                  })
+                  : t('workbench.inbox.navRequests', { count: waitingRequests })
+                : badge
+                ? t('workbench.inbox.navUnread', { count: badgeTotal })
+                : quietUnread
+                  ? t('workbench.inbox.navQuiet')
+                  : t('workbench.nav.inbox')
+            }
+            title={t('workbench.nav.inbox')}
+            className={({ isActive }) =>
+              clsx(
+                'group relative grid size-8 place-items-center rounded-lg border transition-colors',
+                // Cyan active state — mint is reserved
+                // for sessions / projects so the two reads stay distinct.
+                isActive
+                  ? 'border-cyan/40 bg-cyan-soft'
+                  : 'border-transparent hover:bg-wash',
+              )
+            }
+          >
+            {({ isActive }) => (
+              <>
+                {/* Cyan is what unread means here, so the counter colours the
+                    icon on any route — not only while Inbox is the open one. With
+                    nothing unread it rests in the capability rows' quiet icon colour,
+                    and hovering brings it to the foreground as before; muted unread
+                    keeps the foreground ink beside its grey dot. */}
+                <Inbox className={clsx('size-[18px]', badge || isActive ? 'text-cyan-ink' : quietUnread ? 'text-foreground' : 'text-muted group-hover:text-foreground')} />
+                {badge ? (
+                  <span className="absolute -right-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-cyan px-1 font-mono text-[9px] font-bold text-accent-foreground">
+                    {badge}
+                  </span>
+                ) : quietUnread ? (
+                  <span
+                    aria-hidden="true"
+                    className="absolute right-0.5 top-0.5 size-[7px] rounded-full bg-muted ring-2 ring-[var(--sidebar-background)]"
+                  />
+                ) : null}
+              </>
+            )}
+          </NavLink>
+        </div>
+      </PopoverAnchor>
+      {popoverOpen && (
+        <InboxHoverPopover
+          sessions={inboxSessions}
+          unreadBySession={unreadBySession}
+          unreadSessions={unreadSessions}
+          totalUnread={totalUnread}
+          pendingRequests={waitingRequests}
+          canMarkRead={canChat}
+          feedStatus={inboxFeedStatus}
+          onRetry={() => void refreshInbox()}
+          onItemClick={onItemClick}
+          onMarkAllRead={onMarkAllRead}
+          onMouseEnter={openPopover}
+          onMouseLeave={queueClose}
+          onClose={() => setPopoverOpen(false)}
+        />
+      )}
+    </Popover>
+  );
+});
+SidebarInboxControl.displayName = 'SidebarInboxControl';
+
+export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOpenSearch }) => {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const activeSessionId = location.pathname.startsWith('/chat/')
+    ? location.pathname.slice('/chat/'.length)
+    : null;
+  const surfaceActive = useRouteSurfaceActive();
+  const authorizeRouteAction = useUnsavedChangesActionGuard();
+  const {
+    capabilities,
+  } = useInstanceAuthorization();
+  const canUseApps = capabilities.can_chat;
+  const canManageProjects = capabilities.can_manage_projects;
+  const canChat = capabilities.can_chat;
+  const canCreateProject = canCreateLocalProject(capabilities);
+  const capabilityNav = CAPABILITY_NAV.filter(({ to }) => {
+    if (to === '/harness') return capabilities.can_chat;
+    if (to === '/agents') return capabilities.can_use_agents;
+    if (to === '/skills') return capabilities.can_use_skills;
+    if (to === '/vaults') return capabilities.can_use_vault_secrets;
+    return false;
+  });
+  const { unreadBySession } = useWorkbenchInbox({
+    feed: false,
+  });
+  // Projects/sessions tree — shared with the mobile ProjectsPage via the provider
+  // (one EventSource + one cache, not a per-component reimplementation). The
+  // sidebar owns only its inbox popover + the New Project dialog trigger.
+  const {
+    projects,
+    projectsError,
+    sessionsOf,
+    isExpanded,
+    toggleExpanded,
+    loadMore,
+    creatingSession,
+    createSessionForProject,
+    renameProject,
+    archiveProject,
+    reorderProjects,
+    isReorderingProjects,
+  } = useWorkbenchProjectsTree({ active: surfaceActive });
+  // The list's skeleton, and the fade its rows take where it was.
+  const projectsSkeleton = projects === null && !projectsError;
+  // The tree as its motion follows it (M7): projects and the sessions shown under
+  // them. A session a turn moves to the top of its project moves; the rows around
+  // it glide. Reordering or opening a project, or its first page of sessions
+  // arriving, is a different tree: no motion (dragging animates itself).
+  const tree = treeMotion(projects, (projectId) => {
+    const open = isExpanded(projectId);
+    const state = open ? sessionsOf(projectId) : null;
+    return { open, rows: state?.sessions ?? null, more: !!state?.cursor && !state.loadingMore };
+  });
+  const projectsHandover = useSkeletonHandover(projectsSkeleton);
+  const [showNewProject, setShowNewProject] = useState(false);
+  // Both groups remember, per browser, whether the user left them open.
+  const [capabilitiesOpen, setCapabilitiesOpen] = useSidebarSectionOpen('capabilities');
+  const [projectsOpen, setProjectsOpen] = useSidebarSectionOpen('projects');
+
+  const handleCreateSession = useCallback(async (projectId: string) => {
+    const authorization = authorizeRouteAction();
+    if (!authorization) return;
+    // The provider creates + caches; navigation stays here since
+    // it's mounted above the router.
+    const session = await createSessionForProject(projectId);
+    if (session) {
+      authorization.runNavigation(() => navigate(`/chat/${encodeURIComponent(session.id)}`));
+    }
+  }, [authorizeRouteAction, createSessionForProject, navigate]);
+
   // Fill the sidebar column and cap its height so the project list (and only the
   // project list) scrolls; the brand row, Inbox and Capabilities stay pinned. The
   // Inbox hover popover stays OUT of any overflow box below, so it is never clipped.
@@ -804,76 +968,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
             <div className="truncate text-[11px] text-muted">{t('appShell.subtitle')}</div>
           </div>
         </Link>
-        <Popover open={popoverOpen} onOpenChange={(open) => { if (!open) setPopoverOpen(false); }}>
-          <PopoverAnchor asChild>
-            <div className="ml-auto shrink-0" onMouseEnter={openPopover} onMouseLeave={queueClose}>
-              <NavLink
-                to="/inbox"
-                aria-label={
-                  waitingRequests > 0
-                    ? badgeTotal > 0
-                      ? t('workbench.inbox.navUnreadAndRequests', {
-                        count: badgeTotal,
-                        requests: t('workbench.inbox.pendingRequestCount', { count: waitingRequests }),
-                      })
-                      : t('workbench.inbox.navRequests', { count: waitingRequests })
-                    : badge
-                    ? t('workbench.inbox.navUnread', { count: badgeTotal })
-                    : quietUnread
-                      ? t('workbench.inbox.navQuiet')
-                      : t('workbench.nav.inbox')
-                }
-                title={t('workbench.nav.inbox')}
-                className={({ isActive }) =>
-                  clsx(
-                    'group relative grid size-8 place-items-center rounded-lg border transition-colors',
-                    // Cyan active state — mint is reserved
-                    // for sessions / projects so the two reads stay distinct.
-                    isActive
-                      ? 'border-cyan/40 bg-cyan-soft'
-                      : 'border-transparent hover:bg-wash',
-                  )
-                }
-              >
-                {({ isActive }) => (
-                  <>
-                    {/* Cyan is what unread means here, so the counter colours the
-                        icon on any route — not only while Inbox is the open one. With
-                        nothing unread it rests in the capability rows' quiet icon colour,
-                        and hovering brings it to the foreground as before; muted unread
-                        keeps the foreground ink beside its grey dot. */}
-                    <Inbox className={clsx('size-[18px]', badge || isActive ? 'text-cyan-ink' : quietUnread ? 'text-foreground' : 'text-muted group-hover:text-foreground')} />
-                    {badge ? (
-                      <span className="absolute -right-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-cyan px-1 font-mono text-[9px] font-bold text-accent-foreground">
-                        {badge}
-                      </span>
-                    ) : quietUnread ? (
-                      <span
-                        aria-hidden="true"
-                        className="absolute right-0.5 top-0.5 size-[7px] rounded-full bg-muted ring-2 ring-[var(--sidebar-background)]"
-                      />
-                    ) : null}
-                  </>
-                )}
-              </NavLink>
-            </div>
-          </PopoverAnchor>
-          <InboxHoverPopover
-            sessions={inboxSessions}
-            unreadBySession={unreadBySession}
-            unreadSessions={unreadSessions}
-            totalUnread={totalUnread}
-            pendingRequests={waitingRequests}
-            canMarkRead={canChat}
-            feedStatus={inboxFeedStatus}
-            onRetry={() => void refreshInbox()}
-            onItemClick={onItemClick}
-            onMarkAllRead={onMarkAllRead}
-            onMouseEnter={openPopover}
-            onMouseLeave={queueClose}
-            onClose={() => setPopoverOpen(false)}
-          />
-        </Popover>
+        <SidebarInboxControl canChat={canChat} surfaceActive={surfaceActive} />
       </div>
 
       {/* Bots — the Owner's standing members take the Inbox row's old place
@@ -984,30 +1079,27 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
             onReorder={reorderProjects}
           >
             {(project, dragHandle) => {
+              const expanded = isExpanded(project.id);
               const state = sessionsOf(project.id);
+              const projectActiveSessionId =
+                expanded && activeSessionId && state.sessions?.some((s) => s.id === activeSessionId)
+                  ? activeSessionId
+                  : null;
               return (
                 <ProjectRow
                   key={project.id}
                   className={projectsHandover}
                   dragHandle={dragHandle}
                   project={project}
-                  expanded={isExpanded(project.id)}
+                  expanded={expanded}
                   sessions={state.sessions}
+                  activeSessionId={projectActiveSessionId}
                   loading={state.loading}
                   loadingMore={state.loadingMore}
                   hasMore={!!state.cursor}
-                  onLoadMore={() => loadMore(project.id)}
-                  onToggle={() => toggleExpanded(project.id)}
-                  onCreateSession={async () => {
-                    const authorization = authorizeRouteAction();
-                    if (!authorization) return;
-                    // The provider creates + caches; navigation stays here since
-                    // it's mounted above the router.
-                    const session = await createSessionForProject(project.id);
-                    if (session) {
-                      authorization.runNavigation(() => navigate(`/chat/${encodeURIComponent(session.id)}`));
-                    }
-                  }}
+                  onLoadMore={loadMore}
+                  onToggle={toggleExpanded}
+                  onCreateSession={handleCreateSession}
                   creatingSession={creatingSession(project.id)}
                   canChat={canChat && project.capabilities.can_chat}
                   canManageMetadata={canManageProjects || project.capabilities.can_chat}
@@ -1015,9 +1107,9 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
                   canArchive={canManageProjects}
                   canOpenInEditor={canUseApps}
                   canEditAgentsMd={canManageProjects}
-                  unreadBySession={unreadBySession}
-                  onRename={(next) => renameProject(project.id, next)}
-                  onArchive={() => archiveProject(project.id)}
+                  unreadBySession={expanded ? unreadBySession : EMPTY_UNREAD}
+                  onRename={renameProject}
+                  onArchive={archiveProject}
                 />
               );
             }}

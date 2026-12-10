@@ -134,9 +134,14 @@ class FlipListCore extends React.Component<Props> {
     // Already waiting for a frame: nothing has been painted since, so the screen still shows
     // what that snapshot read. Only copy what this commit takes away that it did not.
     if (this.pending) {
-      this.copyLeaving(this.pending, ids, this.rows());
+      if (!sameOrder(this.pending.prevIds, ids)) {
+        this.copyLeaving(this.pending, ids, this.rows());
+      }
       return null;
     }
+    // Unrelated re-renders with identical order and no in-flight animations need
+    // neither DOM measurement nor a next-frame flush.
+    if (sameOrder(prevProps.ids, ids) && this.playing.size === 0) return null;
     if (prevProps.ids.length === 0 || !canAnimate(this.root.current)) return null;
     const rows = this.rows();
     const before = new Map<string, Box>();

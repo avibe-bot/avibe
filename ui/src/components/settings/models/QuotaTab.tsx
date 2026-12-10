@@ -16,6 +16,7 @@ import { useTranslation } from 'react-i18next';
 import { AlertTriangle, CircleDollarSign, Clock3, Gauge, LoaderCircle, RefreshCw, Sparkles, TimerReset, TrendingUp } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { startVisibleTicker } from '@/lib/useVisibleNow';
 import { cn } from '@/lib/utils';
 import { atLeast, formatCost, formatCount, formatUsd } from './format';
 import { foldRegionRead, regionFailed, type RegionRead } from './regionRead';
@@ -409,13 +410,18 @@ const StatCard: React.FC<{ label: string; icon: React.ReactNode; value: React.Re
   </div>
 );
 
-/** A live clock for pace and countdowns, re-read every half minute. */
+/** A live clock for pace and countdowns, re-read every half minute while visible. */
 const useNow = (override?: number) => {
   const [now, setNow] = React.useState(() => Date.now());
   React.useEffect(() => {
     if (override !== undefined) return undefined;
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
+    let skipInitial = true;
+    const stop = startVisibleTicker(() => {
+      if (skipInitial) return;
+      setNow(Date.now());
+    }, 30_000);
+    skipInitial = false;
+    return stop;
   }, [override]);
   return override ?? now;
 };

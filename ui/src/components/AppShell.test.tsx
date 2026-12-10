@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { useEffect } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
 import {
   closeSettingsOverlay,
@@ -26,6 +26,8 @@ import {
   useStandaloneSettingsMenu,
 } from '../lib/settingsMenuPlacement';
 import { SETTINGS_LAST_SECTION_STORAGE_KEY } from '../lib/settingsSectionMemory';
+import { saveWorkbenchWindows } from '../lib/workbenchPersistence';
+import type { WindowInstance } from '../context/WindowManagerContext';
 import { AppShell, AppShellFooter } from './AppShell';
 
 const viewport = vi.hoisted(() => {
@@ -57,6 +59,12 @@ const api = vi.hoisted(() => ({
   connectWorkbenchEvents: () => () => {},
 }));
 const status = vi.hoisted(() => ({ state: 'ready' as string, startup_refusal: undefined as Record<string, unknown> | undefined }));
+const statusListeners = vi.hoisted(() => new Set<() => void>());
+let statusVersion = 0;
+const notifyStatus = () => {
+  statusVersion += 1;
+  for (const listener of statusListeners) listener();
+};
 const inbox = vi.hoisted(() => ({ totalUnread: 0 }));
 /** One per test, not one per file: a language operation belongs to the i18n
  *  instance and outlives any render root, so a pick made in one test would
@@ -110,7 +118,18 @@ const instanceAuth = vi.hoisted(() => ({
 
 vi.mock('../context/ApiContext', () => ({ useApi: () => api }));
 const statusControl = vi.hoisted(() => vi.fn());
-vi.mock('../context/StatusContext', () => ({ useStatus: () => ({ status, control: statusControl }) }));
+vi.mock('../context/StatusContext', () => ({
+  useStatus: () => {
+    useSyncExternalStore(
+      (listener) => {
+        statusListeners.add(listener);
+        return () => statusListeners.delete(listener);
+      },
+      () => statusVersion,
+    );
+    return { status, control: statusControl };
+  },
+}));
 vi.mock('../context/WorkbenchInboxContext', () => ({ useWorkbenchInbox: () => inbox }));
 vi.mock('../context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => instanceAuth,
@@ -123,16 +142,19 @@ vi.mock('../context/DockProvider', () => ({
 // Captures the one prop the shell hands the manager: what to do when a window is
 // about to come forward. The real manager calls it from `focus`/`openApp`; here
 // the test calls it directly, which is the same event from the shell's side.
-const windowManager = vi.hoisted(() => ({ foreground: null as (() => void) | null }));
-vi.mock('../context/WindowManagerProvider', () => ({
-  WindowManagerProvider: ({ children, onWindowForeground }: {
-    children: ReactNode;
-    onWindowForeground?: () => void;
-  }) => {
-    windowManager.foreground = onWindowForeground ?? null;
-    return <>{children}</>;
-  },
+const windowManager = vi.hoisted(() => ({
+  foreground: null as (() => void) | null,
 }));
+vi.mock('../context/WindowManagerProvider', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../context/WindowManagerProvider')>();
+  return {
+    ...actual,
+    WindowManagerProvider: (props: React.ComponentProps<typeof actual.WindowManagerProvider>) => {
+      windowManager.foreground = props.onWindowForeground ?? null;
+      return <actual.WindowManagerProvider {...props} />;
+    },
+  };
+});
 vi.mock('../context/ShowPageDragProvider', () => ({
   ShowPageDragProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
 }));
@@ -425,15 +447,17 @@ describe('AppShell search shortcut ownership', () => {
     });
     consumed.preventDefault();
     act(() => window.dispatchEvent(consumed));
-    expect(screen.getByTestId('search-palette').getAttribute('data-open')).toBe('false');
+    expect(screen.queryByTestId('search-palette')).toBeNull();
 
-    act(() => window.dispatchEvent(new KeyboardEvent('keydown', {
-      key: 'k',
-      metaKey: true,
-      bubbles: true,
-      cancelable: true,
-    })));
-    expect(screen.getByTestId('search-palette').getAttribute('data-open')).toBe('true');
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'k',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }));
+    });
+    expect((await screen.findByTestId('search-palette')).getAttribute('data-open')).toBe('true');
   });
 });
 
@@ -576,13 +600,35 @@ describe('AppShell sidebar width', () => {
       .includes('md:ml-[var(--app-sidebar-w)]')).toBe(!covered);
 
     // ⌘K belongs to whichever surface owns the shell.
-    act(() => window.dispatchEvent(new KeyboardEvent('keydown', {
-      key: 'k',
-      metaKey: true,
-      bubbles: true,
-      cancelable: true,
-    })));
-    expect(screen.getByTestId('search-palette').getAttribute('data-open')).toBe(String(!covered));
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'k',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }));
+    });
+    if (covered) {
+      expect(screen.queryByTestId('search-palette')).toBeNull();
+    } else {
+      expect((await screen.findByTestId('search-palette')).getAttribute('data-open')).toBe('true');
+    }
+  });
+
+  const sampleWindow: WindowInstance = {
+    id: 'win-1',
+    appId: 'files',
+    bounds: { x: 100, y: 100, width: 760, height: 520 },
+    z: 1,
+    minimized: false,
+    maximized: false,
+  };
+
+  it('defers mounting WindowLayer on mobile or when no windows are open', async () => {
+    viewport.isDesktop = true;
+    renderShell('/');
+    await screen.findByTestId('surface');
+    expect(screen.queryByTestId('window-layer')).toBeNull();
   });
 
   // The exception to the rule above, and the reason the two flags exist at all.
@@ -596,24 +642,28 @@ describe('AppShell sidebar width', () => {
     'retires the window layer under %s Settings',
     async (placement) => {
       viewport.isDesktop = true;
+      saveWorkbenchWindows([sampleWindow]);
       window.localStorage.setItem(SETTINGS_MENU_PLACEMENT_STORAGE_KEY, placement);
       renderShell('/settings/general');
       await screen.findByTestId('surface');
 
-      expect(screen.getByTestId('window-layer').parentElement?.hasAttribute('hidden')).toBe(true);
-      expect(screen.getByTestId('window-layer').getAttribute('data-active')).toBe('false');
+      const layer = await screen.findByTestId('window-layer');
+      expect(layer.parentElement?.hasAttribute('hidden')).toBe(true);
+      expect(layer.getAttribute('data-active')).toBe('false');
     },
   );
 
   // ...and comes back, so retiring it is not a way of losing it.
   it('restores the window layer once Settings closes', async () => {
     viewport.isDesktop = true;
+    saveWorkbenchWindows([sampleWindow]);
     window.localStorage.setItem(SETTINGS_MENU_PLACEMENT_STORAGE_KEY, 'inline');
     renderShell('/');
     await screen.findByTestId('surface');
 
-    expect(screen.getByTestId('window-layer').parentElement?.hasAttribute('hidden')).toBe(false);
-    expect(screen.getByTestId('window-layer').getAttribute('data-active')).toBe('true');
+    const layer = await screen.findByTestId('window-layer');
+    expect(layer.parentElement?.hasAttribute('hidden')).toBe(false);
+    expect(layer.getAttribute('data-active')).toBe('true');
     expect(screen.getByTestId('apps-launcher')).toBeTruthy();
   });
 
@@ -644,6 +694,7 @@ describe('AppShell sidebar width', () => {
   // what is covering the layer.
   it('leaves Settings when a window comes forward', async () => {
     viewport.isDesktop = true;
+    saveWorkbenchWindows([sampleWindow]);
     window.localStorage.setItem(SETTINGS_MENU_PLACEMENT_STORAGE_KEY, 'inline');
     const user = userEvent.setup();
 
@@ -661,12 +712,12 @@ describe('AppShell sidebar width', () => {
     expect(await screen.findByTestId('chat')).toBeTruthy();
     await user.click(screen.getByRole('link', { name: 'appShell.openControlPanel' }));
     expect(await screen.findByTestId('settings')).toBeTruthy();
-    expect(screen.getByTestId('window-layer').parentElement?.hasAttribute('hidden')).toBe(true);
+    expect((await screen.findByTestId('window-layer')).parentElement?.hasAttribute('hidden')).toBe(true);
 
     act(() => windowManager.foreground?.());
 
     expect(await screen.findByTestId('chat')).toBeTruthy();
-    expect(screen.getByTestId('window-layer').parentElement?.hasAttribute('hidden')).toBe(false);
+    expect((await screen.findByTestId('window-layer')).parentElement?.hasAttribute('hidden')).toBe(false);
   });
 
   // Coming forward is announced per window, and one gesture can raise many: the
@@ -1312,6 +1363,15 @@ describe('AppShell remote Apps access', () => {
     ['owner', true],
     ['member', false],
   ])('mounts the Apps shell for an authenticated remote %s', async (_role, canManageInstance) => {
+    viewport.isDesktop = true;
+    saveWorkbenchWindows([{
+      id: 'win-1',
+      appId: 'files',
+      bounds: { x: 100, y: 100, width: 760, height: 520 },
+      z: 1,
+      minimized: false,
+      maximized: false,
+    }]);
     instanceAuth.capabilities.can_manage_instance = canManageInstance;
     instanceAuth.capabilities.can_chat = true;
 
@@ -1329,7 +1389,7 @@ describe('AppShell remote Apps access', () => {
     expect(screen.getByTestId('dock-provider')).toBeTruthy();
     expect(screen.getByTestId('apps-launcher')).toBeTruthy();
     expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
-    expect(screen.getByTestId('window-layer')).toBeTruthy();
+    expect(await screen.findByTestId('window-layer')).toBeTruthy();
   });
 
   it('hides Apps surfaces and redirects App routes when neither chat nor Show Pages is allowed', async () => {
@@ -1449,6 +1509,15 @@ describe('AppShell remote Apps access', () => {
   });
 
   it('exposes read-only Apps/Library entry for a Viewer while withholding Editor-only built-in Apps', async () => {
+    viewport.isDesktop = true;
+    saveWorkbenchWindows([{
+      id: 'win-1',
+      appId: 'library',
+      bounds: { x: 100, y: 100, width: 760, height: 520 },
+      z: 1,
+      minimized: false,
+      maximized: false,
+    }]);
     instanceAuth.capabilities.can_manage_instance = false;
     instanceAuth.capabilities.can_chat = false;
     instanceAuth.capabilities.can_use_show_pages = true;
@@ -1467,7 +1536,7 @@ describe('AppShell remote Apps access', () => {
     expect(await screen.findByTestId('library-surface')).toBeTruthy();
     expect(screen.getByTestId('apps-launcher')).toBeTruthy();
     expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
-    expect(screen.getByTestId('window-layer')).toBeTruthy();
+    expect(await screen.findByTestId('window-layer')).toBeTruthy();
     expect(screen.getByTestId('dock-provider').getAttribute('data-enabled')).toBe('false');
 
     for (const editorPath of ['/apps/files', '/apps/terminal', '/apps/editor']) {
@@ -1753,4 +1822,43 @@ it('keeps the mobile page glow on the non-scrolling shell instead of the scrolli
   expect(settingsShell.className.split(/\s+/)).toContain('md:bg-background');
   expect(settingsMain.className.split(/\s+/)).toContain('md:page-glow-settings');
   expect(settingsMain.className.split(/\s+/)).not.toContain('page-glow-settings');
+});
+
+it('isolates StatusContext updates to SidebarStatusFooter without re-rendering AppShell or Outlet', async () => {
+  viewport.isDesktop = true;
+  status.state = 'stopped';
+  const onOutletCommit = vi.fn();
+  const OutletCounter = () => {
+    useEffect(() => {
+      onOutletCommit();
+    });
+    return <div data-testid="outlet-probe" />;
+  };
+
+  try {
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<OutletCounter />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await screen.findByTestId('outlet-probe');
+    await screen.findByText('common.stopped');
+    const commitsBeforeStatusUpdate = onOutletCommit.mock.calls.length;
+
+    act(() => {
+      status.state = 'running';
+      notifyStatus();
+    });
+
+    await screen.findByText('common.running');
+    expect(onOutletCommit).toHaveBeenCalledTimes(commitsBeforeStatusUpdate);
+  } finally {
+    status.state = 'ready';
+    notifyStatus();
+  }
 });

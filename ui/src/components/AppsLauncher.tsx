@@ -1,15 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronUp, LayoutGrid, Pin } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
-import { Dock } from './apps/Dock';
 import { ContextMenu, ContextMenuItem } from './ui/context-menu';
 import { useAppLaunch } from '../apps/useAppLaunch';
 import { useOptionalDock } from '../context/DockContext';
 import { useShowPageDrag } from '../context/showPageDrag';
 import { useRouteSurfaceActive } from '../lib/routeSurfaceActivity';
+
+const LazyDock = lazy(() => import('./apps/Dock').then((module) => ({ default: module.Dock })));
 
 // The sidebar bottom-left "Apps" button that reveals the Dock (ui/design: apps/dock/hover, apps/dock/open).
 //   - hover        → the Dock floats up ABOVE the button (transient preview; the
@@ -74,11 +75,9 @@ const LauncherPresentation = ({ pinned, setPinned }: {
     // The optional hostname/version rows can move the slot without resizing it.
     if (slot.parentElement?.parentElement) observer.observe(slot.parentElement.parentElement);
     window.addEventListener('resize', measure);
-    window.addEventListener('scroll', measure, true);
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', measure);
-      window.removeEventListener('scroll', measure, true);
     };
   }, []);
 
@@ -197,7 +196,9 @@ const LauncherPresentation = ({ pinned, setPinned }: {
           onMouseLeave={queueClose}
           className="absolute bottom-full left-0 z-50 mb-2"
         >
-          <Dock />
+          <Suspense fallback={null}>
+            <LazyDock />
+          </Suspense>
         </div>
       )}
 

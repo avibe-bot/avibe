@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { isValidElement, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -23,6 +23,7 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import type { ProjectSessionsState } from '../../context/WorkbenchProjectsContext';
 import type { WorkbenchProject, WorkbenchSession } from '../../context/ApiContext';
 import { formatRelativeTime } from '../../lib/relativeTime';
+import { useLatestRef } from '../../lib/useLatestRef';
 import {
   appShellScrollElement,
   clearProjectVisibleCount,
@@ -94,19 +95,44 @@ const MenuItem: React.FC<{ icon: LucideIcon; onClick: () => void; danger?: boole
   </Button>
 );
 
+function shallowEqualDragHandle(a?: ProjectDragHandle, b?: ProjectDragHandle): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a) as Array<keyof ProjectDragHandle>;
+  const keysB = Object.keys(b) as Array<keyof ProjectDragHandle>;
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.is(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+interface MobileProjectRowProps {
+  project: WorkbenchProject;
+  open: boolean;
+  state: ProjectSessionsState;
+  onToggle: (projectId: string) => void;
+  onLeaveToChat: () => void;
+  dragHandle?: ProjectDragHandle;
+}
+
+function areMobileProjectRowPropsEqual(prev: MobileProjectRowProps, next: MobileProjectRowProps): boolean {
+  return (
+    prev.project === next.project &&
+    prev.open === next.open &&
+    prev.state === next.state &&
+    prev.onToggle === next.onToggle &&
+    prev.onLeaveToChat === next.onLeaveToChat &&
+    shallowEqualDragHandle(prev.dragHandle, next.dragHandle)
+  );
+}
+
 // Project header row: tap to expand, ⋯ for the actions the desktop sidebar
 // exposes via right-click / hover (Rename / Edit AGENTS.md / Archive). Touch has
 // no right-click, so the menu is an always-visible ⋯. Rename is INLINE (an
 // in-flow Input) rather than a bottom-sheet dialog, so iOS scrolls it above the
 // keyboard instead of stranding it behind. Actions reuse the shared provider.
-const MobileProjectRow: React.FC<{
-  project: WorkbenchProject;
-  open: boolean;
-  state: ProjectSessionsState;
-  onToggle: () => void;
-  onLeaveToChat: () => void;
-  dragHandle?: ProjectDragHandle;
-}> = ({ project, open, state, onToggle, onLeaveToChat, dragHandle }) => {
+const MobileProjectRow: React.FC<MobileProjectRowProps> = memo(({ project, open, state, onToggle, onLeaveToChat, dragHandle }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { capabilities } = useInstanceAuthorization();
@@ -122,6 +148,9 @@ const MobileProjectRow: React.FC<{
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [agentsOpen, setAgentsOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const openAgents = useCallback(() => setAgentsOpen(true), []);
+  const closeAgents = useCallback(() => setAgentsOpen(false), []);
   // Enter (or blur) commits, then the input unmounts and its blur fires again;
   // Escape cancels and must not let that trailing blur commit the stale draft.
   const handledRef = useRef(false);
@@ -192,7 +221,7 @@ const MobileProjectRow: React.FC<{
         <button
           {...dragHandle}
           type="button"
-          onClick={onToggle}
+          onClick={() => onToggle(project.id)}
           aria-expanded={open}
           className="project-drag-header flex min-w-0 flex-1 items-center gap-2.5 px-4 py-3.5 text-left"
         >
@@ -219,6 +248,7 @@ const MobileProjectRow: React.FC<{
               <Ellipsis className="size-4" />
             </Button>
           </PopoverTrigger>
+          {menuOpen && (
           <PopoverContent align="end" className="w-[200px] p-1">
             {/* New session — first item, as well as the row's ＋ beside this
                 menu (ui/design: mobile/workbench-tab/team). Desktop surfaces it as
@@ -278,6 +308,7 @@ const MobileProjectRow: React.FC<{
             </MenuItem>}
             </>}
           </PopoverContent>
+          )}
         </Popover>}
         {canChat && (
           <Button
@@ -292,15 +323,16 @@ const MobileProjectRow: React.FC<{
           </Button>
         )}
       </div>
-      {canManageProjects && (
-        <>
-          <ProjectSettingsDialog project={project} open={settingsOpen} onClose={() => setSettingsOpen(false)} />
-          <ProjectAgentsMdDialog project={project} open={agentsOpen} onClose={() => setAgentsOpen(false)} />
-        </>
+      {canManageProjects && settingsOpen && (
+        <ProjectSettingsDialog project={project} open={settingsOpen} onClose={closeSettings} onEditAgentsMd={openAgents} />
+      )}
+      {canManageProjects && agentsOpen && (
+        <ProjectAgentsMdDialog project={project} open={agentsOpen} onClose={closeAgents} />
       )}
     </>
   );
-};
+}, areMobileProjectRowPropsEqual);
+MobileProjectRow.displayName = 'MobileProjectRow';
 
 // Session row: tap to open the chat, ⋯ for the shared session action menu (the
 // same items the desktop sidebar and the chat header show — see sessionActions.tsx).
@@ -311,9 +343,9 @@ const MobileSessionRow: React.FC<{
   unread: number;
   canChat: boolean;
   canManageMetadata: boolean;
-  onOpen: () => void;
+  onOpen: (sessionId: string) => void;
   onLeaveToChat: () => void;
-}> = ({ projectId, session, unread, canChat, canManageMetadata, onOpen, onLeaveToChat }) => {
+}> = memo(({ projectId, session, unread, canChat, canManageMetadata, onOpen, onLeaveToChat }) => {
   const { t } = useTranslation();
   const { renameSession } = useWorkbenchProjectsActions();
   const navigate = useNavigate();
@@ -322,6 +354,7 @@ const MobileSessionRow: React.FC<{
   const [draft, setDraft] = useState(session.title ?? '');
   const inputRef = useRef<HTMLInputElement | null>(null);
   const handledRef = useRef(false);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
 
   const { actions, archiveDialog } = useSessionActions({
     session,
@@ -338,6 +371,7 @@ const MobileSessionRow: React.FC<{
       navigate(`/chat/${encodeURIComponent(sessionId)}`);
     },
   });
+  const archiveDialogOpen = isValidElement<{ open?: boolean }>(archiveDialog) && Boolean(archiveDialog.props.open);
 
   useEffect(() => {
     if (renaming) inputRef.current?.focus();
@@ -385,7 +419,7 @@ const MobileSessionRow: React.FC<{
     <div data-flip-id={session.id} className="group/sess flex items-center">
       <button
         type="button"
-        onClick={onOpen}
+        onClick={() => onOpen(session.id)}
         className="press press-surface flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-3 py-2.5 text-left hover:bg-wash active:bg-wash-press"
       >
         <span className={clsx('size-1.5 shrink-0 rounded-full', DOT[session.agent_status] ?? DOT.idle)} />
@@ -418,17 +452,20 @@ const MobileSessionRow: React.FC<{
             className="size-8"
           />
         </PopoverTrigger>
-        <SessionActionMenuContent
-          actions={mobileSessionActions(actions)}
-          label={t('workbench.sessionActions')}
-          align="end"
-          onClose={() => setMenuOpen(false)}
-        />
+        {menuOpen && (
+          <SessionActionMenuContent
+            actions={mobileSessionActions(actions)}
+            label={t('workbench.sessionActions')}
+            align="end"
+            onClose={closeMenu}
+          />
+        )}
       </Popover>}
-      {archiveDialog}
+      {archiveDialogOpen && archiveDialog}
     </div>
   );
-};
+});
+MobileSessionRow.displayName = 'MobileSessionRow';
 
 // Mobile-only Workbench tab: the desktop sidebar on a page — the Owner's Bots strip
 // first, then the projects tree flattened into a full-page accordion (ui/design:
@@ -522,24 +559,26 @@ export const ProjectsPage: React.FC = () => {
     };
   }, [visibleSessionCounts]);
 
-  const captureListForChatReturn = () => {
+  const visibleSessionCountsRef = useLatestRef(visibleSessionCounts);
+  const captureListForChatReturn = useCallback(() => {
     holdMobileProjectsListForChatReturn({
-      visibleCounts: visibleSessionCounts,
+      visibleCounts: visibleSessionCountsRef.current,
       scrollTop: readAppShellScrollTop(appShellScrollElement()),
     });
-  };
+  }, [visibleSessionCountsRef]);
 
-  const openSession = (sessionId: string) => {
+  const openSession = useCallback((sessionId: string) => {
     captureListForChatReturn();
     navigate(`/chat/${encodeURIComponent(sessionId)}`);
-  };
-  const toggleProject = (projectId: string) => {
+  }, [captureListForChatReturn, navigate]);
+
+  const toggleProject = useCallback((projectId: string) => {
     const willCollapse = isExpanded(projectId);
     if (willCollapse) {
       setVisibleSessionCounts((prev) => clearProjectVisibleCount(prev, projectId));
     }
     toggleExpanded(projectId);
-  };
+  }, [isExpanded, toggleExpanded]);
   const revealMoreSessions = (projectId: string, state: ProjectSessionsState, visibleCount: number, loadedCount: number) => {
     setVisibleSessionCounts((prev) => ({
       ...prev,
@@ -630,7 +669,7 @@ export const ProjectsPage: React.FC = () => {
               project={project}
               open={open}
               state={state}
-              onToggle={() => toggleProject(project.id)}
+              onToggle={toggleProject}
               onLeaveToChat={captureListForChatReturn}
             />
 
@@ -659,7 +698,7 @@ export const ProjectsPage: React.FC = () => {
                       unread={unreadBySession[session.id] ?? 0}
                       canChat={capabilities.can_chat && project.capabilities.can_chat}
                       canManageMetadata={capabilities.can_manage_projects || project.capabilities.can_chat}
-                      onOpen={() => openSession(session.id)}
+                      onOpen={openSession}
                       onLeaveToChat={captureListForChatReturn}
                     />
                   ))}

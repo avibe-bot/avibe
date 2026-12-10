@@ -55,7 +55,7 @@ afterEach(() => {
 });
 
 describe('AppsLauncher foreground affordance', () => {
-  it('keeps pin, hover Dock and context-menu launch behavior on the blue treatment', () => {
+  it('keeps pin, hover Dock and context-menu launch behavior on the blue treatment', async () => {
     renderLauncher();
     const button = screen.getByRole('button', { name: 'Apps' });
     const trigger = button.parentElement;
@@ -66,7 +66,7 @@ describe('AppsLauncher foreground affordance', () => {
     expect(button.querySelector('svg')?.className.baseVal).toContain('text-cyan-ink');
 
     fireEvent.mouseEnter(trigger!);
-    expect(screen.getByTestId('dock-content')).toBeTruthy();
+    expect(await screen.findByTestId('dock-content')).toBeTruthy();
 
     fireEvent.click(button);
     expect(button.getAttribute('aria-pressed')).toBe('true');
@@ -77,6 +77,15 @@ describe('AppsLauncher foreground affordance', () => {
     const openLibrary = screen.getByRole('menuitem', { name: 'Open App Library' });
     fireEvent.click(openLibrary);
     expect(windowManager.openApp).toHaveBeenCalledWith('library', expect.objectContaining({ reuse: true, params: expect.objectContaining({ launchRequestId: expect.any(String) }) }));
+  });
+
+  it('does not attach a global capture-phase scroll listener on window', () => {
+    const add = vi.spyOn(window, 'addEventListener');
+    const view = renderLauncher();
+    const scrollListeners = add.mock.calls.filter(([type]) => type === 'scroll');
+    expect(scrollListeners).toEqual([]);
+    view.unmount();
+    add.mockRestore();
   });
 
   it('removes its body portal on final unmount', () => {
@@ -95,7 +104,7 @@ describe('AppsLauncher foreground affordance', () => {
 
 
 describe('AppsLauncher Settings suspension', () => {
-  it('keeps pin while retiring Dock/menu/listeners and recomputing placement on return', () => {
+  it('keeps pin while retiring Dock/menu/listeners and recomputing placement on return', async () => {
     const add = vi.spyOn(window, 'addEventListener');
     const remove = vi.spyOn(window, 'removeEventListener');
     const rendered = render(launcher());
@@ -110,7 +119,7 @@ describe('AppsLauncher Settings suspension', () => {
       for (const args of listeners) expect(remove.mock.calls).toContainEqual(args);
       rendered.rerender(launcher());
       expect(screen.getByRole('button', { name: 'Apps' }).getAttribute('aria-pressed')).toBe('true');
-      expect(screen.getByTestId('dock-content')).toBeTruthy();
+      expect(await screen.findByTestId('dock-content')).toBeTruthy();
       expect(screen.queryByRole('menuitem')).toBeNull();
     }
     fireEvent.click(screen.getByRole('button', { name: 'Apps' }));

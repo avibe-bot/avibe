@@ -8,7 +8,7 @@ import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { RouteSurfaceActiveContext } from '../lib/routeSurfaceActivity';
 import { saveWorkbenchWindows, WORKBENCH_WINDOWS_STORAGE_KEY } from '../lib/workbenchPersistence';
 import { capabilitiesFor } from '../lib/testing/instanceRoleCapabilities';
-import { useWindowManager, type WindowManagerValue } from './WindowManagerContext';
+import { useWindowManager, useWindowManagerActions, type WindowManagerValue } from './WindowManagerContext';
 import { WindowManagerProvider } from './WindowManagerProvider';
 
 describe('WindowManagerProvider focus ownership', () => {
@@ -385,6 +385,95 @@ describe('WindowManagerProvider capability filtering', () => {
 
     expect(manager!.windows.map((w) => w.appId)).toEqual(['showpage']);
     expect(manager!.focusedId).toBe(showPageId);
+    view.unmount();
+  });
+});
+
+describe('WindowManagerProvider selective geometry subscriptions', () => {
+  it('does not re-render action-only or focus-only consumers during high-frequency setBounds updates', () => {
+    let actionsRenders = 0;
+    let launcherRenders = 0;
+    let focusOnlyRenders = 0;
+    let geometryRenders = 0;
+    let latestFocusedId: string | null = null;
+    let latestX = 0;
+    let driver: ReturnType<typeof useWindowManagerActions> | null = null;
+
+    const ActionsConsumer = () => {
+      actionsRenders += 1;
+      const actions = useWindowManagerActions();
+      useEffect(() => {
+        driver = actions;
+      }, [actions]);
+      return null;
+    };
+
+    const LauncherLikeConsumer = () => {
+      launcherRenders += 1;
+      // Reads only action method (like useAppLaunch), never windows/focusedId/gestureActive.
+      const wm = useWindowManager();
+      void wm.openApp;
+      return null;
+    };
+
+    const FocusOnlyConsumer = () => {
+      focusOnlyRenders += 1;
+      // Mirrors ChatPage: reads focusedId + focusCanvas, never windows.
+      const { focusedId, focusCanvas } = useWindowManager();
+      latestFocusedId = focusedId;
+      void focusCanvas;
+      return null;
+    };
+
+    const GeometryConsumer = () => {
+      geometryRenders += 1;
+      const { windows } = useWindowManager();
+      latestX = windows[0]?.bounds.x ?? 0;
+      return null;
+    };
+
+    const view = render(
+      <WindowManagerProvider standalone>
+        <ActionsConsumer />
+        <LauncherLikeConsumer />
+        <FocusOnlyConsumer />
+        <GeometryConsumer />
+      </WindowManagerProvider>,
+    );
+
+    let winId = '';
+    act(() => {
+      winId = driver!.openApp('files');
+    });
+    expect(latestFocusedId).toBe(winId);
+
+    actionsRenders = 0;
+    launcherRenders = 0;
+    focusOnlyRenders = 0;
+    geometryRenders = 0;
+
+    // Simulate 20 drag frames at 60-120 Hz.
+    for (let step = 1; step <= 20; step += 1) {
+      act(() => {
+        driver!.setBounds(winId, { x: 264 + step * 4, y: 32 + step * 2 });
+      });
+    }
+
+    expect(actionsRenders).toBe(0);
+    expect(launcherRenders).toBe(0);
+    expect(focusOnlyRenders).toBe(0);
+    expect(geometryRenders).toBe(20);
+    expect(latestX).toBe(264 + 80);
+
+    // Changing focus still notifies focus-only consumers, without re-rendering action-only ones.
+    act(() => {
+      driver!.focusCanvas();
+    });
+    expect(focusOnlyRenders).toBe(1);
+    expect(latestFocusedId).toBeNull();
+    expect(actionsRenders).toBe(0);
+    expect(launcherRenders).toBe(0);
+
     view.unmount();
   });
 });
