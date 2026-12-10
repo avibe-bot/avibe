@@ -57,9 +57,9 @@ Non-goals:
 - 2026-12-09: `<USER_REQUEST>` wrapper kept; tool results use `role: model`
   and separate contents.
 - 2026-12-09: built-in tools are `omit` by default; `client` is opt-in.
-- 2026-12-11: the `omit`/`client` modes are removed. The profile always sends
-  the official `tools: []` shape: only the four MCP server tools, no built-ins.
-  The prompt no longer warns that built-ins are disabled.
+- 2026-12-11: both modes are retained; Avibe/Vibey uses `client`, so the
+  captured built-ins are declared and an unknown call gets the agent loop's
+  "Tool <name> is not available." result. `omit` remains the safe opt-out.
 - 2026-12-09: `compact` tool catalog is the default.
 - 2026-12-09: cascade/trajectory are derived deterministically under this
   profile.

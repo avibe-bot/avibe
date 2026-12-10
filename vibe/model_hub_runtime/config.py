@@ -141,6 +141,7 @@ def render_engine_config(
                 "antigravity": {
                     "client-profile": "cli",
                     "content-profile": "agy",
+                    "agy-builtin-tools": "client",
                     "agy-tool-catalog": "compact",
                 }
             }
