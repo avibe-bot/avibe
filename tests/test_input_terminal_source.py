@@ -7,13 +7,15 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from sqlalchemy import insert
+from sqlalchemy import insert, literal
+from sqlalchemy.engine import Connection
 
 from core import internal_server
 from core.handlers.message_handler import MessageHandler
 from modules.agents.codex.agent import CodexAgent
 from storage import input_origins, message_deliveries, messages_service
 from storage.db import create_sqlite_engine
+from storage.models import message_deliveries as deliveries_table
 from storage.models import remote_device_sessions, state_meta
 from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
 from tests.test_bot_user_delivery import ORIGIN, _make_bot
@@ -36,9 +38,6 @@ from vibe.input_source import resolve_input
 ])
 def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, expected, registered):
     """MESSAGE-DELIVERY-341, MESSAGE-DELIVERY-343: presentation and `here` survive separately."""
-    from modules.agents.base import BaseAgent
-    from vibe.ui_server import app
-
     sid = _make_bot()
     now = int(time.time())
     kind = {'iphone_app': 'iphone_app', 'mac_app': 'desktop_app', 'browser': 'browser'}.get(hint)
@@ -58,6 +57,14 @@ def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, ex
             if kind:
                 kwargs['client_hint'] = 'unknown'  # Registry wins over the conflicting request hint.
         return resolve_input(conn, **kwargs)
+
+    _assert_workbench_turn(sid, hint, surface, expected, authenticated_source,
+                           here='private-id' if registered and kind else None)
+
+
+def _assert_workbench_turn(sid, hint, surface, expected, resolve, *, here, origin_failed=False):
+    from modules.agents.base import BaseAgent
+    from vibe.ui_server import app
 
     inputs = []
     origins = []
@@ -93,14 +100,18 @@ def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, ex
     if hint:
         headers['X-Avibe-Input-Source'] = hint
     with (patch('vibe.internal_client.dispatch_async', side_effect=dispatch),
-          patch('vibe.input_source.resolve_input', side_effect=authenticated_source)):
+          patch('vibe.input_source.resolve_input', side_effect=resolve)):
         response = client.post(f'/api/sessions/{sid}/messages', base_url=ORIGIN, headers=headers, json={
             'text': '看看发布', 'metadata': {'input': 'voice', 'input_surface': surface,
                                        'terminal_source': {'type': 'iphone_app', 'device_id': 'never-copy'},
                                        'input_device_id': 'forged'},
         })
+    # Ordinary new messages use 201/202, depending on native start timing.
     assert response.status_code in (201, 202), response.get_json()
-    assert origins[0].here == ('private-id' if registered and kind else None)
+    if origin_failed:
+        assert origins == [None]
+    else:
+        assert origins[0].here == here
     assert 'private-id' not in response.text
     assert inputs[0]['text'] == (
         '[Input: voice dictation; may contain speech-recognition errors]\n'
@@ -112,6 +123,74 @@ def test_http_delivery_reaches_native_consumer(isolated_state, hint, surface, ex
     assert 'device_id' not in rows[0]['metadata']['terminal_source']
     assert 'private-id' not in str(rows[0])
     assert 'input_surface' not in rows[0]['metadata']
+
+
+@pytest.mark.parametrize('fault', ['device-query', 'retired-binding', 'revocation-query', 'null-cookie', 'stored-origin'])
+def test_optional_input_origin_cannot_break_workbench_chat(isolated_state, monkeypatch, caplog, fault):
+    """MESSAGE-DELIVERY-343: origin failures cannot abort admission or Turn execution."""
+    sid = _make_bot()
+    now = int(time.time())
+    with create_sqlite_engine().begin() as conn:
+        conn.execute(insert(remote_device_sessions).values(
+            session_id='fixture-sid', binding='fixture-binding', subject='alice', email='private@example.test',
+            login_role='owner', device_id='private-id', identity_source='installation',
+            signed_in_at=now, last_active_at=now, cookie_exp=now+600, expires_at=now+600, kind='iphone_app',
+        ))
+
+    def fixture_source(conn, **kwargs):
+        return resolve_input(
+            conn, **{
+                **kwargs,
+                'identity': {'sub': 'alice', '_device_binding': 'fixture-binding', 'browser_session_id': 'fixture-sid'},
+                'authorization': SimpleNamespace(is_remote=True, subject='alice'),
+            },
+        )
+
+    injected = []
+    execute, scalar = Connection.execute, Connection.scalar
+
+    def fail():
+        injected.append(fault)
+        raise RuntimeError('private fixture diagnostic')
+
+    if fault in {'device-query', 'null-cookie'}:
+        def execute_with_fault(conn, statement, *args, **kwargs):
+            columns = getattr(statement, 'selected_columns', None)
+            if columns is not None and list(columns.keys()) == ['device_id', 'cookie_exp']:
+                if fault == 'device-query':
+                    fail()
+                # The current schema is NOT NULL. Simulate a null returned
+                # by a partial registry read without changing that schema.
+                injected.append(fault)
+                statement = statement.with_only_columns(columns.device_id, literal(None).label('cookie_exp'))
+            return execute(conn, statement, *args, **kwargs)
+
+        monkeypatch.setattr(Connection, 'execute', execute_with_fault)
+    elif fault == 'retired-binding':
+        monkeypatch.setattr('vibe.input_source.binding_retired', lambda *_: fail())
+    elif fault == 'revocation-query':
+        def scalar_with_fault(conn, statement, *args, **kwargs):
+            if REVOKED_BROWSER_SESSION_KEY_PREFIX + 'fixture-sid' in statement.compile().params.values():
+                fail()
+            return scalar(conn, statement, *args, **kwargs)
+
+        monkeypatch.setattr(Connection, 'scalar', scalar_with_fault)
+    else:
+        monkeypatch.setattr(message_deliveries, 'delivery_input_device', lambda *_: fail())
+
+    _assert_workbench_turn(
+        sid, 'browser', None, 'iphone_app; surface=main', fixture_source,
+        here=None, origin_failed=fault == 'stored-origin',
+    )
+    assert injected == [fault]
+    if fault == 'stored-origin':
+        with create_sqlite_engine().connect() as conn:
+            row = conn.execute(deliveries_table.select().where(
+                deliveries_table.c.session_id == sid,
+            )).mappings().one()
+        assert message_deliveries.initial_delivery_event(dict(row))['input_device_id'] == 'private-id'
+    assert ('input origin' in caplog.text) == (fault != 'null-cookie')
+    assert 'private fixture diagnostic' not in caplog.text
 
 
 @pytest.mark.parametrize(('kind', 'terminal'), [('iphone_app', 'iphone_app'), ('desktop_app', 'mac_app'), ('browser', 'browser')])

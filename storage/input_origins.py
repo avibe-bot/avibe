@@ -1,6 +1,8 @@
 """Private input provenance for a durable Run or Turn; never routing authority."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
+import logging
 from typing import Any
 
 from sqlalchemy import select
@@ -8,6 +10,8 @@ from sqlalchemy.engine import Connection
 
 from storage import message_deliveries as deliveries
 from storage.models import agent_runs
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -55,8 +59,7 @@ def _origin(
     )
 
 
-def for_turn(conn: Connection, turn_id: str, *, session_id: str) -> InputOrigin | None:
-    """Read the initial input(s), following only durable same-Session retry edges."""
+def _for_turn(conn: Connection, turn_id: str, *, session_id: str) -> InputOrigin | None:
     seen: set[str] = set()
     while turn_id not in seen:
         seen.add(turn_id)
@@ -77,8 +80,7 @@ def for_turn(conn: Connection, turn_id: str, *, session_id: str) -> InputOrigin 
     return None
 
 
-def for_run(conn: Connection, run_id: str, *, session_id: str) -> InputOrigin | None:
-    """Read the Run's own input; delegation is not continuation provenance."""
+def _for_run(conn: Connection, run_id: str, *, session_id: str) -> InputOrigin | None:
     delivery_id = conn.scalar(select(agent_runs.c.delivery_id).where(
         agent_runs.c.id == run_id, agent_runs.c.session_id == session_id,
     ))
@@ -86,5 +88,26 @@ def for_run(conn: Connection, run_id: str, *, session_id: str) -> InputOrigin | 
     if row is None or row["session_id"] != session_id:
         return None
     if (source := _retry_source(row)) is not None:
-        return for_turn(conn, source, session_id=session_id)
+        return _for_turn(conn, source, session_id=session_id)
     return _origin(conn, session_id, row.get("turn_id"), [row])
+
+
+def _read_optional(conn: Connection, lookup: Callable[[], InputOrigin | None]) -> InputOrigin | None:
+    try:
+        with conn.begin_nested():
+            return lookup()
+    except Exception as error:
+        # Input origin is not part of starting or settling a Run. A failure
+        # makes routing evidence unavailable, not the Run itself.
+        logger.warning("Stored device input origin unavailable (%s)", type(error).__name__)
+        return None
+
+
+def for_turn(conn: Connection, turn_id: str, *, session_id: str) -> InputOrigin | None:
+    """Read the initial input(s), following only durable same-Session retry edges."""
+    return _read_optional(conn, lambda: _for_turn(conn, turn_id, session_id=session_id))
+
+
+def for_run(conn: Connection, run_id: str, *, session_id: str) -> InputOrigin | None:
+    """Read the Run's own input; delegation is not continuation provenance."""
+    return _read_optional(conn, lambda: _for_run(conn, run_id, session_id=session_id))

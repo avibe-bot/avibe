@@ -1097,9 +1097,8 @@ async def test_vibey_agent_predating_its_supply_starts_with_the_users_providers_
 
     assert await service.seed_vibey_supply() == seeded
     vibey = store.payload["agents"]["vibey"]
-    # Every Source Avibe may use joins, subscriptions ahead of keys, whether or
-    # not a starting model matches: like OpenCode, it reaches every vendor.
-    assert vibey["sources"]["order"] == [SEED_SUBSCRIPTION.id, *SEED_KEYS]
+    # Every eligible Source joins in inventory order, even without a starting model.
+    assert vibey["sources"]["order"] == [*SEED_KEYS, SEED_SUBSCRIPTION.id]
     assert [model["id"] for model in vibey["models"]] == seeded
     assert {backend: store.payload["agents"][backend] for backend in agents} == others
     if "claude-opus-5-5" in seeded:
