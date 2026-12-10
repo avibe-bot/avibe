@@ -130,6 +130,7 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
                 adjusted = {**kwargs, 'env': {**kwargs['env'], **env}}
                 if not stack_probe:
                     return spawn(args, **adjusted)
+                adjusted['env']['GOTRACEBACK'] = 'all'
                 with stderr_path.open('ab') as stderr:
                     process = spawn(args, **{**adjusted, 'stderr': stderr})
                 spawned.append(process)

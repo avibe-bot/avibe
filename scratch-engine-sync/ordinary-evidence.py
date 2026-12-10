@@ -52,16 +52,20 @@ def evidence(junit, rows, status):
         stack = file.with_suffix('.private-stack')
         if stack.is_file():
             # Export only allowlisted Go function symbols, not arguments or full goroutine traces.
-            allowed = re.compile(r'^((?:github\.com/router-for-me/CLIProxyAPI/v8/[\w./-]+|net/http)\.'
+            allowed = re.compile(r'^((?:github\.com/router-for-me/CLIProxyAPI/v8/[\w./-]+|'
+                                 r'github\.com/gin-gonic/gin|net(?:/http)?|crypto/tls|internal/poll|runtime|sync)\.'
                                  r'(?:\(\*?\w+\)\.)?[\w.-]+)\(')
-            symbols = []
-            for thread in stack.read_text(errors='replace').split('\n\ngoroutine '):
-                if not any(marker in thread for marker in ('claude_executor', 'ordered_conn.go', 'utls_client.go')):
-                    continue
-                functions = [match[1] for line in thread.splitlines() if (match := allowed.match(line))]
-                if functions:
-                    symbols.append(functions[:20])
-            transport[file.stem]['engine_stack_symbols'] = symbols[:12]
+            dump = stack.read_text(errors='replace')
+            threads = re.split(r'(?m)^goroutine \d+ ', dump)[1:]
+            transport[file.stem]['stack_received'] = 'SIGQUIT' in dump
+            transport[file.stem]['goroutine_count'] = len(threads)
+            stacks = []
+            for thread in threads:
+                frames = [match[1] for line in thread.splitlines() if (match := allowed.match(line))]
+                if any(x.startswith('github.com/router-for-me/CLIProxyAPI/v8/') for x in frames):
+                    top = any('/internal/api/' in x or '/internal/runtime/executor/' in x for x in frames)
+                    stacks.append((not top, frames[:20]))
+            transport[file.stem]['engine_stack_symbols'] = [frames for _, frames in sorted(stacks)[:24]]
     return {'pytest_exit': status, 'cases': cases, 'captured': captured, 'transport': transport}
 
 
