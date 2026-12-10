@@ -117,8 +117,63 @@ def _write_evidence(tmp_path, payload) -> None:
 
 def _without_secret(text: str) -> tuple[dict, str]:
     document = yaml.safe_load(text)
-    secret = document["remote-management"].pop("secret-key")
+    section = document.get("management") or document["remote-management"]
+    secret = section.pop("secret-key")
     return document, secret
+
+
+_PROVIDER_KEY_FAMILIES = {
+    "gemini-api-key": "gemini",
+    "interactions-api-key": "interactions",
+    "vertex-api-key": "vertex",
+    "codex-api-key": "codex",
+    "claude-api-key": "claude",
+    "xai-api-key": "xai",
+    "meta-api-key": "meta",
+    "openai-compatibility": "openai-compatibility",
+}
+
+
+def _assert_migrated_survival(rendered: dict, loaded: dict) -> None:
+    """CPA's documented v7->v8 save migration keeps everything Avibe relies on."""
+    assert loaded.get("config-version") == 8, loaded.get("config-version")
+    assert loaded["access"]["api-keys"] == rendered["api-keys"]
+    assert loaded["server"]["server-id"] == rendered["server"]["server-id"]
+    assert loaded["oauth"]["auth-dir"] == rendered["auth-dir"]
+    for key, value in rendered["oauth"]["providers"]["antigravity"].items():
+        assert loaded["oauth"]["providers"]["antigravity"].get(key) == value, key
+    assert loaded["oauth"]["providers"]["aistudio"]["ws-auth"] == rendered["ws-auth"]
+    for old, new in _PROVIDER_KEY_FAMILIES.items():
+        if old in rendered:
+            assert loaded["api-keys"][new] == rendered[old], old
+    for key, value in rendered["remote-management"].items():
+        assert loaded["management"].get(key) == value, key
+    assert loaded["server"]["commercial-mode"] == rendered["commercial-mode"]
+    assert loaded["server"]["tls"] == rendered["tls"]
+    assert loaded["routing"]["force-model-prefix"] == rendered["force-model-prefix"]
+    assert loaded["routing"]["retry"]["request-retry"] == rendered["request-retry"]
+    assert loaded["routing"]["retry"]["max-retry-credentials"] == rendered["max-retry-credentials"]
+    assert loaded["routing"]["retry"]["max-retry-interval"] == rendered["max-retry-interval"]
+    assert loaded["routing"]["cooldown"]["disable-cooling"] == rendered["disable-cooling"]
+    assert loaded["routing"]["cooldown"]["save-cooldown-status"] == rendered["save-cooldown-status"]
+    assert loaded["routing"]["cooldown"]["transient-error-cooldown-seconds"] == rendered["transient-error-cooldown-seconds"]
+    assert loaded["routing"]["strategy"] == rendered["routing"]["strategy"]
+    assert loaded["requests"]["proxy-url"] == rendered["proxy-url"]
+    assert loaded["requests"]["passthrough-headers"] == rendered["passthrough-headers"]
+    assert loaded["observability"]["logs"]["debug"] == rendered["debug"]
+    assert loaded["observability"]["logs"]["logging-to-file"] == rendered["logging-to-file"]
+    assert loaded["observability"]["logs"]["logs-max-total-size-mb"] == rendered["logs-max-total-size-mb"]
+    assert loaded["observability"]["logs"]["request-log"] == rendered["request-log"]
+    assert loaded["observability"]["usage"]["usage-statistics-enabled"] == rendered["usage-statistics-enabled"]
+    assert loaded["observability"]["usage"]["redis-usage-queue-retention-seconds"] == rendered["redis-usage-queue-retention-seconds"]
+    assert loaded["observability"]["pprof"] == rendered["pprof"]
+    assert loaded["multimedia"]["disable-image-generation"] == rendered["disable-image-generation"]
+    assert loaded["upstream"]["claude"]["disable-claude-cloak-mode"] == rendered["disable-claude-cloak-mode"]
+    assert loaded["quota-exceeded"]["switch-project"] == rendered["quota-exceeded"]["switch-project"]
+    assert loaded["quota-exceeded"]["switch-preview-model"] == rendered["quota-exceeded"]["switch-preview-model"]
+    assert loaded["oauth"]["providers"]["antigravity"]["antigravity-credits"] == (
+        rendered["quota-exceeded"]["antigravity-credits"]
+    )
 
 
 def _secret_masked_sha(data: bytes) -> str:
@@ -128,11 +183,13 @@ def _secret_masked_sha(data: bytes) -> str:
 
 
 def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path, monkeypatch) -> None:
-    """The engine applies Avibe's config.yaml as written, at start and on PUT reload.
+    """The engine applies Avibe's settings, allowing CPA's documented v7->v8 save migration.
 
-    CPA may re-encode YAML, hash the management key and persist its own server
-    identity. The identity must survive reload, all Avibe settings must survive
-    both loads, and the key held by Avibe must still authenticate.
+    CPA may re-encode YAML, migrate v7 sections to the v8 layout, hash the
+    management key and persist its own server identity. The identity must
+    survive reload, every Avibe setting and source key must survive both loads,
+    and the key held by Avibe must still authenticate. A future v8-native
+    renderer can tighten this back to byte equality.
     """
     written: dict[str, str] = {}
     original_write = engine_config.write_atomic
@@ -188,6 +245,7 @@ def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path,
         else:
             assert "server" not in rendered and "server" not in loaded
         server_ids.append(server_id)
+        _assert_migrated_survival(rendered, loaded)
         evidence[phase] = {
             "avibe_sha": _sha(avibe_text.encode()),
             "file_sha": _sha(on_disk),
@@ -195,22 +253,21 @@ def test_engine_keeps_avibe_config_content_across_start_and_hot_reload(tmp_path,
             "file_secret_masked_sha": _secret_masked_sha(on_disk),
             "stored_secret_kind": "bcrypt" if stored.startswith(("$2a$", "$2b$", "$2y$")) else (
                 "plaintext" if stored == plaintext else "other"),
-            "content_equal_without_secret": loaded == rendered,
-            "added_keys": sorted(set(loaded) - set(rendered)),
-            "dropped_keys": sorted(set(rendered) - set(loaded)),
+            "migrated_to_v8": loaded.get("config-version") == 8,
+            "settings_survived": True,
         }
     evidence["stable_server_id"] = server_ids[0] == server_ids[1]
     evidence["get_config_shape"] = _shape(settings)
     _write_evidence(tmp_path, evidence)
     assert evidence["stable_server_id"], "hot reload changed the engine server identity"
     for phase in ("start", "reload"):
-        assert evidence[phase]["content_equal_without_secret"], evidence[phase]
+        assert evidence[phase]["migrated_to_v8"], evidence[phase]
         assert evidence[phase]["stored_secret_kind"] in {"bcrypt", "plaintext"}, evidence[phase]
     # The settings Avibe relies on were read, not dropped as unknown keys.
-    assert settings.get("request-retry") == 0
-    assert settings.get("disable-cooling") is True
-    assert settings.get("force-model-prefix") is True
-    assert settings.get("routing", {}).get("strategy") == "fill-first"
+    assert settings["routing"]["retry"]["request-retry"] == 0
+    assert settings["routing"]["cooldown"]["disable-cooling"] is True
+    assert settings["routing"]["force-model-prefix"] is True
+    assert settings["routing"]["strategy"] == "fill-first"
 
 
 def _jwt(claims: dict) -> str:
