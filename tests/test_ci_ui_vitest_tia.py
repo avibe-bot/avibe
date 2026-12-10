@@ -518,10 +518,13 @@ def test_validate_ui_test_matrix_and_fast_gate_enforce_invariants() -> None:
         "ui_test_mode": "selected",
         "ui_test_shards": json.dumps([1]),
         "ui_test_selected_files": valid_selected,
+        "ui_browser_targeted_mode": "skip",
+        "ui_browser_targeted_specs": "[]",
     }
     assert validate_ui_test_matrix(selected_outputs, mode="PR", portfolio=True) == []
 
     needs = {name: {"result": "success"} for name in LINUX}
+    needs["ui-browser-targeted"] = {"result": "skipped"}
     needs["changes"] = {"result": "success", "outputs": selected_outputs}
     verify("fast-gate", needs)
 

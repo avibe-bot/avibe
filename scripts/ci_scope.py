@@ -912,6 +912,15 @@ def main() -> int:
         )
         ui_shards = ui_test_shards(portfolio, mode=mode, ui_tia_mode=ui_tia.mode)
         ui_selected_files = json.dumps(list(ui_tia.selected_files), separators=(",", ":"))
+        from scripts.ci_ui_browser_tia import select_ui_browser_tests
+        ui_browser_tia = select_ui_browser_tests(
+            mode=mode,
+            docs_only=plan["docs_only"],
+            scope=scope,
+            repo_root=Path.cwd(),
+            ui_browser_checks_route=dispatch["ui-browser-checks"],
+        )
+        ui_browser_targeted_specs = json.dumps(ui_browser_tia.payload, separators=(",", ":"))
         macos_checks, macos_targets = macos_native_plan(mode, scope, dispatch=dispatch, portfolio=portfolio)
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
@@ -926,6 +935,10 @@ def main() -> int:
                     f"ui_test_mode={ui_tia.mode}\n"
                     f"ui_test_shards={json.dumps(ui_shards)}\n"
                     f"ui_test_selected_files={ui_selected_files}\n"
+                )
+                stream.write(
+                    f"ui_browser_targeted_mode={ui_browser_tia.mode}\n"
+                    f"ui_browser_targeted_specs={ui_browser_targeted_specs}\n"
                 )
                 stream.write(
                     f"macos_native_checks={json.dumps(macos_checks, separators=(',', ':'))}\n"
@@ -946,6 +959,7 @@ def main() -> int:
             + f"- `desktop_bootstrap` (Linux static): **{desktop_bootstrap}**\n"
             + f"- `unit_tia`: **{tia.mode}** ({tia.reason})\n"
             + f"- `ui_test_tia`: **{ui_tia.mode}** ({ui_tia.reason})\n"
+            + f"- `ui_browser_tia`: **{ui_browser_tia.mode}** ({ui_browser_tia.reason})\n"
         )
         if scope:
             summary += f"\n{scope.reason}\n"

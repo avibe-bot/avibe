@@ -491,10 +491,13 @@ def test_validate_unit_matrix_and_fast_gate_enforce_tia_invariants() -> None:
         "unit_python": json.dumps(unit_python_versions("PR")),
         "unit_tia_mode": "selected",
         "unit_tia_files": valid_files,
+        "ui_browser_targeted_mode": "skip",
+        "ui_browser_targeted_specs": "[]",
     }
     assert validate_unit_matrix(selected_outputs, mode="PR", portfolio=True) == []
 
     needs = {name: {"result": "success"} for name in LINUX}
+    needs["ui-browser-targeted"] = {"result": "skipped"}
     needs["changes"] = {"result": "success", "outputs": selected_outputs}
     verify("fast-gate", needs)
 
