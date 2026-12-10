@@ -21,25 +21,35 @@ from tests.test_model_hub_l3 import _outcome
 
 
 @pytest.mark.asyncio
-async def test_next_message_preserves_family_and_dispatches_selected_member(tmp_path, monkeypatch):
-    service, grant, other = fixture(tmp_path, literal=False)
-    record_listing(
-        grant,
-        Listing(
-            [
-                Row("opaque-a", family_id=FAMILY, family_level="low", selectable="yes"),
-                Row("opaque-hidden", family_id=FAMILY, family_level="high", selectable="yes"),
-            ]
-        ),
-    )
-    backend = service.store.load().agents["codex"]
-    backend.mode = "hub"
-    backend.sources.order = [grant.id, other.id]
-    backend.models = [ModelHubBackendModelConfig(id=name, origin="provider") for name in ("opaque-a", "other")]
+@pytest.mark.parametrize("alternate_low", [False, True])
+async def test_next_message_preserves_family_and_dispatches_selected_member(tmp_path, monkeypatch, alternate_low):
+    if alternate_low:
+        from tests.test_model_hub_family_shared_rows import supplies
+
+        service, grant, other = supplies(tmp_path, another_low=True)
+        initial, level, default = "member-high", "low", "unrelated"
+        serving = (other.id, "second-low", "codex")
+    else:
+        service, grant, other = fixture(tmp_path, literal=False)
+        record_listing(
+            grant,
+            Listing(
+                [
+                    Row("opaque-a", family_id=FAMILY, family_level="low", selectable="yes"),
+                    Row("opaque-hidden", family_id=FAMILY, family_level="high", selectable="yes"),
+                ]
+            ),
+        )
+        backend = service.store.load().agents["codex"]
+        backend.mode = "hub"
+        backend.sources.order = [grant.id, other.id]
+        backend.models = [ModelHubBackendModelConfig(id=name, origin="provider") for name in ("opaque-a", "other")]
+        initial, level, default = "opaque-a", "high", "other"
+        serving = (grant.id, "opaque-hidden", "codex")
     controller = _StubController(platform="avibe", ack_mode="reaction", typing_result=True)
     controller.model_hub_service = service
     agent = controller.resolve_vibe_agent_for_context(None)
-    agent.backend, agent.model, agent.reasoning_effort = "codex", "other", "low"
+    agent.backend, agent.model, agent.reasoning_effort = "codex", default, "low"
     monkeypatch.setattr(controller, "resolve_vibe_agent_for_context", lambda *args, **kw: agent)
     store = SessionsStore(sessions_path=tmp_path / "sessions.json")
     gateway = ModelHubTurnGateway(service)
@@ -51,15 +61,15 @@ async def test_next_message_preserves_family_and_dispatches_selected_member(tmp_
             session_anchor="family-test",
             agent_name=agent.name,
             agent_id=agent.id,
-            model="opaque-a",
-            reasoning_effort="low",
+            model=initial,
+            reasoning_effort="high" if alternate_low else "low",
             workdir=str(tmp_path),
         )
-        assert store.get_agent_session_by_id(sid)["model"] == "opaque-a"
+        assert store.get_agent_session_by_id(sid)["model"] == initial
         with store._service.engine.begin() as conn:
-            update_session(conn, sid, model=FAMILY, reasoning_effort="high")
+            update_session(conn, sid, model=FAMILY, reasoning_effort=level)
         row = store.get_agent_session_by_id(sid)
-        assert (row["model"], row["reasoning_effort"]) == (FAMILY, "high")
+        assert (row["model"], row["reasoning_effort"]) == (FAMILY, level)
         handler = MessageHandler(controller)
         handler.set_session_handler(_StubSessionHandler())
         context = MessageContext(
@@ -86,14 +96,14 @@ async def test_next_message_preserves_family_and_dispatches_selected_member(tmp_
                     "Authorization": "Bearer " + launch.gateway_token,
                     "x-codex-turn-metadata": json.dumps(launch.gateway_request_metadata),
                 },
-                json={"model": launch.runtime_model, "input": "hello"},
+                json={"model": launch.runtime_model, "input": "hello", "reasoning": {"effort": level}},
             ) as res:
                 assert res.status == 200, await res.text()
         stored = store.get_agent_session_by_id(sid)
         assert (stored["model"], stored["reasoning_effort"], service.adapter.invocations) == (
             FAMILY,
-            "high",
-            [(grant.id, "opaque-hidden", "codex")],
+            level,
+            [serving],
         )
     finally:
         await gateway.close()

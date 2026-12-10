@@ -443,6 +443,7 @@ class FamilyMenu:
 
         def expand(seq, *, renamed=False):
             rows = {}
+            edits = {}  # per persisted identity, across all its displayed families
             for model in seq:
                 fid = reverse.get(model.id, model.id) if renamed else model.id
                 if fid not in grouped:
@@ -456,7 +457,20 @@ class FamilyMenu:
                 }
                 for raw in owners[fid]:
                     target = model.id if fid != model.id else raw.id
-                    rows[target] = replace(raw, id=target, **changes)
+                    patch = edits.setdefault(target, {})
+                    for name, value in changes.items():
+                        if name in patch and patch[name] != value:
+                            raise ModelHubError(
+                                "backend_model_conflict",
+                                status=409,
+                                data={
+                                    "reason": "shared_catalog_row_conflicting_edits",
+                                    "model_id": raw.id,
+                                    "field": name,
+                                },
+                            )
+                        patch[name] = value
+                    rows[target] = replace(raw, id=target, **patch)
             return list(rows.values())
 
         return expand(baseline), expand(desired, renamed=True), exact_moves

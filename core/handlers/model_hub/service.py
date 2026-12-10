@@ -6649,7 +6649,11 @@ class ModelHubService:
         # Only Hub turns reach the evidence; a Direct Agent's menu is the backend's own.
         effort_menus = {
             model.id: (
-                self._effort_menu(backend, model, model_resolutions[model.id], now)
+                self._effort_menu(
+                    backend, model, model_resolutions[model.id], now,
+                    by_effort={effort: family_menu.inspect(model.id, effort=effort, **health)
+                               for effort in model.reasoning_efforts} if model.id in family_menu.levels else None,
+                )
                 if agent.mode == "hub"
                 else {"omitted": [], "not_on": {}}
             )
@@ -7731,7 +7735,8 @@ class ModelHubService:
         return hop.source.id, hop.model_id
 
     def _effort_menu(
-        self, backend: BackendName, model: ModelHubBackendModelConfig, resolution: ModelHubTurnResolution, now: datetime
+        self, backend: BackendName, model: ModelHubBackendModelConfig, resolution: ModelHubTurnResolution, now: datetime,
+        *, by_effort: Mapping[str, ModelHubTurnResolution] | None = None,
     ) -> dict:
         """Which of this menu model's efforts routing refuses now, in menu vocabulary (capability model §3.4).
 
@@ -7742,21 +7747,16 @@ class ModelHubService:
         Sources.
         """
 
-        hops = list(
-            {
-                (hop.source.id, hop.model_id): hop
-                for hop in (*resolution.candidate_hops, *resolution.self_healing_hops(None))
-                if hop.source is not None and hop.model_id is not None
-            }.values()
-        )
         omitted: list[str] = []
         not_on: dict[str, list[str]] = {}
-        if not hops:
-            return {"omitted": omitted, "not_on": not_on}
-        # One request carries one token to every hop it may try: the one the backend writes for the hop it builds
-        # the request on, the first. ``_effort_refused`` reads that same token from the request.
-        primary = hops[0]
         for effort in model.reasoning_efforts:
+            route = by_effort[effort] if by_effort is not None else resolution
+            hops = [hop for hop in (*route.candidate_hops, *route.self_healing_hops(None))
+                    if hop.source is not None and hop.model_id is not None]
+            if not hops:
+                continue
+            # Match the token the backend sends using this effort's own primary, not a sibling level.
+            primary = hops[0]
             token = _sent_effort(backend, primary.source, primary.model_id, effort)
             refusing = [hop.source.id for hop in hops if self._refuses_effort(hop.source, hop.model_id, token, now)]
             if refusing and len(refusing) == len(hops):
