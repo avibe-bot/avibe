@@ -1,5 +1,5 @@
 {
-  "source": "Prior qualified five-target inventory; verified identical normal/build package versions and features on all five targets after adding a direct edge to existing futures-core (no default features).",
+  "source": "Regenerated from locked Cargo 1.91.0 normal/build/dev graphs for the five qualification targets. License metadata and bundled notice paths were read from SHA-256-verified registry archives; this is not a binary qualification run.",
   "packages": [
     {
       "name": "aead",
@@ -2000,12 +2000,12 @@
     },
     {
       "name": "serde_json",
-      "version": "1.0.154",
-      "crate_sha256": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6",
+      "version": "1.0.157",
+      "crate_sha256": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
       "license": "MIT OR Apache-2.0",
       "bundled_notices": [
-        "serde_json-1.0.154/LICENSE-APACHE",
-        "serde_json-1.0.154/LICENSE-MIT"
+        "serde_json-1.0.157/LICENSE-APACHE",
+        "serde_json-1.0.157/LICENSE-MIT"
       ],
       "license_file": null
     },
@@ -2972,7 +2972,6 @@
       "license_file": null
     }
   ],
-  "qualification_run_id": "43015205807",
-  "source_sha": "39833a39b09c7ed2c2351ea9b472fe39c495ad0e",
-  "lockfile_sha256": "cb2bde6d8b7b4f03518c3fb3cd7301c1e7707d486050e02bfc765fd27b396112"
+  "source_sha": "0e0fdaae76f7e317af8f3707a0123e71f372f822",
+  "lockfile_sha256": "758a83cc27e66c9cc1a233c0cdea2a60cb1f47f7052052040b42d2a1eef894e6"
 }
