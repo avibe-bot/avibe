@@ -154,13 +154,25 @@ def annotate_source(source, payload):
     return payload
 
 
-def route_metadata(route, declarations):
+def _backend_fields(fields, backend):
+    # OpenCode validates variants against its written provider overlay. Leave that
+    # overlay alone: this backend's existing row, not the family, supplies its efforts.
+    if backend == "opencode" and "family_efforts" in fields:
+        return {key: value for key, value in fields.items() if key != "family_efforts"}
+    return fields
+
+
+def route_metadata(route, declarations=None):
+    def fields(source, member):
+        members = member_metadata(source) if declarations is None else declarations.get(source.id, {})
+        return _backend_fields(members.get(member, {}), route.backend)
+
     if route.source is not None:
-        return declarations.get(route.source.id, {}).get(route.target_model, {})
+        return fields(route.source, route.target_model)
     # A saved row remains identifiable while its registered hop is temporarily off line.
     for hop in route.inspected_hops:
         if hop.source and hop.model_id:
-            return declarations.get(hop.source.id, {}).get(hop.model_id, {})
+            return fields(hop.source, hop.model_id)
     return {}
 
 
@@ -178,7 +190,7 @@ def display_candidates(result, config, backend):
                 sid, mid = supplier["source_id"], supplier["model_id"]
                 fields = facts.get(sid, {}).get(mid, {})
                 if idx == 0:
-                    row.update(fields)
+                    row.update(_backend_fields(fields, backend))
                 if fields.get("selectable") == "no":
                     continue
                 if "family_id" in fields:

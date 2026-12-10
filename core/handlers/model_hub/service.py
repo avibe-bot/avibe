@@ -11787,6 +11787,11 @@ class ModelHubService:
             now=self.now(),
         )
 
+    def declared_route_efforts(self, config: ModelHubConfig, backend: BackendName, model_id: str) -> list[str] | None:
+        """Read the exact route's declared ladder; no capability is inferred from a menu ID."""
+        route = self._invocation_resolution(config, backend, model_id)
+        return route_metadata(route).get("family_efforts")
+
     def _invocation_resolution(
         self,
         config: ModelHubConfig,

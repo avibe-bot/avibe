@@ -70,6 +70,9 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
     sid = bot.session_id
     sessions = SessionsStore()
     svc, source = setup(tmp_path)
+    if saved and effort == "xhigh":
+        member = next(m for m in svc.store.load().agents["vibey"].models if m.id == saved)
+        member.reasoning_efforts = ["low", "medium", "high"]
     gateway = ModelHubTurnGateway(svc)
     captured = []
 
@@ -85,6 +88,11 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
             prefix = await adapter.credential_address(svc.store.load().sources[0].credential_ref)
             assert prefix
             record_listing(source, listing())
+            if saved and effort == "xhigh":
+                from vibe.api import _hub_route_menu
+
+                menu = _hub_route_menu(svc.get_agent_sources("vibey"))
+                assert effort in next(r for r in menu if r["value"] == saved)["reasoning_efforts"]
             handler_owner = _StubController(platform="avibe", ack_mode="reaction", typing_result=True)
             handler_owner.settings_manager.sessions = SessionsFacade(sessions)
             handler_owner.model_hub_service = svc
@@ -114,7 +122,7 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
             await handler.handle_user_message(ctx, "hello")
             [(backend, msg)] = handler_owner.agent_service.requests
             exact = saved or "opaque-low"
-            assert (backend, msg.vibe_agent_model, msg.vibe_agent_reasoning_effort) == ("vibey", exact, effort)
+            assert (backend, msg.vibe_agent_model) == ("vibey", exact)
             harness = _Harness(
                 sessions._service.engine,
                 tmp_path,
@@ -133,11 +141,16 @@ async def test_ordinary_workbench_message_uses_member_and_separate_effort(
             assert captured, harness.controller.terminals
             [(path, body)] = captured
             assert path.endswith("/chat/completions") and body["model"] == f"{prefix}/{exact}"
-            assert body.get("reasoning_effort") == effort and ("reasoning_effort" in body) == (effort is not None)
             cold = SessionsStore(sessions_path=sessions.sessions_path)
             try:
                 stored = cold.get_agent_session_by_id(sid)
-                assert (stored["model"], stored["reasoning_effort"]) == (exact, effort)
+                assert (
+                    stored["model"],
+                    stored["reasoning_effort"],
+                    msg.vibe_agent_reasoning_effort,
+                    body.get("reasoning_effort"),
+                ) == (exact, effort, effort, effort)
+                assert ("reasoning_effort" in body) == (effort is not None)
             finally:
                 cold.close()
     finally:
