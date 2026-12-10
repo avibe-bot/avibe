@@ -3,7 +3,9 @@
 import copy
 import gzip
 import json
+import os
 from contextlib import AsyncExitStack
+from pathlib import Path
 
 import pytest
 from aiohttp import web
@@ -12,6 +14,7 @@ from tests.e2e.sync_grouping_tls_peer import tls_grant_peer
 from tests.e2e.test_model_hub_runtime import _isolated_engine_adapter
 from tests.e2e.test_sync_grouping_ordinary import (
     ARGS,
+    CALL,
     TOOL,
     _check,
     _exercise,
@@ -56,7 +59,8 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
         key = f'sk-ant-oat-{key}'
     if provider == 'antigravity':
         key = f'ya29.{key}'
-    upstream_model = model
+    # Kimi subscription execution strips the public alias's kimi- prefix.
+    upstream_model = model.removeprefix('kimi-') if provider == 'kimi' else model
 
     async def peer(request):
         stages.append('headers')
@@ -80,7 +84,7 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
             return _response(upstream, upstream_model, ordinal, stream=body.get('stream') is True)
         obj = copy.deepcopy(GOOGLE_RESPONSE)
         if ordinal == 1:
-            obj['candidates'][0]['content']['parts'] = [{'functionCall': {'name': TOOL['name'], 'args': ARGS}}]
+            obj['candidates'][0]['content']['parts'] = [{'functionCall': {'id': CALL, 'name': TOOL['name'], 'args': ARGS}}]
         if 'streamGenerateContent' in request.path:
             return web.Response(body=_sse({'response': obj}), content_type='text/event-stream')
         return web.json_response({'response': obj})
@@ -126,8 +130,12 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
             try:
                 turns = await _exercise(tmp_path, adapter, source, frontend, seen)
             except TimeoutError:
-                pytest.fail(f'fixture timed out: proxy={dial[:8]} peer_stages={stages[:8]} '
-                            f'inference_requests={len(seen)} control_requests={len(controls)}', pytrace=False)
+                diagnostic = {'proxy': dial[:8], 'peer_stages': stages[:8], 'inference_requests': len(seen),
+                              'control_requests': len(controls)}
+                diag_path = Path(os.environ['MATRIX_ROWS']).parent / 'diag' / f'oauth-{vendor}.json'
+                diag_path.parent.mkdir(exist_ok=True)
+                diag_path.write_text(json.dumps(diagnostic), encoding='utf-8')
+                pytest.fail('fixture timed out; redacted transport stages in evidence', pytrace=False)
     _write_row(f'oauth-{vendor}-{frontend}', turns)
     assert 'rejected' not in dial, 'unexpected authority, refused locally'
     if authorities:
