@@ -17,7 +17,6 @@ import {
   Hand,
   Info,
   KeyRound,
-  Link2,
   Lock,
   LogOut,
   MousePointerClick,
@@ -36,9 +35,11 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
+import { endReasonCopy, usePrototype } from './browser-extension-data';
 import { useDraft } from './draft';
 
 type T = ReturnType<typeof useDraft>;
+
 
 /* ------------------------------------------------------------------ */
 /* Sample data                                                         */
@@ -205,6 +206,7 @@ const SESSION_EN = 'November expenses';
 
 export function ExtensionPopup({ state }: { state: PopupState }) {
   const t = useDraft();
+  const proto = usePrototype();
   const session = t(SESSION, SESSION_EN);
 
   switch (state) {
@@ -219,7 +221,7 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
             <li className="flex gap-2"><Lock className="mt-0.5 size-3.5 shrink-0 text-mint-ink" />{t('登录状态和 Cookie 留在这台电脑上', 'Sign-ins and cookies stay on this computer')}</li>
             <li className="flex gap-2"><MousePointerClick className="mt-0.5 size-3.5 shrink-0 text-mint-ink" />{t('每一步都写进会话记录', 'Every step is written into the chat')}</li>
           </ul>
-          <Button variant="brand" className="w-full">{t('登录 Avibe 账号', 'Sign in to Avibe')}</Button>
+          <Button variant="brand" className="w-full" onClick={proto.on('sign-in')}>{t('登录 Avibe 账号', 'Sign in to Avibe')}</Button>
           <p className="text-2xs leading-4 text-muted">{t('在 avibe.bot 登录。账号只用来找到你的实例，页面内容不经过账号服务。', 'You sign in at avibe.bot. The account only finds your instances; page content never goes through it.')}</p>
         </Popup>
       );
@@ -238,8 +240,8 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
             {t('每个实例分别连接，可以单独断开。组织实例里，只有代表你本人的会话能请求。', 'Each instance is connected separately and can be disconnected on its own. On an organization instance, only chats acting for you can ask.')}
           </div>
           <div className="flex gap-2">
-            <Button variant="brand" className="flex-1">{t('连接这 2 个实例', 'Connect these 2 instances')}</Button>
-            <Button variant="ghost">{t('暂不', 'Not now')}</Button>
+            <Button variant="brand" className="flex-1" onClick={proto.on('connect-all')}>{t('连接这 2 个实例', 'Connect these 2 instances')}</Button>
+            <Button variant="ghost" onClick={proto.on('not-now')}>{t('暂不', 'Not now')}</Button>
           </div>
           <SecurityLine />
         </Popup>
@@ -253,7 +255,7 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
             <InstanceRow instance={MAX} />
             <InstanceRow instance={ORG} />
           </List>
-          <Button variant="brand" className="w-full">{t('连接实例', 'Connect instances')}</Button>
+          <Button variant="brand" className="w-full" onClick={proto.on('connect-all')}>{t('连接实例', 'Connect instances')}</Button>
         </Popup>
       );
 
@@ -266,8 +268,8 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
               <div className="text-xs font-medium">{t('你的账号加入了一个新实例', 'Your account joined a new instance')}</div>
               <div className="rounded-lg bg-surface"><InstanceRow instance={STUDIO} /></div>
               <div className="flex gap-2">
-                <Button size="xs" variant="default">{t('连接', 'Connect')}</Button>
-                <Button size="xs" variant="ghost">{t('不连接', 'Don’t connect')}</Button>
+                <Button size="xs" variant="default" onClick={proto.on('connect-new')}>{t('连接', 'Connect')}</Button>
+                <Button size="xs" variant="ghost" onClick={proto.on('skip-new')}>{t('不连接', 'Don’t connect')}</Button>
               </div>
             </div>
           )}
@@ -289,11 +291,11 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
         <Popup footer={footerLinks(t, false)}>
           <Title sub={t('断开后，那个实例删除这个浏览器的连接，它的 Agent 再也请求不到。', 'Disconnecting deletes this browser’s link on that instance; its Agents can no longer ask.')}>{t('管理实例', 'Manage instances')}</Title>
           <List>
-            <InstanceRow instance={MAX} status="online" action={<Button size="compact" variant="outline">{t('断开', 'Disconnect')}</Button>} />
-            <InstanceRow instance={ORG} status="offline" action={<Button size="compact" variant="outline">{t('断开', 'Disconnect')}</Button>} />
-            <InstanceRow instance={STUDIO} action={<Button size="compact" variant="default">{t('连接', 'Connect')}</Button>} />
+            <InstanceRow instance={MAX} status="online" action={<Button size="compact" variant="outline" onClick={proto.on('disconnect-max')}>{t('断开', 'Disconnect')}</Button>} />
+            <InstanceRow instance={ORG} status="offline" action={<Button size="compact" variant="outline" onClick={proto.on('disconnect-org')}>{t('断开', 'Disconnect')}</Button>} />
+            <InstanceRow instance={STUDIO} action={<Button size="compact" variant="default" onClick={proto.on('connect-new')}>{t('连接', 'Connect')}</Button>} />
           </List>
-          <Button variant="ghost" className="justify-start gap-2 text-muted"><LogOut className="size-4" />{t('退出账号并断开全部实例', 'Sign out and disconnect all')}</Button>
+          <Button variant="ghost" className="justify-start gap-2 text-muted" onClick={proto.on('sign-out')}><LogOut className="size-4" />{t('退出账号并断开全部实例', 'Sign out and disconnect all')}</Button>
         </Popup>
       );
 
@@ -310,8 +312,8 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
             )}
           </Note>
           <div className="flex gap-2">
-            <Button variant="brand" className="flex-1">{t('交出这个标签页', 'Hand over this tab')}</Button>
-            <Button variant="ghost">{t('拒绝', 'Decline')}</Button>
+            <Button variant="brand" className="flex-1" onClick={proto.on('hand-over')}>{t('交出这个标签页', 'Hand over this tab')}</Button>
+            <Button variant="ghost" onClick={proto.on('decline')}>{t('拒绝', 'Decline')}</Button>
           </div>
         </Popup>
       );
@@ -326,7 +328,7 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
             <div className="font-medium">{t('这个标签页不能交出', 'This tab cannot be handed over')}</div>
             <div className="mt-0.5 text-muted">{t('Chrome 自己的页面（chrome://）、应用商店页面，以及开着开发者工具的标签页，扩展都不能操作。到要用的网页标签页上再点开这里。', 'Chrome’s own pages (chrome://), store pages, and tabs with Developer Tools open cannot be operated by extensions. Open this again on the web page you want to hand over.')}</div>
           </Note>
-          <Button variant="ghost" className="self-start">{t('拒绝这个请求', 'Decline the request')}</Button>
+          <Button variant="ghost" className="self-start" onClick={proto.on('decline')}>{t('拒绝这个请求', 'Decline the request')}</Button>
         </Popup>
       );
 
@@ -340,15 +342,15 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
           <div className="flex flex-col gap-3 rounded-xl border border-edge bg-surface p-3">
             <Requester instance={MAX} session={session} agent="Vibey" when={t('1 分钟前', '1 min ago')} />
             <div className="flex gap-2">
-              <Button size="sm" variant="brand" className="flex-1">{t('交出这个标签页', 'Hand over this tab')}</Button>
-              <Button size="sm" variant="ghost">{t('拒绝', 'Decline')}</Button>
+              <Button size="sm" variant="brand" className="flex-1" onClick={proto.on('hand-over')}>{t('交出这个标签页', 'Hand over this tab')}</Button>
+              <Button size="sm" variant="ghost" onClick={proto.on('decline')}>{t('拒绝', 'Decline')}</Button>
             </div>
           </div>
           <div className="flex flex-col gap-3 rounded-xl border border-edge bg-surface p-3">
             <Requester instance={ORG} session={t('竞品定价表', 'Competitor pricing')} agent="Research" when={t('刚刚', 'just now')} />
             <div className="flex gap-2">
-              <Button size="sm" variant="outline" className="flex-1">{t('交出这个标签页', 'Hand over this tab')}</Button>
-              <Button size="sm" variant="ghost">{t('拒绝', 'Decline')}</Button>
+              <Button size="sm" variant="outline" className="flex-1" onClick={proto.on('hand-over-second')}>{t('交出这个标签页', 'Hand over this tab')}</Button>
+              <Button size="sm" variant="ghost" onClick={proto.on('decline-second')}>{t('拒绝', 'Decline')}</Button>
             </div>
           </div>
         </Popup>
@@ -374,10 +376,14 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
           )}
           <div className="flex flex-col gap-1.5">
             <SectionLabel>{t('Avibe 标签组', 'Avibe tab group')}</SectionLabel>
-            <ThisTab title={t('账单与发票 · Example Cloud', 'Billing and invoices · Example Cloud')} origin="https://billing.example.test/invoices" />
-            <ThisTab title={t('登录 · Example Accounts', 'Sign in · Example Accounts')} origin="https://accounts.example.test/oauth" tag={t('弹出窗口', 'Pop-up')} />
+            {proto.tabs ? proto.tabs.map((tab) => <ThisTab key={tab.origin} title={tab.title} origin={tab.origin} tag={tab.popup ? t('弹出窗口', 'Pop-up') : undefined} />) : (
+              <>
+                <ThisTab title={t('账单与发票 · Example Cloud', 'Billing and invoices · Example Cloud')} origin="https://billing.example.test/invoices" />
+                <ThisTab title={t('登录 · Example Accounts', 'Sign in · Example Accounts')} origin="https://accounts.example.test/oauth" tag={t('弹出窗口', 'Pop-up')} />
+              </>
+            )}
           </div>
-          {state === 'active' && (
+          {state === 'active' && proto.downloaded && (
             <div className="flex items-center gap-2 text-xs text-muted">
               <Download className="size-3.5 shrink-0" />
               <span className="truncate">{t('已下载到这台电脑：invoice-2026-11.pdf', 'Downloaded to this computer: invoice-2026-11.pdf')}</span>
@@ -385,9 +391,9 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
           )}
           <div className="flex items-start gap-2 text-xs leading-5 text-muted">
             <Clock className="mt-0.5 size-3.5 shrink-0" />
-            <span><span className="font-medium text-foreground">{t('还剩 41 分钟', '41 minutes left')}</span>{t(' · 闲置 10 分钟自动收回，最晚 12:02', ' · ends after 10 idle minutes, at 12:02 at the latest')}</span>
+            <span><span className="font-medium text-foreground">{t(`还剩 ${proto.minutesLeft} 分钟`, `${proto.minutesLeft} minutes left`)}</span>{t(' · 闲置 10 分钟自动收回，最晚 12:02', ' · ends after 10 idle minutes, at 12:02 at the latest')}</span>
           </div>
-          <Button variant="outline" className="w-full"><Undo2 className="size-4" />{t('收回', 'Take back')}</Button>
+          <Button variant="outline" className="w-full" onClick={proto.on('take-back-popup')}><Undo2 className="size-4" />{t('收回', 'Take back')}</Button>
           <p className="text-2xs leading-4 text-muted">{t('关掉组里所有标签页、点 Chrome 调试提示上的「取消」，也会收回。', 'Closing every tab in the group, or Cancel on Chrome’s debugging bar, also takes it back.')}</p>
         </Popup>
       );
@@ -398,7 +404,7 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
           <div className="flex flex-col items-center gap-2 py-2 text-center">
             <div className="flex size-10 items-center justify-center rounded-xl bg-mint-soft text-mint-ink"><Check className="size-5" /></div>
             <div className="text-base font-semibold">{t('已收回', 'Taken back')}</div>
-            <p className="text-xs leading-5 text-muted">{t('闲置了 10 分钟，自动收回。Avibe 标签组已解散，标签页都还在你这里。', 'Nothing happened for 10 minutes, so it ended. The Avibe tab group is gone; the tabs stay with you.')}</p>
+            <p className="text-xs leading-5 text-muted">{proto.endReason === undefined ? t('闲置了 10 分钟，自动收回。Avibe 标签组已解散，标签页都还在你这里。', 'Nothing happened for 10 minutes, so it ended. The Avibe tab group is gone; the tabs stay with you.') : `${endReasonCopy(t)[proto.endReason].popup}${t('Avibe 标签组已解散，标签页都还在你这里。', ' The Avibe tab group is gone; the tabs stay with you.')}`}</p>
           </div>
           <div className="rounded-lg bg-field px-3 py-2 text-xs leading-5 text-muted">
             {t(`${SESSION} · Vibey · Max · 11:02–11:31 · 14 步。会话里也记下了这次结束。`, `${SESSION_EN} · Vibey · Max · 11:02–11:31 · 14 steps. The chat records the end too.`)}
@@ -439,7 +445,7 @@ export function ExtensionPopup({ state }: { state: PopupState }) {
             <div className="font-medium">{t('扩展需要更新', 'The extension needs an update')}</div>
             <div className="mt-0.5 text-muted">{t('CoinSummer 用的版本比这个扩展新。更新前，这个实例的 Agent 请求不到标签页。', 'CoinSummer runs a newer version than this extension. Until you update, its Agents cannot ask for a tab.')}</div>
           </Note>
-          <Button variant="default" className="w-full"><RefreshCw className="size-4" />{t('更新扩展', 'Update the extension')}</Button>
+          <Button variant="default" className="w-full" onClick={proto.on('update')}><RefreshCw className="size-4" />{t('更新扩展', 'Update the extension')}</Button>
           <SectionLabel>{t('已连接的实例', 'Connected instances')}</SectionLabel>
           <List>
             <InstanceRow instance={MAX} status="update-instance" />
@@ -478,6 +484,13 @@ function SecurityLine() {
 /* Chat: the tab request card                                          */
 /* ------------------------------------------------------------------ */
 
+/** The card's line for the group: the first site, and how many tabs. */
+function tabsText(t: T, tabs?: { origin: string }[]): string {
+  if (!tabs) return t('billing.example.test 等 2 个标签页', 'billing.example.test and 1 more tab');
+  const host = tabs[0] ? new URL(tabs[0].origin).host : 'billing.example.test';
+  return tabs.length > 1 ? t(`${host} 等 ${tabs.length} 个标签页`, `${host} and ${tabs.length - 1} more`) : host;
+}
+
 export type TabCardState =
   | 'waiting'
   | 'active'
@@ -494,6 +507,7 @@ export type TabCardState =
  *  card): one per request, it follows the request and then the lease to its end. */
 export function TabRequestCard({ state }: { state: TabCardState }) {
   const t = useDraft();
+  const proto = usePrototype();
   const badge: Record<TabCardState, { variant: 'info' | 'success' | 'secondary' | 'warning'; text: string }> = {
     waiting: { variant: 'info', text: t('等你交出', 'Waiting for you') },
     active: { variant: 'success', text: t('使用中', 'In use') },
@@ -508,8 +522,8 @@ export function TabRequestCard({ state }: { state: TabCardState }) {
   };
   const main: Record<TabCardState, string> = {
     waiting: BROWSER,
-    active: t('billing.example.test 等 2 个标签页', 'billing.example.test and 1 more tab'),
-    ended: t('billing.example.test 等 2 个标签页', 'billing.example.test and 1 more tab'),
+    active: tabsText(t, proto.tabs),
+    ended: tabsText(t, proto.tabs),
     declined: BROWSER,
     expired: BROWSER,
     'no-browser': t('还没有连接浏览器', 'No browser connected'),
@@ -520,8 +534,8 @@ export function TabRequestCard({ state }: { state: TabCardState }) {
   };
   const note: Record<TabCardState, string> = {
     waiting: t('在 Chrome 打开要交出的标签页，点 Avibe 扩展图标，选「交出这个标签页」。5 分钟内有效。', 'In Chrome, open the tab to hand over, click the Avibe extension icon, and choose “Hand over this tab”. Valid for 5 minutes.'),
-    active: t('11:02 交出 · 还剩 41 分钟 · 闲置 10 分钟自动收回，最晚 12:02', 'Handed over at 11:02 · 41 minutes left · ends after 10 idle minutes, at 12:02 at the latest'),
-    ended: t('你在 Chrome 里收回了 · 11:02–11:31 · 14 步', 'You took it back in Chrome · 11:02–11:31 · 14 steps'),
+    active: t(`11:02 交出 · 还剩 ${proto.minutesLeft} 分钟 · 闲置 10 分钟自动收回，最晚 12:02`, `Handed over at 11:02 · ${proto.minutesLeft} minutes left · ends after 10 idle minutes, at 12:02 at the latest`),
+    ended: proto.endReason === undefined ? t('你在 Chrome 里收回了 · 11:02–11:31 · 14 步', 'You took it back in Chrome · 11:02–11:31 · 14 steps') : endReasonCopy(t)[proto.endReason].chat,
     declined: t('你在 Chrome 里拒绝了这次请求。', 'You declined this request in Chrome.'),
     expired: t('5 分钟内没有交出，请求已过期。', 'Nothing was handed over within 5 minutes.'),
     'no-browser': t('在 Chrome 安装 Avibe 扩展并登录账号后，Agent 才能请求标签页。', 'Install the Avibe extension in Chrome and sign in; then Agents can ask for a tab.'),
@@ -531,9 +545,9 @@ export function TabRequestCard({ state }: { state: TabCardState }) {
     blocked: t('那台电脑的 Chrome 由组织管理，策略不允许扩展使用调试权限。', 'Chrome on that computer is managed, and its policy does not allow the debugger permission.'),
   };
   const action: Partial<Record<TabCardState, ReactNode>> = {
-    waiting: <Button size="compact" variant="ghost">{t('取消请求', 'Cancel request')}</Button>,
-    active: <Button size="compact" variant="outline"><Undo2 />{t('收回', 'Take back')}</Button>,
-    'no-browser': <Button size="compact" variant="outline-cyan">{t('获取 Avibe 扩展', 'Get the Avibe extension')}</Button>,
+    waiting: <Button size="compact" variant="ghost" onClick={proto.on('cancel-request')}>{t('取消请求', 'Cancel request')}</Button>,
+    active: <Button size="compact" variant="outline" onClick={proto.on('take-back-chat')}><Undo2 />{t('收回', 'Take back')}</Button>,
+    'no-browser': <Button size="compact" variant="outline-cyan" onClick={proto.on('get-extension')}>{t('获取 Avibe 扩展', 'Get the Avibe extension')}</Button>,
   };
   const live = state === 'waiting' || state === 'active';
   return (
@@ -575,7 +589,7 @@ function MarkBadge({ mark }: { mark: Mark }) {
 type Step = { at: string; text: string; site: string; marks?: Mark[]; kind?: 'step' | 'read' | 'turn' | 'download' };
 
 /** The steps of one hand-over, as the instance recorded them (the Agent cannot write these). */
-export function BrowserStepsRecord({ variant = 'steps' }: { variant?: 'steps' | 'payment' }) {
+export function BrowserStepsRecord({ variant = 'steps', count }: { variant?: 'steps' | 'payment'; /** Only the first `count` steps, as they arrive. */ count?: number }) {
   const t = useDraft();
   const steps: Step[] = variant === 'payment'
     ? [
@@ -590,16 +604,17 @@ export function BrowserStepsRecord({ variant = 'steps' }: { variant?: 'steps' | 
       { at: '11:04', text: t('停下，等你完成两步验证', 'Stopped for your two-step verification'), site: 'accounts.example.test/oauth', kind: 'turn' },
       { at: '11:07', text: t('下载 invoice-2026-11.pdf（284 KB）到这台电脑的「下载」', 'Downloaded invoice-2026-11.pdf (284 KB) to this computer’s Downloads'), site: 'billing.example.test/invoices', kind: 'download' },
     ];
+  const shown = steps.slice(0, count ?? steps.length);
   return (
     <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
       <div className="flex items-center gap-2 border-b border-border px-3.5 py-2 text-xs text-muted">
         <AppWindow className="size-3.5" />
         <span className="font-medium text-foreground">{BROWSER}</span>
         <span>· {t('Avibe 记录', 'Recorded by Avibe')}</span>
-        <span className="ml-auto">{variant === 'payment' ? t('3 步', '3 steps') : t('5 步 · 全部', '5 steps · All')}</span>
+        <span className="ml-auto">{count === undefined ? (variant === 'payment' ? t('3 步', '3 steps') : t('5 步 · 全部', '5 steps · All')) : t(`${shown.length} 步`, `${shown.length} steps`)}</span>
       </div>
       <ol className="divide-y divide-border">
-        {steps.map((step, index) => (
+        {shown.map((step, index) => (
           <li key={index} className="flex items-start gap-3 px-3.5 py-2">
             <span className="w-10 shrink-0 pt-0.5 font-mono text-2xs text-muted">{step.at}</span>
             <span className={cn('mt-0.5 shrink-0', step.kind === 'turn' ? 'text-cyan-ink' : 'text-muted')}>
@@ -650,13 +665,14 @@ export function DownloadRecord() {
 /** The live lease above the composer while this chat holds the browser. */
 export function LeaseBar() {
   const t = useDraft();
+  const proto = usePrototype();
   return (
     <div className="flex items-center gap-3 rounded-xl border border-cyan/40 bg-cyan-soft px-3.5 py-2">
       <StatusDot tone="running" />
       <span className="min-w-0 flex-1 truncate text-xs text-foreground">
-        {t(`正在使用 ${BROWSER} · 2 个标签页 · 还剩 41 分钟（闲置 10 分钟自动收回）`, `Using ${BROWSER} · 2 tabs · 41 minutes left (ends after 10 idle minutes)`)}
+        {t(`正在使用 ${BROWSER} · ${proto.tabs?.length ?? 2} 个标签页 · 还剩 ${proto.minutesLeft} 分钟（闲置 10 分钟自动收回）`, `Using ${BROWSER} · ${proto.tabs?.length ?? 2} ${(proto.tabs?.length ?? 2) === 1 ? 'tab' : 'tabs'} · ${proto.minutesLeft} minutes left (ends after 10 idle minutes)`)}
       </span>
-      <Button size="2xs" variant="outline"><Undo2 />{t('收回', 'Take back')}</Button>
+      <Button size="2xs" variant="outline" onClick={proto.on('take-back-chat')}><Undo2 />{t('收回', 'Take back')}</Button>
     </div>
   );
 }
@@ -665,23 +681,9 @@ export function LeaseBar() {
 /* How a hand-over ends: the extension's line and the chat's record    */
 /* ------------------------------------------------------------------ */
 
-type EndReason = { icon: ReactNode; popup: string; chat: string };
-
 export function EndReasons() {
   const t = useDraft();
-  const reasons: EndReason[] = [
-    { icon: <Undo2 className="size-4" />, popup: t('你收回了。', 'You took it back.'), chat: t('你在 Chrome 里收回了浏览器。', 'You took the browser back in Chrome.') },
-    { icon: <Undo2 className="size-4" />, popup: t('你在会话里收回了。', 'You took it back from the chat.'), chat: t('你在会话里收回了浏览器。', 'You took the browser back from this chat.') },
-    { icon: <Ban className="size-4" />, popup: t('你点了 Chrome 调试提示上的「取消」。', 'You pressed Cancel on Chrome’s debugging bar.'), chat: t('你在 Chrome 的调试提示上点了「取消」，浏览器已收回。', 'You pressed Cancel on Chrome’s debugging bar; the browser was taken back.') },
-    { icon: <AppWindow className="size-4" />, popup: t('Avibe 标签组里没有标签页了。', 'No tab is left in the Avibe group.'), chat: t('Avibe 标签组里的标签页都关掉或拖出了，浏览器已收回。', 'Every tab in the Avibe group was closed or dragged out; the browser was taken back.') },
-    { icon: <Clock className="size-4" />, popup: t('闲置了 10 分钟，自动收回。', 'Nothing happened for 10 minutes.'), chat: t('闲置 10 分钟，浏览器自动收回。', 'Idle for 10 minutes; the browser was taken back.') },
-    { icon: <Clock className="size-4" />, popup: t('满 60 分钟，自动收回。', 'It reached 60 minutes.'), chat: t('满 60 分钟，浏览器自动收回。Agent 需要时会重新请求。', 'It reached 60 minutes; the browser was taken back. The Agent asks again if it needs more.') },
-    { icon: <Hand className="size-4" />, popup: t('这个会话的工作结束了。', 'The chat’s work ended.'), chat: t('这一轮工作结束，浏览器已交还。', 'This run of work ended; the browser was handed back.') },
-    { icon: <Link2 className="size-4" />, popup: t('这个实例和浏览器断开了。', 'This instance and the browser were disconnected.'), chat: t('这个浏览器已断开（在扩展里断开，或在设置 › 设备里移除），浏览器已收回。', 'This browser was disconnected (in the extension, or removed in Settings › Devices); it was taken back.') },
-    { icon: <RefreshCw className="size-4" />, popup: t('扩展更新或重新加载了。', 'The extension updated or reloaded.'), chat: t('Avibe 扩展更新或重新加载，浏览器已收回。', 'The Avibe extension updated or reloaded; the browser was taken back.') },
-    { icon: <WifiOff className="size-4" />, popup: t('Chrome 关闭或电脑睡眠，连接断了。', 'Chrome closed or the computer slept.'), chat: t('和 Chrome · MacBook Pro 的连接断了超过 30 秒（关闭 Chrome 或合盖），浏览器已收回。重新打开不会自动接着用。', 'Lost Chrome · MacBook Pro for over 30 seconds (Chrome closed or the lid shut); the browser was taken back. Reopening does not resume it.') },
-    { icon: <RefreshCw className="size-4" />, popup: t('实例重启了。', 'The instance restarted.'), chat: t('实例重启，浏览器已收回。', 'The instance restarted; the browser was taken back.') },
-  ];
+  const reasons = endReasonCopy(t);
   return (
     <div className="overflow-hidden rounded-xl border border-edge bg-surface">
       <div className="grid grid-cols-[2rem_1fr_1.5fr] gap-3 border-b border-border bg-field px-3.5 py-2 text-2xs font-medium uppercase tracking-wide text-muted">
