@@ -1676,4 +1676,255 @@ describe('SourceDetailPanel hosted-tool capability chips', () => {
     expect(document.querySelector('.model-hub-source-table--capabilities')).toBeNull();
     expect(document.querySelector('[data-capability]')).toBeNull();
   });
+
+  it('MH-HOSTED-UI-020: renders and clears grouped family tool and effort refusals by exact member_ids without disturbing siblings', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const execCommand = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand });
+
+    try {
+      const x7Refusal = { effort: 'xhigh', basis: 'observed' as const, observed_at: at, detail: '400 x7_no_xhigh' };
+      const y9Refusal = { effort: 'xhigh', basis: 'observed' as const, observed_at: at, detail: '400 y9_no_xhigh' };
+      const standaloneRefusal = { effort: 'high', basis: 'observed' as const, observed_at: at, detail: '400 standalone_no_high' };
+      const groupedSource: Source = {
+        ...twoModels,
+        models: [
+          {
+            id: 'gemini-4-hydrogen',
+            display_name: null,
+            origin: 'discovered',
+            reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+            reasoning_efforts_source: null,
+            member_ids: ['opaque-member-x7', 'opaque-member-y9'],
+          },
+          {
+            id: 'standalone-model',
+            display_name: null,
+            origin: 'discovered',
+            reasoning_efforts: [],
+            reasoning_efforts_source: null,
+            refused_efforts: [standaloneRefusal],
+          },
+        ],
+        test_models: [
+          { id: 'opaque-member-x7', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null, refused_efforts: [x7Refusal] },
+          { id: 'opaque-member-y9', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null, refused_efforts: [y9Refusal] },
+          { id: 'standalone-model', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null, refused_efforts: [standaloneRefusal] },
+        ],
+      };
+      const groupedTools: HostedToolsStatus = {
+        tools: [
+          {
+            name: 'web_search',
+            prefer_native: true,
+            services: {},
+            service_order: [],
+            enabled: true,
+            // Include a decoy refusal under the grouped family key to verify
+            // the UI only reads exact member_ids and never guesses model.id.
+            status: run(
+              [ok('standalone-model')],
+              [refused('opaque-member-x7'), refused('opaque-member-y9'), refused('gemini-4-hydrogen')],
+            ),
+            executor_order: null,
+            effective_order: [],
+            executor_candidates: [],
+          },
+        ],
+      };
+      const afterClearX7: Source = {
+        ...groupedSource,
+        test_models: groupedSource.test_models?.map((entry) => (
+          entry.id === 'opaque-member-x7' ? { ...entry, refused_efforts: [] } : entry
+        )),
+      };
+      const clearEffortSpy = vi.spyOn(modelsApi, 'clearRefusedEffort').mockResolvedValue(afterClearX7);
+      const onClearTool = vi.fn();
+
+      const StatefulGroupedPanel: React.FC = () => {
+        const [current, setCurrent] = React.useState<Source>(groupedSource);
+        const track: TrackSourceMutation = async (work) => {
+          const base = settlement();
+          return work(current, {
+            ...base,
+            source: async (next, scope) => {
+              setCurrent(next);
+              return base.source(next, scope);
+            },
+          });
+        };
+        return (
+          <CommittedPanel
+            source={current}
+            hostedTools={readyRegion(groupedTools)}
+            onClearHostedRefusal={onClearTool}
+            trackMutation={track}
+            onReauth={noReauth}
+          />
+        );
+      };
+
+      render(<I18nextProvider i18n={i18n}><StatefulGroupedPanel /></I18nextProvider>);
+
+      const chipPairs = (modelId: string) => [...row(modelId).querySelectorAll('[data-capability]')].map((chip) => [
+        chip.getAttribute('data-capability'),
+        chip.getAttribute('data-capability-model'),
+      ]);
+
+      expect(chipPairs('gemini-4-hydrogen')).toEqual([
+        ['web_search:refused', 'opaque-member-x7'],
+        ['web_search:refused', 'opaque-member-y9'],
+        ['effort:xhigh', 'opaque-member-x7'],
+        ['effort:xhigh', 'opaque-member-y9'],
+      ]);
+      expect(chipPairs('standalone-model')).toEqual([
+        ['web_search:ok', 'standalone-model'],
+        ['effort:high', 'standalone-model'],
+      ]);
+
+      // Hovering a grouped chip identifies the exact member ID in its detail.
+      const x7EffortChip = row('gemini-4-hydrogen').querySelector('[data-capability="effort:xhigh"][data-capability-model="opaque-member-x7"] button') as HTMLButtonElement;
+      await userEvent.hover(x7EffortChip);
+      const detail = await screen.findByRole('dialog');
+      within(detail).getByText('opaque-member-x7');
+      within(detail).getByText('400 x7_no_xhigh');
+
+      // Clear web_search on opaque-member-x7 only: exact member ID is sent.
+      await userEvent.click(within(row('gemini-4-hydrogen')).getByRole('button', {
+        name: /^Clear the web search refusal of opaque-member-x7$|^清除 opaque-member-x7 的网页搜索拒绝记录$/,
+      }));
+      expect(onClearTool).toHaveBeenCalledTimes(1);
+      expect(onClearTool).toHaveBeenCalledWith('web_search', 'opaque-member-x7');
+
+      // Clear xhigh effort on opaque-member-x7 only: sibling y9 and standalone stay intact.
+      await userEvent.click(within(row('gemini-4-hydrogen')).getByRole('button', {
+        name: /^Clear the Extra High refusal of opaque-member-x7$|^清除 opaque-member-x7 的 .+ 拒绝记录$/,
+      }));
+      expect(clearEffortSpy).toHaveBeenCalledTimes(1);
+      expect(clearEffortSpy).toHaveBeenCalledWith(source.id, 'opaque-member-x7', 'xhigh');
+
+      await waitFor(() => {
+        expect(chipPairs('gemini-4-hydrogen')).toEqual([
+          ['web_search:refused', 'opaque-member-x7'],
+          ['web_search:refused', 'opaque-member-y9'],
+          ['effort:xhigh', 'opaque-member-y9'],
+        ]);
+      });
+      expect(chipPairs('standalone-model')).toEqual([
+        ['web_search:ok', 'standalone-model'],
+        ['effort:high', 'standalone-model'],
+      ]);
+      expect(writeText).not.toHaveBeenCalled();
+      expect(execCommand).not.toHaveBeenCalled();
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+      if (originalExecCommand) Object.defineProperty(document, 'execCommand', originalExecCommand);
+      else Reflect.deleteProperty(document, 'execCommand');
+    }
+  });
+
+  it('MH-HOSTED-UI-020: supports a literal registered member sharing the grouped display ID alongside another member', async () => {
+    const literalEffort = { effort: 'xhigh', basis: 'observed' as const, observed_at: at, detail: '400 literal_no_xhigh' };
+    const siblingEffort = { effort: 'low', basis: 'observed' as const, observed_at: at, detail: '400 sibling_no_low' };
+    const literalAndSiblingSource: Source = {
+      ...twoModels,
+      models: [
+        {
+          id: 'gemini-4-hydrogen',
+          display_name: null,
+          origin: 'discovered',
+          reasoning_efforts: ['low', 'xhigh'],
+          reasoning_efforts_source: null,
+          member_ids: ['gemini-4-hydrogen', 'opaque-member-x7'],
+        },
+      ],
+      test_models: [
+        { id: 'gemini-4-hydrogen', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null, refused_efforts: [literalEffort] },
+        { id: 'opaque-member-x7', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null, refused_efforts: [siblingEffort] },
+      ],
+    };
+    const literalAndSiblingTools: HostedToolsStatus = {
+      tools: [
+        { name: 'web_search', prefer_native: true, services: {}, service_order: [], enabled: true, status: run([], [refused('gemini-4-hydrogen')]), executor_order: null, effective_order: [], executor_candidates: [] },
+        { name: 'x_search', enabled: true, status: run([], [refused('opaque-member-x7')]), executor_order: null, effective_order: [], executor_candidates: [] },
+      ],
+    };
+    const onClearTool = vi.fn();
+    const clearEffortSpy = vi.spyOn(modelsApi, 'clearRefusedEffort').mockResolvedValue(literalAndSiblingSource);
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <CommittedPanel
+          source={literalAndSiblingSource}
+          hostedTools={readyRegion(literalAndSiblingTools)}
+          onClearHostedRefusal={onClearTool}
+          trackMutation={immediateTrack}
+          onReauth={noReauth}
+        />
+      </I18nextProvider>,
+    );
+
+    expect([...row('gemini-4-hydrogen').querySelectorAll('[data-capability]')].map((chip) => [
+      chip.getAttribute('data-capability'),
+      chip.getAttribute('data-capability-model'),
+    ])).toEqual([
+      ['web_search:refused', 'gemini-4-hydrogen'],
+      ['x_search:refused', 'opaque-member-x7'],
+      ['effort:xhigh', 'gemini-4-hydrogen'],
+      ['effort:low', 'opaque-member-x7'],
+    ]);
+
+    await userEvent.click(within(row('gemini-4-hydrogen')).getByRole('button', {
+      name: /^Clear the web search refusal of gemini-4-hydrogen$|^清除 gemini-4-hydrogen 的网页搜索拒绝记录$/,
+    }));
+    expect(onClearTool).toHaveBeenCalledWith('web_search', 'gemini-4-hydrogen');
+
+    await userEvent.click(within(row('gemini-4-hydrogen')).getByRole('button', {
+      name: /^Clear the Low refusal of opaque-member-x7$|^清除 opaque-member-x7 的 .+ 拒绝记录$/,
+    }));
+    expect(clearEffortSpy).toHaveBeenCalledWith(source.id, 'opaque-member-x7', 'low');
+  });
+
+  it('MH-HOSTED-UI-006: never guesses model.id when grouped member_ids is explicitly empty', () => {
+    const emptyMembersSource: Source = {
+      ...twoModels,
+      models: [
+        {
+          id: 'gemini-4-hydrogen',
+          display_name: null,
+          origin: 'discovered',
+          reasoning_efforts: ['low', 'high'],
+          reasoning_efforts_source: null,
+          member_ids: [],
+          refused_efforts: [{ effort: 'high', basis: 'observed', observed_at: at, detail: '400 decoy' }],
+        },
+      ],
+      test_models: [
+        { id: 'gemini-4-hydrogen', display_name: null, origin: 'discovered', reasoning_efforts: [], reasoning_efforts_source: null, refused_efforts: [{ effort: 'high', basis: 'observed', observed_at: at, detail: '400 decoy' }] },
+      ],
+    };
+    const decoyTools: HostedToolsStatus = {
+      tools: [
+        { name: 'web_search', prefer_native: true, services: {}, service_order: [], enabled: true, status: run([], [refused('gemini-4-hydrogen')]), executor_order: null, effective_order: [], executor_candidates: [] },
+      ],
+    };
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <CommittedPanel
+          source={emptyMembersSource}
+          hostedTools={readyRegion(decoyTools)}
+          trackMutation={immediateTrack}
+          onReauth={noReauth}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(document.querySelector('.model-hub-source-table--capabilities')).toBeNull();
+    expect(document.querySelector('[data-capability]')).toBeNull();
+  });
 });

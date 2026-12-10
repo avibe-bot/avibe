@@ -119,6 +119,10 @@ export type SuppliedModel = {
   /** Server-derived, read-only: the reasoning efforts this Source model currently
    *  refuses (capability evidence). Absent when none; never written back. */
   refused_efforts?: RefusedEffort[];
+  /** Server-derived, read-only: ordered exact registered member IDs represented
+   *  by this projected family row (including a literal row sharing the display
+   *  ID). Absent on ungrouped rows; never written back. */
+  member_ids?: string[];
 };
 
 /** One reasoning effort a Source model refused, as capability evidence records it.

@@ -19,7 +19,7 @@ import { classifyModelHubFailure } from './asyncLifetime';
 import { Field } from './dialogFields';
 import { GuardDialog } from './GuardDialog';
 import { GuardImpact } from './GuardImpact';
-import { HostedCapabilityChips } from './HostedCapabilityChips';
+import { HostedCapabilityChips, type ModelRefusedEffort } from './HostedCapabilityChips';
 import { modelCapabilities } from './hostedTools';
 import { searchServicesActive, serviceVendorForSource, webSearchTool, isSyntheticKeylessSource, keylessEndpoint as catalogKeylessEndpoint } from './searchServices';
 import { SearchServiceSettings, SearchVendorGlyph, SearchVendorPrivacy, ServiceMonthLine } from './SearchServiceParts';
@@ -297,13 +297,35 @@ export const SourceDetailPanel: React.FC<{
       ? <ServiceMonthSearchSettings key={source.id} {...settingsProps} />
       : <SearchServiceSettings {...settingsProps} month={undefined} />;
   }
+  const rowMemberIds = (model: SuppliedModel): readonly string[] => (
+    Array.isArray(model.member_ids)
+      ? [...new Set(model.member_ids)]
+      : [model.id]
+  );
+  const rawTestModels = Array.isArray(source.test_models) ? source.test_models : null;
+  const testModelsById = new Map(
+    (rawTestModels ?? []).map((entry) => [entry.id, entry]),
+  );
   const capabilities = new Map(models.map((model) => [
     model.id,
-    capabilityStatus ? modelCapabilities(capabilityStatus, source.id, model.id) : [],
+    capabilityStatus
+      ? rowMemberIds(model).flatMap((memberId) => modelCapabilities(capabilityStatus, source.id, memberId))
+      : [],
   ]));
+  const refusedEffortsByModel = new Map(models.map((model) => {
+    const entries: ModelRefusedEffort[] = Array.isArray(model.member_ids)
+      ? rowMemberIds(model).flatMap((memberId) => {
+          const exactRow = rawTestModels !== null
+            ? testModelsById.get(memberId)
+            : (memberId === model.id ? model : undefined);
+          return (exactRow?.refused_efforts ?? []).map((refused) => ({ modelId: memberId, refused }));
+        })
+      : (model.refused_efforts ?? []).map((refused) => ({ modelId: model.id, refused }));
+    return [model.id, entries];
+  }));
   // The column appears only when a model has evidence: an unused model draws nothing.
   const showCapabilities = [...capabilities.values()].some((list) => list.length > 0)
-    || models.some((model) => (model.refused_efforts?.length ?? 0) > 0);
+    || [...refusedEffortsByModel.values()].some((list) => list.length > 0);
   // A failed read is not "nothing checked": say so where chips would be. Only a
   // hub Source can carry hosted-tool evidence.
   const capabilitiesFailed = source.supply_channel === 'hub' && hostedTools !== undefined && regionFailed(hostedTools);
@@ -990,13 +1012,13 @@ export const SourceDetailPanel: React.FC<{
           <div key={model.id} hidden={!visibleModelIds.has(model.id)} className="model-hub-source-table-row grid gap-3 border-b border-border last:border-b-0 md:items-center md:gap-y-0">
             <span className="flex min-w-0 items-center gap-2"><span className="model-hub-source-model truncate font-mono text-foreground" title={model.id}>{model.id}</span>{model.origin !== 'discovered' && <span className="model-hub-source-pill model-hub-source-entry-pill model-hub-source-entry-pill--manual w-fit rounded-full border font-semibold">{t('settings.models.sourceDetail.entry.manual')}</span>}{result?.added.includes(model.id) && <span className="model-hub-accent-pill--mint model-hub-source-pill rounded-full border px-2 py-0.5 font-semibold">{t('settings.models.sourceDetail.refetch.added')}</span>}</span>
             {showCapabilities && <span className="model-hub-source-capabilities min-w-0"><HostedCapabilityChips
-              modelId={model.id}
               capabilities={capabilities.get(model.id) ?? []}
-              refusedEfforts={model.refused_efforts}
+              refusedEfforts={refusedEffortsByModel.get(model.id) ?? []}
+              showMemberId={Array.isArray(model.member_ids)}
               pendingTools={hostedPending ?? NO_TOOLS}
               sourceBusy={busy}
-              onClearTool={onClearHostedRefusal && ((tool) => onClearHostedRefusal(tool, model.id))}
-              onClearEffort={(effort) => void clearEffort(model.id, effort)}
+              onClearTool={onClearHostedRefusal}
+              onClearEffort={(memberId, effort) => void clearEffort(memberId, effort)}
             /></span>}
             <div className="model-hub-source-row-actions flex items-center justify-end gap-1">
               {removeFailure?.modelId === model.id && <span className="model-hub-source-tier text-right text-destructive-ink">{t('settings.models.sourceDetail.fail.removeModel')} <button type="button" disabled={busy} onClick={() => {

@@ -44,6 +44,7 @@ const useRefusalFacts = () => {
 
 const EvidenceChip: React.FC<{
   data: string;
+  modelId: string;
   label: string;
   explanation: string;
   facts: Fact[];
@@ -51,7 +52,7 @@ const EvidenceChip: React.FC<{
   tone: 'ok' | 'refused';
   TitleIcon: React.ComponentType<{ className?: string }>;
   clear?: { label: string; disabled: boolean; onClick: () => void };
-}> = ({ data, label, explanation, facts, hint, tone, TitleIcon, clear }) => {
+}> = ({ data, modelId, label, explanation, facts, hint, tone, TitleIcon, clear }) => {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = React.useState(false);
   const detailId = React.useId();
@@ -86,6 +87,7 @@ const EvidenceChip: React.FC<{
         {/* Shrinks inside its column and truncates; the detail always has the whole label. */}
         <span
           data-capability={data}
+          data-capability-model={modelId}
           className={cn(
             'model-hub-pill model-hub-capability-chip min-w-0 max-w-full flex-initial border',
             tone === 'ok' ? 'model-hub-status-mint' : 'model-hub-status-gold',
@@ -145,15 +147,24 @@ const EvidenceChip: React.FC<{
   );
 };
 
+export type ModelRefusedEffort = {
+  modelId: string;
+  refused: RefusedEffort;
+};
+
 const CapabilityChip: React.FC<{
   capability: ModelCapability;
-  modelId: string;
+  showMemberId: boolean;
   clearing: boolean;
-  onClear?: (tool: HostedToolName) => void;
-}> = ({ capability, modelId, clearing, onClear }) => {
+  onClear?: (tool: HostedToolName, modelId: string) => void;
+}> = ({ capability, showMemberId, clearing, onClear }) => {
   const { t } = useTranslation();
   const refusalFacts = useRefusalFacts();
   const { evidence } = capability;
+  const targetModelId = evidence.modelId;
+  const memberFacts: Fact[] = showMemberId
+    ? [{ term: t('settings.models.sourceDetail.col.id') as string, value: targetModelId, mono: true }]
+    : [];
   const tool = t(`settings.models.tools.tool.${capability.tool}.name`) as string;
   const toolInline = t(`settings.models.tools.tool.${capability.tool}.inline`) as string;
   if (evidence.kind === 'ok') {
@@ -161,9 +172,10 @@ const CapabilityChip: React.FC<{
     return (
       <EvidenceChip
         data={`${capability.tool}:ok`}
+        modelId={targetModelId}
         label={t('settings.models.capability.chip.ok', { tool, date }) as string}
         explanation={t(`settings.models.capability.explain.${evidence.success.mode}`, { toolInline }) as string}
-        facts={[]}
+        facts={memberFacts}
         tone="ok"
         TitleIcon={TOOL_ICON[capability.tool]}
       />
@@ -174,28 +186,39 @@ const CapabilityChip: React.FC<{
   return (
     <EvidenceChip
       data={`${capability.tool}:${state}`}
+      modelId={targetModelId}
       label={t(`settings.models.capability.chip.${state}`, { tool }) as string}
       explanation={t(`settings.models.capability.explain.${state}`, { toolInline }) as string}
-      facts={refusalFacts({ at: refusal.at, reason: refusal.reason, lastOk: evidence.lastOk?.at ?? null })}
+      facts={[...memberFacts, ...refusalFacts({ at: refusal.at, reason: refusal.reason, lastOk: evidence.lastOk?.at ?? null })]}
       hint={onClear ? t('settings.models.capability.clearHint') as string : undefined}
       tone="refused"
       TitleIcon={TOOL_ICON[capability.tool]}
       clear={onClear && {
-        label: t('settings.models.capability.clearTool', { tool: toolInline, model: modelId }) as string,
+        label: t('settings.models.capability.clearTool', { tool: toolInline, model: targetModelId }) as string,
         disabled: clearing,
-        onClick: () => onClear(capability.tool),
+        onClick: () => onClear(capability.tool, targetModelId),
       }}
     />
   );
 };
 
-const EffortChip: React.FC<{ refused: RefusedEffort; modelId: string; clearing: boolean; onClear?: (effort: string) => void }> = ({ refused, modelId, clearing, onClear }) => {
+const EffortChip: React.FC<{
+  refused: RefusedEffort;
+  modelId: string;
+  showMemberId: boolean;
+  clearing: boolean;
+  onClear?: (modelId: string, effort: string) => void;
+}> = ({ refused, modelId, showMemberId, clearing, onClear }) => {
   const { t } = useTranslation();
-  const facts = useRefusalFacts()({ at: refused.observed_at, reason: refused.detail });
+  const memberFacts: Fact[] = showMemberId
+    ? [{ term: t('settings.models.sourceDetail.col.id') as string, value: modelId, mono: true }]
+    : [];
+  const facts = [...memberFacts, ...useRefusalFacts()({ at: refused.observed_at, reason: refused.detail })];
   const effort = t(`chat.picker.effortOptions.${refused.effort}`, { defaultValue: refused.effort }) as string;
   return (
     <EvidenceChip
       data={`effort:${refused.effort}`}
+      modelId={modelId}
       label={t('settings.models.capability.effort.unsupported', { effort }) as string}
       explanation={t('settings.models.capability.effort.explain') as string}
       facts={facts}
@@ -205,29 +228,43 @@ const EffortChip: React.FC<{ refused: RefusedEffort; modelId: string; clearing: 
       clear={onClear && {
         label: t('settings.models.capability.clearEffort', { effort, model: modelId }) as string,
         disabled: clearing,
-        onClick: () => onClear(refused.effort),
+        onClick: () => onClear(modelId, refused.effort),
       }}
     />
   );
 };
 
 export const HostedCapabilityChips: React.FC<{
-  modelId: string;
   capabilities: readonly ModelCapability[];
-  refusedEfforts?: readonly RefusedEffort[];
+  refusedEfforts?: readonly ModelRefusedEffort[];
+  /** Grouped rows show the exact registered member ID in each chip's detail facts. */
+  showMemberId?: boolean;
   /** Tools with a write out: their clears wait for its answer. */
   pendingTools: ReadonlySet<HostedToolName>;
   /** The Source has a write out: effort clears wait for it. */
   sourceBusy: boolean;
-  onClearTool?: (tool: HostedToolName) => void;
-  onClearEffort?: (effort: string) => void;
-}> = ({ modelId, capabilities, refusedEfforts = [], pendingTools, sourceBusy, onClearTool, onClearEffort }) => (
+  onClearTool?: (tool: HostedToolName, modelId: string) => void;
+  onClearEffort?: (modelId: string, effort: string) => void;
+}> = ({ capabilities, refusedEfforts = [], showMemberId = false, pendingTools, sourceBusy, onClearTool, onClearEffort }) => (
   <span className="flex min-w-0 flex-wrap items-center gap-1.5">
     {capabilities.map((capability) => (
-      <CapabilityChip key={`${capability.tool}:${capability.evidence.kind === 'ok' ? 'ok' : capability.evidence.refusal.aspect}`} capability={capability} modelId={modelId} clearing={pendingTools.has(capability.tool)} onClear={onClearTool} />
+      <CapabilityChip
+        key={`${capability.evidence.modelId}:${capability.tool}:${capability.evidence.kind === 'ok' ? 'ok' : capability.evidence.refusal.aspect}`}
+        capability={capability}
+        showMemberId={showMemberId}
+        clearing={pendingTools.has(capability.tool)}
+        onClear={onClearTool}
+      />
     ))}
-    {refusedEfforts.map((refused) => (
-      <EffortChip key={refused.effort} refused={refused} modelId={modelId} clearing={sourceBusy} onClear={onClearEffort} />
+    {refusedEfforts.map(({ modelId, refused }) => (
+      <EffortChip
+        key={`${modelId}:${refused.effort}`}
+        refused={refused}
+        modelId={modelId}
+        showMemberId={showMemberId}
+        clearing={sourceBusy}
+        onClear={onClearEffort}
+      />
     ))}
   </span>
 );
