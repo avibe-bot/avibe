@@ -362,6 +362,83 @@ describe('transcriptMotion clip-path disclosures', () => {
     expect(foldClip.keyframes.at(-1)?.clipPath).toBe('inset(-16px -24px 76px -24px)');
   });
 
+  it('keeps newly inserted Harness group members in DOM document order so the group folds as one contiguous run', () => {
+    let noteDisclosure!: (target: EventTarget) => void;
+
+    function GrowingGroupHarness({ open, closing = false, extraMember = false }: { open: boolean; closing?: boolean; extraMember?: boolean }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(false);
+      const motion = useTranscriptMotion({ scrollRef, columnRef, pinnedRef, sessionId: 's-grow' });
+      noteDisclosure = motion.noteDisclosure;
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        scroller.getBoundingClientRect = () => rect(0, 800);
+        column.getBoundingClientRect = () => rect(0, 900);
+        const head = column.querySelector<HTMLElement>('[data-harness-group="g-grow"]')!;
+        const after = column.querySelector<HTMLElement>('[data-message-id="after"]')!;
+        head.getBoundingClientRect = () => rect(40, 36);
+        let y = 88;
+        for (const key of ['harness-member:h1', 'harness-member:h2', 'harness-member:h3', 'harness-collapse:g-grow']) {
+          const el = column.querySelector<HTMLElement>(`[data-transcript-key="${key}"]`);
+          if (!el) continue;
+          const height = key.startsWith('harness-collapse:') ? 32 : 60;
+          const top = y;
+          el.getBoundingClientRect = () => rect(top, height);
+          y += height + 12;
+        }
+        const afterTop = open || closing ? y : 88;
+        after.getBoundingClientRect = () => rect(afterTop, 48);
+        motion.afterCommit(() => false, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-harness-group="g-grow" data-harness-members={extraMember ? 'h1 h2 h3' : 'h1 h2'}>
+              <button type="button" aria-expanded={open && !closing}>Group</button>
+              {(open || closing) && <span {...{ [SUMMARY_ATTRIBUTE]: '' }}>Folded</span>}
+            </div>
+            {(open || closing) && (
+              <>
+                <div {...{ [ITEM_KEY_ATTRIBUTE]: 'harness-member:h1', [REVEAL_ATTRIBUTE]: '' }} aria-hidden={closing || undefined}>M1</div>
+                <div {...{ [ITEM_KEY_ATTRIBUTE]: 'harness-member:h2', [REVEAL_ATTRIBUTE]: '' }} aria-hidden={closing || undefined}>M2</div>
+                {extraMember && (
+                  <div {...{ [ITEM_KEY_ATTRIBUTE]: 'harness-member:h3', [REVEAL_ATTRIBUTE]: '' }} aria-hidden={closing || undefined}>M3</div>
+                )}
+                <div {...{ [ITEM_KEY_ATTRIBUTE]: 'harness-collapse:g-grow', [REVEAL_ATTRIBUTE]: '' }} aria-hidden={closing || undefined}>Collapse</div>
+              </>
+            )}
+            <div data-message-id="after">After</div>
+          </div>
+        </div>
+      );
+    }
+
+    const { container, rerender } = render(<GrowingGroupHarness open={false} />);
+    noteDisclosure(container.querySelector('button[aria-expanded="false"]')!);
+    rerender(<GrowingGroupHarness open />);
+    // Insert a new member `h3` before the already-tracked collapse bar while open.
+    nowMs = 1500;
+    rerender(<GrowingGroupHarness open extraMember />);
+    records.length = 0;
+
+    // Closing must fold [h1, h2, h3, collapse] as one single contiguous run — so
+    // `after` receives only one disclosure translate animation (not two split runs).
+    nowMs = 2000;
+    rerender(<GrowingGroupHarness open={false} closing extraMember />);
+    const afterRow = container.querySelector<HTMLElement>('[data-message-id="after"]')!;
+    const h3 = container.querySelector<HTMLElement>('[data-transcript-key="harness-member:h3"]')!;
+    const collapse = container.querySelector<HTMLElement>('[data-transcript-key="harness-collapse:g-grow"]')!;
+    expect(clipRecordsFor(h3)).toHaveLength(1);
+    expect(clipRecordsFor(collapse)).toHaveLength(1);
+    expect(
+      records.filter((record) => record.target === afterRow && record.keyframes.some((frame) => '--transcript-disclose-y' in frame)),
+    ).toHaveLength(1);
+  });
+
   it('skips clip-path animation under prefers-reduced-motion: reduce', () => {
     reducedMotion = true;
     let noteDisclosure!: (target: EventTarget) => void;

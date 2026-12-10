@@ -7273,6 +7273,9 @@ export const Transcript = memo(function Transcript({
   // actually mutate the transcript column (`contentRef`). Floating chrome-only
   // state flips (`showJump`, `unreadChipVisible`, `unreadJumpCount`, `findOverlay`)
   // leave the column untouched and skip forced-sync layout reads & motion passes.
+  const hasResetConversation = Boolean(onResetConversation);
+  const hasFailureRetry = Boolean(onFailureRetry);
+  const hasQuickReply = Boolean(onQuickReply);
   const contentCommitToken = useMemo(
     () => ({}),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Intentional token invalidation whenever any column-content dependency changes.
@@ -7296,12 +7299,15 @@ export const Transcript = memo(function Transcript({
       showActivityCard,
       activity,
       unreadDividerMessageId,
+      unreadHydrated,
+      showHarnessMessages,
       jumpTarget,
       unreadJumpTarget,
       highlightedId,
       messageFontSize,
       find?.query,
       find?.activeMatch,
+      find?.matchedMessageIds,
       provisionRequestsByMessage,
       footer,
       readOnly,
@@ -7312,6 +7318,10 @@ export const Transcript = memo(function Transcript({
       needsLatestReload,
       isForkedSession,
       forkSourceSessionId,
+      forkSourceSessionTitle,
+      hasResetConversation,
+      hasFailureRetry,
+      hasQuickReply,
       instanceKind,
     ],
   );

@@ -195,39 +195,6 @@ export class SessionDraftLocalCache {
     return record;
   }
 
-  /** Update an existing tab-owned dirty mutation in-place without rotating its
-   *  UUID key or triggering a `removeItem` on every keystroke. */
-  updateDirty(
-    sessionId: string,
-    mutationId: string,
-    text: string,
-    serverUpdatedAt: string | null,
-    rebaseOnConflict = false,
-    rebaseOnConflictServerText?: string,
-  ): SessionDraftCacheRecord {
-    const record: SessionDraftCacheRecord = {
-      version: 1,
-      text,
-      serverUpdatedAt,
-      dirty: true,
-      mutationId,
-      savedAt: this.now(),
-      ...(rebaseOnConflict ? { rebaseOnConflict: true } : {}),
-      ...(rebaseOnConflict && rebaseOnConflictServerText !== undefined
-        ? { rebaseOnConflictServerText }
-        : {}),
-    };
-    try {
-      browserStorage(this.storage)?.setItem(
-        this.mutationKey(sessionId, mutationId),
-        JSON.stringify(record),
-      );
-    } catch {
-      // The in-memory persistence layer still protects this tab when storage is unavailable.
-    }
-    return record;
-  }
-
   writeClean(sessionId: string, text: string, serverUpdatedAt: string | null): SessionDraftCacheRecord | null {
     if (!text) {
       try {

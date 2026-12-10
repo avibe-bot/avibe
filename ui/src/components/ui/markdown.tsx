@@ -180,7 +180,15 @@ function hasLiteralAuthorityBrackets(url: string): boolean {
 function remarkLiteralAuthority() {
   return (tree: unknown, file?: { value?: unknown }) => {
     const source = typeof file?.value === 'string' ? file.value : '';
-    if (source && (!source.includes('://') || (!source.includes('[') && !source.includes('&')))) return;
+    if (
+      source
+      && (
+        (!source.includes('://') && !source.includes('\\:') && !source.includes('&'))
+        || (!source.includes('[') && !source.includes('&'))
+      )
+    ) {
+      return;
+    }
     const definitions = new Map<string, string>();
     eachMdastNode(tree as MdastNode, (node) => {
       if (node.type !== 'definition') return;
@@ -896,6 +904,13 @@ export const Markdown = React.memo(function Markdown({
     [trimmedFindQuery, findQuery, interactive, prepared.binding],
   );
 
+  const hasOpenLocalFile = Boolean(onOpenLocalFile);
+  const urlTransform = React.useCallback(
+    (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
+      mentionUrlTransform(url, hasOpenLocalFile, node),
+    [hasOpenLocalFile],
+  );
+
   React.useLayoutEffect(() => {
     for (const prev of activeMarksRef.current) {
       if (prev.isConnected) {
@@ -914,14 +929,8 @@ export const Markdown = React.memo(function Markdown({
       mark.className = CHAT_FIND_ACTIVE_MARK_CLASS;
     }
     activeMarksRef.current = nextActive;
-  }, [findActiveOccurrence, trimmedFindQuery, effectiveRehypePlugins, prepared.text, renderContextValue]);
+  }, [findActiveOccurrence, trimmedFindQuery, remarkPlugins, effectiveRehypePlugins, urlTransform, prepared.text, renderContextValue]);
 
-  const hasOpenLocalFile = Boolean(onOpenLocalFile);
-  const urlTransform = React.useCallback(
-    (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
-      mentionUrlTransform(url, hasOpenLocalFile, node),
-    [hasOpenLocalFile],
-  );
   return (
     <div ref={sourceRef} className={cn('vr-markdown', className)}>
       <MarkdownRenderContext.Provider value={renderContextValue}>

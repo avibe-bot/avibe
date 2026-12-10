@@ -104,7 +104,7 @@ export const pickScrollAnchor = (
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
       const el = children[mid];
-      if (isAnimating(el)) break;
+      if (el.hasAttribute('inert') || isAnimating(el)) break;
       const rect = el.getBoundingClientRect();
       if (rect.bottom <= viewport.top) {
         lo = mid + 1;
@@ -119,9 +119,10 @@ export const pickScrollAnchor = (
   let straddling: { el: HTMLElement; rect: DOMRect } | null = null;
   for (let i = lo; i <= end; i += 1) {
     const el = children[i];
+    if (el.hasAttribute('inert') || isAnimating(el)) continue;
     const rect = i === cachedIndex && cachedRect ? cachedRect : el.getBoundingClientRect();
     // Entirely above the viewport top — scrolled past, not what the reader sees.
-    if (rect.bottom <= viewport.top || isAnimating(el)) continue;
+    if (rect.bottom <= viewport.top) continue;
     if (rect.top < viewport.top) {
       straddling ??= { el, rect };
       continue;

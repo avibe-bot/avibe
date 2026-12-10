@@ -141,9 +141,11 @@ export class SessionDraftPersistence {
     const rebaseOnConflict = current?.rebaseOnConflict ?? false;
     const rebaseOnConflictServerText = current?.rebaseOnConflictServerText;
 
-    // Fast path for subsequent edits in the same tab: reuse the in-flight
-    // mutation key in-place and coalesce localStorage serialization (150 ms),
-    // flushing synchronously on send-clear (`text === ''`), conflict resolution,
+    // Fast path for subsequent edits in the same tab: avoid per-keystroke
+    // localStorage scans/writes by coalescing storage persistence (150 ms) and
+    // rotating the mutation identity once on flush (so another tab's in-flight
+    // acknowledgement for an earlier mutation can never delete a newer edit).
+    // Flush synchronously on send-clear (`text === ''`), conflict resolution,
     // session switch, pagehide/visibilitychange(hidden), save, and read.
     if (current?.localOwned && current.localId) {
       const nextEntry: DraftEntry = {
@@ -460,6 +462,8 @@ export class SessionDraftPersistence {
         beforeWrite.rebaseOnConflictServerText = (
           predecessorResult.retryConflictIfServerText
         );
+        this.flushSessionLocalCache(sessionId);
+        if (this.entries.get(sessionId) !== beforeWrite) return { ok: false };
         this.localCache.rebaseDirty(
           sessionId,
           beforeWrite.localId,
@@ -555,6 +559,7 @@ export class SessionDraftPersistence {
         // that exact local mutation's cloud base before its serialized write.
         current.baseUpdatedAt = server.updatedAt;
         this.flushSessionLocalCache(sessionId);
+        if (this.entries.get(sessionId) !== current) return;
         this.localCache.rebaseDirty(sessionId, current.localId, server.updatedAt);
       }
       return;
@@ -571,6 +576,8 @@ export class SessionDraftPersistence {
       current.baseUpdatedAt = result.server.updatedAt;
       current.rebaseOnConflict = true;
       current.rebaseOnConflictServerText = result.retryConflictIfServerText;
+      this.flushSessionLocalCache(sessionId);
+      if (this.entries.get(sessionId) !== current) return;
       this.localCache.rebaseDirty(
         sessionId,
         current.localId,
@@ -586,6 +593,8 @@ export class SessionDraftPersistence {
         current.conflict = false;
         current.rebaseOnConflict = false;
         current.rebaseOnConflictServerText = undefined;
+        this.flushSessionLocalCache(sessionId);
+        if (this.entries.get(sessionId) !== current) return;
         this.localCache.rebaseDirty(sessionId, current.localId, result.server.updatedAt, false);
       } else if (
         this.matchesConflictRecovery(current, result)
@@ -595,11 +604,15 @@ export class SessionDraftPersistence {
         current.conflict = false;
         current.rebaseOnConflict = false;
         current.rebaseOnConflictServerText = undefined;
+        this.flushSessionLocalCache(sessionId);
+        if (this.entries.get(sessionId) !== current) return;
         this.localCache.rebaseDirty(sessionId, current.localId, result.server.updatedAt, false);
       } else {
         current.conflict = true;
         current.rebaseOnConflict = false;
         current.rebaseOnConflictServerText = undefined;
+        this.flushSessionLocalCache(sessionId);
+        if (this.entries.get(sessionId) !== current) return;
         this.localCache.rebaseDirty(
           sessionId,
           current.localId,
@@ -764,17 +777,23 @@ export class SessionDraftPersistence {
       this.flushTimers.delete(sessionId);
     }
     if (this.sealed) return;
+    const before = this.entries.get(sessionId);
+    if (!before || !before.localWritePending || !before.dirty) return;
+    // Observe cross-tab archive/clear invalidation before persisting a delayed
+    // write so a cleared session's text can never be written back to storage.
+    this.observeInvalidation(sessionId);
     const entry = this.entries.get(sessionId);
     if (!entry || !entry.localWritePending || !entry.dirty || !entry.localId) return;
     entry.localWritePending = false;
-    this.localCache.updateDirty(
+    const local = this.localCache.writeDirty(
       sessionId,
-      entry.localId,
       entry.text,
       entry.baseUpdatedAt,
+      entry.localId,
       entry.rebaseOnConflict,
       entry.rebaseOnConflictServerText,
     );
+    entry.localId = local.mutationId;
   }
 
   private flushAllLocalCache(): void {

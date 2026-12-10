@@ -803,14 +803,14 @@ describe('SessionDraftPersistence', () => {
       expect(setSpy).not.toHaveBeenCalled();
       expect(removeSpy).not.toHaveBeenCalled();
 
-      // Coalesced timer flushes once in-place under the same mutationId.
+      // Coalesced timer flushes once, rotating mutationId cleanly without per-keystroke churn.
       vi.advanceTimersByTime(150);
       expect(setSpy).toHaveBeenCalledTimes(1);
-      expect(removeSpy).not.toHaveBeenCalled();
+      expect(removeSpy).toHaveBeenCalledTimes(1);
       expect(cache.read('session-a')).toMatchObject({
         text: 'hello world',
         dirty: true,
-        mutationId: 'mutation-1',
+        mutationId: 'mutation-2',
       });
 
       // Switching sessions flushes the previous session synchronously before writing the new one.
@@ -832,6 +832,85 @@ describe('SessionDraftPersistence', () => {
       vi.advanceTimersByTime(500);
       expect(setSpy).not.toHaveBeenCalled();
       expect(cache.read('session-b')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rotates mutationId on flush so another tab acknowledging an older draft cannot delete a newer edit', async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = new MemoryStorage();
+      let seq = 0;
+      const cacheA = new SessionDraftLocalCache(storage, () => `mut-${++seq}`, () => seq);
+      const cacheB = new SessionDraftLocalCache(storage, () => `mut-${++seq}`, () => seq);
+      const tabA = new SessionDraftPersistence(cacheA);
+      const tabB = new SessionDraftPersistence(cacheB);
+
+      tabA.cache('session-a', 'first');
+      const retryDeferred = deferred<SessionDraftSaveResult>();
+      const retryPromise = tabB.retry('session-a', async () => retryDeferred.promise);
+
+      tabA.cache('session-a', 'newer');
+      vi.advanceTimersByTime(150);
+
+      retryDeferred.resolve({ ok: true, server: { text: 'first', updatedAt: 'rev-1' } });
+      await retryPromise;
+
+      const restored = new SessionDraftPersistence(localCache(storage));
+      expect(restored.peek('session-a')).toBe('newer');
+      expect(cacheA.read('session-a')).toMatchObject({ text: 'newer', dirty: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('observes cross-tab invalidation before flushing a delayed coalesced draft', () => {
+    vi.useFakeTimers();
+    try {
+      const storage = new MemoryStorage();
+      const tabA = new SessionDraftPersistence(localCache(storage));
+      const tabB = new SessionDraftPersistence(localCache(storage));
+
+      tabA.cache('session-a', 'first');
+      tabA.cache('session-a', 'pending');
+      tabB.clearSession('session-a');
+
+      expect(localCache(storage).read('session-a')).toBeNull();
+      vi.advanceTimersByTime(200);
+      expect(localCache(storage).read('session-a')).toBeNull();
+      expect(tabA.peek('session-a')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('flushes pending coalesced text before rebasing storage on a conflict response', async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = new MemoryStorage();
+      const cache = localCache(storage);
+      const persistence = new SessionDraftPersistence(cache);
+      const first = deferred<SessionDraftSaveResult>();
+
+      const firstSave = persistence.save('session-a', 'first', async () => first.promise);
+      await Promise.resolve();
+      // Coalesced edit while the first write is still in flight (not yet flushed to storage).
+      persistence.cache('session-a', 'newer local edit');
+
+      first.resolve({
+        ok: false,
+        conflict: true,
+        server: { text: 'server text', updatedAt: 'rev-2' },
+      });
+      await firstSave;
+
+      // Storage must pair the newer coalesced text (not stale 'first') with 'rev-2'.
+      expect(cache.read('session-a')).toMatchObject({
+        text: 'newer local edit',
+        serverUpdatedAt: 'rev-2',
+        dirty: true,
+      });
     } finally {
       vi.useRealTimers();
     }

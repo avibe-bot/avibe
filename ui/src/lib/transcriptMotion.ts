@@ -66,10 +66,15 @@ export const REVEAL_ATTRIBUTE = 'data-transcript-reveal';
  *  on every commit. */
 const mountedReveals = new Set<HTMLElement>();
 
-/** Ref callback to register a `[data-transcript-reveal]` element. Disconnected
- *  nodes are pruned automatically when read. */
-export function registerRevealNode(node: HTMLElement | null): void {
-  if (node) mountedReveals.add(node);
+/** Ref callback to register a `[data-transcript-reveal]` element. Returns a
+ *  React 19 cleanup callback so detached subtrees are evicted immediately on
+ *  unmount rather than waiting for the next transcript commit. */
+export function registerRevealNode(node: HTMLElement | null): (() => void) | void {
+  if (!node) return;
+  mountedReveals.add(node);
+  return () => {
+    mountedReveals.delete(node);
+  };
 }
 
 /** True while any glide, entrance, or disclosure motion is active inside `column`. */
@@ -1294,6 +1299,12 @@ export function useTranscriptMotion({
       }
     }
     const reveals = Array.from(revealSet);
+    if (reveals.length > 1) {
+      // Preserve DOM document order (matching `column.querySelectorAll`) so
+      // `runsOf()` keeps contiguous Harness group members + collapse bar in one
+      // run even when a new member is inserted before an already-tracked node.
+      reveals.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+    }
     const newReveals = reveals.filter((node) => !shownReveals.current.has(node));
     shownReveals.current = new Set(reveals);
     // What this commit started closing (a disclosure leaving in place is aria-hidden while it does).

@@ -191,6 +191,17 @@ describe('pickScrollAnchor', () => {
       el: rows[251],
       rowId: 'm251',
     });
+
+    // Non-trailing inert ghost (e.g. a departing clone followed by a newly appended row) is skipped.
+    const beforeGhost = row({ top: -80, height: 60, id: 'g-prev' });
+    const midGhost = document.createElement('div');
+    midGhost.setAttribute('inert', '');
+    midGhost.getBoundingClientRect = () => ({ top: 5, bottom: 65, height: 60 }) as DOMRect;
+    const afterGhost = row({ top: 72, height: 60, id: 'g-next' });
+    expect(pick([beforeGhost, midGhost, afterGhost])).toMatchObject({
+      el: afterGhost,
+      rowId: 'g-next',
+    });
   });
 });
 
