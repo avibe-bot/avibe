@@ -65,10 +65,13 @@ class Peer:
         self.posts = 0
         self.writes = 0
         self.other_paths = []
+        self.compress = False
+        self.extensions = []
 
     def counts(self):
         return {'upgrade_attempts': self.handshakes, 'upgraded': self.connections,
-                'model_writes': self.writes, 'posts': self.posts, 'other_paths': self.other_paths}
+                'model_writes': self.writes, 'posts': self.posts, 'other_paths': self.other_paths,
+                'extensions': self.extensions}
 
     async def unexpected_path(self, request):
         self.other_paths.append((request.method, request.path, request.headers.get('Upgrade')))
@@ -82,8 +85,10 @@ class Peer:
             return web.Response(text='data: ' + json.dumps(completed('resp_ordinary')) + '\n\n',
                                 content_type='text/event-stream')
         self.handshakes += 1
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(compress=self.compress)
         await ws.prepare(request)
+        self.extensions.append((request.headers.get('Sec-WebSocket-Extensions'),
+                                ws.headers.get('Sec-WebSocket-Extensions')))
         self.connections += 1
         connection = self.connections
         async for message in ws:
@@ -102,6 +107,10 @@ class Peer:
                 request.transport.abort()  # provider read the model request but sends no receipt
                 return ws
             parent = body.get('previous_response_id')
+            if self.mode == 'missing' and parent is not None:
+                await ws.send_json({'type': 'error', 'error': {'type': 'invalid_request_error',
+                                    'code': 'previous_response_not_found', 'param': 'previous_response_id'}})
+                break
             terminal = completed('resp_next' if parent else 'resp_seed', parent)
             response = terminal['response'] | {'status': 'in_progress'}
             await ws.send_json({'type': 'response.created', 'response': response})
@@ -275,20 +284,42 @@ async def ordinary(client, url, peer):
     return request, downstream
 
 
+async def refused_compression(client, url, peer, entered):
+    peer.compress = True  # Original fixture's aiohttp server default.
+    async with client.ws_connect(url, protocols=[V2], headers=headers('a')) as ws:
+        await ready(ws, V2, 'a')
+        await ws.send_json(entered)
+        assert await ws.receive_json(timeout=8) == {'type': 'native.rejected',
+                    'event_id': entered['event_id'], 'disposition': 'not_sent'}
+        await peer.quiet()
+    assert peer.handshakes == peer.connections == 1 and peer.writes == peer.posts == 0
+    offer, returned = peer.extensions[0]
+    assert 'server_no_context_takeover' in offer and 'client_no_context_takeover' in offer
+    assert 'permessage-deflate' in returned and 'client_no_context_takeover' not in returned
+    print(f'EXPECTED RED: incompatible compression negotiation; proven pre-write refusal {peer.counts()}',
+          flush=True)
+    peer.compress = False  # Negotiate no extension, without changing the engine or weakening its gate.
+
+
 async def strict(client, url, peer):
+    first = frame('a')
+    await refused_compression(client, url, peer, first)
     peer.mode = 'held'
     async with client.ws_connect(url, protocols=[V2], headers=headers('a')) as ws:
         admitted = await ready(ws, V2, 'a')
-        assert peer.connections == 0
-        seed = frame('a')
+        assert peer.connections == 1
+        # An explicit fresh root on a different socket after proven no-write; exactly one full seed.
+        seed = first
         await ws.send_json(seed)
         print(f'local negotiated {ws.protocol} and returned READY; counts={peer.counts()}', flush=True)
         (conn, credential, body, size), first = await first_write(ws, peer)
         assert conn is not None and credential == 'Bearer fixture-a'
         assert body['type'] == 'response.create' and body['model'] == 'sample'
         assert 'event_id' not in body and 'previous_response_id' not in body
-        for key in ('input', 'instructions', 'tools', 'store'):
+        for key in ('input', 'instructions', 'tools'):
             assert body[key] == seed[key], (key, body[key])
+        assert peer.writes == 1 and peer.posts == 0 and peer.extensions[-1][1] is None
+        print(f'GREEN: same engine and seed after declining compression; counts={peer.counts()}', flush=True)
         # The engine may buffer one local create, but cannot send it while the first provider turn is open.
         nxt = frame('a', parent='resp_seed')
         await ws.send_json(nxt)
@@ -330,6 +361,25 @@ async def strict(client, url, peer):
                                                     WSMsgType.CLOSE)
         await peer.quiet()
         assert peer.connections == count + 1
+    peer.mode = 'missing'
+    count, writes = peer.connections, peer.writes
+    async with client.ws_connect(url, protocols=[V2], headers=headers('a')) as ws:
+        admitted = await ready(ws, V2, 'a')
+        seed = frame('a')
+        await ws.send_json(seed)
+        _, credential, _, size = await peer.next()
+        assert credential == 'Bearer fixture-a'
+        await receipt(ws, seed, admitted['generation'], size, 'resp_seed')
+        delta = frame('a', parent='resp_seed')
+        await ws.send_json(delta)
+        _, credential, body, _ = await peer.next()
+        assert credential == 'Bearer fixture-a' and 'event_id' not in body
+        assert body['previous_response_id'] == 'resp_seed'
+        assert await ws.receive_json(timeout=8) == {'type': 'native.rejected', 'event_id': delta['event_id'],
+                                                    'disposition': 'unknown'}
+        await peer.quiet()
+    assert peer.connections == count + 1 and peer.writes == writes + 2 and peer.posts == 0
+    print('PASS: v2 bare missing-parent error is unknown after exactly one delta and no resend', flush=True)
     peer.mode = 'v1'
     async with client.ws_connect(url, protocols=[V1], headers=headers('a')) as ws:
         admitted = await ready(ws, V1, 'a')

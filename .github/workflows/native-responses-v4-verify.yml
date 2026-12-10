@@ -4,7 +4,7 @@ on:
   push:
     branches: [scratch/native-responses-v8112-v4-verify]
 
-permissions: {contents: read}
+permissions: {contents: read, actions: read}
 
 jobs:
   linux:
@@ -16,6 +16,8 @@ jobs:
       CANDIDATE: patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-4
       BASELINE: patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-2
       BASE_SHA: a86dbc79f277bd9a8edfe6390f7a4709c7414dea92015f28e287136a5ac31f92
+      VERIFIED_RUN: '48463356750'
+      VERIFIED_HEAD: fc13f22ad13fabafd9d2e0c1c353dacc29ecb59a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -26,7 +28,6 @@ jobs:
           path: reviewed
           persist-credentials: false
       - name: Validate exact candidate and released baseline records
-        id: go_pin
         working-directory: reviewed
         shell: bash
         env:
@@ -40,29 +41,15 @@ jobs:
           printf '%s  %s\n' "$BASE_SHA" "$RUNNER_TEMP/baseline/model-hub-engine-manifest.json" | sha256sum -c -
           cmp "$BASELINE/model-hub-engine-manifest.json" "$RUNNER_TEMP/baseline/model-hub-engine-manifest.json"
           cmp vibe/model_hub_runtime/cliproxyapi_manifest.json "$RUNNER_TEMP/baseline/model-hub-engine-manifest.json"
-          raw="$(python3 scripts/model_hub_engine_release_guard.py --manifest "$CANDIDATE/model-hub-engine-manifest.json" go-version)"
-          printf 'go_version=%s\n' "${raw#go}" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+          gh run view "$VERIFIED_RUN" --repo avibe-bot/avibe --json headSha,headBranch,status,conclusion,jobs | jq -e --arg head "$VERIFIED_HEAD" '
+            .headSha == $head and .headBranch == "scratch/native-responses-v8112-v4-verify" and .status == "completed" and .conclusion == "failure" and
+            any(.jobs[].steps[]; .name == "Rebuild final manifest and verify all six archive and executable digests" and .conclusion == "success")'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          go-version: ${{ steps.go_pin.outputs.go_version }}
-          cache: false
-      - name: Rebuild final manifest and verify all six archive and executable digests
-        working-directory: reviewed
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/model_hub_engine_release_guard.py --manifest "$CANDIDATE/model-hub-engine-manifest.json" \
-            fetch-source --output-dir "$RUNNER_TEMP/final-assets"
-          python3 scripts/model_hub_engine_qualification.py evidence-build --candidate-dir "$CANDIDATE" \
-            --asset-dir "$RUNNER_TEMP/final-assets" --output "$RUNNER_TEMP/evidence/build.json"
-          (cd "$RUNNER_TEMP/final-assets" && sha256sum -c ./*.sha256)
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: native-v2-4-verified-linux-archive
-          path: ${{ runner.temp }}/final-assets/CLIProxyAPI_8.1.12_linux_amd64.tar.gz
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 3
+          artifact-ids: '16362378465'
+          github-token: ${{ github.token }}
+          run-id: ${{ env.VERIFIED_RUN }}
+          path: ${{ runner.temp }}/final-assets
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -70,6 +57,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence"
           python -m pip install --disable-pip-version-check --only-binary=:all: aiohttp==3.14.5
           python native_wire_probe.py --base "$RUNNER_TEMP/baseline/model-hub-engine-manifest.json" \
             --base-assets "$RUNNER_TEMP/baseline" --head "reviewed/$CANDIDATE/model-hub-engine-manifest.json" \
