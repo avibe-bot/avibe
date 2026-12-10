@@ -118,7 +118,7 @@ async def test_binary_picker_isolated_reads(tmp_path, monkeypatch):
                             assert ids[other][2] not in literals
                             stat, body = v8[s]
                             if not rc:
-                                assert stat == 404
+                                assert stat == 200 and body == legacy
                                 continue
                             assert stat == pre[0] == 200
                             assert not any(row.get('selectable') in {'yes', 'no'} for row in pre[1]['models'])
@@ -142,6 +142,9 @@ async def test_binary_picker_isolated_reads(tmp_path, monkeypatch):
                                                    for _, p, who in seen) for s in accounts},
                                         'unclassified_peer_attempt_count': sum(who not in accounts for _, _, who in seen),
                                         'v0_statuses': {s: status for s, (status, _) in stable.items()},
+                                        'v0_order_without_synthetic_address': {
+                                            s: [row['id'].removeprefix(prefixes[s] + '/') for row in body['models']]
+                                            for s, (status, body) in stable.items() if status == 200},
                                         'v8_statuses': {s: status for s, (status, _) in locals().get('v8', {}).items()}})
             finally:
                 gate.set()

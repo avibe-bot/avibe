@@ -70,10 +70,12 @@ async def test_joined_tool_and_ordinary_turn(tmp_path, monkeypatch, name):
             service = service_for(tmp_path, MemoryModelHubStore(_vibey_service(tmp_path, [source]).store.config), adapter)
             await service.runtime_start()
             conn = await asyncio.to_thread(adapter.supervisor.ensure_running)
-            prefix = adapter.state_store.credential_metadata(source.credential_ref)['prefix']
-            selected = ModelSelection(ModelEndpoint('anthropic', conn.base_url + '/v1', f'{prefix}/{model}',
-                                                    conn.gateway_token, provider='local-fixture'),
-                                      ModelCapabilities(context_window=32000, supports_tools=True))
+            runtime_source = adapter.state_store.get_source(source.id)
+            assert runtime_source is not None
+            selected = ModelSelection(ModelEndpoint(
+                'anthropic', conn.base_url + '/v1', f'{runtime_source.prefix}/{model}', conn.gateway_token,
+                request_headers={'Authorization': f'Bearer {conn.gateway_token}'}, provider='local-fixture',
+            ), ModelCapabilities(context_window=32000, supports_tools=True))
             jobs, store, canary = FakeJobHost(), InMemoryTranscriptStore(), FakeTool('fixture_canary')
             async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
                 provider = AnthropicAdapter(client)
@@ -89,6 +91,8 @@ async def test_joined_tool_and_ordinary_turn(tmp_path, monkeypatch, name):
                 result, = results
                 assert (result.tool_name, result.tool_call_id, result.is_error) == (name, call_id, name != canary.spec.name)
                 assert len(canary.calls) == int(name == canary.spec.name)
+                if result.is_error:
+                    assert result.content[0].text == f'Tool {name} is not available.'
                 assert not (jobs.starts or jobs.watches)
                 assert rows[-1].message.content[0].text == FINAL
     assert len(requests) == 3 and all(path == '/v1/messages' and auth for path, auth, _ in requests)
