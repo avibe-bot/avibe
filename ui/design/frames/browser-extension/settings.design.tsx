@@ -1,0 +1,56 @@
+// Settings › Devices with a browser connected through the Avibe extension (#4862, second round). The
+// page is the shipped DevicesPageView; only the data is proposed: the browser is one row per instance
+// link, named after the browser and computer, online while the extension holds its connection.
+// What the shipped row cannot say yet (the "Browser tabs" capability, an active hand-over, "Remove"
+// for an extension link) is listed in docs/plans/device-browser-extension.md.
+import { DESIGN_NOW } from '../../shell/clock';
+import { frames, type FrameSpec } from '../../frame';
+import { DevicesPageView, type DevicesPageViewProps } from '@/components/devices/DevicesPageView';
+import type { Device, DeviceActivity, Reach } from '@/components/devices/types';
+import { settingsFixtures, settingsPage } from '../settings/fixtures';
+
+const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
+const tx = (zh: string, en: string) => (isEn ? en : zh);
+const ago = (minutes: number) => new Date(DESIGN_NOW - minutes * 60_000).toISOString();
+const account = 'max@example.test';
+const host = 'max-app.avibe.bot';
+
+const macbook: Device = {
+  id: 'host', group: 'mine', kind: 'host', name: tx('Max 的 Mac mini', 'Max’s Mac mini'), client: { kind: 'runtime', version: '3.2.8', platform: 'macOS' },
+  functions: [{ kind: 'computerUse', status: 'ready' }, { kind: 'notifications', on: true, canChange: true }],
+};
+const iphone: Device = {
+  id: 'iphone', group: 'mine', kind: 'iphone', name: 'iPhone 15 Pro', account, client: { kind: 'app', version: '3.2.8', platform: 'iOS 26.1' },
+  online: { path: 'punched', family: 'ipv6', ms: 38 }, signedInAt: ago(10 * 24 * 60),
+  functions: [{ kind: 'notifications', on: true, canChange: true }, { kind: 'schedule', on: true, canChange: true }],
+};
+const extension: Device = {
+  id: 'chrome-ext', group: 'mine', kind: 'browser', name: 'Chrome · MacBook Pro', account,
+  client: { kind: 'browser', platform: tx('Avibe 扩展 1.0.0', 'Avibe extension 1.0.0') },
+  online: { path: 'tunnel', ms: 110 }, signedInAt: ago(2 * 24 * 60), functions: [],
+};
+const offline: Device = { ...extension, online: undefined, lastActiveAt: ago(3 * 60) };
+
+const reach: Reach = { state: 'on', host, tunnel: 'up', ms: 120, direct: true };
+const activity: DeviceActivity[] = [
+  { id: 'a1', deviceId: 'chrome-ext', at: ago(2 * 24 * 60), device: 'Chrome · MacBook Pro', event: { kind: 'signedIn' } },
+];
+
+const frame = (name: string, title: string, height: number, props: DevicesPageViewProps): FrameSpec => ({
+  name,
+  title,
+  width: 1440,
+  height,
+  status: 'proposed',
+  route: '/settings/remote-access',
+  fixtures: settingsFixtures(),
+  render: settingsPage('remote-access', <DevicesPageView {...props} />),
+});
+
+const designFrames = frames([
+  frame('list', '设置 › 设备 · 浏览器一行：在线、扩展版本', 900, { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity }),
+  frame('list-offline', '设置 › 设备 · 浏览器不在线：显示最后一次在线', 900, { reach, devices: [{ ...macbook, self: true }, iphone, offline], activity }),
+  frame('detail', '设置 › 设备 · 浏览器详情：移除（结束这个实例的连接和正在进行的交出）', 900, { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity, detail: 'chrome-ext' }),
+]);
+
+export default designFrames;
