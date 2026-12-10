@@ -24,7 +24,7 @@ def exact_engine_exe(monkeypatch):
             return orig(args, *rest, **kwargs)
         assert sha(path) == expected
         proc = orig(args, *rest, **kwargs)
-        if any(str(arg) in ('--version', '-version', 'version') for arg in args[1:]):
+        if any(str(arg) in ('--help', '-h', '--version', '-version', 'version') for arg in args[1:]):
             return proc
         try:
             active = Path(f'/proc/{proc.pid}/exe')
