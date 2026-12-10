@@ -16,7 +16,6 @@ from core.agent_input import AgentInputMetadata
 from core.agent_session_context import resolve_context_agent_session_target
 from core.agent_output import DeliveryReceipt, Reply, TurnEnd, TurnOutcome, emit_output
 from core.citations import CitationBundle
-from core.device_run_capability import RunCredential
 from core.message_output import MessageOutput, terminal_turn_output
 from core.reply_enhancer import strip_silent_blocks
 from core.runtime_activation import RuntimeActivationIdentity
@@ -108,8 +107,6 @@ class AgentRequest:
     output_activities: List[Any] = field(default_factory=list)
     input_metadata: AgentInputMetadata | None = None
     skill_catalog_observation: Optional[dict[str, Any]] = None
-    # Worker transport only. Never copy this into MessageContext or durable metadata.
-    device_run_credential: RunCredential | None = field(default=None, repr=False)
 
 
 @dataclass

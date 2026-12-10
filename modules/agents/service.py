@@ -5,8 +5,6 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Iterable, Optional
 
-from core.caller_context import caller_context_from_platform_payload
-from core.device_run_capability import RunCapabilityRegistry, RunCredential, RunInvocation
 from core.inbox_events import publish_runtime_activity
 from core.run_settlement import SETTLED_BY_BACKEND_REFRESH
 from core.session_activities import SessionActivityRegistry
@@ -61,7 +59,6 @@ class AgentService:
         self._running_operations = 0
         self.default_agent = "claude"
         self._turn_gates: dict[str, _RuntimeTurnGate] = {}
-        self.device_runs = RunCapabilityRegistry()
         self.activities = activities or SessionActivityRegistry()
         self.activation_registry = activation_registry or getattr(
             controller,
@@ -558,10 +555,8 @@ class AgentService:
                     request.vibe_agent_model = selected_model
             if admitted_adapter is not None:
                 await self.controller.backend_restart_coordinator.admit_configured(agent)
-            self._issue_device_run(request, gate.token)
             await agent.handle_message(request)
         except asyncio.CancelledError:
-            self._finish_device_run(request)
             # Shutdown / SIGTERM / supersede cancels the turn mid-flight. Without a
             # terminal emit the concise status bubble stays stuck on its last
             # action. Best effort: SCHEDULE (don't await) a silent terminal result
@@ -663,7 +658,6 @@ class AgentService:
                 self.release_runtime_turn(request.context)
             raise
         except Exception as error:
-            self._finish_device_run(request)
             # The caller owns the user-facing failure copy. Invoke that shared
             # reporter while this runtime Turn is still current, so its notify
             # receipt is part of the terminal failure contract before the gate is
@@ -1257,8 +1251,6 @@ class AgentService:
             return
         if runtime_token is not None and gate.token != runtime_token:
             return
-        if gate.request is not None:
-            self._finish_device_run(gate.request)
         liveness_task = gate.liveness_task
         gate.liveness_task = None
         gate.token = reserve_token or ""
@@ -1456,41 +1448,6 @@ class AgentService:
         if request.context.platform_specific.get(AGENT_TURN_TOKEN):
             return
         request.context.platform_specific[AGENT_TURN_TOKEN] = runtime_token
-
-    def _issue_device_run(self, request: AgentRequest, runtime_token: str) -> None:
-        from storage.resource_access_service import current_resource_context
-        from vibe.authorization import AuthorizationContext, instance_owner_context
-
-        context = request.context
-        payload = context.platform_specific or {}
-        caller = caller_context_from_platform_payload(payload, message=context)
-        if caller is None:
-            return
-        authority = instance_owner_context()
-        if caller.is_remote:
-            authority = (
-                current_resource_context(caller.resource_user_context, is_remote=True)
-                if caller.resource_user_context
-                else AuthorizationContext(is_remote=True)
-            )
-        unattended = payload.get("delivery_source") == "harness"
-        turn_id = caller.turn_id or runtime_token
-        request.device_run_credential = self.device_runs.start(
-            RunInvocation(
-                session_id=caller.session_id,
-                run_id=caller.run_id or turn_id,
-                turn_id=turn_id,
-                authority=authority,
-                here=None if unattended else getattr(context, "input_device_id", None),
-                unattended=unattended,
-            )
-        )
-
-    def _finish_device_run(self, request: AgentRequest) -> None:
-        credential = getattr(request, "device_run_credential", None)
-        if isinstance(credential, RunCredential):
-            self.device_runs.finish(credential)
-            request.device_run_credential = None
 
     async def _begin_turn_status(self, context: Any) -> None:
         """Run turn-start status work at the real start of the turn.

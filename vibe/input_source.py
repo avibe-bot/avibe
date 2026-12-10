@@ -11,7 +11,9 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from core.input_source import SURFACES, TERMINALS
-from storage.models import remote_device_sessions
+from storage.device_registry import binding_retired
+from storage.models import remote_device_sessions, state_meta
+from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
 
 if TYPE_CHECKING:
     from vibe.authorization import AuthorizationContext
@@ -44,29 +46,23 @@ def resolve_input(
         if found is not None:
             terminal = {"iphone_app": "iphone_app", "desktop_app": "mac_app", "browser": "browser",
                         "home_screen_app": "browser"}.get(found.kind)
-            if found.cookie_exp > now:
+            # The presentation label has its released semantics. Only the
+            # private routing fact needs a still-live SID at the write fence.
+            revoked = select(state_meta.c.key).where(
+                state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + identity["browser_session_id"]
+            ).exists()
+            if (
+                found.cookie_exp > now
+                and not binding_retired(conn, identity["_device_binding"])
+                and not conn.scalar(select(revoked))
+            ):
                 here = found.device_id
     hint = terminal is None
     if terminal is None:
-        terminal = (
-            client_hint
-            if isinstance(client_hint, str) and client_hint in TERMINALS and client_hint != "voice"
-            else "unknown"
-        )
+        terminal = client_hint if isinstance(client_hint, str) and client_hint in TERMINALS else "unknown"
     result: dict[str, str | bool] = {"type": terminal}
     if terminal != "unknown":
         result["surface"] = surface_hint if isinstance(surface_hint, str) and surface_hint in SURFACES else "main"
         if hint:
             result["hint"] = True
     return ResolvedInput(result, here)
-
-
-def resolve_source(
-    conn: Connection, *, identity: Mapping[str, Any] | None,
-    authorization: AuthorizationContext | None, client_hint: Any, surface_hint: Any,
-) -> dict[str, str | bool]:
-    """Presentation-only callers never receive the logical device ID."""
-    return resolve_input(
-        conn, identity=identity, authorization=authorization,
-        client_hint=client_hint, surface_hint=surface_hint,
-    ).terminal

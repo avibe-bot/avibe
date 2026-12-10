@@ -2339,8 +2339,6 @@ class VibeyAgent(BaseAgent):
             )
         )
         prepend_managed_tools_to_path(environment, base_env=environment, working_dir=cwd or None)
-        if request.device_run_credential is not None:
-            environment.update(request.device_run_credential.environment())
         return environment
 
     def _record_instruction_write(self, session_id: str, path: str, revision: str) -> None:

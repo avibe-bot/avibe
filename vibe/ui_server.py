@@ -17996,7 +17996,7 @@ async def sessions_messages_create(session_id: str):
                 kind="user",
                 provenance=InputProvenance(
                     source="failure_retry" if retry_for else "web_composer",
-                    here=resolved_input.here,
+                    here=resolved_input.here if not retry_for else None,
                 ),
                 dispatch_text=dispatch_text,
                 text=text if isinstance(text, str) else None,

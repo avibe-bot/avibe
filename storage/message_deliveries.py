@@ -412,11 +412,17 @@ def delivery_admission_context(delivery: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def delivery_input_device(delivery: dict[str, Any]) -> str | None:
-    """Only an original admission event can attest the input device."""
+def initial_delivery_event(delivery: dict[str, Any]) -> Mapping[str, Any]:
+    """The event recorded when this Delivery was reserved, not later annotations."""
     events = _history(delivery.get("delivery_history_json"))["events"]
     first = events[0] if events else None
-    device = first.get("input_device_id") if isinstance(first, Mapping) else None
+    return first if isinstance(first, Mapping) else {}
+
+
+def delivery_input_device(delivery: dict[str, Any]) -> str | None:
+    """Only an original admission event can attest the input device."""
+    event = initial_delivery_event(delivery)
+    device = event.get("input_device_id") if event.get("kind") == "admission" else None
     return device if isinstance(device, str) and device else None
 
 

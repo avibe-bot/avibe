@@ -273,7 +273,7 @@ def reserve_input(
         }
     )
     event["policy"] = decision.record()
-    if envelope.provenance.here is not None:
+    if envelope.provenance.here is not None and event.get("kind") == "admission":
         event["input_device_id"] = envelope.provenance.here
     return message_deliveries.insert_delivery(
         conn,
