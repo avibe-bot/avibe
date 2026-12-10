@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import math
+import platform
 import random
 import re
 import secrets
@@ -1439,12 +1440,32 @@ _SUBSCRIPTION_QUOTA_URLS: dict[str, tuple[str, ...]] = {
 }
 
 # The client identity the pinned engine itself sends to each upstream (CLIProxyAPI
-# v8.0.63). Antigravity: `misc.AntigravityUserAgent()` at its fallback release
-# (`internal/misc/antigravity_version.go`). Grok: `applyXAIChatHeaders` for the
-# CLI chat proxy, at `helps.DefaultXAIFallbackClientVersion`
+# v8.0.63). Antigravity inference runs the AGY CLI profile, so its quota read must
+# carry the same CLI identity rather than the Hub app's. Grok:
+# `applyXAIChatHeaders` for the CLI chat proxy, at
+# `helps.DefaultXAIFallbackClientVersion`
 # (`internal/runtime/executor/xai_executor_request.go`). `/api-call` sends the
 # headers it is given, so the read must name that identity itself.
-_ANTIGRAVITY_USER_AGENT = "antigravity/hub/2.34.0 (aidev_client; os_type=darwin; arch=arm64; cl=1026637980)"
+_ANTIGRAVITY_CLI_VERSION = "1.5.25"
+_ANTIGRAVITY_CLI_CHANGELIST = "1036773067"
+
+
+def _antigravity_cli_user_agent() -> str:
+    """The AGY CLI UA for the host, matching the engine's client profile."""
+    os_type = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}.get(
+        platform.system(), "darwin"
+    )
+    arch = {
+        "aarch64": "arm64",
+        "arm64": "arm64",
+        "x86_64": "amd64",
+        "amd64": "amd64",
+    }.get(platform.machine().lower(), "arm64")
+    return (
+        f"antigravity/cli/{_ANTIGRAVITY_CLI_VERSION} "
+        f"(aidev_client; os_type={os_type}; arch={arch}; "
+        f"cl={_ANTIGRAVITY_CLI_CHANGELIST}; auth_method=consumer)"
+    )
 _GROK_CLI_VERSION = "1.0.46"
 _GROK_CLIENT_HEADERS = {
     "X-XAI-Token-Auth": "xai-grok-cli",
@@ -1496,7 +1517,7 @@ def _fetch_subscription_quota(
             header={
                 "Content-Type": "application/json",
                 "Authorization": "Bearer $TOKEN$",
-                "User-Agent": _ANTIGRAVITY_USER_AGENT,
+                "User-Agent": _antigravity_cli_user_agent(),
             },
             data=json.dumps({"project": auth.project_id}, separators=(",", ":")),
         )

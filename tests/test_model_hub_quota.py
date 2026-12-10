@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft7Validator
 
+from vibe.model_hub_runtime import adapter as runtime_adapter_module
 from core.handlers.model_hub.quota import (
     QUOTA_FORCED_REFRESH_INTERVAL,
     QUOTA_REFRESH_INTERVAL,
@@ -990,6 +991,9 @@ async def test_adapter_reads_gemini_and_grok_quota_as_the_engine_itself_would():
     assert len(reads) == 1
     method, path, payload = reads[0]
     assert (method, path) == ("POST", "/api-call")
+    antigravity_ua = runtime_adapter_module._antigravity_cli_user_agent()
+    assert antigravity_ua.startswith("antigravity/cli/1.5.25 (aidev_client; os_type=")
+    assert "cl=1036773067" in antigravity_ua and "auth_method=consumer" in antigravity_ua
     assert payload == {
         "auth_index": "9",
         "method": "POST",
@@ -997,7 +1001,7 @@ async def test_adapter_reads_gemini_and_grok_quota_as_the_engine_itself_would():
         "header": {
             "Content-Type": "application/json",
             "Authorization": "Bearer $TOKEN$",
-            "User-Agent": "antigravity/hub/2.34.0 (aidev_client; os_type=darwin; arch=arm64; cl=1026637980)",
+            "User-Agent": runtime_adapter_module._antigravity_cli_user_agent(),
         },
         "data": json.dumps({"project": _PROJECT_ID}, separators=(",", ":")),
     }
