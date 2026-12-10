@@ -137,10 +137,20 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
             if isinstance(exc, api.AvaultPreHandoffError):
                 execution = "not_executed"
             if isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
-                cli._expire_agent_grant_after_missing(
+                replacement = cli._expire_agent_grant_after_missing(
                     engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
                 )
-                error = cli.TaskCliError("protected grant expired; approve the request again", code="approval_required", help_command=HELP)
+                replacement_id = (
+                    replacement.get("id")
+                    if isinstance(replacement, dict) and isinstance(replacement.get("id"), str) and replacement.get("id")
+                    else None
+                )
+                error = cli.TaskCliError(
+                    "protected grant expired; approve the request again",
+                    code="approval_required",
+                    details={"request_id": replacement_id, "replacement": True} if replacement_id else None,
+                    help_command=HELP,
+                )
             else:
                 error = cli._avault_cli_error(exc, f"request failed: {exc}", code="request_failed", help_command=HELP)
         else:
@@ -165,13 +175,13 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                     break
         payload = cli._task_error_payload(error, help_command=HELP)
         response = result(payload, execution=execution)
-        # Only the explicit pre-handoff approval result permits continuation.
+        # Only an explicit pre-handoff approval result (nothing executed) permits continuation.
         if (
-            not handoff_started and isinstance(exc, cli.TaskCliError)
-            and exc.code == "approval_required" and (exc.details or {}).get("request_id")
+            execution == "not_executed" and isinstance(error, cli.TaskCliError)
+            and error.code == "approval_required" and (error.details or {}).get("request_id")
             and approval_wait > 0
         ):
-            response["approval"] = {"auth": name, "request_id": exc.details["request_id"], "timeout": approval_wait}
+            response["approval"] = {"auth": name, "request_id": error.details["request_id"], "timeout": approval_wait}
             if provision_request_id is not None:
                 response["approval"]["provision_request_id"] = provision_request_id
         if execution == "execution_unknown":

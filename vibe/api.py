@@ -11531,13 +11531,7 @@ def _require_avault_totp_surface(feature: str, *, resident_agent: bool = False) 
         managed_available=_version_at_least(AVAULT_VERSION, AVAULT_TOTP_MIN_VERSION),
     )
     if resident_agent:
-        manager = _avault_agent_manager()
-        if not manager.serves_current_binary():
-            _fail_closed_resident_agent_after_release_failure()
-            raise AvaultPreHandoffError(
-                "resident avault agent predates the installed avault binary; "
-                "the grant is missing or expired and must be approved again"
-            )
+        _require_current_resident_agent_binary(_avault_agent_manager())
 
 
 # ---------------------------------------------------------------------------
@@ -11852,10 +11846,14 @@ def avault_agent_pubkey() -> dict:
     from vibe.avault_agent import AvaultAgentError
 
     _require_avault_p2_surface("resident agent pubkey")
+    manager = _avault_agent_manager()
     try:
-        payload = _avault_agent_client().pubkey()
+        manager.ensure_current_binary(on_mismatch=_fail_closed_resident_agent_after_release_failure)
+        payload = manager.client().pubkey()
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
+        if _avault_agent_error_is_absent(str(exc)) or _avault_agent_error_is_missing_grant(str(exc)):
+            raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc
     public_key = payload.get("public_key")
     fingerprint = payload.get("fingerprint")
@@ -12184,6 +12182,19 @@ def _agent_secret_payload(secret: dict, *, target_field: str) -> dict:
     return payload
 
 
+def _require_current_resident_agent_binary(manager) -> None:
+    from contextlib import nullcontext
+
+    lock = getattr(manager, "_lock", None) or nullcontext()
+    with lock:
+        if not manager.serves_current_binary():
+            _fail_closed_resident_agent_after_release_failure()
+            raise AvaultPreHandoffError(
+                "resident avault agent predates the installed avault binary; "
+                "the grant is missing or expired and must be approved again"
+            )
+
+
 def avault_agent_grant(
     *,
     grant_id: str,
@@ -12197,6 +12208,7 @@ def avault_agent_grant(
 
     _require_avault_grant_delivery_surface("resident agent grant")
     validate_avault_agent_pubkey(expected_pubkey)
+    _require_current_resident_agent_binary(_avault_agent_manager())
     try:
         return _avault_agent_client().grant(
             grant_id=grant_id,
@@ -12253,6 +12265,15 @@ def _avault_agent_error_is_absent(detail: str) -> bool:
     )
 
 
+def _avault_agent_error_is_missing_grant(detail: str) -> bool:
+    text = detail.strip().lower()
+    return (
+        text == "grant is missing or expired"
+        or text.startswith("grant does not cover")
+        or "resident avault agent predates the installed avault binary" in text
+    )
+
+
 def _quarantine_resident_agent_socket(path: Path) -> None:
     try:
         mode = path.lstat().st_mode
@@ -12263,11 +12284,14 @@ def _quarantine_resident_agent_socket(path: Path) -> None:
 
 
 def _fail_closed_resident_agent_after_release_failure() -> None:
+    from contextlib import nullcontext
     from storage import vault_service
 
     manager = _avault_agent_manager()
-    manager.reset()
-    _quarantine_resident_agent_socket(manager.socket_path)
+    lock = getattr(manager, "_lock", None) or nullcontext()
+    with lock:
+        manager.reset()
+        _quarantine_resident_agent_socket(manager.socket_path)
     engine = _vault_engine()
     with engine.begin() as conn:
         vault_service.expire_active_grants(
@@ -12336,7 +12360,7 @@ def avault_agent_deliver_run(
         )
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
-        if _avault_agent_error_is_absent(str(exc)):
+        if _avault_agent_error_is_absent(str(exc)) or _avault_agent_error_is_missing_grant(str(exc)):
             raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc
     try:
@@ -12359,16 +12383,11 @@ def avault_agent_deliver_fetch(
 
     _require_avault_fetch_surface("resident agent deliver fetch", floor=_avault_ready_min_version())
     manager = _avault_agent_manager()
-    if not manager.serves_current_binary():
-        # The version check above probed the executable on disk; a resident agent
-        # started from an older binary must not receive the credential. Drop it and
-        # its DEK cache (expiring the grants it held) so the request is approved
-        # again against an agent running the current binary.
-        _fail_closed_resident_agent_after_release_failure()
-        raise AvaultPreHandoffError(
-            "resident avault agent predates the installed avault binary; "
-            "the grant is missing or expired and must be approved again"
-        )
+    # The version check above probed the executable on disk; a resident agent
+    # started from an older binary must not receive the credential. Drop it and
+    # its DEK cache (expiring the grants it held) so the request is approved
+    # again against an agent running the current binary.
+    _require_current_resident_agent_binary(manager)
     try:
         return manager.client(timeout=_AVAULT_FETCH_TIMEOUT_SECONDS).deliver_fetch(
             grant_id=grant_id,
@@ -12379,7 +12398,7 @@ def avault_agent_deliver_fetch(
         )
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
-        if _avault_agent_error_is_absent(str(exc)):
+        if _avault_agent_error_is_absent(str(exc)) or _avault_agent_error_is_missing_grant(str(exc)):
             raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc
 
@@ -12406,7 +12425,7 @@ def avault_agent_deliver_inject(
         )
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
-        if _avault_agent_error_is_absent(str(exc)):
+        if _avault_agent_error_is_absent(str(exc)) or _avault_agent_error_is_missing_grant(str(exc)):
             raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc
     if result.get("ok") is not True:
@@ -12510,7 +12529,7 @@ def avault_agent_totp(
         )
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
-        if _avault_agent_error_is_absent(str(exc)):
+        if _avault_agent_error_is_absent(str(exc)) or _avault_agent_error_is_missing_grant(str(exc)):
             raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc
     return _validate_totp_result(result, source="avault agent totp")

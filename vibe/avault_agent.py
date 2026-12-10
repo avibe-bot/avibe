@@ -294,6 +294,42 @@ class AvaultAgentManager:
     def reset(self) -> None:
         with self._lock:
             self._terminate_process_locked()
+            self._spawned_binary = None
+            self._spawned_store_args = None
+            self.binary_identity_path.unlink(missing_ok=True)
+
+    def _has_existing_agent_locked(self) -> bool:
+        if self._process is not None and self._process.poll() is None:
+            return True
+        for path in (self.socket_path, self.binary_identity_path):
+            try:
+                path.lstat()
+                return True
+            except FileNotFoundError:
+                continue
+        return False
+
+    def ensure_current_binary(self, *, on_mismatch: Callable[[], None]) -> None:
+        """Ensure a live resident agent runs the current binary and store args.
+
+        When an existing socket or recorded identity does not match the current
+        executable or store flags, invoke ``on_mismatch`` under ``self._lock``
+        before spawning a fresh agent so approvals never bind to a stale agent.
+        """
+        with self._lock:
+            if self.serves_current_binary():
+                self.ensure_running()
+                if self.serves_current_binary():
+                    return
+            if self._has_existing_agent_locked():
+                on_mismatch()
+            self.ensure_running()
+            if not self.serves_current_binary():
+                on_mismatch()
+                raise AvaultAgentError(
+                    "resident avault agent predates the installed avault binary; "
+                    "the grant is missing or expired and must be approved again"
+                )
 
     @property
     def binary_identity_path(self) -> Path:
@@ -306,16 +342,17 @@ class AvaultAgentManager:
         was started from, so a binary replaced on disk (or an agent this code did
         not start) says nothing about the code behind the socket.
         """
-        try:
-            recorded = json.loads(self.binary_identity_path.read_text(encoding="utf-8"))
-            current = _binary_identity(self._binary_resolver())
-        except (OSError, ValueError, AvaultAgentError):
-            return False
-        # Legacy identity records only ever selected the file store.
-        if isinstance(recorded, dict):
-            if recorded.pop("store_args", ["--store", "file"]) != self._store_args():
+        with self._lock:
+            try:
+                recorded = json.loads(self.binary_identity_path.read_text(encoding="utf-8"))
+                current = _binary_identity(self._binary_resolver())
+            except (OSError, ValueError, AvaultAgentError):
                 return False
-        return isinstance(recorded, dict) and current is not None and recorded == current
+            # Legacy identity records only ever selected the file store.
+            if isinstance(recorded, dict):
+                if recorded.pop("store_args", ["--store", "file"]) != self._store_args():
+                    return False
+            return isinstance(recorded, dict) and current is not None and recorded == current
 
     def _record_binary_identity_locked(self) -> None:
         identity = _binary_identity(self._spawned_binary) if self._spawned_binary else None

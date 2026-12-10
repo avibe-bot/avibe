@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import socket
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -691,3 +694,456 @@ def test_host_allowed_is_case_insensitive():
     assert cli._host_allowed("api.github.com", ["API.GITHUB.COM"]) is True
     assert cli._host_allowed("api.github.com", [".GitHub.com"]) is True
     assert cli._host_allowed("API.GITHUB.COM", ["api.github.com"]) is True
+
+
+class _StatefulResidentAgentServer:
+    """Minimal real Unix-socket avault agent enforcing cached grant presence."""
+
+    def __init__(self, socket_path: Path, *, generation: str) -> None:
+        self.socket_path = socket_path
+        self.generation = generation
+        self.public_key = f"pk-{generation}"
+        self.fingerprint = f"fp-{generation}"
+        self.grants: set[str] = set()
+        self.deliveries: list[dict] = []
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._listener: socket.socket | None = None
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self) -> "_StatefulResidentAgentServer":
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._listener.bind(str(self.socket_path))
+        self._listener.listen(16)
+        self._listener.settimeout(0.05)
+        self._thread.start()
+        assert self._ready.wait(2.0)
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._listener is not None:
+            try:
+                self._listener.close()
+            except OSError:
+                pass
+        self._thread.join(2.0)
+
+    def _serve(self) -> None:
+        self._ready.set()
+        assert self._listener is not None
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                header = conn.recv(4)
+                if len(header) < 4:
+                    continue
+                length = int.from_bytes(header, "big")
+                data = b""
+                while len(data) < length:
+                    chunk = conn.recv(length - len(data))
+                    if not chunk:
+                        break
+                    data += chunk
+                frame = json.loads(data.decode("utf-8"))
+                response = self._handle(frame)
+                body = json.dumps(response).encode("utf-8")
+                conn.sendall(len(body).to_bytes(4, "big") + body)
+
+    def _handle(self, frame: dict) -> dict:
+        kind = frame.get("type")
+        if kind == "pubkey":
+            return {"ok": True, "result": {"public_key": self.public_key, "fingerprint": self.fingerprint}}
+        if kind == "grant":
+            self.grants.add(str(frame["grant_id"]))
+            return {"ok": True, "result": {"granted": len(frame.get("deks") or []), "ttl_secs": frame["ttl_secs"]}}
+        if kind == "release":
+            self.grants.discard(str(frame["grant_id"]))
+            return {"ok": True, "result": {"released": True}}
+        if kind == "deliver.fetch":
+            grant_id = str(frame.get("grant_id") or "")
+            if grant_id not in self.grants:
+                return {"ok": False, "error": "grant is missing or expired"}
+            self.deliveries.append({"generation": self.generation, "grant_id": grant_id, "request": frame["request"]})
+            return {"ok": True, "result": {"status": 200, "headers": {}, "body": json.dumps({"gen": self.generation})}}
+        return {"ok": False, "error": f"unsupported frame {kind!r}"}
+
+
+def _wire_fake_resident_agent_manager(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    binary: Path,
+    store_args: list[str],
+    servers: list[_StatefulResidentAgentServer],
+):
+    import tempfile
+
+    from vibe import api
+    from vibe.avault_agent import AvaultAgentManager
+
+    socket_path = Path(tempfile.mkdtemp(prefix="avault-fetch-", dir="/tmp")) / "avault.sock"
+    manager = AvaultAgentManager(
+        socket_path=socket_path,
+        binary_resolver=lambda: str(binary),
+        store_args=lambda: list(store_args),
+    )
+
+    class _ServerProc:
+        def __init__(self, server: _StatefulResidentAgentServer) -> None:
+            self.server = server
+            self._alive = True
+
+        def poll(self):
+            return None if self._alive else 0
+
+    def _spawn_locked() -> None:
+        manager.binary_identity_path.unlink(missing_ok=True)
+        manager._spawned_binary = manager._binary_resolver()
+        manager._spawned_store_args = manager._store_args()
+        gen = f"{binary.read_text(encoding='utf-8')}-{len(servers)}"
+        server = _StatefulResidentAgentServer(socket_path, generation=gen).start()
+        servers.append(server)
+        manager._process = _ServerProc(server)
+
+    def _terminate_locked() -> None:
+        proc = manager._process
+        manager._process = None
+        if proc is not None and hasattr(proc, "server"):
+            proc._alive = False
+            proc.server.stop()
+
+    monkeypatch.setattr(manager, "_spawn_locked", _spawn_locked)
+    monkeypatch.setattr(manager, "_terminate_process_locked", _terminate_locked)
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: manager)
+    monkeypatch.setattr(api, "_require_avault_p2_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_require_avault_fetch_surface", lambda _feature, floor=None: None)
+    return manager
+
+
+def _approve_pending_fetch_through_resident_agent(*, session_id: str, seen_request_ids: set[str]) -> dict:
+    from vibe import api
+
+    deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
+    while time.monotonic() < deadline:
+        with cli._open_vault_engine().connect() as conn:
+            pending = [
+                req
+                for req in vault_service.list_requests(conn, status="pending")
+                if req.get("request_type") == "access"
+                and (req.get("card") or {}).get("grant_options")
+                and req["id"] not in seen_request_ids
+            ]
+        if pending:
+            req = pending[0]
+            seen_request_ids.add(req["id"])
+            pubkey = api.avault_agent_pubkey()
+            with cli._open_vault_engine().begin() as conn:
+                grant = _grant_from_request(conn, req, session_id=session_id)
+            api.avault_agent_grant(
+                grant_id=grant["id"],
+                purpose="fetch",
+                ttl_secs=300,
+                deks=[
+                    {
+                        "name": "SUPABASE_OPS_WRITE_TOKEN",
+                        "dek_blindbox": {"scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "e", "ct": "c"},
+                        "approval": {"nonce": "bm9uY2UtMTIzNDU2", "expires_at_unix": 4102444800},
+                    }
+                ],
+                expected_pubkey=pubkey,
+            )
+            with cli._open_vault_engine().begin() as conn:
+                vault_service.mark_grant_agent_ready(conn, grant["id"])
+            return {"request": req, "grant": grant, "pubkey": pubkey}
+        time.sleep(0.01)
+    raise AssertionError("pending protected fetch access request was not created")
+
+
+def test_stale_resident_agent_after_upgrade_rotates_before_approval_and_delivers_fetch_once(
+    tmp_path, capfd, monkeypatch
+):
+    """Exact 11:18 reproduction: stale pre-rc11 resident agent on socket -> approve once -> POST delivered."""
+    from vibe.avault_agent import _binary_identity
+
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.15", encoding="utf-8")
+    servers: list[_StatefulResidentAgentServer] = []
+    manager = _wire_fake_resident_agent_manager(tmp_path, monkeypatch, binary=binary, store_args=[], servers=servers)
+
+    # Seed a stale pre-rc11 resident agent (legacy binary.json lacking store_args -> defaults to ["--store", "file"])
+    # still listening on avault.sock, matching the 03:16 -> 11:18 rc11 upgrade state on macOS.
+    stale_server = _StatefulResidentAgentServer(manager.socket_path, generation="stale-pre-rc11").start()
+    servers.append(stale_server)
+    legacy_identity = _binary_identity(str(binary))
+    assert legacy_identity is not None
+    manager.binary_identity_path.write_text(json.dumps(legacy_identity), encoding="utf-8")
+    assert manager.serves_current_binary() is False
+
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="SUPABASE_OPS_WRITE_TOKEN",
+            protection="protected",
+            sealed=_sealed("supabase_write"),
+            policy={"allowed_hosts": ["api.supabase.com"]},
+        )
+
+    approved: dict = {}
+    seen_ids: set[str] = set()
+
+    def approve_once():
+        approved.update(_approve_pending_fetch_through_resident_agent(session_id="ses_ops", seen_request_ids=seen_ids))
+
+    approver = threading.Thread(target=approve_once)
+    approver.start()
+    try:
+        code = cli.cmd_vault_fetch(
+            _ns(
+                auth="SUPABASE_OPS_WRITE_TOKEN",
+                url="https://api.supabase.com/v1/projects/x/keys",
+                method="POST",
+                session_id="ses_ops",
+                approval_wait=APPROVAL_POLL_TIMEOUT,
+            )
+        )
+        approver.join(timeout=APPROVAL_POLL_TIMEOUT)
+    finally:
+        for srv in servers:
+            srv.stop()
+        shutil.rmtree(manager.socket_path.parent, ignore_errors=True)
+
+    captured = capfd.readouterr()
+    assert code == 0, captured.err
+    assert not approver.is_alive()
+    assert json.loads(captured.out)["gen"].startswith("avault-0.1.15-")
+    assert approved["pubkey"]["fingerprint"] != stale_server.fingerprint
+    assert stale_server.grants == set()
+    assert stale_server.deliveries == []
+    fresh_server = servers[-1]
+    assert len(fresh_server.deliveries) == 1
+    with cli._open_vault_engine().connect() as conn:
+        all_requests = vault_service.list_requests(conn, status=None)
+    assert len(all_requests) == 1, "should succeed on the first approval with zero replacement cards"
+    assert all_requests[0]["status"] == "approved"
+
+
+def test_binary_upgrade_between_two_fetches_rotates_and_waits_for_replacement_approval(
+    tmp_path, capfd, monkeypatch
+):
+    """Binary upgrade (0.1.15 -> 0.1.16) between two fetches: old grant resets pre-handoff,
+    replacement card opens, caller waits for it and delivers once inside the new 0.1.16 grant."""
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.15", encoding="utf-8")
+    servers: list[_StatefulResidentAgentServer] = []
+    manager = _wire_fake_resident_agent_manager(tmp_path, monkeypatch, binary=binary, store_args=[], servers=servers)
+
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="SUPABASE_OPS_WRITE_TOKEN",
+            protection="protected",
+            sealed=_sealed("supabase_write"),
+            policy={"allowed_hosts": ["api.supabase.com"]},
+        )
+
+    seen_ids: set[str] = set()
+    approvals: list[dict] = []
+
+    try:
+        # Fetch #1 on avault 0.1.15: approve once, succeeds on 0.1.15 agent.
+        t1 = threading.Thread(
+            target=lambda: approvals.append(
+                _approve_pending_fetch_through_resident_agent(session_id="ses_ops", seen_request_ids=seen_ids)
+            )
+        )
+        t1.start()
+        code1 = cli.cmd_vault_fetch(
+            _ns(
+                auth="SUPABASE_OPS_WRITE_TOKEN",
+                url="https://api.supabase.com/v1/projects/x/keys",
+                method="POST",
+                session_id="ses_ops",
+                approval_wait=APPROVAL_POLL_TIMEOUT,
+            )
+        )
+        t1.join(timeout=APPROVAL_POLL_TIMEOUT)
+        out1 = capfd.readouterr()
+        assert code1 == 0, out1.err
+        assert json.loads(out1.out)["gen"].startswith("avault-0.1.15-")
+        assert manager.serves_current_binary() is True
+
+        # Upgrade binary on disk 0.1.15 -> 0.1.16 while 0.1.15 agent and DB grant are still alive.
+        binary.write_text("avault-0.1.16-upgraded", encoding="utf-8")
+        assert manager.serves_current_binary() is False
+
+        # Fetch #2: delivery detects mismatch pre-handoff, opens replacement card, caller waits & retries once.
+        t2 = threading.Thread(
+            target=lambda: approvals.append(
+                _approve_pending_fetch_through_resident_agent(session_id="ses_ops", seen_request_ids=seen_ids)
+            )
+        )
+        t2.start()
+        code2 = cli.cmd_vault_fetch(
+            _ns(
+                auth="SUPABASE_OPS_WRITE_TOKEN",
+                url="https://api.supabase.com/v1/projects/x/keys",
+                method="POST",
+                session_id="ses_ops",
+                approval_wait=APPROVAL_POLL_TIMEOUT,
+            )
+        )
+        t2.join(timeout=APPROVAL_POLL_TIMEOUT)
+        out2 = capfd.readouterr()
+    finally:
+        for srv in servers:
+            srv.stop()
+        shutil.rmtree(manager.socket_path.parent, ignore_errors=True)
+
+    assert code2 == 0, out2.err
+    assert not t2.is_alive()
+    assert json.loads(out2.out)["gen"].startswith("avault-0.1.16-upgraded-")
+    assert len(approvals) == 2
+    assert approvals[0]["request"]["id"] != approvals[1]["request"]["id"]
+    assert approvals[0]["pubkey"]["fingerprint"] != approvals[1]["pubkey"]["fingerprint"]
+    assert len(servers[0].deliveries) == 1
+    assert len(servers[1].deliveries) == 1
+
+
+def test_fetch_waits_for_replacement_card_after_midflight_pre_handoff_reset_and_caps_at_one(capfd, monkeypatch):
+    """If the resident agent drops a grant between approval #1 and delivery #1 (pre-handoff),
+    cmd_vault_fetch waits for the replacement card and retries once; a second missing-grant does not loop."""
+    from vibe import api
+
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="GH_PAT",
+            protection="protected",
+            sealed=_sealed("gh_pat"),
+            policy={"allowed_hosts": ["api.github.com"]},
+        )
+
+    seen_ids: set[str] = set()
+    approved_grants: list[str] = []
+
+    def approve_two():
+        for _ in range(2):
+            deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
+            while time.monotonic() < deadline:
+                with cli._open_vault_engine().begin() as conn:
+                    pending = [
+                        req
+                        for req in vault_service.list_requests(conn, status="pending")
+                        if req.get("request_type") == "access"
+                        and (req.get("card") or {}).get("grant_options")
+                        and req["id"] not in seen_ids
+                    ]
+                    if pending:
+                        req = pending[0]
+                        seen_ids.add(req["id"])
+                        grant = _grant_from_request(conn, req, session_id="ses_mid")
+                        approved_grants.append(grant["id"])
+                        break
+                time.sleep(0.01)
+
+    attempts = {"count": 0}
+
+    def deliver_fetch(**kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise api.AvaultPreHandoffError("grant is missing or expired")
+        return {"status": 200, "headers": {}, "body": '{"recovered":true}'}
+
+    monkeypatch.setattr(api, "avault_agent_deliver_fetch", deliver_fetch)
+    approver = threading.Thread(target=approve_two)
+    approver.start()
+    code = cli.cmd_vault_fetch(
+        _ns(auth="GH_PAT", url="https://api.github.com/repos/o/r", session_id="ses_mid", approval_wait=APPROVAL_POLL_TIMEOUT)
+    )
+    approver.join(timeout=APPROVAL_POLL_TIMEOUT)
+    captured = capfd.readouterr()
+
+    assert code == 0, captured.err
+    assert captured.out == '{"recovered":true}'
+    assert attempts["count"] == 2
+    assert len(approved_grants) == 2
+
+    # If execution is uncertain (plain AvaultError, NOT AvaultPreHandoffError), never wait or retry.
+    _set_protected_grant("GH_PAT_UNCERTAIN", allow_host=["api.github.com"], session_id="ses_uncertain")
+    uncertain_calls = {"count": 0}
+
+    def uncertain_deliver(**kwargs):
+        uncertain_calls["count"] += 1
+        raise api.AvaultError("grant is missing or expired")
+
+    monkeypatch.setattr(api, "avault_agent_deliver_fetch", uncertain_deliver)
+    code_uncertain = cli.cmd_vault_fetch(
+        _ns(
+            auth="GH_PAT_UNCERTAIN",
+            url="https://api.github.com/repos/o/r",
+            session_id="ses_uncertain",
+            approval_wait=APPROVAL_POLL_TIMEOUT,
+        )
+    )
+    err_uncertain = json.loads(capfd.readouterr().err)
+    assert code_uncertain == 1
+    assert uncertain_calls["count"] == 1
+    assert err_uncertain["execution"] == "execution_unknown"
+    assert err_uncertain["details"]["request_id"].startswith("vrq_")
+
+    # Verify the replacement-wait cap: if even the post-replacement delivery fails pre-handoff,
+    # cmd_vault_fetch exits with the new request_id instead of looping indefinitely.
+    _set_protected_grant("GH_PAT_CAP", allow_host=["api.github.com"], session_id="ses_cap")
+    cap_seen: set[str] = set()
+
+    def approve_once_for_cap():
+        deadline = time.monotonic() + APPROVAL_POLL_TIMEOUT
+        while time.monotonic() < deadline:
+            with cli._open_vault_engine().begin() as conn:
+                pending = [
+                    req
+                    for req in vault_service.list_requests(conn, status="pending")
+                    if req.get("request_type") == "access"
+                    and req.get("secret_name") == "GH_PAT_CAP"
+                    and req["id"] not in cap_seen
+                ]
+                if pending:
+                    req = pending[0]
+                    cap_seen.add(req["id"])
+                    _grant_from_request(conn, req, session_id="ses_cap")
+                    return
+            time.sleep(0.01)
+
+    cap_calls = {"count": 0}
+
+    def always_missing(**kwargs):
+        cap_calls["count"] += 1
+        raise api.AvaultPreHandoffError("grant is missing or expired")
+
+    monkeypatch.setattr(api, "avault_agent_deliver_fetch", always_missing)
+    cap_approver = threading.Thread(target=approve_once_for_cap)
+    cap_approver.start()
+    code_cap = cli.cmd_vault_fetch(
+        _ns(
+            auth="GH_PAT_CAP",
+            url="https://api.github.com/repos/o/r",
+            session_id="ses_cap",
+            approval_wait=APPROVAL_POLL_TIMEOUT,
+        )
+    )
+    cap_approver.join(timeout=APPROVAL_POLL_TIMEOUT)
+    cap_stderr = capfd.readouterr().err
+    assert "Waiting for Vault approval in the browser for vault fetch" in cap_stderr
+    err_cap = json.loads(cap_stderr[cap_stderr.index("{"):])
+    assert code_cap == 1
+    assert cap_calls["count"] == 2
+    assert err_cap["code"] == "approval_required"
+    assert err_cap["details"]["request_id"].startswith("vrq_")

@@ -12185,7 +12185,7 @@ def cmd_vault_run(args):
                 delivery["source_selector"] = source_selector
             if protected_names:
                 delivery["protected_secret_names"] = protected_names
-            _expire_agent_grant_after_missing(
+            replacement = _expire_agent_grant_after_missing(
                 engine,
                 grant["id"],
                 protected_names or sorted(set(mapping.values())),
@@ -12193,7 +12193,19 @@ def cmd_vault_run(args):
                 delivery=delivery,
                 purpose="run",
             )
-            _print_task_error(TaskCliError("protected grant expired; approve the request again", code="approval_required", help_command=help_command))
+            details = (
+                {"request_id": replacement.get("id")}
+                if isinstance(replacement, dict) and replacement.get("id")
+                else None
+            )
+            _print_task_error(
+                TaskCliError(
+                    "protected grant expired; approve the request again",
+                    code="approval_required",
+                    details=details,
+                    help_command=help_command,
+                )
+            )
             return 1
         _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-run-one-shot")
         _print_task_error(_avault_cli_error(exc, f"avault deliver failed: {exc}", help_command=help_command))
@@ -13133,6 +13145,25 @@ def _wait_for_vault_fetch_approval(args, approval: dict) -> dict:
     )
 
 
+def _fetch_replacement_approval(response: dict, *, prior_approval: dict) -> dict | None:
+    if response["execution"] != "not_executed" or response["payload"].get("code") != "approval_required":
+        return None
+    details = response["payload"].get("details")
+    if not isinstance(details, dict) or details.get("replacement") is not True:
+        return None
+    request_id = details.get("request_id")
+    if not isinstance(request_id, str) or not request_id or request_id == prior_approval["request_id"]:
+        return None
+    replacement = {
+        "auth": prior_approval["auth"],
+        "request_id": request_id,
+        "timeout": prior_approval["timeout"],
+    }
+    if "provision_request_id" in prior_approval:
+        replacement["provision_request_id"] = prior_approval["provision_request_id"]
+    return replacement
+
+
 def cmd_vault_fetch(args):
     """DB-free caller: own files/stdio, never replay an uncertain handoff."""
     import base64
@@ -13140,12 +13171,13 @@ def cmd_vault_fetch(args):
     from core.control_requests import failure
 
     help_command = "vibe vault fetch --help"
+    original_no_approval_wait = bool(getattr(args, "no_approval_wait", False))
     arguments = {key: getattr(args, key, None) for key in (
         "auth", "url", "method", "header", "session_id", "approval_wait",
     )}
     if getattr(args, "provision_request_id", None) is not None:
         arguments["provision_request_id"] = args.provision_request_id
-    arguments.update(caller_pid=os.getpid(), no_approval_wait=bool(getattr(args, "no_approval_wait", False)))
+    arguments.update(caller_pid=os.getpid(), no_approval_wait=original_no_approval_wait)
     output = getattr(args, "output", None)
     try:
         # Materialize process-local descriptors before IPC, but carry failures
@@ -13161,19 +13193,31 @@ def cmd_vault_fetch(args):
     response = _vault_control_request("vault.fetch", arguments, timeout=125.0)
     approval = response.get("approval")
     if approval is not None and response["execution"] == "not_executed" and response["payload"].get("code") == "approval_required":
-        response = _wait_for_vault_fetch_approval(args, approval)
-        if response["execution"] == "not_executed" and response["payload"].get("kind") == "vault_fetch_approved" and response["exit_code"] == 0:
+        waited_replacement = bool((response["payload"].get("details") or {}).get("replacement"))
+        while approval is not None:
+            response = _wait_for_vault_fetch_approval(args, approval)
+            if not (
+                response["execution"] == "not_executed"
+                and response["payload"].get("kind") == "vault_fetch_approved"
+                and response["exit_code"] == 0
+            ):
+                break
             try:
                 _validate_vault_fetch_output(output, help_command=help_command)
             except Exception as exc:
                 _print_task_error(exc, help_command=help_command)
                 return 1
-            # The previous fetch proved no handoff. Continue once, with the same
-            # bytes and canonical record; never reopen a pipe or wait twice.
+            # The previous fetch proved no handoff. Continue once with the same
+            # bytes and canonical record; allow at most one replacement-card wait
+            # when avault rejects the grant pre-handoff (execution == "not_executed").
             arguments.update(auth=approval["auth"], no_approval_wait=True, approval_wait=None)
             if "provision_request_id" in approval:
                 arguments["provision_request_id"] = approval["provision_request_id"]
             response = _vault_control_request("vault.fetch", arguments, timeout=125.0)
+            if waited_replacement or original_no_approval_wait:
+                break
+            approval = _fetch_replacement_approval(response, prior_approval=approval)
+            waited_replacement = approval is not None
     payload = response["payload"]
     if payload.get("kind") != "vault_fetch":
         print(_json_text(payload, stream=sys.stderr), file=sys.stderr)
@@ -13353,7 +13397,7 @@ def cmd_vault_inject(args):
             delivery["protected_secret_names"] = list(
                 dict.fromkeys(_record_secret_name(item["name"]) for item in secrets)
             )
-            _expire_agent_grant_after_missing(
+            replacement = _expire_agent_grant_after_missing(
                 engine,
                 grant["id"],
                 [str(item["name"]) for item in secrets] or keys,
@@ -13361,7 +13405,19 @@ def cmd_vault_inject(args):
                 delivery=delivery,
                 purpose="inject",
             )
-            _print_task_error(TaskCliError("protected grant expired; approve the request again", code="approval_required", help_command=help_command))
+            details = (
+                {"request_id": replacement.get("id")}
+                if isinstance(replacement, dict) and replacement.get("id")
+                else None
+            )
+            _print_task_error(
+                TaskCliError(
+                    "protected grant expired; approve the request again",
+                    code="approval_required",
+                    details=details,
+                    help_command=help_command,
+                )
+            )
             return 1
         _print_task_error(_avault_cli_error(exc, f"avault inject failed: {exc}", help_command=help_command))
         return 1

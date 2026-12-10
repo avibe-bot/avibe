@@ -368,3 +368,72 @@ def test_agent_manager_distrusts_an_agent_it_did_not_record(tmp_path):
     manager = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary))
 
     assert manager.serves_current_binary() is False
+
+
+def test_agent_manager_reset_clears_binary_identity(tmp_path, monkeypatch):
+    binary = tmp_path / "avault"
+    binary.write_text("v1")
+    manager = _spawn_recording_manager(binary, monkeypatch)
+    manager.ensure_running()
+    assert manager.binary_identity_path.exists()
+
+    manager.reset()
+
+    assert not manager.binary_identity_path.exists()
+    assert manager.serves_current_binary() is False
+
+
+def test_agent_manager_ensure_current_binary_rotates_legacy_store_args_and_skips_mismatch_on_cold_start(
+    tmp_path, monkeypatch
+):
+    binary = tmp_path / "avault"
+    binary.write_text("avault-0.1.15")
+    socket_path = Path(tempfile.mkdtemp(prefix="avault-rot-", dir="/tmp")) / "s"
+    spawns: list[list[str]] = []
+    mismatches: list[str] = []
+
+    manager = AvaultAgentManager(
+        socket_path=socket_path,
+        binary_resolver=lambda: str(binary),
+        store_args=lambda: [],
+    )
+    socket_alive = {"value": False}
+
+    class MockProcess:
+        def poll(self):
+            return None
+
+    def _spawn() -> None:
+        manager.binary_identity_path.unlink(missing_ok=True)
+        manager._spawned_binary = manager._binary_resolver()
+        manager._spawned_store_args = manager._store_args()
+        spawns.append(list(manager._spawned_store_args))
+        manager._process = MockProcess()
+        socket_alive["value"] = True
+
+    monkeypatch.setattr(manager, "_socket_responds", lambda: socket_alive["value"])
+    monkeypatch.setattr(manager, "_spawn_locked", _spawn)
+    monkeypatch.setattr(manager, "_wait_for_socket_locked", lambda: None)
+
+    # Cold start: no existing socket or binary identity, so on_mismatch is not triggered.
+    manager.ensure_current_binary(on_mismatch=lambda: mismatches.append("cold"))
+    assert mismatches == []
+    assert spawns == [[]]
+    assert manager.serves_current_binary() is True
+
+    # Simulate an inherited pre-rc11 resident agent (legacy binary.json without store_args).
+    recorded = json.loads(manager.binary_identity_path.read_text(encoding="utf-8"))
+    recorded.pop("store_args", None)
+    manager.binary_identity_path.write_text(json.dumps(recorded), encoding="utf-8")
+    manager._process = None
+    assert manager.serves_current_binary() is False
+
+    def _on_mismatch() -> None:
+        mismatches.append("rotated")
+        manager.reset()
+        socket_alive["value"] = False
+
+    manager.ensure_current_binary(on_mismatch=_on_mismatch)
+    assert mismatches == ["rotated"]
+    assert spawns == [[], []]
+    assert manager.serves_current_binary() is True

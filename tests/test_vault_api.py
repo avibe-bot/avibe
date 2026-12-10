@@ -3450,7 +3450,13 @@ def test_agent_grant_rejects_pubkey_mismatch(monkeypatch):
 def test_agent_grant_uses_deliver_custody_purpose(monkeypatch):
     agent_client = Mock()
     agent_client.grant.return_value = {"granted": 1}
+
+    class FakeManager:
+        def serves_current_binary(self):
+            return True
+
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
     monkeypatch.setattr(api, "_avault_agent_client", lambda: agent_client)
     monkeypatch.setattr(api, "avault_agent_pubkey", lambda: {"public_key": "current-pk", "fingerprint": "current-fp"})
 
@@ -3467,6 +3473,87 @@ def test_agent_grant_uses_deliver_custody_purpose(monkeypatch):
         ],
     ) == {"granted": 1}
     assert agent_client.grant.call_args.kwargs["purpose"] == "deliver"
+
+
+def test_agent_pubkey_rotates_mismatched_agent_before_returning_key(monkeypatch):
+    events: list[str] = []
+
+    class FakeClient:
+        def pubkey(self):
+            events.append("pubkey")
+            return {"public_key": "fresh-pk", "fingerprint": "fresh-fp"}
+
+    class FakeManager:
+        def ensure_current_binary(self, *, on_mismatch):
+            events.append("ensure_current_binary")
+            on_mismatch()
+
+        def client(self, *, timeout=None):
+            return FakeClient()
+
+    monkeypatch.setattr(api, "_require_avault_p2_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
+    monkeypatch.setattr(api, "_fail_closed_resident_agent_after_release_failure", lambda: events.append("fail_closed"))
+
+    assert api.avault_agent_pubkey() == {"public_key": "fresh-pk", "fingerprint": "fresh-fp"}
+    assert events == ["ensure_current_binary", "fail_closed", "pubkey"]
+
+
+def test_agent_grant_rejects_mismatched_resident_agent_before_relay(monkeypatch):
+    fail_closed = []
+    agent_client = Mock()
+
+    class StaleManager:
+        def serves_current_binary(self):
+            return False
+
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: StaleManager())
+    monkeypatch.setattr(api, "_avault_agent_client", lambda: agent_client)
+    monkeypatch.setattr(api, "_fail_closed_resident_agent_after_release_failure", lambda: fail_closed.append(True))
+
+    with pytest.raises(api.AvaultPreHandoffError, match="grant is missing or expired"):
+        api.avault_agent_grant(
+            grant_id="vgr_grant",
+            purpose="fetch",
+            ttl_secs=300,
+            deks=[
+                {
+                    "name": "GRANT_KEY",
+                    "dek_blindbox": {"scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "enc", "ct": "ct"},
+                    "approval": {"nonce": "bm9uY2UtMTIzNDU2", "expires_at_unix": 4102444800},
+                }
+            ],
+        )
+
+    assert fail_closed == [True]
+    agent_client.grant.assert_not_called()
+
+
+def test_agent_deliver_fetch_marks_missing_grant_as_pre_handoff(monkeypatch):
+    from vibe.avault_agent import AvaultAgentError
+
+    class FakeClient:
+        def deliver_fetch(self, **kwargs):
+            raise AvaultAgentError("grant is missing or expired")
+
+    class FakeManager:
+        def serves_current_binary(self):
+            return True
+
+        def client(self, *, timeout=None):
+            return FakeClient()
+
+    monkeypatch.setattr(api, "_require_avault_fetch_surface", lambda _feature, floor=None: None)
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
+
+    with pytest.raises(api.AvaultPreHandoffError, match="grant is missing or expired"):
+        api.avault_agent_deliver_fetch(
+            grant_id="vgr_missing",
+            name="GRANT_KEY",
+            sealed=_sealed(),
+            request=dict(_FETCH_REQUEST),
+        )
 
 
 def test_agent_deliver_run_reuses_resident_agent_socket(monkeypatch):
