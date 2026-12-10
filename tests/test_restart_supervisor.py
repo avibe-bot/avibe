@@ -557,12 +557,18 @@ def test_a_restart_relaunches_the_replaced_runtime_s_desktop_identity(
         runtime_env.update(env)
         posix = os.name != "nt"
         process = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)", *argv],
+            [sys.executable, "-c", "import os; os.write(1, b'R'); os.read(0, 1)", *argv],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
             env=runtime_env,
             start_new_session=posix,
         )
         register_owned_process(process, founded_group=posix)
         processes.append(process)
+        # A pid alone doesn't mean the fixture interpreter has started. The
+        # child signals from its own code and stays alive until stdin closes.
+        with process.stdout as ready:
+            assert ready.read(1) == b"R", "fixture child exited before signaling readiness"
         alive.add(process.pid)
         return process.pid
 
@@ -575,6 +581,40 @@ def test_a_restart_relaunches_the_replaced_runtime_s_desktop_identity(
             paths.get_runtime_pid_path().write_text(str(spawn(terminal)), encoding="utf-8")
             ui = spawn(launch, "vibe.ui_server", "run_ui_server")
             paths.get_runtime_ui_pid_path().write_text(str(ui), encoding="utf-8")
+            # Record the actual identity reads, not a second sample after the
+            # fact. Keep only the key count, never the child's environment.
+            ui_probe = {"command": "not read", "environ_keys": "not read"}
+            get_command = runtime.get_process_command
+            get_environ = restart_supervisor.psutil.Process.environ
+
+            def observed_command(pid):
+                command = get_command(pid)
+                if pid == ui:
+                    ui_probe["command"] = command
+                return command
+
+            def observed_environ(process):
+                try:
+                    environment = get_environ(process)
+                except (restart_supervisor.psutil.Error, OSError) as exc:
+                    if process.pid == ui:
+                        ui_probe["environ_keys"] = type(exc).__name__
+                    raise
+                if process.pid == ui:
+                    ui_probe["environ_keys"] = len(environment)
+                return environment
+
+            replace_env = restart_supervisor._replaced_runtime_environ
+
+            def observed_identity_source():
+                # Other parts of the job can inspect the same pid later. Only
+                # these reads decided which identity the successor inherited.
+                with monkeypatch.context() as reads:
+                    reads.setattr(runtime, "get_process_command", observed_command)
+                    reads.setattr(restart_supervisor.psutil.Process, "environ", observed_environ)
+                    return replace_env()
+
+            monkeypatch.setattr(restart_supervisor, "_replaced_runtime_environ", observed_identity_source)
         python = bundle / "python" / "bin" / "python3" if executable == "bundle" else tmp_path / "other" / "python3"
         monkeypatch.setattr(sys, "executable", str(python))
         calls = []
@@ -600,12 +640,14 @@ def test_a_restart_relaunches_the_replaced_runtime_s_desktop_identity(
             rc = restart_supervisor._run_restart_job(job_id="jobidentity", delay_seconds=0, vibe_path=None, trigger="test")
     finally:
         for process in processes:
-            reap_child(process, close_stdin=False, grace=0.0, kill_wait=5.0)
+            reap_child(process, close_stdin=True, grace=0.0, kill_wait=5.0)
 
     assert rc == 0
     assert calls == ["stop_runtime", "start_runtime"]
     if successor == "tagged":
         for key, value in launch.items():
+            if replaced == "tagged-ui" and relaunched.get(key) != value:
+                print(f"recorded UI pid={ui}: command={ui_probe['command']!r}, environ_keys={ui_probe['environ_keys']}")
             assert relaunched.get(key) == value, key
         # The terminal's interpreter settings would put other code on the path.
         assert "PYTHONPATH" not in relaunched
