@@ -13,6 +13,65 @@ from tests.test_model_hub_api import _service
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [True, False])
+async def test_immediate_test_uses_oauth_creation_response_without_reload(tmp_path, declared):
+    from unittest.mock import AsyncMock
+    from core.handlers.model_hub.adapter import (
+        DiscoveredModel,
+        ModelInventory,
+        ObservationDiscovery,
+        ObservationOutcome,
+        SourceObservation,
+    )
+
+    service, _, adapter = _service(tmp_path)
+    flow = (await service.oauth_start({"vendor": "gemini", "channel": "hub"}))["flow"]["flow_id"]
+    registered = "opaque-transport-99x"
+    family = "gemini-family"
+    adapter.flows[flow] = replace(adapter.flows[flow], state="success", credential_ref="fixture-grant")
+    adapter.observation = SourceObservation(
+        outcome=ObservationOutcome.OBSERVED,
+        reachable=True,
+        authenticated=True,
+        protocol="openai_chat",
+        discovery=ObservationDiscovery.SUCCEEDED,
+        models=ModelInventory(
+            [
+                DiscoveredModel(
+                    registered, family_id=family if declared else None, family_level="high" if declared else None
+                )
+            ],
+            family_status="complete",
+        ),
+    )
+    adapter.invoke = AsyncMock(wraps=adapter.invoke)
+    created = (await service.oauth_status(flow))["source"]
+    assert [row["id"] for row in created["models"]] == [family if declared else registered]
+    # Use the Test dialog's input contract directly from creation; there is no Sources read before the call.
+    options = created.get("test_models", created["models"])
+    probe = await service.probe_source(created["id"], {"model": options[0]["id"]})
+    assert probe["reachable"] and probe["model_id"] == registered
+    adapter.invoke.assert_awaited_once()
+    assert adapter.invoke.await_args.args[:2] == (created["id"], registered)
+    reread = next(s for s in await service.read_sources() if s["id"] == created["id"])
+    if declared:
+        assert created["test_models"] == reread["test_models"]
+    else:
+        assert "test_models" not in created and "test_models" not in reread
+
+
+def test_creation_preserves_explicit_empty_probe_inventory(tmp_path, monkeypatch):
+    from core.handlers.model_hub import service as hub
+    from tests.test_model_hub_family_transport import fixture
+
+    service, source, _ = fixture(tmp_path)
+    project = hub.family_source_payload
+    monkeypatch.setattr(hub, "family_source_payload", lambda row: {**project(row), "test_models": []})
+    created = service._source_creation_result(source.to_payload())["source"]
+    assert created["models"] and created["test_models"] == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["complete", "unavailable"])
 async def test_initial_oauth_empty_listing_survives_admission_commit_and_cold_read(tmp_path, status):
     service, store, control = _service(tmp_path)

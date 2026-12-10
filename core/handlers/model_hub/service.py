@@ -3596,7 +3596,10 @@ class ModelHubService:
     def _source_creation_result(self, source: dict) -> dict:
         source = dict(source)
         if source.get('kind') == 'subscription' and source.get('vendor') == 'gemini':
-            source['models'] = family_source_payload(ModelHubSourceConfig.from_payload(source))['models']
+            projected = family_source_payload(ModelHubSourceConfig.from_payload(source))
+            source['models'] = projected['models']
+            if 'test_models' in projected:
+                source['test_models'] = projected['test_models']
         for model in source["models"]:
             model.setdefault("retired", False)
         source = {
