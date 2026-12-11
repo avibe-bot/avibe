@@ -4366,6 +4366,72 @@ def _run_payload(run: dict, *, brief: bool = False) -> dict:
     return _present_fields(detail)
 
 
+def _cli_run_result_payload(
+    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, brief: bool = False,
+    require_settled: bool = False, wait_for_inputs: bool = True,
+) -> dict:
+    """Project a Run for the CLI, which does not authenticate a human at the terminal."""
+    from core.scheduled_tasks import TurnResultPrivacy, classify_turn_result, private_turn_result_message
+    from storage.background import TERMINAL_RUN_STATUSES, normalize_run_status
+
+    if brief and not run.get("error"):
+        return _run_payload(run, brief=True)
+    status = normalize_run_status(run.get("status"))
+    privacy = classify_turn_result(store, run, require_settled=require_settled, wait_for_inputs=wait_for_inputs)
+    if privacy is TurnResultPrivacy.SHAREABLE:
+        if not brief:
+            run = _filter_cli_run_output_ledger(
+                store, run, require_settled=require_settled, wait_for_inputs=wait_for_inputs,
+            )
+        return _run_payload(run, brief=brief)
+    # A reply can appear in the output ledger, provider diagnostics or other
+    # free-form fields. Build the private view from status and identity only.
+    safe_run = {key: run[key] for key in (
+        "id", "run_type", "request_type", "status", "agent_name", "session_id", "definition_id", "task_id",
+        "source_session_id", "parent_run_id", "callback_session_id", "callback_status", "callback_run_id",
+        "created_at", "started_at", "last_activity_at", "completed_at", "exit_code", "cancel_requested",
+        "cancel_requested_at", "wait_state", "handoff_reason", "wait_elapsed_seconds",
+    ) if key in run}
+    # A status alone is truthful for an active Run or an unresolved terminal
+    # Turn. Only say the Turn replied to the user if we saw their accepted input.
+    if privacy is TurnResultPrivacy.PERSON_INPUT and status in TERMINAL_RUN_STATUSES:
+        safe_run["error" if brief else "result_text"] = private_turn_result_message(status)
+    payload = _run_payload(safe_run, brief=brief)
+    if privacy is TurnResultPrivacy.UNKNOWN:
+        payload["result_withheld"] = True
+    return payload
+
+
+def _filter_cli_run_output_ledger(
+    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, require_settled: bool, wait_for_inputs: bool,
+) -> dict:
+    """Carried Runs can keep interim outputs from a different Turn."""
+    from core.scheduled_tasks import TurnResultPrivacy, classify_turn_result
+
+    payload = run.get("result_payload")
+    outputs = payload.get("outputs") if isinstance(payload, dict) else None
+    if not isinstance(outputs, list):
+        return run
+    private_by_turn: dict[str, bool] = {}
+    shareable = []
+    for entry in outputs:
+        provenance = entry.get("provenance") if isinstance(entry, dict) else None
+        turn_id = str(provenance.get("turn_id") or "").strip() if isinstance(provenance, dict) else ""
+        if turn_id and turn_id not in private_by_turn:
+            # Resolve the exact Turn recorded on this output, not a carried
+            # Run's current Delivery or terminal metadata.
+            output_run = {
+                "session_id": run.get("session_id"), "status": run.get("status"),
+                "completed_at": run.get("completed_at"), "metadata": {"turn_id": turn_id},
+            }
+            private_by_turn[turn_id] = classify_turn_result(
+                store, output_run, require_settled=require_settled, wait_for_inputs=wait_for_inputs,
+            ) is not TurnResultPrivacy.SHAREABLE
+        if not private_by_turn.get(turn_id):
+            shareable.append(entry)
+    return {**run, "result_payload": {**payload, "outputs": shareable}}
+
+
 def _run_other_outputs(run: Mapping[str, object]) -> list[str]:
     """Reply text the Run delivered that ``result_text`` does not already hold.
 
@@ -8155,13 +8221,25 @@ async def _wait_for_run_result(
     store: TaskExecutionStore, run_id: str, *, wait_timeout: Optional[float],
     on_terminal_read: Callable[[], None] | None = None,
 ) -> dict:
+    from core.scheduled_tasks import TurnInputsPending
     from storage.background import normalize_run_status
 
     started = time.monotonic()
     max_wait = wait_timeout if wait_timeout is not None else 1800.0
     while True:
         run = await asyncio.to_thread(store.get_run, run_id)
+        elapsed = time.monotonic() - started
         if run and normalize_run_status(run.get("status")) in {"succeeded", "failed", "canceled"}:
+            try:
+                # A terminal Run can precede its Turn and an outstanding native
+                # steer receipt. If the CLI's budget expires first, return only
+                # the safe outcome, never a detached copy of terminal output.
+                payload = await asyncio.to_thread(
+                    _cli_run_result_payload, store, run, require_settled=True, wait_for_inputs=elapsed < max_wait,
+                )
+            except TurnInputsPending:
+                await asyncio.sleep(min(0.25, max(0, max_wait - (time.monotonic() - started))))
+                continue
             if on_terminal_read is not None:
                 on_terminal_read()
             try:
@@ -8170,15 +8248,14 @@ async def _wait_for_run_result(
                 # An optional safety-net receipt must never replace the result
                 # the caller waited for. An unacknowledged pair can notify later.
                 logger.warning("Failed to acknowledge sync return for Run %s", run_id, exc_info=True)
-            return _run_payload(run)
-        elapsed = time.monotonic() - started
+            return payload
         if elapsed >= max_wait:
-            run = run or {"id": run_id}
+            run = dict(run or {"id": run_id})
             run["wait_state"] = "detached"
             run["handoff_reason"] = "wait_limit_reached"
             run["wait_elapsed_seconds"] = round(elapsed, 3)
-            return _run_payload(run)
-        await asyncio.sleep(0.25)
+            return _cli_run_result_payload(store, run)
+        await asyncio.sleep(min(0.25, max(0, max_wait - elapsed)))
 
 
 def _model_request_store():
@@ -8337,7 +8414,7 @@ def _runs_list_payload(
     return _cli_payload(
         "agent_runs",
         **scope.payload(),
-        runs=[_run_payload(run, brief=True) for run in result.items],
+        runs=[_cli_run_result_payload(store, run, brief=True) for run in result.items],
         **_paginated_fields(result, command=command),
     )
 
@@ -8361,14 +8438,15 @@ def cmd_runs_show(args):
     except Exception as exc:
         _print_task_error(exc, help_command="vibe runs show --help")
         return 1
-    run = _task_request_store(read_only=True).get_run(run_id)
+    store = _task_request_store(read_only=True)
+    run = store.get_run(run_id)
     if run is None:
         _print_task_error(TaskCliError(f"run '{run_id}' not found", code="run_not_found", details={"run_id": run_id}))
         return 1
     if getattr(args, "brief", False):
-        _print_cli_payload("agent_run", run=_run_payload(run, brief=True))
+        _print_cli_payload("agent_run", run=_cli_run_result_payload(store, run, brief=True))
         return 0
-    run_payload = _run_payload(run)
+    run_payload = _cli_run_result_payload(store, run)
     session_runtime = _live_session_runtime_for_run(run_payload)
     if session_runtime is not None:
         run_payload["session_runtime"] = session_runtime
@@ -8692,7 +8770,7 @@ def _runs_cancel(args, invocation: _ServiceInvocation):
             cancel_requested=True,
             cancel_code=cancel_result["code"],
             cancel_result=cancel_result,
-            run=_run_payload(run or {"id": run_id}),
+            run=_cli_run_result_payload(store, run or {"id": run_id}),
         )
 
     existing = store.get_run(run_id)

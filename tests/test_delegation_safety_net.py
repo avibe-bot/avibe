@@ -213,9 +213,9 @@ def test_no_reply_does_not_open_or_rearm_and_answers_reverse_pair(harness, state
         assert h.lane.scan(limit=10, occupied=frozenset(), cursor=None)[0] == []
 
 
-def _person_input(conn, *, platform):
+def _person_input(conn, *, platform, delivery_id="person"):
     return deliveries.insert_delivery(
-        conn, delivery_id="person", session_id="sesB", priority="p1", state="queued",
+        conn, delivery_id=delivery_id, session_id="sesB", priority="p1", state="queued",
         dispatch_text="A typed user message", snapshot=deliveries.message_snapshot(
             scope_id=None, session_id="sesB", platform=platform,
             author="user", source="user", text="A typed user message",
@@ -542,7 +542,7 @@ def test_other_session_callback_only_quotes_harness_only_turns(harness, mixed, s
     asyncio.run(h.service._drain_callbacks())
     rows = [h.requests.get_run(run.id) for run in runs]
     assert [row["status"] for row in rows] == [status] * count
-    # The owner and synchronous clients still read the durable result as before.
+    # The owner still reads the durable result as before.
     assert [row["result_text"] for row in rows] == [reply] * count
     assert {row["callback_status"] for row in rows} == {"sent"}
     callbacks = [run for run in h.requests.list_runs() if run["source_kind"] == "callback"]
@@ -813,8 +813,11 @@ def test_unprompted_message_opens_but_chain_answers_never_reverse(harness):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["succeeded", "failed", "canceled", "detached", "ack-failed"])
-async def test_sync_wait_is_pending_then_terminal_read_durably_answers_pair(harness, monkeypatch, status):
+@pytest.mark.parametrize("mixed,status", [
+    (False, "succeeded"), (False, "detached"), (False, "ack-failed"), (False, "failed"), (False, "canceled"),
+    (True, "succeeded"), (True, "failed"), (True, "canceled"),
+])
+async def test_sync_wait_is_pending_then_terminal_read_durably_answers_pair(harness, monkeypatch, mixed, status):
     from core.control_requests import new_request
     from core.handlers.cli_requests import _agent_run, _agent_run_arguments
     from vibe import cli
@@ -829,11 +832,17 @@ async def test_sync_wait_is_pending_then_terminal_read_durably_answers_pair(harn
         assert run_id in h.service.sync_waiting_run_ids
         run = _send(h, callback_session_id="sesA", callback_active=False,
                     metadata={"callback_mode": "failure"}, run_id=run_id)
-        _accept(h, run, finish=status != "detached")
+        turn = _accept(h, run, finish=False)
+        if mixed:
+            with h.engine.begin() as conn:
+                _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
         if status != "detached":
+            _finish(h, turn, [run])
             with h.engine.begin() as conn:
                 conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
                     status="succeeded" if status == "ack-failed" else status, result_text="B's finished answer",
+                    result_payload_json=json.dumps({"outputs": [{"text": "Another output"}]}),
+                    error="Provider error", stdout="Provider stdout", stderr="Provider stderr",
                 ))
         assert not h.lane._notify(_pair(h))  # includes the terminal-before-poll race
         seen.append(run)
@@ -855,11 +864,246 @@ async def test_sync_wait_is_pending_then_terminal_read_durably_answers_pair(harn
         assert "B's finished answer" in str(response)
         assert _pair(h)["state"] == "open"
     else:
+        payload = response["payload"]["run"]
+        saved = h.requests.get_run(seen[0].id)
+        assert saved["result_text"] == "B's finished answer"
+        if mixed:
+            assert payload["result_text"] == _private_return(status)
+            assert not {"error", "stdout", "stderr", "other_outputs", "result_payload"} & payload.keys()
+        else:
+            assert payload["result_text"] == saved["result_text"]
+            assert payload["other_outputs"] == ["Another output"]
+            assert payload["error"] == "Provider error"
         assert _pair(h)["state"] == "answered"
         assert not DelegationSafetyNet(h.service)._notify(_pair(h))
     assert not _notices(h)
     if status == "ack-failed":
         assert h.lane._notify(_pair(h))
+
+
+def _private_return(status):
+    outcome = {"succeeded": "ended", "failed": "failed", "canceled": "was canceled"}[status]
+    return f"The run {outcome}. The Turn that took your message replied to the user; nothing was written back to you."
+
+
+@pytest.mark.parametrize("status", ["failed", "canceled"])
+def test_sync_wait_keeps_original_reason_when_run_never_reached_a_turn(harness, status):
+    from vibe import cli
+
+    h = harness
+    run = _send(h)
+    with h.engine.begin() as conn:
+        delivery = deliveries.insert_delivery(
+            conn, delivery_id="queued-sync", session_id="sesB", priority="p3", state="queued",
+            dispatch_text=run.prompt, snapshot=deliveries.message_snapshot(
+                scope_id=None, session_id="sesB", platform="avibe", author="harness", source="harness",
+                message_type="harness", text=run.prompt,
+            ),
+        )
+        conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(delivery_id=delivery["id"]))
+    reason = "This run stayed queued too long and was never started."
+    h.requests.sqlite_backend.record_run_message(run.id, text="", error=reason, terminal_status=status)
+    payload = asyncio.run(cli._wait_for_run_result(h.requests, run.id, wait_timeout=0))
+    assert payload["status"] == status
+    assert payload["error"] == reason
+
+
+@pytest.mark.parametrize("resolution", ["person", "harness", "deadline", "cli-timeout", "known-at-timeout"])
+def test_sync_wait_never_returns_text_before_steer_resolution(harness, callback_clock, monkeypatch, resolution):
+    from vibe import cli
+
+    h = harness
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        if resolution == "known-at-timeout":
+            _steer_turn(conn, turn, [_person_input(conn, platform="slack", delivery_id="known-person")])
+        steer = (
+            deliveries.insert_delivery(
+                conn, delivery_id="late-harness", session_id="sesB", priority="p1", state="queued",
+                dispatch_text="Harness input", snapshot=deliveries.message_snapshot(
+                    scope_id=None, session_id="sesB", platform="avibe", author="harness", source="harness",
+                    message_type="harness", text="Harness input",
+                ),
+            ) if resolution == "harness" else _person_input(conn, platform="avibe")
+        )
+        assert deliveries.open_steer_attempt(
+            conn, steer["id"], expected_version=steer["version"], turn_id=turn,
+            attempt_id="late-sync", expected_native_turn_id=turn,
+        )
+    _finish(h, turn, [run])
+    reply = "Only share after the steer is resolved"
+    h.requests.sqlite_backend.record_run_message(run.id, text=reply, updated_at=NOW)
+    callback_clock.now += timedelta(seconds=59)
+    sleeps = []
+
+    async def settle(_delay):
+        assert not sleeps
+        sleeps.append(True)
+        assert _pair(h)["state"] == "open"
+        if resolution == "deadline":
+            callback_clock.now += timedelta(seconds=1)
+        else:
+            with h.engine.begin() as conn:
+                assert deliveries.materialize_steer_acceptance(
+                    conn, leader_delivery_id=steer["id"], expected_attempt_id="late-sync",
+                    turn_id=turn, evidence={"kind": "accepted"},
+                )
+
+    monkeypatch.setattr(cli.asyncio, "sleep", settle)
+    short_wait = resolution in {"cli-timeout", "known-at-timeout"}
+    result = asyncio.run(cli._wait_for_run_result(h.requests, run.id, wait_timeout=0 if short_wait else 10))
+    assert bool(sleeps) is not short_wait
+    assert result["status"] == "succeeded"
+    if resolution in {"deadline", "cli-timeout"}:
+        assert result["result_withheld"] is True
+        assert "result_text" not in result and "other_outputs" not in result
+    else:
+        assert result["result_text"] == (reply if resolution == "harness" else _private_return("succeeded"))
+    assert "wait_state" not in result
+    assert _pair(h)["state"] == "answered"
+
+
+@pytest.mark.parametrize("run_type", ["agent_run", "scheduled", "task_run", "watch", "task_escalation"])
+@pytest.mark.parametrize("surface", ["show-session", "show-terminal", "show-brief", "list", "cancel"])
+def test_cli_run_reads_do_not_expose_mixed_turn_output(harness, monkeypatch, capsys, surface, run_type):
+    from vibe import cli
+
+    h = harness
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+    _finish(h, turn, [run])
+    secret = "test-only private reply"
+    h.requests.sqlite_backend.record_run_message(run.id, text=secret, error=secret, terminal_status="failed")
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(run_type=run_type))
+    monkeypatch.setattr(cli, "_task_request_store", lambda **_: h.requests)
+    if surface == "show-terminal":
+        monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    else:
+        monkeypatch.setenv("AVIBE_SESSION_ID", "sesA")
+    if surface == "list":
+        payload = cli._runs_list_payload(cli.build_parser().parse_args(["runs", "list", "--global"]))["runs"][0]
+    elif surface == "cancel":
+        payload = cli._runs_cancel(SimpleNamespace(run_id=run.id), SimpleNamespace(
+            stores=SimpleNamespace(request_store=h.requests), caller_env={"AVIBE_SESSION_ID": "sesA"},
+        ))["run"]
+    else:
+        argv = ["runs", "show", run.id] + (["--brief"] if surface == "show-brief" else [])
+        assert cli.cmd_runs_show(cli.build_parser().parse_args(argv)) == 0
+        payload = json.loads(capsys.readouterr().out)["run"]
+    assert secret not in json.dumps(payload)
+    assert _private_return("failed") in payload.values()
+    assert h.requests.get_run(run.id)["result_text"] == secret
+
+
+def test_fast_runs_list_uses_the_read_only_sqlite_fallback_for_turn_results(harness, tmp_path):
+    from core.handlers.cli_requests import FAST_CLI_VERSION, WarmCliStores, handle_fast_cli_dispatch
+    from storage.background import SQLiteBackgroundTaskStore
+
+    h = harness
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+    _finish(h, turn, [run])
+    h.requests.sqlite_backend.record_run_message(
+        run.id, text="Example mixed reply", error="Example mixed error", terminal_status="failed",
+    )
+    # A controller without the matching wrapper opens the real read-only
+    # SQLite fallback. Use the actual dispatcher, not a mock of its store.
+    controller = SimpleNamespace()
+    stores = controller.cli_control_stores = WarmCliStores(controller)
+    try:
+        assert isinstance(stores.runs_reader, SQLiteBackgroundTaskStore)
+        code, response = asyncio.run(handle_fast_cli_dispatch(controller, {
+            "version": FAST_CLI_VERSION, "argv": ["runs", "list", "--global"],
+            "caller_env": {"AVIBE_SESSION_ID": "sesA"}, "avibe_home": str(tmp_path),
+        }))
+    finally:
+        stores.close()
+    assert code == 200 and response["exit_code"] == 0, response
+    [item] = json.loads(response["stdout"])["runs"]
+    assert item["id"] == run.id
+    assert item["error"] == _private_return("failed")
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["harness-only", "mixed"])
+@pytest.mark.parametrize("surface", ["detached-sync", "show-running", "show-terminal-unsettled", "show-carried"])
+def test_cli_active_and_carried_output_uses_accepted_inputs(harness, monkeypatch, capsys, surface, mixed):
+    from vibe import cli
+
+    h = harness
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    if mixed:
+        with h.engine.begin() as conn:
+            _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+    earlier = "Earlier Turn output"
+    h.requests.sqlite_backend.record_run_output(
+        run.id, output_id="mid-turn", text=earlier, provenance={"turn_id": turn},
+    )
+    if surface == "show-terminal-unsettled":
+        h.requests.sqlite_backend.record_run_message(run.id, text="Terminal result", terminal_status="canceled")
+    if surface == "show-carried":
+        _finish(h, turn, [run])
+        successor = _accept(h, run, suffix="-carry")
+        h.requests.sqlite_backend.record_run_message(run.id, text="Harness-only successor reply")
+        with h.engine.begin() as conn:
+            conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(
+                metadata_json=json.dumps({"turn_id": successor}),
+            ))
+    monkeypatch.setattr(cli, "_task_request_store", lambda **_: h.requests)
+    monkeypatch.setattr(cli, "_live_session_runtime_for_run", lambda _: None)
+    if surface == "detached-sync":
+        payload = asyncio.run(cli._wait_for_run_result(h.requests, run.id, wait_timeout=0))
+        assert payload["wait_state"] == "detached"
+    else:
+        assert cli.cmd_runs_show(SimpleNamespace(run_id=run.id)) == 0
+        payload = json.loads(capsys.readouterr().out)["run"]
+    assert (earlier in json.dumps(payload)) is not mixed
+    assert h.requests.get_run(run.id)["result_payload"]["outputs"][0]["text"] == earlier
+    if surface == "show-carried":
+        assert payload["result_text"] == "Harness-only successor reply"
+    elif surface == "show-terminal-unsettled":
+        assert payload["result_text"] == (_private_return("canceled") if mixed else "Terminal result")
+    else:
+        assert "result_text" not in payload
+
+
+def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, monkeypatch, capsys):
+    from vibe import cli
+
+    h = harness
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        steer = _person_input(conn, platform="avibe")
+        assert deliveries.open_steer_attempt(
+            conn, steer["id"], expected_version=steer["version"], turn_id=turn,
+            attempt_id="show-pending-steer", expected_native_turn_id=turn,
+        )
+    _finish(h, turn, [run])
+    reply = "Reply recorded while the native receipt is pending"
+    h.requests.sqlite_backend.record_run_message(run.id, text=reply)
+    monkeypatch.setattr(cli, "_task_request_store", lambda **_: h.requests)
+    assert cli.cmd_runs_show(SimpleNamespace(run_id=run.id)) == 0
+    payload = json.loads(capsys.readouterr().out)["run"]
+    assert payload["status"] == "succeeded"
+    assert "result_text" not in payload and "other_outputs" not in payload
+    assert payload["result_withheld"] is True
+    assert h.requests.get_run(run.id)["result_text"] == reply
+
+    with h.engine.begin() as conn:
+        assert deliveries.materialize_steer_acceptance(
+            conn, leader_delivery_id=steer["id"], expected_attempt_id="show-pending-steer",
+            turn_id=turn, evidence={"kind": "accepted"},
+        )
+    assert cli.cmd_runs_show(SimpleNamespace(run_id=run.id)) == 0
+    payload = json.loads(capsys.readouterr().out)["run"]
+    assert payload["result_text"] == _private_return("succeeded")
 
 
 @pytest.mark.parametrize("accepted", [False, True])
