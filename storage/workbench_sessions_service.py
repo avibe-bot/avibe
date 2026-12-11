@@ -55,6 +55,7 @@ from storage.agent_session_rows import (
     reserve_write_lock,
     snapshot_scope_workdir,
 )
+from storage.bot_session_paths import BotSessionHome, BotSessionLocation, under_former_home
 from storage.db import escape_sql_like
 from storage.session_reclaim import (
     RECLAIM_DELETE,
@@ -901,40 +902,35 @@ def bot_session_workdir(handle: str) -> str:
     return str(paths.get_bot_dir(handle))
 
 
-def _legacy_main_session_workdir() -> str:
-    return str(paths.get_vibe_remote_dir().joinpath(*LEGACY_MAIN_SESSION_WORKDIR_PARTS))
-
-
 def _session_kind(session_id: str) -> str:
     return MAIN_SESSION_METADATA_VALUE if session_id == MAIN_SESSION_ID else BOT_SESSION_METADATA_VALUE
 
 
 def _bot_session_repairs(
-    conn: Connection,
     row: Mapping[str, Any],
     *,
     session_id: str,
     agent: Mapping[str, Any],
     workdir: str,
+    location: BotSessionLocation | None,
+    legacy_builtin: bool,
 ) -> dict[str, Any]:
     """The in-place rewrites a Bot's existing Session row needs, or ``MainSessionInvariantError``.
 
-    Two rewrites keep data where it is: the released ``ses_main`` shape (the built-in Vibey Agent in the old
-    ``~/.avibe/main/owner`` workdir) moves to the main Bot's Agent and directory, and a Bot set again after its Agent
-    was renamed follows the Agent's current name. Any other difference is corruption, refused as before.
+    A released main Session follows its dedicated Bot Agent, a renamed Agent keeps its Session, and a Bot's own
+    directory follows a relocated home. The other identity and placement checks must still all pass before a write.
     """
     if row.get("status") == "archived":
         raise MainSessionArchivedError()
     repairs: dict[str, Any] = {}
     agent_id, agent_name = row.get("agent_id"), row.get("agent_name")
     row_workdir = row.get("workdir")
-    if session_id == MAIN_SESSION_ID and agent_id != agent["id"] and row_workdir == _legacy_main_session_workdir():
-        legacy_agent = conn.execute(select(agents).where(agents.c.id == agent_id).limit(1)).mappings().first()
-        from core.vibe_agents import VibeAgentStore, is_builtin_default_agent
-
-        if legacy_agent is not None and legacy_agent["backend"] == "vibey" and is_builtin_default_agent(
-            VibeAgentStore._from_row(legacy_agent)
-        ):
+    if location is not None and location.workdir == workdir and isinstance(row_workdir, str):
+        if agent_id == agent["id"] and under_former_home(row_workdir, ("bots", location.handle), location.homes):
+            repairs["workdir"] = row_workdir = workdir
+        elif (session_id == MAIN_SESSION_ID and agent_id != agent["id"] and legacy_builtin
+              and (row_workdir == location.legacy_main
+                   or under_former_home(row_workdir, LEGACY_MAIN_SESSION_WORKDIR_PARTS, location.homes))):
             repairs.update(agent_id=agent["id"], agent_name=agent["name"], workdir=workdir)
             agent_id, agent_name, row_workdir = agent["id"], agent["name"], workdir
     if agent_id == agent["id"] and agent_name != agent["name"]:
@@ -962,6 +958,18 @@ def _bot_session_repairs(
     return repairs
 
 
+def _apply_bot_session_repairs(conn: Connection, session_id: str, repairs: dict[str, Any]) -> None:
+    """Apply validated changes while the calling transaction still holds its writer reservation."""
+    conn.execute(
+        update(agent_sessions).where(agent_sessions.c.id == session_id).values(
+            agent_id=repairs.get("agent_id", agent_sessions.c.agent_id),
+            agent_name=repairs.get("agent_name", agent_sessions.c.agent_name),
+            workdir=repairs.get("workdir", agent_sessions.c.workdir),
+            updated_at=_utc_now_iso(),
+        )
+    )
+
+
 def ensure_bot_session(
     conn: Connection,
     *,
@@ -980,23 +988,30 @@ def ensure_bot_session(
     context = require_instance_role(authorization_context, "owner")
     if desktop_mini_owner_key(context) is None:
         raise ProjectAccessDeniedError
+    from core.bots import bot_handle_for_session_id, is_valid_handle
+    from core.vibe_agents import VibeAgentStore, is_builtin_default_agent
+
+    location = None
     for attempt in range(2):
         row = conn.execute(select(agent_sessions).where(agent_sessions.c.id == session_id)).mappings().first()
         if row is not None:
-            repairs = _bot_session_repairs(conn, row, session_id=session_id, agent=agent, workdir=workdir)
+            legacy_builtin = False
+            if row["workdir"] != workdir:
+                handle = bot_handle_for_session_id(session_id)
+                if location is None and is_valid_handle(handle):
+                    location = BotSessionHome.capture().location(handle)
+                if session_id == MAIN_SESSION_ID and row["agent_id"] != agent["id"]:
+                    legacy = conn.execute(select(agents).where(agents.c.id == row["agent_id"])).mappings().first()
+                    legacy_builtin = bool(legacy and legacy["backend"] == "vibey"
+                                          and is_builtin_default_agent(VibeAgentStore._from_row(legacy)))
+            repairs = _bot_session_repairs(row, session_id=session_id, agent=agent, workdir=workdir,
+                                           location=location, legacy_builtin=legacy_builtin)
             if repairs:
-                # Identity and placement only: the Session keeps its model, effort, and route settings.
-                reserve_write_lock(conn)
-                conn.execute(
-                    update(agent_sessions)
-                    .where(agent_sessions.c.id == session_id)
-                    .values(
-                        agent_id=agent["id"],
-                        agent_name=agent["name"],
-                        workdir=workdir,
-                        updated_at=_utc_now_iso(),
-                    )
-                )
+                if not attempt:
+                    # Re-read and validate under the lock; never repair a newer identity from a stale snapshot.
+                    reserve_write_lock(conn)
+                    continue
+                _apply_bot_session_repairs(conn, session_id, repairs)
             return get_session(conn, session_id, authorization_context=context)
         if attempt:
             break
