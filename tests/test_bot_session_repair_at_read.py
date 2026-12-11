@@ -1,4 +1,5 @@
 """Owner-authorized read repair, and the storage doors which must never retire a reserved Bot."""
+from contextlib import closing
 import json
 
 import pytest
@@ -137,34 +138,119 @@ def test_winner_between_check_and_reservation_is_the_authority(bots, winner, mon
     assert wins == [winner] and row(bots, sid) == before
 
 
-@pytest.mark.parametrize("door", ["scope", "failed_reservation"])
-def test_teardown_refuses_reserved_bot_but_retains_ordinary_history(bots, door):
+@pytest.mark.parametrize("sweep", ["mixed_batch", "startup_migration", "new_backend", "new_base"])
+def test_scope_sweeps_skip_only_the_reserved_bot(bots, caplog, sweep):
+    from config.v2_sessions import SessionsStore
+    from storage import message_deliveries
+    from storage.models import agent_runs, run_definitions
+
+    bot = bots.create_bot(display_name="Writer")
+    sid, key = bot.session_id, "slack::channel::C123"
+    with closing(SQLiteSessionsService(paths.get_sqlite_state_path())) as service:
+        kept, empty = [service.reserve_agent_session(scope_key=key, agent_backend="codex", session_anchor=f"thread:{n}")
+                       for n in (1, 2)]
+        mid = message(bots, kept, "before clear")
+        bot_mid = message(bots, sid, "Bot history")
+        change(bots, sid, scope_id=row(bots, kept)["scope_id"], agent_variant="codex", session_anchor="thread:bot")
+        before = row(bots, sid)
+        note = bot.directory / "notes.txt"
+        note.write_text("keep")
+        with bots.engine.begin() as conn:
+            stamp = before["created_at"]
+            conn.execute(run_definitions.insert().values(id="keep", definition_type="task", session_id=sid, enabled=1,
+                                                        metadata_json="{}", created_at=stamp, updated_at=stamp))
+            conn.execute(agent_runs.insert().values(id="keep", session_id=sid, run_type="task", status="queued",
+                                                   metadata_json="{}", created_at=stamp, updated_at=stamp))
+            message_deliveries.insert_delivery(conn, delivery_id="keep", session_id=sid, priority="p1", state="queued",
+                                               snapshot={}, dispatch_text="still queued")
+            owned = [conn.execute(select(t).where(t.c.id == "keep")).one() for t in (run_definitions, agent_runs)]
+            delivery = message_deliveries.get_delivery(conn, "keep")
+        if sweep == "mixed_batch":
+            assert service.delete_agent_sessions(scope_key=key) == 2
+        else:
+            with closing(SessionsStore()) as mappings:
+                if sweep == "startup_migration":
+                    # An empty legacy mapping left in the loaded state names this scope for cleanup.
+                    mappings.state.session_mappings = {key: {}}
+                    mappings.migrate_session_mappings("slack")
+                    assert key not in mappings.state.session_mappings
+                elif sweep == "new_backend":
+                    assert mappings.clear_agent_sessions(key, "codex") == 2
+                else:
+                    assert mappings.clear_session_base(key, "thread") == 2
+        _assert_one_skip_warning(caplog, sid)
+        assert row(bots, sid) == before and note.read_text() == "keep"
+        assert service.get_agent_session_by_id(empty) is None
+        archived = row(bots, kept)
+        assert (archived["status"], archived["session_anchor"]) == ("archived", f"thread:1:superseded:{kept}")
+        with bots.engine.connect() as conn:
+            assert [conn.execute(select(t).where(t.c.id == "keep")).one() for t in (run_definitions, agent_runs)] == owned
+            assert message_deliveries.get_delivery(conn, "keep") == delivery
+            assert set(conn.execute(select(messages.c.id, messages.c.content_text).where(messages.c.id.in_([mid, bot_mid])))) == {
+                (mid, "before clear"), (bot_mid, "Bot history")}
+        caplog.clear()
+        assert service.delete_agent_sessions(scope_key=key, session_anchor_prefix="thread:bot") == 0
+        _assert_one_skip_warning(caplog, sid)
+
+
+def _assert_one_skip_warning(caplog, sid):
+    records = [r for r in caplog.records if r.name == "storage.sessions_service" and r.levelname == "WARNING"]
+    assert len(records) == 1 and sid in records[0].message and records[0].exc_info is None
+
+
+@pytest.mark.parametrize("action", ["classify", "release"])
+def test_failed_reservation_cleanup_never_claims_the_bots_workspace(bots, caplog, action):
+    from storage.sessions_service import RESERVATION_ADOPTED, RESERVATION_RESERVED
+
     bot = bots.create_bot(display_name="Writer")
     sid = bot.session_id
-    service = SQLiteSessionsService(paths.get_sqlite_state_path())
-    try:
-        key = "slack::channel::C123"
-        ordinary = service.reserve_agent_session(scope_key=key, agent_backend="vibey", session_anchor="thread")
-        before = row(bots, ordinary)
-        for target in (sid, ordinary):
-            message(bots, target, "history")
-        if door == "scope":
-            change(bots, sid, scope_id=before["scope_id"])
-        damaged = row(bots, sid)
-        with pytest.raises(sessions.ReservedSessionError) as exc:
-            if door == "scope":
-                service.delete_agent_sessions(scope_key=key)
-            else:
-                service.release_reserved_agent_session(sid, reason="failed reservation")
-        assert exc.value.code == "reserved_session" and row(bots, sid) == damaged
-        assert row(bots, ordinary)["status"] == "active"
-        if door == "scope":
-            assert service.delete_agent_sessions(scope_key=key, session_anchor_prefix="thread") == 1
+    workspace = paths.get_show_page_dir(sid)
+    workspace.mkdir(parents=True, exist_ok=True)  # Empty and otherwise eligible for removal.
+    change(bots, sid, workdir=str(workspace))
+    before = row(bots, sid)
+    assert not before["native_session_id"]
+    with closing(SQLiteSessionsService(paths.get_sqlite_state_path())) as service:
+        if action == "classify":
+            assert service.classify_reserved_agent_session(sid) == RESERVATION_ADOPTED
         else:
-            assert service.release_reserved_agent_session(ordinary, reason="failed reservation")
-        assert row(bots, ordinary)["status"] == "archived"
+            assert service.release_reserved_agent_session(sid, reason="failed reservation") is False
+            _assert_one_skip_warning(caplog, sid)
+        assert row(bots, sid) == before and workspace.is_dir()
+        # Role removal still reserves the id. Deleting its Agent releases that reservation.
+        bots.remove_bot(bot.handle)
+        assert service.classify_reserved_agent_session(sid) == RESERVATION_ADOPTED
+        bots.store.archive(bot.agent.name)
+        assert service.classify_reserved_agent_session(sid) == RESERVATION_RESERVED
+        mid = message(bots, sid, "retained history")
+        assert service.release_reserved_agent_session(sid, reason="cleanup after Agent deletion")
+        assert row(bots, sid)["status"] == "archived" and not workspace.exists()
         with bots.engine.connect() as conn:
-            assert set(conn.execute(select(messages.c.session_id, messages.c.content_text)
-                                    .where(messages.c.session_id.in_([sid, ordinary])))) == {(sid, "history"), (ordinary, "history")}
-    finally:
-        service.close()
+            assert conn.scalar(select(messages.c.session_id).where(messages.c.id == mid)) == sid
+        ordinary = service.reserve_standalone_agent_session(agent_backend="vibey", session_anchor="ordinary")
+        assert service.classify_reserved_agent_session(ordinary) == RESERVATION_RESERVED
+        assert service.release_reserved_agent_session(ordinary, reason="failed reservation")
+        assert service.get_agent_session_by_id(ordinary) is None
+
+
+def test_orphan_sweep_drops_recorded_bot_without_retrying_its_stamp(bots, tmp_path, monkeypatch):
+    from core.scheduled_tasks import ScheduledTaskStore
+    from storage.sessions_service import RESERVED_BY_DEFINITION_METADATA_KEY
+    from tests.test_scheduled_tasks import _binding_service
+
+    bot = bots.ensure_main_bot()
+    store = ScheduledTaskStore()
+    task = store.add_task(session_key="", session_policy="create_once", prompt="test", schedule_type="cron",
+                          cron="0 * * * *", timezone_name="UTC", deliver_key="slack::channel::C123")
+    sid = bot.session_id
+    change(bots, sid, metadata_json=json.dumps({"kind": "main", RESERVED_BY_DEFINITION_METADATA_KEY: task.id}))
+    before = row(bots, sid)
+    assert store.record_orphaned_reservations(task.id, [{"session_id": sid}])
+    service = _binding_service(tmp_path, store, [])
+    monkeypatch.setattr(service, "_release_reserved_session", lambda *a, **k: pytest.fail("attempted release of a Bot"))
+    service._retry_orphaned_reservations(store.get_task(task.id))
+    assert ScheduledTaskStore().list_orphaned_reservations(task.id) == []
+    # A corrupt stamp on the Bot must not rediscover the same id and rewrite
+    # the already-empty definition metadata on every later fire.
+    monkeypatch.setattr(store, "record_orphaned_reservations", lambda *a: pytest.fail("retried a resolved entry"))
+    service._retry_orphaned_reservations(store.get_task(task.id))
+    assert row(bots, sid) == before

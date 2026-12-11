@@ -729,7 +729,8 @@ class SQLiteSessionsService:
         different store), so "reserve, lose the race, give it back" is a real sequence
         and not an error path. Returns ``True`` only when this call removed the row.
 
-        TWO PREDICATES, and they are re-asserted BY the delete (``_delete_agent_session_rows``
+        A Bot's reserved id is already owned, even with no native binding or definition.
+        For other ids, TWO PREDICATES are re-asserted BY the delete (``_delete_agent_session_rows``
         re-runs the id query with the write lock held), so they hold at the instant of the
         delete rather than at the instant they were read:
 
@@ -769,7 +770,8 @@ class SQLiteSessionsService:
             self.engine
         ) as conn:
             reserve_write_lock(conn)
-            _refuse_reserved_bot_teardown(conn, str(session_id))
+            if _skip_reserved_bot_teardown(conn, str(session_id)):
+                return False
             deleted = _delete_agent_session_rows(
                 conn,
                 select(agent_sessions.c.id)
@@ -813,23 +815,22 @@ class SQLiteSessionsService:
 
         * ``RESERVATION_ABSENT`` -- no row. Released by an earlier attempt or deleted
           by its owner; nothing left to retry.
-        * ``RESERVATION_ADOPTED`` -- the row is somebody's live binding: a native
-          session was dispatched into it, or a ``run_definitions`` row points at it.
-          The same two predicates the guarded release re-asserts under the write lock,
-          read here WITHOUT that lock -- this probe exists precisely so an adopted
-          winner is never made to pay the release's ``BEGIN IMMEDIATE`` again on every
-          fire of the loser.
+        * ``RESERVATION_ADOPTED`` -- the id is reserved for a Bot, a native session
+          was dispatched into the row, or a ``run_definitions`` row points at it.
+          The guarded release rechecks ownership under the write lock; this read-only
+          probe keeps a winner out of the loser's release attempts.
         * ``RESERVATION_RESERVED`` -- the row exists, has no native binding and no
           definition references it: still a reservation, still this caller's to
           release.
 
-        ONE statement on purpose: both facts come from the same read snapshot, so the
-        answer is a state the row actually was in, never half of one state and half of
-        another. A read fault propagates -- the caller must keep the entry rather than
-        guess.
+        For an ordinary reservation, read the native binding and definition reference
+        in ONE statement, from the same snapshot. A read fault propagates -- the
+        caller must keep the entry rather than guess.
         """
 
         with self.engine.connect() as conn:
+            if is_reserved_bot_session(conn, session_id):
+                return RESERVATION_ADOPTED
             row = conn.execute(
                 select(
                     agent_sessions.c.native_session_id,
@@ -857,11 +858,9 @@ class SQLiteSessionsService:
         the reservation's own INSERT transaction, so if the reservation committed, the
         handle committed with it, and a later fire recovers the id from the row itself.
 
-        The filters are the classification facts, in the same single statement: only
-        rows that are still empty-native AND unreferenced are returned, so an adopted
-        winner is invisible here by construction. The guarded release re-asserts both
-        under the write lock anyway; this listing only decides who is WORTH a release
-        attempt.
+        Read the native binding and definition reference together. Exclude Bot-owned
+        ids as well: their stamps are not evidence of a disposable reservation.
+        This listing only decides who is worth classifying, never authority to release.
         """
 
         stamped = func.json_extract(
@@ -884,8 +883,10 @@ class SQLiteSessionsService:
                     .exists()
                 )
                 .order_by(agent_sessions.c.id)
-            ).all()
-        return [str(row[0]) for row in rows]
+            ).scalars().all()
+            # A bad stamp must not reintroduce a Bot on every fire after its orphan
+            # entry has been dropped. Ordinary reservation ids need no catalogue I/O.
+            return [str(sid) for sid in rows if not is_reserved_bot_session(conn, sid)]
 
     @staticmethod
     def _remove_reserved_workspace(session_id: str, workdir: Any) -> None:
@@ -2713,11 +2714,11 @@ def _agent_session_name_predicate(agent_name: str) -> Any:
     return agent_sessions.c.agent_variant == requested
 
 
-def _refuse_reserved_bot_teardown(conn: Connection, session_id: str) -> None:
-    if is_reserved_bot_session(conn, session_id):
-        from storage.workbench_sessions_service import ReservedSessionError
-
-        raise ReservedSessionError(session_id)
+def _skip_reserved_bot_teardown(conn: Connection, session_id: str) -> bool:
+    if not is_reserved_bot_session(conn, session_id):
+        return False
+    logger.warning("Skipping teardown of reserved Bot session %s", session_id)
+    return True
 
 
 def _delete_agent_session_rows(
@@ -2740,13 +2741,11 @@ def _delete_agent_session_rows(
     session_ids = [str(row) for row in conn.execute(id_query).scalars().all()]
     if not session_ids:
         return 0
-    # A damaged Bot may match a scoped clear. Decide ownership under the writer
-    # before reclaiming even the first definition in this batch.
-    bot_ids = [sid for sid in session_ids if is_bot_session_id(sid)]
-    if bot_ids:
+    # A damaged Bot may match a scoped clear. Leave it and its dependents alone,
+    # without blocking cleanup of ordinary rows selected by the same sweep.
+    if any(is_bot_session_id(sid) for sid in session_ids):
         reserve_write_lock(conn)
-        for sid in bot_ids:
-            _refuse_reserved_bot_teardown(conn, sid)
+        session_ids = [sid for sid in session_ids if not _skip_reserved_bot_teardown(conn, sid)]
     deleted = 0
     for session_id in session_ids:
         # The id read above reserves nothing -- pysqlite emits no ``BEGIN`` for a bare
