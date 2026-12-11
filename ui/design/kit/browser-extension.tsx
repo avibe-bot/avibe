@@ -27,7 +27,6 @@ import {
   RefreshCw,
   ShieldAlert,
   Sparkles,
-  Trash2,
   TriangleAlert,
   Undo2,
   ArrowRight,
@@ -43,7 +42,6 @@ import { ToggleSwitch } from '@/components/settings/SettingsPrimitives';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
-import { SegmentedRadio } from '@/components/ui/segmented';
 import { cn } from '@/lib/utils';
 
 import {
@@ -1037,63 +1035,43 @@ export function EndReasons() {
 /* Settings › Devices: what the shipped detail cannot say yet          */
 /* ------------------------------------------------------------------ */
 
-/** The browser's detail as Settings › Devices would show it on one instance, drawn as the shipped
- *  DeviceDetail dialog's body (same spacing and type) with the two parts it lacks: the "Browser tabs"
- *  capability with the hand-over in progress and Take back, and Remove scoped to this instance. */
-export function BrowserDeviceDetail({ inUse = true, direct = false }: { inUse?: boolean; direct?: boolean }) {
+/** The two rows the shipped device detail lacks for a browser, drawn inside it through
+ *  `DevicesPageView`'s `proposal.detailFunctions`, with the detail's own row spacing: the "Browser tabs"
+ *  capability with the hand-over in progress and Take back, and the "use without asking" switch
+ *  (the same one as in the popup). */
+export function BrowserDetailFunctions({ inUse = true, direct = false }: { inUse?: boolean; direct?: boolean }) {
   const t = useDraft();
   return (
-    <div className="w-full max-w-md overflow-hidden rounded-xl border border-edge bg-background shadow-elevation-2">
-      <div className="flex items-center gap-3.5 px-6 pb-4 pt-6">
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-muted"><Globe className="size-4.5" /></span>
-        <div className="min-w-0">
-          <div className="truncate text-device-title font-semibold">{BROWSER}</div>
-          <div className="mt-0.5 truncate text-device-body text-muted">{t('Avibe 扩展 1.0.0', 'Avibe extension 1.0.0')}</div>
-        </div>
-      </div>
-      <dl className="grid grid-cols-(--device-detail-columns) gap-x-4 gap-y-1.5 border-t border-border px-6 py-3.5 text-device-body">
-        <dt className="text-muted">{t('连接', 'Connection')}</dt><dd>{t('在线 · 经隧道 110 ms', 'Online · via tunnel 110 ms')}</dd>
-        <dt className="text-muted">{t('登录于', 'Signed in')}</dt><dd>{t('12 月 8 日', 'Dec 8')}</dd>
-      </dl>
-      <div className="border-t border-border">
-        <div className="px-6 pb-1 pt-3.5 text-device-meta font-semibold text-muted">{t('功能', 'Functions')}</div>
-        <div className="px-6 py-2.5">
-          <div className="flex items-center gap-3">
-            <AppWindow className="size-4 shrink-0 text-muted" />
-            <div className="min-w-0 flex-1">
-              <div className="text-device-row font-medium text-foreground">{t('浏览器标签页', 'Browser tabs')}</div>
-              <div className="text-device-meta leading-relaxed text-muted">
-                {inUse
-                  ? t('「整理 11 月报销」· Vibey 正在使用 · 2 个标签页', '“November expenses” · Vibey is using it · 2 tabs')
-                  : t('Agent 请求后，你在 Chrome 里交出标签页才会使用', 'Used only after an Agent asks and you hand over a tab in Chrome')}
-              </div>
+    <>
+      <div className="px-6 py-2.5 max-md:px-5">
+        <div className="flex items-center gap-3">
+          <AppWindow className="size-4 shrink-0 text-muted" />
+          <div className="min-w-0 flex-1">
+            <div className="text-device-row font-medium text-foreground">{t('浏览器标签页', 'Browser tabs')}</div>
+            <div className="text-device-meta leading-relaxed text-muted">
+              {inUse
+                ? t('「整理 11 月报销」· Vibey 正在使用 · 2 个标签页', '“November expenses” · Vibey is using it · 2 tabs')
+                : t('Agent 请求后，你在 Chrome 里交出标签页才会使用', 'Used only after an Agent asks and you hand over a tab in Chrome')}
             </div>
-            {inUse ? <Button size="compact" variant="outline"><Undo2 />{t('收回', 'Take back')}</Button> : <span className="shrink-0 text-device-body text-muted">{t('空闲', 'Idle')}</span>}
           </div>
+          {inUse ? <Button size="compact" variant="outline"><Undo2 />{t('收回', 'Take back')}</Button> : <span className="shrink-0 text-device-body text-muted">{t('空闲', 'Idle')}</span>}
         </div>
-        <div className="px-6 py-2.5">
-          <div className="flex items-center gap-3">
-            <Zap className={cn('size-4 shrink-0', direct ? 'text-gold-ink' : 'text-muted')} />
-            <div className="min-w-0 flex-1">
-              <div className="text-device-row font-medium text-foreground">{t('允许 Agent 免确认使用', 'Let Agents use it without asking')}</div>
-              <div className="text-device-meta leading-relaxed text-muted">
-                {direct
-                  ? t('打开后，Agent 需要时自己新开标签页去做，不用每次等你点；付款、改密码、两步验证会停下等你。', 'When on, an Agent opens its own new tabs when it needs them, without waiting for your click; it stops for payments, password changes, and two-step verification.')
-                  : t('关闭：Agent 只能请你交出已打开的标签页。', 'Off: Agents can only ask you to hand over a tab you have open.')}
-              </div>
+      </div>
+      <div className="px-6 py-2.5 max-md:px-5">
+        <div className="flex items-center gap-3">
+          <Zap className={cn('size-4 shrink-0', direct ? 'text-gold-ink' : 'text-muted')} />
+          <div className="min-w-0 flex-1">
+            <div className="text-device-row font-medium text-foreground">{t('允许 Agent 免确认使用', 'Let Agents use it without asking')}</div>
+            <div className="text-device-meta leading-relaxed text-muted">
+              {direct
+                ? t('打开后，Agent 需要时自己新开标签页去做，不用每次等你点；付款、改密码、两步验证会停下等你。', 'When on, an Agent opens its own new tabs when it needs them, without waiting for your click; it stops for payments, password changes, and two-step verification.')
+                : t('关闭：Agent 只能请你交出已打开的标签页。', 'Off: Agents can only ask you to hand over a tab you have open.')}
             </div>
-            <ToggleSwitch enabled={direct} onClick={() => undefined} label={t('允许 Agent 免确认使用', 'Let Agents use it without asking')} />
           </div>
+          <ToggleSwitch enabled={direct} onClick={() => undefined} label={t('允许 Agent 免确认使用', 'Let Agents use it without asking')} />
         </div>
-        <div className="h-2" />
       </div>
-      <div className="flex flex-col gap-2 border-t border-border px-6 py-4 md:flex-row md:items-center md:justify-between">
-        <p className="text-device-meta leading-relaxed text-muted md:max-w-(--device-detail-note-max-w)">
-          {t(`只断开这个浏览器和 ${MAX.name} 的连接${inUse ? '，正在进行的交出随即收回' : ''}。它和 CoinSummer 等其他实例的连接不受影响；要全部断开，在扩展里退出账号。`, `Disconnects this browser from ${MAX.name} only${inUse ? ' and takes back the hand-over in progress' : ''}. Its links to CoinSummer and other instances stay; to drop them all, sign out in the extension.`)}
-        </p>
-        <Button variant="destructive-soft" size="sm" className="shrink-0"><Trash2 />{t('移除', 'Remove')}</Button>
-      </div>
-    </div>
+    </>
   );
 }
 
@@ -1128,39 +1106,24 @@ export function ToolbarIcon({ dot }: { dot: boolean }) {
   );
 }
 
-/** Settings › Devices › Add a device gains a "Browser" choice beside iPhone, Android and another
- *  computer (owner, 2026-12-11): the second way in, after the chat card. Drawn as the shipped add
- *  dialog's body, with the store link in place of the code. */
-export function AddBrowserPanel() {
+/** The body of the proposed "Browser" option in the shipped 「添加设备」, drawn inside it through
+ *  `DevicesPageView`'s `proposal.addOption` (the second way in; the first is the chat card), laid out
+ *  like the shipped "Another computer" option: a store button, three steps, and one note. */
+export function AddBrowserBody() {
   const t = useDraft();
   return (
-    <div className="w-full max-w-lg overflow-hidden rounded-xl border border-edge bg-background p-6 shadow-elevation-2">
-      <div className="text-base font-semibold">{t('添加设备', 'Add a device')}</div>
-      <SegmentedRadio
-        ariaLabel={t('添加哪种设备', 'Which device')}
-        className="mt-4 w-fit max-w-full"
-        value="browser"
-        onChange={() => undefined}
-        options={[
-          { id: 'iphone', label: 'iPhone' },
-          { id: 'android', label: t('安卓手机', 'Android phone') },
-          { id: 'computer', label: t('另一台电脑', 'Another computer') },
-          { id: 'browser', label: t('浏览器', 'Browser') },
-        ]}
-      />
-      <div className="mt-4 flex flex-col gap-5 md:flex-row md:items-start">
-        <div className="flex shrink-0 flex-col gap-2">
-          <Button variant="secondary" size="sm"><Download />{t('安装 Avibe 扩展', 'Install the Avibe extension')}</Button>
-          <span className="text-center font-mono text-2xs text-muted">{t('Chrome 应用商店', 'Chrome Web Store')}</span>
-        </div>
-        <div className="min-w-0 flex-1">
-          <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-device-row leading-relaxed text-foreground">
-            <li>{t('在要用的电脑上，给 Chrome 安装 Avibe 扩展。', 'On the computer you want to use, add the Avibe extension to Chrome.')}</li>
-            <li>{t(`点扩展图标，用 ${ACCOUNT} 登录。`, `Click its icon and sign in as ${ACCOUNT}.`)}</li>
-            <li>{t(`勾选 ${MAX.name}，点「连接所选」，它会出现在这个列表里。`, `Tick ${MAX.name} and press “Connect selected”; it appears in this list.`)}</li>
-          </ol>
-          <p className="mt-2.5 text-device-meta leading-relaxed text-muted">{t('需要电脑上的 Chrome；手机浏览器装不了扩展。', 'It needs Chrome on a computer; phone browsers cannot add extensions.')}</p>
-        </div>
+    <div className="flex flex-col gap-5 md:flex-row md:items-start">
+      <div className="flex shrink-0 flex-col gap-2">
+        <Button variant="secondary" size="sm"><Download />{t('安装 Avibe 扩展', 'Install the Avibe extension')}</Button>
+        <span className="text-center font-mono text-2xs text-muted">{t('Chrome 应用商店', 'Chrome Web Store')}</span>
+      </div>
+      <div className="min-w-0 flex-1">
+        <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-device-row leading-relaxed text-foreground">
+          <li>{t('在要用的电脑上，给 Chrome 安装 Avibe 扩展。', 'On the computer you want to use, add the Avibe extension to Chrome.')}</li>
+          <li>{t(`点扩展图标，用 ${ACCOUNT} 登录。`, `Click its icon and sign in as ${ACCOUNT}.`)}</li>
+          <li>{t(`勾选 ${MAX.name}，点「连接所选」，它会出现在这个列表里。`, `Tick ${MAX.name} and press “Connect selected”; it appears in this list.`)}</li>
+        </ol>
+        <p className="mt-2.5 text-device-meta leading-relaxed text-muted">{t('需要电脑上的 Chrome；手机浏览器装不了扩展。', 'It needs Chrome on a computer; phone browsers cannot add extensions.')}</p>
       </div>
     </div>
   );
