@@ -4516,6 +4516,27 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_trial_restart_before_fence_can_launch_the_original_claim
+  - id: HFR-501
+    name: a restart during verified release preserves the original episode and the single caller summary
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_verified_release_keeps_the_episode_across_restart
+  - id: HFR-502
+    name: outage summaries preserve source authorization and cannot wake an unauthorized caller
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_remote_outage_summary_rechecks_caller_access
+  - id: HFR-503
+    name: an outage summary parked again follows its latest managed route
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_reparked_summary_uses_latest_route
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor

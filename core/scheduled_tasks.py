@@ -6000,7 +6000,10 @@ class ScheduledTaskService:
                 return
             try:
                 await self._drain_recovered_activity_outputs()
-                await self._drain_outage_action_summaries()
+                try:
+                    await self._drain_outage_action_summaries()
+                except Exception:
+                    logger.exception("Could not drain held outage summaries")
                 self._request_mobile_probe(periodic=True)
                 store_changed = self.store.maybe_reload()
                 request_store_changed = self.request_store.maybe_reload()

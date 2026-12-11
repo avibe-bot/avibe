@@ -76,14 +76,27 @@ permits the input to stay held for a retry. An archived, missing, switched,
 or otherwise unavailable target cannot block an eligible Session's trial.
 
 Across the source outage episode, Avibe accumulates Run references by caller
-and creates at most one waking summary per caller. It waits until qualifying
-recovery (and the active trial's outcome is known) or until no trial or held
-work on that episode remains. Archived or removed source Sessions no longer
-count as eligible held work. If the caller's own route is cooling, the summary
-itself waits as a held input; it can supply that route's half-open trial. It
-never quotes another Session's text or wakes a Session about its own outage.
+and creates at most one waking summary per caller. Verification lets held
+inputs run; it does not create a new episode per released Turn. The summary
+waits until no held inputs or live trials from that episode can still add
+an action Run, even across a restart. Archived or removed source Sessions
+no longer count as eligible held work. If the caller's own route is cooling,
+the summary itself waits as a held input; it can supply that route's half-open
+trial. If the caller switches while it waits, the latest held route controls
+admission. It never quotes another Session's text or wakes a Session about
+its own outage. One existing remote authorization is preserved and checked
+again at delivery. If contributors have conflicting authorization snapshots,
+Avibe does not wake a Turn under broader privileges; their Run records remain.
 Accepted typed chat stays in its conversation with the existing Retry action;
 it is not part of the trial cohort.
+
+Limits: work can remain held while a route cannot recover. After a model
+switch, ordinary retained input may wait for fresh work in that Session.
+Already-issued summaries are not amended by a late contribution; its Run still
+records the failure. The summary's own uncertain native start is at-most-once:
+the original Run records remain available if that start cannot be confirmed.
+The five-second eligibility wake can pace peer releases, and replay-protection
+markers for issued summaries are not currently pruned.
 
 Run failure and carry notices stay recorded but do not start a Turn on a
 route that is cooling or waiting for its first retry. A notice that fails

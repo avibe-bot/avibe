@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iterable, Iterator, Literal, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iterable, Iterator, Literal, Mapping, Optional, TypeVar
 
 from sqlalchemy import and_, exists, literal, or_, select, update
 from sqlalchemy.engine import Connection, Engine
@@ -4971,7 +4971,8 @@ class SessionTurnManager:
         return self._terminalize_durable_turn(
             turn_id, "not_written" if definitive_prewrite else "failed",
             settled_by=SETTLED_BY_NO_TERMINAL_RESULT,
-            evidence_kind="trial_dispatch_prewrite" if definitive_prewrite else "trial_acceptance_unconfirmed",
+            evidence_kind="definitive_prewrite_failure" if definitive_prewrite else "trial_acceptance_unconfirmed",
+            evidence={"reason": SETTLED_BY_NO_TERMINAL_RESULT} if definitive_prewrite else None,
             expected_start_attempt_id=str(turn["start_attempt_id"]),
             replay_unknown_start=not definitive_prewrite,
             resume_successors=False,
@@ -5406,9 +5407,11 @@ class SessionTurnManager:
 
     def _record_outage_action_summary(
         self, conn: Connection, session_id: str, turn_id: str, *, run_ids: Iterable[str], retained: Iterable[str] = (),
+        admitted: Mapping[str, Any] | None = None,
     ) -> None:
         """Accumulate the episode's Run refs transactionally, without waking the caller yet."""
         from storage.background import definition_owner_session_id
+        from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
         wanted = set(run_ids)
         retained_ids = set(retained)
@@ -5416,6 +5419,7 @@ class SessionTurnManager:
             return
         rows = conn.execute(select(agent_runs).where(agent_runs.c.id.in_(wanted | retained_ids))).mappings().all()
         by_caller: dict[str, list[str]] = {}
+        authority_by_run: dict[str, str] = {}
         retained_by_caller: dict[str, list[str]] = {}
         for row in rows:
             run_id = str(row["id"])
@@ -5439,6 +5443,17 @@ class SessionTurnManager:
                 retained_by_caller.setdefault(caller, []).append(run_id)
             if run_id in wanted:
                 by_caller.setdefault(caller, []).append(run_id)
+                # Accepted inputs carry their original immutable authorization;
+                # an unknown start still has its Delivery snapshot. A Run's own
+                # authority is the fallback used by ordinary carry notices.
+                delivery = delivery_store.get_delivery(conn, row["delivery_id"]) if row["delivery_id"] else None
+                carried = ((admitted or {}).get(run_id) or {}).get("authority")
+                snapshot = delivery_store.admitted_authority((delivery or {}).get("snapshot_json"))
+                authority = carried if carried is not None else snapshot
+                supplied = authority is not None or RESOURCE_USER_CONTEXT_METADATA_KEY in metadata
+                if authority is None:
+                    authority = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+                authority_by_run[run_id] = json.dumps(["remote", authority] if supplied else ["local"], sort_keys=True)
         turn = delivery_store.get_turn(conn, turn_id) or {}
         initial = delivery_store.get_delivery(conn, turn.get("initial_delivery_id")) or {}
         claim = delivery_store.outage_trial_claim(initial, turn_id) or {}
@@ -5451,8 +5466,18 @@ class SessionTurnManager:
         episode = str(claim.get("episode") or (
             route_state.get("episode") if not route_state.get("closed") else None
         ) or turn_id)
-        for caller in by_caller.keys() | retained_by_caller.keys():
-            refs = by_caller.get(caller, [])
+        if route is not None and retained_by_caller:
+            delivery_store.record_outage_retained_runs(conn, tuple(route), episode, retained_by_caller)
+        for caller, refs in by_caller.items():
+            # A late contributor cannot wake a caller a second time or fall back
+            # to another notice path. Its original Run still records the outcome.
+            for row in rows:
+                if row["id"] in refs:
+                    metadata = json.loads(row["metadata_json"] or "{}")
+                    metadata["outage_action_summary"] = episode
+                    conn.execute(update(agent_runs).where(agent_runs.c.id == row["id"]).values(
+                        metadata_json=json.dumps(metadata), callback_status="skipped",
+                    ))
             entry_key = f"harness_outage_action:{episode}:{caller}"
             finalized_key = f"harness_outage_action_done:{episode}:{caller}"
             if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == finalized_key)):
@@ -5463,55 +5488,68 @@ class SessionTurnManager:
             }
             entry["run_ids"] = sorted(set(entry["run_ids"]) | set(refs))
             entry["turn_ids"] = sorted(set(entry["turn_ids"]) | {turn_id})
-            entry["retained_run_ids"] = sorted(set(entry.get("retained_run_ids", ())) | set(retained_by_caller.get(caller, ())))
+            entry["authorities"] = sorted(set(entry.get("authorities", ())) | {authority_by_run[ref] for ref in refs})
             values = {"value_json": json.dumps(entry), "updated_at": delivery_store.turn_now_iso()}
             if stored is None:
                 conn.execute(state_meta.insert().values(key=entry_key, **values))
             else:
                 conn.execute(update(state_meta).where(state_meta.c.key == entry_key).values(**values))
-            for row in rows:
-                if row["id"] not in refs:
-                    continue
-                metadata = json.loads(row["metadata_json"] or "{}")
-                metadata["outage_action_summary"] = episode
-                conn.execute(update(agent_runs).where(agent_runs.c.id == row["id"]).values(
-                    metadata_json=json.dumps(metadata), callback_status="skipped",
-                ))
 
     def flush_outage_action_summaries(self) -> bool:
         """Atomically close eligible episode summaries into the normal caller Run outbox."""
         from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
         from storage.background import enqueue_run_in_connection
+        from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
         prefix = "harness_outage_action:"
         predicate = and_(state_meta.c.key >= prefix, state_meta.c.key < "harness_outage_action;")
+        def ready(conn: Connection, entry: dict[str, Any], busy: dict[str, bool]) -> bool:
+            episode = entry["episode"]
+            if episode not in busy:
+                route = tuple(entry["route"]) if entry["route"] else None
+                busy[episode] = delivery_store.outage_episode_has_live_trial(conn, episode) or bool(
+                    route is not None and any(
+                        (delivery_store.current_parked_carry(row) or {}).get("outage_episode", episode) == episode
+                        for row in delivery_store.outage_holds(conn, route)
+                    )
+                )
+            return not busy[episode] and not any(
+                delivery_store.turn_has_unresolved_steer(conn, turn) for turn in entry["turn_ids"]
+            )
+
         with self._sqlite_engine().connect() as reader:
-            if reader.scalar(select(state_meta.c.key).where(predicate).limit(1)) is None:
-                return False
+            busy: dict[str, bool] = {}
+            keys = [row.key for row in reader.execute(select(state_meta.c.key, state_meta.c.value_json).where(predicate))
+                    if ready(reader, json.loads(row.value_json), busy)]
+        if not keys:
+            return False
         enqueued = False
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
-            entries = conn.execute(select(state_meta).where(predicate)).mappings().all()
+            entries = conn.execute(select(state_meta).where(state_meta.c.key.in_(keys))).mappings().all()
+            busy = {}
             for row in entries:
                 entry = json.loads(row["value_json"])
-                route = tuple(entry["route"]) if entry["route"] else None
-                if route is not None:
-                    current = delivery_store.outage_route_state(conn, route)
-                    if current.get("episode") == entry["episode"] and (
-                        delivery_store.outage_trial_slots(conn, route, verified=False)
-                        or (not current.get("verified") and delivery_store.outage_holds(conn, route))
-                    ):
-                        continue
-                if any(delivery_store.turn_has_unresolved_steer(conn, turn) for turn in entry["turn_ids"]):
+                if not ready(conn, entry, busy):
                     continue
+                route = tuple(entry["route"]) if entry["route"] else None
+                current = delivery_store.outage_route_state(conn, route) if route is not None else {}
                 caller = entry["caller"]
                 try:
                     target = resolve_session_id_target(caller, _serving_conn=conn)
                 except UnresolvableSessionTarget:
                     target = None  # Archived/removed caller: the original Runs remain the record.
                 run_ids = entry["run_ids"]
-                if target is not None and run_ids:
-                    retained = set(entry.get("retained_run_ids", ())) - set(run_ids)
+                # A single wake runs as one principal. Do not promote mixed,
+                # missing, or malformed authority to trusted local work.
+                authorities = entry.get("authorities", ())
+                snapshot = json.loads(authorities[0]) if len(authorities) == 1 else []
+                authority = snapshot[1] if len(snapshot) == 2 and snapshot[0] == "remote" else None
+                if target is not None and run_ids and (snapshot == ["local"] or isinstance(authority, dict) and authority):
+                    retained = set((current.get("retained") or {}).get(caller, ())) - set(run_ids)
+                    notice_metadata = {"outcome_only": True, "outage_action_run_ids": run_ids}
+                    if isinstance(authority, dict):
+                        notice_metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = authority
                     kind = "outageRetainedWithAction" if retained else "outageAction"
                     now = datetime.now(timezone.utc).isoformat()
                     enqueue_run_in_connection(conn, {
@@ -5524,7 +5562,7 @@ class SessionTurnManager:
                         "agent_backend": target.agent_backend, "model": target.model,
                         "reasoning_effort": target.reasoning_effort,
                         "prompt": i18n_t(f"harness.turnCarry.{kind}", self._controller_language(), runs=", ".join(run_ids)),
-                        "metadata_json": json.dumps({"outcome_only": True, "outage_action_run_ids": run_ids}),
+                        "metadata_json": json.dumps(notice_metadata),
                         "created_at": now, "updated_at": now,
                     })
                     enqueued = True
@@ -5532,7 +5570,7 @@ class SessionTurnManager:
                     delivery_store.close_outage_episode(conn, route, entry["episode"])
                 # Tombstone is outside the pending scan: restart cannot send this episode twice.
                 conn.execute(update(state_meta).where(state_meta.c.key == row["key"]).values(
-                    key=row["key"].replace(prefix, "harness_outage_action_done:", 1),
+                    key=row["key"].replace(prefix, "harness_outage_action_done:", 1), value_json="{}",
                 ))
         return enqueued
 
@@ -5562,7 +5600,7 @@ class SessionTurnManager:
         action_run_ids = settled.get("outage_runs", ())
         self._record_outage_action_summary(
             conn, session_id, turn_id, run_ids=action_run_ids,
-            retained=settled.get("outage_retained_run_ids", ()),
+            retained=settled.get("outage_retained_run_ids", ()), admitted=settled.get("outage_runs"),
         )
         self._settle_outage_action_runs(conn, turn_id, action_run_ids)
         from storage.background import definition_owner_session_id
@@ -7490,6 +7528,8 @@ class SessionTurnManager:
             candidates = []
             for row in delivery_store.outage_holds(conn, route):
                 sid = str(row["session_id"])
+                if not delivery_store.is_session_outage_head(conn, row):
+                    continue  # Never make an unobservable row the global gate.
                 if delivery_store.requires_explicit_start_retry(row) or delivery_store.active_turn(conn, sid):
                     continue
                 ordering = delivery_store.ordering_head(conn, sid)
@@ -7530,7 +7570,7 @@ class SessionTurnManager:
             verified = delivery_store.has_verified_outage_recovery(conn, head, route)
             if delivery_store.outage_trial_slots(conn, route, verified=verified):
                 return None
-            if delivery_store.requires_explicit_start_retry(head):
+            if delivery_store.requires_explicit_start_retry(head) or not delivery_store.is_session_outage_head(conn, head):
                 return None
             if not self._has_resolvable_delivery_input(conn, head):
                 self._retire_delivery_not_written(conn, session_id, head["id"], reason="invalid_input")
@@ -7543,7 +7583,8 @@ class SessionTurnManager:
             if generation is None:
                 delivery_store.mark_outage_route_waiting(conn, route)
             route_state = delivery_store.outage_route_state(conn, route)
-            episode = route_state.get("episode") if not route_state.get("verified") else None
+            hold = delivery_store.current_parked_carry(head) or {}
+            episode = hold.get("outage_episode") or route_state.get("episode")
             with self._delivery_runtime_owner_factory(session_id, None)(conn, [head]) as owner:
                 if owner.backend != route[0] or owner.backend in self._draining_backends:
                     return None

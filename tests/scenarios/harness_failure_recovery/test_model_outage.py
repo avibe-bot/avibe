@@ -1,6 +1,7 @@
 """HFR-490: a failed model route cannot turn its failure notices into work."""
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import SessionTurnManager
 from storage import agent_events_service
 from storage import message_deliveries as deliveries
-from storage.models import agent_sessions, session_turns
+from storage.models import agent_runs, agent_sessions, session_turns
 from tests import test_message_dispatcher_result_fallback as dispatcher_fixtures
 from tests.test_model_hub_l3 import NOW, _canonicalize_fixed_test_routes, _outcome, _service, _source
 from tests.test_scheduled_tasks import _avibe_controller_double, _make_avibe_session
@@ -104,7 +105,7 @@ async def test_live_outage_trial_without_native_receipt(monkeypatch, tmp_path, e
     await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, live_exit=exit_mode)
 
 
-@pytest.mark.parametrize("blocked", ["model_changed", "unresolvable"])
+@pytest.mark.parametrize("blocked", ["model_changed", "unresolvable", "parked_ahead"])
 @pytest.mark.asyncio
 async def test_ineligible_oldest_outage_hold_does_not_block_peer(monkeypatch, tmp_path, blocked):
     """HFR-498: skip a switched head, retire an invalid head, and run the eligible peer."""
@@ -126,10 +127,38 @@ async def test_trial_restart_before_fence_can_launch_the_original_claim(monkeypa
     await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, before_fence=True)
 
 
+@pytest.mark.asyncio
+async def test_verified_release_keeps_the_episode_across_restart(monkeypatch, tmp_path):
+    """HFR-501: multiple released Sessions interrupted by a restart still owe one caller summary."""
+    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, peer=True, caller_cooling=False, verified_release=True)
+
+
+@pytest.mark.parametrize("remote_summary", [True, "mixed"], ids=["revoked", "mixed-principal"])
+@pytest.mark.asyncio
+async def test_remote_outage_summary_rechecks_caller_access(monkeypatch, tmp_path, remote_summary):
+    """HFR-502: a remote-caused summary cannot wake a caller outside the source authority."""
+    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, peer=True, caller_cooling=False, remote_summary=remote_summary)
+
+
+@pytest.mark.asyncio
+async def test_reparked_summary_uses_latest_route(monkeypatch, tmp_path):
+    """HFR-503: an outage notice parked again follows its newest hold, not the old route."""
+    sid = _make_avibe_session(monkeypatch, tmp_path, scope_native_id="summary-switch", agent_backend="codex", agent_name="codex")
+    with TaskExecutionStore().sqlite_backend.engine.begin() as conn:
+        row = deliveries.enqueue_queued(conn, scope_id=None, session_id=sid, text="summary")
+        deliveries.park_outage_action_delivery(conn, row["id"], ("codex", "A"), state="queued")
+        current = deliveries.get_delivery(conn, row["id"])
+        deliveries.cas_delivery(conn, row["id"], expected_version=current["version"], expected_states=("queued",),
+                                values={}, history_event={"kind": deliveries.TURN_CARRY_RELEASE_KIND})
+        deliveries.park_outage_action_delivery(conn, row["id"], ("codex", "B"), state="queued")
+        current = deliveries.get_delivery(conn, row["id"])
+        assert deliveries.outage_route(conn, current) == ("codex", "B")
+
+
 async def _exercise_outage(
     monkeypatch, tmp_path, *, idle_trial, trial_fails=False, peer=False,
     lose_receipt=False, prior_action=False, fresh_while_held=False, live_exit=None, blocked=None, caller_cooling=None,
-    separate_caller=False, before_fence=False,
+    separate_caller=False, before_fence=False, verified_release=False, remote_summary=False,
 ):
     sender, recipient = [
         _make_avibe_session(monkeypatch, tmp_path, scope_native_id=name,
@@ -183,7 +212,7 @@ async def _exercise_outage(
         started_turn.set()
         if lose_receipt and len(started) == 2:
             raise asyncio.CancelledError  # Process death after the native write.
-        if caller_cooling is not None and text in {"original event", "peer event"} and len(started) > 2:
+        if caller_cooling is not None and not verified_release and text in {"original event", "peer event"} and len(started) > 2:
             raise OSError("ended trial with no proof of acceptance")
         if live_exit and len(started) == 2:
             if live_exit == "no_receipt_return":
@@ -306,6 +335,26 @@ async def _exercise_outage(
         old_id = requests.get_run(first.id)["delivery_id"]
         check = gate._has_resolvable_delivery_input
         monkeypatch.setattr(gate, "_has_resolvable_delivery_input", lambda conn, row: row["id"] != old_id and check(conn, row))
+    if blocked == "parked_ahead":
+        with sqlite.engine.begin() as conn:
+            parked = deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="old generic hold",
+                                               now=(line.now - timedelta(hours=1)).isoformat())
+            deliveries.cas_delivery(conn, parked["id"], expected_version=parked["version"], expected_states=("queued",),
+                                    values={}, history_event={"kind": deliveries.TURN_CARRY_HISTORY_KIND,
+                                                             "source_turn_id": "missing", "wait_for_input": True})
+        await line.recover()
+    if verified_release:
+        await line.recover()
+    authority = {"sub": "test-remote-member", "vibe_instance_role": "member"}
+    if remote_summary:
+        with sqlite.engine.begin() as conn:
+            conn.execute(agent_runs.update().where(agent_runs.c.id.in_([first.id, peer_run.id])).values(
+                metadata_json=json.dumps({"resource_user_context": authority}),
+            ))
+            if remote_summary == "mixed":
+                conn.execute(agent_runs.update().where(agent_runs.c.id == peer_run.id).values(
+                    metadata_json=json.dumps({"resource_user_context": {**authority, "sub": "other-member"}}),
+                ))
     started_turn.clear()
     if idle_trial:
         # Register the production scan/worker: manually calling its worker can
@@ -366,6 +415,16 @@ async def _exercise_outage(
                 assert not line.hub.adapter.invocations
                 assert metrics() == (1, 0)
                 return
+            if blocked == "parked_ahead":
+                line.now += timedelta(seconds=5)
+                supervisor._fire_delayed_wake(token)
+                for _ in range(100):
+                    if sum(sid == peer_recipient for sid, _, _ in started) == 2:
+                        break
+                    await asyncio.sleep(0.01)
+                assert sum(sid == peer_recipient for sid, _, _ in started) == 2
+                assert "old generic hold" not in [text for _, _, text in started]
+                return
             if blocked:
                 if blocked == "model_changed":
                     assert (started[len(initial)][0], started[len(initial)][2]) == (peer_recipient, "peer event")
@@ -390,6 +449,33 @@ async def _exercise_outage(
             assert [text for _, _, text in started] == [*initial, "original event"]
             if collateral is not None:
                 assert requests.get_run(collateral.id)["status"] in {"queued", "running"}
+            if verified_release:
+                await supervisor.stop()
+                controller.runtime_work_supervisor = None
+                restarted = SessionTurnManager(controller, build_context=_context)
+                restarted._engine = sqlite.engine
+                restarted._active_identity = lambda *_args: None
+                controller.session_turns = restarted
+                await restarted.recover_durable_delivery_state(service_restart=True)
+                other = SessionDeliveryRecoveryHandler(restarted)
+                supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, monotonic=line.hub.recovery.monotonic)
+                controller.runtime_work_supervisor = supervisor
+                restarted._run = model_turn
+                supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, other)
+                await supervisor.activate()
+                for _ in range(100):
+                    if sum(sid == peer_recipient for sid, _, _ in started) == 2:
+                        break
+                    await asyncio.sleep(0.01)
+                assert sum(sid == peer_recipient for sid, _, _ in started) == 2
+                assert not restarted.flush_outage_action_summaries(), "peer still owns part of the episode"
+                await supervisor.stop()
+                controller.runtime_work_supervisor = None
+                await restarted.recover_durable_delivery_state(service_restart=True)
+                assert restarted.flush_outage_action_summaries()
+                assert not restarted.flush_outage_action_summaries()
+                assert [run.metadata["outage_action_run_ids"] for run in requests.list_pending()] == [sorted([first.id, peer_run.id])]
+                return
             if caller_cooling is not None:
                 # The second trial only becomes eligible after the first closes;
                 # its action refs still belong to the same unverified episode.
@@ -408,7 +494,30 @@ async def _exercise_outage(
                 refs.setdefault(peer_sender, []).append(peer_run.id)
                 expected = {sid: f"These runs couldn't finish; retry them if you still need the results: {', '.join(sorted(ids))}"
                             for sid, ids in refs.items()}
+                if remote_summary == "mixed":
+                    assert not requests.list_pending()
+                    assert all(requests.get_run(item.id)["callback_status"] == "skipped" for item in (first, peer_run))
+                    assert not gate.flush_outage_action_summaries()
+                    return
                 assert sorted((run.session_id, run.prompt) for run in requests.list_pending()) == sorted(expected.items())
+                if remote_summary:
+                    from storage import project_access_service, resource_access_service
+
+                    run = next(run for run in requests.list_pending() if run.session_id == sender)
+                    assert run.metadata["resource_user_context"] == authority
+                    denial = []
+
+                    def deny_caller(_conn, _context, session_id, **_kwargs):
+                        denial.append(session_id)
+                        return False
+
+                    monkeypatch.setattr(resource_access_service, "resource_user_context_from_metadata",
+                                        lambda metadata: SimpleNamespace(can_chat=True) if metadata.get("resource_user_context") else None)
+                    monkeypatch.setattr(project_access_service, "can_chat_session", deny_caller)
+                    await dispatch_pending()
+                    assert denial == [sender]
+                    assert not any(sid == sender for sid, _, _ in started)
+                    return
                 if caller_cooling:
                     await line.fail_trial()  # Caller shares a route whose Hub retry just failed elsewhere.
                 await dispatch_pending()
@@ -471,6 +580,11 @@ async def _exercise_outage(
                 assert row["dispatch_text"] == "original event" and row["state"] == "retired"
                 assert not restarted.flush_outage_action_summaries(), "a sibling is still held in this episode"
                 await line.recover()
+                assert not restarted.flush_outage_action_summaries(), "verified release still belongs to the episode"
+                observations, _ = restarted.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+                held = next(item for item in observations if item.session_id == recipient)
+                assert await restarted.recover_outage_head(held)
+                await finish_new_turns()
                 assert restarted.flush_outage_action_summaries()
                 assert not restarted.flush_outage_action_summaries()
                 assert [run.prompt for run in requests.list_pending() if run.session_id == sender and "retry them" in run.prompt] == [
@@ -497,6 +611,12 @@ async def _exercise_outage(
                     assert not gate.flush_outage_action_summaries(), "no notice while the sibling is held"
                     line.now += timedelta(minutes=1)
                     await line.recover()
+                    for _ in range(100):
+                        if started[-1][2] == "steered event":
+                            break
+                        await asyncio.sleep(0.01)
+                    assert started[-1][2] == "steered event"
+                    await finish_new_turns()
                     assert gate.flush_outage_action_summaries()
                     assert [run.prompt for run in requests.list_pending() if run.session_id == sender and "retry them" in run.prompt] == [
                         f"Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {first.id}"

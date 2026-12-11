@@ -2350,14 +2350,20 @@ def is_outage_trial(delivery: dict[str, Any], turn_id: str) -> bool:
 TURN_CARRY_RELEASE_KIND = "turn_carry_release"
 
 
-def waiting_for_external_input(delivery: dict[str, Any]) -> bool:
-    """Parked: carried after its third failing successor, it waits for new work."""
+def current_parked_carry(delivery: dict[str, Any]) -> dict[str, Any] | None:
+    """A notice may be released and parked again on a different route."""
     for event in reversed(_history(delivery.get("delivery_history_json"))["events"]):
+        if not isinstance(event, dict):
+            continue
         if event.get("kind") == TURN_CARRY_RELEASE_KIND:
-            return False
-        if event.get("kind") == TURN_CARRY_HISTORY_KIND and event.get("wait_for_input"):
-            return True
-    return False
+            return None
+        if event.get("kind") == TURN_CARRY_HISTORY_KIND:
+            return event if event.get("wait_for_input") else None
+    return None
+
+
+def waiting_for_external_input(delivery: dict[str, Any]) -> bool:
+    return current_parked_carry(delivery) is not None
 
 
 #: ``agent_runs.source_actor`` suffix of the notices a carry sends its senders.
@@ -2385,9 +2391,10 @@ def is_failure_notice_run(source_kind: Any, source_actor: Any) -> bool:
 
 def outage_route(conn: Connection, delivery: dict[str, Any]) -> tuple[str, str] | None:
     """Exact outage carries only; PR 1's ordinary parked rows do not qualify."""
-    carry = turn_carry(delivery)
-    if not carry or not waiting_for_external_input(delivery) or any(
-        event.get("kind") == "outage_binding_changed" for event in _history(delivery.get("delivery_history_json"))["events"]
+    carry = current_parked_carry(delivery)
+    if not carry or any(
+        isinstance(event, dict) and event.get("kind") == "outage_binding_changed"
+        for event in _history(delivery.get("delivery_history_json"))["events"]
     ):
         return None
     route = carry.get("outage_route")
@@ -2414,6 +2421,17 @@ def outage_trial_slots(conn: Connection, route: tuple[str, str], *, verified: bo
     return bool(turn and (turn["state"] == "starting" or (not verified and turn["state"] == "active")))
 
 
+def outage_episode_has_live_trial(conn: Connection, episode: str) -> bool:
+    """Verified release can have more than one active owner; the route slot isn't an inventory."""
+    rows = conn.execute(select(session_turns.c.id, message_deliveries.c.delivery_history_json).join(
+        message_deliveries, message_deliveries.c.id == session_turns.c.initial_delivery_id,
+    ).where(
+        session_turns.c.state.in_(("starting", "active")),
+        message_deliveries.c.delivery_history_json.contains(episode),
+    )).mappings()
+    return any((outage_trial_claim(dict(row), row["id"]) or {}).get("episode") == episode for row in rows)
+
+
 def outage_route_state(conn: Connection, route: tuple[str, str]) -> dict[str, Any]:
     return _json_object(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _outage_success_key(route))))
 
@@ -2432,16 +2450,16 @@ def no_automatic_unknown_start_replay(delivery: dict[str, Any], turn_id: str) ->
 def park_outage_action_delivery(conn: Connection, delivery_id: str, route: tuple[str, str], *, state: str = "reserved") -> None:
     """Transfer a new caller notice to the very same held-input lane."""
     row = get_delivery(conn, delivery_id)
+    episode = mark_outage_route_waiting(conn, route)
     updated = cas_delivery(
         conn, delivery_id, expected_version=int(row["version"]), expected_states=(state,),
         values={"state": "queued"} if state == "reserved" else {}, history_event={
             "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": None,
-            "original_id": delivery_id, "wait_for_input": True, "outage_route": list(route),
+            "original_id": delivery_id, "wait_for_input": True, "outage_route": list(route), "outage_episode": episode,
         },
     )
     if updated is None:
-        raise RuntimeError("Outage notice lost its new Delivery reservation")
-    mark_outage_route_waiting(conn, route)
+        raise RuntimeError("Outage notice lost its Delivery reservation")
 
 
 def _outage_slot_key(route: tuple[str, str]) -> str:
@@ -2467,6 +2485,14 @@ def outage_holds(conn: Connection, route: tuple[str, str]) -> list[dict[str, Any
     return [dict(row) for row in rows if outage_route(conn, dict(row)) == route]
 
 
+def is_session_outage_head(conn: Connection, delivery: dict[str, Any]) -> bool:
+    """The delivery scan observes exactly one queued head per idle Session."""
+    head = conn.scalar(select(message_deliveries.c.id).where(
+        message_deliveries.c.session_id == delivery["session_id"], message_deliveries.c.state == "queued",
+    ).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id).limit(1))
+    return head == delivery["id"]
+
+
 def _outage_success_key(route: tuple[str, str]) -> str:
     return "harness_outage_success:" + _canonical_json(route)
 
@@ -2490,15 +2516,30 @@ def record_outage_route_success(conn: Connection, route: tuple[str, str], observ
     return bool(written.rowcount)
 
 
-def mark_outage_route_waiting(conn: Connection, route: tuple[str, str]) -> None:
+def mark_outage_route_waiting(conn: Connection, route: tuple[str, str]) -> str:
     # Equality is generation-based, not wall-clock time. A late steer can add
     # an older original input while a read-only FIFO scan is in progress.
     prior = outage_route_state(conn, route)
-    episode = prior.get("episode") if not prior.get("verified") and not prior.get("closed") else None
-    values = {"value_json": _canonical_json({"generation": uuid.uuid4().hex, "episode": episode or uuid.uuid4().hex}),
+    episode = str((prior.get("episode") if not prior.get("closed") else None) or uuid.uuid4().hex)
+    retained = prior.get("retained") if prior.get("episode") == episode else None
+    values = {"value_json": _canonical_json({"generation": uuid.uuid4().hex, "episode": episode, "retained": retained or {}}),
               "updated_at": turn_now_iso()}
     statement = sqlite_insert(state_meta).values(key=_outage_success_key(route), **values)
     conn.execute(statement.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+    return episode
+
+
+def record_outage_retained_runs(conn: Connection, route: tuple[str, str], episode: str, by_caller: dict[str, list[str]]) -> None:
+    """No outbox item until action is needed; only the route owner tracks retained work."""
+    current = outage_route_state(conn, route)
+    if current.get("closed") or current.get("episode") != episode:
+        return
+    retained = current.get("retained") or {}
+    for caller, run_ids in by_caller.items():
+        retained[caller] = sorted(set(retained.get(caller, ())) | set(run_ids))
+    conn.execute(update(state_meta).where(state_meta.c.key == _outage_success_key(route)).values(
+        value_json=_canonical_json({**current, "retained": retained}),
+    ))
 
 
 def close_outage_episode(conn: Connection, route: tuple[str, str], episode: str) -> None:
@@ -2685,6 +2726,11 @@ def carry_accepted_inputs(
                     (event for event in history["events"] if event.get("kind") == "admission"), None
                 ),
             )
+            outage_route_fact = provenance.get("outage_route") if outage else None
+            route = (tuple(outage_route_fact) if isinstance(outage_route_fact, list)
+                     and len(outage_route_fact) == 2 and all(isinstance(item, str) and item for item in outage_route_fact)
+                     else None)
+            episode = mark_outage_route_waiting(conn, route) if route is not None else None
             carried = get_delivery(conn, carried_id)
             cas_delivery(
                 conn, carried_id, expected_version=int(carried["version"]), expected_states=("queued",), values={},
@@ -2692,13 +2738,15 @@ def carry_accepted_inputs(
                     "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": turn_id,
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
-                    "outage_route": provenance.get("outage_route") if outage else None,
+                    "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },
             )
-            if outage and (route := outage_route(conn, get_delivery(conn, carried_id))) is not None:
-                mark_outage_route_waiting(conn, route)
-                retained_run_ids.extend(run_ids)
+            if outage:
+                if route is None and (fallback := outage_route(conn, get_delivery(conn, carried_id))) is not None:
+                    mark_outage_route_waiting(conn, fallback)
+                if route is not None or fallback is not None:
+                    retained_run_ids.extend(run_ids)
             _rebind_runs(conn, run_ids, carried_id, source_turn_id=turn_id)
             if late:
                 conn.info[LATE_CARRY_CREATED_KEY] = True
