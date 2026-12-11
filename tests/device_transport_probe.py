@@ -23,6 +23,11 @@ from avibe_device.lifecycle import transition  # noqa: E402
 from avibe_device.pairing import Pairing  # noqa: E402
 from avibe_device.server import Conversation  # noqa: E402
 from core.control_requests import result  # noqa: E402
+import core.voice_codec_runtime as voice_codec_runtime  # noqa: E402
+
+# This probe makes its own home below, so the caller's installed test codec is named directly.
+if os.environ.get("AVIBE_TEST_VOICE_CODEC"):
+    voice_codec_runtime.verified_library = lambda: Path(os.environ["AVIBE_TEST_VOICE_CODEC"])
 
 
 async def probe():

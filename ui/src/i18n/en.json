@@ -1167,6 +1167,16 @@
         "node": {
           "label": "Node.js",
           "detail": "Shared prerequisite for the runtimes above."
+        },
+        "voice-hardware": {
+          "label": "Voice hardware plugin",
+          "detail": "Installed from Experimental › Voice hardware. Lets voice hardware connect to this computer and handles its voice.",
+          "uninstall": "Uninstall",
+          "uninstallTitle": "Uninstall the voice hardware plugin?",
+          "uninstallBody": "Voice hardware stops connecting to this computer. Pairings are kept; install it again on the voice hardware page to carry on.",
+          "keep": "Keep",
+          "uninstallFailed": "Couldn't uninstall it. Try again.",
+          "readyVersion": "Ready · v{{version}}"
         }
       },
       "statusUnsupported": "Unsupported",
@@ -3736,7 +3746,7 @@
       "voicebox": {
         "title": "Voice hardware",
         "summary": "Talk to an AI partner using voice-enabled hardware.",
-        "subtitle": "Pair voice-enabled hardware with this computer and talk to an AI partner through it. M5Stack CoreS3 is supported.",
+        "subtitle": "Pair a voice-capable hardware device with this computer and talk with an AI partner through it.",
         "pair": {
           "title": "Pair a device",
           "descriptionOn": "Once the voice hardware is online it shows six digits on its screen. Type them here and it is bound.",
@@ -3787,15 +3797,31 @@
           "separateHint": "Device conversations stay separate from your Avibe chats and can’t run tasks."
         },
         "install": {
-          "title": "Install voice hardware support on this computer",
-          "description": "Voice hardware needs a separate plugin on the Mac or Linux computer running Avibe. Come back here to pair once it is installed.",
-          "outdatedTitle": "Update voice hardware support on this computer",
-          "outdatedDescription": "The installed voice hardware plugin is too old for pairing by code. Update it on the computer running Avibe, then check again.",
-          "guide": "Open install guide",
-          "guideAria": "Open install guide (opens in a new tab)",
-          "checkAgain": "Installed — check again",
-          "diagnostic": "If the check still finds nothing, run this in that computer’s terminal:",
-          "diagnosticCommand": "vibe device voicebox status"
+          "title": "Install the voice hardware plugin",
+          "failedTitle": "The voice hardware plugin didn't install",
+          "description": "{{model}} needs this plugin to connect the device and handle its voice. Pair on this page once it's installed.",
+          "action": "Install",
+          "installing": "Installing…",
+          "retry": "Try again",
+          "progress": "{{done}} / {{total}}",
+          "whereShipped": "Installed on the computer running this Avibe: {{host}}. The plugin comes with Avibe and is checked before it's turned on.",
+          "whereDownload": "Installed on the computer running this Avibe: {{host}}. About {{size}} MB from Avibe's official release, verified before it's used.",
+          "steps": {
+            "download": "Download the voice codec",
+            "verify": "Verify integrity",
+            "enable": "Turn on the plugin"
+          },
+          "errors": {
+            "offline": "Download failed: this computer can't reach Avibe's release server. Check the network and try again; nothing partly downloaded is used.",
+            "verifyFailed": "The file was incomplete or changed, so it was discarded. Try again.",
+            "diskFull": "This computer is out of disk space. Free some space and try again.",
+            "noWriteAccess": "Avibe can't write to its data folder. Check file permissions on this computer and try again.",
+            "signatureRejected": "The voice codec's signature didn't match, so it wasn't used. Update Avibe and try again.",
+            "unavailable": "This version of Avibe has no voice codec available yet. Update Avibe and try again.",
+            "busy": "An install is already running. Try again in a moment.",
+            "failed": "The install didn't finish. Try again."
+          },
+          "running": "{{step}}…"
         },
         "reset": {
           "title": "Pairing needs a reset",
@@ -3814,7 +3840,28 @@
           "listenerFailed": "The connection point could not start. Check that port 8766 is free, then try again.",
           "stopListenerFirst": "Turn off the connection point first.",
           "pluginUnsupported": "The voice hardware plugin on this computer can’t do this.",
-          "stateUnavailable": "The pairing record needs a reset."
+          "stateUnavailable": "The pairing record needs a reset.",
+          "switchedOff": "Voice hardware is off. Turn it on in Experimental first.",
+          "pluginNotInstalled": "Install the voice hardware plugin on this page first.",
+          "busy": "Another voice hardware change is running. Try again in a moment.",
+          "listenerStillRunning": "The connection point did not stop, so nothing was changed. Try again; if it keeps happening, restart Avibe."
+        },
+        "switch": {
+          "on": "On",
+          "label": "Turn on voice hardware",
+          "open": "Open voice hardware",
+          "unsupported": "Needs Avibe running on macOS or Linux. This computer runs Windows.",
+          "failed": "Couldn't switch it. Try again.",
+          "title": "Turn on voice hardware",
+          "description": "Once on, install the voice hardware plugin on this page, then pair your device with this computer. No terminal needed."
+        },
+        "model": {
+          "label": "Hardware model"
+        },
+        "unsupported": {
+          "title": "Voice hardware isn't available on this computer",
+          "description": "The voice hardware plugin needs Avibe running on macOS or Linux. This Avibe runs on Windows, so it can't be installed here.",
+          "hint": "Run Avibe on a Mac or Linux computer and pair from there."
         }
       }
     }

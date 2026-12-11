@@ -7275,6 +7275,30 @@ def test_callback_failure_notice_body_stays_in_english(tmp_path: Path, monkeypat
     assert callback["message"] == "The run failed before producing a result.\n\nReason: the service restarted."
 
 
+def _record_harness_only_turn_for_callback(request_store, session_id, turn_id):
+    """Keep the identity probes on a real terminal Turn with durable input provenance."""
+    with request_store.sqlite_backend.engine.begin() as conn:
+        delivery = message_deliveries.insert_delivery(
+            conn, delivery_id=f"delivery:{turn_id}", session_id=session_id, priority="p3", state="queued",
+            dispatch_text="Harness input", snapshot=message_deliveries.message_snapshot(
+                scope_id=None, session_id=session_id, platform="avibe", author="harness", source="harness",
+                message_type="harness", text="Harness input",
+            ),
+        )
+        claimed = message_deliveries.claim_start_batch(
+            conn, turn_id=turn_id, session_id=session_id, backend="codex", deliveries=[delivery],
+            dispatch_text="Harness input",
+        )
+        assert message_deliveries.bind_native_start(
+            conn, turn_id, expected_version=claimed["turn"]["version"], runtime_key="test",
+            runtime_turn_id=turn_id, native_turn_id=turn_id,
+        )
+        assert message_deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "test"})
+        assert message_deliveries.terminalize_turn(
+            conn, turn_id, outcome="completed", settled_by="terminal_result", evidence_kind="terminal_result",
+        )["changed"]
+
+
 def test_one_terminal_turn_callbacks_once_per_callback_session(
     tmp_path: Path,
     monkeypatch,
@@ -7313,6 +7337,7 @@ def test_one_terminal_turn_callbacks_once_per_callback_session(
         assert request_store.claim(request.id) is not None
 
     service = _callback_service(tmp_path=tmp_path, request_store=request_store)
+    _record_harness_only_turn_for_callback(request_store, target_session_id, "turn-shared-by-three-runs")
     service.settle_agent_runs_from_terminal_turn(
         [request.id for request in requests],
         turn_id="turn-shared-by-three-runs",
@@ -7383,9 +7408,11 @@ def test_distinct_terminal_turns_callback_same_session_independently(
 
     for index, request in enumerate(requests):
         assert request_store.claim(request.id) is not None
+        turn_id = f"turn-distinct-{index}"
+        _record_harness_only_turn_for_callback(request_store, target_session_id, turn_id)
         service.settle_agent_runs_from_terminal_turn(
             [request.id],
-            turn_id=f"turn-distinct-{index}",
+            turn_id=turn_id,
             outcome="completed",
             settled_by="terminal_result",
             evidence_kind="terminal_result",

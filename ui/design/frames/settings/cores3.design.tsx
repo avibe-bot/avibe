@@ -17,10 +17,22 @@ const bots = [{ id: 'main', name: 'Vibey' }];
 const binding = { binding_id: '0f3c9a2b7d4e1f60a8b5c2d9e7f1a3b4', device_id: 'a0:85:e3:4c:11:92', bot: 'main', confirmed: true };
 
 type Status = Record<string, unknown>;
-const installed = (overrides: Status = {}): Status => ({
-  ok: true, installed: true, state_unavailable: false, running: false, paired: false, binding: null,
-  ota_address: null, can_unpair: true, bots, ...overrides,
+const models = [{ id: 'm5stack-cores3', name: 'M5Stack CoreS3' }];
+const shipped = (state: string) => ({ state, source: 'shipped', version: state === 'installed' ? '1.5.2' : null, download_size: null });
+// The switch, the hardware model and the codec ("plugin") come with every status answer.
+const common = (overrides: Status = {}): Status => ({
+  ok: true, enabled: true, model: 'm5stack-cores3', models, host_name: 'Studio Mac', bots,
+  plugin: shipped('installed'), ...overrides,
 });
+const installed = (overrides: Status = {}): Status => ({
+  ...common(), installed: true, state_unavailable: false, running: false, paired: false, binding: null,
+  ota_address: null, can_unpair: true, ...overrides,
+});
+const notInstalled = (overrides: Status = {}): Status => ({ ...common({ plugin: shipped('missing') }), installed: false, reason: null, ...overrides });
+const off = notInstalled({ enabled: false });
+const downloadable = notInstalled({ plugin: { state: 'missing', source: 'download', version: null, download_size: 1_200_000 } });
+const unsupported = notInstalled({ plugin: { state: 'unsupported', source: null, version: null, download_size: null } });
+const job = (status: string, step: string, error: string | null = null) => ({ ok: true, job: { job_id: 'j1', status, step, error } });
 
 const fixtures = (status: Status, extra: Record<string, unknown> = {}, shell: WorkbenchFixtures = {}) => settingsFixtures({
   '/api/settings/experimental/source-filter': {
@@ -61,10 +73,12 @@ const page = (name: string, title: string, status: Status, size: Size, more: Par
   ...more,
 });
 
-const list = (name: string, title: string, size: Size): FrameSpec => ({
-  ...page(name, title, installed(), size),
+const list = (name: string, title: string, size: Size, status: Status = installed()): FrameSpec => ({
+  ...page(name, title, status, size),
   route: EXPERIMENTAL_PATH,
 });
+
+const install: FrameStep[] = ['[data-voicebox=install]'];
 
 const accepting = installed({ running: true, ota_address: OTA });
 const openGuide: FrameStep[] = ['[data-voicebox=guide] summary'];
@@ -88,7 +102,19 @@ const designFrames = frames([
   }),
   page('desktop-running', '桌面 · 已配对并运行', installed({ running: true, paired: true, binding, ota_address: OTA }), DESKTOP),
   page('desktop-stopped', '桌面 · 已配对、已停止', installed({ paired: true, binding }), DESKTOP),
-  page('desktop-not-installed', '桌面 · 还没装语音硬件支持', { ok: true, installed: false, reason: 'missing', bots }, DESKTOP),
+  list('desktop-list-off', '桌面 · 实验性列表（语音硬件关闭）', DESKTOP, off),
+  page('desktop-off', '桌面 · 语音硬件关闭（页内打开）', off, DESKTOP),
+  page('desktop-not-installed', '桌面 · 还没装语音硬件插件（随 Desktop 附带，只需安装）', notInstalled(), DESKTOP),
+  page('desktop-not-installed-download', '桌面 · 还没装语音硬件插件（需要下载）', downloadable, DESKTOP),
+  page('desktop-installing', '桌面 · 正在安装', notInstalled(), DESKTOP, {
+    click: install,
+    fixtures: fixtures(notInstalled(), { [`POST ${API}/plugin`]: job('running', 'verify'), [`${API}/plugin/j1`]: job('running', 'enable') }),
+  }),
+  page('desktop-install-failed', '桌面 · 安装失败（一句原因，原地重试）', downloadable, DESKTOP, {
+    click: install,
+    fixtures: fixtures(downloadable, { [`POST ${API}/plugin`]: job('failed', 'download', 'offline') }),
+  }),
+  page('desktop-unsupported', '桌面 · 这台电脑不能运行语音硬件', unsupported, DESKTOP),
   // The one new Owner action: shown only when the pairing record and key no longer match.
   page('desktop-reset', '桌面 · 配对记录需要重置（仅异常时出现）', installed({ state_unavailable: true }), DESKTOP),
   list('phone-list', '手机 · 实验性列表', IPHONE_17_PRO),
@@ -96,7 +122,8 @@ const designFrames = frames([
     ...list('phone-list-member', '手机 · 实验性列表（非 Owner，无语音硬件入口）', IPHONE_17_PRO),
     fixtures: fixtures(installed(), {}, { instanceKind: 'organization', instanceRole: 'member' }),
   },
-  page('phone-not-installed', '手机 · 还没装语音硬件支持', { ok: true, installed: false, reason: 'missing', bots }, IPHONE_17_PRO),
+  page('phone-off', '手机 · 语音硬件关闭', off, IPHONE_17_PRO),
+  page('phone-not-installed', '手机 · 还没装语音硬件插件', notInstalled(), IPHONE_17_PRO),
   page('phone-pair-off', '手机 · 还没开启接入（配对的第一步）', installed(), IPHONE_17_PRO),
   page('phone-pair', '手机 · 配对（已看到码）', accepting, IPHONE_17_PRO),
   page('phone-pair-error', '手机 · 配对（码不对或已过期）', accepting, IPHONE_17_PRO, {

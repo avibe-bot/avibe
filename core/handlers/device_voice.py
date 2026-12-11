@@ -20,6 +20,14 @@ MAX_AUDIO_BYTES = 2_000_000
 MAX_SPEECH_CHARS = 120
 
 
+VOICE_FAILURE_REASONS = {
+    "voice_unavailable": "voice_unavailable", "voice_upstream_unavailable": "voice_upstream_unavailable",
+    "voice_response_too_large": "voice_response_too_large", "audio_too_large": "audio_too_large",
+    "invalid_speech": "invalid_speech", "speech_withheld": "speech_withheld", "invalid_device_id": "invalid_device_id",
+    "device_chat_unavailable": "chat_failed", "device_chat_not_active": "chat_failed", "device_chat_closed": "chat_failed",
+}
+
+
 def _failure(controller, code: str, key: str) -> dict:
     from vibe.i18n import t
 
@@ -185,8 +193,10 @@ async def cloud_audio(config, action: str, value: str) -> dict:
 
                 payload = json.loads(data)
                 text = payload.get("text") if isinstance(payload, dict) else None
-                if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+                if not isinstance(text, str) or len(text) > 4000:
                     raise ValueError("invalid_transcript")
+                # An empty transcript is an answer (nothing was said), not a failure: the device
+                # turn treats it as not heard and listens again.
                 return {"text": text.strip()}
     except (aiohttp.ClientError, asyncio.TimeoutError):
         raise ValueError("voice_upstream_unavailable") from None
@@ -276,5 +286,10 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
 
         response["payload"]["hint"] = t("device.targetHint", getattr(controller.config, "language", "en"))
         return response
-    except (ValueError, TypeError, OSError):
-        return _failure(controller, "device_voice_unavailable", "unavailable")
+    except (ValueError, TypeError, OSError) as error:
+        response = _failure(controller, "device_voice_unavailable", "unavailable")
+        # A fixed reason helps tell why a voice step failed; never an upstream body or message.
+        reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None
+        if reason:
+            response["payload"]["reason"] = reason
+        return response

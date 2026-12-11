@@ -18,6 +18,7 @@ import aiohttp
 from aiohttp import web
 import pytest
 
+from tests.fixtures.voice_codec import voice_codec  # noqa: F401 - fixture
 from tests.fixtures.device_test_helpers import ASYNC_WAIT_TIMEOUT_SECONDS, CHILD_READY_TIMEOUT_SECONDS
 from tests.test_device_voice import short_device_dir  # noqa: F401
 
@@ -25,9 +26,8 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="The optional device sco
 
 
 @pytest.fixture(autouse=True)
-def plugin(monkeypatch):
+def plugin(monkeypatch, voice_codec):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "packaging" / "avibe-device"))
-    pytest.importorskip("opuslib_next")
     pytest.importorskip("audioop")
 
 

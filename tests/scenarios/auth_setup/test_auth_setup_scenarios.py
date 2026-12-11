@@ -7551,9 +7551,26 @@ async def test_abandoned_web_login_can_restart_and_complete(monkeypatch):
         await service.cancel_web_flow(new.flow_id)
 
 
+def _voice_hardware_codec(monkeypatch):
+    """This machine's libopus stands in for the installed codec: this suite forbids the installer's
+    load probe (a child process), so the scenarios name the library directly."""
+    import ctypes.util
+
+    from core import voice_codec_runtime
+
+    try:
+        found = ctypes.util.find_library("opus")
+    except AssertionError:  # Linux resolves names through a child process, which this suite forbids.
+        found = None
+    if not found or not Path(found).is_absolute():
+        pytest.skip("no libopus resolvable here without a child process")
+    monkeypatch.setattr(voice_codec_runtime, "verified_library", lambda: Path(found))
+    return Path(found)
+
+
 def _voice_hardware_plugin(monkeypatch):
     pytest.importorskip("audioop")
-    pytest.importorskip("opuslib_next")
+    _voice_hardware_codec(monkeypatch)
     monkeypatch.syspath_prepend(str(ROOT / "packaging" / "avibe-device"))
     from tests.test_device_pairing_v2 import Device, _pinned_context, _port
 
@@ -7681,7 +7698,7 @@ def test_voice_hardware_pairing_refusals_closed_loop(monkeypatch):
 def test_owner_pairs_voice_hardware_through_settings_closed_loop(monkeypatch, tmp_path, caplog):
     """AUTH-SETUP-939."""
     pytest.importorskip("audioop")
-    pytest.importorskip("opuslib_next")
+    library = _voice_hardware_codec(monkeypatch)
     monkeypatch.syspath_prepend(str(ROOT / "packaging" / "avibe-device"))
     import threading
     import types
@@ -7736,6 +7753,24 @@ def test_owner_pairs_voice_hardware_through_settings_closed_loop(monkeypatch, tm
     service.start, service.stop = spawn.start, spawn.stop
     monkeypatch.setattr(voicebox_settings, "load_plugin", lambda: (service, None))
     from core import bots as bot_module
+    from core import voice_codec_runtime
+
+    # The codec contract as Desktop answers it: shipped, off until the Owner installs it. Installing
+    # really runs as the background job the page polls; only its load probe is this suite's stand-in.
+    codec_state = {"state": "missing"}
+
+    def codec_status():
+        return {"state": codec_state["state"], "source": "shipped",
+                "version": "1.5.2" if codec_state["state"] == "installed" else None, "download_size": None}
+
+    def codec_install(progress=lambda step: None):
+        for step in ("verify", "enable"):
+            progress(step)
+        codec_state["state"] = "installed" if library.is_file() else "missing"
+        return {"ok": codec_state["state"] == "installed", **codec_status()}
+
+    monkeypatch.setattr(voice_codec_runtime, "status", codec_status)
+    monkeypatch.setattr(voice_codec_runtime, "install", codec_install)
 
     # The main Bot's home is a Git repository; creating it would run git, which this suite forbids.
     monkeypatch.setattr(bot_module, "init_bot_repository", lambda directory: None)
@@ -7747,10 +7782,26 @@ def test_owner_pairs_voice_hardware_through_settings_closed_loop(monkeypatch, tm
     base = "/api/settings/experimental/voicebox"
     with tempfile.TemporaryDirectory(prefix="avso-", dir="/tmp") as short:  # AF_UNIX path limit.
         root = Path(short) / "voicebox"
-        monkeypatch.setattr(voicebox_settings, "state_dir", lambda: root)
+        monkeypatch.setattr(voicebox_settings, "state_dir", lambda model="m5stack-cores3": root)
         monkeypatch.setattr(voicebox_settings, "lan_address", lambda: "127.0.0.1")
+        monkeypatch.setattr(voicebox_settings, "host_name", lambda: "Studio Mac")  # scutil is a child process.
         owner, member = connect("owner"), connect("member")
         try:
+            import time
+
+            # Off by default: nothing to install, nothing to pair, until the Owner turns it on.
+            off = owner("GET", base).get_json()
+            assert off["enabled"] is False and off["installed"] is False and off["models"][0]["name"] == "M5Stack CoreS3"
+            assert member("PUT", base + "/enabled", payload={"enabled": True}).status_code == 403
+            assert member("POST", base + "/plugin", payload={"action": "install"}).status_code == 403
+            assert owner("PUT", base + "/enabled", payload={"enabled": True}).get_json()["plugin"]["state"] == "missing"
+            job = owner("POST", base + "/plugin", payload={"action": "install", "model": "m5stack-cores3"}).get_json()["job"]
+            for _ in range(500):
+                polled = owner("GET", f"{base}/plugin/{job['job_id']}").get_json()["job"]
+                if polled["status"] != "running":
+                    break
+                time.sleep(0.01)
+            assert polled["status"] == "succeeded" and polled["step"] == "enable"
             opened = owner("GET", base).get_json()
             assert opened["installed"] and not opened["running"] and spawn.thread is None
             for method, route, payload in (("POST", "/listener", {"action": "start"}),
