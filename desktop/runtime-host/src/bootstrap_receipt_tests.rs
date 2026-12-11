@@ -203,6 +203,9 @@ fn cmd_start_stdout_reaches_eof_while_runtime_children_remain_alive() {
         .unwrap()
         .to_owned();
     let fixture = Fixture::start(&root, "eof", true, 0.0, 0.0, 0);
+    let trace_path = fixture.scratch.join("trace.json");
+    assert!(!trace_path.try_exists().unwrap(), "start evidence must be fresh");
+    let start_sent = std::time::Instant::now();
     let mut stdout = {
         let mut child = fixture.child.lock().unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -216,7 +219,28 @@ fn cmd_start_stdout_reaches_eof_while_runtime_children_remain_alive() {
         let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
         let _ = sender.send(result);
     });
-    fixture.finish(); // waits for actual cmd_start and the launcher process exit
+    // cmd_start uses the default readiness budget here. Allow another 10s for work
+    // outside that budget (parser/setup, housekeeping and publishing the trace).
+    let start_deadline = start_sent + DEFAULT_READY_TIMEOUT + Duration::from_secs(10);
+    while !trace_path.try_exists().unwrap() {
+        let status = fixture.child.lock().unwrap().try_wait().unwrap();
+        if let Some(status) = status {
+            panic!(
+                "fixture exited {status} before cmd_start trace: {}",
+                diagnostic_tail(&fixture.scratch.join("stderr.log"))
+            );
+        }
+        assert!(
+            std::time::Instant::now() < start_deadline,
+            "waiting for cmd_start trace timed out after {} ms: {}",
+            start_sent.elapsed().as_millis(),
+            diagnostic_tail(&fixture.scratch.join("stderr.log"))
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The file is created only after cmd_start returns. finish() sends done, waits
+    // for process exit under its own 10s limit, then reads the complete trace.
+    fixture.finish();
     let bytes = receiver
         .recv_timeout(Duration::from_secs(1))
         .expect("reader sees EOF after helper exit")

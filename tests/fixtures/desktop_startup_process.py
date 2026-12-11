@@ -59,12 +59,14 @@ def stage(name: str) -> None:
         )
 
 # In the EOF case these children and their real log sinks outlive cmd_start.
-# Their bounded lifetime and explicit stop file also cover assertion failures.
-child_script = """
+# Failsafe from child spawn: start (120s readiness + 10s margin), exit (10s),
+# stdout EOF (1s), liveness proof (2s), plus 1s so expiry falls after the proof.
+# Normal cleanup uses children-stop, not this 144s orphan limit.
+child_script = f"""
 import os,sys,time
 from pathlib import Path
 root, role = Path(sys.argv[1]), sys.argv[2]
-deadline = time.monotonic() + 30
+deadline = time.monotonic() + {runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS + 10 + 10 + 1 + 2 + 1}
 while not (root / 'children-stop').exists() and time.monotonic() < deadline:
     if (root / 'prove-alive').exists():
         (root / (role + '-alive')).write_text(str(os.getpid()))
