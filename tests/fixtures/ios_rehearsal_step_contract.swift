@@ -239,6 +239,7 @@ struct RehearsalStepContractFixture {
         hittable: .false,
         enabled: .true,
         inWindow: .true,
+        inViewport: .false,
         keyboardUp: .true,
         coveredByKeyboard: .true,
         coveredByTabbar: .false,
@@ -2085,6 +2086,7 @@ struct RehearsalStepContractFixture {
                 hittable: .false,
                 enabled: .true,
                 inWindow: .true,
+                inViewport: .true,
                 keyboardUp: .false,
                 coveredByKeyboard: .false,
                 coveredByTabbar: .false,
@@ -2100,6 +2102,7 @@ struct RehearsalStepContractFixture {
                 hittable: .false,
                 enabled: .true,
                 inWindow: .false,
+                inViewport: .false,
                 keyboardUp: .false,
                 coveredByKeyboard: .false,
                 coveredByTabbar: .true,
@@ -2115,6 +2118,7 @@ struct RehearsalStepContractFixture {
                 hittable: .unknown,
                 enabled: .unknown,
                 inWindow: .unknown,
+                inViewport: .unknown,
                 keyboardUp: .true,
                 coveredByKeyboard: .unknown,
                 coveredByTabbar: .false,
@@ -2127,6 +2131,7 @@ struct RehearsalStepContractFixture {
                     hittable: .queryError,
                     enabled: .lateIssue,
                     inWindow: .notAttempted,
+                    inViewport: .notAttempted,
                     keyboardUp: .known,
                     coveredByKeyboard: .notAttempted,
                     coveredByTabbar: .known,
@@ -2136,7 +2141,7 @@ struct RehearsalStepContractFixture {
                     scrollNeeded: .notAttempted
                 )
             ), nil),
-            // `send_tap` with Send obscured behind raised keyboard
+            // `send_tap` with Send obscured behind raised keyboard / QuickPath intro panel
             (14_927, defaultSendNotHittableDiag, 1),
             // `nil` diagnostic fallback -> `allUnknown(stage: .composerInspect)`
             (500, nil, nil),
@@ -2147,6 +2152,7 @@ struct RehearsalStepContractFixture {
                 hittable: .unknown,
                 enabled: .unknown,
                 inWindow: .unknown,
+                inViewport: .unknown,
                 keyboardUp: .unknown,
                 coveredByKeyboard: .unknown,
                 coveredByTabbar: .unknown,
@@ -2159,6 +2165,7 @@ struct RehearsalStepContractFixture {
                     hittable: .budgetExhausted,
                     enabled: .budgetExhausted,
                     inWindow: .budgetExhausted,
+                    inViewport: .budgetExhausted,
                     keyboardUp: .budgetExhausted,
                     coveredByKeyboard: .budgetExhausted,
                     coveredByTabbar: .budgetExhausted,

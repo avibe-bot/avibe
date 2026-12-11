@@ -32,7 +32,7 @@ SIGNIN_PREFIX = (
 # The widest Swift Send row includes a continued issue, longest trace, a
 # non-text value, unread placeholder and comparisons, and a known text-field match.
 SEND_LINE_BUDGET = 828
-SEND_NOT_HITTABLE_LINE_BUDGET = 828
+SEND_NOT_HITTABLE_LINE_BUDGET = 865
 CONVERSATION_LINE_BUDGET = 672
 ACCOUNT_LINE_BUDGET = 940
 
@@ -186,6 +186,7 @@ def verify(executable: Path) -> tuple[int, int]:
             f"The widest Swift Send not_hittable row must exercise {SEND_NOT_HITTABLE_LINE_BUDGET} bytes, "
             f"got {len(longest_send_not_hittable_row)}"
         )
+    verify_publication(reader, longest_send_not_hittable_prefix, longest_send_not_hittable_row, "in_viewport=unknown")
     verify_publication(reader, longest_send_not_hittable_prefix, longest_send_not_hittable_row, "covered_by_keyboard=unknown")
     print(
         f"Send not_hittable diagnostics: longest fixture {len(longest_send_not_hittable_row)} bytes "

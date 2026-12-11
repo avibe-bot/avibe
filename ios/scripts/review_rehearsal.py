@@ -79,7 +79,7 @@ SEND_DIAGNOSTICS = (
     rb"(?: composer_match_kind=(text_view|text_field|none|ambiguous))?)?"
 )
 SEND_NOT_HITTABLE_FIELDS = (
-    "target", "send_stage", "exists", "hittable", "enabled", "in_window", "keyboard_up",
+    "target", "send_stage", "exists", "hittable", "enabled", "in_window", "in_viewport", "keyboard_up",
     "covered_by_keyboard", "covered_by_tabbar", "covered_by_cards", "composer_count",
     "home_cards_present", "scroll_needed",
 )
@@ -87,12 +87,12 @@ SEND_NOT_HITTABLE_DIAGNOSTICS = (
     rb" target=(composer|send_button)"
     rb" send_stage=(composer_inspect|composer_tap|composer_draft|send_tap)"
     rb" exists=" + SEND_TRI + rb" hittable=" + SEND_TRI + rb" enabled=" + SEND_TRI
-    + rb" in_window=" + SEND_TRI + rb" keyboard_up=" + SEND_TRI
+    + rb" in_window=" + SEND_TRI + rb" in_viewport=" + SEND_TRI + rb" keyboard_up=" + SEND_TRI
     + rb" covered_by_keyboard=" + SEND_TRI + rb" covered_by_tabbar=" + SEND_TRI
     + rb" covered_by_cards=" + SEND_TRI
     + rb" composer_count=(0|1|ambiguous|unknown)"
     + rb" home_cards_present=" + SEND_TRI + rb" scroll_needed=" + SEND_TRI
-    + rb" send_unknowns=(" + rb",".join([rb"(?:known|budget_exhausted|late_issue|query_error|not_attempted)"] * 11) + rb")"
+    + rb" send_unknowns=(" + rb",".join([rb"(?:known|budget_exhausted|late_issue|query_error|not_attempted)"] * 12) + rb")"
 )
 SEND_TAP_METRIC = rb"(unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
 SEND_TAP_GEOMETRY_FIELDS = (
@@ -456,17 +456,17 @@ def valid_composer_fields(fields: list[str]) -> bool:
 
 
 def valid_send_not_hittable_fields(fields: list[str], origins_raw: str) -> bool:
-    (target, stage, exists, hittable, enabled, in_window, keyboard_up,
+    (target, stage, exists, hittable, enabled, in_window, in_viewport, keyboard_up,
      covered_kb, covered_tab, covered_cards, composer_count, cards_present, scroll_needed) = fields
     expected_target = "send_button" if stage == "send_tap" else "composer"
     if target != expected_target:
         return False
-    if keyboard_up == "false" and covered_kb != "false":
+    if keyboard_up == "false" and in_viewport == "true" and covered_kb != "false":
         return False
     if cards_present == "false" and covered_cards != "false":
         return False
     probed = (
-        exists, hittable, enabled, in_window, keyboard_up,
+        exists, hittable, enabled, in_window, in_viewport, keyboard_up,
         covered_kb, covered_tab, covered_cards, composer_count, cards_present, scroll_needed,
     )
     origins = origins_raw.split(",")
