@@ -47,7 +47,16 @@ case = sys.argv[5]
 controller_ready = threading.Event()
 trace = {"python_ready_probes": 0, "health_probes": 0, "service_starts": 0, "ui_starts": 0}
 started = 0.0
+started_cpu = 0.0
 service_pid = os.getpid()
+
+
+def stage(name: str) -> None:
+    if case == "eof":
+        print(
+            f"fixture: {name} wall_s={time.monotonic() - started:.3f} cpu_s={time.process_time() - started_cpu:.3f}",
+            file=sys.stderr, flush=True,
+        )
 
 # In the EOF case these children and their real log sinks outlive cmd_start.
 # Their bounded lifetime and explicit stop file also cover assertion failures.
@@ -121,10 +130,12 @@ def start_service(*, start_info, **kwargs):
     trace["service_start_ms"] = (time.monotonic() - started) * 1000
     trace["service_starts"] += 1
     if case == "eof":
+        stage("start_service: spawning child")
         child = runtime.spawn_service_background_process(
             [sys.executable, "-c", child_script, str(scratch), "service"],
             "service-stdout.log", "service-stderr.log",
         )
+        stage("start_service: child spawned")
         service_pid = child.pid
         start_info.capture(child.pid, reused=False)
     else:
@@ -142,16 +153,19 @@ def start_service(*, start_info, **kwargs):
 def start_ui(host, port, *, start_info, wait_for_ready=True):
     trace["ui_starts"] += 1
     if case == "eof":
+        stage("start_ui: spawning child")
         pid = runtime.spawn_background(
             [sys.executable, "-c", child_script, str(scratch), "ui"],
             scratch / "ui.pid", "ui-stdout.log", "ui-stderr.log",
             start_info=start_info,
         )
+        stage("start_ui: child spawned")
     else:
         pid = os.getpid()
         start_info.capture(pid, reused=True)
     if wait_for_ready:
         runtime.wait_for_ui_server(host, port)
+        stage("start_ui: UI wait returned")
     return pid
 
 
@@ -160,11 +174,25 @@ def wait_service(pid, timeout):
 
 
 def housekeeping_work(*_args):
+    stage("housekeeping started")
     trace["housekeeping_start_ms"] = (time.monotonic() - started) * 1000
     (scratch / "housekeeping-started").touch()
     time.sleep(housekeeping)
     (scratch / "housekeeping-finished").touch()
+    stage("housekeeping ended")
 
+
+if case == "eof":
+    # Receipt mode skips start_ui's own wait; observe the real combined wait instead.
+    wait_ready = runtime.wait_for_desktop_startup_ready
+
+    def observed_wait_ready(*args, **kwargs):
+        stage("desktop readiness wait entered")
+        pid = wait_ready(*args, **kwargs)
+        stage("desktop readiness wait returned")
+        return pid
+
+    runtime.wait_for_desktop_startup_ready = observed_wait_ready
 
 runtime.start_service = start_service
 runtime.start_ui = start_ui
@@ -175,16 +203,20 @@ install_generations.collect_install_generations = housekeeping_work
 try:
     invocation = sys.stdin.readline().strip()
     started = time.monotonic()
+    started_cpu = time.process_time()
+    stage("start read")
     args = cli.build_parser().parse_args(
         ["start", "--no-open-browser"] + (["--desktop-receipt"] if mode == "receipt" else [])
         if invocation == "start" else json.loads(invocation)
     )
     try:
+        stage("calling cmd_start")
         result = cli.cmd_start(
             open_browser=args.open_browser,
             desktop_receipt=args.desktop_receipt,
             desktop_ready_timeout=args.desktop_ready_timeout,
         )
+        stage("cmd_start returned")
     except RuntimeError:
         if case != "budget":
             raise
@@ -193,10 +225,13 @@ try:
     trace["ready_timeout"] = args.desktop_ready_timeout
     trace["helper_work_ms"] = (time.monotonic() - started) * 1000
     (scratch / "trace.json").write_text(json.dumps(trace), encoding="utf-8")
+    stage("trace written")
     assert result == (1 if case == "budget" else 0)
     assert sys.stdin.readline().strip() == "done"
+    stage("done read")
     sys.exit(result)
 finally:
     server.shutdown()
     server.server_close()
     thread.join(timeout=2)
+    stage("server shutdown complete")

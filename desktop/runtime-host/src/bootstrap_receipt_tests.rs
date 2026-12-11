@@ -114,7 +114,8 @@ impl Fixture {
     fn finish(&self) -> serde_json::Value {
         let mut child = self.child.lock().unwrap();
         writeln!(child.stdin.as_mut().unwrap(), "done").unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let finish_started = std::time::Instant::now();
+        let deadline = finish_started + Duration::from_secs(10);
         loop {
             if let Some(status) = child.try_wait().unwrap() {
                 assert_eq!(
@@ -127,7 +128,9 @@ impl Fixture {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "fixture exits after bounded housekeeping"
+                "fixture exits after bounded housekeeping ({} ms after sending done): {}",
+                finish_started.elapsed().as_millis(),
+                diagnostic_tail(&self.scratch.join("stderr.log"))
             );
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -234,6 +237,7 @@ fn cmd_start_stdout_reaches_eof_while_runtime_children_remain_alive() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    eprintln!("{}", diagnostic_tail(&fixture.scratch.join("stderr.log")));
 }
 impl RuntimeLauncher for Arc<Fixture> {
     fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
