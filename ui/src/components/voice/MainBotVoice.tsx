@@ -21,7 +21,7 @@ import {
 import { VoiceMark } from './VoiceMark';
 import { VoiceClose } from './VoicePrimitives';
 
-const LazyMainBotHoldActiveOverlay = preloadableLazy(() =>
+export const LazyMainBotHoldActiveOverlay = preloadableLazy(() =>
   import('./MainBotHoldActiveOverlay').then((m) => m.MainBotHoldActiveOverlay),
 );
 
@@ -82,7 +82,14 @@ export function MainBotHoldOverlay({
   }, [phase]);
   if (phase === 'idle' || phase === 'pressing' || failedQuietly(hold)) return null;
   return (
-    <ErrorBoundary variant="inline" onError={LazyMainBotHoldActiveOverlay.reset} fallback={() => null}>
+    <ErrorBoundary
+      variant="inline"
+      onError={() => {
+        LazyMainBotHoldActiveOverlay.reset();
+        hold.discard();
+      }}
+      fallback={() => null}
+    >
       <Suspense fallback={null}>
         <LazyMainBotHoldActiveOverlay hold={hold} bot={bot} editInputRef={editInputRef} />
       </Suspense>

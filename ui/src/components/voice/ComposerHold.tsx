@@ -125,7 +125,14 @@ export function ComposerHoldCard({
 
   if (card) {
     return (
-      <ErrorBoundary variant="inline" onError={LazyComposerHoldActiveCard.reset} fallback={() => null}>
+      <ErrorBoundary
+        variant="inline"
+        onError={() => {
+          LazyComposerHoldActiveCard.reset();
+          hold.discard();
+        }}
+        fallback={() => null}
+      >
         <Suspense fallback={null}>
           <ComposerHoldActiveCardSlot
             hold={hold}
@@ -275,6 +282,7 @@ export function ComposerHoldSurface({
   level,
   canSend = true,
   onSendLocked,
+  onOverlayError,
 }: {
   phase: ComposerHoldView['phase'];
   pointer: HoldPointer;
@@ -286,6 +294,7 @@ export function ComposerHoldSurface({
   level?: VoiceLevelSource | null;
   canSend?: boolean;
   onSendLocked?: () => void;
+  onOverlayError?: () => void;
 }) {
   const { t } = useTranslation();
   if (phase === 'idle' || phase === 'editing') return null;
@@ -314,7 +323,14 @@ export function ComposerHoldSurface({
     );
   }
   return (
-    <ErrorBoundary variant="inline" onError={LazyComposerHoldActiveSurface.reset} fallback={() => null}>
+    <ErrorBoundary
+      variant="inline"
+      onError={() => {
+        LazyComposerHoldActiveSurface.reset();
+        onOverlayError?.();
+      }}
+      fallback={() => null}
+    >
       <Suspense fallback={null}>
         <LazyComposerHoldActiveSurface
           phase={phase}

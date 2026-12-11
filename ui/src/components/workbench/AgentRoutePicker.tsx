@@ -2,11 +2,11 @@ import { Suspense, useCallback, useState } from 'react';
 
 import { actionShortcutMatches } from '../../lib/actionShortcuts';
 import { isComposingKey } from '../../lib/imeComposition';
-import { preloadableLazy } from '../../lib/preloadableLazy';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { ErrorBoundary } from '../ui/error-boundary';
 import { isConversationShortcutBlocked } from './chatShortcuts';
 import { AgentRouteTrigger } from './AgentRouteTrigger';
+import { LazyAgentRoutePickerMenu } from './lazyAgentRoutePickerMenu';
 import {
   useAgentRouteTriggerData,
   type AgentRoutePatch,
@@ -15,10 +15,7 @@ import {
 } from './useAgentRouteTriggerData';
 
 export type { AgentRoutePatch, AgentRoutePickerProps, AgentRouteValue };
-
-export const LazyAgentRoutePickerMenu = preloadableLazy(() =>
-  import('./AgentRoutePickerMenu').then((module) => module.AgentRoutePickerMenu),
-);
+export { LazyAgentRoutePickerMenu };
 
 /**
  * Lightweight closed-state trigger shell for `AgentRoutePicker`.

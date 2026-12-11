@@ -1058,15 +1058,22 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       startTakeWithRuntime(loaded, granted, pressedAt, adopt, extra);
       return;
     }
+    if (adopt) {
+      void nativeVoiceHoldReject(adopt);
+      return;
+    }
     const pendingPress = press.current;
     void loadVoiceRuntime().then((voiceRuntime) => {
       if (!mounted.current) return;
       if (pendingPress && press.current !== pendingPress) return;
-      startTakeWithRuntime(voiceRuntime, granted, pressedAt, adopt, extra);
-    }, (error: unknown) => {
-      if (mounted.current) setOutcome(microphoneFailure(error));
+      startTakeWithRuntime(voiceRuntime, granted, pressedAt, undefined, extra);
+    }, () => {
+      if (!mounted.current) return;
+      if (pendingPress && press.current !== pendingPress) return;
+      reportHold(TELEMETRY_OUTCOME['mic-failed'], null);
+      end('mic-failed');
     });
-  }, [startTakeWithRuntime]);
+  }, [end, startTakeWithRuntime]);
   useEffect(() => {
     restartTake.current = startTake;
   }, [startTake]);
@@ -1099,12 +1106,24 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // press, as the system's microphone question does: after Allow, the next press records.
     // The App's word may come while these two are read (a busy page): its take then is the
     // press's, and this recognition stops here, before a start of its own.
-    const [consent, voiceRuntime] = await Promise.all([resolveVoicePress(), loadVoiceRuntime()]);
+    const [consent, runtimeResult] = await Promise.all([
+      resolveVoicePress(),
+      loadVoiceRuntime().then(
+        (runtime) => ({ ok: true as const, runtime }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+    ]);
     if (press.current !== current || current.taken) return;
     if (consent !== 'granted') {
       end(null);
       return;
     }
+    if (!runtimeResult.ok) {
+      reportHold(TELEMETRY_OUTCOME['mic-failed'], null);
+      end('mic-failed');
+      return;
+    }
+    const voiceRuntime = runtimeResult.runtime;
     if (voiceRuntime.isVoiceCaptureActive()) {
       end(null);
       return;
@@ -1163,6 +1182,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // until it has started a take of its own, the App's, recorded since touch-down, is the better one.
     if (!current || current.mouse || current.taken || take.current || phaseRef.current !== 'pressing') return false;
     if (availableRef.current !== true || voiceConsentForPress() !== 'granted') return false;
+    // Refuse adoption when the deferred voice runtime chunk is still cold: returning false
+    // lets the App drop its native recording immediately rather than risking a leaked mic if
+    // the finger lifts before the chunk finishes loading.
+    if (!getLoadedVoiceRuntime()) return false;
     current.taken = true;
     current.reached = true;
     clearTimeout(current.timer);
@@ -1700,9 +1723,22 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (anchor) {
       setGeo(measureVoiceArc(anchor, viewportArcRoot(), { wide: !coarse }));
     }
-    const [consent, voiceRuntime] = await Promise.all([resolveVoicePress(), loadVoiceRuntime()]);
+    const [consent, runtimeResult] = await Promise.all([
+      resolveVoicePress(),
+      loadVoiceRuntime().then(
+        (runtime) => ({ ok: true as const, runtime }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+    ]);
     if (!mounted.current || phaseRef.current !== 'idle') return;
-    if (consent !== 'granted' || voiceRuntime.isVoiceCaptureActive()) return;
+    if (consent !== 'granted') return;
+    if (!runtimeResult.ok) {
+      reportHold(TELEMETRY_OUTCOME['mic-failed'], null);
+      end('mic-failed');
+      return;
+    }
+    const voiceRuntime = runtimeResult.runtime;
+    if (voiceRuntime.isVoiceCaptureActive()) return;
     const permission = await permissionState();
     if (!mounted.current || phaseRef.current !== 'idle') return;
     if (permission === 'denied') {
@@ -2017,9 +2053,16 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     // The App's own capture needs no audio context of the page's; still load the voice runtime
     // during the hold delay so capture starts immediately once the hold threshold lands.
-    void loadVoiceRuntime().then((rt) => {
-      if (!hasNativeVoiceCapture()) void rt.prewarmVoiceCapture().catch(() => undefined);
-    }).catch(() => undefined);
+    // When the runtime is already loaded, invoke prewarmVoiceCapture() synchronously on the
+    // pointerdown call stack so Safari/WebKit preserves user activation for AudioContext.
+    const loadedRuntime = getLoadedVoiceRuntime();
+    if (loadedRuntime) {
+      if (!hasNativeVoiceCapture()) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);
+    } else {
+      void loadVoiceRuntime().then((rt) => {
+        if (!hasNativeVoiceCapture()) void rt.prewarmVoiceCapture().catch(() => undefined);
+      }).catch(() => undefined);
+    }
     const startedAt = Date.now();
     const requested = latest.current.gesture;
     const gesture: HoldGesture = { ...HOLD_GESTURE, ...(typeof requested === 'function' ? requested(event.pointerType) : requested) };

@@ -313,7 +313,7 @@ function MobileDockDrawerSlot({ open, onClose }: { open: boolean; onClose: () =>
   if (open && !requested) setRequested(true);
   if (!requested) return null;
   return (
-    <LazyDialog onFailed={() => { setRequested(false); onClose(); }}>
+    <LazyDialog onFailed={() => { LazyMobileDockDrawer.reset(); setRequested(false); onClose(); }}>
       <LazyMobileDockDrawer open={open} onClose={onClose} />
     </LazyDialog>
   );

@@ -807,7 +807,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     // there shares the App's audio session, and made the next take's microphone open a second late.
     // Whether it does is known with the status below (the instance can turn it off).
     if (!hasNativeVoiceCapture()) {
-      void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
+      const loadedRuntime = getLoadedVoiceRuntime();
+      if (loadedRuntime) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);
+      else void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
     }
     let alive = true;
     const statusRead = beginVoiceStatusRead();
@@ -830,7 +832,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         noteVoiceStatus(data, consentRead);
         // In the App with its own recording turned off, tap takes are the page's again.
         if (hasNativeVoiceCapture() && !appRecordsEveryTake()) {
-          void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
+          const loadedRuntime = getLoadedVoiceRuntime();
+          if (loadedRuntime) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);
+          else void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
         }
         // Prewarm the cloud token so the first recording uploads straight to
         // avibe.bot with no mint latency (no-op when the cloud is unavailable).
@@ -1362,9 +1366,22 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     // Voice goes to a third-party AI service: the mic button and ⌥Z ask until this account
     // said yes, and record nothing meanwhile. The draft's caret and the
     // conversation are taken first, as they were when the press came (ui/design: composer/voice-consent/*).
-    const [consent, voiceRuntime] = await Promise.all([resolveVoicePress(), loadVoiceRuntime()]);
+    const [consent, runtimeResult] = await Promise.all([
+      resolveVoicePress(),
+      loadVoiceRuntime().then(
+        (runtime) => ({ ok: true as const, runtime }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+    ]);
     if (consent !== 'granted' || !desktopVoiceLock.current(lockToken)) return;
     if (recordingStartRef.current || voiceSessionsById.has(voiceKey)) return;
+    if (!runtimeResult.ok) {
+      if (!unmountedRef.current) {
+        showToast(t('chat.compose.voiceStartFailed'), 'error');
+      }
+      return;
+    }
+    const voiceRuntime = runtimeResult.runtime;
     // Start compiling the capture graph in parallel with the permission and
     // lock steps. The microphone is still requested only by getUserMedia below.
     if (!appRecordsEveryTake()) void voiceRuntime.prewarmVoiceCapture().catch(() => undefined);
@@ -2398,7 +2415,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           size="icon"
           onPointerDown={() => {
             if (!appRecordsEveryTake()) {
-              void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
+              const loadedRuntime = getLoadedVoiceRuntime();
+              if (loadedRuntime) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);
+              else void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
             }
             pendingVoiceInsertionRef.current = captureVoiceInsertion();
           }}
@@ -2758,6 +2777,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       level={hold.level}
       canSend={Boolean(hold.text.trim())}
       onSendLocked={hold.sendLocked ?? hold.sendInterrupted}
+      onOverlayError={hold.discard}
     />
   );
   // VoiceOver / Switch Control action: starts a take directly in the locked state (all tap buttons).

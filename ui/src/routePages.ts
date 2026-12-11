@@ -20,8 +20,10 @@ import { DeferredInboxPreview } from './components/workbench/deferredInboxPrevie
 import { DeferredMarkdown } from './components/ui/deferredMarkdown';
 import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-lazy';
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
-import { LazyAgentRoutePickerMenu } from './components/workbench/AgentRoutePicker';
+import { LazyAgentRoutePickerMenu } from './components/workbench/lazyAgentRoutePickerMenu';
 import { LazySettingsOverlayDialog } from './components/settings/SettingsOverlayRouteSurface';
+import { LazyMainBotHoldActiveOverlay } from './components/voice/MainBotVoice';
+import { LazyBotHoldActiveLayer } from './components/workbench/bots/BotHold';
 import { VoiceRuntimePrefetch } from './lib/voiceRuntimeLoader';
 import { withCopy } from './i18n/surfaceCopy';
 
@@ -162,6 +164,8 @@ const PREFETCH_ORDER = [
   ChatPage,
   LazyAgentRoutePickerMenu,
   VoiceRuntimePrefetch,
+  LazyMainBotHoldActiveOverlay,
+  LazyBotHoldActiveLayer,
   LazyImageViewerLightbox,
   DeferredInboxPreview,
   DeferredMarkdown,

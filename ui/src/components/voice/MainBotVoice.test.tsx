@@ -6,7 +6,7 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
-import { MainBotHoldOverlay, type HoldView } from './MainBotVoice';
+import { MainBotHoldOverlay, LazyMainBotHoldActiveOverlay, type HoldView } from './MainBotVoice';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -124,5 +124,36 @@ describe('MainBotHoldOverlay iOS keyboard inset lifecycle', () => {
     );
     expect(vv.removeSpy).toHaveBeenCalledWith('resize', expect.any(Function), undefined);
     expect(vv.removeSpy).toHaveBeenCalledWith('scroll', expect.any(Function), undefined);
+  });
+
+  it('discards the active hold and resets the lazy overlay if the active overlay chunk throws', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const resetSpy = vi.spyOn(LazyMainBotHoldActiveOverlay, 'reset');
+    const discard = vi.fn();
+    const bot = { name: 'Vibey', avatar: null };
+    try {
+      // Passing a broken editText/text getter forces an error inside MainBotHoldActiveOverlay render.
+      const brokenHold = makeHold({ phase: 'editing', discard });
+      Object.defineProperty(brokenHold, 'editText', {
+        configurable: true,
+        get() {
+          throw new Error('simulated active overlay render failure');
+        },
+      });
+      render(
+        <I18nextProvider i18n={i18n}>
+          <MainBotHoldOverlay hold={brokenHold} bot={bot} />
+        </I18nextProvider>,
+      );
+      await act(async () => {
+        await import('./MainBotHoldActiveOverlay');
+        await Promise.resolve();
+      });
+      expect(resetSpy).toHaveBeenCalledTimes(1);
+      expect(discard).toHaveBeenCalledTimes(1);
+    } finally {
+      resetSpy.mockRestore();
+      consoleError.mockRestore();
+    }
   });
 });

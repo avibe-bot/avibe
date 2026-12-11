@@ -9,7 +9,8 @@ import { noteAppVoice } from '../../lib/appVoice';
 import { NATIVE_HOLD_GRACE_MS } from '../../lib/nativeVoiceHold';
 import { VoiceCaptureTrace } from '../../lib/voiceCaptureTrace';
 import { answerVoiceConsent, closeVoiceConsent, noteVoiceStatus, voiceConsentAsking } from '../../lib/voiceConsent';
-import { loadVoiceRuntime } from '../../lib/voiceRuntimeLoader';
+import * as voiceRuntimeLoader from '../../lib/voiceRuntimeLoader';
+const { loadVoiceRuntime } = voiceRuntimeLoader;
 import { VoiceTranscriptionError } from '../../lib/voiceTranscription';
 import { MobileBotCenter } from '../MobileChrome';
 import { MOUSE_HOLD_GESTURE, useHoldToTalk, type HoldToTalkOptions } from './useHoldToTalk';
@@ -2110,6 +2111,23 @@ describe('a hold the iOS App recognises', () => {
     expect(native.reject).toHaveBeenCalledWith('n1');
   });
 
+  it('refuses native hold adoption when the deferred voice runtime chunk is still cold', async () => {
+    const loadedSpy = vi.spyOn(voiceRuntimeLoader, 'getLoadedVoiceRuntime').mockReturnValue(null);
+    try {
+      const el = await mountFollowed();
+      down(el);
+      await elapse(100);
+      await say({ phase: 'recognised', take: 'n-cold', surface: surfaceId() });
+      expect(native.reject).toHaveBeenCalledWith('n-cold');
+      expect(pipeline.takes).toHaveLength(0);
+      // Finger lifts cleanly before hold threshold: no leaked mic or wedged phase.
+      up(el);
+      expect(hold.phase).toBe('idle');
+    } finally {
+      loadedSpy.mockRestore();
+    }
+  });
+
   it('takes the App\'s take while its own checks are still being read: nothing of its own has started', async () => {
     const el = await mountFollowed();
     // A busy page: its timer runs before the App's word arrives, and its microphone read is slow.
@@ -3394,6 +3412,47 @@ describe('plain release within 500 ms converts to a tap', () => {
       window.localStorage.removeItem(key);
       Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
       Reflect.deleteProperty(window, '__AVIBE_DESKTOP_MIC__');
+    }
+  });
+
+  it('prewarms voice capture synchronously on pointerdown when the voice runtime is already loaded', async () => {
+    const prewarm = vi.mocked((await import('../../lib/voiceRecording')).prewarmVoiceCapture);
+    prewarm.mockClear();
+    const el = await mount();
+    down(el);
+    // Called synchronously inside onPointerDown (no microtask await) to preserve Safari/WebKit user activation.
+    expect(prewarm).toHaveBeenCalledTimes(1);
+    up(el);
+  });
+
+  it('handles voice runtime load failures in holdReached and startLocked without wedging pressing state', async () => {
+    const loadSpy = vi.spyOn(voiceRuntimeLoader, 'loadVoiceRuntime')
+      .mockRejectedValueOnce(new TypeError('Failed to fetch dynamically imported module: voiceRuntime.js'))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch dynamically imported module: voiceRuntime.js'));
+    try {
+      const el = await mount();
+      down(el);
+      expect(hold.phase).toBe('pressing');
+      await elapse(200);
+      await flush();
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('mic-failed');
+      expect(pipeline.takes).toHaveLength(0);
+
+      // VoiceOver startLocked failure also resets cleanly.
+      act(() => {
+        void hold.startLocked();
+      });
+      await flush();
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('mic-failed');
+
+      // Subsequent hold succeeds once the chunk is reachable again.
+      await holdFor(el);
+      expect(pipeline.takes).toHaveLength(1);
+      expect(hold.phase).toBe('listening');
+    } finally {
+      loadSpy.mockRestore();
     }
   });
 });

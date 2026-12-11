@@ -13,7 +13,7 @@ import { MainBotVoiceToast, type HoldView } from '../../voice/MainBotVoice';
 import { MOUSE_HOLD_GESTURE, useHoldToTalk } from '../../voice/useHoldToTalk';
 import { BotHoldContext, type BotAvatarHold, type BotHoldValue, type HeldBot } from './BotHoldContext';
 
-const LazyBotHoldActiveLayer = preloadableLazy(() =>
+export const LazyBotHoldActiveLayer = preloadableLazy(() =>
   import('./BotHoldActiveLayer').then((m) => m.BotHoldActiveLayer),
 );
 
@@ -242,7 +242,14 @@ export function BotHoldLayer({
   const quiet = phase === 'interrupted' && hold.interruptReason === 'failed' && !hold.text.trim();
   if (phase === 'idle' || phase === 'pressing' || quiet) return null;
   return (
-    <ErrorBoundary variant="inline" onError={LazyBotHoldActiveLayer.reset} fallback={() => null}>
+    <ErrorBoundary
+      variant="inline"
+      onError={() => {
+        LazyBotHoldActiveLayer.reset();
+        hold.discard();
+      }}
+      fallback={() => null}
+    >
       <Suspense fallback={null}>
         <LazyBotHoldActiveLayer
           hold={hold}
