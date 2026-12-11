@@ -48,7 +48,7 @@ async def test_real(engine,tmp_path,monkeypatch,case):
     async def peer(req):
         if req.method=='POST':
             n=captured(req,await req.read(),'http'); return web.Response(content_type='text/event-stream',body=b''.join(b'event: '+e['type'].encode()+b'\ndata: '+json.dumps(e,separators=(',',':')).encode()+b'\n\n' for e in events(n)))
-        ws=web.WebSocketResponse(); await ws.prepare(req); record['upgrades'].append(req.raw_path); flush()
+        ws=web.WebSocketResponse(compress=False); await ws.prepare(req); record['upgrades'].append(req.raw_path); flush()
         async for m in ws:
             assert m.type==WSMsgType.TEXT; n=captured(req,m.data.encode(),'ws')
             if case=='uncertain' and n==2: req.transport.abort(); break
@@ -103,6 +103,11 @@ async def test_real(engine,tmp_path,monkeypatch,case):
         async def invoke(self,*a,**kw):
             record['ordinary'].append({'source':a[0].source_id,'prefix':a[0].prefix,'model':a[1],'canonical_input':a[2]['input']}); flush(); return await oi(self,*a,**kw)
         monkeypatch.setattr(EngineClient,'invoke',invoke)
+        from core.agent_core.ai import openai_responses as response_adapter
+        canonical=response_adapter.wire_request
+        def capture_request(*a,**kw):
+            v=canonical(*a,**kw); record['turns'][-1]['canonical_input']=json.loads(json.dumps(v['input'])); return v
+        monkeypatch.setattr(response_adapter,'wire_request',capture_request)
         g=ModelHubTurnGateway(svc); router=ModelHubRuntimeRouter(service=svc,turn_gateway=g); hub=SimpleNamespace(controller=SimpleNamespace(model_hub_runtime=router)); client=OpenAIResponsesAdapter(gateway=True); history=()
         for i in range(1 if case=='oauth' else 2):
             tid=f'turn_fixture{i}'; hop=await launch(hub,claim(engine,sid,tid)); accept(engine,tid); ep=selection_from_hop(hop).endpoint
@@ -130,6 +135,7 @@ async def test_real(engine,tmp_path,monkeypatch,case):
             commits=[r for r in record['engine_rx'] if r['type']=='native.committed']; assert len(commits)==(2 if case=='on' else 1)
             for r,p in zip(commits,ps): assert r['frame_bytes']==p['length']
         if not enabled or case=='refusal':
+            assert ps[1]['input']==record['turns'][1]['canonical_input']
             assert [x['content'][0]['text'] for x in ps[1]['input']]==['remember violet','violet','which marker?'] and ps[1]['parent'] is None
         if case=='off3':
             for n in (1,2):
