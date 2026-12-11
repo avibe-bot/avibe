@@ -289,15 +289,13 @@ def test_session_capability_is_only_advertised_after_admission(monkeypatch, tmp_
     assert admitted["event_stream_transport"] == "websocket-sse-v1"
 
 
-# Preserve the sync client's opening deadline, distinct from the frame recv timeout.
+# Opening and receiving a subscribed frame have separate deadlines.
 _DIRECT_WS_OPEN_TIMEOUT_SECONDS = 10
 
 
 async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monkeypatch, tmp_path, caplog):
-    from ssl import SSLSocket
-
+    from websockets.asyncio.client import connect
     from websockets.exceptions import InvalidStatus
-    from websockets.sync.client import connect
     from tests.test_direct_ingress import AsyncioByteStream, HOSTNAME, _client_context, _connect, _running
     from tests.ui_server_test_helpers import _save_config, remote_session_cookie
     from vibe import remote_access, ui_server
@@ -310,44 +308,12 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
     stage_names = ("scope", "connect_received", "before_done", "stream_returned", "factory_returned",
                    "fence_returned", "accept_called", "accept_sent")
 
-    client_stages = ("client_tls_done", "client_send_start", "client_send_done", "client_recv_start",
-                     "client_recv_done", "client_recv_error", "client_shutdown")
-    first_sizes = {}
     fed = {}
     listener_reader = None
     relay_queued = 0
 
     def mark(stage):
         stages.setdefault(stage, time.monotonic())
-
-    class ObservedSocket(SSLSocket):
-        def do_handshake(self, *args, **kwargs):
-            result = super().do_handshake(*args, **kwargs)
-            mark("client_tls_done")
-            return result
-
-        def sendall(self, data, *args, **kwargs):
-            mark("client_send_start")
-            first_sizes.setdefault("offered", len(data))
-            result = super().sendall(data, *args, **kwargs)
-            first_sizes.setdefault("accepted", len(data))  # plaintext accepted by SSL, not TCP delivery
-            mark("client_send_done")
-            return result
-
-        def recv(self, *args, **kwargs):
-            mark("client_recv_start")
-            try:
-                data = super().recv(*args, **kwargs)
-            except OSError:
-                mark("client_recv_error")
-                raise
-            first_sizes.setdefault("recv", len(data))  # zero is EOF; never retain the contents
-            mark("client_recv_done")
-            return data
-
-        def shutdown(self, how):
-            mark("client_shutdown")  # recv may finish only because the opening deadline closed the socket
-            return super().shutdown(how)
 
     feed_data = asyncio.StreamReader.feed_data
 
@@ -447,30 +413,25 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
                     max_gap = max(max_gap, now - last_tick)
                     last_tick = now
 
-            def exchange():
-                nonlocal status, opened
-                status, sock = _connect(harness.transport_port)
-                try:
-                    assert status == 200
+            tick = asyncio.create_task(heartbeat())
+            try:
+                with caplog.at_level(logging.INFO, logger="uvicorn.error"):
                     context = _client_context(harness.certificate.cafile)
-                    if cookie_value:
-                        context.sslsocket_class = ObservedSocket
-                    with connect(
+                    # Only the plaintext CONNECT is blocking. From the TLS handshake
+                    # onwards one asyncio transport owns both reads and writes.
+                    status, sock = await asyncio.to_thread(_connect, harness.transport_port)
+                    if status != 200:
+                        sock.close()
+                        raise AssertionError(f"CONNECT returned {status}")
+                    async with connect(
                         f"wss://{HOSTNAME}/api/events", sock=sock,
                         ssl=context, server_hostname=HOSTNAME,
                         origin=f"https://{HOSTNAME}", proxy=None, open_timeout=_DIRECT_WS_OPEN_TIMEOUT_SECONDS,
                         additional_headers={"Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie_value}"},
                     ) as socket:
                         opened = True
-                        assert socket.recv(timeout=2) == ": stream connected\n\n"
-                        return socket.recv(timeout=2)
-                finally:
-                    sock.close()
-
-            tick = asyncio.create_task(heartbeat())
-            try:
-                with caplog.at_level(logging.INFO, logger="uvicorn.error"):
-                    return await asyncio.to_thread(exchange)
+                        assert await asyncio.wait_for(socket.recv(), 2) == ": stream connected\n\n"
+                        return await asyncio.wait_for(socket.recv(), 2)
             except Exception as exc:
                 expected_403 = not cookie_value and isinstance(exc, InvalidStatus) and exc.response.status_code == 403
                 if not opened and not expected_403:
@@ -488,13 +449,9 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
                     tx = traffic(stream.bytes_written, stream.last_write) if stream else "0B@never"
                     server = "".join(
                         f" {name}=" + (f"+{stages[name] - started:.3f}s" if name in stages else "not_seen")
-                        for name in (*client_stages, *stage_names) if tracing
+                        for name in stage_names if tracing
                     )
                     if tracing:
-                        server += "".join(
-                            f" client_{name}=" + (f"{first_sizes[name]}B" if name in first_sizes else "not_seen")
-                            for name in ("offered", "accepted", "recv")
-                        )
                         server += (f" outer_fed={fed.get(stream._reader, 0) if stream else 0}B"
                                    f" relay_queued={relay_queued}B listener_fed={fed.get(listener_reader, 0)}B")
                     print(

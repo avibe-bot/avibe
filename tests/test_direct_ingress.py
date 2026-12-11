@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from starlette.requests import Request as StarletteRequest
-from websockets.sync.client import connect as websocket_connect
+from websockets.asyncio.client import connect as websocket_connect
 
 from tests.ui_server_test_helpers import _save_config, remote_session_cookie
 from vibe import direct_ingress, remote_access, ui_compat, ui_server
@@ -545,18 +545,16 @@ async def test_tunnel_carries_websockets_and_unbuffered_streams(tmp_path):
     probe = _Probe()
     async with _running(probe, tmp_path) as harness:
 
-        def websocket_echo() -> str:
-            status, sock = _connect(harness.transport_port)
-            assert status == 200
-            with websocket_connect(
-                f"wss://{HOSTNAME}/ws",
-                sock=sock,
-                ssl=_client_context(harness.certificate.cafile),
-                server_hostname=HOSTNAME,
-                proxy=None,
-            ) as websocket:
-                websocket.send("ping")
-                return websocket.recv()
+        context = _client_context(harness.certificate.cafile)
+        status, sock = await asyncio.to_thread(_connect, harness.transport_port)
+        if status != 200:
+            sock.close()
+            raise AssertionError(f"CONNECT returned {status}")
+        async with websocket_connect(
+            f"wss://{HOSTNAME}/ws", sock=sock, ssl=context, server_hostname=HOSTNAME, proxy=None,
+        ) as websocket:
+            await websocket.send("ping")
+            assert await websocket.recv() == "ping"
 
         def stream() -> tuple[bytes, bytes]:
             with _tunnel(harness) as tls:
@@ -567,7 +565,6 @@ async def test_tunnel_carries_websockets_and_unbuffered_streams(tmp_path):
                 probe.release_stream.set()
                 return first, response.read()
 
-        assert await asyncio.to_thread(websocket_echo) == "ping"
         first, rest = await asyncio.to_thread(stream)
 
     assert first == b"data: one\n\n"
@@ -783,13 +780,10 @@ async def test_loopback_only_websocket_is_closed_to_the_ingress(avibe_config, tm
     )
     async with _running(ui_server.app, tmp_path, with_main_listener=True) as harness:
 
-        def local_echo() -> str:
-            with websocket_connect(f"ws://127.0.0.1:{harness.main_port}/ws/echo", proxy=None) as websocket:
-                websocket.send("ping")
-                return websocket.recv()
-
         # Control: the route answers a loopback client on the ordinary listener.
-        assert "ping" in await asyncio.to_thread(local_echo)
+        async with websocket_connect(f"ws://127.0.0.1:{harness.main_port}/ws/echo", proxy=None) as websocket:
+            await websocket.send("ping")
+            assert "ping" in await websocket.recv()
         statuses = [
             (await asyncio.to_thread(_through_ingress, harness, _request("/ws/echo", host, *upgrade)))[0]
             for host in (HOSTNAME, "localhost", "127.0.0.1:5123")
