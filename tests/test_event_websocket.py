@@ -289,13 +289,13 @@ def test_session_capability_is_only_advertised_after_admission(monkeypatch, tmp_
     assert admitted["event_stream_transport"] == "websocket-sse-v1"
 
 
-# Preserve the sync client's opening deadline, distinct from the frame recv timeout.
+# Opening and receiving a subscribed frame have separate deadlines.
 _DIRECT_WS_OPEN_TIMEOUT_SECONDS = 10
 
 
 async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monkeypatch, tmp_path, caplog):
+    from websockets.asyncio.client import connect
     from websockets.exceptions import InvalidStatus
-    from websockets.sync.client import connect
     from tests.test_direct_ingress import AsyncioByteStream, HOSTNAME, _client_context, _connect, _running
     from tests.ui_server_test_helpers import _save_config, remote_session_cookie
     from vibe import remote_access, ui_server
@@ -386,27 +386,25 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
                     max_gap = max(max_gap, now - last_tick)
                     last_tick = now
 
-            def exchange():
-                nonlocal status, opened
-                status, sock = _connect(harness.transport_port)
-                try:
-                    assert status == 200
-                    with connect(
+            tick = asyncio.create_task(heartbeat())
+            try:
+                with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+                    context = _client_context(harness.certificate.cafile)
+                    # Only the plaintext CONNECT is blocking. From the TLS handshake
+                    # onwards one asyncio transport owns both reads and writes.
+                    status, sock = await asyncio.to_thread(_connect, harness.transport_port)
+                    if status != 200:
+                        sock.close()
+                        raise AssertionError(f"CONNECT returned {status}")
+                    async with connect(
                         f"wss://{HOSTNAME}/api/events", sock=sock,
-                        ssl=_client_context(harness.certificate.cafile), server_hostname=HOSTNAME,
+                        ssl=context, server_hostname=HOSTNAME,
                         origin=f"https://{HOSTNAME}", proxy=None, open_timeout=_DIRECT_WS_OPEN_TIMEOUT_SECONDS,
                         additional_headers={"Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie_value}"},
                     ) as socket:
                         opened = True
-                        assert socket.recv(timeout=2) == ": stream connected\n\n"
-                        return socket.recv(timeout=2)
-                finally:
-                    sock.close()
-
-            tick = asyncio.create_task(heartbeat())
-            try:
-                with caplog.at_level(logging.INFO, logger="uvicorn.error"):
-                    return await asyncio.to_thread(exchange)
+                        assert await asyncio.wait_for(socket.recv(), 2) == ": stream connected\n\n"
+                        return await asyncio.wait_for(socket.recv(), 2)
             except Exception as exc:
                 expected_403 = not cookie_value and isinstance(exc, InvalidStatus) and exc.response.status_code == 403
                 if not opened and not expected_403:
