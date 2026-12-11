@@ -999,6 +999,37 @@ def test_cli_run_reads_do_not_expose_mixed_turn_output(harness, monkeypatch, cap
     assert h.requests.get_run(run.id)["result_text"] == secret
 
 
+def test_fast_runs_list_uses_the_read_only_sqlite_fallback_for_turn_results(harness, tmp_path):
+    from core.handlers.cli_requests import FAST_CLI_VERSION, WarmCliStores, handle_fast_cli_dispatch
+    from storage.background import SQLiteBackgroundTaskStore
+
+    h = harness
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+    _finish(h, turn, [run])
+    h.requests.sqlite_backend.record_run_message(
+        run.id, text="Example mixed reply", error="Example mixed error", terminal_status="failed",
+    )
+    # A controller without the matching wrapper opens the real read-only
+    # SQLite fallback. Use the actual dispatcher, not a mock of its store.
+    controller = SimpleNamespace()
+    stores = controller.cli_control_stores = WarmCliStores(controller)
+    try:
+        assert isinstance(stores.runs_reader, SQLiteBackgroundTaskStore)
+        code, response = asyncio.run(handle_fast_cli_dispatch(controller, {
+            "version": FAST_CLI_VERSION, "argv": ["runs", "list", "--global"],
+            "caller_env": {"AVIBE_SESSION_ID": "sesA"}, "avibe_home": str(tmp_path),
+        }))
+    finally:
+        stores.close()
+    assert code == 200 and response["exit_code"] == 0, response
+    [item] = json.loads(response["stdout"])["runs"]
+    assert item["id"] == run.id
+    assert item["error"] == _private_return("failed")
+
+
 @pytest.mark.parametrize("mixed", [False, True], ids=["harness-only", "mixed"])
 @pytest.mark.parametrize("surface", ["detached-sync", "show-running", "show-terminal-unsettled", "show-carried"])
 def test_cli_active_and_carried_output_uses_accepted_inputs(harness, monkeypatch, capsys, surface, mixed):

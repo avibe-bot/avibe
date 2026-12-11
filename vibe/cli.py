@@ -4367,7 +4367,7 @@ def _run_payload(run: dict, *, brief: bool = False) -> dict:
 
 
 def _cli_run_result_payload(
-    store: TaskExecutionStore, run: dict, *, brief: bool = False,
+    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, brief: bool = False,
     require_settled: bool = False, wait_for_inputs: bool = True,
 ) -> dict:
     """Project a Run for the CLI, which does not authenticate a human at the terminal."""
@@ -4403,7 +4403,7 @@ def _cli_run_result_payload(
 
 
 def _filter_cli_run_output_ledger(
-    store: TaskExecutionStore, run: dict, *, require_settled: bool, wait_for_inputs: bool,
+    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, require_settled: bool, wait_for_inputs: bool,
 ) -> dict:
     """Carried Runs can keep interim outputs from a different Turn."""
     from core.scheduled_tasks import TurnResultPrivacy, classify_turn_result

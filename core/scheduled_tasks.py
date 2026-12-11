@@ -628,8 +628,8 @@ def private_turn_result_message(status: str) -> str:
 
 
 def classify_turn_result(
-    request_store: TaskExecutionStore, run: dict[str, Any], *, recipient_session_id: str | None = None,
-    require_settled: bool = True, wait_for_inputs: bool = True,
+    request_store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict[str, Any], *,
+    recipient_session_id: str | None = None, require_settled: bool = True, wait_for_inputs: bool = True,
 ) -> TurnResultPrivacy:
     """Classify once at egress; snapshot CLI reads need not wait for future input."""
     run_metadata = run.get("metadata")
@@ -638,7 +638,7 @@ def classify_turn_result(
     delivery_id = str(run.get("delivery_id") or "").strip()
     if recipient_session_id == run_session_id or not (terminal_turn_id or delivery_id):
         return TurnResultPrivacy.SHAREABLE
-    store = request_store.sqlite_backend
+    store = request_store if isinstance(request_store, SQLiteBackgroundTaskStore) else request_store.sqlite_backend
     if store is None:
         # Without the store, a referenced Delivery cannot be classified as queued or accepted.
         return TurnResultPrivacy.UNKNOWN
