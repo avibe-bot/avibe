@@ -78,6 +78,7 @@ SEND_DIAGNOSTICS = (
     + rb" value_whitespace_only=" + SEND_TRI + rb" value_len_exact=(0|1|2|3|4\+|unknown)"
     rb"(?: composer_match_kind=(text_view|text_field|none|ambiguous))?)?"
 )
+CONVERSATION_ENTRIES = ("home_composer", "plus_sheet")
 CONVERSATION_COUNTS = ("nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total")
 CONVERSATION_WINDOW_COUNTS = ("window_count", "window_valid_count")
 CONVERSATION_DIMENSIONS = ("window_w", "window_h", "web_w", "web_h")
@@ -123,6 +124,7 @@ LINE = re.compile(
     rb"(?: bar_kinds=([a-z,-]{1,128}) nav_kinds=([a-z,]{1,40}) composer_exists=(true|false)"
     rb" keyboard_up=(true|false) listener_failure=(true|false) open_timeout=(true|false) web_error=(true|false))?)?)?"
     rb"(?: agent_bubble=(true|false|unknown))?"
+    rb"(?: entry=(home_composer|plus_sheet))?"
     rb"(?:" + rb"".join(b" " + key.encode("ascii") + b"=" + CONVERSATION_COUNT for key in CONVERSATION_COUNTS)
     + rb" lookup_path=(name|semantic_nav|row_geometry|coordinate|none) center_tapped=(true|false) sheet_title_seen=(true|false)"
     rb" sheet_error_seen=(true|false) no_project_seen=(true|false)"
@@ -297,11 +299,28 @@ def ordered_kinds(value: str, allowed: tuple[str, ...]) -> bool:
 CONVERSATION_BEFORE_TAP = {
     "no_project", "invalid_window", "web_frame_invalid", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing", "none",
 }
+HOME_CONVERSATION_UNMET = {
+    "no_project", "sheet_error", "ambiguous", "composer_not_ready", "send_not_disabled", "none",
+}
 
 
-def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
+def valid_conversation_fields(fields: list[str], prior_landing: str, entry: str) -> bool:
     (nav, inbox, workbench, new_in_bar, new_total, lookup, tapped, title, error, no_project, unmet, returned, ready, _, landing_by,
      windows, valid_windows, window_w, window_h, web_w, web_h, *frames) = fields
+    if prior_landing and landing_by != {"workbench": "composer", "workbench_member": "tabbar"}.get(prior_landing, "unknown"):
+        return False
+    if entry == "home_composer":
+        return (
+            all(value == "unknown" for value in (
+                nav, inbox, workbench, new_in_bar, new_total, windows, valid_windows, window_w, window_h, web_w, web_h, *frames,
+            ))
+            and (lookup, tapped, title, returned, ready) == ("none", "false", "false", "unknown", "unknown")
+            and (no_project == "true") == (unmet == "no_project")
+            and (error == "true") == (unmet == "sheet_error")
+            and unmet in HOME_CONVERSATION_UNMET
+        )
+    if entry != "plus_sheet":
+        return False
     has_window = window_w != "unknown"
     has_web = web_w != "unknown"
     if has_window != (window_h != "unknown") or has_web != (web_h != "unknown"):
@@ -319,8 +338,6 @@ def valid_conversation_fields(fields: list[str], prior_landing: str) -> bool:
     if lookup == "name" and (
         new_in_bar != "1" or (nav, inbox, workbench, new_total, windows, valid_windows) != ("unknown",) * 6 or has_window or has_web
     ):
-        return False
-    if prior_landing and landing_by != {"workbench": "composer", "workbench_member": "tabbar"}.get(prior_landing, "unknown"):
         return False
     if (no_project == "true") != (unmet == "no_project"):
         return False
@@ -432,7 +449,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             (field or b"").decode("ascii") for field in match.groups()
         )
         page = tail[:len(PAGE_FIELDS)]
-        agent_bubble, *diagnostics = tail[len(PAGE_FIELDS):]
+        agent_bubble, entry, *diagnostics = tail[len(PAGE_FIELDS):]
         account_start = len(diagnostics) - len(ACCOUNT_FIELDS) - 3
         empty_by, *account_diag, account_origins, issues_before = diagnostics[account_start:]
         diagnostics = diagnostics[:account_start]
@@ -485,10 +502,14 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             valid = valid and bool(agent_bubble) and (expected_bubble is None or agent_bubble == expected_bubble)
         else:
             valid = valid and not agent_bubble
+        needs_entry = step == "open_conversation" and (
+            result == "passed" or (result, detail) == ("failed", "new_conversation_unavailable")
+        )
+        valid = valid and bool(entry) == needs_entry
         needs_conversation = (step, result, detail) == ("open_conversation", "failed", "new_conversation_unavailable")
         valid = valid and bool(conversation[0]) == needs_conversation
         if needs_conversation:
-            valid = valid and valid_conversation_fields(conversation, prior_landing)
+            valid = valid and valid_conversation_fields(conversation, prior_landing, entry)
         needs_send = (step, result, detail) == ("send_message", "failed", "no_bubble")
         valid = valid and bool(send[0]) == needs_send
         if needs_send:
@@ -550,7 +571,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 ("issue_first_step", other_first_step), ("issue_first_phase", other_first_phase),
                 ("landing", landing), ("account_signed_in", account), ("observation", observation),
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
-                ("agent_bubble", agent_bubble), *zip(CONVERSATION_FIELDS, conversation),
+                ("agent_bubble", agent_bubble), ("entry", entry), *zip(CONVERSATION_FIELDS, conversation),
                 *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer),
                 ("composer_empty_by", empty_by), *zip(ACCOUNT_FIELDS, account_diag),
                 ("account_unknowns", account_origins), ("issues_before", issues_before),
@@ -743,6 +764,13 @@ def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password
             elif result != "passed":
                 reason = "reviewer_step_unproven"
                 break
+            if step == "open_conversation":
+                entry = fields.get("entry")
+                if (status is not None and entry not in CONVERSATION_ENTRIES) or (
+                    entry is not None and entry not in CONVERSATION_ENTRIES
+                ):
+                    reason = "reviewer_step_unproven"
+                    break
             if (fields.get("ax_issues", "0") != "0"
                     or fields.get("issues_before", "0") not in ({"0", "1"} if limit != "none" else {"0"})
                     or (result == "passed" and (fields.get("issue_type", "none") != "none" or "issue_raw_value" in fields))):

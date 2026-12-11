@@ -265,6 +265,10 @@ struct RehearsalStepContractFixture {
         ]
         for (step, outcomes) in cases {
             for (result, detail) in outcomes {
+                let openConvEntry: RehearsalConversationEntry? =
+                    (step == .openConversation && result == .passed && detail == .ok)
+                    ? .homeComposer
+                    : nil
                 let openConvDiag: RehearsalOpenConversationDiagnostic? =
                     (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
                     ? defaultOpenConversationDiag
@@ -298,12 +302,24 @@ struct RehearsalStepContractFixture {
                         result: result,
                         ms: ms,
                         detail: detail,
+                        openConversationEntry: openConvEntry,
                         openConversationDiagnostic: openConvDiag,
                         sendMessageDiagnostic: sendDiag,
                         sendComposerEmptyBy: sendEmptyBy,
                         accountAndDataDiagnostic: accountDiag,
                         stepIssue: stepIssue
                     ))
+                }
+                if step == .openConversation && result == .passed && detail == .ok {
+                    for ms in msBounds {
+                        print(RehearsalRecordFormatter.formatRecord(
+                            step: .openConversation,
+                            result: .passed,
+                            ms: ms,
+                            detail: .ok,
+                            openConversationEntry: .plusSheet
+                        ))
+                    }
                 }
             }
         }
@@ -1004,6 +1020,10 @@ struct RehearsalStepContractFixture {
         ]
         for (step, outcomes) in postOpenCases {
             for (result, detail) in outcomes {
+                let openConvEntry: RehearsalConversationEntry? =
+                    (step == .openConversation && result == .passed && detail == .ok)
+                    ? .homeComposer
+                    : nil
                 let openConvDiag: RehearsalOpenConversationDiagnostic? =
                     (step == .openConversation && result == .failed && detail == .newConversationUnavailable)
                     ? defaultContinuedOpenConversationDiag
@@ -1027,6 +1047,7 @@ struct RehearsalStepContractFixture {
                     result: result,
                     ms: 10,
                     detail: detail,
+                    openConversationEntry: openConvEntry,
                     openConversationDiagnostic: openConvDiag,
                     sendMessageDiagnostic: sendDiag,
                     sendComposerEmptyBy: sendEmptyBy,
@@ -1034,6 +1055,16 @@ struct RehearsalStepContractFixture {
                     stepIssue: stepIssue,
                     issuesBefore: 1
                 ))
+                if step == .openConversation && result == .passed && detail == .ok {
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .passed,
+                        ms: 10,
+                        detail: .ok,
+                        openConversationEntry: .plusSheet,
+                        issuesBefore: 1
+                    ))
+                }
             }
         }
         for bubble in RehearsalAgentBubble.allCases {
@@ -1370,8 +1401,64 @@ struct RehearsalStepContractFixture {
             }
         }
 
-        // 4. Verify presence guard: `open_conversation` passed/test_issue/skipped NEVER emit the
-        //    diagnostic group even if a non-nil diagnostic struct is passed to `formatRecord`.
+        // 4. Primary home-composer failure diagnostics (`entry=home_composer`): all tab-bar,
+        //    window, and geometry fields remain `unknown`; `center_tapped=false`,
+        //    `lookup_path=none`, `sheet_title_seen=false`, `plus_tap_returned=unknown`,
+        //    `sheet_ready=unknown`, covering every valid home-composer `last_unmet` gate.
+        let homeFailureCases: [(RehearsalOpenConversationUnmetGate, Bool, Bool)] = [
+            (.noProject, true, false),
+            (.sheetError, false, true),
+            (.ambiguous, false, false),
+            (.composerNotReady, false, false),
+            (.sendNotDisabled, false, false),
+            (.none, false, false),
+        ]
+        for (gate, noProject, sheetError) in homeFailureCases {
+            for backTapped in [false, true] {
+                for landingBy in RehearsalOpenConversationLandingBy.allCases {
+                    let diag = RehearsalOpenConversationDiagnostic(
+                        entry: .homeComposer,
+                        navContainers: nil,
+                        inboxItems: nil,
+                        workbenchLinks: nil,
+                        newInBar: nil,
+                        newTotal: nil,
+                        lookupPath: .none,
+                        centerTapped: false,
+                        sheetTitleSeen: false,
+                        sheetErrorSeen: sheetError,
+                        noProjectSeen: noProject,
+                        lastUnmet: gate,
+                        plusTapReturned: .unknown,
+                        sheetReady: .unknown,
+                        backTappedFirst: backTapped,
+                        landingBy: landingBy
+                    )
+                    print(RehearsalRecordFormatter.formatRecord(
+                        step: .openConversation,
+                        result: .failed,
+                        ms: backTapped ? RehearsalRecordFormatter.maxMilliseconds : 0,
+                        detail: .newConversationUnavailable,
+                        openConversationDiagnostic: diag,
+                        issuesBefore: nil
+                    ))
+                    if landingBy == .tabbar {
+                        print(RehearsalRecordFormatter.formatRecord(
+                            step: .openConversation,
+                            result: .failed,
+                            ms: RehearsalRecordFormatter.maxMilliseconds,
+                            detail: .newConversationUnavailable,
+                            openConversationDiagnostic: diag,
+                            issuesBefore: 1
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 5. Verify presence guard: `open_conversation` passed/test_issue/skipped NEVER emit the
+        //    diagnostic group even if a non-nil diagnostic struct is passed to `formatRecord`, and
+        //    `test_issue`/`skipped` NEVER emit `entry=` even when `openConversationEntry` is passed.
         let guardStepIssue = RehearsalStepIssueDiagnostic(
             issueType: .system,
             issueClass: .snapshotTimeout,
@@ -1380,9 +1467,19 @@ struct RehearsalStepContractFixture {
             firstStep: .openConversation,
             firstPhase: .stepBody
         )
+        for entry in RehearsalConversationEntry.allCases {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .openConversation,
+                result: .passed,
+                ms: 42,
+                detail: .ok,
+                openConversationEntry: entry,
+                openConversationDiagnostic: defaultOpenConversationDiag,
+                issuesBefore: nil
+            ))
+        }
         for (result, detail) in [
-            (RehearsalResult.passed, RehearsalDetail.ok),
-            (.failed, .testIssue),
+            (RehearsalResult.failed, RehearsalDetail.testIssue),
             (.skipped, .afterFailure),
         ] {
             print(RehearsalRecordFormatter.formatRecord(
@@ -1390,6 +1487,7 @@ struct RehearsalStepContractFixture {
                 result: result,
                 ms: 42,
                 detail: detail,
+                openConversationEntry: .homeComposer,
                 openConversationDiagnostic: defaultOpenConversationDiag,
                 stepIssue: (result == .failed && detail == .testIssue) ? guardStepIssue : nil,
                 issuesBefore: nil
