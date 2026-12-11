@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { createInstance } from 'i18next';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -270,5 +270,58 @@ describe('WorkbenchSidebar scale & render isolation', () => {
     expect(nextOrder[0]).toBe('proj_1');
     expect(nextOrder[1]).toBe('proj_0');
     expect(nextOrder[179]).toBe('proj_179');
+  });
+
+  it('keeps the project list IntersectionObserver attached across Projects collapse and expand toggles', () => {
+    const observers: Array<{
+      cb: IntersectionObserverCallback;
+      root: Element | Document | null;
+      observed: Element[];
+      disconnected: boolean;
+    }> = [];
+    class MockIntersectionObserver {
+      private record: (typeof observers)[number];
+      constructor(cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.record = { cb, root: options?.root ?? null, observed: [], disconnected: false };
+        observers.push(this.record);
+      }
+      observe(el: Element) {
+        this.record.observed.push(el);
+      }
+      unobserve() {}
+      disconnect() {
+        this.record.disconnected = true;
+      }
+      takeRecords() {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+    try {
+      store.expanded = new Set();
+      render(renderSidebar('/'));
+
+      const toggle = screen.getByRole('button', { name: en.workbench.projectsLabel });
+      // Collapse and re-expand the Projects section.
+      fireEvent.click(toggle);
+      expect(screen.queryByText('Project 0')).toBeNull();
+      fireEvent.click(toggle);
+      expect(screen.getByText('Project 0')).toBeTruthy();
+      expect(screen.queryByText('Project 60')).toBeNull();
+
+      // The project-list IntersectionObserver stayed attached to the mounted scroll container & sentinel.
+      const active = observers.find((o) => !o.disconnected && o.observed.length > 0);
+      expect(active).toBeTruthy();
+      expect((active!.root as HTMLElement | null)?.id).toBe('workbench-project-list');
+
+      // Triggering intersection loads the next batch of 60 projects automatically.
+      act(() => {
+        active!.cb([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+      });
+      expect(screen.getByText('Project 60')).toBeTruthy();
+      expect(screen.getByText('Project 119')).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

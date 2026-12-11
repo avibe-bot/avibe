@@ -171,4 +171,74 @@ describe('DevicesPage scale & render isolation', () => {
     const hostDev = enriched.find((d) => d.id === 'host')!;
     expect(hostDev.recent).toEqual([]);
   });
+
+  it('still updates offline lastActiveAt relative labels and midnight Today/Yesterday labels when server payloads are unchanged', async () => {
+    // Use local 23:57:00 so advancing 2 minutes crosses the relative-time bucket and 5 minutes crosses local midnight.
+    const startLocal = new Date(2026, 11, 11, 23, 57, 0).getTime();
+    vi.setSystemTime(startLocal);
+    const offlineAt = new Date(startLocal - 60_000).toISOString(); // 1 minute ago
+    const activityAt = new Date(startLocal - 120_000).toISOString(); // today 23:55
+
+    const offlineDevice: Device = {
+      id: 'offline_phone',
+      group: 'mine',
+      kind: 'iphone',
+      name: 'Offline Phone',
+      account: 'max@example.test',
+      client: { kind: 'app' },
+      lastActiveAt: offlineAt,
+      functions: [],
+    };
+    vi.spyOn(devicesApi, 'devices').mockImplementation(() =>
+      Promise.resolve({ devices: [offlineDevice], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: 'health' }),
+    );
+    vi.spyOn(devicesApi, 'status').mockImplementation(() =>
+      Promise.resolve({ ok: true, enabled: true, paired: true, running: true, public_url: `https://${host}` } as never),
+    );
+    vi.spyOn(devicesApi, 'activity').mockImplementation(() =>
+      Promise.resolve({
+        items: [{ id: 'act_today', deviceId: 'offline_phone', at: activityAt, device: 'Offline Phone', event: { kind: 'signedIn' } }],
+        nextCursor: null,
+      }),
+    );
+
+    const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
+    render(
+      <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities }}>
+        <MemoryRouter initialEntries={['/settings/remote-access']}>
+          <Routes>
+            <Route path="/settings/remote-access" element={<DevicesPage />} />
+          </Routes>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getAllByText('1 分钟前').length).toBeGreaterThan(0);
+    expect(screen.getByText(/今天 23:55/)).toBeTruthy();
+
+    // Sub-minute useNow ticks (15 s) within the same 1-minute bucket trigger ZERO DevicesPageView renders.
+    counters.viewRenders = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(counters.viewRenders).toBe(0);
+
+    // Crossing the 1-minute rounding boundary (+45 s → total +60 s) updates the offline relative label.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(45_000);
+    });
+    expect(counters.viewRenders).toBe(1);
+    expect(screen.getAllByText('2 分钟前').length).toBeGreaterThan(0);
+
+    // Advance past local midnight (23:58 → 00:01): activity label updates from Today to Yesterday.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3 * 60_000);
+    });
+    expect(screen.getByText(/昨天 23:55/)).toBeTruthy();
+  });
 });

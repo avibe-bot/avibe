@@ -25,8 +25,8 @@ import { deviceUsing, directCertificateDate } from '@/lib/remoteAccessDirect';
 import { useNativeDirectPath } from '../remoteAccess/useNativeDirectPath';
 import { DevicesApiError, LostAnswer, devicesApi as api, type RenamePreview, type ResetAction } from './api';
 import { clearClaimMarker, returnRefusal } from './claimFlow';
-import { ConnectionPageView } from './ConnectionPageView';
-import { keepIfEqual, useStableOptimizeState } from './devicesPerf';
+import { ConnectionPageView, type ConnectionPageViewProps } from './ConnectionPageView';
+import { computeConnectionTimeDisplayKey, keepIfEqual, useStableOptimizeState } from './devicesPerf';
 import { CONNECTION_ADDRESS_PATH, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT } from './paths';
 import { renameDevices } from './rules';
 import type {
@@ -72,7 +72,13 @@ const preferenceOf = (choice: NativeDirectChoice): DirectPreference => ({
 });
 
 type Preview = RenamePreview & { name: string };
-const MemoConnectionPageView = memo(ConnectionPageView);
+const MemoConnectionPageView = memo(function MemoConnectionPageView({
+  timeDisplayKey: _timeDisplayKey,
+  ...props
+}: ConnectionPageViewProps & { timeDisplayKey: string }) {
+  void _timeDisplayKey;
+  return <ConnectionPageView {...props} />;
+});
 
 export function ConnectionPage() {
   const { t, i18n } = useTranslation();
@@ -873,8 +879,15 @@ export function ConnectionPage() {
     openLinkInNewContext(`${window.location.origin}${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`, 'noopener,noreferrer');
   }, []);
 
+  const returnedToAutomaticAt = shown?.returnedToAutomatic?.at;
+  const timeDisplayKey = useMemo(
+    () => computeConnectionTimeDisplayKey(preference, returnedToAutomaticAt, now),
+    [now, preference, returnedToAutomaticAt],
+  );
+
   return (
     <MemoConnectionPageView
+      timeDisplayKey={timeDisplayKey}
       load={load}
       connection={shown}
       tunnel={tunnel}

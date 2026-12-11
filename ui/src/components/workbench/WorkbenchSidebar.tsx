@@ -1359,67 +1359,82 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
           </button>
         </div>
 
-        {projectsOpen && <div ref={projectListRef} id="workbench-project-list" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5">
-          {projectsSkeleton && <SidebarProjectRowsSkeleton rows={4} />}
-          {projectsError && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11px] text-destructive-ink">
-              {t('workbench.projectsLoadError')}
-            </div>
+        {/* Keep the scroll root and incremental sentinel mounted across Projects
+            collapse/expand toggles so useIncrementalList's IntersectionObserver
+            stays attached and preserves the sticky high-water mark. */}
+        <div
+          ref={projectListRef}
+          id="workbench-project-list"
+          aria-hidden={!projectsOpen || undefined}
+          className={clsx(
+            'flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5',
+            !projectsOpen && 'hidden',
           )}
-          {/* True empty state — a real row, not a centered illustration. */}
-          {projects !== null && projects.length === 0 && (
-            <div className="flex items-center gap-[7px] rounded-md px-1.5 py-[7px]">
-              <FolderPlus className="size-[14px] shrink-0 text-muted" />
-              <span className="min-w-0 truncate text-[11px] text-muted">{t('workbench.projectsEmpty')}</span>
-            </div>
+        >
+          {projectsOpen && (
+            <>
+              {projectsSkeleton && <SidebarProjectRowsSkeleton rows={4} />}
+              {projectsError && (
+                <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11px] text-destructive-ink">
+                  {t('workbench.projectsLoadError')}
+                </div>
+              )}
+              {/* True empty state — a real row, not a centered illustration. */}
+              {projects !== null && projects.length === 0 && (
+                <div className="flex items-center gap-[7px] rounded-md px-1.5 py-[7px]">
+                  <FolderPlus className="size-[14px] shrink-0 text-muted" />
+                  <span className="min-w-0 truncate text-[11px] text-muted">{t('workbench.projectsEmpty')}</span>
+                </div>
+              )}
+              {visibleProjects !== null && visibleProjects.length > 0 && <FlipList ids={tree.ids} group={tree.group} className="flex flex-col gap-0.5">
+              <SortableProjectList
+                projects={visibleProjects}
+                disabled={!canManageProjects || isReorderingProjects}
+                onReorder={handleReorderProjects}
+              >
+                {(project, dragHandle) => {
+                  const expanded = isExpanded(project.id);
+                  const state = sessionsOf(project.id);
+                  const projectActiveSessionId =
+                    expanded && activeSessionId && state.sessions?.some((s) => s.id === activeSessionId)
+                      ? activeSessionId
+                      : null;
+                  return (
+                    <ProjectRow
+                      key={project.id}
+                      className={projectsHandover}
+                      dragHandle={dragHandle}
+                      project={project}
+                      expanded={expanded}
+                      sessions={state.sessions}
+                      activeSessionId={projectActiveSessionId}
+                      loading={state.loading}
+                      loadingMore={state.loadingMore}
+                      hasMore={!!state.cursor}
+                      onLoadMore={loadMore}
+                      onToggle={toggleExpanded}
+                      onCreateSession={handleCreateSession}
+                      creatingSession={creatingSession(project.id)}
+                      canChat={canChat && project.capabilities.can_chat}
+                      canManageMetadata={canManageProjects || project.capabilities.can_chat}
+                      canManageProjects={canManageProjects}
+                      canArchive={canManageProjects}
+                      canOpenInEditor={canUseApps}
+                      canEditAgentsMd={canManageProjects}
+                      unreadBySession={expanded ? unreadBySession : EMPTY_UNREAD}
+                      onRename={renameProject}
+                      onArchive={archiveProject}
+                      onNavigate={stableNavigate}
+                      scrollRootRef={projectListRef}
+                    />
+                  );
+                }}
+              </SortableProjectList>
+              </FlipList>}
+            </>
           )}
-          {visibleProjects !== null && visibleProjects.length > 0 && <FlipList ids={tree.ids} group={tree.group} className="flex flex-col gap-0.5">
-          <SortableProjectList
-            projects={visibleProjects}
-            disabled={!canManageProjects || isReorderingProjects}
-            onReorder={handleReorderProjects}
-          >
-            {(project, dragHandle) => {
-              const expanded = isExpanded(project.id);
-              const state = sessionsOf(project.id);
-              const projectActiveSessionId =
-                expanded && activeSessionId && state.sessions?.some((s) => s.id === activeSessionId)
-                  ? activeSessionId
-                  : null;
-              return (
-                <ProjectRow
-                  key={project.id}
-                  className={projectsHandover}
-                  dragHandle={dragHandle}
-                  project={project}
-                  expanded={expanded}
-                  sessions={state.sessions}
-                  activeSessionId={projectActiveSessionId}
-                  loading={state.loading}
-                  loadingMore={state.loadingMore}
-                  hasMore={!!state.cursor}
-                  onLoadMore={loadMore}
-                  onToggle={toggleExpanded}
-                  onCreateSession={handleCreateSession}
-                  creatingSession={creatingSession(project.id)}
-                  canChat={canChat && project.capabilities.can_chat}
-                  canManageMetadata={canManageProjects || project.capabilities.can_chat}
-                  canManageProjects={canManageProjects}
-                  canArchive={canManageProjects}
-                  canOpenInEditor={canUseApps}
-                  canEditAgentsMd={canManageProjects}
-                  unreadBySession={expanded ? unreadBySession : EMPTY_UNREAD}
-                  onRename={renameProject}
-                  onArchive={archiveProject}
-                  onNavigate={stableNavigate}
-                  scrollRootRef={projectListRef}
-                />
-              );
-            }}
-          </SortableProjectList>
-          </FlipList>}
           {hasMoreProjects && <div ref={projectsSentinelRef} aria-hidden="true" className="h-px shrink-0" />}
-          {hasMoreProjects && (
+          {projectsOpen && hasMoreProjects && (
             <button
               type="button"
               onClick={loadMoreProjects}
@@ -1429,7 +1444,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
               {t('workbench.sessionsLoadMore')}
             </button>
           )}
-        </div>}
+        </div>
       </div>
 
       {showNewProject && canCreateProject && (

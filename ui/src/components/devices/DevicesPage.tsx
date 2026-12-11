@@ -17,8 +17,8 @@ import { useLatestRef } from '@/lib/useLatestRef';
 import { copyTextToClipboard } from '@/lib/utils';
 import { DevicesApiError, LostAnswer, devicesApi as api } from './api';
 import { awayOnClaim, returnRefusal } from './claimFlow';
-import { DevicesPageView } from './DevicesPageView';
-import { enrichDevicesWithActivity, keepIfEqual, useStableOptimizeState } from './devicesPerf';
+import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
+import { computeDevicesTimeDisplayKey, enrichDevicesWithActivity, keepIfEqual, useStableOptimizeState } from './devicesPerf';
 import { deviceName } from './format';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
 import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
@@ -37,7 +37,13 @@ const FOLLOW_STEPS_MS = [2_000, 4_000, 8_000, 15_000];
 /** How long one thing is followed. After that the ordinary refresh is what reads. */
 const FOLLOW_FOR_MS = 120_000;
 const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null };
-const MemoDevicesPageView = memo(DevicesPageView);
+const MemoDevicesPageView = memo(function MemoDevicesPageView({
+  timeDisplayKey: _timeDisplayKey,
+  ...props
+}: DevicesPageViewProps & { timeDisplayKey: string }) {
+  void _timeDisplayKey;
+  return <DevicesPageView {...props} />;
+});
 
 const hostOf = (status: RemoteAccessStatus | null): string | null => {
   if (!status?.public_url) return null;
@@ -670,8 +676,14 @@ export function DevicesPage() {
   const handleOpenDownloads = useCallback(() => openLinkInNewContext(AVIBE_DOWNLOAD_URL, 'noopener,noreferrer'), []);
   const handleBack = useCallback(() => go(DEVICES_PATH), [go]);
 
+  const timeDisplayKey = useMemo(
+    () => computeDevicesTimeDisplayKey(devices, activity, snapshot.unlinkedHealth, now),
+    [activity, devices, now, snapshot.unlinkedHealth],
+  );
+
   return (
     <MemoDevicesPageView
+      timeDisplayKey={timeDisplayKey}
       reach={reach}
       devices={devices}
       list={listRead === 'known' ? undefined : listRead}

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import type { Device, DeviceActivity, OptimizeState } from './types';
+import type { Device, DeviceActivity, DirectPreference, OptimizeState, UnlinkedHealth } from './types';
 
 /**
  * Fast structural equality for JSON-shaped API payloads so identical 30 s
@@ -87,4 +87,70 @@ export function useStableOptimizeState(optimize: OptimizeState): OptimizeState {
       wait,
     };
   }, [optimize.busy, optimize.disabled, optimize.started, optimize.problem, waitKind, waitTime]);
+}
+
+function localDayKey(now: number): string {
+  const d = new Date(now);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+/**
+ * Bucket matching `formatRelativeTime` / `deviceTime(..., 'ago')` so memoized
+ * views re-render when and only when a visible relative-time string changes.
+ */
+function relativeTimeBucket(iso: string, now: number): string {
+  const then = Date.parse(iso);
+  if (!Number.isFinite(then)) return '';
+  const diffSec = Math.round((now - then) / 1000);
+  if (diffSec < 60) return 'now';
+  const mins = Math.round(diffSec / 60);
+  if (mins < 60) return `m:${mins}`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `h:${hours}`;
+  const days = Math.round(hours / 24);
+  if (days <= 7) return `d:${days}`;
+  return 'old';
+}
+
+/**
+ * Compute a compact key representing all time-dependent labels rendered by
+ * `DevicesPageView` (`deviceTime(..., 'ago' | 'stamp' | 'date')`, `timeParts`,
+ * `signedInText`): changes at local midnight whenever dated labels exist, and
+ * at the exact relative-time bucket boundary for offline `lastActiveAt` rows.
+ */
+export function computeDevicesTimeDisplayKey(
+  devices: readonly Device[],
+  activity: readonly DeviceActivity[],
+  unlinkedHealth: readonly UnlinkedHealth[],
+  now: number,
+): string {
+  let hasDated = activity.length > 0 || unlinkedHealth.some((item) => Boolean(item.lastSeenAt));
+  const agoBuckets: string[] = [];
+  for (let i = 0; i < devices.length; i += 1) {
+    const d = devices[i];
+    if (!hasDated) {
+      if (d.signedInAt || d.lastActiveAt || d.functions.some((fn) => fn.kind === 'health' && Boolean(fn.syncedAt))) {
+        hasDated = true;
+      }
+    }
+    if (!d.online && d.lastActiveAt) {
+      agoBuckets.push(`${d.id}=${relativeTimeBucket(d.lastActiveAt, now)}`);
+    }
+  }
+  if (!hasDated && agoBuckets.length === 0) return '';
+  return agoBuckets.length > 0 ? `${localDayKey(now)}|${agoBuckets.join(',')}` : localDayKey(now);
+}
+
+/**
+ * Compute a compact key for time-dependent labels in `ConnectionPageView`
+ * (`preference.reverted.at` and `returnedToAutomatic.at`), which depend only
+ * on the local calendar day ("Today" / "Yesterday" / date).
+ */
+export function computeConnectionTimeDisplayKey(
+  preference: DirectPreference | undefined,
+  returnedToAutomaticAt: string | undefined,
+  now: number,
+): string {
+  if (!preference?.reverted && !returnedToAutomaticAt) return '';
+  return localDayKey(now);
 }
