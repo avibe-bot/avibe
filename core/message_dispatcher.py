@@ -3165,12 +3165,15 @@ class ConsolidatedMessageDispatcher:
             if is_error and mutates_turn_lifecycle and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
                 payload = context.platform_specific or {}
                 registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
-                unprocessed = getattr(registry, "unprocessed_route_failure", None)
+                failure_facts = getattr(registry, "unprocessed_route_failure_facts", None)
                 target = payload.get("agent_session_target") or {}
                 backend = str(payload.get("agent_backend") or (target.get("agent_backend") if isinstance(target, dict) else "") or "")
-                if callable(unprocessed) and unprocessed(str(payload.get("turn_token") or ""), backend=backend) is True:
+                facts = failure_facts(str(payload.get("turn_token") or ""), backend=backend) if callable(failure_facts) else None
+                if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):
                     output_semantics = replace(output_semantics, metadata={
-                        **output_semantics.metadata, "unprocessed_model_route_failure": True,
+                        **output_semantics.metadata,
+                        "unprocessed_model_route_failure": True,
+                        "outage_route": [facts.backend, facts.model],
                     })
             output_semantics = self._output_with_implicit_turn_failure_notification(
                 context,

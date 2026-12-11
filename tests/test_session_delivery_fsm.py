@@ -4976,7 +4976,9 @@ def test_accepted_opencode_turn_without_restored_identity_stays_live(managers) -
     assert starts == []
 
 
-def test_second_unknown_start_retires_delivery_and_unblocks_fifo(managers) -> None:
+@pytest.mark.parametrize("recovery_trial", [False, True], ids=["ordinary", "held-trial"])
+def test_second_unknown_start_retires_delivery_and_unblocks_fifo(managers, recovery_trial) -> None:
+    """HFR-492: a held trial must not inherit the ordinary unknown-start replay policy."""
     first, restarted, engine, _engine_b, starts = managers
     settlements: list[tuple[list[str], str]] = []
     settlement_service = SimpleNamespace(
@@ -5000,6 +5002,8 @@ def test_second_unknown_start_retires_delivery_and_unblocks_fifo(managers) -> No
         )
     )
     run_id = "run-unknown-start-retry"
+    if recovery_trial:
+        _seed_session(engine, "ses_caller")
     now = "2026-08-01T00:00:00Z"
     with engine.begin() as conn:
         conn.execute(
@@ -5010,6 +5014,7 @@ def test_second_unknown_start_retires_delivery_and_unblocks_fifo(managers) -> No
                 status="running",
                 cancel_requested=0,
                 session_id="ses_fsm",
+                callback_session_id="ses_caller" if recovery_trial else None,
                 delivery_id=str(outcome.delivery_id),
                 created_at=now,
                 started_at=now,
@@ -5017,8 +5022,31 @@ def test_second_unknown_start_retires_delivery_and_unblocks_fifo(managers) -> No
                 metadata_json="{}",
             )
         )
+    if recovery_trial:
+        # Reproduce the durable handoff at the crash cut independently of the
+        # half-open scheduler: native got the prompt, but its receipt is lost.
+        with engine.begin() as conn:
+            row = delivery_store.get_delivery(conn, str(outcome.delivery_id))
+            assert row is not None and row["state"] == "claimed"
+            assert delivery_store.cas_delivery(
+                conn, row["id"], expected_version=row["version"], expected_states=("claimed",), values={},
+                history_event={"kind": "outage_trial", "turn_id": str(outcome.turn_id)},
+            )
     restarted._active_identity = lambda *_args: None
     asyncio.run(restarted.recover_durable_delivery_state())
+    if recovery_trial:
+        assert len(starts) == 1, "a lost receipt cannot prove that resending would be safe"
+        held = _row(engine, str(outcome.delivery_id))
+        assert held["state"] == "retired" and held["dispatch_text"] == "retry once"
+        with engine.connect() as conn:
+            assert conn.execute(select(agent_runs.c.delivery_id).where(agent_runs.c.id == run_id)).scalar_one() == held["id"]
+        asyncio.run(restarted.recover_durable_delivery_state())
+        assert len(starts) == 1
+        with engine.connect() as conn:
+            assert conn.scalars(select(messages.c.content_text).where(messages.c.session_id == "ses_caller")).all() == [
+                "These runs couldn't finish; retry them if you still need the results: run-unknown-start-retry",
+            ]
+        return
     assert len(starts) == 2
 
     with engine.begin() as conn:

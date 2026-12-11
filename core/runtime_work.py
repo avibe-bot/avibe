@@ -96,6 +96,7 @@ _DEFAULT_SCAN_PAGE_SIZE = 32
 _DEFAULT_SCAN_CONTINUATION_PAGES = 8
 _DEFAULT_RETRY_BACKOFF_SECONDS = 1.0
 _DEFAULT_OVERDUE_SECONDS = 30.0
+OUTAGE_RECHECK_SECONDS = 5.0
 
 
 class RuntimeWorkLane(str, Enum):
@@ -362,6 +363,12 @@ class RuntimeWorkSupervisor:
             # A closing generation may lose a hint; the next controller's
             # startup reconciliation is the durable recovery boundary.
             pass
+
+    def notify_lane_after(self, lane: RuntimeWorkLane, delay: float) -> None:
+        """Schedule an eligibility recheck from that lane's loop-owned worker."""
+        registration = self._registrations.get(lane)
+        if registration is not None and registration.live:
+            self.notify_after(registration.token, delay)
 
     def notify_after(
         self,

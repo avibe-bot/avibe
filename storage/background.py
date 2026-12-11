@@ -2501,7 +2501,7 @@ def _owed_failure_notice_for_transition(
     is still declining that report; that is not Session teardown.
     """
 
-    if normalize_run_status(status) != "failed":
+    if normalize_run_status(status) != "failed" or metadata.get("outage_action_summary"):
         return None
     existing = metadata.get(OWED_FAILURE_NOTICE_KEY)
     if isinstance(existing, dict) and str(existing.get("state") or "").strip():

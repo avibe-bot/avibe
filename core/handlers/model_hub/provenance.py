@@ -1297,19 +1297,24 @@ class TurnCorrelationRegistry:
                 return None
             return trace.terminal_outcome
 
-    def unprocessed_route_failure(self, turn_id: str, *, backend: str) -> bool:
+    def unprocessed_route_failure_facts(self, turn_id: str, *, backend: str) -> TurnSupplyFacts | None:
         """Positive, exact Turn evidence for retaining work after a temporary refusal."""
         with self._lock:
             trace = self._readable_trace(turn_id, backend, allow_closed=True, allow_acknowledged=True)
             projection = self.terminal_projection(turn_id, backend=backend)
-            return bool(
+            if (
                 trace is not None and not trace.model_output_possible
                 and projection is not None and not projection.stream_started
                 and projection.outcome in {"exhausted", "no_candidate"}
                 and projection.supply_facts is not None
                 and projection.supply_facts.supply_state == "waiting"
                 and projection.supply_facts.blockers
-            )
+            ):
+                return projection.supply_facts
+            return None
+
+    def unprocessed_route_failure(self, turn_id: str, *, backend: str) -> bool:
+        return self.unprocessed_route_failure_facts(turn_id, backend=backend) is not None
 
     def recovery_snapshot(self, turn_id: str) -> list[dict]:
         with self._lock:

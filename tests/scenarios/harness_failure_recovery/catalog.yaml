@@ -4446,6 +4446,48 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_model_outage_does_not_turn_notices_into_work_or_lose_an_input
+  - id: HFR-491
+    name: an idle half-open route trials its oldest retained Harness input without a dummy message
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_oldest_held_input_is_the_trial_on_an_idle_route
+  - id: HFR-492
+    name: a held trial whose native acceptance is unknown is not sent twice after restart
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_session_delivery_fsm.py::test_second_unknown_start_retires_delivery_and_unblocks_fifo
+  - id: HFR-493
+    name: Sessions on the same route share one trial slot and preserve original input order
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_only_the_oldest_session_can_trial_a_shared_route
+  - id: HFR-494
+    name: the production outage trial handoff survives a lost native receipt without resending
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_half_open_trial_crash_does_not_send_again
+  - id: HFR-495
+    name: a failed trial that has already acted is not replayed and leaves one actionable summary
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_trial_with_an_action_is_not_carried_again
+  - id: HFR-496
+    name: a cooling held input does not monopolize its Session partition or delay fresh input
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_held_delivery_scan_leaves_its_session_partition_free
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor

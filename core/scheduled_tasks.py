@@ -52,6 +52,7 @@ from core.runtime_activation import (
 )
 from core.runtime_recovery import FallbackRequestRecoveryHandler
 from core.runtime_work import (
+    OUTAGE_RECHECK_SECONDS,
     RuntimeWorkHandler,
     RuntimeWorkItem,
     RuntimeWorkLane,
@@ -611,7 +612,7 @@ class _PendingClaimedTerminal:
 #: Allow late native acceptance to settle without holding a Run return forever.
 _CALLBACK_INPUT_WAIT = timedelta(minutes=1)
 # Readiness is advisory; recheck held notices without occupying the Session's scan partition.
-_FAILURE_NOTICE_RECHECK_SECONDS = 5.0
+_FAILURE_NOTICE_RECHECK_SECONDS = OUTAGE_RECHECK_SECONDS
 
 
 class TurnInputsPending(RuntimeError):

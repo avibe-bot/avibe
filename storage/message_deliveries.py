@@ -39,6 +39,7 @@ from storage.delivery_states import (
 )
 from storage.models import (
     DELIVERY_SESSION_ORDER_PREDICATE,
+    agent_events,
     agent_runs,
     agent_sessions,
     message_deliveries,
@@ -46,6 +47,7 @@ from storage.models import (
     session_turn_replies,
     session_turns,
     show_session_events,
+    state_meta,
 )
 
 
@@ -2332,6 +2334,17 @@ def _carry_reason(turn: dict[str, Any]) -> str | None:
     return None
 
 
+OUTAGE_TRIAL_KIND = "outage_trial"
+
+
+def is_outage_trial(delivery: dict[str, Any], turn_id: str) -> bool:
+    """Only a claim for this exact Turn opts out of ordinary start replay."""
+    return any(
+        isinstance(event, dict) and event.get("kind") == OUTAGE_TRIAL_KIND and event.get("turn_id") == turn_id
+        for event in _history(delivery.get("delivery_history_json"))["events"]
+    )
+
+
 TURN_CARRY_RELEASE_KIND = "turn_carry_release"
 
 
@@ -2358,8 +2371,107 @@ def is_failure_notice_run(source_kind: Any, source_actor: Any) -> bool:
     actor = str(source_actor or "")
     return actor.endswith((
         f"{TURN_CARRY_NOTICE_ACTOR_MARKER}parked", f"{TURN_CARRY_NOTICE_ACTOR_MARKER}exhausted",
+        f"{TURN_CARRY_NOTICE_ACTOR_MARKER}outage",
         f"{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}failed", f"{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}canceled",
     ))
+
+
+def outage_route(conn: Connection, delivery: dict[str, Any]) -> tuple[str, str] | None:
+    """Exact outage carries only; PR 1's ordinary parked rows do not qualify."""
+    carry = turn_carry(delivery)
+    if not carry or not waiting_for_external_input(delivery):
+        return None
+    route = carry.get("outage_route")
+    if isinstance(route, list) and len(route) == 2 and all(isinstance(value, str) and value for value in route):
+        return route[0], route[1]
+    # PR 1 stored only the verdict. Use the Session's pinned selection as the
+    # upgrade fallback, not an unrelated model or a generic parked carry.
+    turn = get_turn(conn, str(carry.get("source_turn_id") or ""))
+    provenance = _json_object(_json_object((turn or {}).get("terminal_evidence_json")).get("output_provenance"))
+    if turn is None or provenance.get("unprocessed_model_route_failure") is not True:
+        return None
+    binding = conn.execute(select(agent_sessions.c.agent_backend, agent_sessions.c.model).where(
+        agent_sessions.c.id == delivery.get("session_id"),
+    )).one_or_none()
+    if binding is None or not binding.model or binding.agent_backend != turn["backend"]:
+        return None
+    return binding.agent_backend, binding.model
+
+
+def outage_trial_slots(conn: Connection, route: tuple[str, str], *, verified: bool) -> bool:
+    """One route slot, held by an exact Turn rather than a timer or process."""
+    owner = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _outage_slot_key(route)))
+    turn = get_turn(conn, str(_json_object(owner).get("turn_id") or ""))
+    return bool(turn and (turn["state"] == "starting" or (not verified and turn["state"] == "active")))
+
+
+def _outage_slot_key(route: tuple[str, str]) -> str:
+    return "harness_outage_turn:" + _canonical_json(route)
+
+
+def record_outage_trial_slot(conn: Connection, route: tuple[str, str], turn_id: str) -> None:
+    values = {"value_json": _canonical_json({"turn_id": turn_id}), "updated_at": turn_now_iso()}
+    statement = sqlite_insert(state_meta).values(key=_outage_slot_key(route), **values)
+    conn.execute(statement.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+
+
+def oldest_outage_hold(conn: Connection, route: tuple[str, str]) -> dict[str, Any] | None:
+    """Find the oldest live queued Delivery, never scanning accepted history."""
+    rows = conn.execute(select(message_deliveries).join(
+        agent_sessions, agent_sessions.c.id == message_deliveries.c.session_id,
+    ).where(
+        agent_sessions.c.status == "active",
+        agent_sessions.c.agent_backend == route[0],
+        message_deliveries.c.state == "queued",
+        message_deliveries.c.delivery_history_json.like('%"wait_for_input":true%'),
+    )).mappings()
+    return min(
+        (dict(row) for row in rows if outage_route(conn, dict(row)) == route),
+        key=lambda row: (row["submitted_at"], row["id"]), default=None,
+    )
+
+
+def _outage_success_key(route: tuple[str, str]) -> str:
+    return "harness_outage_success:" + _canonical_json(route)
+
+
+def outage_hold_generation(conn: Connection, route: tuple[str, str]) -> str | None:
+    value = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _outage_success_key(route)))
+    generation = _json_object(value).get("generation")
+    return str(generation) if generation else None
+
+
+def record_outage_route_success(conn: Connection, route: tuple[str, str], observed_at: str) -> bool:
+    """Only while there is held work: persist the Hub's exact observation across restart."""
+    key = _outage_success_key(route)
+    pending = conn.execute(select(state_meta.c.value_json, state_meta.c.updated_at).where(state_meta.c.key == key)).one_or_none()
+    info = _json_object(pending.value_json) if pending else {}
+    if not pending or info.get("verified") or datetime.fromisoformat(pending.updated_at) > datetime.fromisoformat(observed_at):
+        return False
+    written = conn.execute(update(state_meta).where(
+        state_meta.c.key == key, state_meta.c.value_json == pending.value_json,
+    ).values(value_json=_canonical_json({**info, "verified": True}), updated_at=observed_at))
+    return bool(written.rowcount)
+
+
+def mark_outage_route_waiting(conn: Connection, route: tuple[str, str]) -> None:
+    # Equality is generation-based, not wall-clock time. A late steer can add
+    # an older original input while a read-only FIFO scan is in progress.
+    values = {"value_json": _canonical_json({"generation": uuid.uuid4().hex}), "updated_at": turn_now_iso()}
+    statement = sqlite_insert(state_meta).values(key=_outage_success_key(route), **values)
+    conn.execute(statement.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+
+
+def has_verified_outage_recovery(conn: Connection, delivery: dict[str, Any], route: tuple[str, str]) -> bool:
+    row = conn.execute(select(state_meta.c.value_json, state_meta.c.updated_at).where(
+        state_meta.c.key == _outage_success_key(route),
+    )).one_or_none()
+    if not row or _json_object(row.value_json).get("verified") is not True:
+        return False
+    carry = turn_carry(delivery) or {}
+    source = get_turn(conn, str(carry.get("source_turn_id") or ""))
+    terminal_at = (source or {}).get("terminal_at")
+    return bool(terminal_at and datetime.fromisoformat(terminal_at) <= datetime.fromisoformat(row.updated_at))
 
 
 def _is_new_work(conn: Connection, delivery: Mapping[str, Any]) -> bool:
@@ -2389,12 +2501,13 @@ def release_parked_inputs(conn: Connection, session_id: str, *, turn_id: str) ->
     # Only rows that ever parked: the marker is in the canonical history text.
     for row in conn.execute(select(
         message_deliveries.c.id, message_deliveries.c.version, message_deliveries.c.delivery_history_json,
+        message_deliveries.c.session_id,
     ).where(
         message_deliveries.c.session_id == session_id, message_deliveries.c.state == "queued",
         message_deliveries.c.delivery_history_json.like('%"wait_for_input":true%'),
     ).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)).mappings().all():
         row = dict(row)
-        if waiting_for_external_input(row):
+        if waiting_for_external_input(row) and outage_route(conn, row) is None:
             cas_delivery(
                 conn, str(row["id"]), expected_version=int(row["version"]), expected_states=("queued",),
                 values={}, history_event={"kind": TURN_CARRY_RELEASE_KIND, "turn_id": turn_id},
@@ -2447,11 +2560,27 @@ def carry_accepted_inputs(
     parked_runs: dict[str, dict[str, Any]] = {}
     exhausted_input_ids: list[str] = []
     exhausted_runs: dict[str, dict[str, Any]] = {}
+    outage_runs: dict[str, dict[str, Any]] = {}
+    retained_run_ids: list[str] = []
     provenance = _json_object(_json_object(turn.get("terminal_evidence_json")).get("output_provenance"))
-    outage = reason == "failed" and provenance.get("unprocessed_model_route_failure") is True
-    provider_failed = reason == "failed" and (outage or provenance.get("error_kind") in TRANSIENT_FAILURE_KINDS)
+    recorded_outage = reason == "failed" and provenance.get("unprocessed_model_route_failure") is True
+    initial = get_delivery(conn, turn["initial_delivery_id"])
+    is_trial = initial is not None and is_outage_trial(initial, turn_id)
+    outage = recorded_outage
+    if outage:
+        # The Hub records possible model output cumulatively. Also check the
+        # Turn's own durable reply and tool trace; a later refusal cannot
+        # make an already-used input safe to send again.
+        outage = turn_last_reply(conn, turn_id) is None and not conn.execute(
+            select(agent_events.c.id).where(
+                agent_events.c.turn_id == turn_id, agent_events.c.event_type == "tool_call",
+            ).limit(1)
+        ).first()
+    owns_outage_failure = is_trial or recorded_outage
+    provider_failed = reason == "failed" and (outage or (
+        not owns_outage_failure and provenance.get("error_kind") in TRANSIENT_FAILURE_KINDS
+    ))
     if reason == "failed":
-        initial = get_delivery(conn, turn["initial_delivery_id"])
         if initial and initial.get("message_id"):
             user_started = conn.execute(select(messages.c.author).where(messages.c.id == initial["message_id"])).scalar() == "user"
             if user_started:
@@ -2464,8 +2593,15 @@ def carry_accepted_inputs(
             (event.pop(_CARRY_ENVELOPE_KEY) for event in history["events"] if _CARRY_ENVELOPE_KEY in event), None
         )
         prior = turn_carry(row) or {}
-        eligible = provider_failed or (row["id"] != turn["initial_delivery_id"] and not prior)
-        if (
+        eligible = provider_failed or (
+            (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
+        )
+        if envelope is not None and owns_outage_failure and not eligible and reason in {"failed", "failed_user"}:
+            outage_runs.update({
+                run_id: {"input": str(prior.get("original_id") or row["id"]), "authority": admitted_authority(envelope[0])}
+                for run_id in agent_run_ids_for_delivery(conn, row)
+            })
+        elif (
             envelope is not None and prior and not eligible
             and reason in {"failed", "failed_user"}
         ):
@@ -2505,9 +2641,13 @@ def carry_accepted_inputs(
                     "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": turn_id,
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
+                    "outage_route": provenance.get("outage_route") if outage else None,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },
             )
+            if outage and (route := outage_route(conn, get_delivery(conn, carried_id))) is not None:
+                mark_outage_route_waiting(conn, route)
+                retained_run_ids.extend(run_ids)
             _rebind_runs(conn, run_ids, carried_id, source_turn_id=turn_id)
             if late:
                 conn.info[LATE_CARRY_CREATED_KEY] = True
@@ -2524,13 +2664,20 @@ def carry_accepted_inputs(
     result = {
         "parked_runs": parked_runs, "exhausted_input_ids": exhausted_input_ids,
         "exhausted_runs": exhausted_runs,
+        "outage_runs": outage_runs,
+        "outage_retained_run_ids": retained_run_ids,
     }
-    if late and (parked_runs or exhausted_input_ids):
+    if late and (parked_runs or exhausted_input_ids or outage_runs):
         owed = conn.info.setdefault(LATE_CARRY_NOTICES_KEY, {})
-        entry = owed.setdefault(turn_id, {"parked_runs": {}, "exhausted_input_ids": [], "exhausted_runs": {}})
+        entry = owed.setdefault(turn_id, {
+            "parked_runs": {}, "exhausted_input_ids": [], "exhausted_runs": {},
+            "outage_runs": {}, "outage_retained_run_ids": [],
+        })
         entry["parked_runs"].update(parked_runs)
         entry["exhausted_input_ids"].extend(exhausted_input_ids)
         entry["exhausted_runs"].update(exhausted_runs)
+        entry["outage_runs"].update(outage_runs)
+        entry["outage_retained_run_ids"].extend(retained_run_ids)
     return result
 
 
@@ -2555,16 +2702,18 @@ def runs_carried_from_turn(
 ) -> set[str]:
     """The Runs a failing Turn's own failure must not settle: they go on with its replay.
 
-    Read under the writer the failure is recorded with. After the Turn's end the
-    Run's Delivery says where it went. Before it, this is what the end will decide;
-    a Run the end then leaves with the Turn is settled from the Turn's terminal
-    snapshot, as a late accepted Run is (``_reconcile_terminal_agent_runs``).
+    Read under the writer the failure is recorded with. A held trial waits for
+    its terminal writer to decide replay safety and write any action summary.
+    After the Turn's end the Run's Delivery says where it went. Runs left with
+    the Turn settle from its terminal snapshot, as a late accepted Run does
+    (``_reconcile_terminal_agent_runs``).
     """
     turn = get_turn(conn, turn_id)
     if turn is None:
         return set()
+    trial = any(is_outage_trial(row, turn_id) for row in initial_deliveries_for_turn(conn, turn_id))
     provider_failed = (
-        provenance.get("unprocessed_model_route_failure") is True
+        trial or provenance.get("unprocessed_model_route_failure") is True
         or provenance.get("error_kind") in TRANSIENT_FAILURE_KINDS
     )
     carried: set[str] = set()
