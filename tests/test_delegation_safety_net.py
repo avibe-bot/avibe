@@ -22,6 +22,7 @@ from storage import message_deliveries as deliveries
 from storage.models import agent_runs, agent_sessions, messages, run_definitions, session_delegations
 from storage.session_delegations import (
     candidate_query, dispatched_turn_query, has_dispatch_pair, pending_return_queries, pending_wake_queries,
+    turn_user_input_query,
 )
 
 NOW = "2026-11-08T00:00:00+00:00"
@@ -54,9 +55,32 @@ def _send(h, sender="sesA", recipient="sesB", **kwargs):
     )
 
 
-def _accept(h, *requests, finish=True, provenance=None, suffix=""):
+def _start_turn(conn, turn_id, batch):
+    deliveries.claim_start_batch(
+        conn, turn_id=turn_id, session_id=batch[0]["session_id"], backend="vibey", deliveries=batch,
+        dispatch_text="\n".join(row["dispatch_text"] for row in batch), attempt_id="atm_" + turn_id,
+    )
+    turn = deliveries.get_turn(conn, turn_id)
+    deliveries.bind_native_start(conn, turn_id, expected_version=turn["version"],
+                                 runtime_key="test", runtime_turn_id=turn_id, native_turn_id=turn_id)
+    assert deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
+    # Receipt replay cannot arm the same pair a second time.
+    assert deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
+
+
+def _steer_turn(conn, turn_id, batch):
+    attempt_id = "atm_" + batch[0]["id"]
+    deliveries.open_steer_attempt_batch(conn, deliveries=batch, turn_id=turn_id,
+                                        attempt_id=attempt_id, expected_native_turn_id=turn_id)
+    assert deliveries.materialize_steer_acceptance(
+        conn, leader_delivery_id=batch[0]["id"], expected_attempt_id=attempt_id,
+        turn_id=turn_id, evidence={"kind": "accepted"},
+    )
+
+
+def _accept(h, *requests, finish=True, provenance=None, suffix="", into_turn=None):
     """Use the actual shared acceptance boundary, including multi-sender batching."""
-    turn_id = "turn_" + uuid4().hex
+    turn_id = into_turn or "turn_" + uuid4().hex
     with h.engine.begin() as conn:
         batch = []
         for request in requests:
@@ -77,16 +101,10 @@ def _accept(h, *requests, finish=True, provenance=None, suffix=""):
             conn.execute(update(agent_runs).where(agent_runs.c.id == request.id).values(
                 status="running", delivery_id="msg_" + request.id + suffix,
             ))
-        deliveries.claim_start_batch(
-            conn, turn_id=turn_id, session_id=requests[0].session_id, backend="vibey", deliveries=batch,
-            dispatch_text="\n".join(request.prompt for request in requests), attempt_id="atm_" + turn_id,
-        )
-        turn = deliveries.get_turn(conn, turn_id)
-        deliveries.bind_native_start(conn, turn_id, expected_version=turn["version"],
-                                     runtime_key="test", runtime_turn_id=turn_id, native_turn_id=turn_id)
-        assert deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
-        # Receipt replay cannot arm the same pair a second time.
-        assert deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
+        if into_turn:
+            _steer_turn(conn, turn_id, batch)
+        else:
+            _start_turn(conn, turn_id, batch)
     if finish:
         _finish(h, turn_id, requests)
     return turn_id
@@ -192,6 +210,49 @@ def test_no_reply_does_not_open_or_rearm_and_answers_reverse_pair(harness, state
     assert not _notices(h)
     if state is None:
         assert h.lane.scan(limit=10, occupied=frozenset(), cursor=None)[0] == []
+
+
+@pytest.mark.parametrize("scenario, reply", [
+    ("person-starts-web", "For the owner only: sample account details"),
+    ("person-steers-im", "For the owner only: sample account details"),
+    ("two-dispatches", "For the owner only: the later reply"),
+    ("reply-addresses-dispatcher", "To #<sesA>: here is your result"),
+])
+def test_a_mixed_turn_sends_one_receipt_without_reply_or_title(harness, scenario, reply):
+    """A receipt uses all accepted inputs, not only the Run that opened the pair or the reply's addressee."""
+    h = harness
+    person_first = scenario == "person-starts-web"
+    runs = [_send(h) for _ in range(2 if scenario == "two-dispatches" else 1)]
+    turn = "turn_mixed" if person_first else _accept(h, *runs, finish=False)
+    with h.engine.begin() as conn:
+        # The renderer also carries Session titles on ordinary receipts. A mixed
+        # receipt must not pick one up, even if it contains private reply text.
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == "sesB").values(title=reply))
+        person = deliveries.insert_delivery(
+            conn, delivery_id="person", session_id="sesB", priority="p1", state="queued",
+            dispatch_text="A typed user message", snapshot=deliveries.message_snapshot(
+                scope_id=None, session_id="sesB", platform="avibe" if person_first else "slack",
+                author="user", source="user", text="A typed user message",
+            ),
+        )
+        if person_first:
+            _start_turn(conn, turn, [person])
+        else:
+            _steer_turn(conn, turn, [person])
+    if person_first:
+        _accept(h, *runs, finish=False, into_turn=turn)
+    if scenario == "two-dispatches":
+        _turn_reply(h, turn, "the earlier reply")
+    _turn_reply(h, turn, reply)
+    _finish(h, turn, runs)
+    pair = _pair(h)
+    assert pair["run_id"] == runs[-1].id
+    assert h.lane._notify(pair)
+    assert not h.lane._notify(pair)
+    [notice] = _notices(h)
+    assert notice["session_id"] == "sesA"
+    assert notice["prompt"] == "Read. The Turn that took your message replied to the user; nothing was written back to you."
+    assert "source_session_title" not in json.loads(notice["metadata_json"])
 
 
 def test_empty_last_reply_keeps_idle_receipt_without_placeholder(harness):
@@ -783,7 +844,7 @@ def test_hot_queries_are_index_keyed_without_history_sort(harness):
     h = harness
     queries = [candidate_query(limit=32, cursor="old"), *pending_wake_queries("sesB"),
                *pending_return_queries("sesA", "sesB"),
-               dispatched_turn_query("run_x")]
+               dispatched_turn_query("run_x"), turn_user_input_query("turn_x")]
     with h.engine.connect() as conn:
         for query in queries:
             sql = str(query.compile(dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
@@ -828,7 +889,7 @@ def test_owner_sized_history_does_not_expand_runtime_probe_work(harness):
     h = harness
     queries = [candidate_query(limit=32, cursor="0"),
                *(select(exists(query)) for query in (*pending_wake_queries("sesB"), *pending_return_queries("sesA", "sesB"))),
-               dispatched_turn_query("run_x")]
+               dispatched_turn_query("run_x"), turn_user_input_query("turn_x")]
     with h.engine.begin() as conn:
         def probe_work():
             steps = 0

@@ -18,6 +18,7 @@ from storage.models import (
     agent_runs,
     agent_sessions,
     message_deliveries,
+    messages,
     session_delegations,
     session_turns,
 )
@@ -251,7 +252,7 @@ def eligible_pair(
     if run["cancel_requested"] or str(run["status"] or "") in {"canceled", "cancelled"}:
         # The dispatcher called it off; its failure notice, not a receipt, answers it.
         return {**dict(pair), "unavailable": True}
-    return {**dict(pair), "metadata": metadata}
+    return {**dict(pair), "metadata": metadata, "turn_id": turn["id"]}
 
 
 def acknowledge_sync_return(engine, run_id: str) -> None:
@@ -291,6 +292,20 @@ def dispatched_turn_query(run_id: str):
             .join(session_turns, session_turns.c.id == message_deliveries.c.turn_id)
         )
         .where(agent_runs.c.id == run_id)
+    )
+
+
+def turn_user_input_query(turn_id: str):
+    """Read the accepted input author, for both the start and any later steers."""
+    return (
+        select(messages.c.id)
+        .select_from(message_deliveries.join(messages, messages.c.id == message_deliveries.c.message_id))
+        .where(
+            message_deliveries.c.turn_id == turn_id,
+            message_deliveries.c.state == "accepted",
+            messages.c.author == "user",
+        )
+        .limit(1)
     )
 
 
