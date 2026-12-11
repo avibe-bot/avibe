@@ -192,40 +192,45 @@ def test_main_session_is_created_reused_and_recreated_without_a_project(state):
     assert rebuilt["workdir"] == first["workdir"]
 
 
+@pytest.mark.parametrize("archived", [False, True])
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("scope_id", "avibe::project::proj_invalid"),
-        ("agent_id", "agent_invalid"),
-        ("agent_backend", "claude"),
-        ("agent_variant", "claude"),
-        ("session_anchor", "ses_other"),
+        ("scope_id", "existing-project"),
+        ("agent_backend", "claude"), ("agent_backend", ""),
+        ("agent_variant", "claude"), ("agent_variant", ""),
+        ("session_anchor", "ses_other"), ("session_anchor", "archived:ses_other"),
+        ("session_anchor", "ses_main:superseded:ses_main"),
         ("workdir", "/tmp/not-the-main-workdir"),
-        ("visibility", "background"),
-        ("metadata_json", '{"kind":"other"}'),
+        ("metadata_json", "[]"), ("metadata_json", "not-json"),
     ],
 )
-def test_existing_main_session_must_keep_all_built_in_invariants(state, field, value):
-    from sqlalchemy import update
+def test_existing_main_session_refuses_without_partial_repairs(state, field, value, archived):
+    from sqlalchemy import select, update
 
     from storage.db import create_sqlite_engine
     from storage.models import agent_sessions
-    from storage.workbench_sessions_service import MainSessionInvariantError
+    from storage.workbench_sessions_service import MainSessionArchivedError, MainSessionInvariantError
 
     tmp_path, _vibey = state
     first = _ensure_main("local")
     if field == "scope_id":
         value = _project(tmp_path, "invariant-scope")["scope_id"]
-    with create_sqlite_engine().begin() as conn:
-        conn.execute(
-            update(agent_sessions)
-            .where(agent_sessions.c.id == first["id"])
-            .values(**{field: value})
-        )
+    engine = create_sqlite_engine()
+    target = agent_sessions.c.id == first["id"]
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(target).values(
+            status="archived" if archived else "active", visibility="background", **{field: value}))
+        before = conn.execute(select(agent_sessions).where(target)).one()
 
-    with pytest.raises(MainSessionInvariantError) as exc:
+    with pytest.raises(MainSessionArchivedError if archived else MainSessionInvariantError) as exc:
         _ensure_main("local")
-    assert exc.value.code == "main_session_invalid"
+    assert exc.value.code == ("main_session_archived" if archived else "main_session_invalid")
+    with engine.connect() as conn:
+        assert conn.execute(select(agent_sessions).where(target)).one() == before
+    response = app.test_client().get("/api/sessions/main")
+    assert response.status_code == 409
+    assert response.get_json()["error"]["code"] == exc.value.code
 
 
 def test_the_released_main_session_shape_is_rewritten_in_place(state):
@@ -286,44 +291,61 @@ def test_a_renamed_agent_name_on_the_main_session_follows_the_agent(state):
     assert _ensure_main("local")["agent_name"] == _main_agent().name
 
 
-def test_archived_main_session_is_terminal_and_cannot_be_reopened(state):
+def test_archived_main_reopens_in_place_without_replaying_work(state):
+    import json
+    from decimal import Decimal
     from sqlalchemy import select, update
 
     from core.services import sessions as workbench_sessions_service
+    from storage import message_deliveries as deliveries, messages_service
     from storage.db import create_sqlite_engine
-    from storage.models import agent_sessions
-    from storage.workbench_sessions_service import MainSessionArchivedError
+    from storage.models import agent_sessions, messages, run_definitions
 
     first = _ensure_main("local")
-    with create_sqlite_engine().begin() as conn:
+    sid = first["id"]
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
         with pytest.raises(workbench_sessions_service.ReservedSessionError):
-            workbench_sessions_service.update_session(
-                conn,
-                first["id"],
-                visibility="background",
-            )
+            workbench_sessions_service.update_session(conn, sid, visibility="background")
+        workbench_sessions_service.update_session(conn, sid, model="pinned-model")
+        ids = [messages_service.append(conn, scope_id=None, session_id=sid, platform="avibe", author=author,
+                                       text=text)["id"] for author, text in (("user", "first"), ("agent", "second"))]
+        deliveries.set_draft(conn, sid, "unfinished reply")
+        deliveries.insert_delivery(conn, delivery_id="cancelled", session_id=sid, priority="p1", state="queued",
+                                   snapshot={}, dispatch_text="do not send")
+        assert deliveries.retire_queued(conn, sid, "cancelled")
+        cancelled = deliveries.get_delivery(conn, "cancelled")
+        conn.execute(run_definitions.insert().values(id="disabled", definition_type="task", session_id=sid,
+                     enabled=0, metadata_json="{}", created_at=first["created_at"], updated_at=first["updated_at"]))
+        target = agent_sessions.c.id == sid
+        raw = conn.scalar(select(agent_sessions.c.metadata_json).where(target))
+        raw = raw.rstrip()[:-1] + ', "extra": [0.12345678901234567890123456789, "kept"]}'
+        metadata = json.loads(raw, parse_float=Decimal)
+        conn.execute(update(agent_sessions).where(target).values(status="archived", visibility="background",
+                     session_anchor="archived:ses_main", agent_id="stale", agent_name="wrong",
+                     metadata_json=raw.replace('"main"', '"wrong"')))
+        conn.exec_driver_sql("CREATE TABLE changes(id TEXT)")
+        conn.exec_driver_sql("CREATE TRIGGER counted AFTER UPDATE ON agent_sessions BEGIN INSERT INTO changes VALUES (new.id); END")
 
-    with create_sqlite_engine().begin() as conn:
-        conn.execute(
-            update(agent_sessions)
-            .where(agent_sessions.c.id == first["id"])
-            .values(status="archived")
-        )
-
-    with pytest.raises(MainSessionArchivedError):
-        _ensure_main("local")
-    with create_sqlite_engine().connect() as conn:
-        assert conn.execute(
-            select(agent_sessions.c.status).where(agent_sessions.c.id == first["id"])
-        ).scalar_one() == "archived"
-
-    response = app.test_client().get("/api/sessions/main")
-    assert response.status_code == 409
-    assert response.get_json()["error"]["code"] == "main_session_archived"
-
-    with create_sqlite_engine().begin() as conn:
+    client = app.test_client()
+    for _ in range(2):
+        response = client.get("/api/sessions/main")
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["session"]["id"] == sid
+    assert [bot["session_id"] for bot in client.get("/api/bots").get_json()["bots"]] == [sid]
+    with engine.begin() as conn:
+        result = conn.execute(select(agent_sessions).where(target)).mappings().one()
+        assert (result["status"], result["visibility"], result["session_anchor"]) == ("active", "foreground", sid)
+        assert (result["agent_id"], result["agent_name"]) == (first["agent_id"], first["agent_name"])
+        assert result["model"] == "pinned-model" and result["composer_draft_text"] == "unfinished reply"
+        assert json.loads(result["metadata_json"], parse_float=Decimal) == metadata
+        assert conn.execute(select(messages.c.id, messages.c.content_text).where(messages.c.session_id == sid)
+                            .order_by(messages.c.created_at, messages.c.id)).all() == [(ids[0], "first"), (ids[1], "second")]
+        assert deliveries.get_delivery(conn, "cancelled") == cancelled
+        assert conn.scalar(select(run_definitions.c.enabled).where(run_definitions.c.id == "disabled")) == 0
+        assert conn.exec_driver_sql("SELECT id FROM changes").scalars().all() == [sid]
         with pytest.raises(workbench_sessions_service.ReservedSessionError):
-            workbench_sessions_service.archive_session(conn, first["id"])
+            workbench_sessions_service.archive_session(conn, sid)
 
 
 @pytest.mark.parametrize("role", ["member", "viewer"])
