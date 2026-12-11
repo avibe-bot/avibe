@@ -952,3 +952,41 @@ def test_terminate_verified_agent_pid_rejects_drifted_birth_time_and_non_avault_
     monkeypatch.setattr(psutil, "Process", lambda _pid: _FakeProc(exe="/usr/local/bin/avault", create_time=2000.00))
     assert _terminate_verified_agent_pid(8888, socket_path=sock, expected_create_time=2000.00)
     assert called == ["terminate"]
+
+
+def test_lifecycle_lock_allows_symlinked_avibe_home_but_rejects_symlinks_below_home(monkeypatch, tmp_path):
+    """A symlinked ~/.avibe home (trust anchor) is allowed, while symlinked run/ or avault.sock
+    strictly below the home anchor are still rejected with AvaultAgentError."""
+    from config import paths as config_paths
+    import vibe.avault_agent as avault_agent_mod
+
+    real_home = tmp_path / "volume-avibe-home"
+    (real_home / "run").mkdir(parents=True)
+    symlink_home = tmp_path / "dot-avibe"
+    symlink_home.symlink_to(real_home)
+    monkeypatch.setattr(config_paths, "get_vibe_remote_dir", lambda: symlink_home)
+
+    # Normal run/ and avault.sock inside a symlinked home anchor -> allowed.
+    home_sock = symlink_home / "run" / "avault.sock"
+    mgr = AvaultAgentManager(socket_path=home_sock)
+    with mgr.lifecycle_lock(create_parent=False):
+        assert mgr.lock_path.exists()
+
+    # Symlinked avault.sock below the symlinked home -> rejected.
+    other_sock = tmp_path / "other.sock"
+    other_sock.write_text("", encoding="utf-8")
+    home_sock.symlink_to(other_sock)
+    with pytest.raises(avault_agent_mod.AvaultAgentError, match="symlinked"):
+        with mgr.lifecycle_lock(create_parent=False):
+            pass
+    home_sock.unlink()
+
+    # Symlinked run/ directory below the symlinked home -> rejected.
+    other_run = tmp_path / "other-run"
+    other_run.mkdir()
+    mgr.lock_path.unlink(missing_ok=True)
+    (real_home / "run").rmdir()
+    (real_home / "run").symlink_to(other_run)
+    with pytest.raises(avault_agent_mod.AvaultAgentError, match="symlinked"):
+        with mgr.lifecycle_lock(create_parent=False):
+            pass

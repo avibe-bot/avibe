@@ -737,31 +737,35 @@ def _probe_socket_owner_pid(path: Path) -> tuple[int | None, bool]:
 
 
 def _socket_path_has_untrusted_symlink(socket_path: Path) -> bool:
-    """Return True if the socket entry or Avibe-owned directories below home are symlinks.
+    """Return True if the socket entry or any Avibe-owned component below home is a symlink.
 
-    Always rejects symlinks on ``socket_path`` itself and its immediate parent directory
-    (typically ``run/``), plus every Avibe-owned component below ``paths.get_vibe_remote_dir()``
-    (or ``socket_path.parent.parent`` when parent is ``run``) so an alias like ``homeA/run ->
-    homeB/run`` can never redirect locking, cleanup, or reaping into another home.
+    Resolves the Avibe home directory (``paths.get_vibe_remote_dir()``) once via
+    ``paths.physical_home()`` as the trust anchor (allowing symlinked homes such as
+    ``~/.avibe -> /Volumes/...`` or legacy ``~/.vibe_remote``), then rejects symlinks on
+    every Avibe-owned component strictly below that anchor (``run/``, any intermediate
+    subdirectories, and ``avault.sock``). For non-home socket paths, both ``socket_path``
+    and ``socket_path.parent`` are checked.
     """
-    candidates: list[Path] = [socket_path, socket_path.parent]
-    if socket_path.parent.name == "run":
-        candidates.append(socket_path.parent.parent)
-    try:
-        vibe_home = paths.get_vibe_remote_dir()
-        rel = socket_path.relative_to(vibe_home)
-        cur = vibe_home
-        candidates.append(cur)
+    if ".." in socket_path.parts:
+        return True
+    candidates: list[Path] = []
+    vibe_home = paths.get_vibe_remote_dir()
+    physical_vibe_home = paths.physical_home(vibe_home)
+    rel: Path | None = None
+    for anchor in (vibe_home, physical_vibe_home):
+        try:
+            rel = socket_path.relative_to(anchor)
+            break
+        except ValueError:
+            continue
+    if rel is not None and rel.parts:
+        cur = physical_vibe_home
         for part in rel.parts:
             cur = cur / part
             candidates.append(cur)
-    except ValueError:
-        pass
-    seen: set[Path] = set()
+    else:
+        candidates.extend([socket_path.parent, socket_path])
     for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
         try:
             if candidate.is_symlink():
                 return True
