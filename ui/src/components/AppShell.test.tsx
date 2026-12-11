@@ -174,7 +174,9 @@ vi.mock('./LanguageSwitcher', () => ({ LanguageSwitcher: () => <div data-testid=
 vi.mock('./ThemeToggle', () => ({ ThemeToggle: () => <div data-testid="theme-toggle" /> }));
 vi.mock('./VersionBadge', () => ({ VersionBadge: () => <div data-testid="version-badge" /> }));
 vi.mock('./apps/MobileDockDrawer', () => ({
-  MobileDockDrawer: () => <div data-testid="mobile-dock-drawer" />,
+  MobileDockDrawer: ({ open }: { open: boolean }) => (
+    <div data-testid="mobile-dock-drawer" data-open={String(open)} />
+  ),
 }));
 // The native launch fallback reads the real window manager, which this suite replaces.
 vi.mock('./apps/NativeAppLaunchFallback', () => ({ NativeAppLaunchFallback: () => null }));
@@ -487,7 +489,11 @@ describe('AppShell workbench sidebar', () => {
     );
 
     expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
-    expect(screen.queryAllByTestId('workbench-sidebar')).toHaveLength(expectedMounts);
+    if (expectedMounts > 0) {
+      expect(await screen.findAllByTestId('workbench-sidebar')).toHaveLength(expectedMounts);
+    } else {
+      expect(screen.queryAllByTestId('workbench-sidebar')).toHaveLength(0);
+    }
     // The surrounding chrome is unaffected: only the data-reading member of the
     // desktop-only container is gated, not the container.
     expect(screen.getAllByText('appShell.title').length).toBeGreaterThan(0);
@@ -577,8 +583,13 @@ describe('AppShell sidebar width', () => {
     renderShell();
     await screen.findByTestId('surface');
 
-    expect(screen.queryAllByRole('separator', { name: 'appShell.resizeSidebar' }))
-      .toHaveLength(expected);
+    if (expected > 0) {
+      expect(await screen.findAllByRole('separator', { name: 'appShell.resizeSidebar' }))
+        .toHaveLength(expected);
+    } else {
+      expect(screen.queryAllByRole('separator', { name: 'appShell.resizeSidebar' }))
+        .toHaveLength(0);
+    }
   });
 
   // Standalone Settings stands IN FOR this column, so the two have to agree on
@@ -1303,8 +1314,10 @@ describe('AppShell remote Apps access', () => {
     view.rerender(tree());
 
     expect((await screen.findByRole('button', { name: 'appShell.accountMenuLabel' })).textContent).toBe('M');
-    // Viewer retains the read-only Apps drawer to reach Show Pages without registering a second account avatar.
-    expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
+    // Viewer retains the read-only Apps drawer (loaded on first open) to reach Show Pages without registering a second account avatar.
+    expect(screen.queryByTestId('mobile-dock-drawer')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'nav.apps' }));
+    expect((await screen.findByTestId('mobile-dock-drawer')).getAttribute('data-open')).toBe('true');
     expect(call.mock.calls.filter(([method]) => method === 'app.setAccountActionAvailable')).toEqual([
       ['app.setAccountActionAvailable', { available: true }],
     ]);
@@ -1392,7 +1405,10 @@ describe('AppShell remote Apps access', () => {
     expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
     expect(screen.getByTestId('dock-provider')).toBeTruthy();
     expect(screen.getByTestId('apps-launcher')).toBeTruthy();
-    expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
+    // Closed-by-default mobile drawer stays unmounted until the Apps tab opens it.
+    expect(screen.queryByTestId('mobile-dock-drawer')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'nav.apps' }));
+    expect((await screen.findByTestId('mobile-dock-drawer')).getAttribute('data-open')).toBe('true');
     expect(await screen.findByTestId('window-layer')).toBeTruthy();
   });
 
@@ -1539,7 +1555,7 @@ describe('AppShell remote Apps access', () => {
 
     expect(await screen.findByTestId('library-surface')).toBeTruthy();
     expect(screen.getByTestId('apps-launcher')).toBeTruthy();
-    expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
+    expect(screen.queryByTestId('mobile-dock-drawer')).toBeNull();
     expect(await screen.findByTestId('window-layer')).toBeTruthy();
     expect(screen.getByTestId('dock-provider').getAttribute('data-enabled')).toBe('false');
 

@@ -1,6 +1,5 @@
 import { DesktopCompose } from '../desktop/DesktopCompose';
 import { NativeAppLaunchFallback } from './apps/NativeAppLaunchFallback';
-import { DesktopAccountRow } from '../desktop/DesktopAccountRow';
 import { DesktopClientPresentation } from '../desktop/useDesktopClient';
 import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
@@ -28,18 +27,15 @@ import { useInstanceAuthorization } from '../context/InstanceAuthorizationContex
 import { useOptionalDock } from '../context/DockContext';
 import { dockIdToSession } from '../context/dockDoc';
 import { useHasOpenWindows } from '../context/WindowManagerContext';
-import { VersionBadge } from './VersionBadge';
 import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarStatusRow';
 import { ServiceStartButton } from './ServiceStartButton';
 import { formatStartupRefusalMessage } from '../lib/startupRefusal';
-import { WorkbenchSidebar } from './workbench/WorkbenchSidebar';
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
 import { Button } from './ui/button';
-import { SidebarResizer } from './SidebarResizer';
 import { AppsLauncher } from './AppsLauncher';
 import { ErrorBoundary } from './ui/error-boundary';
 import { isChunkLoadError } from '../lib/chunkLoadError';
@@ -48,7 +44,6 @@ import { WindowManagerProvider } from '../context/WindowManagerProvider';
 import { DockProvider } from '../context/DockProvider';
 import { ShowPageDragProvider } from '../context/ShowPageDragProvider';
 import { inTextEntrySurface } from './apps/windowChords';
-import { MobileDockDrawer } from './apps/MobileDockDrawer';
 import { RouteSurfaceActivityBoundary } from './RouteSurfaceActivityBoundary';
 import { MobileBrandHeader, type ShellNavItem } from './MobileChrome';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
@@ -76,7 +71,14 @@ import { SettingsOverlayNavigationBoundary } from './settings/SettingsOverlayNav
 import { DesktopShowChatCommand } from './DesktopShowChatCommand';
 import { DesktopSettingsCommand } from './DesktopSettingsCommand';
 import { VaultHandoffReturn } from './VaultHandoffReturn';
-import { prefetchRoutePages } from '../routePages';
+import {
+  LazyDesktopAccountRow,
+  LazyMobileDockDrawer,
+  LazySidebarResizer,
+  LazyVersionBadge,
+  LazyWorkbenchSidebar,
+  prefetchRoutePages,
+} from '../routePages';
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
@@ -236,7 +238,7 @@ const SidebarStatusFooter: React.FC<{
   return (
     <SidebarStatusRow
       status={<RunningStatus running={isRunning} />}
-      version={canReadInstance ? <VersionBadge openUpward /> : null}
+      version={canReadInstance ? <Suspense fallback={null}><LazyVersionBadge openUpward /></Suspense> : null}
       notice={
         startupRefusalNotice ? (
           <SidebarStatusNotice
@@ -274,6 +276,17 @@ function SearchPaletteSlot({ open, onClose }: { open: boolean; onClose: () => vo
   return (
     <LazyDialog onFailed={() => { setRequested(false); onClose(); }}>
       <LazySearchPalette open={open} onClose={onClose} />
+    </LazyDialog>
+  );
+}
+
+function MobileDockDrawerSlot({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [requested, setRequested] = useState(false);
+  if (open && !requested) setRequested(true);
+  if (!requested) return null;
+  return (
+    <LazyDialog onFailed={() => { setRequested(false); onClose(); }}>
+      <LazyMobileDockDrawer open={open} onClose={onClose} />
     </LazyDialog>
   );
 }
@@ -801,7 +814,32 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         <div className="flex min-h-0 flex-1 flex-col">
           {isDesktop && (
             <RouteSurfaceActivityBoundary active={!settingsCoversSidebar}>
-              <WorkbenchSidebar onOpenSearch={() => setSearchOpen(true)} />
+              <ErrorBoundary
+                variant="inline"
+                onError={() => LazyWorkbenchSidebar.reset()}
+                fallback={({ reset }) => (
+                  <div role="alert" className="flex flex-col items-start gap-2 rounded-lg border border-gold/45 bg-popover p-3 text-[12px] text-muted">
+                    <span className="font-medium text-foreground">{t('errorBoundary.chunkLoadTitle')}</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="gap-1.5"
+                      onClick={() => {
+                        LazyWorkbenchSidebar.reset();
+                        reset();
+                      }}
+                    >
+                      <RotateCcw className="size-3.5" />
+                      {t('errorBoundary.retry')}
+                    </Button>
+                  </div>
+                )}
+              >
+                <Suspense fallback={null}>
+                  <LazyWorkbenchSidebar onOpenSearch={() => setSearchOpen(true)} />
+                </Suspense>
+              </ErrorBoundary>
             </RouteSurfaceActivityBoundary>
           )}
         </div>
@@ -853,7 +891,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
               </Link>
             )}</>;
           // One bottom row on every surface (ui/design: chrome/bottom-row).
-          const defaultView = hasDesktopClient() ? <DesktopAccountRow /> : (
+          // Desktop-only like the sidebar above it: below md the `<aside>` is hidden,
+          // so gating the lazy footer row keeps desktop-only status/version code off phones.
+          const defaultView = !isDesktop ? null : hasDesktopClient() ? (
+            <Suspense fallback={null}><LazyDesktopAccountRow /></Suspense>
+          ) : (
             <SidebarStatusFooter
               canReadInstance={capabilities.can_read_instance}
               canManageInstance={capabilities.can_manage_instance}
@@ -866,13 +908,17 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
             Desktop-only like the tree above it: below md the shell has no sidebar
             edge to drag, and unmounting here is what ends a gesture that was live
             when the viewport crossed the breakpoint. */}
-        {isDesktop && desktopDragRegion() === undefined && <SidebarResizer />}
+        {isDesktop && desktopDragRegion() === undefined && (
+          <Suspense fallback={null}><LazySidebarResizer /></Suspense>
+        )}
       </aside>
       )}
       {/* One native resize edge owns both neutral and active paint above chrome.
           Keep it mounted while Settings hides the sidebar to retain its width. */}
       {!chromeless && isDesktop && desktopDragRegion() !== undefined && (
-        <SidebarResizer nativeChrome hidden={settingsCoversSidebar} elevated={settingsOpen} />
+        <Suspense fallback={null}>
+          <LazySidebarResizer nativeChrome hidden={settingsCoversSidebar} elevated={settingsOpen} />
+        </Suspense>
       )}
 
       {/* Chat and Search are fixed full-screen surfaces with their own header
@@ -957,10 +1003,10 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       )}
 
       {/* Mobile Dock drawer — the workbench Apps tab summons it (§7.1b). Mobile-only
-          (md:hidden internally); mounted inside DockProvider so it reads the same
-          docked tiles + order as the desktop Dock. */}
+          (md:hidden internally); mounted on first open inside DockProvider so it reads
+          the same docked tiles + order as the desktop Dock without weighing down first load. */}
       {!settingsCoversSidebar && canUseAppsSurface && (
-        <MobileDockDrawer open={appsDrawerOpen} onClose={() => setAppsDrawerOpen(false)} />
+        <MobileDockDrawerSlot open={appsDrawerOpen} onClose={() => setAppsDrawerOpen(false)} />
       )}
 
       {capabilities.can_chat && (
