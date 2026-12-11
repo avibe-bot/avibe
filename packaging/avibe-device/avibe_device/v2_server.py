@@ -15,15 +15,17 @@ STATUS = {"invalid_request": 400, "unauthorized": 401, "occupied": 409, "busy": 
 _RATE_WINDOW, _RATE_LIMIT, _RATE_PEERS = 10.0, 12, 256
 
 
-def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, threshold=600, settling=0.2):
+def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, threshold=None, settling=0.2):
     from aiohttp import web
     from .host import Host
-    from .server import ConnectionScope, Conversation, ScopeEnded
+    from . import listener_log
+    from .server import TRIGGER_SECONDS, ConnectionScope, Conversation, ScopeEnded
 
     app = web.Application(client_max_size=4096)
     codes: dict[str, str] = {}  # Plaintext codes exist only here, never on disk or in a log.
     peers: dict[str, list[float]] = {}
     connections: dict = {}
+    room: list[int] = []  # Non-speech frame levels carried across this listener's connections.
     selected_host = host or Host()
     stopping = False
 
@@ -81,7 +83,9 @@ def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, t
         try:
             await scope.prepare(request)
             conversation = Conversation(ws, scope, inactivity=inactivity, threshold=threshold,
-                                        settling=settling, device_id=gate.binding_id)
+                                        settling=settling, device_id=gate.binding_id, trigger_timeout=TRIGGER_SECONDS, room=room,
+                                        diagnostics=lambda action, **fields: listener_log.event(
+                                            store.root, action, "runtime", **fields))
             tasks = [scope.spawn(conversation.receive()), scope.spawn(conversation.run()), scope.spawn(scope.watch())]
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:

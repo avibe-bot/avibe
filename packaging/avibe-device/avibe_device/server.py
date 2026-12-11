@@ -12,11 +12,39 @@ from uuid import uuid4
 from aiohttp import WSMsgType, web
 
 from .attempt import confirm
-from .codec import Codec, Utterance
+from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .host import Host
 from .pairing import Pairing
 
 WAKE_IDS = {"xiaowai-xiaowai", "hi-xiaowai", "xiaowai-tongxue"}
+# Only an explicit wake event starts a conversation. A connection that sends none within
+# TRIGGER_SECONDS is closed without recording (an explicit tap event is a later protocol change).
+TRIGGER_SECONDS = 5
+# Wall-clock backstops a little past the frame limits, in case frames stop arriving.
+NO_SPEECH_SECONDS = NO_SPEECH_FRAMES * FRAME_MS / 1000 + 0.5
+MAX_SPEECH_SECONDS = MAX_FRAMES * FRAME_MS / 1000 + 0.5
+# Nested limits. The board waits 60 s for a reply after listening and 45 s for playback to drain.
+OPEN_SECONDS = 5  # Opening the conversation with the bound Bot.
+PROCESS_SECONDS = 40  # STT + answer + TTS + encoding, from the listen/stop echo; past it, no playback.
+ACK_SECONDS = 5  # Each control echo.
+PLAYBACK_SECONDS = 40  # tts/start to playback/drained, both echoes included.
+MAX_PLAYBACK_FRAMES = int((PLAYBACK_SECONDS - 2 * ACK_SECONDS) * 1000 // FRAME_MS)  # 30 s of speech.
+# Fixed vocabularies for diagnostics: nothing else is ever written.
+PHASES = ("hello", "trigger", "open", "start", "capture", "stop", "stt", "answer", "tts", "playback", "settle")
+OUTCOMES = ("ok", "no_trigger", "no_speech", "not_heard", "farewell", "timeout", "deadline", "failed", "rejected",
+            "disconnected", "aborted", "ended", "cancelled")
+CODES = {"voice_capability_required", "invalid_wake", "control_mismatch", "invalid_drain_evidence",
+         "unexpected_hello", "unexpected_detect", "unexpected_control", "unexpected_audio", "invalid_control",
+         "queue_full", "device_disconnected", "device_aborted", "device_scope_ended", "request_mismatch",
+         "host_voice_unavailable", "host_response_too_large", "unix_host_required", "device_voice_unavailable",
+         "deadline_expired", "invalid_device_request", "local_device_only", "invalid_scope_operation",
+         "device_target_missing", "device_target_disabled", "device_target_not_bot", "device_target_backend",
+         "device_target_model", "device_target_invalid", "invalid_audio", "truncated_cloud_wav", "deadline"}
+# Why the host could not do it (from its fixed list); the phase says which step: stt, answer or tts.
+REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
+           "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed"}
+AUDIO_PHASES = {"start", "capture", "stop"}  # Audio may arrive around the listen echoes.
+CONTROL_PHASES = {"hello", "trigger", "start", "stop", "playback"}  # Where an echo or event is due.
 AUDIO = {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}
 
 
@@ -115,37 +143,83 @@ class ConnectionScope:
             await self.ws.close()
 
 
+def _code(error: BaseException) -> str:
+    """A fixed failure code: known codes as is, everything else collapses to its class of failure."""
+    if isinstance(error, asyncio.TimeoutError):
+        return "timeout"
+    text = str(error) if isinstance(error, ValueError) else ""
+    return text if text in CODES else "other"
+
+
 class Conversation:
-    def __init__(self, ws, scope, *, inactivity: float = 20, threshold: int = 600, settling: float = 0.2, device_id: str = ""):
+    """One device connection: explicit wake, then turns of listen -> STT -> answer -> TTS -> playback.
+
+    The receiver rejects any control or audio the current phase does not expect, at once, by ending
+    the connection; the connection's scope is the only end path (cancel tasks, close host work, close
+    the socket). Diagnostics are fixed enums and numbers only."""
+
+    def __init__(self, ws, scope, *, inactivity: float = 20, threshold: int | None = 600, settling: float = 0.2,
+                 device_id: str = "", trigger_timeout: float | None = None, diagnostics=None,
+                 room: list[int] | None = None):
         self.ws = ws
         self.host = scope
         self.scope = scope
         self.inactivity = inactivity
+        self.trigger_timeout = inactivity if trigger_timeout is None else trigger_timeout
         self.threshold = threshold
         self.settling = settling
         self.device_id = device_id
+        self.diagnostics = diagnostics or (lambda action, **fields: None)
+        # The listener's last non-speech frame levels (numbers only, memory only): the same device in
+        # the same room, so a new connection starts calibrated instead of from FLOOR_INIT.
+        self.room = room
         self.conversation_id = None
         self.session_id = str(uuid4())
         self.request_id = ""
         self.playback_id = ""
         self.codec = Codec()
         self.incoming: asyncio.Queue = asyncio.Queue(maxsize=12)
+        self.phase = "hello"
+        self.hello_seen = False
+        self.closed_by = None  # Fixed code when the receiver ended the connection.
+        self.turns = 0
+
+    def _reject(self, code: str):
+        self.closed_by = code
+        raise ValueError(code)
 
     async def receive(self):
         async for message in self.ws:
             if message.type == WSMsgType.TEXT:
-                payload = json.loads(message.data)
+                try:
+                    payload = json.loads(message.data)
+                except ValueError:
+                    self._reject("invalid_control")
                 if not isinstance(payload, dict):
-                    raise ValueError("invalid_control")
-                if payload.get("type") == "abort":
-                    raise ValueError("device_aborted")
+                    self._reject("invalid_control")
+                kind = payload.get("type")
+                if kind == "abort":
+                    self._reject("device_aborted")
+                if kind == "hello":
+                    if self.hello_seen:
+                        self._reject("unexpected_hello")
+                    self.hello_seen = True
+                elif kind == "listen" and payload.get("state") == "detect" and self.phase != "trigger":
+                    self._reject("unexpected_detect")
+                elif self.phase not in CONTROL_PHASES:
+                    self._reject("unexpected_control")
             elif message.type == WSMsgType.BINARY:
+                if self.phase not in AUDIO_PHASES:
+                    self._reject("unexpected_audio")
                 payload = message.data
             else:
                 break
-            # Overflow terminates the connection; dropping control could reopen a stale gate.
-            self.incoming.put_nowait(payload)
-        raise ValueError("device_disconnected")
+            try:
+                # Overflow terminates the connection; dropping control could reopen a stale gate.
+                self.incoming.put_nowait(payload)
+            except asyncio.QueueFull:
+                self._reject("queue_full")
+        self._reject("device_disconnected")
 
     async def event(self, timeout: float):
         return await asyncio.wait_for(self.incoming.get(), timeout)
@@ -156,7 +230,7 @@ class Conversation:
                                  **({"playback_id": self.playback_id} if playback else {})})
 
     async def ack(self, kind: str, state: str, *, playback=False, discard_audio=False):
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + ACK_SECONDS
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -176,7 +250,39 @@ class Conversation:
                 raise ValueError("invalid_drain_evidence")
             return
 
+    def _outcome(self, error: BaseException | None) -> tuple[str, str | None]:
+        if error is None:
+            return "ok", None
+        if self.closed_by is not None:  # The receiver ended the connection; this task was cancelled.
+            outcome = {"device_disconnected": "disconnected", "device_aborted": "aborted"}.get(self.closed_by, "rejected")
+            return outcome, self.closed_by
+        if isinstance(error, asyncio.CancelledError):
+            return "cancelled", None
+        if isinstance(error, asyncio.TimeoutError):
+            return "timeout", "timeout"
+        if isinstance(error, ScopeEnded):
+            return "ended", "device_scope_ended"
+        return "failed", _code(error)
+
     async def run(self):
+        started = time.monotonic()
+        error = None
+        trigger = None
+        try:
+            trigger = await self._start()
+            if trigger is not None:
+                await self._turns()
+        except BaseException as caught:
+            error = caught
+            raise
+        finally:
+            outcome, code = self._outcome(error)
+            if trigger is None and error is None:
+                outcome = "no_trigger"
+            self.diagnostics("conversation_end", phase=self.phase, outcome=outcome, code=code, turns=self.turns,
+                             trigger=trigger, duration_ms=int((time.monotonic() - started) * 1000))
+
+    async def _start(self) -> str | None:
         hello = await self.event(10)
         if (
             not isinstance(hello, dict) or hello.get("type") != "hello" or hello.get("version") != 2
@@ -186,10 +292,14 @@ class Conversation:
             or hello["features"]["avibe_voice"] != 1
         ):
             raise ValueError("voice_capability_required")
+        self.phase = "trigger"  # Before the reply: the wake event may follow it at once.
         await self.scope.send_json({"type": "hello", "version": 2, "transport": "websocket",
                                  "session_id": self.session_id, "audio_params": AUDIO,
                                  "avibe_voice": {"version": 1, "route_revision": 4}})
-        wake = await self.event(self.inactivity)
+        try:
+            wake = await self.event(self.trigger_timeout)
+        except asyncio.TimeoutError:
+            return None  # No explicit trigger: close without ever opening the microphone.
         if (
             not isinstance(wake, dict) or wake.get("type") != "listen" or wake.get("state") != "detect"
             or type(wake.get("protocol_version")) is not int or wake["protocol_version"] != 1
@@ -198,48 +308,137 @@ class Conversation:
             or wake.get("session_id") != self.session_id
         ):
             raise ValueError("invalid_wake")
-        opened = await self.host.call("open", device_id=self.device_id,
-                                      bot=self.scope.pairing.read().get("bot", "main"))
+        self.diagnostics("conversation", trigger="wake")
+        self.phase = "open"
+        opened = await asyncio.wait_for(
+            self.host.call("open", device_id=self.device_id, bot=self.scope.pairing.read().get("bot", "main")),
+            OPEN_SECONDS)
         self.conversation_id = opened["conversation_id"]
-        for _ in range(128):
-            self.request_id = str(uuid4())
-            self.codec.decoder.reset_state()
-            await self.send("listen", "start")
-            await self.ack("listen", "start")
-            utterance = Utterance(self.threshold)
-            deadline = time.monotonic() + self.inactivity
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError
-                event = await self.event(remaining)
-                if not isinstance(event, bytes):
-                    raise ValueError("unexpected_control")
-                if utterance.feed(self.codec.decode(event)):
-                    break
-            await self.send("listen", "stop")
-            await self.ack("listen", "stop", discard_audio=True)
-            frames = await asyncio.wait_for(self.reply_frames(utterance), 55)
-            if frames is None:
-                return
-            self.playback_id = str(uuid4())
-            await self.send("tts", "start", playback=True)
-            await self.ack("playback", "started", playback=True)
-            for frame in frames:
-                await self.scope.send_bytes(frame)
-                await asyncio.sleep(0.06)
-            await self.send("tts", "stop", playback=True)
-            await self.ack("playback", "drained", playback=True)
-            await asyncio.sleep(self.settling)
+        return "wake"
 
-    async def reply_frames(self, utterance: Utterance) -> list[bytes] | None:
-        transcript = await self.host.call("transcribe", audio=base64.b64encode(utterance.wav()).decode("ascii"))
+    async def _turns(self):
+        quiet = list(self.room) if self.room else None
+        for index in range(1, 129):
+            self.turns = index
+            log = {"turn": index}
+            marks = {}
+            error = None
+
+            def enter(phase):
+                now = time.monotonic()
+                if self.phase in marks:
+                    log[self.phase + "_ms"] = int((now - marks[self.phase]) * 1000)
+                self.phase = phase
+                marks[phase] = now
+
+            utterance = Utterance(self.threshold, quiet)
+            try:
+                self.request_id = str(uuid4())
+                self.codec.decoder.reset_state()
+                enter("start")
+                await self.send("listen", "start")
+                await self.ack("listen", "start")
+                enter("capture")
+                log["reason"] = await self._capture(utterance)
+                quiet = utterance.quiet
+                if self.room is not None:
+                    self.room[:] = quiet
+                enter("stop")
+                await self.send("listen", "stop")
+                await self.ack("listen", "stop", discard_audio=True)
+                if not utterance.started:  # no_speech, or the wall clock ran out before any start.
+                    enter("settle")
+                    log["outcome"] = "no_speech"
+                    return  # Nobody spoke: the round ends quietly and the device returns to idle.
+                deadline = time.monotonic() + PROCESS_SECONDS
+                frames = await self._reply(utterance, deadline, enter)
+                if frames is None:
+                    log["outcome"] = "farewell"
+                    return
+                if frames == "not_heard":
+                    enter("settle")
+                    log["outcome"] = "not_heard"
+                    continue  # Nothing to answer: listen again; five quiet seconds end it as usual.
+                log["speech_frames"] = len(frames)
+                if time.monotonic() >= deadline:
+                    raise ValueError("deadline")
+                enter("playback")
+                await asyncio.wait_for(self._play(frames[:MAX_PLAYBACK_FRAMES]), PLAYBACK_SECONDS)
+                enter("settle")
+                log["outcome"] = "ok"
+                await asyncio.sleep(self.settling)
+            except BaseException as caught:
+                error = caught
+                outcome, code = self._outcome(caught)
+                if str(caught) == "deadline" and isinstance(caught, ValueError):
+                    outcome, code = "deadline", None
+                elif outcome == "timeout" and self.phase in {"stt", "answer", "tts"}:
+                    outcome = "deadline"
+                log.update(outcome=outcome, code=code)
+                if getattr(caught, "reason", None) in REASONS:
+                    log["host_reason"] = caught.reason
+                raise
+            finally:
+                enter(self.phase if error is not None else "settle")
+                log.setdefault("outcome", "ok")
+                self.diagnostics("turn", phase=self.phase, **log, **utterance.stats())
+
+    async def _capture(self, utterance: Utterance) -> str:
+        listening_since = time.monotonic()
+        while True:
+            if utterance.started:
+                limit = utterance.onset_at + MAX_SPEECH_SECONDS
+            else:
+                limit = listening_since + NO_SPEECH_SECONDS
+            remaining = limit - time.monotonic()
+            if remaining <= 0:
+                return utterance.expire()  # Judged like a frame end; never unvalidated audio to STT.
+            try:
+                event = await self.event(remaining)
+            except asyncio.TimeoutError:
+                continue
+            if not isinstance(event, bytes):
+                raise ValueError("unexpected_control")
+            reason = utterance.feed(self.codec.decode(event))
+            if reason is not None:
+                return reason
+
+    async def _reply(self, utterance: Utterance, deadline: float, enter) -> list[bytes] | str | None:
+        def left():
+            return max(0.0, deadline - time.monotonic())
+
+        enter("stt")
+        short = utterance.voiced_frames < SHORT_CLIP_FRAMES
+        try:
+            transcript = await asyncio.wait_for(
+                self.host.call("transcribe", audio=base64.b64encode(utterance.wav()).decode("ascii")), left())
+        except ValueError as error:
+            if short and getattr(error, "reason", None) == "voice_upstream_unavailable":
+                return "not_heard"  # STT refused a short clip that held no words.
+            raise
         text = transcript["text"]
-        if re.sub(r"[\s。！？,.!?，]", "", text) == "先不聊了":
+        words = re.sub(r"[\s。！？,.!?，、…]", "", text)
+        if not words:
+            return "not_heard"
+        if words == "先不聊了":
             return None
-        speech = await self.host.answer(self.conversation_id, self.request_id, text)
-        response = await self.host.call("speech", text=speech)
+        enter("answer")
+        speech = await asyncio.wait_for(self.host.answer(self.conversation_id, self.request_id, text), left())
+        enter("tts")
+        response = await asyncio.wait_for(self.host.call("speech", text=speech), left())
         return self.codec.output_frames(base64.b64decode(response["audio"], validate=True))
+
+    async def _play(self, frames: list[bytes]):
+        self.playback_id = str(uuid4())
+        await self.send("tts", "start", playback=True)
+        await self.ack("playback", "started", playback=True)
+        began = time.monotonic()
+        for index, frame in enumerate(frames):
+            await self.scope.send_bytes(frame)
+            # Paced on an absolute clock, so slow sends do not stretch playback.
+            await asyncio.sleep(max(0.0, began + (index + 1) * FRAME_MS / 1000 - time.monotonic()))
+        await self.send("tts", "stop", playback=True)
+        await self.ack("playback", "drained", playback=True)
 
 
 def create_app(pairing: Pairing, host=None, *, inactivity=20, threshold=600, settling=0.2,
