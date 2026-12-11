@@ -51,7 +51,6 @@ import {
   ORG,
   REQUEST_MAX,
   REQUEST_ORG,
-  DIRECT_OTHER,
   DIRECT_USE,
   STUDIO,
   endReasonCopy,
@@ -415,7 +414,6 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
             <div className="text-xs text-muted">{t('来自', 'From')}</div>
             <div className="mt-0.5 text-sm font-semibold">{say(t, user.session)}</div>
             <div className="mt-0.5 text-xs text-muted">{user.agent} · {user.instance.name} · <span className="font-mono text-2xs">{hostOf(user.instance.origin)}</span></div>
-            {user.triggeredBy && <div className="mt-0.5 text-xs text-muted">{t(`${user.triggeredBy.zh} 在群里让 ${user.agent} 用的 · 你在会话里允许了这一次`, `${user.triggeredBy.en} asked ${user.agent} in a group · you allowed it once in the chat`)}</div>}
           </div>
           <div className="flex flex-col gap-1.5">
             <SectionLabel>{t('Agent 新开的标签页', 'Tabs the Agent opened')}</SectionLabel>
@@ -783,49 +781,6 @@ export function TabRequestCard({ state, request = REQUEST_MAX }: { state: TabCar
         )}
       </div>
       {action[state]}
-    </div>
-  );
-}
-
-export type OtherTriggerState = 'ask' | 'allowed' | 'ended' | 'declined';
-
-/** Direct use for a run someone else started (owner, 2026-12-10 15:28): the Agent stops before opening
- *  anything and the instance asks you in the chat, for this run only. Same shell as the request card. */
-export function OtherTriggerCard({ state, request = DIRECT_OTHER }: { state: OtherTriggerState; request?: TabRequest }) {
-  const t = useDraft();
-  const proto = usePrototype();
-  const who = request.triggeredBy ? t(request.triggeredBy.zh, request.triggeredBy.en) : '';
-  const task = request.ask ?? { zh: '', en: '' };
-  const badge = {
-    ask: { variant: 'warning' as const, text: t('需要你确认', 'Needs your OK') },
-    allowed: { variant: 'success' as const, text: t('已允许这一次', 'Allowed once') },
-    ended: { variant: 'secondary' as const, text: t('已收回', 'Taken back') },
-    declined: { variant: 'secondary' as const, text: t('没有允许', 'Not allowed') },
-  }[state];
-  const note = {
-    ask: t(`${who} 在群里让 ${request.agent} 用你的浏览器${task.zh}。允许这一次吗？做完会自动交还。`, `${who} asked ${request.agent} in a group to use your browser to ${task.en}. Allow it this once? It is handed back when done.`),
-    allowed: t(`你允许了这一次 · 11:02 起 · 做完会自动交还，你随时可以收回`, `You allowed it once · since 11:02 · handed back when done; take it back any time`),
-    ended: t(`${endReasonCopy(t)[proto.endReason ?? 4].short} · 只用了这一次`, `${endReasonCopy(t)[proto.endReason ?? 4].short} · used this once only`),
-    declined: t('你没有允许，Agent 没有使用浏览器。', 'You did not allow it; the Agent did not use the browser.'),
-  }[state];
-  return (
-    <div className="flex flex-wrap items-center gap-3 rounded-xl border border-edge bg-surface px-3.5 py-3 shadow-elevation-0">
-      <div className={cn('flex size-9 shrink-0 items-center justify-center rounded-lg', state === 'declined' || state === 'ended' ? 'bg-field text-muted' : 'bg-gold-soft text-gold-ink')}><Zap className="size-4" /></div>
-      <div className="flex min-w-0 flex-1 basis-(--health-card-copy-basis) flex-col gap-0.5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs text-muted">{t('使用你的浏览器', 'Using your browser')}</span>
-          <Badge variant={badge.variant}>{badge.text}</Badge>
-        </div>
-        <span className="text-health-metric font-semibold text-foreground">{state === 'allowed' || state === 'ended' ? tabsText(t, proto.tabs) : BROWSER}</span>
-        <span className="text-xs leading-5 text-muted">{note}</span>
-      </div>
-      {state === 'ask' && (
-        <div className="flex gap-1.5">
-          <Button size="compact" variant="brand-gold" onClick={proto.on('allow-other', request.id)}>{t('允许这一次', 'Allow once')}</Button>
-          <Button size="compact" variant="ghost" onClick={proto.on('deny-other', request.id)}>{t('不允许', 'Don’t allow')}</Button>
-        </div>
-      )}
-      {state === 'allowed' && <Button size="compact" variant="outline" onClick={proto.on('take-back-chat', request.id)}><Undo2 />{t('收回', 'Take back')}</Button>}
     </div>
   );
 }

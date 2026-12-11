@@ -32,8 +32,6 @@ export type TabRequest = {
   expiringIn?: number;
   /** Direct use: the site the Agent opened in its own tab group. */
   site?: string;
-  /** Direct use: someone other than you sent the message that started this run (an IM group). */
-  triggeredBy?: Text;
 };
 
 export const REQUEST_MAX: TabRequest = {
@@ -47,17 +45,10 @@ export const REQUEST_ORG: TabRequest = {
   ask: { zh: '需要一个能打开 pricing.example.test 的标签页，我核对三家的报价。', en: 'I need a tab that can open pricing.example.test to compare three price lists.' },
 };
 
-/** Owner, 2026-12-10 15:12: with "Let Agents use this browser directly" on, an Agent opens its own
- *  Avibe tab group with no card or click; this is the identity the extension shows for it. */
+/** Owner, 2026-12-10 15:12 (named 免确认 on 2026-12-11): with "Let Agents use this browser without
+ *  asking" on, an Agent working for you opens its own new tabs with no card or click; this is the
+ *  identity the extension shows for it. Only your own turns use it (owner, 2026-12-11 13:22). */
 export const DIRECT_USE: TabRequest = { ...REQUEST_MAX, id: 'direct', site: 'billing.example.test', ask: undefined };
-
-/** Owner, 2026-12-10 15:28: only runs you started (your messages, your voice device, your scheduled
- *  Tasks) use the browser directly; a run started by someone else's message in a group asks you first. */
-export const DIRECT_OTHER: TabRequest = {
-  ...DIRECT_USE, id: 'other', session: { zh: '#ops 群 · 续费检查', en: '#ops group · Renewal check' },
-  when: { zh: '刚刚', en: 'just now' }, triggeredBy: { zh: 'Lily', en: 'Lily' },
-  ask: { zh: '查 Example Cloud 账单', en: 'check the Example Cloud bill' },
-};
 
 /** A click-through prototype (the Show Page) drives the drafts through this context: buttons report
  *  what was pressed (with the request they answer), and the clock, the requests, and the end reason

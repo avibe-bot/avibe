@@ -5,7 +5,7 @@
 import type { ReactNode } from 'react';
 
 import { frames, type FrameSpec } from '../../frame';
-import { BrowserStepsRecord, DownloadRecord, EndReasons, LeaseBar, LeaseEndRecord, OtherTriggerCard, TabRequestCard, YourTurnRecord, type TabCardState } from '../../kit/browser-extension';
+import { BrowserStepsRecord, DownloadRecord, EndReasons, LeaseBar, LeaseEndRecord, TabRequestCard, YourTurnRecord, type TabCardState } from '../../kit/browser-extension';
 import { REQUEST_MAX } from '../../kit/browser-extension-data';
 import { agentSays, chatDesktop, chatFixtures, chatRoute, userSays } from '../chat/fixtures';
 import { workbenchFixtures } from '../workbench/fixtures';
@@ -96,14 +96,6 @@ const designFrames = frames([
       <BrowserStepsRecord direct count={2} />
       <LeaseBar direct />
       <LeaseEndRecord reason={4} steps={2} to="11:04" />
-    </>
-  )),
-  card('other-trigger', '免确认 · 群里别人让 Agent 用你的浏览器：先停下，在会话里问你「允许这一次吗」；做完自动交还', DESKTOP, 530, () => (
-    <>
-      <OtherTriggerCard state="ask" />
-      <OtherTriggerCard state="allowed" />
-      <OtherTriggerCard state="ended" />
-      <OtherTriggerCard state="declined" />
     </>
   )),
   card('steps', '会话记录 · 一次交出一份记录、按时间排；你的回复分段，不另开、不重复计步；停下交给你；下载到你的设备', DESKTOP, 580, () => (

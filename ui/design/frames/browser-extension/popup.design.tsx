@@ -2,7 +2,7 @@
 // width. Kit drafts: nothing here ships yet. Contract: docs/plans/device-browser-extension.md.
 import { frames, type FrameSpec } from '../../frame';
 import { ExtensionPopup, ToolbarIcon, type PopupState } from '../../kit/browser-extension';
-import { DIRECT_OTHER, REQUEST_MAX, REQUEST_ORG, type TabRequest } from '../../kit/browser-extension-data';
+import { REQUEST_MAX, REQUEST_ORG, type TabRequest } from '../../kit/browser-extension-data';
 import { workbenchFixtures } from '../workbench/fixtures';
 
 const WIDTH = 380;
@@ -29,7 +29,6 @@ const designFrames = frames([
   popup('direct-confirm', '4b · 打开免确认：一屏读完的 3 条（登录身份与网页误导；付款 / 改密码 / 两步验证停下等你，发送删除先问；随时可关）', 460),
   popup('idle', '4c · 免确认已打开、没有 Agent 在用', 520, { name: 'idle-direct-on', direct: true }),
   popup('direct-active', '4d · 免确认使用中：Agent 正在使用 · 来自哪个实例 / 会话，停止并收回，开关就在下面', 560),
-  popup('direct-active', '4e · 群里别人让 Agent 用、你在会话里允许了这一次：写明是谁', 590, { name: 'direct-active-other', active: DIRECT_OTHER }),
   popup('new-instance', '5 · 账号加入了新实例：不静默连接，问一次', 600),
   popup('manage', '6 · 管理实例：逐个断开 / 连接；换账号；退出账号断开全部', 500),
   popup('manage-in-use', '6b · 管理实例：标出正在使用浏览器的实例，断开它会先收回', 600),
