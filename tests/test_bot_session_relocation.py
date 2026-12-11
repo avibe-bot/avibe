@@ -169,7 +169,12 @@ def test_oldest_layout_requires_the_actual_builtin_agent(bots):
 def test_refused_row_is_untouched_and_does_not_stop_the_next_bot(bots, damage, caplog, monkeypatch, tmp_path):
     main = bots.ensure_main_bot()
     good = bots.create_bot(display_name="Good")
-    fields = {"workdir": old_dir(main)}
+    fields = {"workdir": old_dir(main), "metadata_json": '{"kind":"main","keep":[7]}'}
+    from storage import messages_service
+    from storage.models import messages
+    with bots.engine.begin() as conn:
+        message = messages_service.append(conn, scope_id=None, session_id=main.session_id,
+                                          platform="avibe", author="user", text="from the former home")
     expected = sessions.MainSessionInvariantError
     home = paths.get_vibe_remote_dir()
     if damage == "external":
@@ -184,7 +189,7 @@ def test_refused_row_is_untouched_and_does_not_stop_the_next_bot(bots, damage, c
     elif damage == "other_identity":
         fields["agent_id"] = good.agent.id
     elif damage == "metadata":
-        fields["metadata_json"] = '{}'
+        fields["metadata_json"] = '{"keep":[7]}'
     elif damage == "archived":
         fields["status"] = "archived"
         expected = sessions.MainSessionArchivedError
@@ -198,9 +203,18 @@ def test_refused_row_is_untouched_and_does_not_stop_the_next_bot(bots, damage, c
     maintenance.repair_existing_bot_sessions(Event())
     assert row(bots, good.session_id)["workdir"] == str(good.directory)
     assert any("maintenance skipped a row" in rec.message and str(home) not in rec.message for rec in caplog.records)
-    with pytest.raises(expected):
-        bots.ensure_home(main)
-    assert row(bots, main.session_id) == before
+    assert row(bots, main.session_id) == before  # Startup remains relocation-only.
+    if damage in {"archived", "metadata"}:
+        checked = bots.ensure_home(main)
+        assert checked["id"] == main.session_id and checked["workdir"] == str(main.directory)
+        assert (checked["status"], checked["visibility"], checked["metadata"]) == ("active", "foreground", {"kind": "main", "keep": [7]})
+        with bots.engine.connect() as conn:
+            assert conn.execute(select(messages.c.id, messages.c.content_text).where(messages.c.session_id == main.session_id)).all() == [
+                (message["id"], "from the former home")]
+    else:
+        with pytest.raises(expected):
+            bots.ensure_home(main)
+        assert row(bots, main.session_id) == before
 
 
 def test_healthy_pass_under_writer_lock_never_requests_a_writer(bots, monkeypatch, caplog):

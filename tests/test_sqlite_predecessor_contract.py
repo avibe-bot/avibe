@@ -842,6 +842,7 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
         assert contract.verify_predecessor(predecessor, tmp_path, **args) == (4, None)
         assert used.index((writer, 'epoch3-seed')) < used.index((candidate, 'prepare-head')) < used.index((candidate, 'write-head'))
         assert used.index((candidate, 'write-head')) < used.index((predecessor, 'exercise')) < used.index((candidate, 'verify'))
+        assert used.index((predecessor, 'seed-bot-home')) < used.index((candidate, 'repair-bot-home')) < used.index((predecessor, 'read-bot-home'))
 
 
 def test_installed_post_cut_revisions_are_classified(tmp_path):

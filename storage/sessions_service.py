@@ -27,6 +27,8 @@ from storage.agent_session_rows import (
     encode_session_value,
     get_or_create_agent_session_row,
     insert_superseded_native_snapshot,
+    is_bot_session_id,
+    is_reserved_bot_session,
     new_session_id,
     normalize_workdir,
     pending_backend_handoff,
@@ -767,6 +769,7 @@ class SQLiteSessionsService:
             self.engine
         ) as conn:
             reserve_write_lock(conn)
+            _refuse_reserved_bot_teardown(conn, str(session_id))
             deleted = _delete_agent_session_rows(
                 conn,
                 select(agent_sessions.c.id)
@@ -2710,6 +2713,13 @@ def _agent_session_name_predicate(agent_name: str) -> Any:
     return agent_sessions.c.agent_variant == requested
 
 
+def _refuse_reserved_bot_teardown(conn: Connection, session_id: str) -> None:
+    if is_reserved_bot_session(conn, session_id):
+        from storage.workbench_sessions_service import ReservedSessionError
+
+        raise ReservedSessionError(session_id)
+
+
 def _delete_agent_session_rows(
     conn: Connection,
     id_query: Any,
@@ -2730,6 +2740,13 @@ def _delete_agent_session_rows(
     session_ids = [str(row) for row in conn.execute(id_query).scalars().all()]
     if not session_ids:
         return 0
+    # A damaged Bot may match a scoped clear. Decide ownership under the writer
+    # before reclaiming even the first definition in this batch.
+    bot_ids = [sid for sid in session_ids if is_bot_session_id(sid)]
+    if bot_ids:
+        reserve_write_lock(conn)
+        for sid in bot_ids:
+            _refuse_reserved_bot_teardown(conn, sid)
     deleted = 0
     for session_id in session_ids:
         # The id read above reserves nothing -- pysqlite emits no ``BEGIN`` for a bare

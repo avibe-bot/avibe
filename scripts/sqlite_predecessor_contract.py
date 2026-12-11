@@ -121,6 +121,29 @@ def _probe(action: str, home: Path) -> dict:
         probe = runpy.run_path(str(Path(__file__).with_name('sqlite_compact_roundtrip.py')))
         probe['run'](action.removeprefix('compact-roundtrip-'), home)
         return {**identity, 'stage': action, 'verdict': 'passed'}
+    if action in ('seed-bot-home', 'repair-bot-home', 'read-bot-home'):
+        from core.bots import BotService
+        from storage import messages_service
+        from vibe.authorization import instance_owner_context
+
+        with BotService() as bots:
+            bot = (bots.create_bot(display_name='Reader contract', handle='reader-contract') if action == 'seed-bot-home'
+                   else bots.get_bot('reader-contract'))
+            sid = bot.session_id
+            assert bots.ensure_home(bot)['id'] == sid
+            with bots.engine.begin() as conn:
+                if action == 'seed-bot-home':
+                    messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='user',
+                                            text='from the predecessor')
+                assert sid in [entry.session_id for entry in bots.roster(conn, authorization_context=instance_owner_context())]
+                row = dict(conn.exec_driver_sql('SELECT * FROM agent_sessions WHERE id=?', (sid,)).mappings().one())
+                history = messages_service.list_session_messages(conn, session_id=sid, authorization_context=instance_owner_context())
+                transcript = [(entry['id'], entry['text']) for entry in history['messages']]
+                if action == 'seed-bot-home':
+                    assert len(transcript) == 1 and transcript[0][1] == 'from the predecessor'
+                    conn.exec_driver_sql("UPDATE agent_sessions SET status='archived', visibility='background', agent_id=NULL, "
+                                         "agent_name=NULL, session_anchor=? WHERE id=?", (f'archived:{sid}', sid))
+        return {**identity, 'row': row, 'transcript': transcript}
     if action == 'post-cut-openers':
         from scripts.migration_release_openers import check_openers
 
@@ -1101,6 +1124,17 @@ def _cross_and_reopen(python, candidate, home, reader, *, strict, seed, source, 
         probe(action, 'fallback')
     if (_logical_db(db), _artifacts(home)) != (before, backups):
         raise RuntimeError('Released predecessor read mutated the crossed home')
+    # Use the same home and the identity-checked installed interpreters, after
+    # the non-mutating fallback check and before the synthetic future schema.
+    baseline = probe('seed-bot-home', 'fallback')
+    repaired = probe('repair-bot-home', 'candidate')
+    reopened = probe('read-bot-home', 'fallback')
+    if repaired['row'] != reopened['row'] or not (baseline['transcript'] == repaired['transcript'] == reopened['transcript']):
+        raise RuntimeError('Released reader did not reopen the same repaired Bot conversation')
+    # The ordinary repair timestamp may advance; compare every other stored column byte-for-byte.
+    stamp = repaired['row']['updated_at']
+    if stamp < baseline['row']['updated_at'] or repaired['row'] != dict(baseline['row'], updated_at=stamp):
+        raise RuntimeError('Repaired Bot differs from the predecessor-created row')
     probe('exercise', 'fallback')
     for action in ('verify', 'epoch3-read', 'projection-read'):
         probe(action, 'candidate')
@@ -1728,7 +1762,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--activate', action='store_true', help='Stamp the proven predecessor epoch in the release build')
     parser.add_argument("--require-refusal", action="store_true", help="Negative floor control: require unsupported-reader refusal, never activate")
     parser.add_argument('--probe', choices=('identity', 'prepare-head', 'post-cut-openers', 'seed', 'seed-head',
-                                            'open', 'open-read-only',
+                                            'open', 'open-read-only', 'seed-bot-home', 'repair-bot-home', 'read-bot-home',
                                             'exercise', 'verify', 'projection-seed', 'projection-read', 'write-head',
                                             'epoch3-prepare', 'epoch3-seed', 'epoch3-read', 'epoch3-exercise', 'epoch3-return',
                                             'seed-pairing', 'read-pairing', 'service-ready', 'contract-profile', 'read-seed',

@@ -958,6 +958,67 @@ def _bot_session_repairs(
     return repairs
 
 
+def _current_bot_session_agent(conn: Connection, session_id: str) -> Mapping[str, Any] | None:
+    """Resolve the handle independently of the Session's possibly damaged Agent reference."""
+    from core.bots import bot_handle_for_session_id, is_valid_handle
+    from core.vibe_agents import VibeAgentStore, is_main_bot_agent
+
+    handle = bot_handle_for_session_id(session_id)
+    if not is_valid_handle(handle):
+        return None
+    metadata = case((func.json_valid(agents.c.metadata_json), agents.c.metadata_json), else_="{}")
+    owners = conn.execute(
+        select(agents).where(
+            agents.c.enabled == 1, agents.c.archived_at.is_(None), agents.c.backend == "vibey",
+            func.json_extract(metadata, "$.bot.handle") == handle,
+            func.json_extract(metadata, "$.bot.removed_at").is_(None),
+        ).limit(2)
+    ).mappings().all()
+    if len(owners) != 1:
+        return None
+    if is_main_bot_agent(VibeAgentStore._from_row(owners[0])) != (session_id == MAIN_SESSION_ID):
+        return None
+    return owners[0]
+
+
+def _owner_bot_session_repairs(conn, row, *, session_id, agent, workdir, location, legacy_builtin):
+    # Never use a substituted Agent id to prove a move. Only the stored id can
+    # identify a former Bot directory or the legacy main/owner layout.
+    expected = {"status": "active", "visibility": "foreground"}
+    if row["workdir"] == workdir:
+        expected.update(agent_id=agent["id"], agent_name=agent["name"])
+    if row["session_anchor"] == f"archived:{session_id}":
+        expected["session_anchor"] = session_id
+    repairs = {key: value for key, value in expected.items() if row[key] != value}
+    raw = row["metadata_json"]
+    kind = _session_kind(session_id)
+    if _load_metadata(raw).get(MAIN_SESSION_METADATA_KEY) != kind:
+        # Change one member, without round-tripping unrelated JSON numbers through
+        # Python floats. A malformed or non-object value is not a blank object.
+        valid = case((func.json_valid(raw), raw), else_="null")
+        patched = conn.scalar(select(func.json_set(valid, "$.kind", kind)).where(func.json_type(valid) == "object"))
+        if patched is not None:
+            repairs["metadata_json"] = patched
+    try:
+        repairs.update(_bot_session_repairs({**row, **repairs}, session_id=session_id, agent=agent,
+                                            workdir=workdir, location=location, legacy_builtin=legacy_builtin))
+    except MainSessionInvariantError:
+        if row["status"] == "archived":
+            raise MainSessionArchivedError() from None
+        raise
+    return repairs
+
+
+def _apply_owner_bot_repairs(conn, session_id, repairs):
+    c = agent_sessions.c
+    conn.execute(update(agent_sessions).where(c.id == session_id).values(
+        agent_id=repairs.get("agent_id", c.agent_id), agent_name=repairs.get("agent_name", c.agent_name),
+        workdir=repairs.get("workdir", c.workdir), status=repairs.get("status", c.status),
+        visibility=repairs.get("visibility", c.visibility), session_anchor=repairs.get("session_anchor", c.session_anchor),
+        metadata_json=repairs.get("metadata_json", c.metadata_json), updated_at=_utc_now_iso(),
+    ))
+
+
 def _apply_bot_session_repairs(conn: Connection, session_id: str, repairs: dict[str, Any]) -> None:
     """Apply validated changes while the calling transaction still holds its writer reservation."""
     conn.execute(
@@ -991,33 +1052,40 @@ def ensure_bot_session(
     from core.bots import bot_handle_for_session_id, is_valid_handle
     from core.vibe_agents import VibeAgentStore, is_builtin_default_agent
 
-    location = None
-    for attempt in range(2):
-        row = conn.execute(select(agent_sessions).where(agent_sessions.c.id == session_id)).mappings().first()
-        if row is not None:
-            legacy_builtin = False
-            if row["workdir"] != workdir:
-                handle = bot_handle_for_session_id(session_id)
-                if location is None and is_valid_handle(handle):
-                    location = BotSessionHome.capture().location(handle)
-                if session_id == MAIN_SESSION_ID and row["agent_id"] != agent["id"]:
-                    legacy = conn.execute(select(agents).where(agents.c.id == row["agent_id"])).mappings().first()
-                    legacy_builtin = bool(legacy and legacy["backend"] == "vibey"
-                                          and is_builtin_default_agent(VibeAgentStore._from_row(legacy)))
-            repairs = _bot_session_repairs(row, session_id=session_id, agent=agent, workdir=workdir,
-                                           location=location, legacy_builtin=legacy_builtin)
-            if repairs:
-                if not attempt:
-                    # Re-read and validate under the lock; never repair a newer identity from a stale snapshot.
-                    reserve_write_lock(conn)
-                    continue
-                _apply_bot_session_repairs(conn, session_id, repairs)
-            return get_session(conn, session_id, authorization_context=context)
-        if attempt:
-            break
-        # The fixed primary key makes creation idempotent, and the write lock closes the
-        # read/insert race when two first uses arrive together.
-        reserve_write_lock(conn)
+    query = select(agent_sessions).where(agent_sessions.c.id == session_id)
+    row = conn.execute(query).mappings().first()
+    if row is not None:
+        # Healthy reads never request the writer. Neither this row nor the caller's
+        # catalogue snapshot is authority to change anything.
+        try:
+            needs_repair = _bot_session_repairs(row, session_id=session_id, agent=agent, workdir=workdir,
+                                                location=None, legacy_builtin=False)
+        except (MainSessionArchivedError, MainSessionInvariantError):
+            pass
+        else:
+            if not needs_repair:
+                return get_session(conn, session_id, authorization_context=context)
+
+    handle = bot_handle_for_session_id(session_id)
+    location = BotSessionHome.capture().location(handle) if is_valid_handle(handle) else None
+    reserve_write_lock(conn)
+    row = conn.execute(query).mappings().first()
+    agent = _current_bot_session_agent(conn, session_id)
+    if agent is None or location is None or location.workdir != workdir:
+        if row is not None and row["status"] == "archived":
+            raise MainSessionArchivedError()
+        raise MainSessionInvariantError("the reserved session does not identify its current Bot and directory")
+    if row is not None:
+        legacy_builtin = False
+        if session_id == MAIN_SESSION_ID and row["workdir"] != workdir and row["agent_id"] != agent["id"]:
+            legacy = conn.execute(select(agents).where(agents.c.id == row["agent_id"])).mappings().first()
+            legacy_builtin = bool(legacy and legacy["backend"] == "vibey"
+                                  and is_builtin_default_agent(VibeAgentStore._from_row(legacy)))
+        repairs = _owner_bot_session_repairs(conn, row, session_id=session_id, agent=agent, workdir=workdir,
+                                             location=location, legacy_builtin=legacy_builtin)
+        if repairs:
+            _apply_owner_bot_repairs(conn, session_id, repairs)
+        return get_session(conn, session_id, authorization_context=context)
     return create_session(
         conn,
         scope_id=None,
