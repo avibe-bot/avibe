@@ -2,7 +2,7 @@
 // binding remote access again. Every change is sent once and its result is read from the
 // instance's own state: a lost answer is unknown, never a failure, and never sent again. Routes:
 // `/settings/remote-access/connection` and `…/connection/address` (the rename, reopenable).
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
@@ -19,18 +19,20 @@ import {
 } from '@/lib/nativeDirectChoice';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
+import { useLatestRef } from '@/lib/useLatestRef';
 import { measureNativeDirect, nativeDirectMeasureAvailable, type DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { deviceUsing, directCertificateDate } from '@/lib/remoteAccessDirect';
 import { useNativeDirectPath } from '../remoteAccess/useNativeDirectPath';
 import { DevicesApiError, LostAnswer, devicesApi as api, type RenamePreview, type ResetAction } from './api';
 import { clearClaimMarker, returnRefusal } from './claimFlow';
 import { ConnectionPageView } from './ConnectionPageView';
+import { keepIfEqual, useStableOptimizeState } from './devicesPerf';
 import { CONNECTION_ADDRESS_PATH, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT } from './paths';
 import { renameDevices } from './rules';
 import type {
   AddressState, ConnectionSetting, ConnectionState, Device, DirectPreference, RebindDialog, RebindRefusal, RebindState,
   RenameDevice, RenameRefusal, RenameStep, RetiredName, SwitchRefusal, SwitchSetting, TunnelChange, TunnelSetting,
-  UnbindConfirmState, UnbindState,
+  TunnelStatus, UnbindConfirmState, UnbindState,
 } from './types';
 import { deviceName } from './format';
 import type { UnbindReport } from './wire';
@@ -70,6 +72,7 @@ const preferenceOf = (choice: NativeDirectChoice): DirectPreference => ({
 });
 
 type Preview = RenamePreview & { name: string };
+const MemoConnectionPageView = memo(ConnectionPageView);
 
 export function ConnectionPage() {
   const { t, i18n } = useTranslation();
@@ -111,7 +114,7 @@ export function ConnectionPage() {
       const next = await api.connection(interfaces.current);
       if (!alive.current) return;
       if (next) {
-        setConnection(next);
+        setConnection((prev) => keepIfEqual(prev, next));
         setLoad('ready');
         setSettling((left) => Math.max(0, left - 1));
         const waited = awaited.current;
@@ -158,7 +161,7 @@ export function ConnectionPage() {
   const readStatus = useCallback(async () => {
     try {
       const next = await api.status();
-      if (alive.current && typeof next.paired === 'boolean') setStatus(next);
+      if (alive.current && typeof next.paired === 'boolean') setStatus((prev) => keepIfEqual(prev, next));
     } catch {
       // The last status stays; its age is what the page shows it by.
     }
@@ -197,8 +200,8 @@ export function ConnectionPage() {
       const snapshot = await api.devices();
       if (!alive.current || order < deviceReadApplied.current) return;
       deviceReadApplied.current = order;
-      setDevices(snapshot.devices);
-      setUnbindReport(snapshot.unbind);
+      setDevices((prev) => keepIfEqual(prev, snapshot.devices));
+      setUnbindReport((prev) => keepIfEqual(prev, snapshot.unbind));
       const pressedAt = unbindPressedAt.current;
       if (snapshot.unbind || (pressedAt !== null && startedAt >= pressedAt)) {
         unbindPressedAt.current = null;
@@ -252,7 +255,7 @@ export function ConnectionPage() {
   const readAddress = useCallback(async (): Promise<AddressState | null> => {
     try {
       const next = await api.address();
-      if (alive.current) setAddress(next);
+      if (alive.current) setAddress((prev) => keepIfEqual(prev, next));
       return next;
     } catch {
       return null;
@@ -278,7 +281,7 @@ export function ConnectionPage() {
     // Anywhere but this computer the instance refuses the overview: said as where it is done.
     if (next && remote) next = { state: 'remote' };
     rebindRef.current = next;
-    if (alive.current) setRebind(next);
+    if (alive.current) setRebind((prev) => keepIfEqual(prev, next));
     return next;
   }, [remote]);
 
@@ -308,9 +311,9 @@ export function ConnectionPage() {
   useEffect(() => {
     if (!nativeDirectChoiceAvailable()) return undefined;
     let current = true;
-    const read = () => { void readNativeDirectChoice().then((choice) => { if (current && choice) setPreference(preferenceOf(choice)); }); };
+    const read = () => { void readNativeDirectChoice().then((choice) => { if (current && choice) setPreference((prev) => keepIfEqual(prev, preferenceOf(choice))); }); };
     read();
-    const stop = onNativeDirectChoiceChanged((choice) => setPreference(preferenceOf(choice)));
+    const stop = onNativeDirectChoiceChanged((choice) => setPreference((prev) => keepIfEqual(prev, preferenceOf(choice))));
     // A Desktop shell before `directPreference` 2 sends no event when its own menu changes the
     // choice: coming back to the page reads it again, and so does the page's own refresh.
     const stopReactivated = onPageReactivated(read);
@@ -354,8 +357,9 @@ export function ConnectionPage() {
     };
   }, [owner, readAddress, readConnection, readDevices, readRebind, readStatus]);
 
-  const onStatus = useCallback((next: RemoteAccessStatus) => setStatus(next), []);
+  const onStatus = useCallback((next: RemoteAccessStatus) => setStatus((prev) => keepIfEqual(prev, next)), []);
   const { optimize, recovering, run: optimizeRoute } = useOptimizeRoute({ status, now, onStatus, refresh: readStatus });
+  const stableOptimize = useStableOptimizeState(optimize);
 
   // While a change is running (or its answer was lost), only reads: the state says how it ended.
   const change = localChange ?? connection?.change;
@@ -427,11 +431,13 @@ export function ConnectionPage() {
     if (rebindShown && location.hash === CONNECTION_REBIND_HASH) document.getElementById('rebind')?.scrollIntoView({ block: 'center' });
   }, [location.hash, rebindShown]);
 
-  const changeSetting = (setting: ConnectionSetting, to: string | boolean) => {
-    if (!connection) return;
+  const connectionRef = useLatestRef(connection);
+  const changeSetting = useCallback((setting: ConnectionSetting, to: string | boolean) => {
+    const currentConnection = connectionRef.current;
+    if (!currentConnection) return;
     setRefused(undefined);
     const tunnelSetting = isTunnelSetting(setting) ? setting : null;
-    const from = tunnelSetting ? storedValue(connection, tunnelSetting) : '';
+    const from = tunnelSetting ? storedValue(currentConnection, tunnelSetting) : '';
     if (tunnelSetting) setLocalChange({ setting: tunnelSetting, state: 'applying' });
     else setSending(setting);
     void (async () => {
@@ -463,17 +469,17 @@ export function ConnectionPage() {
         await readConnection();
       }
     })();
-  };
+  }, [connectionRef, readConnection]);
 
-  const runMeasure = () => {
+  const runMeasure = useCallback(() => {
     setMeasurement((current) => ({ result: current.result, running: true }));
     void measureNativeDirect().then((answer) => {
       if (!alive.current) return;
       setMeasurement((current) => (typeof answer === 'string' ? { result: current.result, error: answer } : { result: answer }));
     });
-  };
+  }, []);
 
-  const runDiagnostics = () => {
+  const runDiagnostics = useCallback(() => {
     setDiagnosing(true);
     setDiagnosticsError(undefined);
     void (async () => {
@@ -488,7 +494,7 @@ export function ConnectionPage() {
         if (alive.current) setDiagnosing(false);
       }
     })();
-  };
+  }, [t]);
 
   // ── rename ──
   const addressOpen = location.pathname.replace(/\/+$/, '') === CONNECTION_ADDRESS_PATH;
@@ -515,20 +521,30 @@ export function ConnectionPage() {
     if (noRename) navigate(CONNECTION_PATH, { replace: true, state: location.state });
   }, [location.state, navigate, noRename]);
 
-  const refusalOf = (error: unknown): RenameRefusal => (
+  const refusalOf = useCallback((error: unknown): RenameRefusal => (
     error instanceof DevicesApiError ? renameRefusal({ ...error.body, error: error.code }) : { code: 'unknown', raw: 'no_answer' }
-  );
+  ), []);
 
-  const renameContinue = () => {
-    if (rename?.step !== 'form' || !rename.name) return;
-    const { name } = rename;
+  const renameRef = useLatestRef(rename);
+  const devicesRef = useLatestRef(devices);
+  const stepRef = useLatestRef(step);
+  const addressRef = useLatestRef(address);
+  const renameRunningRef = useLatestRef(renameRunning);
+  const addressOpenRef = useLatestRef(addressOpen);
+  const flowRef = useLatestRef(flow);
+  const unbindReportRef = useLatestRef(unbindReport);
+
+  const renameContinue = useCallback(() => {
+    const currentRename = renameRef.current;
+    if (currentRename?.step !== 'form' || !currentRename.name) return;
+    const { name } = currentRename;
     renameRun.current += 1;
     const run = renameRun.current;
     const current = () => alive.current && renameRun.current === run;
     setStep({ step: 'form', name, busy: true });
     void (async () => {
       try {
-        const answer = await api.previewRename(name, devices.find((each) => each.self)?.id);
+        const answer = await api.previewRename(name, devicesRef.current.find((each) => each.self)?.id);
         // Closed, or another name typed, while this was on its way: it is nobody's answer now.
         if (!current()) return;
         preview.current = { ...answer, name };
@@ -540,12 +556,13 @@ export function ConnectionPage() {
         if (current()) setStep({ step: 'form', name, refusal: refusalOf(error) });
       }
     })();
-  };
+  }, [devicesRef, refusalOf, renameRef]);
 
-  const renameConfirm = () => {
+  const renameConfirm = useCallback(() => {
     const pending = preview.current;
-    if (step?.step !== 'confirm' || !pending) return;
-    const previous = address?.hostname ?? '';
+    const currentStep = stepRef.current;
+    if (currentStep?.step !== 'confirm' || !pending) return;
+    const previous = addressRef.current?.hostname ?? '';
     renameFrom.current = previous || null;
     renameDismissed.current = false;
     lostChange.current = null;
@@ -559,7 +576,7 @@ export function ConnectionPage() {
       if (renameRun.current === run) setStep({ step: 'pending', hostname: pending.hostname });
       else renameDismissed.current = true;
     };
-    setStep({ ...step, busy: true });
+    setStep({ ...currentStep, busy: true });
     void (async () => {
       try {
         const answer = await api.changeAddress(pending.confirmationId);
@@ -582,15 +599,15 @@ export function ConnectionPage() {
         if (alive.current && renameRun.current === run) setStep({ step: 'form', name: pending.name, refusal: refusalOf(error) });
       }
     })();
-  };
+  }, [addressRef, readAddress, refusalOf, stepRef]);
 
-  const renameClose = () => {
-    if (renameRunning) renameDismissed.current = true;
+  const renameClose = useCallback(() => {
+    if (renameRunningRef.current) renameDismissed.current = true;
     renameRun.current += 1;
     setStep(undefined);
     preview.current = null;
-    if (addressOpen) go(CONNECTION_PATH, true);
-  };
+    if (addressOpenRef.current) go(CONNECTION_PATH, true);
+  }, [addressOpenRef, go, renameRunningRef]);
 
   // ── binding again ──
   const flowBusy = flow.phase !== 'idle';
@@ -600,17 +617,19 @@ export function ConnectionPage() {
     if (rebind.state === 'asNewOffered') return { ...rebind, busy: flowBusy || rebindBusy, refusal: rebindRefused };
     return rebind;
   }, [flowBusy, rebind, rebindBusy, rebindRefused]);
+  const rebindStateRef = useLatestRef(rebindState);
 
   // Binding as a new computer deletes the binding at avibe.bot first, as unbinding does; after
   // avibe.bot refused that because this computer's key no longer works, a separate question clears
   // this computer only. The older local-only reset is not used.
   const resetAction = useRef<ResetAction>('unbind');
-  const offerAsNew = () => {
-    const id = flow.claimId;
+  const offerAsNew = useCallback(() => {
+    const id = flowRef.current.claimId;
     if (!id) return;
     setRebindBusy(true);
     setRebindRefused(undefined);
-    const refusedKey = unbindReport?.state === 'notUnbound' && unbindReport.reason === 'invalidCredential';
+    const currentReport = unbindReportRef.current;
+    const refusedKey = currentReport?.state === 'notUnbound' && currentReport.reason === 'invalidCredential';
     void (async () => {
       try {
         const action: ResetAction = refusedKey ? 'localAfterRefusal' : 'unbind';
@@ -618,8 +637,9 @@ export function ConnectionPage() {
         if (!alive.current) return;
         resetAction.current = action;
         resetConfirmation.current = answer.confirmationId;
+        const currentAddress = addressRef.current;
         setRebindDialog(action === 'unbind'
-          ? { kind: 'asNewCloud', healthConnected: answer.healthConnected, releaseAt: address?.releaseAtIfChangedNow, holdDays: address?.holdDays }
+          ? { kind: 'asNewCloud', healthConnected: answer.healthConnected, releaseAt: currentAddress?.releaseAtIfChangedNow, holdDays: currentAddress?.holdDays }
           : { kind: 'asNewLocal', healthConnected: answer.healthConnected });
       } catch (error) {
         if (alive.current) setRebindRefused(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
@@ -628,14 +648,15 @@ export function ConnectionPage() {
         if (alive.current) setRebindBusy(false);
       }
     })();
-  };
+  }, [addressRef, flowRef, readRebind, unbindReportRef]);
 
-  const confirmAsNew = () => {
-    const id = flow.claimId;
+  const confirmAsNew = useCallback(() => {
+    const id = flowRef.current.claimId;
     const confirmation = resetConfirmation.current;
     if (!id || !confirmation) return;
-    const oldHost = address?.hostname;
-    const otherAccount = rebindState?.state === 'asNewOffered' && rebindState.reason === 'other_account';
+    const oldHost = addressRef.current?.hostname;
+    const currentRebind = rebindStateRef.current;
+    const otherAccount = currentRebind?.state === 'asNewOffered' && currentRebind.reason === 'other_account';
     setRebindBusy(true);
     void (async () => {
       try {
@@ -670,39 +691,58 @@ export function ConnectionPage() {
         await Promise.all([readRebind(), readAddress(), readStatus(), readConnection(), readDevices()]);
       }
     })();
-  };
+  }, [addressRef, flowRef, markUnbindPressed, readAddress, readConnection, readDevices, readRebind, readStatus, rebindStateRef]);
 
-  const tunnel = tunnelFromStatus(status, now);
+  const rawTunnel = tunnelFromStatus(status, now);
+  const tunnel = useMemo<TunnelStatus>(
+    () => ({ state: rawTunnel.state, ms: rawTunnel.ms, active: rawTunnel.active }),
+    [rawTunnel.active, rawTunnel.ms, rawTunnel.state],
+  );
   // Whose a device in a rename's list is, where the page can tell without guessing: against the
   // owner's own account when this session carries one or the list read before names it; else,
   // when the list holds more than one account, each row says its own.
-  const ownAccount = devices.find((each) => each.self)?.account ?? devices.find((each) => each.group === 'mine' && each.account)?.account;
-  const withPeople = (list: RenameDevice[]): RenameDevice[] => {
-    const accounts = new Set(list.map((each) => each.account).filter(Boolean));
-    return list.map((each) => ({
-      ...each,
-      person: each.account && (ownAccount ? each.account !== ownAccount : accounts.size > 1) ? each.account : undefined,
-    }));
-  };
-  const peopled = (retired: RetiredName): RetiredName => ({ ...retired, devices: withPeople(retired.devices) });
-  // The dialog names an old address; what is shown about it is the latest read, so a device that
-  // reports its clean-up while the dialog is open is seen to. The copy taken when the dialog
-  // opened stands in only while the address state no longer lists the name.
-  const latest = (name: string, taken: RetiredName | null): RetiredName | null => (
-    address?.retired.find((each) => each.hostname === name) ?? taken
+  const ownAccount = useMemo(
+    () => devices.find((each) => each.self)?.account ?? devices.find((each) => each.group === 'mine' && each.account)?.account,
+    [devices],
   );
-  const doneList = rename?.step === 'done' ? latest(rename.previous, rename.retired) : null;
-  const renameShown: RenameStep | undefined = rename?.step === 'cleanup'
-    ? { ...rename, retired: peopled(latest(rename.retired.hostname, rename.retired) ?? rename.retired) }
-    : rename?.step === 'done' ? { ...rename, retired: doneList ? peopled(doneList) : null } : rename;
-  const shown = connection ? { ...connection, change } : null;
-  const host = address?.hostname ?? (() => {
+  const renameDevicesList = useMemo(() => renameDevices(devices), [devices]);
+  const renameShown = useMemo<RenameStep | undefined>(() => {
+    if (!rename) return undefined;
+    if (rename.step !== 'cleanup' && rename.step !== 'done') return rename;
+    const withPeople = (list: RenameDevice[]): RenameDevice[] => {
+      const accounts = new Set(list.map((each) => each.account).filter(Boolean));
+      return list.map((each) => ({
+        ...each,
+        person: each.account && (ownAccount ? each.account !== ownAccount : accounts.size > 1) ? each.account : undefined,
+      }));
+    };
+    const peopled = (retired: RetiredName): RetiredName => ({ ...retired, devices: withPeople(retired.devices) });
+    // The dialog names an old address; what is shown about it is the latest read, so a device that
+    // reports its clean-up while the dialog is open is seen to. The copy taken when the dialog
+    // opened stands in only while the address state no longer lists the name.
+    const latest = (name: string, taken: RetiredName | null): RetiredName | null => (
+      address?.retired.find((each) => each.hostname === name) ?? taken
+    );
+    if (rename.step === 'cleanup') {
+      return { ...rename, retired: peopled(latest(rename.retired.hostname, rename.retired) ?? rename.retired) };
+    }
+    const doneList = latest(rename.previous, rename.retired);
+    return { ...rename, retired: doneList ? peopled(doneList) : null };
+  }, [address?.retired, ownAccount, rename]);
+  const shown = useMemo(
+    () => (connection ? (connection.change === change ? connection : { ...connection, change }) : null),
+    [change, connection],
+  );
+  const addressHostname = address?.hostname;
+  const statusPublicUrl = status?.public_url;
+  const host = useMemo(() => {
+    if (addressHostname !== undefined) return addressHostname;
     try {
-      return status?.public_url ? new URL(status.public_url).host : undefined;
+      return statusPublicUrl ? new URL(statusPublicUrl).host : undefined;
     } catch {
       return undefined;
     }
-  })();
+  }, [addressHostname, statusPublicUrl]);
 
   // ── 「解除绑定」 ──
   // A running unbinding is followed until it settles.
@@ -727,27 +767,33 @@ export function ConnectionPage() {
     const timer = window.setInterval(() => { void readDevices(); void readStatus(); void readAddress(); }, FOLLOW_UNBIND_MS);
     return () => window.clearInterval(timer);
   }, [readAddress, readDevices, readStatus, unbindRunning]);
-  const unbind: UnbindState | undefined = !owner || !host ? undefined
-    : unbindRunning ? { state: 'unbinding' }
-      : unbindReport?.state === 'repair' ? { state: 'needsRepair' }
-        : unbindReport?.state === 'notUnbound'
-          // A key that no longer works is the binding-rejected state the row below already says.
-          ? (unbindReport.reason === 'ineligible' ? { state: 'notChanged' } : { state: 'ineligible' })
-          : unbindFailed ? { state: 'failed' } : { state: 'ready' };
-  const hostName = devices.find((each) => each.kind === 'host');
-  const openUnbind = () => {
+  const unbind = useMemo<UnbindState | undefined>(() => {
+    if (!owner || !host) return undefined;
+    if (unbindRunning) return { state: 'unbinding' };
+    if (unbindReport?.state === 'repair') return { state: 'needsRepair' };
+    if (unbindReport?.state === 'notUnbound') {
+      // A key that no longer works is the binding-rejected state the row below already says.
+      return unbindReport.reason === 'ineligible' ? { state: 'notChanged' } : { state: 'ineligible' };
+    }
+    return unbindFailed ? { state: 'failed' } : { state: 'ready' };
+  }, [host, owner, unbindFailed, unbindReport, unbindRunning]);
+  const unbindConfirmRef = useLatestRef(unbindConfirm);
+  const remoteRef = useLatestRef(remote);
+  const openUnbind = useCallback(() => {
     setUnbindConfirm(undefined);
     setUnbindFailed(false);
     void (async () => {
       try {
         unbindConfirmation.current = await api.unbindPreview();
         if (!alive.current) return;
+        const hostName = devicesRef.current.find((each) => each.kind === 'host');
+        const currentAddress = addressRef.current;
         setUnbindConfirm({
-          remote,
+          remote: remoteRef.current,
           computer: hostName ? deviceName(t, hostName) : undefined,
-          healthConnected: address?.healthHeld === true,
-          releaseAt: address?.releaseAtIfChangedNow,
-          holdDays: address?.holdDays,
+          healthConnected: currentAddress?.healthHeld === true,
+          releaseAt: currentAddress?.releaseAtIfChangedNow,
+          holdDays: currentAddress?.holdDays,
         });
       } catch {
         // Nothing was asked of avibe.bot. Said, never silent; the report read below says what stands.
@@ -755,11 +801,12 @@ export function ConnectionPage() {
         await readDevices();
       }
     })();
-  };
-  const confirmUnbind = () => {
+  }, [addressRef, devicesRef, readDevices, remoteRef, t]);
+  const confirmUnbind = useCallback(() => {
     const confirmation = unbindConfirmation.current;
-    if (!confirmation || !unbindConfirm) return;
-    setUnbindConfirm({ ...unbindConfirm, busy: true });
+    const currentConfirm = unbindConfirmRef.current;
+    if (!confirmation || !currentConfirm) return;
+    setUnbindConfirm({ ...currentConfirm, busy: true });
     void (async () => {
       try {
         await api.unbindCommit(confirmation);
@@ -775,10 +822,59 @@ export function ConnectionPage() {
         await readDevices();
       }
     })();
-  };
+  }, [markUnbindPressed, readDevices, unbindConfirmRef]);
+
+  const hasNativeDirect = nativeDirectAvailable();
+  const hasNativePathReported = nativeDirectPathReported();
+  const pathProp = useMemo(
+    () => (preference || hasNativeDirect ? deviceUsing(nativePath, pageVia, hasNativePathReported) : undefined),
+    [hasNativeDirect, hasNativePathReported, nativePath, pageVia, preference],
+  );
+  const measureAvailable = nativeDirectMeasureAvailable();
+  const diagnosticsProp = useMemo(
+    () => (diagnosticsOpen ? {
+      status,
+      diagnostics,
+      running: diagnosing,
+      error: diagnosticsError,
+      now,
+      // Direct's own details only while direct is on.
+      direct: status?.direct?.enabled ? { certificate: directCertificateDate(status.direct.certificate_not_after, now) } : undefined,
+      measure: measureAvailable ? measurement : undefined,
+    } : undefined),
+    [diagnosing, diagnostics, diagnosticsError, diagnosticsOpen, measureAvailable, measurement, now, status],
+  );
+  const addressProp = useMemo(
+    () => (owner ? (address && tracking && !address.operation ? { ...address, operation: { state: 'pending' as const, hostname: tracking } } : address) : undefined),
+    [address, owner, tracking],
+  );
+
+  const handleUnbindCancel = useCallback(() => { unbindConfirmation.current = null; setUnbindConfirm(undefined); }, []);
+  const handleRebindCancel = useCallback(() => { void flowRef.current.cancel(); }, [flowRef]);
+  const handleBack = useCallback(() => go(DEVICES_PATH), [go]);
+  const handleRetry = useCallback(() => { setLoad('loading'); void readConnection(); void readStatus(); }, [readConnection, readStatus]);
+  const handlePreferenceChange = useCallback((mode: DirectPreference['mode']) => {
+    void setNativeDirectChoice(mode).then((choice) => {
+      if (alive.current && choice) setPreference((prev) => keepIfEqual(prev, preferenceOf(choice)));
+    });
+  }, []);
+  const handleOpenDiagnostics = useCallback(() => setDiagnosticsOpen(true), []);
+  const handleCloseDiagnostics = useCallback(() => setDiagnosticsOpen(false), []);
+  const handleChangeDomain = useCallback(() => go(CONNECTION_ADDRESS_PATH), [go]);
+  const handleShowCleanup = useCallback((retired: RetiredName) => setStep({ step: 'cleanup', retired }), []);
+  const handleRenameNameChange = useCallback((name: string) => {
+    renameRun.current += 1;
+    setStep({ step: 'form', name: cleanDomainName(name) });
+  }, []);
+  const handleRebind = useCallback(() => { setRebindRefused(undefined); setRebindDialog({ kind: 'confirm' }); }, []);
+  const handleRebindConfirm = useCallback(() => { setRebindDialog(undefined); void flowRef.current.start(); }, [flowRef]);
+  const handleRebindClose = useCallback(() => setRebindDialog(undefined), []);
+  const handleRebindInBrowser = useCallback(() => {
+    openLinkInNewContext(`${window.location.origin}${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`, 'noopener,noreferrer');
+  }, []);
 
   return (
-    <ConnectionPageView
+    <MemoConnectionPageView
       load={load}
       connection={shown}
       tunnel={tunnel}
@@ -786,7 +882,7 @@ export function ConnectionPage() {
       via={pageVia === 'direct' ? 'direct' : pageVia === 'other' && remote ? 'tunnel' : null}
       // The shell's own path: the Avibe App, and a Desktop window of another computer's instance.
       // A browser has none, and the page says so.
-      path={preference || nativeDirectAvailable() ? deviceUsing(nativePath, pageVia, nativeDirectPathReported()) : undefined}
+      path={pathProp}
       preference={preference}
       choiceShell={nativeDirectChoiceShell() ?? undefined}
       // 「仅直连和中继」 where the shell takes it and this instance has direct turned on.
@@ -794,57 +890,49 @@ export function ConnectionPage() {
       refused={refused}
       // A switch the instance has accepted and not written yet waits like one being sent.
       sending={sending ?? connection?.switching?.setting}
-      optimize={optimize}
-      diagnostics={diagnosticsOpen ? {
-        status, diagnostics, running: diagnosing, error: diagnosticsError, now,
-        // Direct's own details only while direct is on.
-        direct: status?.direct?.enabled ? { certificate: directCertificateDate(status.direct.certificate_not_after, now) } : undefined,
-        measure: nativeDirectMeasureAvailable() ? measurement : undefined,
-      } : undefined}
+      optimize={stableOptimize}
+      diagnostics={diagnosticsProp}
       host={owner ? host : undefined}
       unbind={unbind}
       unbindConfirm={unbindConfirm}
       onUnbind={openUnbind}
       onUnbindConfirm={confirmUnbind}
-      onUnbindCancel={() => { unbindConfirmation.current = null; setUnbindConfirm(undefined); }}
+      onUnbindCancel={handleUnbindCancel}
       // A change still being followed with its dialog closed is said in the domain's row even
       // before the instance reports it.
-      address={owner ? (address && tracking && !address.operation ? { ...address, operation: { state: 'pending', hostname: tracking } } : address) : undefined}
-      renameDevices={renameDevices(devices)}
+      address={addressProp}
+      renameDevices={renameDevicesList}
       rename={renameShown}
       rebind={owner ? rebindState : undefined}
       rebindDialog={rebindDialog}
       rebindOpen={flow.phase === 'waiting' || flow.phase === 'retrying' ? flow.phase : undefined}
-      onRebindCancel={() => { void flow.cancel(); }}
+      onRebindCancel={handleRebindCancel}
       canReset={Boolean(flow.claimId)}
       rebindNeedsBrowser={hasDesktopClient()}
       rebindBusy={rebindBusy || flowBusy}
-      onBack={() => go(DEVICES_PATH)}
-      onRetry={() => { setLoad('loading'); void readConnection(); void readStatus(); }}
-      onPreferenceChange={(mode) => { void setNativeDirectChoice(mode).then((choice) => { if (alive.current && choice) setPreference(preferenceOf(choice)); }); }}
+      onBack={handleBack}
+      onRetry={handleRetry}
+      onPreferenceChange={handlePreferenceChange}
       onSettingChange={changeSetting}
       onOptimizeRoute={optimizeRoute}
-      onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-      onCloseDiagnostics={() => setDiagnosticsOpen(false)}
+      onOpenDiagnostics={handleOpenDiagnostics}
+      onCloseDiagnostics={handleCloseDiagnostics}
       onRunDiagnostics={runDiagnostics}
       onMeasure={runMeasure}
-      onChangeDomain={() => go(CONNECTION_ADDRESS_PATH)}
-      onShowCleanup={(retired: RetiredName) => setStep({ step: 'cleanup', retired })}
-      onRenameNameChange={(name) => {
-        renameRun.current += 1;
-        setStep({ step: 'form', name: cleanDomainName(name) });
-      }}
+      onChangeDomain={handleChangeDomain}
+      onShowCleanup={handleShowCleanup}
+      onRenameNameChange={handleRenameNameChange}
       onRenameContinue={renameContinue}
       onRenameConfirm={renameConfirm}
       onRenameClose={renameClose}
-      onRebind={() => { setRebindRefused(undefined); setRebindDialog({ kind: 'confirm' }); }}
-      onRebindConfirm={() => { setRebindDialog(undefined); void flow.start(); }}
+      onRebind={handleRebind}
+      onRebindConfirm={handleRebindConfirm}
       onRebindAsNew={offerAsNew}
       onRebindAsNewConfirm={confirmAsNew}
-      onRebindClose={() => setRebindDialog(undefined)}
-      onRebindTurnOn={() => go(DEVICES_PATH)}
+      onRebindClose={handleRebindClose}
+      onRebindTurnOn={handleBack}
       // The page's own origin, on this computer: the shell hands a new window to the system browser.
-      onRebindInBrowser={() => { openLinkInNewContext(`${window.location.origin}${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`, 'noopener,noreferrer'); }}
+      onRebindInBrowser={handleRebindInBrowser}
     />
   );
 }

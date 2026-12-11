@@ -1,6 +1,6 @@
 import { useAppLaunch } from '../../apps/useAppLaunch';
 import type { TranslationKey } from '@/i18n/types';
-import { isValidElement, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isValidElement, memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -44,7 +44,9 @@ import {
   SESSION_STATUS_DOT_MOTION_CLASS,
 } from './sessionRowLayout';
 import { SessionActionMenuContent, SessionActionsTrigger } from './sessionActions';
+import { isSessionReadOnly } from './sessionArchived';
 import { useSessionActions } from './useSessionActions';
+import { useIncrementalList } from './useIncrementalList';
 import { canCreateLocalProject } from '../../lib/sessionInfo';
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Button } from '../ui/button';
@@ -88,7 +90,7 @@ const SidebarNavRow: React.FC<{
   end?: boolean;
   icon: LucideIcon;
   label: string;
-}> = ({ to, end, icon: Icon, label }) => (
+}> = memo(({ to, end, icon: Icon, label }) => (
   <NavLink
     to={to}
     end={end}
@@ -113,7 +115,8 @@ const SidebarNavRow: React.FC<{
       </>
     )}
   </NavLink>
-);
+));
+SidebarNavRow.displayName = 'SidebarNavRow';
 
 // Session status dot colours. Maps the agent-runtime status to the user's
 // gray / green / red: idle → muted (gray), running → mint (green) + glow,
@@ -127,6 +130,28 @@ const STATUS_DOT_CLASS: Record<string, string> = {
 };
 
 const EMPTY_UNREAD: Record<string, number> = {};
+const PROJECT_SESSIONS_INITIAL = 30;
+const PROJECT_SESSIONS_BATCH = 30;
+const SIDEBAR_PROJECTS_INITIAL = 60;
+const SIDEBAR_PROJECTS_BATCH = 60;
+
+/**
+ * Compare unread counts only for the sessions belonging to one project so an
+ * unread tick in Project A never re-renders expanded Project B, C, ... rows.
+ */
+function haveSameSessionUnreads(
+  sessions: WorkbenchSession[] | null,
+  prevUnread: Record<string, number>,
+  nextUnread: Record<string, number>,
+): boolean {
+  if (prevUnread === nextUnread) return true;
+  if (!sessions || sessions.length === 0) return true;
+  for (let i = 0; i < sessions.length; i += 1) {
+    const id = sessions[i].id;
+    if ((prevUnread[id] || 0) !== (nextUnread[id] || 0)) return false;
+  }
+  return true;
+}
 
 function shallowEqualDragHandle(a?: ProjectDragHandle, b?: ProjectDragHandle): boolean {
   if (a === b) return true;
@@ -140,27 +165,96 @@ function shallowEqualDragHandle(a?: ProjectDragHandle, b?: ProjectDragHandle): b
   return true;
 }
 
-// One session row under a project. Left-click opens the chat; the hover-revealed
-// ⋯ (and right-click anywhere on the row) opens the shared session action menu —
-// see sessionActions.tsx, which owns the items and the writes for every surface.
-// Rename is inline here: the commit calls the provider, whose session.activity
-// 'updated' event patches the title in this list, so no manual local patch.
-// Exported for the row-level test: the rail's controls only exist when the row's
-// Popover can actually open, and that pairing is what a test has to hold onto.
-export const SessionRow: React.FC<{
+// Mounted only after a row's action menu is first opened so idle sidebar rows
+// never subscribe to ComposerBridgeContext, ApiContext, ToastContext, or
+// router blockers via useSessionActions.
+const SessionRowActionsHost: React.FC<{
+  projectId: string;
+  session: WorkbenchSession;
+  active: boolean;
+  canChat: boolean;
+  canManageMetadata: boolean;
+  onRenameStart: () => void;
+  onNavigate: (path: string) => void;
+  onCloseMenu: () => void;
+}> = memo(({
+  projectId,
+  session,
+  active,
+  canChat,
+  canManageMetadata,
+  onRenameStart,
+  onNavigate,
+  onCloseMenu,
+}) => {
+  const { t } = useTranslation();
+  const handleOpenSession = useCallback(
+    (sessionId: string) => onNavigate(`/chat/${encodeURIComponent(sessionId)}`),
+    [onNavigate],
+  );
+  const handleArchived = useCallback(() => {
+    if (active) onNavigate('/inbox');
+  }, [active, onNavigate]);
+  const { actions, archiveDialog } = useSessionActions({
+    session,
+    writable: canManageMetadata,
+    lifecycleWritable: canChat,
+    projectId,
+    onRenameStart,
+    // Forking navigates, and useSessionActions runs the unsaved-changes guard
+    // itself — before the fork request, so a cancelled prompt writes nothing.
+    onOpenSession: handleOpenSession,
+    // Archiving the chat we are currently viewing leaves it directly — don't rely
+    // solely on the replay-less SSE 'archived' event to navigate away.
+    onArchived: handleArchived,
+  });
+  const archiveDialogOpen = isValidElement<{ open?: boolean }>(archiveDialog) && Boolean(archiveDialog.props.open);
+  const [archiveDialogMounted, setArchiveDialogMounted] = useState(false);
+  if (archiveDialogOpen && !archiveDialogMounted) setArchiveDialogMounted(true);
+
+  return (
+    <>
+      <SessionActionMenuContent
+        actions={actions}
+        label={t('workbench.sessionActions')}
+        align="start"
+        onClose={onCloseMenu}
+      />
+      {archiveDialogMounted && archiveDialog}
+    </>
+  );
+});
+SessionRowActionsHost.displayName = 'SessionRowActionsHost';
+
+interface SessionRowCoreProps {
   projectId: string;
   session: WorkbenchSession;
   active?: boolean;
   unread: number;
   canChat: boolean;
   canManageMetadata: boolean;
-}> = memo(({ projectId, session, active = false, unread, canChat, canManageMetadata }) => {
+  onNavigate: (path: string) => void;
+  onInteracting?: (sessionId: string) => void;
+}
+
+const SessionRowCore: React.FC<SessionRowCoreProps> = memo(({
+  projectId,
+  session,
+  active = false,
+  unread,
+  canChat,
+  canManageMetadata,
+  onNavigate,
+  onInteracting,
+}) => {
   const { t } = useTranslation();
-  const navigate = useNavigate();
-  const { renameSession } = useWorkbenchProjectsActions();
+  const { renameSession, setSessionPinned } = useWorkbenchProjectsActions();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuMounted, setMenuMounted] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(session.title ?? '');
+  const [pinning, setPinning] = useState(false);
+  const pinningRef = useRef(false);
   const surfaceActiveRef = useLatestRef(useRouteSurfaceActive());
   const inputRef = useRef<HTMLInputElement | null>(null);
   // Guards a double commit: Enter (or click-away) commits, then the input
@@ -168,32 +262,38 @@ export const SessionRow: React.FC<{
   // must NOT let that trailing blur commit the stale draft (Codex P2).
   const handledRef = useRef(false);
 
-  const { actions, archiveDialog } = useSessionActions({
-    session,
-    writable: canManageMetadata,
-    lifecycleWritable: canChat,
-    projectId,
-    onRenameStart: () => {
-      setDraft(session.title ?? '');
-      handledRef.current = false;
-      setRenaming(true);
-    },
-    // Forking navigates, and useSessionActions runs the unsaved-changes guard
-    // itself — before the fork request, so a cancelled prompt writes nothing.
-    onOpenSession: (sessionId) => navigate(`/chat/${encodeURIComponent(sessionId)}`),
-    // Archiving the chat we are currently viewing leaves it directly — don't rely
-    // solely on the replay-less SSE 'archived' event to navigate away.
-    onArchived: () => {
-      if (active) navigate('/inbox');
-    },
-  });
-  const pinAction = actions.find((action) => action.id === 'pin');
-  const archiveDialogOpen = isValidElement<{ open?: boolean }>(archiveDialog) && Boolean(archiveDialog.props.open);
-  const [menuMounted, setMenuMounted] = useState(false);
-  const [archiveDialogMounted, setArchiveDialogMounted] = useState(false);
   if (menuOpen && !menuMounted) setMenuMounted(true);
-  if (archiveDialogOpen && !archiveDialogMounted) setArchiveDialogMounted(true);
+
   const closeMenu = useCallback(() => setMenuOpen(false), []);
+  const handleRenameStart = useCallback(() => {
+    setDraft(session.title ?? '');
+    handledRef.current = false;
+    setRenaming(true);
+    onInteracting?.(session.id);
+  }, [onInteracting, session.id, session.title]);
+
+  const handleTogglePin = useCallback(() => {
+    if (!canManageMetadata || isSessionReadOnly(session) || pinningRef.current || !setSessionPinned) return;
+    pinningRef.current = true;
+    setPinning(true);
+    void Promise.resolve(setSessionPinned(projectId, session.id, !session.pinned))
+      .catch(() => {
+        // apiFetch already surfaced the error toast.
+      })
+      .finally(() => {
+        pinningRef.current = false;
+        setPinning(false);
+      });
+  }, [canManageMetadata, projectId, session, setSessionPinned]);
+
+  const handleMenuOpenChange = useCallback(
+    (open: boolean) => {
+      if (!canManageMetadata) return;
+      if (open) onInteracting?.(session.id);
+      setMenuOpen(open);
+    },
+    [canManageMetadata, onInteracting, session.id],
+  );
 
   useEffect(() => {
     if (renaming) inputRef.current?.focus();
@@ -252,9 +352,9 @@ export const SessionRow: React.FC<{
   }
 
   const displayName = session.title?.trim() || t('workbench.untitledSession');
+  const showPinAction = canManageMetadata && !isSessionReadOnly(session);
   return (
-    <>
-    <Popover open={canManageMetadata && menuOpen} onOpenChange={(open) => canManageMetadata && setMenuOpen(open)}>
+    <Popover open={canManageMetadata && menuOpen} onOpenChange={handleMenuOpenChange}>
       <PopoverAnchor asChild>
         <div
           data-settings-interaction-owner="true"
@@ -262,6 +362,7 @@ export const SessionRow: React.FC<{
           onContextMenu={(e) => {
             if (!canManageMetadata) return;
             e.preventDefault();
+            onInteracting?.(session.id);
             setMenuOpen(true);
           }}
           className={clsx(
@@ -278,7 +379,7 @@ export const SessionRow: React.FC<{
           <button
             type="button"
             data-settings-interaction-owner="true"
-            onClick={() => navigate(`/chat/${encodeURIComponent(session.id)}`)}
+            onClick={() => onNavigate(`/chat/${encodeURIComponent(session.id)}`)}
             className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none"
           >
             <span
@@ -306,13 +407,13 @@ export const SessionRow: React.FC<{
           </button>
           {canManageMetadata && (
             <>
-              {pinAction && (
+              {showPinAction && (
                 <SessionPinAction
                   pinned={session.pinned}
-                  pending={Boolean(pinAction.pending)}
+                  pending={pinning}
                   pinLabel={t('workbench.sessionPin')}
                   unpinLabel={t('workbench.sessionUnpin')}
-                  onToggle={pinAction.onSelect}
+                  onToggle={handleTogglePin}
                 />
               )}
               <span className={clsx('absolute inset-y-0 flex items-center', SESSION_ROW_MENU_POSITION_CLASS)}>
@@ -325,25 +426,45 @@ export const SessionRow: React.FC<{
         </div>
       </PopoverAnchor>
       {canManageMetadata && menuMounted && (
-        <SessionActionMenuContent
-          actions={actions}
-          label={t('workbench.sessionActions')}
-          align="start"
-          onClose={closeMenu}
+        <SessionRowActionsHost
+          projectId={projectId}
+          session={session}
+          active={active}
+          canChat={canChat}
+          canManageMetadata={canManageMetadata}
+          onRenameStart={handleRenameStart}
+          onNavigate={onNavigate}
+          onCloseMenu={closeMenu}
         />
       )}
     </Popover>
-    {archiveDialogMounted && archiveDialog}
-    </>
   );
+});
+SessionRowCore.displayName = 'SessionRowCore';
+
+// One session row under a project. Left-click opens the chat; the hover-revealed
+// ⋯ (and right-click anywhere on the row) opens the shared session action menu —
+// see sessionActions.tsx, which owns the items and the writes for every surface.
+// Rename is inline here: the commit calls the provider, whose session.activity
+// 'updated' event patches the title in this list, so no manual local patch.
+// Exported for the row-level test: the rail's controls only exist when the row's
+// Popover can actually open, and that pairing is what a test has to hold onto.
+export const SessionRow: React.FC<{
+  projectId: string;
+  session: WorkbenchSession;
+  active?: boolean;
+  unread: number;
+  canChat: boolean;
+  canManageMetadata: boolean;
+}> = memo((props) => {
+  const navigate = useNavigate();
+  const navigateRef = useLatestRef(navigate);
+  const stableNavigate = useCallback((path: string) => navigateRef.current(path), [navigateRef]);
+  return <SessionRowCore {...props} onNavigate={stableNavigate} />;
 });
 SessionRow.displayName = 'SessionRow';
 
-// The Sessions under an expanded project (ui/design: sidebar/workbench-sidebar/
-// loading-sessions). Mounted per expansion, so a window that opens already loaded
-// (or from its cache) appears at once, and only rows that follow a skeleton fade
-// in where it was. Load more is replaced by two skeleton rows while it reads.
-const ProjectSessionList: React.FC<{
+interface ProjectSessionListProps {
   projectId: string;
   sessions: WorkbenchSession[] | null;
   activeSessionId: string | null;
@@ -354,20 +475,98 @@ const ProjectSessionList: React.FC<{
   unreadBySession: Record<string, number>;
   canChat: boolean;
   canManageMetadata: boolean;
-}> = memo(({ projectId, sessions, activeSessionId, loading, loadingMore, hasMore, onLoadMore, unreadBySession, canChat, canManageMetadata }) => {
+  onNavigate: (path: string) => void;
+  scrollRootRef: RefObject<HTMLDivElement | null>;
+}
+
+function areProjectSessionListPropsEqual(
+  prev: ProjectSessionListProps,
+  next: ProjectSessionListProps,
+): boolean {
+  return (
+    prev.projectId === next.projectId &&
+    prev.sessions === next.sessions &&
+    prev.activeSessionId === next.activeSessionId &&
+    prev.loading === next.loading &&
+    prev.loadingMore === next.loadingMore &&
+    prev.hasMore === next.hasMore &&
+    prev.onLoadMore === next.onLoadMore &&
+    prev.canChat === next.canChat &&
+    prev.canManageMetadata === next.canManageMetadata &&
+    prev.onNavigate === next.onNavigate &&
+    prev.scrollRootRef === next.scrollRootRef &&
+    haveSameSessionUnreads(next.sessions, prev.unreadBySession, next.unreadBySession)
+  );
+}
+
+// The Sessions under an expanded project (ui/design: sidebar/workbench-sidebar/
+// loading-sessions). Mounted per expansion, so a window that opens already loaded
+// (or from its cache) appears at once, and only rows that follow a skeleton fade
+// in where it was. Load more is replaced by two skeleton rows while it reads.
+const ProjectSessionList: React.FC<ProjectSessionListProps> = memo(({
+  projectId,
+  sessions,
+  activeSessionId,
+  loading,
+  loadingMore,
+  hasMore,
+  onLoadMore,
+  unreadBySession,
+  canChat,
+  canManageMetadata,
+  onNavigate,
+  scrollRootRef,
+}) => {
   const { t } = useTranslation();
   const showSkeleton = loading && sessions === null;
   const handover = useSkeletonHandover(showSkeleton);
+  const [interactingSessionId, setInteractingSessionId] = useState<string | null>(null);
+  const handleInteracting = useCallback((sessionId: string) => {
+    setInteractingSessionId((prev) => (prev === sessionId ? prev : sessionId));
+  }, []);
+
+  const totalSessions = sessions?.length ?? 0;
+  const minVisibleCount = useMemo(() => {
+    if (!sessions || sessions.length === 0) return 0;
+    let min = 0;
+    if (activeSessionId) {
+      const idx = sessions.findIndex((s) => s.id === activeSessionId);
+      if (idx >= 0) min = Math.max(min, idx + 1);
+    }
+    if (interactingSessionId) {
+      const idx = sessions.findIndex((s) => s.id === interactingSessionId);
+      if (idx >= 0) min = Math.max(min, idx + 1);
+    }
+    return min;
+  }, [activeSessionId, interactingSessionId, sessions]);
+
+  const {
+    visibleCount,
+    hasMore: hasLocalMore,
+    loadMore: loadMoreLocal,
+    sentinelRef,
+  } = useIncrementalList(totalSessions, projectId, {
+    initialCount: PROJECT_SESSIONS_INITIAL,
+    batchSize: PROJECT_SESSIONS_BATCH,
+    minVisibleCount,
+    rootRef: scrollRootRef,
+  });
+
+  const visibleSessions = useMemo(
+    () => (sessions ? (visibleCount < sessions.length ? sessions.slice(0, visibleCount) : sessions) : null),
+    [sessions, visibleCount],
+  );
+
   return (
     <div className="flex flex-col gap-0.5 pb-0.5">
       {showSkeleton && <SidebarSessionRowsSkeleton rows={3} />}
       {sessions !== null && sessions.length === 0 && !loading && (
         <div className="px-3 py-2 pl-[30px] text-[11px] italic text-muted">{t('workbench.sessionsEmpty')}</div>
       )}
-      {sessions !== null && sessions.length > 0 && (
+      {visibleSessions !== null && visibleSessions.length > 0 && (
         <div className={clsx('flex flex-col gap-0.5', handover)}>
-          {sessions.map((session) => (
-            <SessionRow
+          {visibleSessions.map((session) => (
+            <SessionRowCore
               key={session.id}
               projectId={projectId}
               session={session}
@@ -375,12 +574,26 @@ const ProjectSessionList: React.FC<{
               unread={unreadBySession[session.id] || 0}
               canChat={canChat}
               canManageMetadata={canManageMetadata}
+              onNavigate={onNavigate}
+              onInteracting={handleInteracting}
             />
           ))}
         </div>
       )}
-      {hasMore && loadingMore && <SidebarSessionRowsSkeleton rows={2} />}
-      {hasMore && !loadingMore && (
+      {hasLocalMore && <div ref={sentinelRef} aria-hidden="true" className="h-px shrink-0" />}
+      {hasLocalMore && (
+        <button
+          type="button"
+          data-flip-id={`more:${projectId}`}
+          onClick={loadMoreLocal}
+          className="flex items-center gap-1.5 rounded-md py-1.5 pl-[30px] pr-2.5 text-left text-[11px] font-medium text-muted transition hover:bg-wash hover:text-foreground"
+        >
+          <ChevronDown className="size-3" />
+          {t('workbench.sessionsLoadMore')}
+        </button>
+      )}
+      {!hasLocalMore && hasMore && loadingMore && <SidebarSessionRowsSkeleton rows={2} />}
+      {!hasLocalMore && hasMore && !loadingMore && (
         <button
           type="button"
           data-flip-id={`more:${projectId}`}
@@ -393,7 +606,7 @@ const ProjectSessionList: React.FC<{
       )}
     </div>
   );
-});
+}, areProjectSessionListPropsEqual);
 ProjectSessionList.displayName = 'ProjectSessionList';
 
 interface ProjectRowProps {
@@ -421,6 +634,8 @@ interface ProjectRowProps {
   onRename: (projectId: string, next: string) => Promise<void>;
   dragHandle?: ProjectDragHandle;
   onArchive: (projectId: string) => Promise<void>;
+  onNavigate: (path: string) => void;
+  scrollRootRef: RefObject<HTMLDivElement | null>;
   /** The fade a row takes when the list it is in follows a skeleton. */
   className?: string;
 }
@@ -444,10 +659,12 @@ function areProjectRowPropsEqual(prev: ProjectRowProps, next: ProjectRowProps): 
     prev.canArchive === next.canArchive &&
     prev.canOpenInEditor === next.canOpenInEditor &&
     prev.canEditAgentsMd === next.canEditAgentsMd &&
-    prev.unreadBySession === next.unreadBySession &&
     prev.onRename === next.onRename &&
     prev.onArchive === next.onArchive &&
+    prev.onNavigate === next.onNavigate &&
+    prev.scrollRootRef === next.scrollRootRef &&
     prev.className === next.className &&
+    (!next.expanded || haveSameSessionUnreads(next.sessions, prev.unreadBySession, next.unreadBySession)) &&
     shallowEqualDragHandle(prev.dragHandle, next.dragHandle)
   );
 }
@@ -476,6 +693,8 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
   onRename,
   dragHandle,
   onArchive,
+  onNavigate,
+  scrollRootRef,
   className,
 }) => {
   const { t } = useTranslation();
@@ -696,6 +915,8 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
           unreadBySession={unreadBySession}
           canChat={canChat}
           canManageMetadata={canManageMetadata}
+          onNavigate={onNavigate}
+          scrollRootRef={scrollRootRef}
         />
       )}
 
@@ -879,6 +1100,8 @@ SidebarInboxControl.displayName = 'SidebarInboxControl';
 export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOpenSearch }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const navigateRef = useLatestRef(navigate);
+  const stableNavigate = useCallback((path: string) => navigateRef.current(path), [navigateRef]);
   const location = useLocation();
   const activeSessionId = location.pathname.startsWith('/chat/')
     ? location.pathname.slice('/chat/'.length)
@@ -892,13 +1115,22 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
   const canManageProjects = capabilities.can_manage_projects;
   const canChat = capabilities.can_chat;
   const canCreateProject = canCreateLocalProject(capabilities);
-  const capabilityNav = CAPABILITY_NAV.filter(({ to }) => {
-    if (to === '/harness') return capabilities.can_chat;
-    if (to === '/agents') return capabilities.can_use_agents;
-    if (to === '/skills') return capabilities.can_use_skills;
-    if (to === '/vaults') return capabilities.can_use_vault_secrets;
-    return false;
-  });
+  const capabilityNav = useMemo(
+    () =>
+      CAPABILITY_NAV.filter(({ to }) => {
+        if (to === '/harness') return capabilities.can_chat;
+        if (to === '/agents') return capabilities.can_use_agents;
+        if (to === '/skills') return capabilities.can_use_skills;
+        if (to === '/vaults') return capabilities.can_use_vault_secrets;
+        return false;
+      }),
+    [
+      capabilities.can_chat,
+      capabilities.can_use_agents,
+      capabilities.can_use_skills,
+      capabilities.can_use_vault_secrets,
+    ],
+  );
   const { unreadBySession } = useWorkbenchInbox({
     feed: false,
   });
@@ -919,17 +1151,69 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
     reorderProjects,
     isReorderingProjects,
   } = useWorkbenchProjectsTree({ active: surfaceActive });
+  const projectListRef = useRef<HTMLDivElement | null>(null);
+  const projectsRef = useLatestRef(projects);
+  // Keep every expanded project (and any project holding the active session)
+  // within the progressive slice so expanding/navigating never hides a row.
+  const minVisibleProjects = useMemo(() => {
+    if (!projects || projects.length === 0) return 0;
+    for (let i = projects.length - 1; i >= 0; i -= 1) {
+      const id = projects[i].id;
+      if (isExpanded(id)) return i + 1;
+      if (activeSessionId && sessionsOf(id).sessions?.some((s) => s.id === activeSessionId)) {
+        return i + 1;
+      }
+    }
+    return 0;
+  }, [activeSessionId, isExpanded, projects, sessionsOf]);
+
+  const {
+    visibleCount: visibleProjectCount,
+    hasMore: hasMoreProjects,
+    loadMore: loadMoreProjects,
+    sentinelRef: projectsSentinelRef,
+  } = useIncrementalList(projects?.length ?? 0, 'sidebar-projects', {
+    initialCount: SIDEBAR_PROJECTS_INITIAL,
+    batchSize: SIDEBAR_PROJECTS_BATCH,
+    minVisibleCount: minVisibleProjects,
+    rootRef: projectListRef,
+  });
+
+  const visibleProjects = useMemo(
+    () => (projects ? (visibleProjectCount < projects.length ? projects.slice(0, visibleProjectCount) : projects) : null),
+    [projects, visibleProjectCount],
+  );
+
+  // Merge a drag-reorder of the visible prefix back with the untouched tail so
+  // progressive project slicing never drops off-slice projects from the order.
+  const handleReorderProjects = useCallback(
+    async (order: string[], expectedOrder: string[]) => {
+      const allIds = (projectsRef.current ?? []).map((p) => p.id);
+      if (order.length >= allIds.length) {
+        return reorderProjects(order, expectedOrder);
+      }
+      const visibleSet = new Set(expectedOrder);
+      const tail = allIds.filter((id) => !visibleSet.has(id));
+      return reorderProjects([...order, ...tail], [...expectedOrder, ...tail]);
+    },
+    [projectsRef, reorderProjects],
+  );
+
   // The list's skeleton, and the fade its rows take where it was.
   const projectsSkeleton = projects === null && !projectsError;
   // The tree as its motion follows it (M7): projects and the sessions shown under
   // them. A session a turn moves to the top of its project moves; the rows around
   // it glide. Reordering or opening a project, or its first page of sessions
   // arriving, is a different tree: no motion (dragging animates itself).
-  const tree = treeMotion(projects, (projectId) => {
-    const open = isExpanded(projectId);
-    const state = open ? sessionsOf(projectId) : null;
-    return { open, rows: state?.sessions ?? null, more: !!state?.cursor && !state.loadingMore };
-  });
+  const tree = useMemo(
+    () =>
+      treeMotion(visibleProjects, (projectId) => {
+        const open = isExpanded(projectId);
+        const state = open ? sessionsOf(projectId) : null;
+        return { open, rows: state?.sessions ?? null, more: !!state?.cursor && !state.loadingMore };
+      }),
+    [visibleProjects, isExpanded, sessionsOf],
+  );
   const projectsHandover = useSkeletonHandover(projectsSkeleton);
   const [showNewProject, setShowNewProject] = useState(false);
   // Both groups remember, per browser, whether the user left them open.
@@ -943,9 +1227,16 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
     // it's mounted above the router.
     const session = await createSessionForProject(projectId);
     if (session) {
-      authorization.runNavigation(() => navigate(`/chat/${encodeURIComponent(session.id)}`));
+      authorization.runNavigation(() => navigateRef.current(`/chat/${encodeURIComponent(session.id)}`));
     }
-  }, [authorizeRouteAction, createSessionForProject, navigate]);
+  }, [authorizeRouteAction, createSessionForProject, navigateRef]);
+
+  const handleCloseNewProject = useCallback(() => setShowNewProject(false), []);
+  const handleCreatedProject = useCallback(() => {
+    setShowNewProject(false);
+    // A project just created must be visible, even if the list was collapsed.
+    setProjectsOpen(true);
+  }, [setProjectsOpen]);
 
   // Fill the sidebar column and cap its height so the project list (and only the
   // project list) scrolls; the brand row, Inbox and Capabilities stay pinned. The
@@ -1068,7 +1359,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
           </button>
         </div>
 
-        {projectsOpen && <div id="workbench-project-list" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5">
+        {projectsOpen && <div ref={projectListRef} id="workbench-project-list" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5">
           {projectsSkeleton && <SidebarProjectRowsSkeleton rows={4} />}
           {projectsError && (
             <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11px] text-destructive-ink">
@@ -1082,11 +1373,11 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
               <span className="min-w-0 truncate text-[11px] text-muted">{t('workbench.projectsEmpty')}</span>
             </div>
           )}
-          {projects !== null && projects.length > 0 && <FlipList ids={tree.ids} group={tree.group} className="flex flex-col gap-0.5">
+          {visibleProjects !== null && visibleProjects.length > 0 && <FlipList ids={tree.ids} group={tree.group} className="flex flex-col gap-0.5">
           <SortableProjectList
-            projects={projects}
+            projects={visibleProjects}
             disabled={!canManageProjects || isReorderingProjects}
-            onReorder={reorderProjects}
+            onReorder={handleReorderProjects}
           >
             {(project, dragHandle) => {
               const expanded = isExpanded(project.id);
@@ -1120,22 +1411,31 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
                   unreadBySession={expanded ? unreadBySession : EMPTY_UNREAD}
                   onRename={renameProject}
                   onArchive={archiveProject}
+                  onNavigate={stableNavigate}
+                  scrollRootRef={projectListRef}
                 />
               );
             }}
           </SortableProjectList>
           </FlipList>}
+          {hasMoreProjects && <div ref={projectsSentinelRef} aria-hidden="true" className="h-px shrink-0" />}
+          {hasMoreProjects && (
+            <button
+              type="button"
+              onClick={loadMoreProjects}
+              className="flex items-center gap-1.5 rounded-md py-1.5 pl-[13px] pr-2.5 text-left text-[11px] font-medium text-muted transition hover:bg-wash hover:text-foreground"
+            >
+              <ChevronDown className="size-3" />
+              {t('workbench.sessionsLoadMore')}
+            </button>
+          )}
         </div>}
       </div>
 
       {showNewProject && canCreateProject && (
         <LazyNewProjectDialog
-          onClose={() => setShowNewProject(false)}
-          onCreated={() => {
-            setShowNewProject(false);
-            // A project just created must be visible, even if the list was collapsed.
-            setProjectsOpen(true);
-          }}
+          onClose={handleCloseNewProject}
+          onCreated={handleCreatedProject}
         />
       )}
     </div>
