@@ -4,16 +4,17 @@ import type { LabWrite } from './recorder';
 const transcript = (page: Page) => page.locator('[data-testid="chat-transcript"]');
 const toLatest = (page: Page) => page.getByRole('button', { name: /scroll to bottom|滚动到底部|最新/i });
 
-interface ShrinkClampFrame {
+interface RecordedFrame {
   t: number;
   top: number;
   height: number;
   client: number;
   gap: number;
   scrolls: number;
+  first?: string | null;
 }
 
-interface ShrinkClampRecord {
+interface ScrollRecord {
   final: {
     scrollTop: number;
     scrollHeight: number;
@@ -21,14 +22,23 @@ interface ShrinkClampRecord {
     fromBottom: number;
   };
   writes: LabWrite[];
-  frames: ShrinkClampFrame[];
+  frames: RecordedFrame[];
 }
 
-function selectFramesAroundGrowth(frames: ShrinkClampFrame[]): Array<{ index: number; frame: ShrinkClampFrame }> {
+function selectFramesAroundGrowth(
+  frames: RecordedFrame[],
+  focusIndex?: number,
+): Array<{ index: number; frame: RecordedFrame }> {
   if (frames.length <= 30) {
     return frames.map((frame, index) => ({ index, frame }));
   }
   const keep = new Set<number>([0, 1, frames.length - 2, frames.length - 1]);
+  if (focusIndex !== undefined && focusIndex >= 0 && focusIndex < frames.length) {
+    for (let offset = -2; offset <= 2; offset += 1) {
+      const idx = focusIndex + offset;
+      if (idx >= 0 && idx < frames.length) keep.add(idx);
+    }
+  }
   for (let i = 1; i < frames.length; i += 1) {
     const prev = frames[i - 1];
     const curr = frames[i];
@@ -37,6 +47,7 @@ function selectFramesAroundGrowth(frames: ShrinkClampFrame[]): Array<{ index: nu
       || curr.top !== prev.top
       || curr.gap !== prev.gap
       || curr.scrolls > 0
+      || curr.first !== prev.first
     ) {
       keep.add(Math.max(0, i - 1));
       keep.add(i);
@@ -46,11 +57,18 @@ function selectFramesAroundGrowth(frames: ShrinkClampFrame[]): Array<{ index: nu
   return [...keep].sort((a, b) => a - b).map((index) => ({ index, frame: frames[index] }));
 }
 
-function formatShrinkClampRecord(record: ShrinkClampRecord): string {
+function formatScrollRecord(tag: string, record: ScrollRecord, offendingFrameIndex?: number): string {
   const { final, writes, frames } = record;
   const lines = [
-    `[chat-scroll/open:30] final scrollTop=${final.scrollTop} scrollHeight=${final.scrollHeight} clientHeight=${final.clientHeight} fromBottom=${final.fromBottom} writes=${writes.length} frames=${frames.length}`,
+    `${tag} final scrollTop=${final.scrollTop} scrollHeight=${final.scrollHeight} clientHeight=${final.clientHeight} fromBottom=${final.fromBottom} writes=${writes.length} frames=${frames.length}`,
   ];
+  if (offendingFrameIndex !== undefined && offendingFrameIndex >= 0 && offendingFrameIndex < frames.length) {
+    const of = frames[offendingFrameIndex];
+    const first = of.first !== undefined ? ` first=${of.first ?? 'null'}` : '';
+    lines.push(
+      `  offending frame: f[${offendingFrameIndex}] t=${of.t.toFixed(1)}ms top=${of.top} sh=${of.height} ch=${of.client} gap=${of.gap} scrolls=${of.scrolls}${first}`,
+    );
+  }
   if (writes.length === 0) {
     lines.push('  writes: (none)');
   } else {
@@ -64,13 +82,14 @@ function formatShrinkClampRecord(record: ShrinkClampRecord): string {
       lines.push(`  w[${i}] t=${w.t.toFixed(1)}ms kind=${w.kind} from=${w.from} to=${w.to}${req}${dims}${site}${stack}`);
     });
   }
-  const shownFrames = selectFramesAroundGrowth(frames);
+  const shownFrames = selectFramesAroundGrowth(frames, offendingFrameIndex);
   if (shownFrames.length === 0) {
     lines.push('  frames: (none)');
   } else {
     shownFrames.forEach(({ index, frame }) => {
+      const first = frame.first !== undefined ? ` first=${frame.first ?? 'null'}` : '';
       lines.push(
-        `  f[${index}] t=${frame.t.toFixed(1)}ms top=${frame.top} sh=${frame.height} ch=${frame.client} gap=${frame.gap} scrolls=${frame.scrolls}`,
+        `  f[${index}] t=${frame.t.toFixed(1)}ms top=${frame.top} sh=${frame.height} ch=${frame.client} gap=${frame.gap} scrolls=${frame.scrolls}${first}`,
       );
     });
   }
@@ -120,11 +139,37 @@ test('a small layout shrink-clamp before late growth stays pinned to the bottom'
     content.appendChild(late);
   });
 
-  await page.waitForTimeout(250);
+  // Wait for 3 rendered frames after the late growth rather than a fixed wall-clock delay:
+  // in healthy runs, frame 1 after growth delivers ResizeObserver's restoreScrollPosition write
+  // (pinning back to the bottom), frame 2 delivers the browser's queued scroll event from that
+  // write, and frame 3 paints any resulting React state update (such as the "to latest" button).
+  const POST_GROWTH_FRAMES = 3;
+  const POST_GROWTH_FRAME_TIMEOUT_MS = 5_000;
+  const framesAtGrowth = await page.evaluate(() => window.__scrollLab.frames.length);
+  let framesReady = true;
+  try {
+    await page.waitForFunction(
+      (target) => window.__scrollLab.frames.length >= target,
+      framesAtGrowth + POST_GROWTH_FRAMES,
+      { polling: 50, timeout: POST_GROWTH_FRAME_TIMEOUT_MS },
+    );
+  } catch {
+    framesReady = false;
+  }
   await page.evaluate(() => window.__scrollLab.stop());
+  if (!framesReady) {
+    const framesAfter = await page.evaluate(
+      (base) => window.__scrollLab.frames.length - base,
+      framesAtGrowth,
+    );
+    const msg = framesAfter === 0
+      ? `no animation frame in ${POST_GROWTH_FRAME_TIMEOUT_MS} ms after the late growth (frames=0)`
+      : `only ${framesAfter}/${POST_GROWTH_FRAMES} animation frames in ${POST_GROWTH_FRAME_TIMEOUT_MS} ms after the late growth (frames=${framesAfter})`;
+    throw new Error(msg);
+  }
   const gap = await fromBottom(page);
   if (gap > 1) {
-    const record: ShrinkClampRecord = await page.evaluate(async () => {
+    const record: ScrollRecord = await page.evaluate(async () => {
       const writes = await window.__scrollLab.resolveSites();
       const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
       return {
@@ -145,7 +190,7 @@ test('a small layout shrink-clamp before late growth stays pinned to the bottom'
         })),
       };
     });
-    const summary = formatShrinkClampRecord(record);
+    const summary = formatScrollRecord('[chat-scroll/open:30]', record);
     await testInfo.attach('shrink-clamp-scroll-record.json', {
       body: JSON.stringify(record, null, 2),
       contentType: 'application/json',
@@ -214,7 +259,7 @@ test('an explicit message deep link (?msg=<older> without from=notification) sti
   expect(inView).toBe(true);
 });
 
-test('switching from a scrolled-up session opens the next chat at the bottom before first paint and stays pinned through late images', async ({ page }) => {
+test('switching from a scrolled-up session opens the next chat at the bottom before first paint and stays pinned through late images', async ({ page }, testInfo) => {
   await openLab(page, 'delay=0&images=1&count=120', 80);
   await page.waitForTimeout(300);
 
@@ -238,16 +283,67 @@ test('switching from a scrolled-up session opens the next chat at the bottom bef
     return { frames: [...window.__scrollLab.frames], writes: [...window.__scrollLab.writes] };
   });
 
+  const emitSessionSwitchRecord = async (offendingFrameIndex?: number): Promise<string> => {
+    const record: ScrollRecord = await page.evaluate(async () => {
+      const resolvedWrites = await window.__scrollLab.resolveSites();
+      const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      return {
+        final: {
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          fromBottom: Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop),
+        },
+        writes: [...resolvedWrites],
+        frames: window.__scrollLab.frames.map((f) => ({
+          t: f.t,
+          top: f.top,
+          height: f.height,
+          client: f.client,
+          gap: Math.max(0, f.height - f.client - f.top),
+          scrolls: f.scrolls,
+          first: f.first,
+        })),
+      };
+    });
+    const summary = formatScrollRecord('[chat-scroll/open:session-switch]', record, offendingFrameIndex);
+    await testInfo.attach('session-switch-scroll-record.json', {
+      body: JSON.stringify({ offendingFrameIndex: offendingFrameIndex ?? null, ...record }, null, 2),
+      contentType: 'application/json',
+    });
+    console.log(summary);
+    return summary;
+  };
+
   // Every painted frame of the newly opened session stays pinned to the bottom (no off-bottom flash or jump).
-  const newSessionFrames = frames.filter((f) => f.first?.startsWith('msg2_'));
+  const newSessionFrames = frames
+    .map((frame, index) => ({ index, frame }))
+    .filter(({ frame }) => frame.first?.startsWith('msg2_'));
+  if (newSessionFrames.length === 0) {
+    const summary = await emitSessionSwitchRecord();
+    expect(newSessionFrames.length, summary).toBeGreaterThan(0);
+  }
   expect(newSessionFrames.length).toBeGreaterThan(0);
-  for (const frame of newSessionFrames) {
+  for (const { index, frame } of newSessionFrames) {
     const gap = Math.max(0, frame.height - frame.client - frame.top);
+    if (gap > 2) {
+      const summary = await emitSessionSwitchRecord(index);
+      expect(gap, summary).toBeLessThanOrEqual(2);
+    }
     expect(gap).toBeLessThanOrEqual(2);
   }
   // No redundant no-op writes that would interrupt a touch on iOS.
   const noopWrites = writes.filter((w) => w.kind === 'scrollTop' && Math.abs(w.to - w.from) < 0.5);
+  if (noopWrites.length > 0) {
+    const summary = await emitSessionSwitchRecord();
+    expect(noopWrites, summary).toEqual([]);
+  }
   expect(noopWrites).toEqual([]);
-  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+  const finalGap = await fromBottom(page);
+  if (finalGap > 1) {
+    const summary = await emitSessionSwitchRecord();
+    expect(finalGap, summary).toBeLessThanOrEqual(1);
+  }
+  expect(finalGap).toBeLessThanOrEqual(1);
   await expect(toLatest(page)).toBeHidden();
 });
