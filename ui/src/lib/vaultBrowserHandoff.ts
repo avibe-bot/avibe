@@ -87,24 +87,25 @@ const notWhereItRuns = (code: string): boolean =>
  * page to the browser hand-off: the window could not be opened, the passkey was not offered, or
  * the ceremony errored. Elsewhere it does nothing. `cancelMayBeFailure`: the client knows this
  * step reports an in-app failure as the cancel it ended with, so that cancel counts like
- * `passkey_cancelled` (see `cancelsInARow`).
+ * `passkey_cancelled` (see `cancelsInARow`). Returns true when this step caused the handoff.
  */
-export function recordVaultPasskeyOutcome(error: unknown, cancelMayBeFailure = false): void {
-  if (!canRunDesktopVaultPasskey() || failedInApp) return;
+export function recordVaultPasskeyOutcome(error: unknown, cancelMayBeFailure = false): boolean {
+  if (!canRunDesktopVaultPasskey() || failedInApp) return false;
   if (error == null) {
     cancelsInARow = 0;
-    return;
+    return false;
   }
   const code = typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'sandbox_error';
   if (code === 'passkey_cancelled' || cancelMayBeFailure) {
     cancelsInARow += 1;
-    if (cancelsInARow < CANCELS_BEFORE_BROWSER) return;
+    if (cancelsInARow < CANCELS_BEFORE_BROWSER) return false;
   } else if (CANCELLED.has(code) || notWhereItRuns(code)) {
-    return;
+    return false;
   }
   failedInApp = true;
   if (typeof error === 'object') movedBy.add(error);
   for (const listener of [...listeners]) listener();
+  return true;
 }
 
 /**

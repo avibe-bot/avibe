@@ -369,6 +369,8 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     vi.resetModules();
     const client = await import('./vaultSandboxClient');
     const handoff = await import('./vaultBrowserHandoff');
+    const diagnostics = vi.spyOn(await import('./apiFetch'), 'apiFetch')
+      .mockResolvedValue(new Response(null, { status: 204 }));
     if (shell !== 'browser') Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
     if (shell === 'in-app') Object.defineProperty(window, '__AVIBE_DESKTOP_VAULT_PASSKEY__', { configurable: true, value: true });
     const iframe = document.createElement('iframe');
@@ -387,9 +389,10 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
       outcome: { code: string } | null,
       options: { authorizationWindow?: string } = {},
       beforeAnswer?: () => void,
+      request = () => instance.request(op, {}, options),
     ) => {
       const calls = postMessage.mock.calls.length;
-      const result = instance.request(op, {}, options);
+      const result = request();
       await vi.waitFor(() => expect(postMessage.mock.calls.length).toBe(calls + 1));
       beforeAnswer?.();
       const pending = instance.pending.get((postMessage.mock.calls[calls][0] as { id: string }).id)!;
@@ -406,7 +409,7 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
       const popup = stubBlankPopup();
       return { id: client.openVaultAuthorizationWindow()!.id, popup };
     };
-    return { step, instance, postMessage, client, reserveWindow, handoff: handoff.vaultPasskeyHandoff, isFallback: handoff.isVaultPasskeyFallback };
+    return { step, instance, postMessage, client, reserveWindow, diagnostics, handoff: handoff.vaultPasskeyHandoff, isFallback: handoff.isVaultPasskeyFallback };
   }
 
   afterEach(() => {
@@ -450,6 +453,42 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     expect(page.handoff()).toBeNull();
     await page.step('unlock', failure('passkey_cancelled'));
     expect(page.handoff()).toBe('fallback');
+  });
+
+  it('reports one allowlisted event when a protected static seal switches to the browser', async () => {
+    const page = await freshPage('in-app');
+    const attempt = () => (page.instance as unknown as VaultSandboxClient)
+      .seal({ kind: 'static', name: 'fixture-name', value: 'fixture-value' });
+    await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
+    expect(page.diagnostics).not.toHaveBeenCalled();
+    await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
+    await expect(attempt()).rejects.toMatchObject({ code: 'sandbox_browser_required' });
+    expect(page.diagnostics).toHaveBeenCalledExactlyOnceWith(
+      '/api/vault/desktop-passkey-handoff',
+      expect.objectContaining({
+        body: JSON.stringify({ operation: 'static_seal', stage: 'reply', code: 'passkey_cancelled' }),
+      }),
+    );
+  });
+
+  it.each(['browser', 'desktop'] as const)('does not report failures from %s', async (shell) => {
+    const page = await freshPage(shell);
+    await page.step('setup', failure('setup_failed'));
+    expect(page.diagnostics).not.toHaveBeenCalled();
+  });
+
+  it('reports a refused approval window and does not dispatch an approval request', async () => {
+    const page = await freshPage('in-app');
+    stubReleaseFetch();
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    expect(page.client.openVaultAuthorizationWindow()).toBeNull();
+    expect(page.postMessage).not.toHaveBeenCalled();
+    expect(page.diagnostics).toHaveBeenCalledExactlyOnceWith(
+      '/api/vault/desktop-passkey-handoff',
+      expect.objectContaining({
+        body: JSON.stringify({ operation: 'approval', stage: 'window_open', code: 'authorization_popup_blocked' }),
+      }),
+    );
   });
 
   // The protected seed-phrase window reports a refused passkey as its own cancel, so there that

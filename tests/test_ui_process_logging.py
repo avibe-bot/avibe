@@ -48,6 +48,31 @@ def test_ui_process_log_line_has_timestamp_and_stderr_output(ui_logging, capsys)
     assert pattern.search(capsys.readouterr().err)
 
 
+def test_desktop_vault_handoff_persists_only_allowlisted_values(ui_logging):
+    ui_server._configure_ui_logging()
+    client = app.test_client()
+    path = "/api/vault/desktop-passkey-handoff"
+    valid = {"operation": "static_seal", "stage": "reply", "code": "passkey_cancelled"}
+    assert client.post(path, json=valid).status_code == 403
+    headers = csrf_headers(client)
+    assert client.post(path, json=valid, headers=headers).status_code == 204
+    assert client.post(path, json={**valid, "code": "private\nhttps://example.invalid"}, headers=headers).status_code == 204
+    assert client.post(path, json={**valid, "stage": ["private fixture"]}, headers=headers).status_code == 400
+    assert client.post(path, json={**valid, "message": "private fixture"}, headers=headers).status_code == 400
+    _flush_ui_logging()
+    service_logging.shutdown_service_logging()
+
+    log_text = (ui_logging / "logs" / "vibe_ui.log").read_text(encoding="utf-8")
+    events = [line.split("vault_desktop_passkey_handoff ", 1)[1] for line in log_text.splitlines()
+              if "vault_desktop_passkey_handoff " in line]
+    assert events == [
+        "operation=static_seal stage=reply code=passkey_cancelled",
+        "operation=static_seal stage=reply code=other",
+    ]
+    assert "private fixture" not in log_text
+    assert "example.invalid" not in log_text
+
+
 def test_voice_reliability_is_persisted_and_redacted(ui_logging, monkeypatch):
     stderr = io.StringIO()
     monkeypatch.setattr(ui_server.sys, "stderr", stderr)
