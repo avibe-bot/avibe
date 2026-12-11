@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 import errno
 import hashlib
+from http.client import HTTPException
 import importlib.metadata
 import json
 import os
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 from typing import NamedTuple, TypedDict
+from urllib import request as http
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request
@@ -550,14 +552,43 @@ def _requires_3212(tag: str | None) -> bool:
     return re.match(r'^3\.2\.13(?:$|\D)', package_version_from_release_tag(tag)) is not None
 
 
+class ReleasesRateLimit(RuntimeError):
+    """The release lookup cannot proceed until GitHub resets its quota."""
+
+
 def _github_releases(repo: str, tail: str):
     from scripts.release_asset_download import retry_urlopen
 
-    if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo, re.ASCII):
+    if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo, re.ASCII) or {'.', '..'}.intersection(repo.split('/')):
         raise RuntimeError('Invalid public releases repository')
+    if not re.fullmatch(r'/tags/(?:gh-)?v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?|\?per_page=100&page=[1-9][0-9]*', tail):
+        raise RuntimeError('Invalid public releases endpoint')
     request = Request(f'https://api.github.com/repos/{repo}/releases{tail}',
                       headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'avibe-sqlite-proof'})
-    return retry_urlopen(request, lambda response: (json.load(response), response.headers.get('Link', '')))
+    if token := os.environ.get('AVIBE_SQLITE_RELEASES_TOKEN'):
+        # urllib follows redirects, but never forwards unredirected headers.
+        request.add_unredirected_header('Authorization', f'Bearer {token}')
+    def open_release(request, *, timeout):
+        # Classify here while the HTTP error body is still open. Retry handling
+        # deliberately does not retry this class of failure.
+        try:
+            return http.urlopen(request, timeout=timeout)
+        except HTTPError as exc:
+            headers = exc.headers or {}
+            limited = exc.code == 429
+            if exc.code == 403:
+                limited = (headers.get('X-RateLimit-Remaining') == '0' or bool(headers.get('Retry-After'))
+                           or 'rate limit' in str(exc.reason).lower())
+                if not limited:
+                    with suppress(OSError, HTTPException):
+                        limited = b'rate limit' in exc.read(8192).lower()
+            if limited:
+                exc.close()
+                raise ReleasesRateLimit('GitHub releases API rate limit reached; rerun after the limit resets.') from None
+            raise
+
+    return retry_urlopen(request, lambda response: (json.load(response), response.headers.get('Link', '')),
+                         opener=open_release)
 
 
 def _release_pages(repo: str):
@@ -1215,11 +1246,11 @@ def _verify_future_schema(python: Path, home: Path, supported_epochs: list[int],
     return epoch
 
 
-def activate_build(proofs: BuildCapabilities) -> None:
+def activate_build(proofs: BuildCapabilities, *, source_root: Path | None = None) -> None:
     name, epoch = 'VERIFIED_PREDECESSOR_EPOCH', proofs.predecessor_epoch
     if epoch is not None and (type(epoch) is not int or epoch < 1):
         raise RuntimeError('Invalid SQLite predecessor epoch')
-    path = ROOT / 'storage' / 'compatibility.py'
+    path = (source_root or ROOT) / 'storage' / 'compatibility.py'
     source = path.read_text(encoding='utf-8')
     prefix = f'{name}: int | None = '
     source, count = re.subn(rf'(?m)^{re.escape(prefix)}(?:None|[1-9][0-9]*)$', prefix + repr(epoch), source)
@@ -1452,8 +1483,27 @@ def _verify_compact_fallback(work: Path, home: Path) -> dict:
     return {'wheel': wheel, 'predecessor': record['predecessor']['tag'], 'history_refusal': COMPACT_HISTORY_TAG}
 
 
-def _seed_pre_cut(repo: str, work: Path) -> dict:
-    release = _stable_release(repo, ADDITIVE_WRITER_TAG)
+def _release_metadata(repo: str, tag: str | None) -> dict:
+    # Only public wheel identity and publication time cross into the proof.
+    # Exclude counters and other mutable metadata from the final comparison.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        releases = {
+            'predecessor': pool.submit(previous_release, repo, release_tag=tag),
+            'compact-history': pool.submit(_stable_release, repo, COMPACT_HISTORY_TAG),
+            'below-parent': pool.submit(_stable_release, repo, ADDITIVE_WRITER_TAG),
+            'compact-middle': pool.submit(_compact_middle_release, repo),
+        }
+        snapshot = {}
+        for role, future in releases.items():
+            release = future.result()
+            wheel = _published_wheel_identity(release, role)
+            snapshot[role] = {'tag_name': wheel['tag'], 'id': wheel['release_id'],
+                              'published_at': release['published_at'],
+                              'assets': [{'name': wheel['name'], 'id': wheel['asset_id'], 'digest': wheel['digest']}]}
+        return snapshot
+
+
+def _seed_pre_cut(repo: str, work: Path, release: dict) -> dict:
     wheel, identity = _published_wheel(repo, release, work, role='below-parent')
     # Only used during bootstrap seeding; keep outside work/ so it is not copied
     # into the bounded final volume, and remove immediately once seeded.
@@ -1540,17 +1590,15 @@ def _verify_pre_cut(work: Path, candidate: Path, parent_reader: Path, seed: dict
     return 3
 
 
-def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
+def _seed_on_bootstrap(repo: str, tag: str | None, work: Path, releases: dict | None = None) -> None:
     from scripts.sqlite_proof_capacity import allocated_main, volume_numbers
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         candidate_future = pool.submit(_build_candidate, work)
-        predecessor_release_future = pool.submit(previous_release, repo, release_tag=tag)
-        history_release_future = pool.submit(_stable_release, repo, COMPACT_HISTORY_TAG)
-        middle_release_future = pool.submit(_compact_middle_release, repo)
-        additive_future = pool.submit(_seed_pre_cut, repo, work)
-
-        release = predecessor_release_future.result()
+        if releases is None:
+            releases = _release_metadata(repo, tag)
+        release = releases['predecessor']
+        additive_future = pool.submit(_seed_pre_cut, repo, work, releases['below-parent'])
         if tag is None and release['tag_name'] == COMPACT_HISTORY_TAG:
             print(f'Latest published stable predecessor for rehearsal: {COMPACT_HISTORY_TAG}', flush=True)
             print(PREVIEW_LIMIT, flush=True)
@@ -1560,8 +1608,8 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
             _download_and_install_wheel, repo, release, work, work / 'venv', role='predecessor',
         )
 
-        history_release = history_release_future.result()
-        middle_release = middle_release_future.result()
+        history_release = releases['compact-history']
+        middle_release = releases['compact-middle']
         middle_identity = _published_wheel_identity(middle_release, 'compact-middle')
         middle_env = _compact_middle_env(middle_identity, predecessor_identity)
 
@@ -1609,7 +1657,7 @@ def _seed_on_bootstrap(repo: str, tag: str | None, work: Path) -> None:
     (work / 'bootstrap.json').write_text(json.dumps(record))
 
 
-def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCapabilities, str]:
+def _exercise_from_seed(repo: str, tag: str | None, work: Path, releases: dict | None = None) -> tuple[BuildCapabilities, str]:
     from scripts.release_package_version import package_version_from_release_tag
     from scripts.sqlite_proof_capacity import allocated_main
 
@@ -1631,15 +1679,13 @@ def _exercise_from_seed(repo: str, tag: str | None, work: Path) -> tuple[BuildCa
     tools['verify_paired_device'](proof_home, json.loads((proof_home / 'projection-sources.json').read_text()))
     proofs = proofs._replace(pre_cut_no_copy_epoch=_verify_pre_cut(
         work, candidate, work / record['history_venv'] / 'bin/python', record['additive']))
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        checks = [
-            pool.submit(lambda: _published_wheel_identity(previous_release(repo, release_tag=tag), 'predecessor', expected=predecessor)),
-            pool.submit(lambda: _published_wheel_identity(_stable_release(repo, COMPACT_HISTORY_TAG), 'compact-history', expected=record['history_wheel'])),
-            pool.submit(lambda: _published_wheel_identity(_stable_release(repo, ADDITIVE_WRITER_TAG), 'below-parent', expected=record['additive']['wheel'])),
-            pool.submit(lambda: _published_wheel_identity(_compact_middle_release(repo), 'compact-middle', expected=record['compact_middle'])),
-        ]
-        for check in checks:
-            check.result()
+    # With the read-only snapshot, the action rechecks these same identities
+    # against GitHub after both proof phases and before stamping the build.
+    if releases is None:
+        releases = _release_metadata(repo, tag)
+    for role, expected in {'predecessor': predecessor, 'compact-history': record['history_wheel'],
+                           'below-parent': record['additive']['wheel'], 'compact-middle': record['compact_middle']}.items():
+        _published_wheel_identity(releases[role], role, expected=expected)
     return proofs, predecessor['tag']
 
 
@@ -1719,7 +1765,22 @@ def _no_shm_observation(work: Path, volume: Path) -> dict:
     return {**facts, **output}
 
 
+def _activate_verified_build(facts: BuildCapabilities, *, source_root: Path) -> None:
+    if (type(facts.predecessor_epoch) is not int or facts.predecessor_epoch < 4
+            or type(facts.pre_cut_no_copy_epoch) is not int or facts.pre_cut_no_copy_epoch != 3):
+        raise RuntimeError('Incomplete constrained SQLite release evidence; nothing activated')
+    activate_build(facts, source_root=source_root)
+    print(json.dumps({'activated': True, 'verified_capabilities': facts._asdict()}))
+
+
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except ReleasesRateLimit as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def _main(argv: list[str] | None = None) -> int:
     if not __debug__:
         raise RuntimeError("SQLite predecessor verification requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1739,6 +1800,9 @@ def main(argv: list[str] | None = None) -> int:
                         help=argparse.SUPPRESS)
     parser.add_argument('--capacity-phase', choices=('seed', 'exercise', 'diagnostic', 'compact-fallback'), help=argparse.SUPPRESS)
     parser.add_argument('--proof-result', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--snapshot-releases', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--release-metadata', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--activate-result', type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.probe:
@@ -1753,6 +1817,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.activate:
         parser.error('--activate must be handled by scripts/run_sqlite_predecessor_contract.sh after both capacity phases')
+    if args.snapshot_releases:
+        print(json.dumps(_release_metadata(args.repo, args.release_tag), sort_keys=True))
+        return 0
+    if args.activate_result:
+        facts = BuildCapabilities(**json.loads(args.activate_result.read_text()))
+        _activate_verified_build(facts, source_root=Path.cwd())
+        return 0
     if args.require_refusal:
         release = previous_release(args.repo, release_tag=args.release_tag)
         with tempfile.TemporaryDirectory(prefix='sqlite-predecessor-refusal-') as directory:
@@ -1772,9 +1843,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     volume = _capacity_volume()
     work = volume / 'work'
+    metadata = json.loads(args.release_metadata.read_text()) if args.release_metadata else None
     if args.capacity_phase == 'seed':
         work.mkdir()
-        _seed_on_bootstrap(args.repo, args.release_tag, work)
+        _seed_on_bootstrap(args.repo, args.release_tag, work, metadata)
         return 0
     if args.capacity_phase == 'diagnostic':
         try:
@@ -1786,7 +1858,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.capacity_phase != 'exercise' or args.proof_result != volume / 'verified.json':
         parser.error('Run the two-volume proof via scripts/run_sqlite_predecessor_contract.sh')
-    proofs, predecessor = _exercise_from_seed(args.repo, args.release_tag, work)
+    proofs, predecessor = _exercise_from_seed(args.repo, args.release_tag, work, metadata)
     strict = _requires_3212(args.release_tag)
     from storage.compatibility import VERIFIED_PREDECESSOR_EPOCH
 

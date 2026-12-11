@@ -9,6 +9,9 @@ inputs:
   activate:
     description: Apply the proven build literals (false for rehearsal)
     default: 'true'
+  releases-token:
+    description: Read-only GitHub token for published release metadata only
+    required: false
   observe-no-shm:
     description: Record an informational no-SHM observation on the disposable rehearsal bootstrap copy
     default: 'false'
@@ -23,10 +26,12 @@ runs:
         RELEASE_TAG: ${{ inputs.release-tag }}
         ACTIVATE: ${{ inputs.activate }}
         OBSERVE_NO_SHM: ${{ inputs.observe-no-shm }}
+        AVIBE_SQLITE_RELEASES_TOKEN: ${{ inputs.releases-token }}
       run: |
         set -euo pipefail
         args=(--repo "$GITHUB_REPOSITORY")
         if [[ -n "$RELEASE_TAG" ]]; then args+=(--release-tag "$RELEASE_TAG"); fi
+        lookup_args=("${args[@]}")
         case "$ACTIVATE" in
           true) [[ -n "$RELEASE_TAG" ]]; args+=(--activate) ;;
           false) ;;
@@ -41,10 +46,33 @@ runs:
           env -i PATH="$PATH" RUNNER_TEMP="$RUNNER_TEMP" \
             AVIBE_BUILD_TAG="${AVIBE_BUILD_TAG:-}" \
             SETUPTOOLS_SCM_PRETEND_VERSION="${SETUPTOOLS_SCM_PRETEND_VERSION:-}" \
+            AVIBE_SQLITE_RELEASE_METADATA="${metadata:-}" \
             AVIBE_DISPOSABLE_SQLITE_RUNNER=1 bash --noprofile --norc scripts/run_sqlite_predecessor_contract.sh "$@"
         }
         # Exercise the actual launch boundary with synthetic inputs only.
-        GH_TOKEN=planted GITHUB_TOKEN=planted ACTIONS_RUNTIME_TOKEN=planted \
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN=planted ACTIONS_ID_TOKEN_REQUEST_URL=planted \
-          OIDC_TOKEN=planted bounded_runner --check-env
+        boundary=$(
+          GH_TOKEN=planted GITHUB_TOKEN=planted ACTIONS_RUNTIME_TOKEN=planted \
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN=planted ACTIONS_ID_TOKEN_REQUEST_URL=planted \
+            OIDC_TOKEN=planted AVIBE_SQLITE_RELEASES_TOKEN=planted bounded_runner --check-env
+        )
+        printf '%s\n' "$boundary"
+        # A manually dispatched historical tag may predate the snapshot protocol.
+        if [[ -z ${AVIBE_SQLITE_RELEASES_TOKEN:-} || $boundary != *'SQLite release metadata handoff supported'* ]]; then
+          bounded_runner "${args[@]}"
+          exit
+        fi
+        lookup="$GITHUB_ACTION_PATH/../../../scripts/sqlite_predecessor_contract.py"
+        metadata=$(env -u AVIBE_SQLITE_RELEASES_TOKEN mktemp -d "$RUNNER_TEMP/sqlite-releases.XXXXXXXX")
+        trap 'env -u AVIBE_SQLITE_RELEASES_TOKEN rm -rf -- "$metadata"' EXIT
+        # Run only the workflow's trusted, stdlib-only lookup with credentials.
+        # The proof never receives the token; it sees the initial data read-only.
+        python -ISB "$lookup" "${lookup_args[@]}" --snapshot-releases > "$metadata/initial.json"
         bounded_runner "${args[@]}"
+        python -ISB "$lookup" "${lookup_args[@]}" --snapshot-releases > "$metadata/final.json"
+        if ! env -u AVIBE_SQLITE_RELEASES_TOKEN cmp -s "$metadata/initial.json" "$metadata/final.json"; then
+          echo 'Published SQLite release metadata changed during the proof; rerun before packaging.' >&2
+          exit 1
+        fi
+        if [[ $ACTIVATE == true ]]; then
+          env -i PATH="$PATH" python -ISB "$lookup" --activate-result "$metadata/verified.json"
+        fi

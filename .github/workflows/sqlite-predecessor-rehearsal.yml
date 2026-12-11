@@ -81,6 +81,7 @@ jobs:
         uses: ./.github/actions/sqlite-predecessor-contract
         with:
           release-tag: ${{ inputs.release-tag }}
+          releases-token: ${{ github.token }}
           activate: 'false'
           observe-no-shm: 'true'
       - name: Compact forms fall-back on the last published epoch-4 build
