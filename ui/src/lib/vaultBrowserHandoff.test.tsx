@@ -668,6 +668,22 @@ describe('desktop shell that runs protected-vault passkey steps in the app', () 
     expectNoProtectedOperations();
   });
 
+  it('offers the same-instance browser action on the first confirmed PRF failure', async () => {
+    const page = await freshPage();
+    const user = userEvent.setup();
+    const unlock = cases.find((c) => c.surface === 'protected field edit')!;
+    serve(unlock);
+    openSandboxWindows();
+    enterDesktopShell(true);
+    endsWith(page, unlock.inApp.ceremony, 'passkey_prf_unavailable');
+    renderAt('/vaults', unlock.desktop(page.ui), unlock.role, page.Authorization);
+    for (const click of unlock.inApp.clicks) await press(user, click);
+    expect(await screen.findByText(en.vaults.protectedUnlock.browserPrfFallbackNote)).toBeTruthy();
+    expect(screen.queryByText(unlockFallbackNote)).toBeNull();
+    expect(unlock.inApp.ceremony).toHaveBeenCalledTimes(1);
+    expect(page.handoff()).toBe('fallback');
+  });
+
   it('keeps a cancelled step in the app, with nothing sent to the browser', async () => {
     const page = await freshPage();
     const user = userEvent.setup();
