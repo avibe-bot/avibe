@@ -13,6 +13,7 @@ import time
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from functools import partial, wraps
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -615,37 +616,32 @@ class TurnInputsPending(RuntimeError):
     """The Turn's accepted inputs cannot yet be classified for a Run return."""
 
 
-def private_turn_result_message(
-    request_store: TaskExecutionStore, run: dict[str, Any], *, recipient_session_id: str | None = None,
-    wait_for_inputs: bool = True,
-) -> str | None:
-    """The shared no-reply text for callback and CLI egress, never for stored results."""
-    run_metadata = run.get("metadata")
-    terminal_turn_id = str(run_metadata.get("turn_id") or "").strip() if isinstance(run_metadata, dict) else ""
-    try:
-        private = _turn_result_is_private(request_store, run, recipient_session_id, terminal_turn_id)
-    except TurnInputsPending:
-        if wait_for_inputs:
-            raise
-        private = True
-    if not private:
-        return None
-    status = _normalize_requested_run_status(run.get("status"))
+class TurnResultPrivacy(Enum):
+    SHAREABLE = "shareable"
+    PERSON_INPUT = "person_input"
+    UNKNOWN = "unknown"
+
+
+def private_turn_result_message(status: str) -> str:
     outcome = status if status in {"failed", "canceled"} else "ended"
     return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
 
 
-def _turn_result_is_private(
-    request_store: TaskExecutionStore, run: dict[str, Any], recipient_session_id: str | None, terminal_turn_id: str,
-) -> bool:
+def classify_turn_result(
+    request_store: TaskExecutionStore, run: dict[str, Any], *, recipient_session_id: str | None = None,
+    require_settled: bool = True, wait_for_inputs: bool = True,
+) -> TurnResultPrivacy:
+    """Classify once at egress; snapshot CLI reads need not wait for future input."""
+    run_metadata = run.get("metadata")
+    terminal_turn_id = str(run_metadata.get("turn_id") or "").strip() if isinstance(run_metadata, dict) else ""
     run_session_id = str(run.get("session_id") or "").strip()
-    if recipient_session_id == run_session_id:
-        return False
     delivery_id = str(run.get("delivery_id") or "").strip()
+    if recipient_session_id == run_session_id or not (terminal_turn_id or delivery_id):
+        return TurnResultPrivacy.SHAREABLE
     store = request_store.sqlite_backend
     if store is None:
         # Without the store, a referenced Delivery cannot be classified as queued or accepted.
-        return bool(terminal_turn_id or delivery_id)
+        return TurnResultPrivacy.UNKNOWN
     from storage.message_deliveries import get_delivery, get_turn, turn_has_unresolved_steer
 
     with store.engine.connect() as conn:
@@ -659,24 +655,30 @@ def _turn_result_is_private(
             if turn is None or turn["session_id"] != run_session_id:
                 # Admission assigns a Delivery ID before any Turn takes it.
                 # A queued failure still owes its original reason, not a claim that it replied.
-                return bool(terminal_turn_id or delivery_turn_id or (delivery and delivery["state"] == "accepted"))
+                if terminal_turn_id or delivery_turn_id or (delivery and delivery["state"] == "accepted"):
+                    return TurnResultPrivacy.UNKNOWN
+                return TurnResultPrivacy.SHAREABLE
         turn_id = str(turn["id"])
-        # Check unresolved steers before reading accepted inputs, so a late
-        # acceptance cannot slip between those reads and disclose the result.
-        if turn["state"] == "terminal" and not turn_has_unresolved_steer(conn, turn_id):
-            return turn_took_person_input(conn, turn_id)
+        # Check unresolved steers before accepted inputs on the final-result
+        # path, so a late acceptance cannot slip between those reads.
+        if not require_settled or (turn["state"] == "terminal" and not turn_has_unresolved_steer(conn, turn_id)):
+            return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id) else TurnResultPrivacy.SHAREABLE
+        if wait_for_inputs and _within_turn_input_wait(run.get("completed_at")):
+            raise TurnInputsPending(turn_id)
+        return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id) else TurnResultPrivacy.UNKNOWN
+
+
+def _within_turn_input_wait(completed_at: object) -> bool:
     # The durable completion time keeps the deadline across restarts. A legacy
-    # or damaged timestamp cannot establish a wait: send the safe copy now.
+    # or damaged timestamp cannot establish a wait.
     try:
-        completed = datetime.fromisoformat(str(run.get("completed_at") or ""))
+        completed = datetime.fromisoformat(str(completed_at or ""))
     except ValueError:
-        return True
+        return False
     if completed.tzinfo is None:
         completed = completed.replace(tzinfo=timezone.utc)
     age = datetime.now(timezone.utc) - completed
-    if timedelta(0) <= age < _CALLBACK_INPUT_WAIT:
-        raise TurnInputsPending(turn_id)
-    return True
+    return timedelta(0) <= age < _CALLBACK_INPUT_WAIT
 
 
 class _TerminalDefinitionProjectionError(RuntimeError):
@@ -8683,7 +8685,8 @@ class ScheduledTaskService:
         )
         if failure_only and status not in {"failed", "canceled"}:
             return None
-        private_message = private_turn_result_message(self.request_store, run, recipient_session_id=callback_session_id)
+        privacy = classify_turn_result(self.request_store, run, recipient_session_id=callback_session_id)
+        private_message = private_turn_result_message(status) if privacy is not TurnResultPrivacy.SHAREABLE else None
         if status in {"failed", "canceled"}:
             terminal_message = private_message or self._did_not_complete_text(run, status=status)
             # No callback was asked for on a failure-only Run. An explicit

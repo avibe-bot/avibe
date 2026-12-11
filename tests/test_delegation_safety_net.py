@@ -213,9 +213,9 @@ def test_no_reply_does_not_open_or_rearm_and_answers_reverse_pair(harness, state
         assert h.lane.scan(limit=10, occupied=frozenset(), cursor=None)[0] == []
 
 
-def _person_input(conn, *, platform):
+def _person_input(conn, *, platform, delivery_id="person"):
     return deliveries.insert_delivery(
-        conn, delivery_id="person", session_id="sesB", priority="p1", state="queued",
+        conn, delivery_id=delivery_id, session_id="sesB", priority="p1", state="queued",
         dispatch_text="A typed user message", snapshot=deliveries.message_snapshot(
             scope_id=None, session_id="sesB", platform=platform,
             author="user", source="user", text="A typed user message",
@@ -908,7 +908,7 @@ def test_sync_wait_keeps_original_reason_when_run_never_reached_a_turn(harness, 
     assert payload["error"] == reason
 
 
-@pytest.mark.parametrize("resolution", ["person", "harness", "deadline", "cli-timeout"])
+@pytest.mark.parametrize("resolution", ["person", "harness", "deadline", "cli-timeout", "known-at-timeout"])
 def test_sync_wait_never_returns_text_before_steer_resolution(harness, callback_clock, monkeypatch, resolution):
     from vibe import cli
 
@@ -916,6 +916,8 @@ def test_sync_wait_never_returns_text_before_steer_resolution(harness, callback_
     run = _send(h)
     turn = _accept(h, run, finish=False)
     with h.engine.begin() as conn:
+        if resolution == "known-at-timeout":
+            _steer_turn(conn, turn, [_person_input(conn, platform="slack", delivery_id="known-person")])
         steer = (
             deliveries.insert_delivery(
                 conn, delivery_id="late-harness", session_id="sesB", priority="p1", state="queued",
@@ -949,17 +951,21 @@ def test_sync_wait_never_returns_text_before_steer_resolution(harness, callback_
                 )
 
     monkeypatch.setattr(cli.asyncio, "sleep", settle)
-    result = asyncio.run(cli._wait_for_run_result(
-        h.requests, run.id, wait_timeout=0 if resolution == "cli-timeout" else 10,
-    ))
-    assert bool(sleeps) == (resolution != "cli-timeout")
-    assert result["result_text"] == (reply if resolution == "harness" else _private_return("succeeded"))
+    short_wait = resolution in {"cli-timeout", "known-at-timeout"}
+    result = asyncio.run(cli._wait_for_run_result(h.requests, run.id, wait_timeout=0 if short_wait else 10))
+    assert bool(sleeps) is not short_wait
+    assert result["status"] == "succeeded"
+    if resolution in {"deadline", "cli-timeout"}:
+        assert "result_text" not in result and "other_outputs" not in result
+    else:
+        assert result["result_text"] == (reply if resolution == "harness" else _private_return("succeeded"))
     assert "wait_state" not in result
     assert _pair(h)["state"] == "answered"
 
 
+@pytest.mark.parametrize("run_type", ["agent_run", "scheduled", "task_run", "watch", "task_escalation"])
 @pytest.mark.parametrize("surface", ["show-session", "show-terminal", "show-brief", "list", "cancel"])
-def test_cli_run_reads_do_not_expose_mixed_turn_output(harness, monkeypatch, capsys, surface):
+def test_cli_run_reads_do_not_expose_mixed_turn_output(harness, monkeypatch, capsys, surface, run_type):
     from vibe import cli
 
     h = harness
@@ -970,6 +976,8 @@ def test_cli_run_reads_do_not_expose_mixed_turn_output(harness, monkeypatch, cap
     _finish(h, turn, [run])
     secret = "test-only private reply"
     h.requests.sqlite_backend.record_run_message(run.id, text=secret, error=secret, terminal_status="failed")
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(run_type=run_type))
     monkeypatch.setattr(cli, "_task_request_store", lambda **_: h.requests)
     if surface == "show-terminal":
         monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
@@ -990,19 +998,23 @@ def test_cli_run_reads_do_not_expose_mixed_turn_output(harness, monkeypatch, cap
     assert h.requests.get_run(run.id)["result_text"] == secret
 
 
-@pytest.mark.parametrize("surface", ["detached-sync", "show-running", "show-carried"])
-def test_cli_hides_unsettled_and_carried_mixed_output(harness, monkeypatch, capsys, surface):
+@pytest.mark.parametrize("mixed", [False, True], ids=["harness-only", "mixed"])
+@pytest.mark.parametrize("surface", ["detached-sync", "show-running", "show-terminal-unsettled", "show-carried"])
+def test_cli_active_and_carried_output_uses_accepted_inputs(harness, monkeypatch, capsys, surface, mixed):
     from vibe import cli
 
     h = harness
     run = _send(h)
     turn = _accept(h, run, finish=False)
-    with h.engine.begin() as conn:
-        _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
-    private_reply = "Earlier mixed Turn output"
+    if mixed:
+        with h.engine.begin() as conn:
+            _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+    earlier = "Earlier Turn output"
     h.requests.sqlite_backend.record_run_output(
-        run.id, output_id="mid-turn", text=private_reply, provenance={"turn_id": turn},
+        run.id, output_id="mid-turn", text=earlier, provenance={"turn_id": turn},
     )
+    if surface == "show-terminal-unsettled":
+        h.requests.sqlite_backend.record_run_message(run.id, text="Terminal result", terminal_status="canceled")
     if surface == "show-carried":
         _finish(h, turn, [run])
         successor = _accept(h, run, suffix="-carry")
@@ -1019,10 +1031,12 @@ def test_cli_hides_unsettled_and_carried_mixed_output(harness, monkeypatch, caps
     else:
         assert cli.cmd_runs_show(SimpleNamespace(run_id=run.id)) == 0
         payload = json.loads(capsys.readouterr().out)["run"]
-    assert private_reply not in json.dumps(payload)
-    assert h.requests.get_run(run.id)["result_payload"]["outputs"][0]["text"] == private_reply
+    assert (earlier in json.dumps(payload)) is not mixed
+    assert h.requests.get_run(run.id)["result_payload"]["outputs"][0]["text"] == earlier
     if surface == "show-carried":
         assert payload["result_text"] == "Harness-only successor reply"
+    elif surface == "show-terminal-unsettled":
+        assert payload["result_text"] == (_private_return("canceled") if mixed else "Terminal result")
     else:
         assert "result_text" not in payload
 
