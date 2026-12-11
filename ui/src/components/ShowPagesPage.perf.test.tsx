@@ -174,4 +174,52 @@ describe('ShowPagesView scale & render isolation', () => {
     fireEvent.change(searchInput, { target: { value: 'Show Page 220' } });
     expect(screen.getByText('Show Page 220')).toBeTruthy();
   });
+
+  it('keeps O(1) ShowPageRow re-renders when parent rerenders with fresh inline callback closures', () => {
+    const view = render(
+      <MemoryRouter>
+        <I18nextProvider i18n={i18n}>
+          <ShowPagesView
+            pages={allPages}
+            loading={false}
+            loaded
+            busyId={null}
+            setOffline={() => undefined}
+            rename={() => Promise.resolve()}
+            uploadIcon={() => Promise.resolve()}
+            reload={() => undefined}
+            onOpenApp={() => undefined}
+          />
+        </I18nextProvider>
+      </MemoryRouter>,
+    );
+
+    expect(counters.avatarRenders).toBe(60);
+
+    // Rerender with brand-new inline callbacks AND a single updated page (row 5).
+    counters.avatarRenders = 0;
+    const nextPages = [...allPages];
+    nextPages[5] = { ...nextPages[5], title: 'Updated Show Page 5' };
+    view.rerender(
+      <MemoryRouter>
+        <I18nextProvider i18n={i18n}>
+          <ShowPagesView
+            pages={nextPages}
+            loading={false}
+            loaded
+            busyId={null}
+            setOffline={() => undefined}
+            rename={() => Promise.resolve()}
+            uploadIcon={() => Promise.resolve()}
+            reload={() => undefined}
+            onOpenApp={() => undefined}
+          />
+        </I18nextProvider>
+      </MemoryRouter>,
+    );
+
+    // Only the 1 updated row re-renders despite fresh parent closures.
+    expect(counters.avatarRenders).toBe(1);
+    expect(screen.getByText('Updated Show Page 5')).toBeTruthy();
+  });
 });

@@ -23,6 +23,7 @@ import { useDock } from '../context/DockContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useWindowManager } from '../context/WindowManagerContext';
 import { copyTextToClipboard } from '../lib/utils';
+import { useLatestRef } from '../lib/useLatestRef';
 import { startVisibleTicker } from '../lib/useVisibleNow';
 import { isConfiguredAssistantId } from '../lib/agentBackends';
 import { internalPwaLinkTarget, openLinkInNewContext } from '../lib/pwaNavigation';
@@ -543,12 +544,31 @@ export function ShowPagesView({
     return stop;
   }, [expandedId]);
 
+  const callbacksRef = useLatestRef({ onOpenApp, rename, uploadIcon, setOffline, reload });
+
   const handleOpen = useCallback(
     (sessionId: string, title?: string, launch?: LaunchModifiers) => {
-      onOpenApp?.(sessionId, title, launch);
+      callbacksRef.current.onOpenApp?.(sessionId, title, launch);
     },
-    [onOpenApp],
+    [callbacksRef],
   );
+
+  const handleRename = useCallback(
+    (page: ShowPage, title: string | null) => callbacksRef.current.rename(page, title),
+    [callbacksRef],
+  );
+
+  const handleUploadIcon = useCallback(
+    (page: ShowPage, file: File) => callbacksRef.current.uploadIcon(page, file),
+    [callbacksRef],
+  );
+
+  const handleSetOffline = useCallback(
+    (page: ShowPage, offline: boolean) => callbacksRef.current.setOffline(page, offline),
+    [callbacksRef],
+  );
+
+  const handleReload = useCallback(() => callbacksRef.current.reload(), [callbacksRef]);
 
   const handleToggleExpand = useCallback((sessionId: string) => {
     setNow(Date.now());
@@ -637,7 +657,7 @@ export function ShowPagesView({
             type="button"
             variant="secondary"
             size="sm"
-            onClick={reload}
+            onClick={handleReload}
             title={t('common.refresh')}
             className="shrink-0 px-2.5"
           >
@@ -675,11 +695,11 @@ export function ShowPagesView({
                   onOpen={handleOpen}
                   onToggleExpand={handleToggleExpand}
                   onToggleInstall={handleToggleInstall}
-                  onRename={rename}
-                  onUploadIcon={uploadIcon}
-                  onSetOffline={setOffline}
+                  onRename={handleRename}
+                  onUploadIcon={handleUploadIcon}
+                  onSetOffline={handleSetOffline}
                   onCopy={copy}
-                  onReload={reload}
+                  onReload={handleReload}
                 />
               );
             })}

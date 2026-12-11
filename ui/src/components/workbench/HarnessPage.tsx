@@ -678,6 +678,9 @@ export const HarnessPage: React.FC = () => {
   }, [selectedWatchRef, toggleWatchEnabled]);
   const onCloseCreate = useCallback(() => setCreateKind(null), []);
   const onClearSelection = useCallback(() => setSelection(null), []);
+  const tasksResetKey = `${tasksPage}\0${debouncedSearch}\0${statusFilter}\0${sessionFilter ?? ''}`;
+  const watchesResetKey = `${watchesPage}\0${debouncedSearch}\0${statusFilter}\0${sessionFilter ?? ''}`;
+  const runsResetKey = `${runsPage}\0${debouncedSearch}\0${runStatusFilter}\0${runTypeFilter}`;
   const onSearchChange = useCallback((next: string) => {
     setSearch(next);
     resetPaging();
@@ -876,6 +879,7 @@ export const HarnessPage: React.FC = () => {
               page={tasksPage}
               hasMore={tasksHasMore}
               onPageChange={onTasksPageChange}
+              sliceResetKey={tasksResetKey}
             />
           )}
           {tab === 'watches' && (
@@ -891,6 +895,7 @@ export const HarnessPage: React.FC = () => {
               page={watchesPage}
               hasMore={watchesHasMore}
               onPageChange={onWatchesPageChange}
+              sliceResetKey={watchesResetKey}
             />
           )}
           {tab === 'runs' && (
@@ -904,6 +909,7 @@ export const HarnessPage: React.FC = () => {
               page={runsPage}
               hasMore={runsHasMore}
               onPageChange={onRunsPageChange}
+              sliceResetKey={runsResetKey}
             />
           )}
         </div>
@@ -1012,6 +1018,7 @@ interface TasksListProps {
   page: number;
   hasMore: boolean;
   onPageChange: (page: number) => void;
+  sliceResetKey: string;
 }
 
 const TasksList: React.FC<TasksListProps> = memo(function TasksList({
@@ -1026,6 +1033,7 @@ const TasksList: React.FC<TasksListProps> = memo(function TasksList({
   page,
   hasMore,
   onPageChange,
+  sliceResetKey,
 }) {
   const { t } = useTranslation();
   const now = useVisibleNow();
@@ -1035,7 +1043,7 @@ const TasksList: React.FC<TasksListProps> = memo(function TasksList({
   );
   const { visibleCount, hasMore: hasMoreSlice, loadMore, sentinelRef } = useIncrementalList(
     tasks.length,
-    `tasks:${page}:${tasks.length}`,
+    sliceResetKey,
     { minVisibleCount: selectedIndex >= 0 ? selectedIndex + 1 : 0 },
   );
   const visibleTasks = useMemo(() => tasks.slice(0, visibleCount), [tasks, visibleCount]);
@@ -1591,6 +1599,7 @@ interface WatchesListProps {
   page: number;
   hasMore: boolean;
   onPageChange: (page: number) => void;
+  sliceResetKey: string;
 }
 
 const WatchesList: React.FC<WatchesListProps> = memo(function WatchesList({
@@ -1605,6 +1614,7 @@ const WatchesList: React.FC<WatchesListProps> = memo(function WatchesList({
   page,
   hasMore,
   onPageChange,
+  sliceResetKey,
 }) {
   const { t } = useTranslation();
   const now = useVisibleNow();
@@ -1614,7 +1624,7 @@ const WatchesList: React.FC<WatchesListProps> = memo(function WatchesList({
   );
   const { visibleCount, hasMore: hasMoreSlice, loadMore, sentinelRef } = useIncrementalList(
     watches.length,
-    `watches:${page}:${watches.length}`,
+    sliceResetKey,
     { minVisibleCount: selectedIndex >= 0 ? selectedIndex + 1 : 0 },
   );
   const visibleWatches = useMemo(() => watches.slice(0, visibleCount), [watches, visibleCount]);
@@ -1838,6 +1848,7 @@ interface RunsListProps {
   page: number;
   hasMore: boolean;
   onPageChange: (page: number) => void;
+  sliceResetKey: string;
 }
 
 const RunsList: React.FC<RunsListProps> = memo(function RunsList({
@@ -1850,6 +1861,7 @@ const RunsList: React.FC<RunsListProps> = memo(function RunsList({
   page,
   hasMore,
   onPageChange,
+  sliceResetKey,
 }) {
   const { t } = useTranslation();
   const now = useVisibleNow();
@@ -1859,7 +1871,7 @@ const RunsList: React.FC<RunsListProps> = memo(function RunsList({
   );
   const { visibleCount, hasMore: hasMoreSlice, loadMore, sentinelRef } = useIncrementalList(
     runs.length,
-    `runs:${page}:${runs.length}`,
+    sliceResetKey,
     { minVisibleCount: selectedIndex >= 0 ? selectedIndex + 1 : 0 },
   );
   const visibleRuns = useMemo(() => runs.slice(0, visibleCount), [runs, visibleCount]);

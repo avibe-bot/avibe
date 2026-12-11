@@ -67,5 +67,14 @@ describe('useIncrementalList', () => {
     view.rerender(<Harness total={200} resetKey="public|foo" minVisibleCount={135} />);
     expect(screen.getByTestId('count').textContent).toBe('135');
     expect(screen.getByTestId('has-more').textContent).toBe('true');
+
+    // Dropping minVisibleCount back to 0 (e.g. closing a menu or collapsing a row)
+    // keeps the latched high-water mark so the row does not snap away and unmount.
+    view.rerender(<Harness total={200} resetKey="public|foo" minVisibleCount={0} />);
+    expect(screen.getByTestId('count').textContent).toBe('135');
+
+    // Changing resetKey clears the high-water mark cleanly back to initialCount.
+    view.rerender(<Harness total={200} resetKey="private|bar" minVisibleCount={0} />);
+    expect(screen.getByTestId('count').textContent).toBe('60');
   });
 });

@@ -178,7 +178,14 @@ const SecretRow: React.FC<{
           {isTemporary ? (
             <>
               <Badge variant="secondary">{t('vaults.temp.badge')}</Badge>
-              {tempRemaining && !tempRemaining.expired ? <TemporaryCountdownChip rem={tempRemaining} /> : null}
+              {tempRemaining && !tempRemaining.expired ? (
+                <TemporaryCountdownChip
+                  h={tempRemaining.h}
+                  m={tempRemaining.m}
+                  s={tempRemaining.s}
+                  urgent={tempRemaining.urgent}
+                />
+              ) : null}
             </>
           ) : isWallet ? <HdWalletBadges count={s.accounts?.length ?? 0} protectedWallet={isProtected} /> : isProtected ? (
             <Badge variant="warning">{t('vaults.protected')}</Badge>
@@ -412,13 +419,13 @@ function chipCountdown(rem: { h: number; m: number; s: number }): string {
 }
 
 /** Countdown chip on a temporary secret row, styled after GrantChip (ui/design: vault/temporary-secret/list). */
-const TemporaryCountdownChip: React.FC<{ rem: { h: number; m: number; s: number; urgent: boolean } }> = memo(
-  function TemporaryCountdownChip({ rem }) {
+const TemporaryCountdownChip: React.FC<{ h: number; m: number; s: number; urgent: boolean }> = memo(
+  function TemporaryCountdownChip({ h, m, s, urgent }) {
     const { t } = useTranslation();
-    const countdown = chipCountdown(rem);
+    const countdown = chipCountdown({ h, m, s });
     const parts = t('vaults.temp.deletesIn', { time: '\u0000' }).split('\u0000');
     const timeNode = (
-      <span className={cn('font-mono font-semibold tabular-nums', rem.urgent && 'text-gold-ink')}>
+      <span className={cn('font-mono font-semibold tabular-nums', urgent && 'text-gold-ink')}>
         {countdown}
       </span>
     );
@@ -625,14 +632,20 @@ export const VaultsPage: React.FC = () => {
   const quick = QUICK_FILTERS.find((value) => value === searchParams.get('filter')) ?? 'all';
   const sort = SORT_ORDERS.find((value) => value === searchParams.get('sort')) ?? DEFAULT_SORT;
   const searchRef = useRef<HTMLInputElement>(null);
-  const updateView = useCallback((changes: Record<string, string[]>) => setSearchParams((prev) => {
-    const next = new URLSearchParams(prev);
-    for (const [key, values] of Object.entries(changes)) {
-      next.delete(key);
-      for (const value of values) if (value) next.append(key, value);
-    }
-    return next;
-  }, { replace: true }), [setSearchParams]);
+  // Last revealed/edited/created/imported secret name so the progressive slice always
+  // expands to include it (even for Editors on ?edit= or after save/create/import).
+  const [pinnedSecretName, setPinnedSecretName] = useState<string | null>(null);
+  const updateView = useCallback((changes: Record<string, string[]>) => {
+    setPinnedSecretName(null);
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      for (const [key, values] of Object.entries(changes)) {
+        next.delete(key);
+        for (const value of values) if (value) next.append(key, value);
+      }
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
   const cancelUrlSync = useCallback(() => {
     window.clearTimeout(urlSyncTimerRef.current);
     urlSyncTimerRef.current = undefined;
@@ -673,11 +686,13 @@ export const VaultsPage: React.FC = () => {
     setQuery(urlQuery);
   }, [urlQuery, cancelUrlSync]);
   const handleQueryChange = useCallback((next: string) => {
+    setPinnedSecretName(null);
     setQuery(next);
     desiredQueryRef.current = next;
     scheduleUrlSync(next);
   }, [scheduleUrlSync]);
   const clearSearch = useCallback(() => {
+    setPinnedSecretName(null);
     desiredQueryRef.current = '';
     setQuery('');
     syncQueryToUrl('');
@@ -919,24 +934,6 @@ export const VaultsPage: React.FC = () => {
     for (const entry of visibleSecrets) names.add(entry.name);
     return names;
   }, [visibleSecrets]);
-  const menuSecretIndex = useMemo(
-    () => (menuSecret ? visibleSecrets.findIndex((entry) => entry.name === menuSecret) : -1),
-    [menuSecret, visibleSecrets],
-  );
-  const {
-    visibleCount: renderedSecretCount,
-    hasMore: hasMoreSecrets,
-    loadMore: loadMoreSecrets,
-    sentinelRef: secretsSentinelRef,
-  } = useIncrementalList(
-    visibleSecrets.length,
-    `${quick}\0${sort}\0${deferredQuery}\0${selected.join('\u0001')}`,
-    { minVisibleCount: menuSecretIndex >= 0 ? menuSecretIndex + 1 : 0 },
-  );
-  const renderedSecrets = useMemo(
-    () => visibleSecrets.slice(0, renderedSecretCount),
-    [visibleSecrets, renderedSecretCount],
-  );
 
   // Explicit row handoffs win over a hiding view. Clear only the view filters,
   // preserve sort/unrelated params, and consume reveal/edit atomically. An Editor's
@@ -952,6 +949,7 @@ export const VaultsPage: React.FC = () => {
     } else if (canManageVaultSecrets && !isTemporaryVaultSecret(secret)) {
       setEditTarget(secret);
     }
+    setPinnedSecretName(secret.name);
     setSearchParams((prev) => {
       const next = withoutVaultBrowserStep(prev);
       if (hidden) for (const key of ['q', 'tag', 'skill', 'filter']) next.delete(key);
@@ -970,6 +968,7 @@ export const VaultsPage: React.FC = () => {
   const clearTagFilters = useCallback(() => updateView({ tag: [], skill: [] }), [updateView]);
   const clearFilters = useCallback(() => {
     cancelUrlSync();
+    setPinnedSecretName(null);
     desiredQueryRef.current = '';
     setQuery('');
     setSearchParams((prev) => {
@@ -1011,6 +1010,27 @@ export const VaultsPage: React.FC = () => {
 
   const [deleteTarget, setDeleteTarget] = useState<VaultSecret | null>(null);
   const [editTarget, setEditTarget] = useState<VaultSecret | null>(null);
+  const minVisibleSecrets = useMemo(() => {
+    let maxIndex = -1;
+    if (menuSecret) maxIndex = Math.max(maxIndex, visibleSecrets.findIndex((entry) => entry.name === menuSecret));
+    if (editTarget) maxIndex = Math.max(maxIndex, visibleSecrets.findIndex((entry) => entry.name === editTarget.name));
+    if (pinnedSecretName) maxIndex = Math.max(maxIndex, visibleSecrets.findIndex((entry) => entry.name === pinnedSecretName));
+    return maxIndex >= 0 ? maxIndex + 1 : 0;
+  }, [editTarget, menuSecret, pinnedSecretName, visibleSecrets]);
+  const {
+    visibleCount: renderedSecretCount,
+    hasMore: hasMoreSecrets,
+    loadMore: loadMoreSecrets,
+    sentinelRef: secretsSentinelRef,
+  } = useIncrementalList(
+    visibleSecrets.length,
+    `${quick}\0${sort}\0${deferredQuery}\0${selected.join('\u0001')}`,
+    { minVisibleCount: minVisibleSecrets },
+  );
+  const renderedSecrets = useMemo(
+    () => visibleSecrets.slice(0, renderedSecretCount),
+    [visibleSecrets, renderedSecretCount],
+  );
   const activeDeleteTarget = deleteTarget && secretsByName.has(deleteTarget.name) ? deleteTarget : null;
   const activeEditSecret = editTarget
     ? secretsByName.get(editTarget.name) ?? editTarget
@@ -1367,6 +1387,7 @@ export const VaultsPage: React.FC = () => {
               canUpdateExisting={canManageVaultSecrets}
               onImported={(name) => {
                 if (importing?.desktopHandoff) setDesktopHandoffDone(true);
+                setPinnedSecretName(name);
                 showToast(t('vaults.saved', { name }), 'success');
                 refresh();
               }}
@@ -1388,6 +1409,7 @@ export const VaultsPage: React.FC = () => {
               onCreated={(name, reason) => {
                 if (adding?.desktopHandoff) setDesktopHandoffDone(true);
                 setAdding(null);
+                setPinnedSecretName(name);
                 // Only an Add for a name an agent asked for treats an existing secret as provided.
                 if (reason !== 'already_exists') showToast(t('vaults.created', { name }), 'success');
                 refresh();
@@ -1411,6 +1433,7 @@ export const VaultsPage: React.FC = () => {
               onSaved={(name) => {
                 if (desktopHandoff?.step.kind === 'edit' && desktopHandoff.step.secretName === name) setDesktopHandoffDone(true);
                 setEditTarget(null);
+                setPinnedSecretName(name);
                 showToast(t('vaults.saved', { name }), 'success');
                 refresh();
               }}

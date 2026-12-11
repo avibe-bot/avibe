@@ -110,6 +110,10 @@ const makeRun = (index: number): HarnessRun => ({
   completed_at: '2026-12-11T10:00:05Z',
 } as unknown as HarnessRun);
 
+const eventHandlers = vi.hoisted(() => ({
+  onDefinitionsUpdated: undefined as (() => void) | undefined,
+  onRunsUpdated: undefined as (() => void) | undefined,
+}));
 const allTasks = Array.from({ length: 210 }, (_, i) => makeTask(i));
 const allRuns = Array.from({ length: 210 }, (_, i) => makeRun(i));
 
@@ -137,7 +141,13 @@ beforeEach(() => {
   api.getWorkbenchPrefs.mockResolvedValue({ background_work_banner_enabled: true });
   api.setBackgroundWorkBannerEnabled.mockResolvedValue({ background_work_banner_enabled: false });
   api.listAgents.mockResolvedValue({ agents: [] });
-  api.connectWorkbenchEvents.mockReturnValue(() => undefined);
+  api.connectWorkbenchEvents.mockImplementation(
+    (handlers: { onDefinitionsUpdated?: () => void; onRunsUpdated?: () => void }) => {
+      eventHandlers.onDefinitionsUpdated = handlers.onDefinitionsUpdated;
+      eventHandlers.onRunsUpdated = handlers.onRunsUpdated;
+      return () => undefined;
+    },
+  );
   api.getHarnessRun.mockImplementation((id: string) =>
     Promise.resolve({ ok: true, run: allRuns.find((r) => r.id === id) ?? allRuns[0] }),
   );
@@ -254,5 +264,54 @@ describe('HarnessPage scale & render isolation', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Run message 1' }));
     });
     expect(counters.runRowTitleCalls).toBeLessThanOrEqual(3);
+  });
+
+  it('keeps expanded task slice across SSE length changes and resets on equal-length filter switches', async () => {
+    let liveTasks = [...allTasks];
+    api.getHarnessBootstrap.mockImplementation(({ status }: { status?: string }) => {
+      const subset = status === 'paused' ? Array.from({ length: liveTasks.length }, (_, i) => makeTask(i + 1000)) : liveTasks;
+      const counts = {
+        tasks: { total: subset.length, running: 0, waiting: subset.length, paused: subset.length, finished: 0 },
+        watches: { total: 0, running: 0, waiting: 0, paused: 0, finished: 0 },
+        runs: { all: 0, queued: 0, running: 0, succeeded: 0, failed: 0, canceled: 0 },
+      };
+      return Promise.resolve({
+        counts,
+        page: { tasks: subset, counts: counts.tasks, has_more: false },
+      });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/harness?tab=tasks']}>
+        <HarnessPage />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Scheduled task 59')).toBeTruthy();
+    });
+
+    // Expand slice to 120 rows.
+    fireEvent.click(screen.getByRole('button', { name: 'workbench.inbox.loadMore' }));
+    expect(screen.getByText('Scheduled task 119')).toBeTruthy();
+
+    // SSE update changes list length (210 -> 211): expanded slice must NOT collapse back to 60.
+    liveTasks = [...allTasks, makeTask(210)];
+    await act(async () => {
+      eventHandlers.onDefinitionsUpdated?.();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Scheduled task 119')).toBeTruthy();
+    });
+
+    // Switching status filter to an equal-length result (211 paused tasks) MUST reset slice back to 60.
+    const pausedChip = screen.getByRole('button', { name: /harness\.statusFilter\.paused/ });
+    await act(async () => {
+      fireEvent.click(pausedChip);
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Scheduled task 1059')).toBeTruthy();
+    });
+    expect(screen.queryByText('Scheduled task 1060')).toBeNull();
   });
 });

@@ -11,6 +11,7 @@ import en from '../../i18n/en.json';
 import type { VaultGrant, VaultSecret } from '../../context/ApiContext';
 import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
+import { USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
 import { VaultsPage } from './VaultsPage';
 
@@ -62,9 +63,29 @@ vi.mock('../ui/vault-env-import-dialog', () => ({
 }));
 
 vi.mock('../ui/vault-secret-dialog', () => ({
-  VaultSecretDialog: () => {
+  VaultSecretDialog: ({
+    open,
+    editSecret,
+    onCreated,
+    onSaved,
+  }: {
+    open: boolean;
+    editSecret?: VaultSecret | null;
+    onCreated?: (name: string) => void;
+    onSaved?: (name: string) => void;
+  }) => {
     counters.secretDialogMounts += 1;
-    return null;
+    if (!open) return null;
+    return (
+      <div data-testid={editSecret ? 'edit-secret-dialog' : 'add-secret-dialog'}>
+        <button
+          type="button"
+          onClick={() => (editSecret ? onSaved?.(editSecret.name) : onCreated?.('SECRET_115'))}
+        >
+          {editSecret ? 'Complete save' : 'Complete create'}
+        </button>
+      </div>
+    );
   },
 }));
 
@@ -277,7 +298,7 @@ describe('VaultsPage scale & render isolation', () => {
     expect(screen.queryByText('SECRET_000')).toBeNull();
   });
 
-  it('auto-expands the progressive slice when a reveal handoff targets a secret past the initial batch', async () => {
+  it('auto-expands the progressive slice on ?reveal= and keeps the row mounted after closing its menu', async () => {
     render(
       <InstanceAuthorizationContext.Provider value={ownerAuth}>
         <MemoryRouter initialEntries={['/vaults?sort=name&reveal=SECRET_115']}>
@@ -294,6 +315,84 @@ describe('VaultsPage scale & render isolation', () => {
     });
 
     // Even before clicking Load More, SECRET_115 is visible so its reveal menu can open cleanly.
+    expect(screen.getByText('SECRET_115')).toBeTruthy();
+
+    // Closing the row menu must NOT snap visibleCount back to 60 and unmount SECRET_115.
+    const actionButtons = screen.getAllByRole('button', { name: testI18n.t('vaults.rowActions') });
+    fireEvent.click(actionButtons[115]);
+    expect(screen.getByText('SECRET_115')).toBeTruthy();
+  });
+
+  it('auto-expands the progressive slice on ?edit= for both Managers and Editors and on create/save', async () => {
+    const editorAuth = {
+      remote: true,
+      instanceKind: 'organization' as const,
+      instanceRole: 'member' as const,
+      capabilities: USE_WITHOUT_MANAGE_CAPABILITIES,
+    };
+
+    // 1. Editor with ?edit=SECRET_115 (cannot open edit dialog, but row must be revealed in list).
+    render(
+      <InstanceAuthorizationContext.Provider value={editorAuth}>
+        <MemoryRouter initialEntries={['/vaults?sort=name&edit=SECRET_115']}>
+          <RouteSurfaceActiveContext.Provider value>
+            <VaultsPage />
+          </RouteSurfaceActiveContext.Provider>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('SECRET_115')).toBeTruthy();
+    cleanup();
+
+    // 2. Manager with ?edit=SECRET_115 opens edit dialog and keeps SECRET_115 mounted after saving.
+    render(
+      <InstanceAuthorizationContext.Provider value={ownerAuth}>
+        <MemoryRouter initialEntries={['/vaults?sort=name&edit=SECRET_115']}>
+          <RouteSurfaceActiveContext.Provider value>
+            <VaultsPage />
+          </RouteSurfaceActiveContext.Provider>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('edit-secret-dialog')).toBeTruthy();
+    expect(screen.getByText('SECRET_115')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Complete save' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('SECRET_115')).toBeTruthy();
+    cleanup();
+
+    // 3. Creating a secret that sorts past index 60 keeps it visible in the rendered slice.
+    render(
+      <InstanceAuthorizationContext.Provider value={ownerAuth}>
+        <MemoryRouter initialEntries={['/vaults?sort=name']}>
+          <RouteSurfaceActiveContext.Provider value>
+            <VaultsPage />
+          </RouteSurfaceActiveContext.Provider>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('SECRET_115')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: testI18n.t('vaults.add') }));
+    fireEvent.click(screen.getByRole('button', { name: 'Complete create' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(screen.getByText('SECRET_115')).toBeTruthy();
   });
 });

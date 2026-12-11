@@ -31,17 +31,22 @@ export function useIncrementalList(
 ) {
   const [state, setState] = useState<{ key: string; limit: number }>({
     key: resetKey,
-    limit: initialCount,
+    limit: Math.max(initialCount, minVisibleCount),
   });
 
-  // Reset synchronously during render when filter/search/tab changes (React's
-  // "adjusting state when a prop changes" pattern — avoids cascading effects).
-  if (state.key !== resetKey) {
-    setState({ key: resetKey, limit: initialCount });
+  // Reset synchronously when filter/search/tab changes, and fold `minVisibleCount`
+  // into `state.limit` as a sticky high-water mark for the current `resetKey` so
+  // closing a menu or collapsing a row past the initial batch never snaps back
+  // and unmounts it.
+  const targetLimit =
+    state.key !== resetKey
+      ? Math.max(initialCount, minVisibleCount)
+      : Math.max(state.limit, minVisibleCount);
+  if (state.key !== resetKey || targetLimit !== state.limit) {
+    setState({ key: resetKey, limit: targetLimit });
   }
 
-  const activeLimit = state.key === resetKey ? state.limit : initialCount;
-  const visibleCount = Math.min(totalCount, Math.max(activeLimit, minVisibleCount));
+  const visibleCount = Math.min(totalCount, targetLimit);
   const hasMore = visibleCount < totalCount;
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
