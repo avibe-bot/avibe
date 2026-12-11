@@ -190,23 +190,15 @@ when the user finishes setup. The ordinary browser path omits the field.
 The candidate preserves the prior exact pin's Bitcoin support and leaves the
 parent's Protected TOTP gate disabled.
 
-GitHub records Preview and Production environments for the sandbox. No separate
-test RP and matching Desktop entitlement are documented. Preview alone cannot
-exercise native credentials with the production build's associated domains.
-For native acceptance, serve the exact candidate on a dedicated HTTPS test RP
-and pin it in a test-only runtime and native shell signed for that RP. Verify its
-association, manifest and resources and use a disposable macOS credential
-store. Check the system sheet, initial registration, explicit Finish setup with
-PRF, and lock and unlock with that test credential. Keep the test origin and
-entitlements out of the production pin and shell.
-
-After isolated acceptance, merge and stage the reviewed sandbox snapshot.
-Verify the staged manifest and resources against the source-derived pin before
-requesting owner approval to promote. Verify the exact bytes, security headers,
-legacy root and prior immutable paths on the production origin after promotion.
-Then merge and ship the Avibe pin. Keep all published immutable paths available.
-A client rollback ships the previous reviewed pin. Rolling back the host after
-shipping a new pin must preserve that pin's resources for installed clients.
+Merging the reviewed sandbox snapshot stages a deployment with a new immutable
+path. Verify its manifest and resources against the source-derived pin before
+requesting owner approval to promote. After promotion, verify the candidate bytes,
+security headers, legacy root and prior immutable paths on the production origin.
+The signed Desktop acceptance package selects the candidate through its packaged
+pin. Use an isolated test Vault to check the system sheet, registration, Finish
+setup with PRF, and lock and unlock with the test credential before merging and
+shipping the Avibe pin. A client rollback ships the previous reviewed pin. Any
+host rollback must preserve the immutable paths selected by installed clients.
 
 ## Evidence and scope
 
