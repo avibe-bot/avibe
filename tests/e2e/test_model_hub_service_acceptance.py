@@ -50,6 +50,8 @@ _CLAUDE_MODEL = "claude-sonnet-4-6"
 _VIBEY_MODEL = "acceptance-chat"
 _REPLY = "mock response"
 _ENGINE_START_SECONDS = 600
+_UPGRADE_STOP_SECONDS = 120
+_UPGRADE_TREE_EXIT_SECONDS = 15
 _ENGINE_MANIFEST_ENV = "VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH"
 _ENGINE_MANIFEST_URL_ENV = "VIBE_MODEL_HUB_ENGINE_MANIFEST_URL"
 _TURN_SECONDS = 300
@@ -445,6 +447,27 @@ class _Service:
                 print(f"vibe stop left pid {entry['pid']} running; killing it")
                 self._kill(entry["pid"])
 
+    def stop_for_upgrade(self) -> float:
+        """Stop the published service and wait for its whole tree before replacing the wheel."""
+        # Capture identities while the parents still exist, including engine
+        # descendants that don't inherit AVIBE_HOME or the service's cwd.
+        tracked: set[tuple[int, float]] = set()
+        for entry in (*self._started, *self.engines()):
+            if _process_is(entry):
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    proc = psutil.Process(entry['pid'])
+                    tracked.add((proc.pid, float(entry['create_time'])))
+                    for child in proc.children(recursive=True):
+                        with contextlib.suppress(psutil.NoSuchProcess):
+                            tracked.add((child.pid, child.create_time()))
+
+        deadline = time.monotonic() + _UPGRADE_STOP_SECONDS
+        self.vibe('stop', timeout=_UPGRADE_STOP_SECONDS)
+        stopped = time.monotonic()
+        package = Path(sysconfig.get_path('purelib')) / 'vibe'
+        _await_upgrade_exit(tracked, package, self.home, min(deadline, stopped + _UPGRADE_TREE_EXIT_SECONDS))
+        return stopped
+
     def engines(self) -> list[dict[str, Any]]:
         record = self.avibe_home / "runtime" / "model-hub" / "state" / "engine-process.json"
         try:
@@ -481,6 +504,37 @@ def _process_is(entry: dict[str, Any]) -> bool:
         return abs(psutil.Process(entry["pid"]).create_time() - float(entry["create_time"])) < 0.01
     except (psutil.NoSuchProcess, psutil.AccessDenied, KeyError, TypeError, ValueError):
         return False
+
+
+def _await_upgrade_exit(tracked: set[tuple[int, float]], package: Path, home: Path, deadline: float) -> None:
+    # A startup helper can fork between the tree snapshot and stop. Its
+    # surviving cmd/node children still have their cwd in the installed wheel.
+    # Check those and the isolated home (including the engine's runtime cwd),
+    # even if their former parents no longer exist. Never signal any process here.
+    roots = win_observation.path_roots(package, home)
+    watched_cwds = win_observation.PACKAGE_CWDS | {'test-home'}
+    started = time.monotonic()
+    first_survivors = None
+    while True:
+        survivors = []
+        # psutil caches create_time by PID across scans; compare fresh identities.
+        psutil.process_iter.cache_clear()
+        for proc in psutil.process_iter(['create_time', 'name', 'cwd']):
+            info = proc.info
+            cwd = win_observation.cwd_label(info['cwd'], roots)
+            if (proc.pid, info['create_time']) in tracked or cwd in watched_cwds:
+                survivors.append(f"{win_observation.name_label(info['name'])} (pid={proc.pid}, cwd={cwd})")
+        if not survivors:
+            if first_survivors:
+                elapsed = time.monotonic() - started
+                print(f"upgrade-stop: exited after {elapsed:.3f}s: {', '.join(first_survivors)}", flush=True)
+            return
+        if first_survivors is None:
+            first_survivors = survivors
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"vibe stop left processes alive before wheel reinstall: {', '.join(survivors)}")
+        time.sleep(min(0.1, remaining))
 
 
 def _selected_engine_manifest(env: Mapping[str, str], packaged_manifest: Path) -> dict[str, Any]:
@@ -624,6 +678,32 @@ def test_install_census_failure_keeps_only_labels_and_no_extra_install(monkeypat
     assert '"argv": ["node.exe", "npm-cli.js", "<redacted>"]' in output and 'private-' not in output
 
 
+@pytest.mark.parametrize('exits', [True, False])
+def test_upgrade_exit_wait_covers_reparented_package_holder_and_tracked_engine(tmp_path, monkeypatch, exits):
+    from types import SimpleNamespace
+
+    package = tmp_path / 'site-packages' / 'vibe'
+    home = tmp_path / 'home'
+    # The installer has never seen a PID record for the shell. The engine is
+    # tracked before stop and still matters even if its cwd is outside our roots.
+    shell = SimpleNamespace(pid=23, info={'name': 'cmd.exe', 'cwd': str(package), 'create_time': 1.0})
+    engine = SimpleNamespace(pid=24, info={'name': 'cliproxyapi.exe', 'cwd': None, 'create_time': 2.0})
+    reused = SimpleNamespace(pid=24, info={'name': 'node.exe', 'cwd': None, 'create_time': 3.0})
+    scans = iter(([shell, engine], [shell, engine], [reused]))
+    def process_iter(attrs):
+        return next(scans)
+
+    process_iter.cache_clear = lambda: None
+    monkeypatch.setattr(psutil, 'process_iter', process_iter)
+    deadline = time.monotonic() + (2 if exits else 0)
+    if exits:
+        _await_upgrade_exit({(24, 2.0)}, package, home, deadline)
+        assert next(scans, None) is None
+    else:
+        with pytest.raises(AssertionError, match=r'cmd\.exe \(pid=23.*cliproxyapi\.exe \(pid=24'):
+            _await_upgrade_exit({(24, 2.0)}, package, home, deadline)
+
+
 def test_package_cwd_summary_includes_non_python_holders(monkeypatch, capsys, tmp_path):
     from types import SimpleNamespace
 
@@ -765,9 +845,9 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
     package = Path(sysconfig.get_path('purelib')) / 'vibe'
     roots = win_observation.path_roots(package, service.home)
 
-    def install_candidate(*, observe=False):
+    def install_candidate():
         for flags in (('--force-reinstall', '--no-deps'), ()):
-            with win_observation.sample_pip(roots) if observe else contextlib.nullcontext():
+            with win_observation.sample_pip(roots):
                 service.python('-m', 'pip', 'install', *flags, str(wheel))
         assert installed_version() == expected
 
@@ -779,17 +859,14 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
         service.seed_config()
         service.vibe('start', '--no-open-browser')
         service.wait_ready()
-        service.vibe('stop')
-        stopped = time.monotonic()
-        assert not any(_process_is(entry) for entry in service._started)
-        # This workflow captures pytest output even on green; bypass capture only
-        # for our redacted table. Never retry pip or gate it on a clean snapshot.
+        # Bypass capture only for the redacted diagnostics. The exit gate
+        # tests liveness; the handle observations around pip stay best-effort.
         with capsys.disabled():
             win_observation.host_flags(package, protection)
-            _observe_install(stopped, service.home)
+            stopped = service.stop_for_upgrade()
         try:
             with capsys.disabled():
-                install_candidate(observe=True)
+                install_candidate()
         except Exception as error:
             with capsys.disabled():
                 query = threading.Thread(target=win_observation.restart_manager, args=(package,), daemon=True)
@@ -861,11 +938,12 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
         print(service.diagnostics())
         raise
     finally:
+        # The candidate is already installed on success. On failure CI stops
+        # here (-x); a cleanup reinstall would bypass the exit gate or retry pip.
         try:
             service.stop()
         finally:
             service.close()
-            install_candidate()
 
 
 @pytest.mark.e2e_service
