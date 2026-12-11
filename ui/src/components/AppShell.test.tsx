@@ -172,7 +172,13 @@ vi.mock('./AccountMenu', () => ({
 }));
 vi.mock('./LanguageSwitcher', () => ({ LanguageSwitcher: () => <div data-testid="language-switcher" /> }));
 vi.mock('./ThemeToggle', () => ({ ThemeToggle: () => <div data-testid="theme-toggle" /> }));
-vi.mock('./VersionBadge', () => ({ VersionBadge: () => <div data-testid="version-badge" /> }));
+const versionBadgeMockState = vi.hoisted(() => ({ error: null as Error | null }));
+vi.mock('./VersionBadge', () => ({
+  VersionBadge: () => {
+    if (versionBadgeMockState.error) throw versionBadgeMockState.error;
+    return <div data-testid="version-badge" />;
+  },
+}));
 vi.mock('./apps/MobileDockDrawer', () => ({
   MobileDockDrawer: ({ open }: { open: boolean }) => (
     <div data-testid="mobile-dock-drawer" data-open={String(open)} />
@@ -192,8 +198,12 @@ vi.mock('./apps/WindowLayer', () => ({
 vi.mock('./workbench/NewSessionSheet', () => ({
   NewSessionSheet: () => null,
 }));
+const workbenchSidebarMockState = vi.hoisted(() => ({ error: null as Error | null }));
 vi.mock('./workbench/WorkbenchSidebar', () => ({
-  WorkbenchSidebar: () => <div data-testid="workbench-sidebar" />,
+  WorkbenchSidebar: () => {
+    if (workbenchSidebarMockState.error) throw workbenchSidebarMockState.error;
+    return <div data-testid="workbench-sidebar" />;
+  },
 }));
 vi.mock('./workbench/search/SearchPalette', () => ({
   SearchPalette: ({ open }: { open: boolean }) => <div data-testid="search-palette" data-open={String(open)} />,
@@ -1926,6 +1936,78 @@ it('shows recoverable retry UI when WindowLayer fails to load and mounts it on r
   } finally {
     windowLayerMockState.shouldThrow = false;
     localStorage.removeItem('avibe.workbench.windows.v1');
+    consoleError.mockRestore();
+  }
+});
+
+it('isolates a failing optional desktop chrome widget without tearing down AppShell or Outlet', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  viewport.isDesktop = true;
+  versionBadgeMockState.error = new TypeError('Failed to fetch dynamically imported module: VersionBadge.js');
+
+  try {
+    const view = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
+    expect(await screen.findByTestId('workbench-sidebar')).toBeTruthy();
+    expect(screen.queryByTestId('version-badge')).toBeNull();
+    view.unmount();
+
+    versionBadgeMockState.error = null;
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('version-badge')).toBeTruthy();
+  } finally {
+    versionBadgeMockState.error = null;
+    consoleError.mockRestore();
+  }
+});
+
+it.each([
+  ['chunk-load', new TypeError('Failed to fetch dynamically imported module: WorkbenchSidebar.js'), 'errorBoundary.chunkLoadTitle'],
+  ['runtime', new Error('sidebar render boom'), 'errorBoundary.title'],
+] as const)('reports %s errors in the WorkbenchSidebar boundary and recovers on retry', async (_kind, error, expectedTitle) => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  viewport.isDesktop = true;
+  workbenchSidebarMockState.error = error;
+
+  try {
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(expectedTitle);
+
+    workbenchSidebarMockState.error = null;
+    await userEvent.click(screen.getByRole('button', { name: 'errorBoundary.retry' }));
+
+    expect(await screen.findByTestId('workbench-sidebar')).toBeTruthy();
+  } finally {
+    workbenchSidebarMockState.error = null;
     consoleError.mockRestore();
   }
 });

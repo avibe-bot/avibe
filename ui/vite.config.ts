@@ -54,39 +54,37 @@ function getChatClosure(ctx: Rolldown.ChunkingContext): ChatClosure {
   // Any module whose static closure reaches a lazy non-icon third-party library
   // (e.g. unified/remark/micromark, @noble/hashes, lexical, @dnd-kit) stays out of
   // shared app chunks so other consumers of lightweight helpers never pull those
-  // libraries in.
-  const heavyMemo = new Map<string, boolean>()
-  const visiting = new Set<string>()
-  const hasHeavyLazyDep = (id: string): boolean => {
-    const memo = heavyMemo.get(id)
-    if (memo !== undefined) return memo
-    if (visiting.has(id)) return false
-    if (/[\\/]node_modules[\\/]/.test(id)) {
-      const heavy = !initialIds.has(id) && !/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)
-      heavyMemo.set(id, heavy)
-      return heavy
-    }
-    visiting.add(id)
-    const info = ctx.getModuleInfo(id)
-    let heavy = false
-    if (info) {
-      for (const dep of info.importedIds) {
-        if (hasHeavyLazyDep(dep)) {
-          heavy = true
-          break
-        }
-      }
-    }
-    visiting.delete(id)
-    heavyMemo.set(id, heavy)
-    return heavy
-  }
+  // libraries in. Reverse-BFS over the chat + sidebar subgraph handles cycles
+  // exactly without back-edge memoization hazards.
+  const subgraphIds = new Set<string>([...chatIds, ...sidebarIds])
+  const reverseDeps = new Map<string, string[]>()
   const heavyLazyIds = new Set<string>()
-  for (const id of chatIds) {
-    if (hasHeavyLazyDep(id)) heavyLazyIds.add(id)
+  const queue: string[] = []
+  for (const id of subgraphIds) {
+    if (
+      /[\\/]node_modules[\\/]/.test(id)
+      && !initialIds.has(id)
+      && !/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)
+    ) {
+      heavyLazyIds.add(id)
+      queue.push(id)
+    }
+    const info = ctx.getModuleInfo(id)
+    if (!info) continue
+    for (const dep of info.importedIds) {
+      let importers = reverseDeps.get(dep)
+      if (!importers) reverseDeps.set(dep, (importers = []))
+      importers.push(id)
+    }
   }
-  for (const id of sidebarIds) {
-    if (hasHeavyLazyDep(id)) heavyLazyIds.add(id)
+  for (let i = 0; i < queue.length; i += 1) {
+    const importers = reverseDeps.get(queue[i])
+    if (!importers) continue
+    for (const importer of importers) {
+      if (heavyLazyIds.has(importer)) continue
+      heavyLazyIds.add(importer)
+      queue.push(importer)
+    }
   }
 
   const closure = { chatIds, sidebarIds, dynamicEntries, heavyLazyIds }

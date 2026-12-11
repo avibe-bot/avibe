@@ -225,6 +225,30 @@ function BotProfileDialogSlot() {
   );
 }
 
+// Isolates non-critical lazy desktop chrome widgets so a transient chunk failure
+// resets the lazy loader and degrades locally instead of tearing down AppShell.
+function OptionalChromeSlot({
+  onReset,
+  fallback = null,
+  errorFallback = null,
+  children,
+}: {
+  onReset: () => void;
+  fallback?: React.ReactNode;
+  errorFallback?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <ErrorBoundary
+      variant="inline"
+      onError={onReset}
+      fallback={() => errorFallback}
+    >
+      <Suspense fallback={fallback}>{children}</Suspense>
+    </ErrorBoundary>
+  );
+}
+
 // Isolated leaf subscriber for 30s service status polls so updates never re-render
 // the entire AppShell tree.
 const SidebarStatusFooter: React.FC<{
@@ -238,7 +262,11 @@ const SidebarStatusFooter: React.FC<{
   return (
     <SidebarStatusRow
       status={<RunningStatus running={isRunning} />}
-      version={canReadInstance ? <Suspense fallback={null}><LazyVersionBadge openUpward /></Suspense> : null}
+      version={canReadInstance ? (
+        <OptionalChromeSlot onReset={LazyVersionBadge.reset}>
+          <LazyVersionBadge openUpward />
+        </OptionalChromeSlot>
+      ) : null}
       notice={
         startupRefusalNotice ? (
           <SidebarStatusNotice
@@ -817,9 +845,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
               <ErrorBoundary
                 variant="inline"
                 onError={() => LazyWorkbenchSidebar.reset()}
-                fallback={({ reset }) => (
+                fallback={({ error, reset }) => (
                   <div role="alert" className="flex flex-col items-start gap-2 rounded-lg border border-gold/45 bg-popover p-3 text-[12px] text-muted">
-                    <span className="font-medium text-foreground">{t('errorBoundary.chunkLoadTitle')}</span>
+                    <span className="font-medium text-foreground">
+                      {t(isChunkLoadError(error) ? 'errorBoundary.chunkLoadTitle' : 'errorBoundary.title')}
+                    </span>
                     <Button
                       type="button"
                       size="sm"
@@ -893,8 +923,16 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           // One bottom row on every surface (ui/design: chrome/bottom-row).
           // Desktop-only like the sidebar above it: below md the `<aside>` is hidden,
           // so gating the lazy footer row keeps desktop-only status/version code off phones.
+          // Reserve the exact 32px (`h-8`, matching SidebarStatusRow) slot while the
+          // desktop account row suspends so the sidebar footer never shifts vertically.
           const defaultView = !isDesktop ? null : hasDesktopClient() ? (
-            <Suspense fallback={null}><LazyDesktopAccountRow /></Suspense>
+            <OptionalChromeSlot
+              onReset={LazyDesktopAccountRow.reset}
+              fallback={<div className="h-8" aria-hidden />}
+              errorFallback={<div className="h-8" aria-hidden />}
+            >
+              <LazyDesktopAccountRow />
+            </OptionalChromeSlot>
           ) : (
             <SidebarStatusFooter
               canReadInstance={capabilities.can_read_instance}
@@ -909,16 +947,18 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
             edge to drag, and unmounting here is what ends a gesture that was live
             when the viewport crossed the breakpoint. */}
         {isDesktop && desktopDragRegion() === undefined && (
-          <Suspense fallback={null}><LazySidebarResizer /></Suspense>
+          <OptionalChromeSlot onReset={LazySidebarResizer.reset}>
+            <LazySidebarResizer />
+          </OptionalChromeSlot>
         )}
       </aside>
       )}
       {/* One native resize edge owns both neutral and active paint above chrome.
           Keep it mounted while Settings hides the sidebar to retain its width. */}
       {!chromeless && isDesktop && desktopDragRegion() !== undefined && (
-        <Suspense fallback={null}>
+        <OptionalChromeSlot onReset={LazySidebarResizer.reset}>
           <LazySidebarResizer nativeChrome hidden={settingsCoversSidebar} elevated={settingsOpen} />
-        </Suspense>
+        </OptionalChromeSlot>
       )}
 
       {/* Chat and Search are fixed full-screen surfaces with their own header
