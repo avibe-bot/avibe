@@ -644,6 +644,27 @@ def test_callback_deadline_sends_only_the_outcome_when_input_is_unresolved(harne
     )
 
 
+@pytest.mark.parametrize("status", ["failed", "canceled"])
+def test_callback_reports_original_reason_if_delivery_never_reached_a_turn(harness, status):
+    h = harness
+    run = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"})
+    with h.engine.begin() as conn:
+        delivery = deliveries.insert_delivery(
+            conn, delivery_id="queued-run", session_id="sesB", priority="p3", state="queued",
+            dispatch_text=run.prompt, snapshot=deliveries.message_snapshot(
+                scope_id=None, session_id="sesB", platform="avibe", author="harness", source="harness",
+                message_type="harness", text=run.prompt,
+            ),
+        )
+        conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(delivery_id=delivery["id"]))
+    reason = "This run stayed queued too long and was never started."
+    h.requests.sqlite_backend.record_run_message(run.id, text="", error=reason, terminal_status=status)
+    asyncio.run(h.service._drain_callbacks())
+    original = h.requests.get_run(run.id)
+    assert original["callback_status"] == "sent"
+    assert h.requests.get_run(original["callback_run_id"])["message"] == f"Error: {reason}"
+
+
 @pytest.mark.parametrize("binding", ["legacy-no-turn", "missing-turn", "missing-store"])
 def test_callback_without_resolved_turn_preserves_only_unbound_legacy_text(harness, binding, monkeypatch):
     h = harness

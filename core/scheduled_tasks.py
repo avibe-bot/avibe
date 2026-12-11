@@ -148,7 +148,7 @@ from storage.background import (
 from storage.models import agent_sessions, scope_settings, scopes
 from storage.pagination import PageRequest, PageResult, page_sequence
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
-from storage.session_delegations import dispatched_turn_query, has_dispatch_pair, turn_took_person_input
+from storage.session_delegations import has_dispatch_pair, turn_took_person_input
 from vibe import runtime
 from vibe.i18n import t as i18n_t
 
@@ -8660,22 +8660,25 @@ class ScheduledTaskService:
         run_session_id = str(run.get("session_id") or "").strip()
         if callback_session_id == run_session_id:
             return False
-        # Legacy/non-Turn Runs have neither link and keep their existing payload.
-        # If a Turn-bound Run lost attribution, never guess that its text is public.
-        turn_bound = bool(terminal_turn_id or run.get("delivery_id"))
+        delivery_id = str(run.get("delivery_id") or "").strip()
         store = self.request_store.sqlite_backend
         if store is None:
-            return turn_bound
-        from storage.message_deliveries import get_turn, turn_has_unresolved_steer
+            # Without the store, a referenced Delivery cannot be classified as queued or accepted.
+            return bool(terminal_turn_id or delivery_id)
+        from storage.message_deliveries import get_delivery, get_turn, turn_has_unresolved_steer
 
         with store.engine.connect() as conn:
             # Terminal output records its Turn explicitly. Older or resultless
             # Runs can instead be attributed by the Delivery that took them.
             turn = get_turn(conn, terminal_turn_id) if terminal_turn_id else None
             if turn is None or turn["session_id"] != run_session_id:
-                turn = conn.execute(dispatched_turn_query(str(run.get("id") or ""))).mappings().first()
-            if turn is None:
-                return turn_bound
+                delivery = get_delivery(conn, delivery_id) if delivery_id else None
+                delivery_turn_id = delivery.get("turn_id") if delivery else None
+                turn = get_turn(conn, delivery_turn_id) if delivery_turn_id else None
+                if turn is None or turn["session_id"] != run_session_id:
+                    # Admission assigns a Delivery ID before any Turn takes it.
+                    # A queued failure still owes its original reason, not a claim that it replied.
+                    return bool(terminal_turn_id or delivery_turn_id or (delivery and delivery["state"] == "accepted"))
             turn_id = str(turn["id"])
             # Check unresolved steers before reading accepted inputs, so a late
             # acceptance cannot slip between those reads and disclose the result.
