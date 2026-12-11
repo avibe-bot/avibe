@@ -28,7 +28,9 @@ def fake_api(monkeypatch):
             status, body = answer(request)
             if status >= 300:
                 raise urllib.error.HTTPError(request.full_url, status, "fixture", {}, None)
-            return BytesIO(json.dumps(body).encode())
+            response = BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
+            response.status = status
+            return response
 
         monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda _, *a, **kw: open_request(*a, **kw))
         return calls
@@ -134,7 +136,9 @@ def test_rehearsal_missing_accounting_fails_closed_even_for_rc(
     assert notes.main() == 1
     out, err = capsys.readouterr()
     assert not out and "405 of 406 commits" in err and "fallback" not in err
-    assert not (tmp_path / "summary.md").exists() and not (tmp_path / "release.md").exists()
+    assert "outcome=mismatched_shas" in err
+    assert "405 of 406 commits" in (tmp_path / "summary.md").read_text()
+    assert not (tmp_path / "release.md").exists()
 
 
 @pytest.mark.parametrize(("notes_range", "override", "error"), [
@@ -259,6 +263,101 @@ def test_fenced_chunk_and_crlf_final_are_accepted(fake_api, commits):
     assert "\r" not in body
 
 
+@pytest.mark.parametrize("bad_body", [chat(""), chat("{"), chat("[]"), {"choices": []}, b"{"],
+                         ids=["empty", "invalid-json", "invalid-schema", "missing-choice", "invalid-envelope"])
+def test_part_response_retries_once_with_same_request(fake_api, commits, bad_body):
+    good = fake_notes(commits[:33])
+    first = True
+
+    def flaky(request):
+        nonlocal first
+        if first:
+            first = False
+            return 200, bad_body
+        return good(request)
+
+    calls = fake_api(flaky)
+    assert generate(commits[:33]).count("**Full Changelog**:") == 2
+    assert len(calls) == 4
+    assert calls[0].data == calls[1].data != calls[2].data
+
+
+def test_rehearsal_two_bad_answers_expose_only_closed_part_facts(
+    tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys,
+):
+    rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.11..v3.2.12")
+    subject = "SUBJECT_SENTINEL\n::error::不要打印"
+    hostile = "RESPONSE_SENTINEL\n::error::不要打印"
+    commits = [(f"{i:040x}", subject) for i in range(1, 407)]
+    monkeypatch.setattr(notes, "rehearsal_commits", lambda *args: commits)
+    good = fake_notes(commits)
+    attempts = 0
+    malformed = chat(hostile)
+    malformed["usage"] = {"prompt_tokens": 1825, "completion_tokens": 5}
+    bad_schema = chat(json.dumps({"summary": hostile}))
+    bad_schema["choices"][0]["finish_reason"] = hostile
+    bad_schema["usage"] = {"prompt_tokens": hostile, "completion_tokens": True}
+
+    def answer(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return good(request)
+        return 200, malformed if attempts == 2 else bad_schema
+
+    calls = fake_api(answer)
+    assert notes.main() == 1
+    out, err = capsys.readouterr()
+    assert not out
+    assert len(calls) == 3
+    assert calls[1].data == calls[2].data != calls[0].data
+    records = json.loads(calls[1].data)["messages"][-1]["content"].split("\nCommit data:\n", 1)[1]
+    facts = (
+        f"Part 2 (commits=32, bytes={len(records.encode('utf-8'))}): "
+        "attempt_1=[outcome=malformed_json, http_status=200, finish_reason=stop, "
+        f"prompt_tokens=1825, completion_tokens=5, answer_chars={len(hostile)}, json_parsed=false]; "
+        "attempt_2=[outcome=incomplete_completion, http_status=200, finish_reason=other, "
+        f"prompt_tokens=unknown, completion_tokens=unknown, "
+        f"answer_chars={len(bad_schema['choices'][0]['message']['content'])}, json_parsed=true]; "
+        "accounted for 32 of 406 commits"
+    )
+    assert err == f"::error::Release notes rehearsal failed: {facts}\n"
+    assert (tmp_path / "summary.md").read_text() == f"Release notes rehearsal failed: {facts}\n"
+    assert not (tmp_path / "release.md").exists()
+
+
+def test_length_finish_fails_closed_even_with_valid_part_json(fake_api, commits):
+    good = fake_notes(commits[:33])
+
+    def answer(request):
+        status, body = good(request)
+        if len(calls) == 2:
+            body["choices"][0]["finish_reason"] = "length"
+            body["usage"] = {"prompt_tokens": 413, "completion_tokens": 4096}
+        return status, body
+
+    calls = fake_api(answer)
+    with pytest.raises(notes.NotesError, match=(
+        r"outcome=truncated, http_status=200, finish_reason=length, prompt_tokens=413, "
+        r"completion_tokens=4096, answer_chars=\d+, json_parsed=true\]; accounted for 32 of 33 commits"
+    )):
+        generate(commits[:33])
+    assert len(calls) == 2
+
+
+def test_parts_work_with_relays_that_reject_explicit_completion_limits(fake_api, commits):
+    good = fake_notes(commits[:33])
+
+    def answer(request):
+        if "max_completion_tokens" in json.loads(request.data):
+            return 400, {"error": "unsupported parameter"}
+        return good(request)
+
+    calls = fake_api(answer)
+    assert generate(commits[:33]).count("**Full Changelog**:") == 2
+    assert len(calls) == 3
+
+
 def test_nonshrinking_merge_fails_before_another_paid_request():
     class Provider:
         def complete(self, _prompt):
@@ -281,28 +380,54 @@ def test_planning_handles_700_commits_and_refuses_oversized_ranges_before_spendi
 def test_retries_consume_total_attempt_budget(fake_api, monkeypatch, commits):
     monkeypatch.setattr(notes, "MAX_API_ATTEMPTS", 2)
     calls = fake_api(lambda _: (503, {}))
-    with pytest.raises(notes.NotesError, match="request budget exhausted"):
+    with pytest.raises(notes.NotesError, match="request_budget_exhausted"):
         generate(commits[:1])
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("response", [
-    (401, {"error": "fixture-key"}), (200, chat("")), (200, chat("not JSON")),
-    (200, chat(json.dumps({"covered_shas": [], "summary": "\x01" * 2500}))),
+@pytest.mark.parametrize("budget", ["attempts", "deadline"])
+def test_part_response_retry_cannot_exceed_global_budget(fake_api, monkeypatch, commits, budget):
+    clock = [0]
+    if budget == "attempts":
+        # Two minimum calls (part + merge) fit; the 503 consumes the spare attempt.
+        monkeypatch.setattr(notes, "MAX_API_ATTEMPTS", 2)
+    else:
+        monkeypatch.setattr(notes, "monotonic", lambda: clock[0])
+
+    def answer(_):
+        if budget == "attempts" and len(calls) == 1:
+            return 503, {}
+        clock[0] = 2160  # The unchanged soft deadline has just expired.
+        return 200, chat("")
+
+    calls = fake_api(answer)
+    with pytest.raises(notes.NotesError, match=r"outcome=empty_answer.*attempt_2=\[outcome=request_budget_exhausted"):
+        generate(commits[:1])
+    assert len(calls) == (2 if budget == "attempts" else 1)
+
+
+@pytest.mark.parametrize(("response", "facts", "attempts"), [
+    ((401, {"error": "fixture-key"}), "outcome=http_error, http_status=401", 1),
+    ((200, chat("")), "outcome=empty_answer, http_status=200", 2),
+    ((200, chat("not JSON")), "outcome=malformed_json, http_status=200", 2),
+    ((200, chat("fixture-key")), "outcome=unsafe_output, http_status=200", 1),
+    ((200, chat(json.dumps({"covered_shas": [], "summary": "\\\"" * 800}))), "outcome=oversized_summary", 2),
 ])
-def test_bad_provider_answer_is_safe_and_stops_stable(fake_api, commits, response):
+def test_bad_provider_answer_is_safe_and_stops_stable(fake_api, commits, response, facts, attempts):
     calls = fake_api(lambda _: response)
     with pytest.raises(notes.NotesError, match="0 of 406 commits") as error:
         generate(commits)
+    assert facts in str(error.value)
     assert "fixture-key" not in str(error.value)
-    assert len(calls) == 1
+    assert len(calls) == attempts
 
 
 @pytest.mark.parametrize("ids", [["0" * 39 + "1"] * 2, ["0" * 39 + "1", "f" * 40]])
 def test_duplicate_or_foreign_shas_are_not_accepted(fake_api, commits, ids):
-    fake_api(lambda _: (200, chat(json.dumps({"covered_shas": ids, "summary": "Some notes"}))))
-    with pytest.raises(notes.NotesError, match="mismatched commit SHAs; accounted for 1 of 406 commits"):
+    calls = fake_api(lambda _: (200, chat(json.dumps({"covered_shas": ids, "summary": "Some notes"}))))
+    with pytest.raises(notes.NotesError, match="outcome=mismatched_shas.*; accounted for 1 of 406 commits"):
         generate(commits)
+    assert len(calls) == 1
 
 
 def test_manual_limit_cannot_cut_stable_and_visibly_marks_partial_rc(fake_api, commits, capsys):
@@ -323,8 +448,9 @@ def test_invalid_manual_limit_is_never_used(fake_api, commits, limit):
     assert not calls
 
 
-def test_failed_partial_rc_falls_back_to_all_commits(fake_api, commits):
-    fake_api(lambda _: (503, {}))
+@pytest.mark.parametrize("response", [(503, {}), (200, chat("not JSON"))], ids=["transport", "malformed-part"])
+def test_failed_partial_rc_falls_back_to_all_commits(fake_api, commits, response):
+    fake_api(lambda _: response)
     body = generate(commits, tag="gh-v3.2.13rc1", limit="2")
     assert "Partial release notes" not in body
     assert body.count("\n- ") == 406
