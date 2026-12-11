@@ -106,7 +106,7 @@ async def test_real(engine,tmp_path,monkeypatch,case):
         from core.agent_core.ai import openai_responses as response_adapter
         canonical=response_adapter.wire_request
         def capture_request(*a,**kw):
-            v=canonical(*a,**kw); record['turns'][-1]['canonical_input']=json.loads(json.dumps(v['input'])); return v
+            v=canonical(*a,**kw); record['turns'][-1]['canonical_input']=json.loads(json.dumps(v.body['input'])); return v
         monkeypatch.setattr(response_adapter,'wire_request',capture_request)
         g=ModelHubTurnGateway(svc); router=ModelHubRuntimeRouter(service=svc,turn_gateway=g); hub=SimpleNamespace(controller=SimpleNamespace(model_hub_runtime=router)); client=OpenAIResponsesAdapter(gateway=True); history=()
         for i in range(1 if case=='oauth' else 2):
