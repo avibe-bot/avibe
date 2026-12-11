@@ -3,7 +3,7 @@
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
@@ -12,11 +12,14 @@ from core.handlers.model_hub.provenance import (
     BoundedProvenanceStore, TurnCorrelationRegistry, TurnOutcomeProjectionInput, TurnSupplyBlocker, TurnSupplyFacts,
 )
 from core.internal_server import create_app
+from core.message_dispatcher import ConsolidatedMessageDispatcher
+from core.message_output import MessageOutput
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import SessionTurnManager
 from storage import message_deliveries as deliveries
 from storage.models import agent_sessions, session_turns
+from tests import test_message_dispatcher_result_fallback as dispatcher_fixtures
 from tests.test_model_hub_l3 import NOW, _service, _source
 from tests.test_scheduled_tasks import _avibe_controller_double, _make_avibe_session
 from tests.test_session_delivery_fsm import _context
@@ -60,6 +63,11 @@ async def test_model_outage_does_not_turn_notices_into_work_or_lose_an_input(mon
     controller = _avibe_controller_double(gate=None, handle_scheduled_message=None)
     controller.model_hub_service = line.hub
     correlation = TurnCorrelationRegistry(BoundedProvenanceStore(tmp_path / "hub-provenance.json"))
+    emitter_controller = dispatcher_fixtures.MessageDispatcherResultFallbackTests()._terminal_lifecycle_controller()
+    emitter_controller.model_hub_turn_gateway = SimpleNamespace(correlation=correlation)
+    dispatcher = ConsolidatedMessageDispatcher(emitter_controller)
+    dispatcher._collapse_status_bubble = AsyncMock()
+    dispatcher._clear_consolidated_state = AsyncMock()
     controller._get_session_key = lambda ctx: f"avibe::{ctx.channel_id}"
     controller._session_id_from_context = lambda ctx: ctx.platform_specific.get("agent_session_id")
     controller.set_agent_status = lambda *_args: None
@@ -96,8 +104,8 @@ async def test_model_outage_does_not_turn_notices_into_work_or_lose_an_input(mon
         for projection in list(gate.in_flight.values()):
             await projection.task
 
-    def finish_new_turns():
-        for _, turn_id, _ in started[:]:
+    async def finish_new_turns():
+        for sid, turn_id, _ in started[:]:
             with sqlite.engine.connect() as conn:
                 turn = deliveries.get_turn(conn, turn_id)
                 if turn["state"] == "terminal":
@@ -105,7 +113,7 @@ async def test_model_outage_does_not_turn_notices_into_work_or_lose_an_input(mon
                 assert turn["state"] == "active", turn
                 run_ids = deliveries.accepted_agent_run_ids_for_turn(conn, turn_id)
             error = None if line.recovered else "Automatic recovery has ended. Try again or choose another model."
-            provenance = {"turn_id": turn_id}
+            metadata = {}
             if error:
                 token = correlation.credentials("codex", turn_id, turn_id)
                 assert correlation.begin_gateway_request(
@@ -117,16 +125,24 @@ async def test_model_outage_does_not_turn_notices_into_work_or_lose_an_input(mon
                         blockers=(TurnSupplyBlocker("Fixture", "cooldown", line.source.id),),
                     ),
                 ))
-                provenance["error_kind"] = "rate_limit"
-                unprocessed = getattr(correlation, "unprocessed_route_failure", lambda *_args, **_kwargs: False)
-                if unprocessed(turn_id, backend="codex"):
-                    provenance["unprocessed_model_route_failure"] = True
-            sqlite.record_turn_run_outputs(run_ids, output_id=turn_id, text="", provenance=provenance,
-                                           terminal_status="failed" if error else "succeeded", error=error)
+                metadata["error_kind"] = "rate_limit"
+            context = _context(sid)
+            context.platform = "slack"  # The fake renderer has no real platform I/O.
+            context.platform_specific.update({
+                "turn_token": turn_id, "agent_runtime_turn_key": f"runtime-{sid}",
+                "agent_runtime_turn_token": f"runtime-{turn_id}", "accepted_agent_run_ids": run_ids,
+            })
+            with patch("core.message_dispatcher.SQLiteBackgroundTaskStore", return_value=sqlite):
+                await dispatcher.emit_agent_message(
+                    context, "result", "", is_error=error is not None, terminal_error=error,
+                    output=MessageOutput(completes_turn=True, metadata=metadata),
+                )
+            # Step the post-delivery boundary explicitly to count deterministic queue drains.
+            evidence = emitter_controller.session_turns.on_terminal_result.call_args.kwargs["terminal_evidence"]
             gate._terminalize_durable_turn(
                 turn_id, "failed" if error else "completed", settled_by="terminal_result",
                 evidence_kind="terminal_result", resume_successors=False,
-                evidence={"output_provenance": provenance, "settles_run": True},
+                evidence=evidence,
             )
 
     first = requests.enqueue_agent_run(session_id=recipient, message="original event", callback_session_id=sender)
@@ -140,7 +156,7 @@ async def test_model_outage_does_not_turn_notices_into_work_or_lose_an_input(mon
                                             callback_session_id=sender)
         assert requests.claim(failed.id)
         sqlite.record_run_output(failed.id, output_id="failed", text="", terminal_status="failed", error="failed")
-    finish_new_turns()
+    await finish_new_turns()
     for _ in range(6):
         await service._drain_callbacks()
         await dispatch_pending()
@@ -148,8 +164,7 @@ async def test_model_outage_does_not_turn_notices_into_work_or_lose_an_input(mon
             await gate.drain_delivery_queue(sid)
         for projection in list(gate.in_flight.values()):
             await projection.task
-        finish_new_turns()
-
+        await finish_new_turns()
     def metrics():
         with sqlite.engine.connect() as conn:
             count = len(conn.execute(select(session_turns.c.id).where(session_turns.c.terminal_outcome == "failed")).all())
@@ -170,11 +185,11 @@ async def test_model_outage_does_not_turn_notices_into_work_or_lose_an_input(mon
     line.recover()
     requests.enqueue_agent_run(session_id=recipient, message="fresh event")
     await dispatch_pending()
-    finish_new_turns()
+    await finish_new_turns()
     await gate.drain_delivery_queue(recipient)
     for projection in list(gate.in_flight.values()):
         await projection.task
-    finish_new_turns()
+    await finish_new_turns()
     assert requests.get_run(first.id)["status"] == requests.get_run(collateral.id)["status"] == "succeeded"
     delivered = [text for sid, _, text in started[1:] if sid == recipient]
     assert delivered == ["fresh event", "original event\n\n---\n\nsteered event"]

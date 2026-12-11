@@ -6545,22 +6545,22 @@ class ScheduledTaskService:
     def _fallback_request_partition_key(self, row: dict[str, Any]) -> str:
         return self._request_partition_key(TaskExecutionRequest.from_dict(row))
 
-    async def _failure_notice_waits_for_model(self, pending: TaskExecutionRequest) -> bool:
-        if not pending.session_id or not is_failure_notice_run(pending.source_kind, pending.source_actor):
+    async def _failure_notice_waits_for_model(self, session_id: str | None, run_id: str) -> bool:
+        if not session_id:
             return False
         hub = getattr(self.controller, "model_hub_service", None)
         waits_for_recovery = getattr(hub, "route_waits_for_recovery", None)
         if not callable(waits_for_recovery):
             return False
         try:
-            target = await self._run_runtime_sync(resolve_session_id_target, pending.session_id)
+            target = await self._run_runtime_sync(resolve_session_id_target, session_id)
             return await waits_for_recovery(target.agent_backend, target.model) is True
         except UnresolvableSessionTarget:
             return False  # Let ordinary dispatch handle a missing/archived Session.
         except Exception:
             # A readiness read is not authority to block the whole queue. An
             # unreadable route keeps the existing notice delivery behavior.
-            logger.warning("Could not check model recovery for failure notice Run=%s", pending.id, exc_info=True)
+            logger.warning("Could not check model recovery for failure notice Run=%s", run_id, exc_info=True)
             return False
 
     async def _process_pending_request(
@@ -6607,7 +6607,9 @@ class ScheduledTaskService:
                     reason=SKIP_REASON_SESSION_BUSY,
                 )
                 return False
-            if await self._failure_notice_waits_for_model(pending):
+            if is_failure_notice_run(pending.source_kind, pending.source_actor) and (
+                await self._failure_notice_waits_for_model(pending.session_id, pending.id)
+            ):
                 # Leave the durable notice queued. This isn't transport failure
                 # (which would age it out), nor a Run that can itself fail.
                 return True
@@ -6710,7 +6712,9 @@ class ScheduledTaskService:
                 # keeps waiting and must not look sweepable while it does.
                 self.request_store.record_skip_reason(pending.id, reason=SKIP_REASON_SESSION_BUSY)
                 continue
-            if await self._failure_notice_waits_for_model(pending):
+            if is_failure_notice_run(pending.source_kind, pending.source_actor) and (
+                await self._failure_notice_waits_for_model(pending.session_id, pending.id)
+            ):
                 continue
             request = self._claim_pending_request(pending)
             if request is None:
@@ -6851,7 +6855,9 @@ class ScheduledTaskService:
         # service-lock handoff can leave this coroutine writing behind the new owner's
         # completed delivery. The expectation makes the loser a no-op instead.
         expect = notice_write_expectation(notice)
-        if is_failure_notice_run(run.get("source_kind"), run.get("source_actor")):
+        if is_failure_notice_run(run.get("source_kind"), run.get("source_actor")) and (
+            await self._failure_notice_waits_for_model(run.get("session_id"), run_id)
+        ):
             await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
                                          state=NOTICE_SKIPPED, skip_reason="internal_failure_notice")
             return
@@ -8598,7 +8604,7 @@ class ScheduledTaskService:
 
     def _enqueue_callback_run(self, run: dict[str, Any]) -> Optional[TaskExecutionRequest]:
         callback_session_id = str(run.get("callback_session_id") or "").strip()
-        if not callback_session_id or is_failure_notice_run(run.get("source_kind"), run.get("source_actor")):
+        if not callback_session_id:
             return None
         run_id = str(run.get("id") or "")
         status = _normalize_requested_run_status(run.get("status")) or str(

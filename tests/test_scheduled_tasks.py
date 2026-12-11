@@ -8546,14 +8546,44 @@ def test_claude_terminal_output_records_assistant_text_not_tool_description(
     assert [run["message"] for run in callback_runs] == [assistant_text]
 
 
+@pytest.mark.parametrize("outage", [False, True])
+def test_owed_failure_of_a_notice_is_skipped_only_on_its_outage_route(tmp_path, monkeypatch, outage):
+    session_id = _make_avibe_session(monkeypatch, tmp_path)
+    requests = TaskExecutionStore()
+    sqlite = requests.sqlite_backend
+    request = requests.enqueue_agent_run(session_id=session_id, message="notice",
+                                        source_kind="callback", source_actor="failed-run:notice:failed")
+    assert requests.claim(request.id)
+    sqlite.record_run_output(request.id, output_id="failure", text="", terminal_status="failed", error="boom")
+    assert sqlite.owed_failure_notice(request.id)["state"] == "pending"
+    service = _callback_service(tmp_path=tmp_path, request_store=requests)
+    service.controller.model_hub_service = SimpleNamespace(route_waits_for_recovery=AsyncMock(return_value=outage))
+
+    async def emit(_run, _notice, evidence):
+        evidence.delivered_id = "owner-notice"
+        evidence.send_returned = True
+        return True
+
+    service._emit_failure_notice = AsyncMock(side_effect=emit)
+    asyncio.run(service._deliver_one_failure_notice(sqlite, requests.get_run(request.id)))
+    notice = sqlite.owed_failure_notice(request.id)
+    assert notice["state"] == ("skipped" if outage else "sent")
+    if outage:
+        assert notice["skip_reason"] == "internal_failure_notice"
+    assert service._emit_failure_notice.await_count == (0 if outage else 1)
+    service.controller.model_hub_service.route_waits_for_recovery.assert_awaited_once()
+
+
 @pytest.mark.parametrize("door", ["drain", "runtime_work"])
 def test_failed_route_lookup_does_not_block_other_requests(monkeypatch, tmp_path, door):
+    from core.handlers.model_hub.service import ModelHubError
+
     session_id = _make_avibe_session(monkeypatch, tmp_path)
     unrelated_id = _make_avibe_session(monkeypatch, tmp_path, scope_native_id="other-scope")
     requests = TaskExecutionStore()
     controller = _avibe_controller_double(gate=None, handle_scheduled_message=None)
     controller.model_hub_service = SimpleNamespace(
-        route_waits_for_recovery=AsyncMock(side_effect=OSError("fixture read failed")),
+        route_waits_for_recovery=AsyncMock(side_effect=ModelHubError("mode_switch_blocked")),
     )
     service = ScheduledTaskService(controller, ScheduledTaskStore(tmp_path / "tasks.json"), requests)
     spawn = Mock()
