@@ -8601,6 +8601,92 @@ def test_owed_failure_of_a_notice_is_skipped_only_on_its_outage_route(tmp_path, 
     service.controller.model_hub_service.route_waits_for_recovery.assert_awaited_once()
 
 
+@pytest.mark.anyio
+async def test_outage_notice_does_not_rewind_over_fresh_work_in_its_session(monkeypatch, tmp_path):
+    session_id = _make_avibe_session(monkeypatch, tmp_path)
+    requests = TaskExecutionStore()
+    controller = _avibe_controller_double(gate=None, handle_scheduled_message=None)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(scheduled_tasks, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, monotonic=lambda: clock.now)
+    controller.runtime_work_supervisor = supervisor
+    service = ScheduledTaskService(controller, ScheduledTaskStore(tmp_path / "tasks.json"), requests)
+    notice = requests.enqueue_agent_run(session_id=session_id, message="internal notice",
+                                        source_kind="callback", source_actor="failed-run:notice:failed")
+    fresh = requests.enqueue_agent_run(session_id=session_id, message="fresh input")
+    assert service._request_partition_key(notice) == service._request_partition_key(fresh)
+    assert [request.id for request in requests.list_pending()] == [notice.id, fresh.id]
+
+    ready = False
+    checks = []
+    wakes = []
+    dispatched = []
+    fresh_dispatched = asyncio.Event()
+    notice_dispatched = asyncio.Event()
+
+    async def waits(_session_id, _run_id):
+        checks.append(clock.now)
+        return not ready
+
+    def spawn(request, _key):
+        dispatched.append(request.id)
+        (fresh_dispatched if request.id == fresh.id else notice_dispatched).set()
+
+    monkeypatch.setattr(service, "_failure_notice_waits_for_model", waits)
+    monkeypatch.setattr(service, "_spawn_execution", spawn)
+    monkeypatch.setattr(supervisor, "notify_after", lambda token, delay: wakes.append((token, clock.now + delay)))
+    handler = scheduled_tasks._ScheduledRuntimeWorkHandler(service, RuntimeWorkLane.REQUESTS)
+    token = supervisor.register(RuntimeWorkLane.REQUESTS, handler)
+    service._runtime_work_tokens[RuntimeWorkLane.REQUESTS] = token
+    service._running = True
+    try:
+        await supervisor.activate()
+        await asyncio.wait_for(fresh_dispatched.wait(), timeout=1)
+        assert dispatched == [fresh.id]
+        assert requests.get_run(notice.id)["status"] == "queued"
+        assert checks == [100.0]
+        assert len(wakes) in (1, 2)
+        assert {wake_token for wake_token, _ in wakes} == {token}
+        deadline = min(deadline for _, deadline in wakes)
+        assert deadline > clock.now
+        clock.now = deadline
+        ready = True
+        supervisor._fire_delayed_wake(token)
+        await asyncio.wait_for(notice_dispatched.wait(), timeout=1)
+        assert checks == [100.0, deadline]
+        assert dispatched == [fresh.id, notice.id]
+    finally:
+        await supervisor.stop()
+
+
+@pytest.mark.parametrize("agent_reference", ["name", "id"])
+@pytest.mark.parametrize("session_selection", ["inherited", "explicit_null", "explicit_model"])
+def test_failure_notice_route_resolves_effective_session_model(monkeypatch, tmp_path, agent_reference, session_selection):
+    from core.vibe_agents import VibeAgentStore
+    from storage.session_reclaim import SESSION_SETTINGS_OVERRIDE_KEY
+    from tests.test_model_hub_l3 import NOW, _service, _source
+
+    metadata = {SESSION_SETTINGS_OVERRIDE_KEY: ["model"]} if session_selection != "inherited" else {}
+    session_id = _make_avibe_session(monkeypatch, tmp_path, agent_backend="codex", metadata=metadata)
+    requests = TaskExecutionStore()
+    agents = VibeAgentStore()
+    agent = agents.create(name="worker", backend="codex", model="shared-model", source="builtin")
+    with requests.sqlite_backend.engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == session_id).values(
+            agent_id=agent.id if agent_reference == "id" else None,
+            agent_name="stale-name" if agent_reference == "id" else agent.name,
+            model="another-model" if session_selection == "explicit_model" else None,
+        ))
+    controller = _avibe_controller_double(gate=None, handle_scheduled_message=None)
+    controller.vibe_agent_store = agents
+    controller.model_hub_service = _service(tmp_path, sources=[
+        _source("src_primary01", "Primary", status="cooldown", retry_at=(NOW + timedelta(minutes=5)).isoformat()),
+    ])
+    service = ScheduledTaskService(controller, ScheduledTaskStore(tmp_path / "tasks.json"), requests)
+    assert asyncio.run(service._failure_notice_waits_for_model(session_id, "notice")) is (session_selection == "inherited")
+    assert not controller.model_hub_service.adapter.invocations
+
+
 @pytest.mark.parametrize("door", ["drain", "runtime_work"])
 def test_failed_route_lookup_does_not_block_other_requests(monkeypatch, tmp_path, door):
     from core.handlers.model_hub.service import ModelHubError

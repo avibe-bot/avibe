@@ -36,6 +36,7 @@ from config.v2_config import (
     DEFAULT_HARNESS_RUN_SWEEP_INTERVAL_SECONDS,
 )
 from config.v2_settings import split_thread_native_id
+from core.agent_session_context import session_model_settings
 from core.message_context import (
     build_thread_session_anchor,
     resolve_context_platform,
@@ -608,6 +609,8 @@ class _PendingClaimedTerminal:
 
 #: Allow late native acceptance to settle without holding a terminal callback forever.
 _CALLBACK_INPUT_WAIT = timedelta(minutes=1)
+# Readiness is advisory; recheck held notices without occupying the Session's scan partition.
+_FAILURE_NOTICE_RECHECK_SECONDS = 5.0
 
 
 class _CallbackTurnInputsPending(RuntimeError):
@@ -4189,19 +4192,22 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
             if len(parts) == 3:
                 after = (parts[1], parts[2])
         pending = self.service.request_store.list_pending(limit=remaining, after=after)
-        items.extend(
-            [
-                RuntimeWorkItem(
-                    self.service._request_partition_key(request),
-                    ("queued", request),
-                    cursor_key=(
-                        fallback_continuation
-                        or f"1\x1f{request.created_at}\x1f{request.id}"
-                    ),
-                )
-                for request in pending
-            ]
-        )
+        recheck_at = self.service._failure_notice_rechecks
+        now = time.monotonic()
+        next_recheck = None
+        for request in pending:
+            deadline = recheck_at.get(request.id)
+            held = deadline is not None and deadline > now
+            if deadline is not None and held:
+                next_recheck = deadline if next_recheck is None else min(next_recheck, deadline)
+            items.append(RuntimeWorkItem(
+                self.service._request_partition_key(request) if not held else "",
+                ("queued", request),
+                cursor_key=fallback_continuation or f"1\x1f{request.created_at}\x1f{request.id}",
+                cursor_only=held,
+            ))
+        if next_recheck is not None:
+            self.service._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, next_recheck - now)
         return items, fallback_has_more or len(pending) >= remaining
 
     def _scan_run_callbacks(
@@ -4446,6 +4452,8 @@ class ScheduledTaskService:
         # single slow/hung turn can't stall delivery of every other request.
         self._inflight_executions: Dict[str, "asyncio.Task[Any]"] = {}
         self._request_capacity_reservations: set[str] = set()
+        # The loop replaces this snapshot; the off-thread request scanner only reads it.
+        self._failure_notice_rechecks: dict[str, float] = {}
         # Immutable loop-published view consumed by the off-thread recovery scan.
         # The handler rechecks it on the loop before the recovery CAS.
         self._live_claimed_run_ids: frozenset[str] = frozenset()
@@ -5906,6 +5914,7 @@ class ScheduledTaskService:
                 self._request_recovery_unregistration_task = None
         self._inflight_executions.clear()
         self._request_capacity_reservations.clear()
+        self._failure_notice_rechecks = {}
         self._settling_claim_ids.clear()
         self._live_claimed_run_ids = frozenset()
         self._inflight_requests.clear()
@@ -6552,6 +6561,33 @@ class ScheduledTaskService:
     def _fallback_request_partition_key(self, row: dict[str, Any]) -> str:
         return self._request_partition_key(TaskExecutionRequest.from_dict(row))
 
+    def _failure_notice_route(self, session_id: str) -> tuple[str, str | None]:
+        target = resolve_session_id_target(session_id)
+        selection = {"model": target.model, "metadata": target.metadata}
+        model, _, explicit = session_model_settings(selection)
+        if model or "model" in explicit:
+            return target.agent_backend, model
+        # Match the dispatcher's durable Agent reference order and keep an
+        # explicit null distinct from a Session inheriting its Agent's model.
+        agents = getattr(self.controller, "vibe_agent_store", None)
+        if agents is None:
+            return target.agent_backend, None
+        if target.agent_id:
+            agent = agents.require_reference_by_id(target.agent_id)
+        elif target.agent_name:
+            agent = agents.require_reference(target.agent_name)
+        else:
+            return target.agent_backend, None
+        model, _, _ = session_model_settings(selection, fallback_model=agent.model)
+        return agent.backend, model
+
+    def _defer_failure_notice(self, run_id: str) -> None:
+        now = time.monotonic()
+        self._failure_notice_rechecks = {
+            key: deadline for key, deadline in self._failure_notice_rechecks.items() if deadline > now
+        } | {run_id: now + _FAILURE_NOTICE_RECHECK_SECONDS}
+        self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _FAILURE_NOTICE_RECHECK_SECONDS)
+
     async def _failure_notice_waits_for_model(self, session_id: str | None, run_id: str) -> bool:
         if not session_id:
             return False
@@ -6560,8 +6596,8 @@ class ScheduledTaskService:
         if not callable(waits_for_recovery):
             return False
         try:
-            target = await self._run_runtime_sync(resolve_session_id_target, session_id)
-            return await waits_for_recovery(target.agent_backend, target.model) is True
+            backend, model = await self._run_runtime_sync(self._failure_notice_route, session_id)
+            return await waits_for_recovery(backend, model) is True
         except UnresolvableSessionTarget:
             return False  # Let ordinary dispatch handle a missing/archived Session.
         except Exception:
@@ -6588,6 +6624,13 @@ class ScheduledTaskService:
         registration = self._runtime_work_tokens.get(RuntimeWorkLane.REQUESTS)
         self._request_capacity_reservations.add(pending.id)
         try:
+            if is_failure_notice_run(pending.source_kind, pending.source_actor) and (
+                await self._failure_notice_waits_for_model(pending.session_id, pending.id)
+            ):
+                # Keep the durable Run queued. The next scan advances past it
+                # without making later requests take this Session's backoff.
+                self._defer_failure_notice(pending.id)
+                return True
             if not self._transport_ready_for_request(pending):
                 await self._run_runtime_sync(
                     self.request_store.record_skip_reason,
@@ -6614,12 +6657,6 @@ class ScheduledTaskService:
                     reason=SKIP_REASON_SESSION_BUSY,
                 )
                 return False
-            if is_failure_notice_run(pending.source_kind, pending.source_actor) and (
-                await self._failure_notice_waits_for_model(pending.session_id, pending.id)
-            ):
-                # Leave the durable notice queued. This isn't transport failure
-                # (which would age it out), nor a Run that can itself fail.
-                return True
             claimable, identity = self._claim_activation(pending)
             if not claimable:
                 return True
