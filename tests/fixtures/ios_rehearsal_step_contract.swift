@@ -1965,7 +1965,7 @@ struct RehearsalStepContractFixture {
             ), 1),
         ]
 
-        for sample in diagSamples {
+        for (idx, sample) in diagSamples.enumerated() {
             let emptyBy: RehearsalComposerEmptyBy
             if sample.diag.source == .wait {
                 emptyBy = .unknown
@@ -1976,6 +1976,7 @@ struct RehearsalStepContractFixture {
             } else {
                 emptyBy = .unknown
             }
+            let sendBy: RehearsalSendBy = (idx == diagSamples.count - 1 || idx % 2 == 1) ? .coordinate : .hittable
             print(RehearsalRecordFormatter.formatRecord(
                 step: .sendMessage,
                 result: .failed,
@@ -1983,28 +1984,34 @@ struct RehearsalStepContractFixture {
                 detail: .noBubble,
                 sendMessageDiagnostic: sample.diag,
                 sendComposerEmptyBy: emptyBy,
+                sendBy: sendBy,
                 issuesBefore: sample.issuesBefore
             ))
         }
 
         // 6. Passed `send_message` across all 4 positive `composer_empty_by` reasons (incl. `whitespace`)
-        //    + presence guard proving non-`no_bubble` outcomes emit NO send/composer diagnostic group
-        //    and non-pass/non-no_bubble outcomes force `composer_empty_by=unknown`.
+        //    and both `send_by` modes (`hittable`, `coordinate`)
+        //    + presence guard proving non-`no_bubble` outcomes emit NO send/composer diagnostic group,
+        //    `not_hittable` forces `send_by=hittable`, `skipped` omits `send_by`, and non-pass/non-no_bubble
+        //    outcomes force `composer_empty_by=unknown`.
         for reason in [
             RehearsalComposerEmptyBy.nilValue,
             .empty,
             .placeholder,
             .whitespace,
         ] {
-            print(RehearsalRecordFormatter.formatRecord(
-                step: .sendMessage,
-                result: .passed,
-                ms: 42,
-                detail: .ok,
-                sendMessageDiagnostic: defaultSendMessageDiag,
-                sendComposerEmptyBy: reason,
-                issuesBefore: reason == .whitespace ? 1 : nil
-            ))
+            for mode in RehearsalSendBy.allCases {
+                print(RehearsalRecordFormatter.formatRecord(
+                    step: .sendMessage,
+                    result: .passed,
+                    ms: 42,
+                    detail: .ok,
+                    sendMessageDiagnostic: defaultSendMessageDiag,
+                    sendComposerEmptyBy: reason,
+                    sendBy: mode,
+                    issuesBefore: reason == .whitespace ? 1 : nil
+                ))
+            }
         }
         let guardStepIssue = RehearsalStepIssueDiagnostic(
             issueType: .system,
@@ -2027,6 +2034,7 @@ struct RehearsalStepContractFixture {
                 sendMessageDiagnostic: defaultSendMessageDiag,
                 sendNotHittableDiagnostic: defaultSendNotHittableDiag,
                 sendComposerEmptyBy: .whitespace,
+                sendBy: .coordinate,
                 stepIssue: (result == .failed && detail == .testIssue) ? guardStepIssue : nil,
                 issuesBefore: nil
             ))
