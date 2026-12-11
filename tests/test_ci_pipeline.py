@@ -2538,7 +2538,10 @@ def test_desktop_main_flow_smoke_seed_timeout_and_elapsed_logging(tmp_path, monk
 
         def _fake_run(argv, **kwargs):
             recorded["timeout"] = kwargs["timeout"]
-            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            compile(argv[2], "<seed>", "exec")
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="", stderr="dsmoke seed stage: project created wall_s=5.123 cpu_s=4.567\n",
+            )
 
         monkeypatch.setattr(runner.subprocess, "run", _fake_run)
         rt._seed_config_and_state()
@@ -2547,18 +2550,26 @@ def test_desktop_main_flow_smoke_seed_timeout_and_elapsed_logging(tmp_path, monk
         out = capsys.readouterr().out
         assert f"dsmoke seed: 37.25s (rc=0, limit={runner.SEED_STATE_TIMEOUT_SECONDS:.0f}s)" in out
 
+        assert "dsmoke seed stage: project created wall_s=5.123 cpu_s=4.567" in out
+
         # Timeout still prints elapsed seconds and re-raises TimeoutExpired.
         ticks_timeout = iter([200.0, 320.5])
         monkeypatch.setattr(runner.time, "monotonic", lambda: next(ticks_timeout))
 
         def _timeout_run(argv, **kwargs):
-            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            raise subprocess.TimeoutExpired(
+                argv, kwargs["timeout"],
+                output=b"output prefix" + b"x" * 20000 + b"stdout end",
+                stderr="stderr prefix" + "x" * 20000 + "Thread 0x0001: migration frame",
+            )
 
         monkeypatch.setattr(runner.subprocess, "run", _timeout_run)
         with pytest.raises(subprocess.TimeoutExpired):
             rt._seed_config_and_state()
         assert rt.seed_elapsed_seconds == pytest.approx(120.5)
         out_timeout = capsys.readouterr().out
+        assert "stdout end" in out_timeout and "Thread 0x0001: migration frame" in out_timeout
+        assert "output prefix" not in out_timeout and "stderr prefix" not in out_timeout
         assert (
             f"dsmoke seed: timed out after 120.50s (limit={runner.SEED_STATE_TIMEOUT_SECONDS:.0f}s)"
             in out_timeout
