@@ -4527,7 +4527,6 @@ class ScheduledTaskService:
         self._request_capacity_reservations: set[str] = set()
         # The loop replaces this snapshot; the off-thread request scanner only reads it.
         self._failure_notice_rechecks: dict[str, float] = {}
-        self._outage_summary_retry_at = 0.0
         # Immutable loop-published view consumed by the off-thread recovery scan.
         # The handler rechecks it on the loop before the recovery CAS.
         self._live_claimed_run_ids: frozenset[str] = frozenset()
@@ -6682,7 +6681,7 @@ class ScheduledTaskService:
             return False
 
     async def _drain_outage_action_summaries(self) -> None:
-        if time.monotonic() < self._outage_summary_retry_at:
+        if time.monotonic() < getattr(self, "_outage_summary_retry_at", 0.0):
             return
         manager = getattr(self.controller, "session_turns", None)
         flush = getattr(manager, "flush_outage_action_summaries", None)
