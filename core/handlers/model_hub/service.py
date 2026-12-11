@@ -1812,6 +1812,7 @@ class ModelHubService:
         # Process-local schedule state: an unchanged listing persists nothing,
         # and a restart rediscovers stale Sources one tick after startup.
         self._background_discovery_checked: dict[str, datetime] = {}
+        self.on_verified_route_inference: Callable[[str, str, datetime], Awaitable[None]] | None = None
         self._background_discovery_retries: dict[str, _DiscoveryRetry] = {}
         self._background_discovery_caught_up = False
         self._background_discovery_inflight: set[str] = set()
@@ -9796,29 +9797,45 @@ class ModelHubService:
             for record in sorted(refused, key=lambda item: (item.observed_at, item.feature.name))
         ]
 
-    async def route_waits_for_recovery(self, backend: str, model_id: str | None) -> bool:
-        """Whether a managed route has outage evidence and no unblocked hop.
-
-        Half-open eligibility is a chance for a real request to prove recovery,
-        not permission for an internal failure notice to create that request.
-        """
+    async def _managed_recovery_route(self, backend: str, model_id: str | None) -> ModelHubTurnResolution | None:
         if backend not in MODEL_HUB_BACKENDS or not model_id:
-            return False
+            return None
         config = await asyncio.to_thread(self.store.load)
         agent = self._agent(config, backend)
         if agent.mode == "direct":
-            return False
+            return None
         requested_model = self._menu_model_for_selection(agent, model_id.strip())
         resolved_backend = cast(BackendName, backend)
         unavailable_source_ids = await asyncio.to_thread(self._unavailable_native_sources, config, resolved_backend)
-        route = resolve_model_hub_turn(
+        return resolve_model_hub_turn(
             config, resolved_backend, requested_model, now=self.now(), unavailable_source_ids=unavailable_source_ids,
             live_recovery=self.recovery_annotations(config),
         )
-        return (
+
+    async def held_notice_route(self, backend: str, model_id: str | None) -> tuple[str, str] | None:
+        """Return the exact managed route only when notices must wait for recovery."""
+        route = await self._managed_recovery_route(backend, model_id)
+        if route is not None and (
             any(hop.temporary_blocker or hop.recovery == "eligible" for hop in route.inspected_hops)
             and not any(hop.runnable and hop.recovery is None for hop in route.inspected_hops)
-        )
+        ):
+            return route.backend, route.requested_model
+        return None
+
+    async def route_waits_for_recovery(self, backend: str, model_id: str | None) -> bool:
+        """Half-open eligibility is not permission to send an ordinary failure notice."""
+        return await self.held_notice_route(backend, model_id) is not None
+
+    async def held_trial_matches_route(
+        self, backend: str, model_id: str | None, *, route: tuple[str, str],
+    ) -> bool:
+        resolved = await self._managed_recovery_route(backend, model_id)
+        return resolved is not None and (resolved.backend, resolved.requested_model) == route
+
+    async def route_eligible_for_held_trial(self, backend: str, model_id: str) -> bool:
+        """Admission only: claiming the half-open hop is still the inference owner's job."""
+        route = await self._managed_recovery_route(backend, model_id)
+        return route is not None and any(hop.runnable for hop in route.inspected_hops)
 
     def agent_chain(self, backend: str, model_id: object) -> dict:
         if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or not model_id:
@@ -11155,6 +11172,7 @@ class ModelHubService:
                 or not self._settlement_current(source, generation)
             ):
                 return
+            await self._publish_verified_route_inference(backend, model_id)
             updated = self._replace_source(
                 config, replace(source, state=ModelHubSourceStateConfig(status="active")),
             )
@@ -11164,6 +11182,13 @@ class ModelHubService:
                 agent=backend, kind="recover", model_id=model_id, reason="recovery",
                 to_source=source_id, to_label=source.display_name, now=self.now(),
             )
+
+    async def _publish_verified_route_inference(self, backend: str, model_id: str) -> None:
+        if self.on_verified_route_inference is not None:
+            try:
+                await self.on_verified_route_inference(backend, model_id, self.now())
+            except Exception:
+                logger.exception("Could not record qualifying Model Hub recovery for held Harness inputs")
 
     async def _record_recovery_success(
         self, source_id: str, generation: int | None, *, backend: EventAgent, model_id: str,
@@ -11204,6 +11229,7 @@ class ModelHubService:
                 if not self._settlement_current(source, generation) or source.state.status in {"needs_action", "error"}:
                     return
                 self._latest_source_attempt_generation[source_id] = generation
+                await self._publish_verified_route_inference(backend, model_id)
                 recovered = self.recovery.succeeded(source)
                 if recovered and source.state.status == "cooldown":
                     updated = self._replace_source(config, replace(source, state=ModelHubSourceStateConfig(status="standby")))

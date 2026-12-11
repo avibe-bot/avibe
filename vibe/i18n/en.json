@@ -141,7 +141,9 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "These inputs were carried forward once and the next Turn failed too. They will not be retried automatically; send them again if they still matter: {inputs}"
+      "exhausted": "These inputs were carried forward once and the next Turn failed too. They will not be retried automatically; send them again if they still matter: {inputs}",
+      "outageAction": "These runs couldn't finish; retry them if you still need the results: {runs}",
+      "outageRetainedWithAction": "Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {runs}"
     },
     "agentInitiatedContinuation": "Agent-initiated continuation",
     "promptEcho": {
