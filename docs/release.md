@@ -246,6 +246,16 @@ remain mandatory.
   `Reconcile the release mirror` job in `release-mirror.yml` that follows the
   run is skipped.
 
+  Notes-only rehearsal: on an eligible dry-run SHA, add
+  `-f notes_range=v3.2.12..master` (here `master` means that exact SHA) or
+  `-f notes_range=v3.2.11..v3.2.12` to exercise the 406-commit range. Leave
+  `max_commits` empty. Both ends must follow the proven commit's history.
+  This uses the real notes provider and full commit subjects (no optional PR
+  enrichment), fails closed like stable, and reports only commit, part, API
+  call, accounted commit, output character, and elapsed-time counts. It skips
+  the asset jobs and uploads nothing. This is **not** a build rehearsal;
+  leave `notes_range` empty for the regular pre-tag build rehearsal above.
+
   Limits: a draft release of that name is not visible to the check; a stable
   `v*` tag has no dry run here (it is cut from a commit a candidate already
   built).

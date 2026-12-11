@@ -17,6 +17,10 @@ on:
         description: "Rehearse without publishing (full commit SHA at the tip of the dispatch ref)"
         type: string
         default: ""
+      notes_range:
+        description: "Dry run only: rehearse all notes for release-tag..release-tag or release-tag..master at dry_run_sha"
+        type: string
+        default: ""
       model:
         description: "Release notes model override (otherwise the repository setting applies)"
         required: false
@@ -111,10 +115,13 @@ jobs:
         with:
           # A dispatch branch can move while queued. Rehearse its original commit.
           ref: ${{ inputs.dry_run_sha && github.sha || github.ref }}
+          persist-credentials: false
       - name: Validate release notes inputs
         env:
           RELEASE_NOTES_MANUAL_MODEL: ${{ inputs.model }}
           MAX_COMMITS: ${{ inputs.max_commits }}
+          NOTES_RANGE: ${{ inputs.notes_range }}
+          DRY_RUN_SHA: ${{ inputs.dry_run_sha }}
         run: python3 -I scripts/release_notes.py validate-inputs
       - name: Require the full master backstop at the tag's exact SHA
         id: verify
@@ -141,10 +148,30 @@ jobs:
           RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL }}
           RELEASE_NOTES_MANUAL_MODEL: ${{ inputs.model }}
         run: python3 -I scripts/release_notes.py probe
+      - name: Checkout full notes rehearsal history
+        if: inputs.dry_run_sha != '' && inputs.notes_range != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ steps.verify.outputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rehearse release notes generation (no publish)
+        if: inputs.dry_run_sha != '' && inputs.notes_range != ''
+        timeout-minutes: 38
+        env:
+          NOTES_RANGE: ${{ inputs.notes_range }}
+          DRY_RUN_SHA: ${{ steps.verify.outputs.source_sha }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          # Actions may display env values before the script runs; never pass userinfo to that log.
+          RELEASE_NOTES_API_BASE_URL: ${{ contains(vars.RELEASE_NOTES_API_BASE_URL, '@') && 'invalid-api-base' || vars.RELEASE_NOTES_API_BASE_URL }}
+          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL }}
+          RELEASE_NOTES_MANUAL_MODEL: ${{ inputs.model }}
+        run: python3 -I scripts/release_notes.py rehearse
 
   resolve-show-runtime-ref:
     needs: release-backstop
-    if: needs.release-backstop.result == 'success' && startsWith(github.event.inputs.tag || github.ref_name, 'gh-v')
+    # A notes rehearsal does not need build artifacts, even under dry-run names.
+    if: needs.release-backstop.result == 'success' && !inputs.notes_range && startsWith(github.event.inputs.tag || github.ref_name, 'gh-v')
     runs-on: ubuntu-latest
     outputs:
       ref: ${{ steps.ref.outputs.ref }}

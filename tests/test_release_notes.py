@@ -1,4 +1,8 @@
 import json
+import os
+import re
+import subprocess
+import sys
 import urllib.error
 import urllib.request
 from io import BytesIO
@@ -62,6 +66,95 @@ def fake_notes(commits, *, omit=None):
         }))
 
     return answer
+
+
+@pytest.fixture
+def rehearsal_repo(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args, data=None):
+        return subprocess.run(["git", *args], input=data, capture_output=True, check=True, text=True).stdout.strip()
+
+    git("init", "-q", "-b", "master")
+    stream = []
+    for i in range(409):
+        subject = f"Fixture commit {i}"
+        stream.append(f"commit refs/heads/master\ncommitter Fixture <fixture@example.test> {i + 1} +0000\n"
+                      f"data {len(subject)}\n{subject}\n")
+    git("fast-import", "--quiet", data="".join(stream))
+    git("tag", "v3.2.11", "master~408")
+    git("tag", "v3.2.12", "master~2")
+    git("tag", "gh-v3.2.12rc9", "master~2")
+    git("tag", "v3.2.13", "master")  # A tag beyond the pinned candidate.
+    candidate = git("rev-parse", "master~1")
+    git("checkout", "--detach", candidate)
+    return git, candidate
+
+
+def rehearsal_args(monkeypatch, repo, notes_range):
+    git, candidate = repo
+    for name, value in {
+        "NOTES_RANGE": notes_range, "DRY_RUN_SHA": candidate, "GITHUB_REPOSITORY": "avibe-bot/avibe",
+        "GITHUB_STEP_SUMMARY": "summary.md", "OPENAI_API_KEY": "fixture-key", "MAX_COMMITS": "",
+        "RELEASE_NOTES_API_BASE_URL": "", "RELEASE_NOTES_MODEL": "", "RELEASE_NOTES_MANUAL_MODEL": "",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(sys, "argv", ["release_notes.py", "rehearse"])
+    return git, candidate
+
+
+@pytest.mark.parametrize(("notes_range", "tip", "count", "parts"), [
+    ("v3.2.12..master", "HEAD", 1, 1), ("v3.2.11..v3.2.12", "v3.2.12", 406, 13),
+])
+def test_rehearsal_reads_exact_local_range_and_writes_only_metrics(
+    tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys, notes_range, tip, count, parts,
+):
+    git, _ = rehearsal_args(monkeypatch, rehearsal_repo, notes_range)
+    left = notes_range.split("..")[0]
+    commits = [tuple(line.split(" ", 1)) for line in git("log", "--format=%H %s", f"{left}..{tip}").splitlines()]
+    calls = fake_api(fake_notes(commits))
+    assert notes.main() == 0
+    fields = (tmp_path / "summary.md").read_text().splitlines()
+    assert fields[:4] == [f"Commits: {count}", f"Parts: {parts}", f"API calls: {parts + 1}", f"Accounted commits: {count}"]
+    assert re.fullmatch(r"Characters out: [1-9][0-9]*", fields[4])
+    assert re.fullmatch(r"Seconds: [0-9]+\.[0-9]+", fields[5])
+    assert len(fields) == 6 and len(calls) == parts + 1
+    assert not (tmp_path / "release.md").exists() and not (tmp_path / "commits.txt").exists()
+    assert capsys.readouterr() == ("", "")
+
+
+def test_rehearsal_missing_accounting_fails_closed_even_for_rc(
+    tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys,
+):
+    git, _ = rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.11..gh-v3.2.12rc9")
+    commits = [tuple(line.split(" ", 1)) for line in git("log", "--format=%H %s", "v3.2.11..gh-v3.2.12rc9").splitlines()]
+    fake_api(fake_notes(commits, omit=commits[-1][0]))
+    assert notes.main() == 1
+    out, err = capsys.readouterr()
+    assert not out and "405 of 406 commits" in err and "fallback" not in err
+    assert not (tmp_path / "summary.md").exists() and not (tmp_path / "release.md").exists()
+
+
+@pytest.mark.parametrize(("notes_range", "override", "error"), [
+    ("v3.2.11...v3.2.12", {}, "notes_range"), ("v3.2.11..master ", {}, "notes_range"),
+    ("v3.2.11..HEAD", {}, "notes_range"), ("v3.2.11..v3.2.99", {}, "not resolve"),
+    ("v3.2.12..v3.2.11", {}, "ancestor"), ("v3.2.11..v3.2.13", {}, "ancestor"),
+    ("v3.2.12..v3.2.12", {}, "no commits"), ("v3.2.11..master", {"MAX_COMMITS": "1"}, "max_commits"),
+    ("v3.2.11..master", {"DRY_RUN_SHA": ""}, "dry run"),
+    ("v3.2.11..master", {"DRY_RUN_SHA": "2" * 40}, "exact dry-run commit"),
+])
+def test_rehearsal_rejects_invalid_range_before_any_provider_call(
+    tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys, notes_range, override, error,
+):
+    rehearsal_args(monkeypatch, rehearsal_repo, notes_range)
+    for key, value in override.items():
+        monkeypatch.setenv(key, value)
+    calls = fake_api(lambda _: pytest.fail("Invalid rehearsal must not call the provider"))
+    assert notes.main() == 1
+    assert error in capsys.readouterr().err
+    assert not calls and not (tmp_path / "summary.md").exists()
 
 
 def test_406_commits_are_all_sent_and_accounted_for_before_bilingual_merge(fake_api, commits):

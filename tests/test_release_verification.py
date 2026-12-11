@@ -562,12 +562,14 @@ def _evaluate_release_ai_if(
         "inputs.tag": "input_tag",
         "github.ref_name": "ref",
         "inputs.dry_run_sha": "dry_run_sha",
+        "inputs.notes_range": "notes_range",
     }
     for source, target in replacements.items():
         expression = expression.replace(source, target)
     return bool(_workflow_value(expression, fields or {}, {
         "always": lambda: True,
         "dry_run_sha": "",
+        "notes_range": "",
         "backstop_result": backstop_result,
         "build_result": build_result,
         "desktop_result": desktop_result,
@@ -1182,24 +1184,30 @@ def test_release_build_dry_run_admission(tmp_path, sha, tag, error):
         assert output.read_text().splitlines() == [f"tag={tag}"]
 
 
-@pytest.mark.parametrize(("event", "sha"), [("push", ""), ("workflow_dispatch", ""), ("workflow_dispatch", "a" * 40)])
+@pytest.mark.parametrize(("event", "sha", "notes_range"), [
+    ("push", "", ""), ("workflow_dispatch", "", ""), ("workflow_dispatch", "a" * 40, ""),
+    ("workflow_dispatch", "a" * 40, "v3.2.11..v3.2.12"),
+])
 @pytest.mark.parametrize("reused", [False, True])
-def test_release_build_jobs_and_write_boundaries(event, sha, reused):
+def test_release_build_jobs_and_write_boundaries(event, sha, notes_range, reused):
     workflow = yaml.safe_load((ROOT / ".github/workflows/release_ai.yml").read_text())
     jobs = workflow["jobs"]
     dry = bool(sha)
-    inputs = {"inputs.dry_run_sha": sha, "github.event_name": event}
-    fields = {"dry_run_sha": sha, "needs.resolve-show-runtime-ref.result": "success",
-              "needs.resolve-show-runtime-canonical.result": "success",
+    inputs = {"inputs.dry_run_sha": sha, "inputs.notes_range": notes_range, "github.event_name": event}
+    fields = {"dry_run_sha": sha, "notes_range": notes_range,
+              "needs.resolve-show-runtime-ref.result": "skipped" if notes_range else "success",
+              "needs.resolve-show-runtime-canonical.result": "skipped" if notes_range else "success",
               "needs.resolve-show-runtime-canonical.outputs.reused": str(reused).lower(),
               "needs.show-runtime-bundles.result": "skipped" if reused else "success"}
     enabled = {name for name, job in jobs.items() if _evaluate_release_ai_if(
         job.get("if", "True"), tag="gh-v4.2.0rc1", event=event, fields=fields,
-        ancestors_succeeded=not (reused and name == "build-assets"),
+        ancestors_succeeded=not ((reused and name == "build-assets") or (notes_range and name == "show-runtime-bundles")),
     )}
-    expected = {"release-backstop", "resolve-show-runtime-ref", "resolve-show-runtime-canonical", "build-assets"}
-    if not reused:
-        expected.add("show-runtime-bundles")
+    expected = {"release-backstop"}
+    if not notes_range:
+        expected |= {"resolve-show-runtime-ref", "resolve-show-runtime-canonical", "build-assets"}
+        if not reused:
+            expected.add("show-runtime-bundles")
     if not dry:
         expected.add("release")
     assert enabled == expected
@@ -1211,8 +1219,19 @@ def test_release_build_jobs_and_write_boundaries(event, sha, reused):
     assert {name: step for name, step in probe["env"].items() if "secrets." in step} == {
         "OPENAI_API_KEY": "${{ secrets.OPENAI_API_KEY }}",
     }
+    rehearsal = _step(jobs["release-backstop"], "Rehearse release notes generation (no publish)")
+    history_checkout = _step(jobs["release-backstop"], "Checkout full notes rehearsal history")
+    assert _workflow_value(rehearsal["if"], inputs) == bool(dry and notes_range)
+    assert rehearsal["if"] == history_checkout["if"]
+    assert history_checkout["with"] == {
+        "ref": "${{ steps.verify.outputs.source_sha }}", "fetch-depth": 0, "persist-credentials": False,
+    }
+    assert set(rehearsal["env"]) == set(probe["env"]) | {"NOTES_RANGE", "DRY_RUN_SHA"}
+    assert all(rehearsal["env"][key] == value for key, value in probe["env"].items())
+    assert rehearsal["env"]["DRY_RUN_SHA"] == "${{ steps.verify.outputs.source_sha }}"
+    assert rehearsal["run"] == "python3 -I scripts/release_notes.py rehearse"
     assert all("secrets." not in str(step) for name, job in jobs.items() if name != "release"
-               for step in job["steps"] if step is not probe)
+               for step in job["steps"] if step is not probe and step is not rehearsal)
     assert probe["run"] == "python3 -I scripts/release_notes.py probe"
     # Real artifact names remain compatible with Stage 2 and reuse across runs;
     # rehearsals may consume real sets but must never become their producers.
@@ -1238,7 +1257,8 @@ def test_release_build_jobs_and_write_boundaries(event, sha, reused):
     assert _workflow_value(gate[1]["with"]["ref"], {**inputs, "github.sha": "a" * 40, "github.ref": "master"}) == (
         "a" * 40 if dry else "master")
     proof = _step(jobs["release-backstop"], "Require the full master backstop at the tag's exact SHA")
-    assert gate.index(proof) < gate.index(probe)
+    assert gate[1]["with"]["persist-credentials"] is False
+    assert gate.index(proof) < gate.index(probe) < gate.index(history_checkout) < gate.index(rehearsal)
     assert proof["env"]["DRY_RUN_SHA"] == "${{ inputs.dry_run_sha }}"
     args = subprocess.check_output(["bash", "-ec", 'python() { printf "%s\\n" "$@"; }\n' + proof["run"]],
                                    env={"DRY_RUN_SHA": sha, "GITHUB_REPOSITORY": "o/r", "RELEASE_TAG": "gh-v4.2.0rc1"}, text=True)
@@ -1654,7 +1674,8 @@ def test_release_ai_refuses_invalid_model_and_max_commits_inputs(tmp_path, model
     proof = _step(gate, "Require the full master backstop at the tag's exact SHA")
     assert gate["steps"].index(step) < gate["steps"].index(proof)
     assert "if" not in step  # Applies to dry runs as well as real releases.
-    assert step["env"] == {"RELEASE_NOTES_MANUAL_MODEL": "${{ inputs.model }}", "MAX_COMMITS": "${{ inputs.max_commits }}"}
+    assert step["env"] == {"RELEASE_NOTES_MANUAL_MODEL": "${{ inputs.model }}", "MAX_COMMITS": "${{ inputs.max_commits }}",
+                           "NOTES_RANGE": "${{ inputs.notes_range }}", "DRY_RUN_SHA": "${{ inputs.dry_run_sha }}"}
     result = subprocess.run(["bash", "-ec", step["run"]], cwd=ROOT, capture_output=True, text=True,
                             env={"PATH": os.environ["PATH"], "HOME": str(tmp_path),
                                  "RELEASE_NOTES_MANUAL_MODEL": model, "MAX_COMMITS": max_commits})

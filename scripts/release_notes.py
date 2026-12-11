@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Generate Stage 1 notes from the complete Git range, or probe the provider."""
+"""Generate, rehearse, or probe Stage 1 release notes."""
 
 import argparse
 import ipaddress
 import json
 import os
 import re
+import subprocess
 import sys
+from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
 from time import monotonic, sleep
@@ -235,7 +237,7 @@ def summarize(provider, parts, range_count):
             summaries.append(summary.strip())
     except NotesError as exc:
         raise NotesError(f"{exc}; accounted for {accounted} of {range_count} commits") from None
-    return summaries
+    return summaries, accounted
 
 
 def merge(provider, summaries, repo, history, url):
@@ -265,6 +267,21 @@ def merge(provider, summaries, repo, history, url):
     ) + "\n"
 
 
+@dataclass(frozen=True)
+class GeneratedNotes:
+    body: str
+    parts: int
+    calls: int
+    accounted: int
+
+
+def render_notes(provider, commits, context, total, repo, history, url):
+    parts = plan_parts(commits, context, total)
+    summaries, accounted = summarize(provider, parts, total)
+    body = merge(provider, summaries, repo, history, url)
+    return GeneratedNotes(body, len(parts), provider.attempts, accounted)
+
+
 def generate(tag, prev, repo, commits, context, max_commits, env):
     if not TAG.fullmatch(tag) or (prev and not TAG.fullmatch(prev)):
         raise NotesError("Invalid release tag in notes range")
@@ -280,10 +297,8 @@ def generate(tag, prev, repo, commits, context, max_commits, env):
             raise NotesError(f"{partial} Refusing to truncate notes for non-RC tag {tag}")
     config = provider_config(env)
     try:
-        parts = plan_parts(commits[:limit], context, len(commits))
         provider = Provider(*config, env.get("OPENAI_API_KEY"))
-        summaries = summarize(provider, parts, len(commits))
-        body = merge(provider, summaries, repo, history, url)
+        body = render_notes(provider, commits[:limit], context, len(commits), repo, history, url).body
         return f"> **{partial}**\n\n{body}" if partial else body
     except NotesError as exc:
         if not rc:
@@ -297,25 +312,99 @@ def generate(tag, prev, repo, commits, context, max_commits, env):
         )
 
 
+def read_commits(raw):
+    fields = raw.decode("utf-8", errors="replace").split("\0")
+    if fields[-1] or len(fields) % 2 == 0 or not all(SHA.fullmatch(sha) for sha in fields[:-1:2]):
+        raise NotesError("Malformed entry in the release commit range")
+    return list(zip(fields[:-1:2], fields[1::2], strict=True))
+
+
+def rehearsal_range(env):
+    value = env.get("NOTES_RANGE", "")
+    if not value:
+        return None
+    candidate = env.get("DRY_RUN_SHA", "").lower()
+    if not SHA.fullmatch(candidate):
+        raise NotesError("notes_range requires an exact-SHA dry run")
+    if env.get("MAX_COMMITS"):
+        raise NotesError("Leave max_commits empty for a full release notes rehearsal")
+    base, sep, tip = value.partition("..")
+    if not sep or not TAG.fullmatch(base) or (tip != "master" and not TAG.fullmatch(tip)):
+        raise NotesError("Invalid notes_range: use release-tag..release-tag or release-tag..master, without spaces")
+    return base, tip, candidate
+
+
+def rehearsal_git(*args):
+    # Only local Git reads, with neither the provider key nor any GitHub token.
+    return subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env={"PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull,
+                               "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"})
+
+
+def rehearsal_commits(base, tip, candidate):
+    head = rehearsal_git("rev-parse", "--verify", "HEAD^{commit}")
+    if head.returncode or head.stdout.strip() != candidate.encode():
+        raise NotesError("Release notes rehearsal checkout is not the exact dry-run commit")
+
+    def tag_sha(tag):
+        result = rehearsal_git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+        if result.returncode:
+            raise NotesError("Could not resolve both ends of notes_range in the repository")
+        return result.stdout.decode("ascii").strip()
+
+    start = tag_sha(base)
+    end = tag_sha(tip) if tip != "master" else candidate
+    for older, newer in ((start, end), (end, candidate)):
+        if rehearsal_git("merge-base", "--is-ancestor", older, newer).returncode:
+            raise NotesError("notes_range must follow ancestor order on the proven dry-run commit's history")
+    result = rehearsal_git("log", "--encoding=UTF-8", "--format=%H%x00%s", "-z", f"{start}..{end}", "--")
+    if result.returncode:
+        raise NotesError("Could not read the release notes rehearsal commit range")
+    commits = read_commits(result.stdout)
+    if not commits:
+        raise NotesError("Release notes rehearsal range contains no commits")
+    return commits
+
+
+def rehearse(env):
+    started = monotonic()
+    selection = rehearsal_range(env)
+    if selection is None:
+        raise NotesError("Missing notes_range for release notes rehearsal")
+    base, tip, candidate = selection
+    commits = rehearsal_commits(base, tip, candidate)
+    repo = env["GITHUB_REPOSITORY"]
+    end = candidate if tip == "master" else tip
+    history = f"{base}..{end}"
+    url = f"https://github.com/{repo}/compare/{base}...{end}"
+    provider = Provider(*provider_config(env), env.get("OPENAI_API_KEY"))
+    # Do not call the publishing wrapper: a rehearsal always fails closed,
+    # even for an RC range. No GitHub PR enrichment or Markdown is written.
+    result = render_notes(provider, commits, {}, len(commits), repo, history, url)
+    with Path(env["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+        summary.write(f"Commits: {len(commits)}\nParts: {result.parts}\nAPI calls: {result.calls}\n"
+                      f"Accounted commits: {result.accounted}\nCharacters out: {len(result.body)}\n"
+                      f"Seconds: {monotonic() - started:.2f}\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("generate", "probe", "validate-inputs"))
+    parser.add_argument("mode", choices=("generate", "probe", "rehearse", "validate-inputs"))
     args = parser.parse_args()
     env = os.environ
     try:
         if args.mode == "validate-inputs":
             validate_manual_inputs(env.get("RELEASE_NOTES_MANUAL_MODEL", ""), env.get("MAX_COMMITS", ""))
+            rehearsal_range(env)
+        elif args.mode == "rehearse":
+            rehearse(env)
         elif args.mode == "probe":
             probe(env)
             print("Release notes provider probe passed.")
         else:
             output = Path("release.md")
             output.unlink(missing_ok=True)
-            raw = Path("commits.txt").read_bytes().decode("utf-8", errors="replace")
-            fields = raw.split("\0")
-            if fields[-1] or len(fields) % 2 == 0 or not all(SHA.fullmatch(sha) for sha in fields[:-1:2]):
-                raise NotesError("Malformed entry in the release commit range")
-            commits = list(zip(fields[:-1:2], fields[1::2], strict=True))
+            commits = read_commits(Path("commits.txt").read_bytes())
             context = {}
             pr_file = Path("prs_summary.txt")
             if pr_file.exists():
@@ -327,7 +416,7 @@ def main():
                                        env.get("MAX_COMMITS", ""), env), encoding="utf-8")
     except NotesError as exc:
         label = {"probe": "Release notes provider probe failed", "generate": "Release notes generation failed",
-                 "validate-inputs": "Release notes input validation failed"}[args.mode]
+                 "rehearse": "Release notes rehearsal failed", "validate-inputs": "Release notes input validation failed"}[args.mode]
         print(f"::error::{label}: {exc}", file=sys.stderr)
         return 1
     return 0
