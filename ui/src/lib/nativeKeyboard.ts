@@ -121,7 +121,7 @@ function applySafariScrollPadding(
 function revealComposerInViewport(
   target: HTMLElement,
   overrideRef: { current: ScrollPaddingOverride | null },
-  options: { smooth: boolean; preservePadding?: boolean },
+  options: { smooth: boolean; preservePadding?: boolean; pressingInside?: boolean },
 ): void {
   if (!target.isConnected) {
     releaseScrollPadding(overrideRef);
@@ -129,7 +129,25 @@ function revealComposerInViewport(
   }
   const focused = document.activeElement;
   if (!isTextField(focused) || !target.contains(focused)) {
-    if (!options.preservePadding) releaseScrollPadding(overrideRef);
+    if (!options.preservePadding) {
+      releaseScrollPadding(overrideRef);
+      return;
+    }
+    // Preserve padding undisturbed while a press is active inside the composer;
+    // once released onto a non-editable composer button (e.g. voice stop),
+    // reconcile existing padding against viewport geometry so closing the
+    // keyboard releases the temporary bottom space right away.
+    if (!options.pressingInside && overrideRef.current) {
+      const viewport = window.visualViewport;
+      const visibleBottom = (viewport?.offsetTop ?? 0) + viewportHeight(viewport);
+      const containerRect = overrideRef.current.container.getBoundingClientRect();
+      const keyboardOverlap = Math.max(0, Math.round(containerRect.bottom - visibleBottom));
+      applySafariScrollPadding(
+        overrideRef.current.container,
+        keyboardOverlap > 0 ? keyboardOverlap + COMPOSER_BOTTOM_GAP : 0,
+        overrideRef,
+      );
+    }
     return;
   }
 
@@ -357,6 +375,7 @@ export function useKeepComposerAboveKeyboard(
       revealComposerInViewport(target, paddingOverride, {
         smooth,
         preservePadding: pressingInside || staysInsideComposer(document.activeElement),
+        pressingInside,
       });
     };
 
@@ -456,6 +475,8 @@ export function useKeepComposerAboveKeyboard(
       pressingInside = false;
       if (!staysInsideComposer(document.activeElement)) {
         scheduleBlurRelease();
+      } else if (!isTextField(document.activeElement)) {
+        runReveal(false);
       }
     };
 

@@ -342,7 +342,7 @@ describe('useKeepComposerAboveKeyboard', () => {
     });
     expect(main.style.paddingBottom).toBe('355px');
 
-    // Focus moving onto the Send button itself also preserves padding.
+    // Focus moving onto the Send button itself also preserves padding while keyboard is open.
     act(() => {
       send.focus();
       window.dispatchEvent(new Event('pointerup'));
@@ -350,8 +350,26 @@ describe('useKeepComposerAboveKeyboard', () => {
     });
     expect(main.style.paddingBottom).toBe('355px');
 
-    // Once focus actually leaves the composer, Safari padding clears.
+    // If Safari closes the keyboard while focus stays on an in-composer button
+    // (e.g. voice finish), the expanded viewport releases the temporary bottom padding.
     act(() => {
+      viewport.height = 956;
+      viewport.dispatchEvent(new Event('resize'));
+      vi.advanceTimersByTime(160);
+    });
+    expect(main.style.paddingBottom).toBe('');
+
+    // Re-open keyboard on textarea, focus Send, then blur outside composer -> padding clears too.
+    act(() => {
+      input.focus();
+      viewport.height = 609;
+      viewport.dispatchEvent(new Event('resize'));
+      vi.advanceTimersByTime(160);
+    });
+    expect(main.style.paddingBottom).toBe('355px');
+
+    act(() => {
+      send.focus();
       send.blur();
       vi.advanceTimersByTime(150);
     });

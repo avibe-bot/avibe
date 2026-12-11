@@ -76,7 +76,7 @@ function useKeyboardFreeHeight(pageRef: RefObject<HTMLElement | null>): number |
   useEffect(() => {
     const page = pageRef.current;
     if (!page || !isTouchCapableDevice()) return;
-    let pressActive = false;
+    let pointerDown = false;
     let pendingRelease = false;
     let releaseTimer = 0;
 
@@ -85,13 +85,15 @@ function useKeyboardFreeHeight(pageRef: RefObject<HTMLElement | null>): number |
       releaseTimer = 0;
     };
 
+    const isComposerPressActive = (): boolean => pointerDown || releaseTimer !== 0;
+
     const staysInComposerArea = (target: EventTarget | null): boolean =>
       (isEditable(target) && page.contains(target as Node))
       || isInsideComposer(page, target);
 
     const finalizeReleaseIfOutside = () => {
       clearReleaseTimer();
-      pressActive = false;
+      pointerDown = false;
       if (!pendingRelease) return;
       pendingRelease = false;
       if (!staysInComposerArea(document.activeElement)) {
@@ -101,16 +103,17 @@ function useKeyboardFreeHeight(pageRef: RefObject<HTMLElement | null>): number |
 
     const onPressStart = (event: Event) => {
       if (!isInsideComposer(page, event.target)) {
-        if (pressActive) finalizeReleaseIfOutside();
+        if (isComposerPressActive()) finalizeReleaseIfOutside();
         return;
       }
-      pressActive = true;
+      pointerDown = true;
       pendingRelease = false;
       clearReleaseTimer();
     };
 
     const onPressEnd = () => {
-      if (!pressActive) return;
+      if (!pointerDown) return;
+      pointerDown = false;
       // Wait past the tap's click synthesis before releasing any deferred blur.
       clearReleaseTimer();
       releaseTimer = window.setTimeout(finalizeReleaseIfOutside, COMPOSER_PRESS_SETTLE_MS);
@@ -119,6 +122,8 @@ function useKeyboardFreeHeight(pageRef: RefObject<HTMLElement | null>): number |
     const onFocusIn = (event: FocusEvent) => {
       if (staysInComposerArea(event.target)) {
         pendingRelease = false;
+        // Canceling the post-release settle timer also ends the tap guard once
+        // pointerDown is already false (e.g. voice start focusing the Stop button).
         clearReleaseTimer();
       }
       if (!isEditable(event.target)) return;
@@ -130,7 +135,7 @@ function useKeyboardFreeHeight(pageRef: RefObject<HTMLElement | null>): number |
       if (staysInComposerArea(event.relatedTarget)) return;
       // On iOS WebKit, tapping a button inside the composer can blur the input with
       // relatedTarget === null before click fires: hold height until the tap finishes.
-      if (pressActive) {
+      if (isComposerPressActive()) {
         pendingRelease = true;
         return;
       }

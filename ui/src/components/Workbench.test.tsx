@@ -558,6 +558,17 @@ describe('the soft keyboard (ui/design: home/home/z-keyboard-phone)', () => {
       fireEvent.pointerUp(window);
       fireEvent.pointerDown(outsideBtn);
       expect(page.style.minHeight).toBe('');
+
+      // Pointer release followed by programmatic focus inside composer (e.g. voice finish)
+      // clears the settle timer without leaving press state stuck: a later keyboard blur
+      // releases minHeight immediately.
+      fireEvent.focusIn(draft);
+      expect(page.style.minHeight).toBe('700px');
+      fireEvent.pointerDown(sendBtn);
+      fireEvent.pointerUp(window);
+      fireEvent.focusIn(sendBtn);
+      fireEvent.focusOut(sendBtn, { relatedTarget: outsideBtn });
+      expect(page.style.minHeight).toBe('');
     } finally {
       vi.useRealTimers();
       Reflect.deleteProperty(navigator, 'maxTouchPoints');
