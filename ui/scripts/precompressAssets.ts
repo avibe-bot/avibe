@@ -145,10 +145,10 @@ export function precompressAssets(options: PrecompressAssetsOptions = {}): Plugi
       mode = config.mode;
     },
     async writeBundle(outputOptions, bundle) {
-      // `i18n:surfaces` only derives `src/i18n/surfaces.json`, and `design:build`
-      // builds the standalone design canvas rather than the Web UI bundle.
+      // `i18n:surfaces` only derives `src/i18n/surfaces.json`, and non-Web-UI
+      // builds (such as the standalone `design.html` canvas) do not emit `index.html`.
       if (mode === 'i18n-surfaces') return;
-      if ('design.html' in bundle && !('index.html' in bundle)) return;
+      if (!('index.html' in bundle)) return;
 
       const outDir = outputOptions.dir ?? resolve(root, configuredOutDir);
       await precompressAssetsDir(join(outDir, 'assets'), options);

@@ -122,6 +122,9 @@ describe('precompressAssetsDir', () => {
     await writeBundle({ dir: root }, { 'design.html': {} });
     await expect(readFile(join(assetsDir, 'app-111.js.br'))).rejects.toThrow();
 
+    await writeBundle({ dir: root }, { 'other.html': {} });
+    await expect(readFile(join(assetsDir, 'app-111.js.br'))).rejects.toThrow();
+
     await writeBundle({ dir: root }, { 'index.html': {} });
     const br = await readFile(join(assetsDir, 'app-111.js.br'));
     expect(br.length).toBeGreaterThan(0);

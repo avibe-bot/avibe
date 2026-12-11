@@ -28,7 +28,7 @@ from collections import OrderedDict
 from email.utils import formatdate
 from pathlib import Path
 
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from vibe.ui_compat import Response
 
@@ -58,17 +58,25 @@ def is_compressible_content_type(content_type: str | None) -> bool:
 
 
 def cache_control_has_no_store(cache_control: str | None) -> bool:
-    if not cache_control or '"' in cache_control or "\\" in cache_control:
+    if not cache_control:
         return False
-    return any(token.strip(" \t").lower() == "no-store" for token in cache_control.split(","))
+    # Fail closed on quoted/escaped directive syntax rather than treating an
+    # unparsed Cache-Control header as cacheable.
+    if '"' in cache_control or "\\" in cache_control:
+        return True
+    return any(
+        token.partition("=")[0].strip(" \t").lower() == "no-store"
+        for token in cache_control.split(",")
+    )
 
 
 def parse_accept_encoding(header_value: str | None) -> dict[str, float]:
     """Parse an HTTP ``Accept-Encoding`` header into lowercase coding -> q-value.
 
-    Malformed or out-of-range ``q`` parameters fail closed to ``0.0``. If the
-    same coding appears multiple times, the minimum ``q`` is retained so an
-    explicit ``;q=0`` cannot be overridden by a duplicate token.
+    Malformed, out-of-range, or duplicate ``q`` parameters fail closed to ``0.0``.
+    ``x-gzip`` is normalized to ``gzip`` before merging, and if the same coding
+    appears multiple times the minimum ``q`` is retained so an explicit ``;q=0``
+    cannot be overridden by a duplicate token.
     """
     if not header_value:
         return {}
@@ -78,17 +86,23 @@ def parse_accept_encoding(header_value: str | None) -> dict[str, float]:
         if not parts:
             continue
         coding = parts[0].lower()
+        if coding == "x-gzip":
+            coding = "gzip"
         q = 1.0
+        seen_q = False
         for param in parts[1:]:
             name, sep, value = param.partition("=")
             if sep and name.strip().lower() == "q":
+                if seen_q:
+                    q = 0.0
+                    break
+                seen_q = True
                 try:
                     candidate = float(value.strip())
                 except ValueError:
                     q = 0.0
                 else:
                     q = candidate if (math.isfinite(candidate) and 0.0 <= candidate <= 1.0) else 0.0
-                break
         if coding in parsed:
             parsed[coding] = min(parsed[coding], q)
         else:
@@ -98,10 +112,10 @@ def parse_accept_encoding(header_value: str | None) -> dict[str, float]:
 
 def accept_encoding_quality(parsed: dict[str, float], coding: str) -> float:
     key = coding.lower()
+    if key == "x-gzip":
+        key = "gzip"
     if key in parsed:
         return parsed[key]
-    if key == "gzip" and "x-gzip" in parsed:
-        return parsed["x-gzip"]
     if "*" in parsed:
         return parsed["*"]
     return 0.0
@@ -277,6 +291,27 @@ class BoundedGzipCache:
 _DEFAULT_GZIP_CACHE = BoundedGzipCache()
 
 
+class _StaticFileResponse(FileResponse):
+    """``FileResponse`` with safe RFC 9110 §13.1.5 ``If-Range`` validation.
+
+    Starlette's stock ``_should_use_range`` indexes ``self.headers["etag"]``
+    directly and raises ``KeyError`` when ``ETag`` is intentionally omitted
+    (such as on ``no-store`` documents).
+    """
+
+    def _should_use_range(self, http_if_range: str) -> bool:
+        candidate = http_if_range.strip()
+        if not candidate or candidate.startswith("W/"):
+            return False
+        last_modified = self.headers.get("last-modified")
+        if last_modified and candidate == last_modified:
+            return True
+        etag = self.headers.get("etag")
+        if etag and not etag.startswith("W/") and candidate == etag:
+            return True
+        return False
+
+
 def _not_modified_response(
     *,
     etag: str,
@@ -321,7 +356,7 @@ def _identity_file_response(
         headers["ETag"] = etag
     if vary_accept_encoding:
         headers["Vary"] = "Accept-Encoding"
-    response = FileResponse(
+    response = _StaticFileResponse(
         resolved_path,
         media_type=content_type,
         stat_result=base_stat,
@@ -358,7 +393,7 @@ def _brotli_sidecar_response(
         "Last-Modified": last_modified,
         "Vary": "Accept-Encoding",
     }
-    response = FileResponse(
+    response = _StaticFileResponse(
         sidecar_path,
         media_type=content_type,
         stat_result=sidecar_stat,
@@ -414,6 +449,8 @@ def build_static_file_response(
     gzip_cache: BoundedGzipCache | None = None,
 ) -> Response:
     """Build an HTTP response for a static Web UI file."""
+    if resolved_path.name.lower().endswith(".br"):
+        return JSONResponse({"error": "not_found"}, status_code=404)
     base_stat = resolved_path.stat()
     is_no_store = cache_control_has_no_store(cache_control)
     last_modified = formatdate(base_stat.st_mtime, usegmt=True)
@@ -422,10 +459,15 @@ def build_static_file_response(
 
     # Preserve exact byte-range semantics by bypassing compression for Range requests.
     if range_header or method_upper not in {"GET", "HEAD"}:
-        headers = {"Cache-Control": cache_control}
+        headers = {
+            "Cache-Control": cache_control,
+            "Last-Modified": last_modified,
+        }
+        if not is_no_store:
+            headers["ETag"] = format_static_etag(base_stat, None)
         if is_compressible:
             headers["Vary"] = "Accept-Encoding"
-        response = FileResponse(
+        response = _StaticFileResponse(
             resolved_path,
             media_type=content_type,
             stat_result=base_stat,

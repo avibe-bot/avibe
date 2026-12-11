@@ -23804,10 +23804,12 @@ def serve_static(path):
     if path == "api" or path.startswith("api/"):
         return jsonify({"error": "not_found"}), 404
     # Precompressed Brotli sidecars are served only via Accept-Encoding negotiation.
-    if path.lower().endswith(".br"):
+    if path.rstrip("/").lower().endswith(".br"):
         return jsonify({"error": "not_found"}), 404
     ui_dist = get_ui_dist_path()
     ui_dist_resolved = ui_dist.resolve()
+    assets_root = (ui_dist_resolved / "assets").resolve()
+    index_resolved = ui_dist_resolved / "index.html"
 
     if path.startswith("assets/"):
         file_path = ui_dist / path
@@ -23822,24 +23824,35 @@ def serve_static(path):
     if ui_dist_resolved not in resolved_path.parents and resolved_path != ui_dist_resolved:
         return jsonify({"error": "not_found"}), 404
 
-    allowed_sidecar_root: Path | None = None
-    if resolved_path.exists() and resolved_path.is_file():
-        if path.startswith("assets/"):
-            allowed_sidecar_root = (ui_dist_resolved / "assets").resolve()
-    elif path.startswith("assets/"):
+    is_archived_asset = False
+    if not (resolved_path.exists() and resolved_path.is_file()) and path.startswith("assets/"):
         # A page loaded before an upgrade still requests its own build's chunks.
         archived_path = ui_asset_archive.find_archived_asset(path.removeprefix("assets/"))
         if archived_path is not None:
             resolved_path = archived_path
-            allowed_sidecar_root = ui_asset_archive.archived_files_dir()
+            is_archived_asset = True
 
     if resolved_path.exists() and resolved_path.is_file():
+        if resolved_path.name.lower().endswith(".br"):
+            return jsonify({"error": "not_found"}), 404
+        is_index_document = (not is_archived_asset) and resolved_path == index_resolved
+        is_current_asset = (
+            (not is_archived_asset)
+            and resolved_path != assets_root
+            and resolved_path.is_relative_to(assets_root)
+        )
+        allowed_sidecar_root: Path | None = None
+        if is_current_asset:
+            allowed_sidecar_root = assets_root
+        elif is_archived_asset:
+            allowed_sidecar_root = ui_asset_archive.archived_files_dir()
+
         mime_type, _ = mimetypes.guess_type(str(resolved_path))
-        if path.startswith("assets/"):
-            cache_control = "public, max-age=31536000, immutable"
-        elif resolved_path.name == "index.html":
+        if is_index_document:
             cache_control = "no-store, private"
             ui_asset_archive.record_served_build(ui_dist)
+        elif is_current_asset or is_archived_asset:
+            cache_control = "public, max-age=31536000, immutable"
         else:
             cache_control = "public, max-age=3600"
         response = _ui_static_file_response(
@@ -23848,7 +23861,7 @@ def serve_static(path):
             cache_control=cache_control,
             allowed_sidecar_root=allowed_sidecar_root,
         )
-        if device_channel_release.SHIPS_V1 and path in {'', 'index.html'} and resolved_path == ui_dist_resolved / 'index.html':
+        if device_channel_release.SHIPS_V1 and path in {'', 'index.html'} and is_index_document:
             return _mark_workbench_document(response)
         return response
 

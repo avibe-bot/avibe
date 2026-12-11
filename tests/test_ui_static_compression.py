@@ -39,7 +39,10 @@ def _raw_request(
         ("gzip;q=1.0, br;q=0.2", 0.2, 1.0),
         ("x-gzip", 0.0, 1.0),
         ("x-gzip, gzip;q=0", 0.0, 0.0),
+        ("gzip, x-gzip;q=0", 0.0, 0.0),
         ("br;q=1, br;q=0", 0.0, 0.0),
+        ("br;q=1.0;q=0", 0.0, 0.0),
+        ("br;q=0.5;q=0.8", 0.0, 0.0),
         ("br;q=invalid, gzip;q=1.5", 0.0, 0.0),
         ("br;q=-0.5, gzip;q=nan", 0.0, 0.0),
     ],
@@ -48,6 +51,23 @@ def test_accept_encoding_rfc_q_values(header: str | None, expected_br: float, ex
     parsed = ui_static_compression.parse_accept_encoding(header)
     assert ui_static_compression.accept_encoding_quality(parsed, "br") == expected_br
     assert ui_static_compression.accept_encoding_quality(parsed, "gzip") == expected_gzip
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("public, max-age=31536000, immutable", False),
+        ("public, max-age=3600", False),
+        ("no-store, private", True),
+        ("private, NO-STORE", True),
+        ('private="Set-Cookie", max-age=60', True),
+        ("public, foo=bar\\baz", True),
+    ],
+)
+def test_cache_control_has_no_store_fails_closed(header: str | None, expected: bool):
+    assert ui_static_compression.cache_control_has_no_store(header) is expected
 
 
 @pytest.mark.parametrize(
@@ -249,7 +269,7 @@ def test_static_brotli_sidecar_negotiation_etag_304_head_and_range(monkeypatch, 
     assert body_h304 == b""
     assert headers_h304["etag"] == br_etag
 
-    # 8. Range request bypasses compression even when .br sidecar exists.
+    # 8. Range request bypasses compression even when .br sidecar exists and aligns ETag with 200 identity.
     status_r, headers_r, body_r = _raw_request(
         client,
         "GET",
@@ -260,7 +280,31 @@ def test_static_brotli_sidecar_negotiation_etag_304_head_and_range(monkeypatch, 
     assert body_r == raw_js[:16]
     assert headers_r["content-range"] == f"bytes 0-15/{len(raw_js)}"
     assert headers_r["accept-ranges"] == "bytes"
+    assert headers_r["etag"] == headers_id["etag"]
+    assert headers_r["last-modified"] == headers_id["last-modified"]
     assert "content-encoding" not in headers_r
+
+    # Weak ETag in If-Range must not validate a partial range (RFC 9110 §13.1.5) -> returns full 200.
+    status_if_weak, headers_if_weak, body_if_weak = _raw_request(
+        client,
+        "GET",
+        "/assets/index-abc123.js",
+        headers={"Accept-Encoding": "br, gzip", "Range": "bytes=0-15", "If-Range": headers_id["etag"]},
+    )
+    assert status_if_weak == 200
+    assert body_if_weak == raw_js
+    assert headers_if_weak["etag"] == headers_id["etag"]
+    assert "content-encoding" not in headers_if_weak
+
+    # Exact Last-Modified in If-Range validates the partial range -> returns 206.
+    status_if_lm, headers_if_lm, body_if_lm = _raw_request(
+        client,
+        "GET",
+        "/assets/index-abc123.js",
+        headers={"Accept-Encoding": "br, gzip", "Range": "bytes=0-15", "If-Range": headers_id["last-modified"]},
+    )
+    assert status_if_lm == 206
+    assert body_if_lm == raw_js[:16]
 
 
 def test_static_security_blocks_direct_br_symlink_escape_and_index_no_store(monkeypatch, tmp_path: Path):
@@ -288,9 +332,22 @@ def test_static_security_blocks_direct_br_symlink_escape_and_index_no_store(monk
     monkeypatch.setattr(ui_server, "get_ui_dist_path", lambda: ui_dist)
     client = ui_server.app.test_client()
 
-    # Direct .br request returns 404.
+    # Direct .br request (including trailing slash and direct helper call) returns 404.
     assert client.get("/assets/safe-111.js.br").status_code == 404
+    assert client.get("/assets/safe-111.js.br/").status_code == 404
     assert client.get("/index.html.br").status_code == 404
+    assert client.get("/index.html.br/").status_code == 404
+    direct_br_response = ui_static_compression.build_static_file_response(
+        (assets_dir / "safe-111.js.br").resolve(),
+        content_type="application/octet-stream",
+        cache_control="public, max-age=31536000, immutable",
+        method="GET",
+        accept_encoding="gzip, br",
+        if_none_match=None,
+        range_header=None,
+        allowed_sidecar_root=assets_dir.resolve(),
+    )
+    assert direct_br_response.status_code == 404
 
     # Symlink sidecar is ignored (falls back to identity when gzip;q=0).
     status_esc, headers_esc, body_esc = _raw_request(
@@ -317,6 +374,66 @@ def test_static_security_blocks_direct_br_symlink_escape_and_index_no_store(monk
     assert "etag" not in headers_idx
     assert headers_idx["cache-control"] == "no-store, private"
     assert headers_idx.get("x-avibe-workbench") == "1"
+
+    # P1-1: Range + If-Range on no-store index.html must never crash with KeyError('etag').
+    status_ir, headers_ir, body_ir = _raw_request(
+        client,
+        "GET",
+        "/index.html",
+        headers={"Range": "bytes=0-10", "If-Range": '"wrong"'},
+    )
+    assert status_ir == 200
+    assert body_ir == index_html
+    assert "etag" not in headers_ir
+    assert headers_ir["cache-control"] == "no-store, private"
+
+    status_ir_lm, headers_ir_lm, body_ir_lm = _raw_request(
+        client,
+        "GET",
+        "/index.html",
+        headers={"Range": "bytes=0-10", "If-Range": headers_ir["last-modified"]},
+    )
+    assert status_ir_lm == 206
+    assert body_ir_lm == index_html[:11]
+    assert "etag" not in headers_ir_lm
+
+    # P1-3: Encoded traversal under /assets/ resolving to index.html keeps no-store, no ETag, no 304, no .br.
+    status_trav, headers_trav, body_trav = _raw_request(
+        client,
+        "GET",
+        "/assets/%2e%2e/index.html",
+        headers={"Accept-Encoding": "br, gzip;q=0", "If-None-Match": "*"},
+    )
+    assert status_trav == 200
+    assert body_trav == index_html
+    assert headers_trav["cache-control"] == "no-store, private"
+    assert "etag" not in headers_trav
+    assert "content-encoding" not in headers_trav
+
+    # P2-3: Real-browser Accept-Encoding: gzip, br on GET / uses cached gzip without ETag/304 or stamp bleed.
+    stamps: list[str] = []
+    real_token_hex = ui_server.secrets.token_hex
+
+    def record_token_hex(nbytes: int = 32) -> str:
+        token = real_token_hex(nbytes)
+        stamps.append(token)
+        return token
+
+    monkeypatch.setattr(ui_server.secrets, "token_hex", record_token_hex)
+    for _ in range(2):
+        status_br_idx, headers_br_idx, body_br_idx = _raw_request(
+            client,
+            "GET",
+            "/",
+            headers={"Accept-Encoding": "gzip, deflate, br", "If-None-Match": "*"},
+        )
+        assert status_br_idx == 200
+        assert headers_br_idx["content-encoding"] == "gzip"
+        assert gzip.decompress(body_br_idx) == index_html
+        assert headers_br_idx["cache-control"] == "no-store, private"
+        assert "etag" not in headers_br_idx
+        assert headers_br_idx.get("x-avibe-workbench") == "1"
+    assert len(stamps) == 2 and stamps[0] != stamps[1]
 
 
 def test_ui_asset_archive_preserves_and_prunes_brotli_sidecars(monkeypatch, tmp_path: Path):
