@@ -9812,15 +9812,19 @@ class ModelHubService:
             live_recovery=self.recovery_annotations(config),
         )
 
-    async def route_waits_for_recovery(self, backend: str, model_id: str | None) -> bool:
-        """Half-open eligibility is not permission to send a failure notice."""
+    async def held_notice_route(self, backend: str, model_id: str | None) -> tuple[str, str] | None:
+        """Return the exact managed route only when notices must wait for recovery."""
         route = await self._managed_recovery_route(backend, model_id)
-        if route is None:
-            return False
-        return (
+        if route is not None and (
             any(hop.temporary_blocker or hop.recovery == "eligible" for hop in route.inspected_hops)
             and not any(hop.runnable and hop.recovery is None for hop in route.inspected_hops)
-        )
+        ):
+            return route.backend, route.requested_model
+        return None
+
+    async def route_waits_for_recovery(self, backend: str, model_id: str | None) -> bool:
+        """Half-open eligibility is not permission to send an ordinary failure notice."""
+        return await self.held_notice_route(backend, model_id) is not None
 
     async def held_trial_matches_route(
         self, backend: str, model_id: str | None, *, route: tuple[str, str],

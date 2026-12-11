@@ -17,6 +17,7 @@ from core.handlers.model_hub.service import ModelHubError
 from core.internal_server import create_app
 from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.message_output import MessageOutput
+from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
 from core.runtime_recovery import SessionDeliveryRecoveryHandler
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
@@ -24,7 +25,7 @@ from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import SessionTurnManager
 from storage import agent_events_service
 from storage import message_deliveries as deliveries
-from storage.models import agent_sessions, messages, session_turns
+from storage.models import agent_sessions, session_turns
 from tests import test_message_dispatcher_result_fallback as dispatcher_fixtures
 from tests.test_model_hub_l3 import NOW, _canonicalize_fixed_test_routes, _outcome, _service, _source
 from tests.test_scheduled_tasks import _avibe_controller_double, _make_avibe_session
@@ -50,7 +51,7 @@ class ModelLine:
         self.hub.adapter.outcomes.append(_outcome(RawOutcomeKind.HTTP_ERROR, status=429, source_id=self.source.id))
         with pytest.raises(ModelHubError):
             await self.hub.resolve(backend="codex", model_id=self.model_id, request={})
-        assert not await self.hub.route_eligible_for_held_trial("codex", self.model_id)
+        assert await self.hub.route_waits_for_recovery("codex", self.model_id)
 
     async def recover(self):
         outcome = _outcome(RawOutcomeKind.SUCCESS, status=200, source_id=self.source.id)
@@ -96,9 +97,39 @@ async def test_held_delivery_scan_leaves_its_session_partition_free(monkeypatch,
     await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, fresh_while_held=True)
 
 
+@pytest.mark.parametrize("exit_mode", ["ambiguous_raise", "no_receipt_return", "prewrite_raise"])
+@pytest.mark.asyncio
+async def test_live_outage_trial_without_native_receipt(monkeypatch, tmp_path, exit_mode):
+    """HFR-497: an ended launch cannot wedge its Session and route, or send twice."""
+    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, live_exit=exit_mode)
+
+
+@pytest.mark.parametrize("blocked", ["model_changed", "unresolvable"])
+@pytest.mark.asyncio
+async def test_ineligible_oldest_outage_hold_does_not_block_peer(monkeypatch, tmp_path, blocked):
+    """HFR-498: skip a switched head, retire an invalid head, and run the eligible peer."""
+    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, peer=True, blocked=blocked)
+
+
+@pytest.mark.parametrize("caller_cooling, separate_caller", [(False, False), (True, False), (False, True)])
+@pytest.mark.asyncio
+async def test_completed_outage_episode_wakes_caller_once(monkeypatch, tmp_path, caller_cooling, separate_caller):
+    """HFR-499: one waking input per caller, coalesced without sharing others' Run refs."""
+    await _exercise_outage(
+        monkeypatch, tmp_path, idle_trial=True, peer=True, caller_cooling=caller_cooling, separate_caller=separate_caller,
+    )
+
+
+@pytest.mark.asyncio
+async def test_trial_restart_before_fence_can_launch_the_original_claim(monkeypatch, tmp_path):
+    """HFR-500: a process cut before the native fence does not consume the held input."""
+    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, before_fence=True)
+
+
 async def _exercise_outage(
     monkeypatch, tmp_path, *, idle_trial, trial_fails=False, peer=False,
-    lose_receipt=False, prior_action=False, fresh_while_held=False,
+    lose_receipt=False, prior_action=False, fresh_while_held=False, live_exit=None, blocked=None, caller_cooling=None,
+    separate_caller=False, before_fence=False,
 ):
     sender, recipient = [
         _make_avibe_session(monkeypatch, tmp_path, scope_native_id=name,
@@ -108,15 +139,20 @@ async def _exercise_outage(
     peer_recipient = _make_avibe_session(
         monkeypatch, tmp_path, scope_native_id="outage-peer", agent_backend="codex", agent_name="codex",
     ) if peer else None
+    peer_sender = _make_avibe_session(
+        monkeypatch, tmp_path, scope_native_id="outage-other-caller", agent_backend="codex", agent_name="codex",
+    ) if separate_caller else sender
     requests = TaskExecutionStore()
     sqlite = requests.sqlite_backend
     line = ModelLine(tmp_path)
     monkeypatch.setattr(deliveries, "utc_now_iso", lambda: line.now.isoformat())
-    monkeypatch.setattr(deliveries, "turn_now_iso", lambda: line.now.isoformat())
+    monkeypatch.setattr(deliveries, "turn_now_iso", lambda: line.now.isoformat().replace("+00:00", "Z"))
     with sqlite.engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_([sender, recipient, peer_recipient])).values(
             model=line.model_id,
         ))
+        if caller_cooling is False:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_([sender, peer_sender])).values(model="healthy-caller-model"))
     controller = _avibe_controller_double(gate=None, handle_scheduled_message=None)
     controller.model_hub_service = line.hub
     correlation = TurnCorrelationRegistry(BoundedProvenanceStore(tmp_path / "hub-provenance.json"))
@@ -131,7 +167,8 @@ async def _exercise_outage(
     gate = SessionTurnManager(controller, build_context=_context)
     gate._engine = sqlite.engine
     controller.session_turns = gate
-    line.hub.on_verified_route_inference = gate.record_verified_outage_recovery
+    if hasattr(gate, "record_verified_outage_recovery"):
+        line.hub.on_verified_route_inference = gate.record_verified_outage_recovery
     create_app(controller)
     service = ScheduledTaskService(controller, ScheduledTaskStore(tmp_path / "tasks.json"), requests)
     controller.scheduled_task_service = service
@@ -145,10 +182,18 @@ async def _exercise_outage(
         started.append((sid, logical_turn_id, text))
         started_turn.set()
         if lose_receipt and len(started) == 2:
-            raise OSError("native accepted the held input, but its reply was lost")
+            raise asyncio.CancelledError  # Process death after the native write.
+        if caller_cooling is not None and text in {"original event", "peer event"} and len(started) > 2:
+            raise OSError("ended trial with no proof of acceptance")
+        if live_exit and len(started) == 2:
+            if live_exit == "no_receipt_return":
+                return
+            if live_exit == "prewrite_raise":
+                set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+            raise OSError("launch ended without a native receipt")
         context.platform_specific["agent_runtime_turn_token"] = f"runtime-{logical_turn_id}"
-        gate.on_native_start(context, backend="codex", runtime_key=f"runtime-{sid}",
-                             runtime_turn_id=f"runtime-{logical_turn_id}")
+        controller.session_turns.on_native_start(context, backend="codex", runtime_key=f"runtime-{sid}",
+                                              runtime_turn_id=f"runtime-{logical_turn_id}")
 
     monkeypatch.setattr(gate, "_run", model_turn)
     monkeypatch.setattr(service, "_spawn_execution", lambda request, _key: claimed.append(request))
@@ -161,7 +206,7 @@ async def _exercise_outage(
             await service._execute_agent_run(
                 session_key=request.session_key, post_to=None, deliver_key=None,
                 message=request.prompt, execution_id=request.id, session_id=request.session_id,
-                metadata=request.metadata,
+                metadata={**(request.metadata or {}), "source_kind": request.source_kind, "source_actor": request.source_actor},
             )
         for projection in list(gate.in_flight.values()):
             await projection.task
@@ -209,15 +254,17 @@ async def _exercise_outage(
 
     first = requests.enqueue_agent_run(session_id=recipient, message="original event", callback_session_id=sender)
     await dispatch_pending()
-    collateral = requests.enqueue_agent_run(session_id=recipient, message="steered event", callback_session_id=sender)
-    await dispatch_pending()
+    collateral = None
+    if not live_exit and caller_cooling is None:
+        collateral = requests.enqueue_agent_run(session_id=recipient, message="steered event", callback_session_id=sender)
+        await dispatch_pending()
     if peer:
         line.now += timedelta(seconds=1)
-        peer_run = requests.enqueue_agent_run(session_id=peer_recipient, message="peer event", callback_session_id=sender)
+        peer_run = requests.enqueue_agent_run(session_id=peer_recipient, message="peer event", callback_session_id=peer_sender)
         await dispatch_pending()
     # Unrelated work really failed. Its legitimate notice must still be recorded, but it
     # is not a second input that should hit the sender's already-failing model line.
-    for index in range(2):
+    for index in range(2 if caller_cooling is None else 0):
         failed = requests.enqueue_agent_run(session_id=recipient, message=f"failed operation {index}",
                                             callback_session_id=sender)
         assert requests.claim(failed.id)
@@ -236,12 +283,12 @@ async def _exercise_outage(
             count = len(conn.execute(select(session_turns.c.id).where(session_turns.c.terminal_outcome == "failed")).all())
             lost = sum(
                 requests.get_run(item.id)["status"] == "failed"
-                for item in (first, collateral)
+                for item in (first, collateral) if item is not None
             )
         return count, lost
 
     assert metrics() == (2 if peer else 1, 0), "(failed Turns, lost real inputs) before recovery"
-    assert len([item for item in requests.list_pending() if item.session_id == sender]) == 2
+    assert len([item for item in requests.list_pending() if item.session_id == sender]) == (2 if caller_cooling is None else 0)
     initial = ["original event", "peer event"] if peer else ["original event"]
     if fresh_while_held:
         line.now += timedelta(seconds=1)
@@ -252,6 +299,13 @@ async def _exercise_outage(
     await dispatch_pending()
     assert [text for _, _, text in started] == initial  # Eligibility for a retry is not recovery.
 
+    if blocked == "model_changed":
+        with sqlite.engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == recipient).values(model="a-different-model"))
+    if blocked == "unresolvable":
+        old_id = requests.get_run(first.id)["delivery_id"]
+        check = gate._has_resolvable_delivery_input
+        monkeypatch.setattr(gate, "_has_resolvable_delivery_input", lambda conn, row: row["id"] != old_id and check(conn, row))
     started_turn.clear()
     if idle_trial:
         # Register the production scan/worker: manually calling its worker can
@@ -271,8 +325,38 @@ async def _exercise_outage(
 
             monkeypatch.setattr(handler, "process", observe_process)
         token = supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, handler)
+        before_native = asyncio.Event()
+        if before_fence and hasattr(gate, "_fence_outage_trial_native_start"):
+            fence_seen = asyncio.get_running_loop()
+
+            def lose_process_at_fence(*_args):
+                fence_seen.call_soon_threadsafe(before_native.set)
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(gate, "_fence_outage_trial_native_start", lose_process_at_fence)
         try:
             await supervisor.activate()
+            if before_fence:
+                await asyncio.wait_for(before_native.wait(), timeout=1)
+                await supervisor.stop()
+                controller.runtime_work_supervisor = None
+                restarted = SessionTurnManager(controller, build_context=_context)
+                restarted._engine = sqlite.engine
+                restarted._active_identity = lambda *_args: None
+                restarted._run = model_turn
+                controller.session_turns = restarted
+                await restarted.recover_durable_delivery_state(service_restart=True)
+                with sqlite.engine.connect() as conn:
+                    owner = deliveries.active_turn(conn, recipient)
+                    assert owner["state"] == "starting" and owner["start_receipt_outcome"] is None
+                assert [text for _, _, text in started] == initial
+                supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, monotonic=line.hub.recovery.monotonic)
+                controller.runtime_work_supervisor = supervisor
+                supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, SessionDeliveryRecoveryHandler(restarted))
+                await supervisor.activate()
+                await asyncio.wait_for(started_turn.wait(), timeout=1)
+                assert started[-1] == (recipient, owner["id"], "original event")
+                return
             try:
                 await asyncio.wait_for(started_turn.wait(), timeout=1)
             except TimeoutError:
@@ -282,17 +366,101 @@ async def _exercise_outage(
                 assert not line.hub.adapter.invocations
                 assert metrics() == (1, 0)
                 return
+            if blocked:
+                if blocked == "model_changed":
+                    assert (started[len(initial)][0], started[len(initial)][2]) == (peer_recipient, "peer event")
+                    with sqlite.engine.connect() as conn:
+                        stale = deliveries.get_delivery(conn, requests.get_run(first.id)["delivery_id"])
+                        assert stale["state"] == "queued" and deliveries.outage_route(conn, stale) is None
+                    with sqlite.engine.begin() as conn:
+                        deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="work on switched model")
+                    started_turn.clear()
+                    supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+                    await asyncio.wait_for(started_turn.wait(), timeout=1)
+                    assert started[-1][2] == "work on switched model"
+                    assert [text for sid, _, text in started if sid == recipient] == ["original event", "work on switched model"]
+                    return
+                assert started[len(initial)][2] == "steered event"
+                with sqlite.engine.connect() as conn:
+                    old = deliveries.get_delivery(conn, requests.get_run(first.id)["delivery_id"])
+                assert old["state"] == "retired"
+                return
             if peer:
                 await asyncio.wait_for(peer_checked.wait(), timeout=1)
             assert [text for _, _, text in started] == [*initial, "original event"]
-            assert requests.get_run(collateral.id)["status"] in {"queued", "running"}
+            if collateral is not None:
+                assert requests.get_run(collateral.id)["status"] in {"queued", "running"}
+            if caller_cooling is not None:
+                # The second trial only becomes eligible after the first closes;
+                # its action refs still belong to the same unverified episode.
+                line.now += timedelta(seconds=5)
+                supervisor._fire_delayed_wake(token)
+                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+                for _ in range(100):
+                    if requests.get_run(peer_run.id)["status"] == "failed":
+                        break
+                    await asyncio.sleep(0.01)
+                assert requests.get_run(peer_run.id)["status"] == "failed"
+                drain = getattr(service, "_drain_outage_action_summaries", None)
+                if drain is not None:
+                    await drain()
+                refs = {sender: [first.id]}
+                refs.setdefault(peer_sender, []).append(peer_run.id)
+                expected = {sid: f"These runs couldn't finish; retry them if you still need the results: {', '.join(sorted(ids))}"
+                            for sid, ids in refs.items()}
+                assert sorted((run.session_id, run.prompt) for run in requests.list_pending()) == sorted(expected.items())
+                if caller_cooling:
+                    await line.fail_trial()  # Caller shares a route whose Hub retry just failed elsewhere.
+                await dispatch_pending()
+                if caller_cooling:
+                    assert not any(sid == sender for sid, _, _ in started)
+                    run = next(run for run in requests.list_runs() if run.get("prompt") == expected[sender])
+                    with sqlite.engine.connect() as conn:
+                        assert deliveries.outage_route(conn, deliveries.get_delivery(conn, run["delivery_id"])) == ("codex", line.model_id)
+                    line.now += timedelta(minutes=1)
+                    await line.recover()  # Qualifying success elsewhere; no notice ran during cooling.
+                    line.now += timedelta(seconds=5)
+                    supervisor._fire_delayed_wake(token)
+                    supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+                for _ in range(100):
+                    if all(any(sid == caller for sid, _, _ in started) for caller in expected):
+                        break
+                    await asyncio.sleep(0.01)
+                assert sorted((sid, text) for sid, _, text in started if sid in refs) == sorted(expected.items())
+                await drain()
+                await dispatch_pending()
+                assert sorted((sid, text) for sid, _, text in started if sid in refs) == sorted(expected.items())
+                return
+            if live_exit:
+                trial_id = started[-1][1]
+                with sqlite.engine.begin() as conn:
+                    deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="fresh after trial")
+                started_turn.clear()
+                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+                await asyncio.wait_for(started_turn.wait(), timeout=1)
+                with sqlite.engine.connect() as conn:
+                    trial = deliveries.get_turn(conn, trial_id)
+                    row = deliveries.get_delivery(conn, requests.get_run(first.id)["delivery_id"])
+                    assert not deliveries.outage_trial_slots(conn, ("codex", line.model_id), verified=False)
+                assert trial["state"] == "terminal"
+                assert started[-1][2] == "fresh after trial"
+                assert row["state"] == ("queued" if live_exit == "prewrite_raise" else "retired")
+                assert gate.flush_outage_action_summaries() is (live_exit != "prewrite_raise")
+                assert not gate.flush_outage_action_summaries()
+                summaries = [run.prompt for run in requests.list_pending() if "retry them" in run.prompt]
+                assert summaries == ([] if live_exit == "prewrite_raise" else [
+                    f"These runs couldn't finish; retry them if you still need the results: {first.id}",
+                ])
+                return
             if lose_receipt:
                 await supervisor.stop()
+                controller.runtime_work_supervisor = None
                 restarted = SessionTurnManager(controller, build_context=_context)
                 restarted._engine = sqlite.engine
                 restarted._active_identity = lambda *_args: None
                 restarted._run = model_turn
                 controller.session_turns = restarted
+                line.hub.on_verified_route_inference = restarted.record_verified_outage_recovery
                 for _ in range(2):
                     await restarted.recover_durable_delivery_state(service_restart=True)
                 assert [text for _, _, text in started] == [*initial, "original event"]
@@ -300,11 +468,14 @@ async def _exercise_outage(
                 assert trial_run["status"] == "failed"
                 with sqlite.engine.connect() as conn:
                     row = deliveries.get_delivery(conn, trial_run["delivery_id"])
-                    assert row["dispatch_text"] == "original event" and row["state"] == "retired"
-                    summaries = conn.scalars(select(messages.c.content_text).where(
-                        messages.c.session_id == sender, messages.c.type == "notify",
-                    )).all()
-                assert summaries == [f"These runs couldn't finish; retry them if you still need the results: {first.id}"]
+                assert row["dispatch_text"] == "original event" and row["state"] == "retired"
+                assert not restarted.flush_outage_action_summaries(), "a sibling is still held in this episode"
+                await line.recover()
+                assert restarted.flush_outage_action_summaries()
+                assert not restarted.flush_outage_action_summaries()
+                assert [run.prompt for run in requests.list_pending() if run.session_id == sender and "retry them" in run.prompt] == [
+                    f"Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {first.id}"
+                ]
                 return
             started_turn.clear()
             line.now += timedelta(seconds=1)
@@ -323,9 +494,13 @@ async def _exercise_outage(
                     with sqlite.engine.connect() as conn:
                         row = deliveries.get_delivery(conn, requests.get_run(first.id)["delivery_id"])
                         assert row["state"] == "accepted"
-                        assert conn.scalars(select(messages.c.content_text).where(
-                            messages.c.session_id == sender, messages.c.type == "notify",
-                        )).all() == [f"These runs couldn't finish; retry them if you still need the results: {first.id}"]
+                    assert not gate.flush_outage_action_summaries(), "no notice while the sibling is held"
+                    line.now += timedelta(minutes=1)
+                    await line.recover()
+                    assert gate.flush_outage_action_summaries()
+                    assert [run.prompt for run in requests.list_pending() if run.session_id == sender and "retry them" in run.prompt] == [
+                        f"Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {first.id}"
+                    ]
                     return
                 assert metrics() == (2, 0)
                 assert all(requests.get_run(run.id)["status"] in {"queued", "running"} for run in (first, collateral))

@@ -70,9 +70,20 @@ Queued inputs then start in original order. A definitive pre-write refusal or
 another positively unprocessed outage keeps the input held without a notice.
 Once native acceptance is possible, resumption requires the exact restored
 identity; ambiguity preserves the input and Run references but never resends
-it automatically. An action summary carries only the caller's Run references,
-never another Session's text. Accepted typed chat stays in its conversation
-with the existing Retry action; it is not part of the trial cohort.
+it automatically. A live launch with the same ambiguity settles without a
+service restart. Only a definitive pre-write signal, not an exception class,
+permits the input to stay held for a retry. An archived, missing, switched,
+or otherwise unavailable target cannot block an eligible Session's trial.
+
+Across the source outage episode, Avibe accumulates Run references by caller
+and creates at most one waking summary per caller. It waits until qualifying
+recovery (and the active trial's outcome is known) or until no trial or held
+work on that episode remains. Archived or removed source Sessions no longer
+count as eligible held work. If the caller's own route is cooling, the summary
+itself waits as a held input; it can supply that route's half-open trial. It
+never quotes another Session's text or wakes a Session about its own outage.
+Accepted typed chat stays in its conversation with the existing Retry action;
+it is not part of the trial cohort.
 
 Run failure and carry notices stay recorded but do not start a Turn on a
 route that is cooling or waiting for its first retry. A notice that fails

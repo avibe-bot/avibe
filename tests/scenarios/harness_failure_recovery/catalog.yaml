@@ -4488,6 +4488,34 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_held_delivery_scan_leaves_its_session_partition_free
+  - id: HFR-497
+    name: an ended trial launch cannot wedge its Session or replay an unconfirmed native write
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_live_outage_trial_without_native_receipt
+  - id: HFR-498
+    name: a changed-route or invalid oldest hold does not strand an eligible peer
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_ineligible_oldest_outage_hold_does_not_block_peer
+  - id: HFR-499
+    name: the action summary wakes each caller once after its source outage episode ends
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_completed_outage_episode_wakes_caller_once
+  - id: HFR-500
+    name: a restart before the native fence can launch the original trial claim
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_trial_restart_before_fence_can_launch_the_original_claim
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor

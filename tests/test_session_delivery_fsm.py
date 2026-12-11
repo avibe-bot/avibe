@@ -5042,8 +5042,10 @@ def test_second_unknown_start_retires_delivery_and_unblocks_fifo(managers, recov
             assert conn.execute(select(agent_runs.c.delivery_id).where(agent_runs.c.id == run_id)).scalar_one() == held["id"]
         asyncio.run(restarted.recover_durable_delivery_state())
         assert len(starts) == 1
+        assert restarted.flush_outage_action_summaries()
+        assert not restarted.flush_outage_action_summaries()
         with engine.connect() as conn:
-            assert conn.scalars(select(messages.c.content_text).where(messages.c.session_id == "ses_caller")).all() == [
+            assert conn.scalars(select(agent_runs.c.prompt).where(agent_runs.c.session_id == "ses_caller")).all() == [
                 "These runs couldn't finish; retry them if you still need the results: run-unknown-start-retry",
             ]
         return

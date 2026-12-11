@@ -148,7 +148,7 @@ from storage.background import (
     resolve_run_at,
     task_schedule_generation,
 )
-from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, is_failure_notice_run
+from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, is_failure_notice_run, is_outage_action_run
 from storage.models import agent_sessions, scope_settings, scopes
 from storage.pagination import PageRequest, PageResult, page_sequence
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
@@ -6000,6 +6000,7 @@ class ScheduledTaskService:
                 return
             try:
                 await self._drain_recovered_activity_outputs()
+                await self._drain_outage_action_summaries()
                 self._request_mobile_probe(periodic=True)
                 store_changed = self.store.maybe_reload()
                 request_store_changed = self.request_store.maybe_reload()
@@ -6678,6 +6679,13 @@ class ScheduledTaskService:
             logger.warning("Could not check model recovery for failure notice Run=%s", run_id, exc_info=True)
             return False
 
+    async def _drain_outage_action_summaries(self) -> None:
+        manager = getattr(self.controller, "session_turns", None)
+        flush = getattr(manager, "flush_outage_action_summaries", None)
+        if callable(flush) and await self._run_runtime_sync(flush) is True:
+            self._drain_dirty = True
+            self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
+
     async def _process_pending_request(
         self,
         pending: TaskExecutionRequest,
@@ -6696,9 +6704,9 @@ class ScheduledTaskService:
         registration = self._runtime_work_tokens.get(RuntimeWorkLane.REQUESTS)
         self._request_capacity_reservations.add(pending.id)
         try:
-            if is_failure_notice_run(pending.source_kind, pending.source_actor) and (
-                await self._failure_notice_waits_for_model(pending.session_id, pending.id)
-            ):
+            if is_failure_notice_run(pending.source_kind, pending.source_actor) and not is_outage_action_run(
+                pending.source_kind, pending.source_actor,
+            ) and await self._failure_notice_waits_for_model(pending.session_id, pending.id):
                 # Keep the durable Run queued. The next scan advances past it
                 # without making later requests take this Session's backoff.
                 self._defer_failure_notice(pending.id)
@@ -6831,9 +6839,9 @@ class ScheduledTaskService:
                 # keeps waiting and must not look sweepable while it does.
                 self.request_store.record_skip_reason(pending.id, reason=SKIP_REASON_SESSION_BUSY)
                 continue
-            if is_failure_notice_run(pending.source_kind, pending.source_actor) and (
-                await self._failure_notice_waits_for_model(pending.session_id, pending.id)
-            ):
+            if is_failure_notice_run(pending.source_kind, pending.source_actor) and not is_outage_action_run(
+                pending.source_kind, pending.source_actor,
+            ) and await self._failure_notice_waits_for_model(pending.session_id, pending.id):
                 continue
             request = self._claim_pending_request(pending)
             if request is None:
@@ -10594,7 +10602,21 @@ class ScheduledTaskService:
                 failure_code=FAILURE_CODE_SESSION_TURN_GATE_UNAVAILABLE,
             )
         if session_id and gate is not None:
-            if raw_delivery_intent == LEGACY_AGENT_RUN_DELIVERY_SEND_NOW:
+            spec = metadata or {}
+            if is_outage_action_run(spec.get("source_kind"), spec.get("source_actor")):
+                hub = getattr(self.controller, "model_hub_service", None)
+                hold_route = None
+                if hub is not None:
+                    selected = await self._run_runtime_sync(self._failure_notice_route, session_id)
+                    hold_route = await hub.held_notice_route(*selected)
+                # An outcome should never steer into an active Turn. It is a real
+                # input: if held, the Delivery owner may select it as the trial.
+                context.platform_specific["outage_action_notice"] = True
+                state = await gate.submit_scheduled(
+                    session_id, context, message, delivery_intent="queue", outage_hold_route=hold_route,
+                    outage_action_notice=True,
+                )
+            elif raw_delivery_intent == LEGACY_AGENT_RUN_DELIVERY_SEND_NOW:
                 state = await gate.submit_scheduled(
                     session_id,
                     context,

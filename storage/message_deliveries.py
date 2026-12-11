@@ -2337,12 +2337,14 @@ def _carry_reason(turn: dict[str, Any]) -> str | None:
 OUTAGE_TRIAL_KIND = "outage_trial"
 
 
+def outage_trial_claim(delivery: dict[str, Any], turn_id: str) -> dict[str, Any] | None:
+    return next((event for event in _history(delivery.get("delivery_history_json"))["events"]
+                 if isinstance(event, dict) and event.get("kind") == OUTAGE_TRIAL_KIND and event.get("turn_id") == turn_id), None)
+
+
 def is_outage_trial(delivery: dict[str, Any], turn_id: str) -> bool:
     """Only a claim for this exact Turn opts out of ordinary start replay."""
-    return any(
-        isinstance(event, dict) and event.get("kind") == OUTAGE_TRIAL_KIND and event.get("turn_id") == turn_id
-        for event in _history(delivery.get("delivery_history_json"))["events"]
-    )
+    return outage_trial_claim(delivery, turn_id) is not None
 
 
 TURN_CARRY_RELEASE_KIND = "turn_carry_release"
@@ -2350,19 +2352,24 @@ TURN_CARRY_RELEASE_KIND = "turn_carry_release"
 
 def waiting_for_external_input(delivery: dict[str, Any]) -> bool:
     """Parked: carried after its third failing successor, it waits for new work."""
-    events = _history(delivery.get("delivery_history_json"))["events"]
-    parked = any(
-        isinstance(event, dict) and event.get("kind") == TURN_CARRY_HISTORY_KIND and event.get("wait_for_input")
-        for event in events
-    )
-    return parked and not any(
-        isinstance(event, dict) and event.get("kind") == TURN_CARRY_RELEASE_KIND for event in events
-    )
+    for event in reversed(_history(delivery.get("delivery_history_json"))["events"]):
+        if event.get("kind") == TURN_CARRY_RELEASE_KIND:
+            return False
+        if event.get("kind") == TURN_CARRY_HISTORY_KIND and event.get("wait_for_input"):
+            return True
+    return False
 
 
 #: ``agent_runs.source_actor`` suffix of the notices a carry sends its senders.
 TURN_CARRY_NOTICE_ACTOR_MARKER = ":turn-carry-"
 AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER = ":notice:"
+
+
+OUTAGE_ACTION_ACTOR_SUFFIX = f"{TURN_CARRY_NOTICE_ACTOR_MARKER}outage"
+
+
+def is_outage_action_run(source_kind: Any, source_actor: Any) -> bool:
+    return source_kind == "callback" and str(source_actor or "").endswith(OUTAGE_ACTION_ACTOR_SUFFIX)
 
 
 def is_failure_notice_run(source_kind: Any, source_actor: Any) -> bool:
@@ -2371,7 +2378,7 @@ def is_failure_notice_run(source_kind: Any, source_actor: Any) -> bool:
     actor = str(source_actor or "")
     return actor.endswith((
         f"{TURN_CARRY_NOTICE_ACTOR_MARKER}parked", f"{TURN_CARRY_NOTICE_ACTOR_MARKER}exhausted",
-        f"{TURN_CARRY_NOTICE_ACTOR_MARKER}outage",
+        OUTAGE_ACTION_ACTOR_SUFFIX,
         f"{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}failed", f"{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}canceled",
     ))
 
@@ -2379,7 +2386,9 @@ def is_failure_notice_run(source_kind: Any, source_actor: Any) -> bool:
 def outage_route(conn: Connection, delivery: dict[str, Any]) -> tuple[str, str] | None:
     """Exact outage carries only; PR 1's ordinary parked rows do not qualify."""
     carry = turn_carry(delivery)
-    if not carry or not waiting_for_external_input(delivery):
+    if not carry or not waiting_for_external_input(delivery) or any(
+        event.get("kind") == "outage_binding_changed" for event in _history(delivery.get("delivery_history_json"))["events"]
+    ):
         return None
     route = carry.get("outage_route")
     if isinstance(route, list) and len(route) == 2 and all(isinstance(value, str) and value for value in route):
@@ -2405,6 +2414,36 @@ def outage_trial_slots(conn: Connection, route: tuple[str, str], *, verified: bo
     return bool(turn and (turn["state"] == "starting" or (not verified and turn["state"] == "active")))
 
 
+def outage_route_state(conn: Connection, route: tuple[str, str]) -> dict[str, Any]:
+    return _json_object(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _outage_success_key(route))))
+
+
+def is_outage_action_delivery(delivery: dict[str, Any]) -> bool:
+    return any(
+        isinstance(event, dict) and event.get("kind") == "outage_action_notice"
+        for event in _history(delivery.get("delivery_history_json"))["events"]
+    )
+
+
+def no_automatic_unknown_start_replay(delivery: dict[str, Any], turn_id: str) -> bool:
+    return is_outage_trial(delivery, turn_id) or is_outage_action_delivery(delivery)
+
+
+def park_outage_action_delivery(conn: Connection, delivery_id: str, route: tuple[str, str], *, state: str = "reserved") -> None:
+    """Transfer a new caller notice to the very same held-input lane."""
+    row = get_delivery(conn, delivery_id)
+    updated = cas_delivery(
+        conn, delivery_id, expected_version=int(row["version"]), expected_states=(state,),
+        values={"state": "queued"} if state == "reserved" else {}, history_event={
+            "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": None,
+            "original_id": delivery_id, "wait_for_input": True, "outage_route": list(route),
+        },
+    )
+    if updated is None:
+        raise RuntimeError("Outage notice lost its new Delivery reservation")
+    mark_outage_route_waiting(conn, route)
+
+
 def _outage_slot_key(route: tuple[str, str]) -> str:
     return "harness_outage_turn:" + _canonical_json(route)
 
@@ -2415,8 +2454,8 @@ def record_outage_trial_slot(conn: Connection, route: tuple[str, str], turn_id: 
     conn.execute(statement.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
 
 
-def oldest_outage_hold(conn: Connection, route: tuple[str, str]) -> dict[str, Any] | None:
-    """Find the oldest live queued Delivery, never scanning accepted history."""
+def outage_holds(conn: Connection, route: tuple[str, str]) -> list[dict[str, Any]]:
+    """Live FIFO candidates; Session and route eligibility belong to the runtime owner."""
     rows = conn.execute(select(message_deliveries).join(
         agent_sessions, agent_sessions.c.id == message_deliveries.c.session_id,
     ).where(
@@ -2424,11 +2463,8 @@ def oldest_outage_hold(conn: Connection, route: tuple[str, str]) -> dict[str, An
         agent_sessions.c.agent_backend == route[0],
         message_deliveries.c.state == "queued",
         message_deliveries.c.delivery_history_json.like('%"wait_for_input":true%'),
-    )).mappings()
-    return min(
-        (dict(row) for row in rows if outage_route(conn, dict(row)) == route),
-        key=lambda row: (row["submitted_at"], row["id"]), default=None,
-    )
+    ).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)).mappings()
+    return [dict(row) for row in rows if outage_route(conn, dict(row)) == route]
 
 
 def _outage_success_key(route: tuple[str, str]) -> str:
@@ -2446,7 +2482,7 @@ def record_outage_route_success(conn: Connection, route: tuple[str, str], observ
     key = _outage_success_key(route)
     pending = conn.execute(select(state_meta.c.value_json, state_meta.c.updated_at).where(state_meta.c.key == key)).one_or_none()
     info = _json_object(pending.value_json) if pending else {}
-    if not pending or info.get("verified") or datetime.fromisoformat(pending.updated_at) > datetime.fromisoformat(observed_at):
+    if not pending or info.get("verified") or _utc_instant(pending.updated_at) > _utc_instant(observed_at):
         return False
     written = conn.execute(update(state_meta).where(
         state_meta.c.key == key, state_meta.c.value_json == pending.value_json,
@@ -2457,9 +2493,20 @@ def record_outage_route_success(conn: Connection, route: tuple[str, str], observ
 def mark_outage_route_waiting(conn: Connection, route: tuple[str, str]) -> None:
     # Equality is generation-based, not wall-clock time. A late steer can add
     # an older original input while a read-only FIFO scan is in progress.
-    values = {"value_json": _canonical_json({"generation": uuid.uuid4().hex}), "updated_at": turn_now_iso()}
+    prior = outage_route_state(conn, route)
+    episode = prior.get("episode") if not prior.get("verified") and not prior.get("closed") else None
+    values = {"value_json": _canonical_json({"generation": uuid.uuid4().hex, "episode": episode or uuid.uuid4().hex}),
+              "updated_at": turn_now_iso()}
     statement = sqlite_insert(state_meta).values(key=_outage_success_key(route), **values)
     conn.execute(statement.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+
+
+def close_outage_episode(conn: Connection, route: tuple[str, str], episode: str) -> None:
+    current = outage_route_state(conn, route)
+    if current.get("episode") == episode and not current.get("closed"):
+        conn.execute(update(state_meta).where(state_meta.c.key == _outage_success_key(route)).values(
+            value_json=_canonical_json({**current, "closed": True}),
+        ))
 
 
 def has_verified_outage_recovery(conn: Connection, delivery: dict[str, Any], route: tuple[str, str]) -> bool:
@@ -2470,8 +2517,12 @@ def has_verified_outage_recovery(conn: Connection, delivery: dict[str, Any], rou
         return False
     carry = turn_carry(delivery) or {}
     source = get_turn(conn, str(carry.get("source_turn_id") or ""))
-    terminal_at = (source or {}).get("terminal_at")
-    return bool(terminal_at and datetime.fromisoformat(terminal_at) <= datetime.fromisoformat(row.updated_at))
+    terminal_at = (source or {}).get("terminal_at") or delivery.get("submitted_at")
+    return bool(terminal_at and _utc_instant(terminal_at) <= _utc_instant(row.updated_at))
+
+
+def _utc_instant(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def _is_new_work(conn: Connection, delivery: Mapping[str, Any]) -> bool:
