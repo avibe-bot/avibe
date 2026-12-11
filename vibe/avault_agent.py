@@ -359,14 +359,61 @@ class AvaultAgentManager:
             self._wait_for_socket_locked()
             self._record_binary_identity_locked()
 
-    def reset(self) -> None:
+    def reset(self) -> int:
         with self.lifecycle_lock(create_parent=False):
             self._terminate_process_locked()
+            reaped = self._reap_superseded_agents_locked(keep_live_owner=False)
             self._spawned_binary = None
             self._spawned_store_args = None
             self._spawned_identity = None
             self._spawned_fingerprint = None
             self.binary_identity_path.unlink(missing_ok=True)
+            return reaped
+
+    def reap_superseded_agents(self, *, keep_live_owner: bool = True) -> int:
+        """Terminate orphaned or superseded ``avault agent`` processes bound to this socket path.
+
+        When ``keep_live_owner`` is True, any live listener currently serving ``self.socket_path``
+        is preserved (and if the socket is connectable or ambiguous but its peer PID cannot be
+        attested, no process is terminated). Only same-UID ``avault agent`` processes whose
+        ``--socket`` path matches ``self.socket_path`` are ever targeted.
+        """
+        with self.lifecycle_lock(create_parent=False):
+            return self._reap_superseded_agents_locked(keep_live_owner=keep_live_owner)
+
+    def _reap_superseded_agents_locked(self, *, keep_live_owner: bool) -> int:
+        if os.name == "nt":
+            return 0
+        keep_pids: set[int] = set()
+        reaped = 0
+        if keep_live_owner:
+            if self._process is not None and self._process.poll() is None:
+                if type(self._process.pid) is int and self._process.pid > 1:
+                    keep_pids.add(self._process.pid)
+            socket_exists = False
+            try:
+                socket_exists = stat.S_ISSOCK(self.socket_path.lstat().st_mode)
+            except FileNotFoundError:
+                socket_exists = False
+            except OSError:
+                return 0
+            if socket_exists:
+                live_pid, connected_or_ambiguous = _probe_socket_owner_pid(self.socket_path)
+                if live_pid is not None:
+                    keep_pids.add(live_pid)
+                elif connected_or_ambiguous:
+                    # Socket appears live or ambiguous but peer PID could not be attested;
+                    # fail closed so we never kill an active agent we could not identify.
+                    return 0
+        else:
+            live_pid, _ = _probe_socket_owner_pid(self.socket_path)
+            if live_pid is not None:
+                if _terminate_verified_agent_pid(live_pid, socket_path=self.socket_path):
+                    reaped += 1
+                keep_pids.add(live_pid)
+
+        reaped += _reap_matching_agent_processes(self.socket_path, keep_pids=keep_pids)
+        return reaped
 
     def _has_existing_agent_locked(self) -> bool:
         if self._process is not None and self._process.poll() is None:
@@ -638,6 +685,161 @@ def _socket_peer_pid(sock: socket.socket) -> int | None:
     except OSError:
         return None
     return None
+
+
+def _probe_socket_owner_pid(path: Path) -> tuple[int | None, bool]:
+    """Return ``(peer_pid, live_or_ambiguous)`` for a Unix socket path.
+
+    ``live_or_ambiguous`` is False only when the path is absent, not a socket, or
+    definitively refused (no live listener). When True and ``peer_pid`` is None,
+    callers preserving a live owner must fail closed.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        return None, True
+    if not stat.S_ISSOCK(mode):
+        return None, False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.2)
+            sock.connect(str(path))
+            pid = _socket_peer_pid(sock)
+            if type(pid) is int and pid > 1 and pid != os.getpid():
+                return pid, True
+            return None, True
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None, False
+    except OSError:
+        return None, True
+
+
+def _normalized_socket_path(value: Path | str) -> str:
+    raw = str(value)
+    try:
+        return os.path.realpath(raw)
+    except OSError:
+        return os.path.abspath(raw)
+
+
+def _cmdline_matches_avault_agent_socket(cmdline: list[str] | tuple[str, ...] | None, socket_path: Path) -> bool:
+    """Return True only for an ``avault`` binary invoked as ``agent`` on ``socket_path``."""
+    if not cmdline or not isinstance(cmdline[0], str):
+        return False
+    exe_name = Path(cmdline[0]).name.lower()
+    if exe_name not in {"avault", "avault.exe"}:
+        return False
+    args = list(cmdline[1:])
+    idx = 0
+    # Optional top-level `--store <backend>` / `--store=<backend>` before `agent`.
+    while idx < len(args):
+        token = args[idx]
+        if token == "--store":
+            idx += 2
+            continue
+        if token.startswith("--store="):
+            idx += 1
+            continue
+        break
+    if idx >= len(args) or args[idx] != "agent":
+        return False
+    target_raw = str(socket_path)
+    target_real = _normalized_socket_path(socket_path)
+    agent_args = args[idx + 1 :]
+    i = 0
+    while i < len(agent_args):
+        token = agent_args[i]
+        candidate: str | None = None
+        if token == "--socket" and i + 1 < len(agent_args):
+            candidate = agent_args[i + 1]
+            i += 2
+        elif token.startswith("--socket="):
+            candidate = token.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+            continue
+        if candidate and (candidate == target_raw or _normalized_socket_path(candidate) == target_real):
+            return True
+    return False
+
+
+def _terminate_verified_agent_pid(
+    pid: int,
+    *,
+    socket_path: Path,
+    expected_create_time: float | None = None,
+) -> bool:
+    if os.name == "nt" or type(pid) is not int or pid <= 1 or pid == os.getpid():
+        return False
+    try:
+        import psutil
+    except ImportError:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        uids = proc.uids()
+        if uids.real != os.getuid():
+            return False
+        create_time = proc.create_time()
+        if expected_create_time is not None and abs(create_time - expected_create_time) > 0.05:
+            return False
+        if not _cmdline_matches_avault_agent_socket(proc.cmdline(), socket_path):
+            return False
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+            return True
+        except psutil.TimeoutExpired:
+            # Re-verify identity before escalating to SIGKILL so PID reuse is never hit.
+            if (
+                proc.is_running()
+                and abs(proc.create_time() - create_time) <= 0.05
+                and _cmdline_matches_avault_agent_socket(proc.cmdline(), socket_path)
+            ):
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except psutil.TimeoutExpired:
+                    pass
+            return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return False
+
+
+def _reap_matching_agent_processes(socket_path: Path, *, keep_pids: set[int]) -> int:
+    if os.name == "nt":
+        return 0
+    try:
+        import psutil
+    except ImportError:
+        return 0
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    reaped = 0
+    for proc in psutil.process_iter(["pid", "uids", "cmdline", "create_time"]):
+        try:
+            info = proc.info
+            pid = info.get("pid")
+            if type(pid) is not int or pid <= 1 or pid == my_pid or pid in keep_pids:
+                continue
+            uids = info.get("uids")
+            if uids is None or uids.real != my_uid:
+                continue
+            cmdline = info.get("cmdline")
+            if not _cmdline_matches_avault_agent_socket(cmdline, socket_path):
+                continue
+            if _terminate_verified_agent_pid(
+                pid,
+                socket_path=socket_path,
+                expected_create_time=info.get("create_time"),
+            ):
+                reaped += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+    return reaped
 
 
 def _remove_stale_agent_socket(path: Path) -> None:

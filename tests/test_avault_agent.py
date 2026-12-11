@@ -712,3 +712,128 @@ def test_socket_fingerprint_fails_closed_on_mismatched_or_unavailable_peer_pid(t
     finally:
         stop.set()
         srv.join(2.0)
+
+
+def test_cmdline_matches_avault_agent_socket_enforces_binary_and_exact_socket(tmp_path):
+    from vibe.avault_agent import _cmdline_matches_avault_agent_socket
+
+    target = tmp_path / "run" / "avault.sock"
+    other = tmp_path / "other" / "avault.sock"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    other.parent.mkdir(parents=True, exist_ok=True)
+
+    # Positive cases: pre-rc11 `--store file` after or before `agent`, `--socket=`, plain form.
+    assert _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", str(target), "--idle-timeout-secs", "3600"],
+        target,
+    )
+    assert _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--store", "file", "--socket", str(target)],
+        target,
+    )
+    assert _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "--store", "file", "agent", f"--socket={target}"],
+        target,
+    )
+    assert _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "--store=file", "agent", "--socket", str(target)],
+        target,
+    )
+
+    # Negative cases: different home socket, non-avault wrapper/python, non-agent subcommand, missing --socket.
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", str(other)],
+        target,
+    )
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/usr/bin/python3", "helper.py", "agent", "--socket", str(target)],
+        target,
+    )
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "seal", "--name", "FOO", "--socket", str(target)],
+        target,
+    )
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--idle-timeout-secs", "3600"],
+        target,
+    )
+
+
+def test_reap_superseded_agents_preserves_attested_live_owner_and_reaps_orphans(monkeypatch):
+    import os
+    from types import SimpleNamespace
+    import vibe.avault_agent as avault_agent_mod
+
+    base = Path(tempfile.mkdtemp(prefix="avault-reap-", dir="/tmp"))
+    socket_path = base / "avault.sock"
+    other_socket = base / "other.sock"
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve():
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(4)
+            listener.settimeout(0.1)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                conn.close()
+
+    srv = threading.Thread(target=_serve, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+
+    terminated: list[int] = []
+    my_uid = os.getuid()
+
+    def _fake_proc(pid: int, cmdline: list[str], uid: int = my_uid):
+        return SimpleNamespace(
+            info={"pid": pid, "uids": SimpleNamespace(real=uid), "cmdline": cmdline, "create_time": 1000.0 + pid}
+        )
+
+    fake_procs = [
+        _fake_proc(2001, ["/usr/local/bin/avault", "agent", "--socket", str(socket_path)]),  # live owner
+        _fake_proc(1001, ["/old/avault", "agent", "--store", "file", "--socket", str(socket_path)]),  # orphan 1
+        _fake_proc(1002, ["/old/avault", "--store", "file", "agent", "--socket", str(socket_path)]),  # orphan 2
+        _fake_proc(3001, ["/usr/local/bin/avault", "agent", "--socket", str(other_socket)]),  # other home
+        _fake_proc(4001, ["/old/avault", "agent", "--socket", str(socket_path)], uid=my_uid + 1),  # other uid
+    ]
+
+    try:
+        import psutil
+
+        monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(fake_procs))
+        monkeypatch.setattr(
+            avault_agent_mod,
+            "_terminate_verified_agent_pid",
+            lambda pid, *, socket_path, expected_create_time=None: terminated.append(pid) or True,
+        )
+        manager = AvaultAgentManager(socket_path=socket_path)
+
+        # When peer PID is attested as 2001, keep 2001 and reap only same-UID/same-socket orphans 1001 & 1002.
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 2001)
+        assert manager.reap_superseded_agents(keep_live_owner=True) == 2
+        assert terminated == [1001, 1002]
+
+        # When peer PID attestation returns None against a live socket, fail closed and reap nobody.
+        terminated.clear()
+        monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(fake_procs))
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
+        assert manager.reap_superseded_agents(keep_live_owner=True) == 0
+        assert terminated == []
+
+        # On explicit reset() (rotation), terminate both the inherited live listener 2001 and orphans 1001 & 1002.
+        terminated.clear()
+        monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(fake_procs))
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 2001)
+        reaped = manager.reset()
+        assert reaped == 3
+        assert terminated == [2001, 1001, 1002]
+        assert 3001 not in terminated and 4001 not in terminated
+    finally:
+        stop.set()
+        srv.join(2.0)
