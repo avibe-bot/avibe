@@ -166,15 +166,41 @@ def test_after_a_burst_a_real_phrase_is_still_heard():
     assert abs(utterance.stats()["onset_ms"] - 1180) <= 4 * endpoint.FRAME_MS
 
 
-def test_the_microphone_restart_pop_is_neither_speech_nor_floor():
-    samples = burst(0.3, 11653, 66) + noise(6, 4, 67)
-    utterance = endpoint.Utterance(None, [4, 5, 6, 3, 4, 5], guard=endpoint.LISTEN_GUARD_FRAMES)
-    for pcm in pack(samples):
-        reason = utterance.feed(pcm)
-        if reason:
-            break
-    assert reason == "no_speech" and utterance.stats()["short_bursts"] == 0
-    assert max(utterance.quiet) < 50  # The burst never became floor.
+@pytest.mark.parametrize("lead", [0.0, 0.03], ids=["frame-aligned", "straddling"])
+def test_the_microphone_restart_pop_is_not_a_word_and_never_floor(lead):
+    """The CoreS3 pop at listen/start (~0.18 s, RMS 9000-12500) with no guard window."""
+    samples = noise(lead, 4, 65) + burst(0.18, 11653, 66) + noise(6, 4, 67)
+    reason, _, utterance = run(pack(samples), quiet=[4, 5, 6, 3, 4, 5])
+    stats = utterance.stats()
+    if lead == 0.0:
+        assert reason == "no_speech" and stats["short_bursts"] == 1
+    else:  # Straddling four frames it may pass as a word; then STT refuses it and the turn is not heard.
+        assert reason in {"no_speech", "silence"} and stats["voiced_ms"] <= 4 * endpoint.FRAME_MS
+    assert max(utterance.quiet) < 50  # The pop never became floor.
+
+
+def test_an_immediate_short_reply_is_heard():
+    """"好" right after listen/start: four voiced frames from the first frame, then quiet."""
+    samples = speech(0.24, 900, 4, 68, syllables=1 / 0.24) + noise(1.5, 4, 69)
+    reason, _, utterance = run(pack(samples), quiet=[4, 5, 6, 3, 4, 5])
+    assert reason == "silence" and utterance.stats()["onset_ms"] == 0
+
+
+@pytest.mark.parametrize(("name", "samples"), [
+    ("steady loud frames", noise(0.42, 3000, 100)),
+    ("a knock", burst(0.12, 6000, 101) + noise(0.12, 4, 102)),
+])
+def test_a_stalled_stream_never_sends_an_unvalidated_candidate(name, samples):
+    """The wall clock ends capture when frames stop; the candidate is judged like any other."""
+    reason, _, utterance = run(pack(samples), quiet=[4, 5, 6, 3, 4, 5])
+    assert reason is None and utterance.started, name  # A provisional start, then the device stalls.
+    assert utterance.expire() == "wall_no_speech" and not utterance.started and utterance.frames == []
+
+
+def test_a_stalled_stream_after_real_speech_is_still_transcribed():
+    reason, _, utterance = run(pack(noise(0.3, 4, 103) + speech(1.0, 900, 4, 104)), quiet=[4, 5, 6, 3, 4, 5])
+    assert reason is None and utterance.started
+    assert utterance.expire() == "wall_max" and utterance.frames
 
 
 @pytest.mark.parametrize("carried", [None, [4, 5, 6, 3, 4, 5]], ids=["cold", "after-a-quiet-board"])
@@ -573,13 +599,18 @@ TAIL = pack(burst(0.18, 11653, 70) + noise(5.6, 4, 71))
 
 
 @pytest.mark.asyncio
-async def test_the_speaker_tail_after_a_long_reply_does_not_end_the_conversation(voice_codec):  # noqa: F811
-    """Real-board repro (B2, D2): a burst right after playback went to STT and failed the whole call."""
-    conversation, scope, events, wake = conversation_with([SAID, TAIL])
+async def test_the_microphone_pop_after_a_long_reply_does_not_end_the_conversation(voice_codec):  # noqa: F811
+    """Real-board repro (B2, D2): the pop at the next listen/start went to STT and failed the call.
+    Now it is dropped as too short, or (if it passes as a word) STT's refusal makes it not heard."""
+    from avibe_device.host import HostFailure
+
+    refused = HostFailure("device_voice_unavailable", "voice_upstream_unavailable")
+    scope = Transcripts(["你好", refused])
+    conversation, scope, events, wake = conversation_with([SAID, TAIL, NOTHING], scope=scope)
     await drive(conversation, wake)
-    assert [call[0] for call in scope.calls] == ["open", "transcribe", "answer", "speech"]  # No second STT.
-    first, second = turns(events)
-    assert first["outcome"] == "ok" and second["outcome"] == "no_speech" and second["guard_ms"] > 0
+    assert [call[0] for call in scope.calls].count("answer") == 1  # Nothing answered the pop.
+    outcomes = [turn["outcome"] for turn in turns(events)]
+    assert outcomes[0] == "ok" and outcomes[-1] == "no_speech" and set(outcomes[1:-1]) <= {"not_heard"}
     assert end(events)["outcome"] == "ok"
 
 
@@ -595,19 +626,7 @@ async def test_the_room_floor_carries_to_the_next_connection(voice_codec):  # no
     await drive(conversation, wake)
     first = turns(events)[0]
     assert first["outcome"] == "ok" and first["floor"] < 20
-    assert first["onset_ms"] <= (endpoint.LISTEN_GUARD_FRAMES + 2) * endpoint.FRAME_MS
-
-
-def test_a_speaker_who_starts_at_once_loses_nothing_to_the_listen_guard():
-    samples = speech(1.2, 586, 4, 75) + noise(1.0, 4, 76)
-    utterance = endpoint.Utterance(None, [4, 5, 6, 3, 4, 5], guard=endpoint.LISTEN_GUARD_FRAMES)
-    for pcm in pack(samples):
-        if utterance.feed(pcm):
-            break
-    stats = utterance.stats()
-    assert stats["onset_ms"] <= (endpoint.LISTEN_GUARD_FRAMES + 1) * endpoint.FRAME_MS
-    # The guarded frames are the preroll: the audio sent to STT starts at the first frame.
-    assert pack(samples).index(utterance.frames[0]) <= 2
+    assert first["onset_ms"] <= 2 * endpoint.FRAME_MS
 
 
 class Transcripts(ScriptedScope):

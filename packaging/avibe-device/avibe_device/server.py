@@ -12,7 +12,7 @@ from uuid import uuid4
 from aiohttp import WSMsgType, web
 
 from .attempt import confirm
-from .codec import FRAME_MS, LISTEN_GUARD_FRAMES, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
+from .codec import FRAME_MS, MAX_FRAMES, NO_SPEECH_FRAMES, SHORT_CLIP_FRAMES, Codec, Utterance
 from .host import Host
 from .pairing import Pairing
 
@@ -331,7 +331,7 @@ class Conversation:
                 self.phase = phase
                 marks[phase] = now
 
-            utterance = Utterance(self.threshold, quiet, guard=LISTEN_GUARD_FRAMES if self.threshold is None else 0)
+            utterance = Utterance(self.threshold, quiet)
             try:
                 self.request_id = str(uuid4())
                 self.codec.decoder.reset_state()
@@ -387,12 +387,12 @@ class Conversation:
         listening_since = time.monotonic()
         while True:
             if utterance.started:
-                limit, late = utterance.onset_at + MAX_SPEECH_SECONDS, "wall_max"
+                limit = utterance.onset_at + MAX_SPEECH_SECONDS
             else:
-                limit, late = listening_since + NO_SPEECH_SECONDS, "wall_no_speech"
+                limit = listening_since + NO_SPEECH_SECONDS
             remaining = limit - time.monotonic()
             if remaining <= 0:
-                return late
+                return utterance.expire()  # Judged like a frame end; never unvalidated audio to STT.
             try:
                 event = await self.event(remaining)
             except asyncio.TimeoutError:

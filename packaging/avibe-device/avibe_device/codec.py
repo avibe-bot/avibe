@@ -122,12 +122,11 @@ MIN_VOICED_FRAMES = 4
 # Speech keeps most frames above the end level between its onset and its end; keystrokes and knocks
 # leave most of them at the floor.
 VOICED_SHARE = 0.5
-# The first frames after listen/start can carry the microphone powering back up: the CoreS3 turns
-# its ADC off after 15 s without reads (any turn whose STT + answer + TTS + playback took longer),
-# and the restart pop measured ~0.18 s at RMS 9000-12500 from the first frame. These frames never
-# start an utterance and never become floor; they are kept as preroll, so a speaker who starts at
-# once loses nothing.
-LISTEN_GUARD_FRAMES = 5
+# The CoreS3 powers its ADC off after 15 s without reads, and the restart pop at the next
+# listen/start (~0.18 s, RMS 9000-12500) is handled by the rules above and below rather than by
+# ignoring the first frames, so an immediate short reply ("好") is still heard: three or four pop
+# frames are dropped as too short for a word, never become floor (they are above the start level),
+# and a pop that does reach STT is refused there and ends the turn as not heard.
 # A clip with fewer voiced frames than this (0.48 s) whose transcript comes back empty or refused
 # was not heard: the turn ends quietly and listening goes on, the conversation does not fail.
 SHORT_CLIP_FRAMES = 8
@@ -145,9 +144,8 @@ class Utterance:
     NO_SPEECH_FRAMES (``no_speech``). ``threshold`` fixes both levels (legacy v1); None adapts.
     ``quiet`` carries the previous round's non-speech samples on the same connection."""
 
-    def __init__(self, threshold: int | None = None, quiet: list[int] | None = None, guard: int = 0):
+    def __init__(self, threshold: int | None = None, quiet: list[int] | None = None):
         self.fixed = threshold
-        self.guard = guard  # Leading frames that never start an utterance or become floor.
         self.voiced_frames = 0
         self.quiet: list[int] = list(quiet or [])[-FLOOR_WINDOW:]
         self.frames: list[bytes] = []
@@ -189,9 +187,6 @@ class Utterance:
 
         level = audioop.rms(pcm, 2)
         self.levels.append(level)
-        if len(self.levels) <= self.guard:
-            self.preroll = (self.preroll + [pcm])[-PREROLL_FRAMES:]
-            return None
         if not self.started:
             self.preroll = (self.preroll + [pcm])[-PREROLL_FRAMES:]
             if level >= self.start_level:
@@ -247,6 +242,19 @@ class Utterance:
         self.voiced_frames = voiced
         return reason
 
+    def expire(self) -> str:
+        """The wall clock ran out before the frames did (the device stopped sending). A candidate
+        is judged exactly as at a frame end: unconfirmed, too short or too sparse is no speech."""
+        if self.started and (self.fixed is not None or self.confirmed):
+            if self._finish(len(self.levels), "wall_max") == "wall_max":
+                return "wall_max"
+        elif self.started:
+            self.false_onsets += 1
+        self.started = self.confirmed = False
+        self.onset, self.onset_frame, self.onset_at = 0, None, None
+        self.frames = []
+        return "wall_no_speech"
+
     def _confirm(self, level: int) -> str | None:
         """Settle a provisional start (adaptive only). Returns an end reason if the round ends."""
         earlier = self.levels[max(0, self.onset_frame - PREROLL_FRAMES):-1]
@@ -271,12 +279,12 @@ class Utterance:
         """Numbers only: frame energies, thresholds in force and decisions, never audio or text."""
         levels = sorted(self.levels) or [0]
         ms = lambda frame: None if frame is None else frame * FRAME_MS  # noqa: E731
-        before = (self.levels[:self.onset_frame] if self.onset_frame is not None else self.levels)[self.guard:]
+        before = self.levels[:self.onset_frame] if self.onset_frame is not None else self.levels
         return {"frames": len(self.levels), "rms_min": levels[0], "rms_median": levels[len(levels) // 2],
                 "rms_max": levels[-1], "floor": self.floor, "start_level": self.start_level,
                 "end_level": self.end_level, "floor_samples": len(self.quiet),
                 "above_permille": min(1000, 1000 * self.above // len(before)) if before else 0,
-                "false_onsets": self.false_onsets, "short_bursts": self.short_bursts, "guard_ms": self.guard * FRAME_MS, "voiced_ms": self.voiced_frames * FRAME_MS, "onset_ms": ms(self.onset_frame), "end_ms": ms(self.end_frame),
+                "false_onsets": self.false_onsets, "short_bursts": self.short_bursts, "voiced_ms": self.voiced_frames * FRAME_MS, "onset_ms": ms(self.onset_frame), "end_ms": ms(self.end_frame),
                 "buffered_ms": len(self.frames) * FRAME_MS if self.started else 0}
 
     def wav(self) -> bytes:
