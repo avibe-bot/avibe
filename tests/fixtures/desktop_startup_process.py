@@ -37,6 +37,10 @@ cli = _startup_import("vibe.cli")
 runtime = _startup_import("vibe.runtime")
 install_generations = _startup_import("vibe.install_generations")
 
+# With no server arguments, set up these same imports and stop before binding a listener.
+if len(sys.argv) == 1:
+    sys.exit(0)
+
 scratch = Path(sys.argv[1])
 mode, delay, housekeeping = sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
 case = sys.argv[5]

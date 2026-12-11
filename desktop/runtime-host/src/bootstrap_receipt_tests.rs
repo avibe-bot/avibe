@@ -63,9 +63,14 @@ impl Fixture {
             std::fs::create_dir_all(&home).unwrap();
             command.env(key, home);
         }
-        let mut child = command
+        command
             .current_dir(&scratch)
-            .arg(root.join("tests/fixtures/desktop_startup_process.py"))
+            .arg(root.join("tests/fixtures/desktop_startup_process.py"));
+        if case == "eof" {
+            // The EOF contract starts with a ready fixture, not a cold Python tree.
+            warm_fixture_imports(&mut command);
+        }
+        command
             .arg(&scratch)
             .arg(if receipt { "receipt" } else { "legacy" })
             .arg(delay.to_string())
@@ -73,9 +78,9 @@ impl Fixture {
             .arg(case)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .expect("fixture Python starts");
+            .stderr(Stdio::from(stderr));
+        let spawn_started = std::time::Instant::now();
+        let mut child = command.spawn().expect("fixture Python starts");
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let endpoint = scratch.join("endpoint");
         while !endpoint.exists() {
@@ -88,6 +93,12 @@ impl Fixture {
                 panic!("fixture initialization timed out: {}", diagnostic_tail(&stderr_path));
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if case == "eof" {
+            eprintln!(
+                "fixture: endpoint_from_spawn_ms={}",
+                spawn_started.elapsed().as_millis()
+            );
         }
         Arc::new(Self {
             origin: LoopbackOrigin::parse(&std::fs::read_to_string(endpoint).unwrap()).unwrap(),
@@ -143,6 +154,29 @@ impl Drop for Fixture {
             child.wait().ok();
         }
         std::fs::remove_dir_all(&self.scratch).ok();
+    }
+}
+
+// Without the server arguments the same fixture exits immediately after its imports.
+fn warm_fixture_imports(command: &mut Command) {
+    let started = std::time::Instant::now();
+    let mut setup = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("fixture import warm-up starts");
+    loop {
+        if let Some(status) = setup.try_wait().expect("poll fixture import warm-up") {
+            eprintln!("fixture: import_warmup_ms={}", started.elapsed().as_millis());
+            assert!(status.success(), "fixture import warm-up exited {status}");
+            return;
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            setup.kill().expect("terminate timed-out fixture import warm-up");
+            setup.wait().expect("reap fixture import warm-up");
+            panic!("fixture import warm-up timed out after 60s");
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
