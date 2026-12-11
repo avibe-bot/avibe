@@ -992,6 +992,18 @@ def test_sensitive_request_markers_match_legacy_and_single_level_directory_addit
         assert selected(scope(legacy, scoped, config_path)) == expected_windows_config
 
 
+@pytest.mark.parametrize("path", [
+    "uv.lock", "pyproject.toml", "desktop/runtime-sources.json",
+    "desktop/scripts/build-runtime-bundle.py", "desktop/scripts/acceptance-runtime-layout.json",
+])
+def test_acceptance_wheel_layout_inputs_require_manifest_guard(path):
+    from scripts.ci_fast_pr import selected
+
+    # Test a one-file PR so that another changed file cannot mask a routing gap.
+    _, jobs = selected(scope(path))
+    assert "manifest-consistency" in jobs
+
+
 @pytest.mark.parametrize('path', [
     '.github/sensitive-requests/sub/pr-123.md',
     '.github/sensitive-requests/a/b/pr-123.md',

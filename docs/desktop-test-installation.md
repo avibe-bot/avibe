@@ -120,6 +120,25 @@ Acceptance covers master's packaging layout, not changes to its signing policy.
 New plist keys, native code paths or entitlement-bearing entrypoints require a
 reviewed master change. The signer does not launch the app or its Runtime.
 
+When pinned Apple silicon wheels change the native library inventory, update
+`desktop/scripts/acceptance-runtime-layout.json` in the dependency PR. For
+new entries, record the exact runtime path and Mach-O type, the wheel name,
+version and `uv.lock` SHA-256, and matching SHA-256 values for the unsigned
+bundle member and the upstream wheel member. Remove a stale entry only after
+verifying it is no longer shipped: admission requires exact inventory equality.
+The Linux `manifest-consistency` job checks `.so` and `.dylib` paths and types
+from the hash-verified wheels without importing them. It does not build sdists,
+inspect the standalone Python/Node distributions, or replace full admission.
+
+The initial layout reference is `gh-v3.2.12rc3`. Its Argon2 addition was
+verified against unsigned build `48755684786`: the type-8 member
+`Crypto/Protocol/_argon2_core.abi3.so` under `python/lib/python3.12/site-packages/`
+comes from `pycryptodome-4.7.0-cp39-abi3-macosx_10_9_universal2.whl`.
+The wheel SHA-256 matches `uv.lock`
+(`370919b3a7494d3a2d22950f94d6f67c87366b6e83a19782bf2d5a8f28de65f9`), and the
+member SHA-256 matches in both archives
+(`44b8cb64d71e306927d91d33a47cc7d7693e5105ae6ed7cdf7968565ebce130e`).
+
 To remove the private Runtime and Avibe-managed backend installations, choose
 **Uninstall Avibe…** in the application's first menu and confirm, then remove
 the macOS app or use the Windows system uninstaller. Removing only the app does

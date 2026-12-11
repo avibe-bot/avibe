@@ -21,7 +21,11 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[1] / "desktop/scripts"
 sys.path.insert(0, str(SCRIPTS))
 import acceptance_archives as archives
+import acceptance_wheel_layout as wheel_layout
 import macos_acceptance_signing as acceptance
+
+REVIEWED_MACHO = acceptance.LAYOUT["macho_types"]
+ARGON2 = "python/lib/python3.12/site-packages/Crypto/Protocol/_argon2_core.abi3.so"
 
 builder = runpy.run_path(str(SCRIPTS / "build-runtime-bundle.py"))
 VERSION = "3.2.12-acceptance.1"
@@ -198,6 +202,52 @@ def test_untrusted_package_refused_before_identity_or_signing(package, tmp_path,
     with pytest.raises(archives.AdmissionError, match=reason):
         acceptance.admit_app(archive, tmp_path / "work", VERSION if case != "dispatch" else "3.2.12-rc.1")
     assert set(tmp_path.iterdir()) == before
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("unlisted", "unreviewed runtime Mach-O: python/lib/extra.dylib"),
+    ("absent", "runtime Mach-O inventory"),
+    ("wrong-type", "unreviewed runtime Mach-O: python/lib/libpython3.12.dylib"),
+])
+def test_runtime_inventory_requires_exact_paths_and_types(package, tmp_path, case, reason):
+    app, _ = package
+    payload = tmp_path / "admitted"
+    archives.read_runtime_zip(app / RUNTIME / "runtime.zip", payload)
+    _, target = acceptance.runtime_manifest(app)
+    acceptance.inspect_payload(payload, target)
+    if case == "unlisted":
+        put(payload, "python/lib/extra.dylib", DYLIB)
+    elif case == "absent":
+        (payload / LIB).unlink()
+    else:
+        put(payload, LIB, MACH)
+    with pytest.raises(archives.AdmissionError, match=reason):
+        acceptance.inspect_payload(payload, target)
+
+
+def test_reviewed_argon2_bundle_is_admitted(package, tmp_path):
+    app, _ = package
+    payload = tmp_path / "admitted"
+    archives.read_runtime_zip(app / RUNTIME / "runtime.zip", payload)
+    _, target = acceptance.runtime_manifest(app)
+    # Type 8 is MH_BUNDLE, observed independently from the unsigned artifact.
+    put(payload, ARGON2, struct.pack("<8I", 0xfeedfacf, 0x0100000c, 0, 8, 0, 0, 0, 0))
+    acceptance.LAYOUT["macho_types"].update({path: kind for path, kind in REVIEWED_MACHO.items() if path == ARGON2})
+    acceptance.inspect_payload(payload, target)
+
+
+@pytest.mark.parametrize("case", ["added", "removed", "type-changed"])
+def test_wheel_guard_reports_native_inventory_drift(tmp_path, case):
+    prefix = "python/lib/python3.12/site-packages/"
+    filename = "pkg/.dylibs/example.dylib"
+    expected = {prefix + filename: 6} if case != "added" else {}
+    if case != "removed":
+        put(tmp_path, filename, MACH if case == "type-changed" else DYLIB)
+    with pytest.raises(archives.AdmissionError) as error:
+        wheel_layout.check_inventory(tmp_path, prefix, expected)
+    expected_delta = {"added": "layout=absent, wheels=6", "removed": "layout=6, wheels=absent",
+                      "type-changed": "layout=6, wheels=2"}
+    assert f"{prefix}{filename}: {expected_delta[case]}" in str(error.value)
 
 
 @pytest.mark.parametrize("container", ["tar", "zip"])
