@@ -9,7 +9,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import case, exists, func, or_, select, text, update
+from sqlalchemy import and_, case, exists, func, or_, select, text, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
@@ -295,18 +295,29 @@ def dispatched_turn_query(run_id: str):
     )
 
 
-def turn_user_input_query(turn_id: str):
-    """Read the accepted input author, for both the start and any later steers."""
+def _person_input_query(turn_id: str):
+    # Show deliberately displays the human action as a Harness message, but keeps
+    # its specific sender name at admission, separate from the text it delivers.
+    from core.show_session_events import SHOW_TRIGGER_KIND
+
     return (
         select(messages.c.id)
         .select_from(message_deliveries.join(messages, messages.c.id == message_deliveries.c.message_id))
         .where(
             message_deliveries.c.turn_id == turn_id,
             message_deliveries.c.state == "accepted",
-            messages.c.author == "user",
+            or_(
+                messages.c.author == "user",
+                and_(messages.c.author == "harness", messages.c.author_name.in_(tuple(SHOW_TRIGGER_KIND.values()))),
+            ),
         )
         .limit(1)
     )
+
+
+def turn_took_person_input(conn: Connection, turn_id: str) -> bool:
+    """Whether this Turn accepted input from a person, at start or in a later steer."""
+    return conn.execute(_person_input_query(turn_id)).first() is not None
 
 
 def dispatched_turn_reply(conn: Connection, run_id: str) -> str:

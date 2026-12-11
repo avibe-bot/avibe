@@ -19,7 +19,7 @@ from storage.session_delegations import (
     candidate_query,
     dispatched_turn_reply,
     eligible_pair,
-    turn_user_input_query,
+    turn_took_person_input,
 )
 
 if TYPE_CHECKING:
@@ -105,7 +105,7 @@ class DelegationSafetyNet:
             if target is None:
                 return False
             recipient = str(pair["recipient_session_id"])
-            took_user_input = conn.execute(turn_user_input_query(pair["turn_id"])).first() is not None
+            took_user_input = turn_took_person_input(conn, pair["turn_id"])
             metadata = {
                 "source_session_id": recipient,
                 "delivery_intent": delivery_intent_for_trigger("callback"),
