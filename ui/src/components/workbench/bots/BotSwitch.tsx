@@ -26,7 +26,7 @@ export function BotConversationTitle({ bot }: { bot: Bot }) {
   const { t } = useTranslation();
   const isDesktop = useIsDesktop();
   const [open, setOpen] = useState(false);
-  const { bots, displayName, statusBySession } = useBots();
+  const { bots, mainBotUnavailable, displayName, statusBySession } = useBots();
   const { unreadBySession } = useWorkbenchInbox({ feed: false });
   const name = displayName(bot);
   if (isDesktop) {
@@ -38,7 +38,7 @@ export function BotConversationTitle({ bot }: { bot: Bot }) {
     );
   }
   const othersUnread = bots
-    .filter((each) => each.handle !== bot.handle)
+    .filter((each) => each.handle !== bot.handle && !(each.builtin && mainBotUnavailable))
     .reduce((sum, each) => sum + (unreadBySession[each.session_id] ?? 0), 0);
   return (
     <>
@@ -84,7 +84,7 @@ export function BotConversationTitle({ bot }: { bot: Bot }) {
 function BotSwitchList({ current, onDone }: { current: string; onDone: () => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { bots, canManage, atLimit, openProfile } = useBots();
+  const { bots, mainBotUnavailable, canManage, atLimit, openProfile } = useBots();
   // The rows' previews follow the Inbox feed while the sheet is open.
   useWorkbenchInbox();
   // No Bot moves under the finger picking one.
@@ -110,27 +110,43 @@ function BotSwitchList({ current, onDone }: { current: string; onDone: () => voi
         )}
       </div>
       <ul className="flex flex-col gap-1">
-        {bots.map((bot) => (
-          <li key={bot.handle}>
-            <BotSwitchRow
-              bot={bot}
-              selected={bot.handle === current}
-              onPick={() => {
-                onDone();
-                if (bot.handle !== current) navigate(botSessionPath(bot));
-              }}
-            />
-          </li>
-        ))}
+        {bots.map((bot) => {
+          const unavailable = bot.builtin && Boolean(mainBotUnavailable);
+          return (
+            <li key={bot.handle}>
+              <BotSwitchRow
+                bot={bot}
+                selected={bot.handle === current}
+                disabled={unavailable}
+                onPick={() => {
+                  if (unavailable) return;
+                  onDone();
+                  if (bot.handle !== current) navigate(botSessionPath(bot));
+                }}
+              />
+            </li>
+          );
+        })}
       </ul>
     </>
   );
 }
 
-/** One Bot in a list of Bots (ui/design: mobile/bot-conversation/switch): its face, with unread and
+/** One Bot in a list of Bots (ui/design: mobile/bot-conversation/switch,
+ *  home/main-bot-unavailable/switch-invalid-phone): its face, with unread and
  *  running; its name; what it is doing or last said; and when. A list that follows the previews
  *  keeps the Inbox feed on while it is open (`useWorkbenchInbox()`); the row only reads it. */
-export function BotSwitchRow({ bot, selected = false, onPick }: { bot: Bot; selected?: boolean; onPick: () => void }) {
+export function BotSwitchRow({
+  bot,
+  selected = false,
+  disabled = false,
+  onPick,
+}: {
+  bot: Bot;
+  selected?: boolean;
+  disabled?: boolean;
+  onPick: () => void;
+}) {
   const { t } = useTranslation();
   const { displayName, statusBySession } = useBots();
   const { inboxSessions, unreadBySession } = useWorkbenchInbox({ feed: false });
@@ -138,21 +154,26 @@ export function BotSwitchRow({ bot, selected = false, onPick }: { bot: Bot; sele
   // The main Bot's stored role is written for Agents; a row shows its UI copy.
   const role = botRole(bot, t('bots.mainRole'));
   const row = inboxSessions.find((session) => session.session_id === bot.session_id);
-  const running = statusBySession[bot.session_id] === 'running';
-  const unread = unreadBySession[bot.session_id] ?? 0;
-  const said = messageExcerpt(row?.preview_text) || role;
+  const running = !disabled && statusBySession[bot.session_id] === 'running';
+  const unread = disabled ? 0 : (unreadBySession[bot.session_id] ?? 0);
+  const said = disabled ? t('workbench.home.mainBotUnavailable') : (messageExcerpt(row?.preview_text) || role);
   return (
     <button
       type="button"
-      aria-current={selected ? 'page' : undefined}
-      onClick={onPick}
+      disabled={disabled}
+      aria-current={selected && !disabled ? 'page' : undefined}
+      onClick={disabled ? undefined : onPick}
       className={clsx(
         'flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition',
         // The open Bot: its avatar's edge lit (the shared selected look) on a soft row.
-        selected ? 'bg-mint-soft' : 'hover:bg-foreground/3',
+        disabled
+          ? 'cursor-not-allowed opacity-50'
+          : selected
+            ? 'bg-mint-soft'
+            : 'hover:bg-foreground/3',
       )}
     >
-      <BotFace avatar={bot.avatar} name={name} size={44} unread={unread} running={running} inList selected={selected} dotWell={selected ? 'bg-mint-soft' : 'bg-surface'} />
+      <BotFace avatar={bot.avatar} name={name} size={44} unread={unread} running={running} inList selected={selected && !disabled} dotWell={selected && !disabled ? 'bg-mint-soft' : 'bg-surface'} />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex items-center gap-1.5">
           <span className="truncate text-base font-semibold text-foreground">{name}</span>
@@ -173,8 +194,8 @@ export function BotSwitchRow({ bot, selected = false, onPick }: { bot: Bot; sele
         </span>
       </span>
       <span className="flex shrink-0 flex-col items-end gap-1">
-        {row && <span className="font-mono text-2xs text-muted">{formatRelativeTime(row.last_activity_at, t)}</span>}
-        {selected && <Check className="size-4 text-mint-ink" />}
+        {!disabled && row && <span className="font-mono text-2xs text-muted">{formatRelativeTime(row.last_activity_at, t)}</span>}
+        {selected && !disabled && <Check className="size-4 text-mint-ink" />}
       </span>
     </button>
   );

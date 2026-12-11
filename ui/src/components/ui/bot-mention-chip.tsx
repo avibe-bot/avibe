@@ -30,9 +30,10 @@ export const BotMentionChip: React.FC<BotMentionChipProps> = ({
 }) => {
   const { t } = useTranslation();
   const inRouter = useInRouterContext();
-  const { botForHandle, displayName } = useBots();
+  const { botForHandle, mainBotUnavailable, displayName } = useBots();
   const bot = botForHandle(handle);
-  const canOpen = interactive && Boolean(bot);
+  const unavailable = Boolean(bot?.builtin && mainBotUnavailable);
+  const canOpen = interactive && Boolean(bot) && !unavailable;
   const name = bot ? displayName(bot) : null;
   const tooltip = name ?? undefined;
   const translated = name !== null ? t('bots.mentionName', { name }) : null;

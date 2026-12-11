@@ -26,10 +26,16 @@ import { useMainBotRoute, useNoModel } from './useMainBot';
 const MAIN_BOT_PATH = botSessionPath({ session_id: MAIN_BOT_SESSION_ID });
 
 /**
- * The Owner's home (ui/design: home/home/a-new-desktop … c-ready-phone): the group whose last block
+ * The Owner's home (ui/design: home/home/a-new-desktop … c-ready-phone; unavailable:
+ * home/main-bot-unavailable/invalid-desktop … archived-phone): the group whose last block
  * is a composer addressed to the main Bot, with no project to pick. Sending is a message in the main
  * Bot's conversation, and the home opens that conversation once the message is in. Its route is the
  * one the conversation's own picker shows: the Agent is the Bot's, so only the model and effort move.
+ *
+ * When the owner's Bot roster (`BotsProvider.mainBotUnavailable`, the single source shared with
+ * `BotStrip`, `BotSwitch`, and `WorkbenchMobileTabBar`) reports that the main Bot cannot be opened,
+ * the home replaces the main Bot surface and composer with one status line and no controls so a
+ * person cannot compose into an unopened conversation.
  *
  * With no model one thing leads: the greeting introduces the Bot, the suggestions go quiet, and the
  * composer is disabled, offering "Add a model" where its route goes (Settings · Models).
@@ -40,13 +46,14 @@ export function MainBotHome() {
   const location = useLocation();
   const surfaceActive = useRouteSurfaceActive();
   const { capabilities } = useInstanceAuthorization();
-  const { mainBot, displayName } = useBots();
+  const { mainBot, mainBotUnavailable, displayName } = useBots();
+  const unavailable = Boolean(mainBotUnavailable);
   const { projects } = useWorkbenchProjectsTree();
   const composerRef = useRef<ComposerHandle>(null);
-  const route = useMainBotRoute(true);
+  const route = useMainBotRoute(!unavailable);
   // The main Bot's own Agent decides which backend has to supply its model.
   const backend = route.agent?.backend ?? route.session?.agent_backend ?? null;
-  const noModel = useNoModel(backend, capabilities.can_manage_instance);
+  const noModel = useNoModel(backend, capabilities.can_manage_instance && !unavailable);
   const name = mainBot ? displayName(mainBot) : t('bots.mainDefaultName');
   const recentProject = projects ? sortProjectsByRecent(projects)[0]?.display_name ?? null : null;
   const asks = useHomeAsks({ member: false, project: recentProject });
@@ -127,6 +134,20 @@ export function MainBotHome() {
       setSending(false);
     }
   };
+
+  if (unavailable) {
+    // ui/design: home/main-bot-unavailable/invalid-desktop … archived-phone
+    return (
+      <HomeLayout>
+        <p
+          role="status"
+          className="rounded-2xl border border-edge bg-surface px-5 py-4 text-center text-sm text-muted shadow-elevation-0"
+        >
+          {t('workbench.home.mainBotUnavailable')}
+        </p>
+      </HomeLayout>
+    );
+  }
 
   const addModel = () => navigate(MODEL_HUB_SETTINGS_PATH, { state: settingsOverlayContinuationState(location) });
   const session = route.session;

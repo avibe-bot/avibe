@@ -4565,6 +4565,7 @@
       "placeholder": "Message {{name}}…",
       "noModelPlaceholder": "Talk once it has a model",
       "addModel": "Add a model",
+      "mainBotUnavailable": "The main Bot can't be opened right now. Your other Bots are not affected.",
       "inputPlaceholder": "Tell the agent what you want…",
       "noProjectForChat": "No projects yet — add one before starting a chat",
       "computerUse": {

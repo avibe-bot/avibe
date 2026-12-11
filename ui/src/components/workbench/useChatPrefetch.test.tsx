@@ -66,4 +66,9 @@ describe('useChatPrefetch', () => {
     render(withBots({ mainBot }, '/inbox', <Probe rows={[]} ready />));
     expect(prefetch).toHaveBeenCalledWith([], { pinned: 'ses_main', open: null });
   });
+
+  it('does not pin the main Bot conversation when the roster reports it unavailable', () => {
+    render(withBots({ mainBot, mainBotUnavailable: 'main_session_invalid' }, '/inbox', <Probe rows={rows(8)} ready />));
+    expect(prefetch).toHaveBeenCalledWith(recent, { pinned: null, open: null });
+  });
 });

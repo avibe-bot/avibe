@@ -85,16 +85,17 @@ import { ToastProvider } from '../context/ToastProvider';
 import { WorkbenchInboxContext, type InboxState } from '../context/WorkbenchInboxContext';
 import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '../context/WorkbenchProjectsContext';
 import en from '../i18n/en.json';
+import zh from '../i18n/zh.json';
 import { resetCoalescedWrites } from '../lib/useCoalescedWrite';
 import { resetOpenSessionRowWrites } from './workbench/sessionRowRefresh';
-import type { Bot } from '../lib/bots';
+import { MAIN_BOT_UNAVAILABLE_CODES, type Bot, type MainBotUnavailableCode } from '../lib/bots';
 import { Workbench } from './Workbench';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
   lng: 'en',
   fallbackLng: 'en',
-  resources: { en: { translation: en } },
+  resources: { en: { translation: en }, zh: { translation: zh } },
   interpolation: { escapeValue: false },
 });
 
@@ -106,7 +107,7 @@ const main = bot('main', 'Vibey', true);
 const pm = bot('pm', 'PM');
 
 const botsState = (overrides: Partial<BotsState> = {}): BotsState => ({
-  enabled: true, canManage: true, bots: [main, pm], loaded: true, listed: true, mainBot: main, limit: null, atLimit: false,
+  enabled: true, canManage: true, bots: [main, pm], loaded: true, listed: true, mainBot: main, mainBotUnavailable: null, limit: null, atLimit: false,
   statusBySession: {},
   botForSession: () => undefined, botForAgent: () => undefined, botForHandle: () => undefined,
   displayName: (each) => each.display_name,
@@ -176,9 +177,10 @@ beforeEach(() => {
   newSession.send.mockResolvedValue({ sessionId: 'ses_new' });
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   vi.clearAllMocks();
+  await i18n.changeLanguage('en');
   // The Session writers are module state shared with the conversation; each case starts clean.
   resetCoalescedWrites();
   resetOpenSessionRowWrites();
@@ -259,6 +261,33 @@ describe('the Owner home (ui/design: home/home/c-ready-desktop)', () => {
     renderHome();
     await user.click(screen.getByRole('button', { name: en.workbench.home.asks.startInProject }));
     expect(textbox().value).toBe(en.workbench.home.asks.startNewProjectAsk);
+  });
+});
+
+describe('the Owner home when the main Bot cannot be opened (ui/design: home/main-bot-unavailable/*)', () => {
+  const expectedCopy = {
+    en: "The main Bot can't be opened right now. Your other Bots are not affected.",
+    zh: '主伙伴暂时打不开，其他伙伴不受影响。',
+  } as const;
+
+  it.each(
+    MAIN_BOT_UNAVAILABLE_CODES.flatMap((code) => (['en', 'zh'] as const).map((lng) => [code, lng] as [MainBotUnavailableCode, 'en' | 'zh'])),
+  )('shows the exact single status line with no composer or controls for %s in %s', async (code, lng) => {
+    await i18n.changeLanguage(lng);
+    api.getMainSession.mockResolvedValue({ status: 409, session: null });
+    const bots = code === 'main_session_invalid'
+      ? botsState({ mainBotUnavailable: code, bots: [main, pm], mainBot: main })
+      : botsState({ mainBotUnavailable: code, bots: [pm], mainBot: null });
+    renderHome({ bots });
+
+    const status = screen.getByRole('status');
+    expect(status.textContent).toBe(expectedCopy[lng]);
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryAllByRole('button')).toHaveLength(0);
+    expect(screen.queryAllByRole('link')).toHaveLength(0);
+    expect(api.getMainSession).not.toHaveBeenCalled();
+    expect(api.getBackendConnection).not.toHaveBeenCalled();
+    expect(posts.calls).toEqual([]);
   });
 });
 

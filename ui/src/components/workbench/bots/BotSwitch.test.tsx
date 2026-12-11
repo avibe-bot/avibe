@@ -179,4 +179,41 @@ describe('BotConversationTitle', () => {
     fireEvent.click(within(sheet).getByRole('button', { name: /PM/ }));
     expect(screen.getByTestId('route').textContent).toBe('ses_pm');
   });
+
+  // ui/design: home/main-bot-unavailable/switch-invalid-phone
+  it('excludes an unavailable main Bot from unread count and disables its row while other Bots still switch', () => {
+    renderTitle('ses_cso', { ...state, mainBotUnavailable: 'main_session_invalid' });
+    const trigger = screen.getByRole('button', { name: 'bots.switchBot:{"name":"Security lead"}' });
+    // ses_main's 1 unread is excluded; only ses_pm's 2 unread remain.
+    expect(within(trigger).getByLabelText('bots.othersUnread:{"count":2}').textContent).toBe('2');
+
+    fireEvent.click(trigger);
+    const sheet = screen.getByRole('dialog');
+    const mainRow = within(sheet).getByRole('button', { name: /Vibey/ }) as HTMLButtonElement;
+    expect(mainRow.disabled).toBe(true);
+    expect(mainRow.textContent).toContain('workbench.home.mainBotUnavailable');
+    fireEvent.click(mainRow);
+    expect(screen.getByTestId('route').textContent).toBe('ses_cso');
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    fireEvent.click(within(sheet).getByRole('button', { name: /PM/ }));
+    expect(screen.getByTestId('route').textContent).toBe('ses_pm');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('lists and switches between remaining Bots when main is absent in main_session_archived', () => {
+    const remaining = team.filter((each) => !each.builtin);
+    renderTitle('ses_cso', {
+      ...state,
+      bots: remaining,
+      mainBot: null,
+      mainBotUnavailable: 'main_session_archived',
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'bots.switchBot:{"name":"Security lead"}' }));
+    const sheet = screen.getByRole('dialog');
+    expect(within(sheet).getAllByRole('listitem')).toHaveLength(2);
+    expect(within(sheet).queryByRole('button', { name: /Vibey/ })).toBeNull();
+    fireEvent.click(within(sheet).getByRole('button', { name: /PM/ }));
+    expect(screen.getByTestId('route').textContent).toBe('ses_pm');
+  });
 });

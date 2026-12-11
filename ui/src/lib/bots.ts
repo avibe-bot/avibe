@@ -35,6 +35,22 @@ export type Bot = {
  *  the system Bots do not. An install from before the limit can be over it. */
 export type BotLimit = { count: number; max: number };
 
+/** Closed diagnostic codes `GET /api/bots` attaches for an owner when the main
+ *  Bot cannot be opened (same codes `GET /api/sessions/main` returns with 409). */
+export const MAIN_BOT_UNAVAILABLE_CODES = [
+  'builtin_agent_unavailable',
+  'main_session_archived',
+  'main_session_invalid',
+] as const;
+
+export type MainBotUnavailableCode = (typeof MAIN_BOT_UNAVAILABLE_CODES)[number];
+
+export function parseMainBotUnavailable(value: unknown): MainBotUnavailableCode | null {
+  return typeof value === 'string' && (MAIN_BOT_UNAVAILABLE_CODES as readonly string[]).includes(value)
+    ? (value as MainBotUnavailableCode)
+    : null;
+}
+
 /** Whether adding a Bot waits until one is removed. Unknown limits never block:
  *  the server still refuses, and the add dialog then says why. */
 export function botLimitReached(limit: BotLimit | null | undefined): boolean {
