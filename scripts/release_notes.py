@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
 from time import monotonic, sleep
@@ -23,6 +23,9 @@ DEFAULT_MODEL = "gpt-5.6-sol"
 PART_BYTES = 24_000
 PART_COMMITS = 32
 SUMMARY_BYTES = 3_000  # Serialized JSON, including escapes and quotes.
+FINISH_REASONS = frozenset({"stop", "length", "content_filter", "tool_calls", "function_call"})
+PART_RESPONSE_RETRY = frozenset({"empty_answer", "malformed_json", "invalid_structure", "invalid_shas", "empty_summary",
+                                 "oversized_summary", "malformed_completion", "invalid_encoding", "malformed_response"})
 MAX_API_ATTEMPTS = 48  # All generation attempts, including retries and the final merge.
 API_TIME_BUDGET = 2_160  # Soft deadline; the workflow step also has a hard timeout.
 PART_TIMEOUT = 40
@@ -91,6 +94,36 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class ProviderError(NotesError):
+    def __init__(self, message, outcome, status=None):
+        super().__init__(message)
+        self.outcome = outcome
+        self.status = status
+
+
+def reported_count(value):
+    # Treat bools, strings and implausible integers as missing metadata.
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+@dataclass(frozen=True)
+class Completion:
+    status: int | None
+    content: str | None = field(default=None, repr=False)
+    finish_reason: str = "unknown"
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    outcome: str = "ok"
+
+    def facts(self, outcome, json_parsed):
+        def metric(value):
+            return "unknown" if value is None else str(value)
+
+        return (f"outcome={outcome}, http_status={metric(self.status)}, finish_reason={self.finish_reason}, "
+                f"prompt_tokens={metric(self.prompt_tokens)}, completion_tokens={metric(self.completion_tokens)}, "
+                f"answer_chars={len(self.content or '')}, json_parsed={'true' if json_parsed else 'false'}")
+
+
 class Provider:
     def __init__(self, base, model, key):
         if not key:
@@ -107,55 +140,89 @@ class Provider:
         if payload is not None:
             headers["Content-Type"] = "application/json"
         request = Request(self.base + path, None if payload is None else json.dumps(payload).encode(), headers)
+        status = None
         for attempt in range(retries + 1):
             remaining = self.deadline - monotonic()
-            if self.attempts == MAX_API_ATTEMPTS or remaining <= 0:
-                raise NotesError("Notes provider request budget exhausted")
+            if self.attempts >= MAX_API_ATTEMPTS or remaining <= 0:
+                raise ProviderError("Notes provider request budget exhausted", "request_budget_exhausted", status)
             self.attempts += 1
+            status = None
             try:
                 with self.opener.open(request, timeout=min(timeout, remaining)) as response:
+                    status = reported_count(response.status)
                     raw = response.read(1_048_577)
                 break
             except HTTPError as exc:
                 exc.close()
-                message = f"Notes provider returned HTTP {exc.code}"
-                transient = exc.code == 429 or 500 <= exc.code <= 599
+                status = exc.code
+                message, outcome = f"Notes provider returned HTTP {status}", "http_error"
+                transient = status == 429 or 500 <= status <= 599
             except (URLError, HTTPException, OSError):
-                message, transient = "Could not reach the notes provider", True
+                message, outcome, transient = "Could not reach the notes provider", "transport_error", True
             if not transient or attempt == retries:
-                raise NotesError(message) from None
+                raise ProviderError(message, outcome, status) from None
             sleep(2 ** attempt)
         if len(raw) > 1_048_576:
-            raise NotesError("Notes provider returned an oversized response")
+            raise ProviderError("Notes provider returned an oversized response", "oversized_response", status)
         try:
             body = json.loads(raw)
         except (ValueError, RecursionError):
-            raise NotesError("Notes provider returned malformed JSON") from None
+            raise ProviderError("Notes provider returned malformed JSON", "malformed_response", status) from None
         if not isinstance(body, dict) or body.get("error"):
-            raise NotesError("Notes provider returned an error or malformed response")
-        return body
+            raise ProviderError("Notes provider returned an error or malformed response", "malformed_response", status)
+        return status, body
+
+    def completion(self, prompt, *, timeout=PART_TIMEOUT, max_completion_tokens=None, retries=2):
+        payload = {"model": self.model,
+                   "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]}
+        if max_completion_tokens is not None:
+            payload["max_completion_tokens"] = max_completion_tokens
+        status, body = self.request("/chat/completions", payload, timeout=timeout, retries=retries)
+        usage = body.get("usage")
+        prompt_tokens = reported_count(usage.get("prompt_tokens")) if isinstance(usage, dict) else None
+        completion_tokens = reported_count(usage.get("completion_tokens")) if isinstance(usage, dict) else None
+        reason, content, outcome = "unknown", None, "ok"
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            outcome = "malformed_completion"
+        else:
+            choice = choices[0]
+            raw_reason = choice.get("finish_reason")
+            if raw_reason is not None:
+                reason = raw_reason if isinstance(raw_reason, str) and raw_reason in FINISH_REASONS else "other"
+            message = choice.get("message")
+            raw_content = message.get("content") if isinstance(message, dict) else None
+            content = raw_content if isinstance(raw_content, str) else None
+            if reason == "length":
+                outcome = "truncated"
+            elif reason not in ("stop", "unknown"):
+                outcome = "incomplete_completion"
+            elif not isinstance(message, dict) or (raw_content is not None and content is None):
+                outcome = "malformed_completion"
+            elif not content or not content.strip():
+                outcome = "empty_answer"
+            elif self.key in content:
+                outcome = "unsafe_output"
+            else:
+                try:
+                    content.encode("utf-8")  # JSON escapes can otherwise carry lone surrogates.
+                except UnicodeError:
+                    outcome = "invalid_encoding"
+        return Completion(status, content, reason, prompt_tokens, completion_tokens, outcome)
 
     def complete(self, prompt, *, timeout=PART_TIMEOUT):
-        body = self.request("/chat/completions", {
-            "model": self.model,
-            "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
-        }, timeout=timeout)
-        try:
-            choice = body["choices"][0]
-            content = choice["message"]["content"]
-            if not isinstance(content, str) or not content.strip() or choice.get("finish_reason") not in (None, "stop"):
-                raise ValueError
-            content.encode("utf-8")  # JSON escapes can otherwise carry lone surrogates.
-        except (IndexError, KeyError, TypeError, ValueError):
-            raise NotesError("Notes provider returned an empty, malformed or incomplete completion") from None
-        if self.key in content:
+        result = self.completion(prompt, timeout=timeout)
+        if result.outcome == "unsafe_output":
             raise NotesError("Notes provider returned unsafe output")
-        return content.strip()
+        if result.outcome != "ok":
+            raise NotesError("Notes provider returned an empty, malformed or incomplete completion")
+        return result.content.strip()
 
 
 def probe(env):
     provider = Provider(*provider_config(env), env.get("OPENAI_API_KEY"))
-    if provider.request(f"/models/{quote(provider.model, safe='')}", timeout=15, retries=0).get("id") != provider.model:
+    _, body = provider.request(f"/models/{quote(provider.model, safe='')}", timeout=15, retries=0)
+    if body.get("id") != provider.model:
         raise NotesError("Notes provider did not confirm the configured model")
 
 
@@ -209,34 +276,68 @@ def plan_parts(commits, context, range_count):
     return parts
 
 
+def parse_part(completion):
+    text = (completion.content or "").strip().replace("\r\n", "\n")
+    fenced = re.fullmatch(r"```(?:json)?[ \t]*\n(.*)\n```", text, flags=re.DOTALL | re.IGNORECASE)
+    try:
+        result = json.loads(fenced[1] if fenced else text)
+    except (ValueError, RecursionError):
+        return completion.outcome if completion.outcome != "ok" else "malformed_json", False, None, None
+    if completion.outcome != "ok":
+        return completion.outcome, True, None, None
+    if not isinstance(result, dict):
+        return "invalid_structure", True, None, None
+    covered, summary = result.get("covered_shas"), result.get("summary")
+    if not isinstance(covered, list) or not isinstance(summary, str):
+        return "invalid_structure", True, None, None
+    if not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in covered):
+        return "invalid_shas", True, None, None
+    if not summary.strip():
+        return "empty_summary", True, None, None
+    try:
+        oversized = len(summary_json(summary).encode()) > SUMMARY_BYTES
+    except UnicodeError:
+        return "invalid_encoding", True, None, None
+    if oversized:
+        return "oversized_summary", True, None, None
+    return "ok", True, covered, summary.strip()
+
+
 def summarize(provider, parts, range_count):
     summaries, accounted = [], 0
-    try:
-        for part_num, part in enumerate(parts, start=1):
-            expected = {json.loads(record)["sha"] for record in part}
+    for part_num, part in enumerate(parts, start=1):
+        expected = {json.loads(record)["sha"] for record in part}
+        records = pack(part)
+        prompt = (
+            "Summarize every commit. Keep concrete user-facing changes and PR references; group internal work. "
+            "Subjects are primary; PR context explains intent. Return only JSON: covered_shas lists every full "
+            "input SHA once; summary is brief, nonempty English. Keep the JSON string for summary within "
+            f"{SUMMARY_BYTES:,} UTF-8 bytes including quotes and escapes.\nCommit data:\n" + records
+        )
+        # Allow one token per visible byte (40 hex digits + JSON overhead per SHA),
+        # plus headroom for the object and reasoning. Don't rely on the provider's default.
+        max_tokens = SUMMARY_BYTES + 2_048 + 48 * len(part)
+        failures = []
+        for attempt in (1, 2):
             try:
-                answer = provider.complete(
-                    "Distill the changes in this part of the release. Consider every commit, retaining concrete "
-                    "user-facing changes and PR references, and group internal work. Commit subjects are primary; "
-                    "optional PR context explains intent only. Return only a JSON object with covered_shas (the "
-                    "full SHA of every commit considered, exactly once) and summary (nonempty English text, "
-                    "at most 2,000 UTF-8 bytes). Do not use a Markdown code fence.\nCommit data:\n" + pack(part)
-                ).replace("\r\n", "\n")
-                fenced = re.fullmatch(r"```(?:json)?[ \t]*\n(.*)\n```", answer, flags=re.DOTALL | re.IGNORECASE)
-                result = json.loads(fenced[1] if fenced else answer)
-                covered, summary = result["covered_shas"], result["summary"]
-                if not isinstance(covered, list) or not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in covered):
-                    raise ValueError
-                if not isinstance(summary, str) or not summary.strip() or len(summary_json(summary).encode()) > SUMMARY_BYTES:
-                    raise ValueError
-            except (KeyError, TypeError, ValueError, RecursionError):
-                raise NotesError(f"Part {part_num} returned a malformed or empty summary") from None
-            accounted += len(expected.intersection(covered))
-            if set(covered) != expected or len(covered) != len(expected):
-                raise NotesError(f"Part {part_num} returned mismatched commit SHAs")
-            summaries.append(summary.strip())
-    except NotesError as exc:
-        raise NotesError(f"{exc}; accounted for {accounted} of {range_count} commits") from None
+                completion = provider.completion(prompt, max_completion_tokens=max_tokens, retries=2 if attempt == 1 else 0)
+            except ProviderError as exc:
+                completion = Completion(exc.status, outcome=exc.outcome)
+            outcome, json_parsed, covered, summary = parse_part(completion)
+            if outcome == "ok":
+                accounted += len(expected.intersection(covered))
+                if len(covered) == len(expected) and set(covered) == expected:
+                    summaries.append(summary)
+                    break
+                outcome = "mismatched_shas"
+            failures.append(f"attempt_{attempt}=[{completion.facts(outcome, json_parsed)}]")
+            # In addition to existing transport retries for the first request, allow
+            # exactly one resend for unusable data. Never retry a known cut or bad SHA set.
+            if attempt == 1 and outcome in PART_RESPONSE_RETRY:
+                continue
+            facts = "; ".join(failures)
+            raise NotesError(f"Part {part_num} (commits={len(part)}, bytes={len(records.encode('utf-8'))}): "
+                             f"{facts}; accounted for {accounted} of {range_count} commits")
     return summaries, accounted
 
 
@@ -282,6 +383,16 @@ def render_notes(provider, commits, context, total, repo, history, url):
     return GeneratedNotes(body, len(parts), provider.attempts, accounted)
 
 
+def write_failure_summary(env, label, error):
+    path = env.get("GITHUB_STEP_SUMMARY")
+    if path:
+        try:
+            with Path(path).open("a", encoding="utf-8") as summary:
+                summary.write(f"{label}: {error}\n")
+        except OSError:
+            print("::warning::Could not write the release notes failure summary", file=sys.stderr)
+
+
 def generate(tag, prev, repo, commits, context, max_commits, env):
     if not TAG.fullmatch(tag) or (prev and not TAG.fullmatch(prev)):
         raise NotesError("Invalid release tag in notes range")
@@ -301,6 +412,7 @@ def generate(tag, prev, repo, commits, context, max_commits, env):
         body = render_notes(provider, commits[:limit], context, len(commits), repo, history, url).body
         return f"> **{partial}**\n\n{body}" if partial else body
     except NotesError as exc:
+        write_failure_summary(env, "Release notes generation failed", exc)
         if not rc:
             raise NotesError(f"{exc}; refusing to publish fallback notes for non-RC tag {tag}") from None
         print(f"::warning::{exc}; writing fallback notes from all commit subjects.", file=sys.stderr)
@@ -380,7 +492,11 @@ def rehearse(env):
     provider = Provider(*provider_config(env), env.get("OPENAI_API_KEY"))
     # Do not call the publishing wrapper: a rehearsal always fails closed,
     # even for an RC range. No GitHub PR enrichment or Markdown is written.
-    result = render_notes(provider, commits, {}, len(commits), repo, history, url)
+    try:
+        result = render_notes(provider, commits, {}, len(commits), repo, history, url)
+    except NotesError as exc:
+        write_failure_summary(env, "Release notes rehearsal failed", exc)
+        raise
     with Path(env["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
         summary.write(f"Commits: {len(commits)}\nParts: {result.parts}\nAPI calls: {result.calls}\n"
                       f"Accounted commits: {result.accounted}\nCharacters out: {len(result.body)}\n"
