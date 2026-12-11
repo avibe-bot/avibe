@@ -321,7 +321,10 @@ def test_complete_registered_api_management_inventory():
     # + 1 read-only credential health summary (Member, like Settings diagnostics).
     # + 4 Local database storage slimming diagnostics and control routes (Member, matching GET /api/doctor & POST /api/control).
     # + 1 Standard Vault TOTP code generation route (Member, matching Vault secret use; handler enforces per-secret ACL).
-    assert len(endpoints) == 437
+    # + 1 Desktop Vault handoff event (Member namespace, with instance management checked by the handler).
+    assert len(endpoints) == 438
+    assert ("POST", "/api/vault/desktop-passkey-handoff") in endpoints
+    assert http_authorization_policy("POST", "/api/vault/desktop-passkey-handoff").minimum_role == "member"
     assert ("POST", "/api/vault/secrets/{name}/totp") in endpoints
     assert http_authorization_policy("POST", "/api/vault/secrets/GITHUB_LOGIN/totp").minimum_role == "member"
     assert ("GET", "/api/storage/slim") in endpoints
