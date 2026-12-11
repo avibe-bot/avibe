@@ -715,7 +715,7 @@ def test_socket_fingerprint_fails_closed_on_mismatched_or_unavailable_peer_pid(t
 
 
 def test_cmdline_matches_avault_agent_socket_enforces_binary_and_exact_socket(tmp_path):
-    from vibe.avault_agent import _cmdline_matches_avault_agent_socket
+    from vibe.avault_agent import _cmdline_matches_avault_agent_socket, _exe_matches_avault
 
     target = tmp_path / "run" / "avault.sock"
     other = tmp_path / "other" / "avault.sock"
@@ -740,9 +740,13 @@ def test_cmdline_matches_avault_agent_socket_enforces_binary_and_exact_socket(tm
         target,
     )
 
-    # Negative cases: different home socket, non-avault wrapper/python, non-agent subcommand, missing --socket.
+    # Negative cases: different home socket, relative --socket, non-avault wrapper/python, non-agent, missing --socket.
     assert not _cmdline_matches_avault_agent_socket(
         ["/Users/x/.local/bin/avault", "agent", "--socket", str(other)],
+        target,
+    )
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", "avault.sock"],
         target,
     )
     assert not _cmdline_matches_avault_agent_socket(
@@ -757,6 +761,22 @@ def test_cmdline_matches_avault_agent_socket_enforces_binary_and_exact_socket(tm
         ["/Users/x/.local/bin/avault", "agent", "--idle-timeout-secs", "3600"],
         target,
     )
+
+    # Symlink at the socket entry aliasing another home must never match.
+    alias = tmp_path / "alias_run" / "avault.sock"
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    alias.symlink_to(other)
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", str(other)],
+        alias,
+    )
+
+    # Kernel-reported executable image checks (including upgraded/deleted Linux binaries).
+    assert _exe_matches_avault("/Users/x/.local/bin/avault")
+    assert _exe_matches_avault("/home/u/.local/bin/avault (deleted)")
+    assert not _exe_matches_avault("/usr/bin/python3")
+    assert not _exe_matches_avault("")
+    assert not _exe_matches_avault(None)
 
 
 def test_reap_superseded_agents_preserves_attested_live_owner_and_reaps_orphans(monkeypatch):
@@ -790,17 +810,26 @@ def test_reap_superseded_agents_preserves_attested_live_owner_and_reaps_orphans(
     terminated: list[int] = []
     my_uid = os.getuid()
 
-    def _fake_proc(pid: int, cmdline: list[str], uid: int = my_uid):
+    def _fake_proc(
+        pid: int,
+        cmdline: list[str],
+        uid: int = my_uid,
+        exe: str | None = "/usr/local/bin/avault",
+        create_time: float | None = None,
+    ):
+        ct = (1000.0 + pid) if create_time is None else create_time
         return SimpleNamespace(
-            info={"pid": pid, "uids": SimpleNamespace(real=uid), "cmdline": cmdline, "create_time": 1000.0 + pid}
+            info={"pid": pid, "uids": SimpleNamespace(real=uid), "exe": exe, "cmdline": cmdline, "create_time": ct}
         )
 
     fake_procs = [
         _fake_proc(2001, ["/usr/local/bin/avault", "agent", "--socket", str(socket_path)]),  # live owner
-        _fake_proc(1001, ["/old/avault", "agent", "--store", "file", "--socket", str(socket_path)]),  # orphan 1
+        _fake_proc(1001, ["/old/avault", "agent", "--store", "file", "--socket", str(socket_path)], exe="/old/avault (deleted)"),  # orphan 1
         _fake_proc(1002, ["/old/avault", "--store", "file", "agent", "--socket", str(socket_path)]),  # orphan 2
         _fake_proc(3001, ["/usr/local/bin/avault", "agent", "--socket", str(other_socket)]),  # other home
         _fake_proc(4001, ["/old/avault", "agent", "--socket", str(socket_path)], uid=my_uid + 1),  # other uid
+        _fake_proc(5001, ["/fake/avault", "agent", "--socket", str(socket_path)], exe="/usr/bin/python3"),  # forged argv0
+        SimpleNamespace(info={"pid": 6001, "uids": SimpleNamespace(real=my_uid), "exe": "/old/avault", "cmdline": ["/old/avault", "agent", "--socket", str(socket_path)], "create_time": None}),  # missing birth time
     ]
 
     try:
@@ -814,26 +843,83 @@ def test_reap_superseded_agents_preserves_attested_live_owner_and_reaps_orphans(
         )
         manager = AvaultAgentManager(socket_path=socket_path)
 
-        # When peer PID is attested as 2001, keep 2001 and reap only same-UID/same-socket orphans 1001 & 1002.
+        # Attested peer PID 2001: keep 2001, reap only verified same-UID/same-socket/avault-exe orphans 1001 & 1002.
         monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 2001)
         assert manager.reap_superseded_agents(keep_live_owner=True) == 2
         assert terminated == [1001, 1002]
 
-        # When peer PID attestation returns None against a live socket, fail closed and reap nobody.
+        # Unavailable peer PID against a live socket: fail closed for BOTH keep_live_owner=True and reset().
         terminated.clear()
         monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(fake_procs))
         monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
         assert manager.reap_superseded_agents(keep_live_owner=True) == 0
         assert terminated == []
+        assert manager.reset() == 0
+        assert terminated == []
 
-        # On explicit reset() (rotation), terminate both the inherited live listener 2001 and orphans 1001 & 1002.
+        # On explicit reset() with attested peer PID 2001, terminate 2001 + verified orphans 1001 & 1002 only.
         terminated.clear()
         monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(fake_procs))
         monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 2001)
         reaped = manager.reset()
         assert reaped == 3
         assert terminated == [2001, 1001, 1002]
-        assert 3001 not in terminated and 4001 not in terminated
+        assert not ({3001, 4001, 5001, 6001} & set(terminated))
+
+        # Missing parent directory skips sweep without enumerating processes.
+        missing_mgr = AvaultAgentManager(socket_path=base / "missing-run" / "avault.sock")
+        monkeypatch.setattr(psutil, "process_iter", lambda _attrs: (_ for _ in ()).throw(AssertionError("should not scan")))
+        assert missing_mgr.reap_superseded_agents(keep_live_owner=True) == 0
     finally:
         stop.set()
         srv.join(2.0)
+
+
+def test_terminate_verified_agent_pid_rejects_drifted_birth_time_and_non_avault_exe(monkeypatch, tmp_path):
+    import os
+    from types import SimpleNamespace
+    import psutil
+    from vibe.avault_agent import _terminate_verified_agent_pid
+
+    sock = tmp_path / "run" / "avault.sock"
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    my_uid = os.getuid()
+    called: list[str] = []
+
+    class _FakeProc:
+        def __init__(self, *, exe: str, create_time: float):
+            self._exe = exe
+            self._ct = create_time
+
+        def uids(self):
+            return SimpleNamespace(real=my_uid)
+
+        def create_time(self):
+            return self._ct
+
+        def exe(self):
+            return self._exe
+
+        def cmdline(self):
+            return ["/usr/local/bin/avault", "agent", "--socket", str(sock)]
+
+        def terminate(self):
+            called.append("terminate")
+
+        def wait(self, timeout=None):
+            return 0
+
+    # Drifted birth time (even 10ms) must be rejected.
+    monkeypatch.setattr(psutil, "Process", lambda _pid: _FakeProc(exe="/usr/local/bin/avault", create_time=2000.01))
+    assert not _terminate_verified_agent_pid(8888, socket_path=sock, expected_create_time=2000.00)
+    assert called == []
+
+    # Forged argv0 with non-avault kernel executable image must be rejected.
+    monkeypatch.setattr(psutil, "Process", lambda _pid: _FakeProc(exe="/usr/bin/python3", create_time=2000.00))
+    assert not _terminate_verified_agent_pid(8888, socket_path=sock, expected_create_time=2000.00)
+    assert called == []
+
+    # Exact birth time + kernel avault executable + matching absolute socket -> terminated.
+    monkeypatch.setattr(psutil, "Process", lambda _pid: _FakeProc(exe="/usr/local/bin/avault", create_time=2000.00))
+    assert _terminate_verified_agent_pid(8888, socket_path=sock, expected_create_time=2000.00)
+    assert called == ["terminate"]
