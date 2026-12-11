@@ -25,7 +25,7 @@ const designFrames = frames([
   popup('connect-result', '2b · 部分连上：逐个实例显示结果；身份校验没通过的不降级，可重试；「完成」关掉弹窗', 520),
   popup('idle', '2c · 之后再点开：显示当前状态，Max 已连接、CoinSummer 没连上（可重试）', 540, { name: 'idle-partial', partial: true }),
   popup('not-connected', '3 · 选了「暂不」之后：再连接的入口', 360),
-  popup('idle', '4 · 已连接、没有请求：点开插件的样子；「允许 Agent 免确认使用」开关（默认关）；离线实例', 520),
+  popup('idle', '4 · 已连接、没有请求：点开插件的样子；「免确认使用这个浏览器」开关（默认关）；离线实例', 520),
   popup('direct-confirm', '4b · 打开免确认：一屏读完的 3 条（登录身份与网页误导；付款 / 改密码 / 两步验证停下等你，发送删除先问；随时可关）', 460),
   popup('idle', '4c · 免确认已打开、没有 Agent 在用', 520, { name: 'idle-direct-on', direct: true }),
   popup('direct-active', '4d · 免确认使用中：Agent 正在使用 · 来自哪个实例 / 会话，停止并收回，开关就在下面', 560),

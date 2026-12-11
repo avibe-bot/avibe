@@ -207,7 +207,7 @@ const footerLinks = (t: T, manage = true) => (
   </>
 );
 
-/** "Let Agents use this browser directly" (owner, 2026-12-10 15:12/15:18): one standing switch per
+/** "Use this browser without asking" (owner, 2026-12-10 15:12/15:18): one standing switch per
  *  browser, off by default, the same in the popup, in Settings › Devices, and on the iPhone. */
 function DirectUseRow({ on, compact = false }: { on: boolean; compact?: boolean }) {
   const t = useDraft();
@@ -216,10 +216,10 @@ function DirectUseRow({ on, compact = false }: { on: boolean; compact?: boolean 
     <div className={cn('flex items-start gap-3', compact ? '' : 'rounded-xl border border-edge bg-surface px-3 py-2.5')}>
       <Zap className={cn('mt-0.5 size-4 shrink-0', on ? 'text-gold-ink' : 'text-muted')} />
       <div className="min-w-0 flex-1">
-        <div className="text-xs font-medium">{t('允许 Agent 免确认使用这个浏览器', 'Let Agents use this browser without asking')}</div>
+        <div className="text-xs font-medium">{t('免确认使用这个浏览器', 'Use this browser without asking')}</div>
         <div className="mt-0.5 text-2xs leading-4 text-muted">{t('打开后，Agent 需要时自己新开标签页去做，不用每次等你点。', 'When on, an Agent opens its own new tabs when it needs them, without waiting for your click each time.')}</div>
       </div>
-      <ToggleSwitch enabled={on} onClick={proto.on(on ? 'direct-off' : 'direct-on') ?? (() => undefined)} label={t('允许 Agent 免确认使用这个浏览器', 'Let Agents use this browser without asking')} />
+      <ToggleSwitch enabled={on} onClick={proto.on(on ? 'direct-off' : 'direct-on') ?? (() => undefined)} label={t('免确认使用这个浏览器', 'Use this browser without asking')} />
     </div>
   );
 }
@@ -387,7 +387,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
         <Popup footer={footerLinks(t)}>
           <div className="flex size-10 items-center justify-center rounded-xl bg-gold-soft text-gold-ink"><Zap className="size-5" /></div>
           <Title sub={t('打开后，Agent 需要时自己新开标签页去做，不用每次等你点。', 'When on, an Agent opens its own new tabs when it needs them, without waiting for your click each time.')}>
-            {t('允许 Agent 免确认使用这个浏览器？', 'Let Agents use this browser without asking?')}
+            {t('免确认使用这个浏览器？', 'Use this browser without asking?')}
           </Title>
           <ul className="flex flex-col gap-2.5 text-xs leading-5">
             <li className="flex gap-2"><TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-gold-ink" /><span>{t('它会用你在网站上的登录身份；网页内容也可能误导它。', 'It uses your sign-ins on websites, and a web page can mislead it.')}</span></li>
@@ -1000,14 +1000,14 @@ export function BrowserDetailFunctions({ inUse = true, direct = false }: { inUse
         <div className="flex items-center gap-3">
           <Zap className={cn('size-4 shrink-0', direct ? 'text-gold-ink' : 'text-muted')} />
           <div className="min-w-0 flex-1">
-            <div className="text-device-row font-medium text-foreground">{t('允许 Agent 免确认使用', 'Let Agents use it without asking')}</div>
+            <div className="text-device-row font-medium text-foreground">{t('免确认使用这个浏览器', 'Use this browser without asking')}</div>
             <div className="text-device-meta leading-relaxed text-muted">
               {direct
                 ? t('打开后，Agent 需要时自己新开标签页去做，不用每次等你点；付款、改密码、两步验证会停下等你。', 'When on, an Agent opens its own new tabs when it needs them, without waiting for your click; it stops for payments, password changes, and two-step verification.')
                 : t('关闭：Agent 只能请你交出已打开的标签页。', 'Off: Agents can only ask you to hand over a tab you have open.')}
             </div>
           </div>
-          <ToggleSwitch enabled={direct} onClick={() => undefined} label={t('允许 Agent 免确认使用', 'Let Agents use it without asking')} />
+          <ToggleSwitch enabled={direct} onClick={() => undefined} label={t('免确认使用这个浏览器', 'Use this browser without asking')} />
         </div>
       </div>
     </>
@@ -1023,7 +1023,7 @@ export function ComputerUseBrowserLink({ direct }: { direct: boolean }) {
       <Globe className="size-4 shrink-0 text-muted" />
       <span className="min-w-0 flex-1">
         {t('这台电脑上的 Chrome：', 'Chrome on this computer: ')}
-        <span className={direct ? 'font-medium text-gold-ink' : 'text-muted'}>{direct ? t('已允许免确认使用', 'allowed without asking') : t('未允许免确认使用', 'not allowed without asking')}</span>
+        <span className={direct ? 'font-medium text-gold-ink' : 'text-muted'}>{direct ? t('已开启免确认使用', 'use without asking is on') : t('未开启', 'use without asking is off')}</span>
       </span>
       <ArrowRight className="size-4 shrink-0 text-muted" />
     </button>

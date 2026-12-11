@@ -64,7 +64,7 @@ const designFrames = frames([
   frame('list', '设置 › 设备 · 浏览器一行：在线、扩展版本', 900, { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity }),
   frame('list-offline', '设置 › 设备 · 浏览器不在线：显示最后一次在线', 900, { reach, devices: [{ ...macbook, self: true }, iphone, offline], activity }),
   frame('detail', '设置 › 设备 · 浏览器详情（已上线的详情页，只换数据）', 900, { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity, detail: 'chrome-ext' }),
-  frame('detail-additions', '设置 › 设备 · 浏览器详情要补的（画在已上线的详情里）：「浏览器标签页」正在使用、可收回；「允许 Agent 免确认使用」开着（和插件里是同一个）；「移除」只断开这个实例', 900,
+  frame('detail-additions', '设置 › 设备 · 浏览器详情要补的（画在已上线的详情里）：「浏览器标签页」正在使用、可收回；「免确认使用这个浏览器」开着（和插件里是同一个）；「移除」只断开这个实例', 900,
     { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity, detail: 'chrome-ext', proposal: { detailFunctions: <BrowserDetailFunctions direct /> } },
     removeCopy(true)),
   frame('detail-additions-off', '设置 › 设备 · 同上，没在用、免确认关着', 900,

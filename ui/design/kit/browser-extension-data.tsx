@@ -45,7 +45,7 @@ export const REQUEST_ORG: TabRequest = {
   ask: { zh: '需要一个能打开 pricing.example.test 的标签页，我核对三家的报价。', en: 'I need a tab that can open pricing.example.test to compare three price lists.' },
 };
 
-/** Owner, 2026-12-10 15:12 (named 免确认 on 2026-12-11): with "Let Agents use this browser without
+/** Owner, 2026-12-10 15:12 (named 免确认 on 2026-12-11): with "Use this browser without
  *  asking" on, an Agent working for you opens its own new tabs with no card or click; this is the
  *  identity the extension shows for it. Only your own turns use it (owner, 2026-12-11 13:22). */
 export const DIRECT_USE: TabRequest = { ...REQUEST_MAX, id: 'direct', site: 'billing.example.test', ask: undefined };
@@ -66,7 +66,7 @@ export type PrototypeDriver = {
   active?: TabRequest;
   /** A request that ended (cancelled or expired) while the popup showed it. */
   gone?: TabRequest;
-  /** "Let Agents use this browser directly" is on. */
+  /** "Use this browser without asking" is on. */
   direct?: boolean;
   /** Instances ticked on the connect page. */
   selected?: string[];
@@ -116,6 +116,6 @@ export function endReasonCopy(t: T): EndReason[] {
     { icon: <WifiOff className="size-4" />, popup: t('Chrome 关闭或电脑睡眠，随即结束。', 'Chrome closed or the computer slept, so it ended.'), chat: t('Chrome · MacBook Pro 关闭或进入睡眠，浏览器已收回。重新打开不会自动接着用。', 'Chrome · MacBook Pro closed or went to sleep; the browser was taken back. Reopening does not resume it.'), short: t('Chrome 关闭或电脑睡眠', 'Chrome closed or the computer slept') },
     { icon: <RefreshCw className="size-4" />, popup: t('实例重启了。', 'The instance restarted.'), chat: t('实例重启，浏览器已收回。', 'The instance restarted; the browser was taken back.'), short: t('实例重启', 'The instance restarted') },
     { icon: <WifiOff className="size-4" />, popup: t('和实例断了联系超过 30 秒，实例那边已收回。', 'Out of touch with the instance for over 30 seconds; the instance ended it.'), chat: t('和 Chrome · MacBook Pro 断了联系超过 30 秒，原因不明，浏览器已收回。重新连上不会自动接着用。', 'Lost touch with Chrome · MacBook Pro for over 30 seconds, for no known reason; the browser was taken back. Reconnecting does not resume it.'), short: t('断了联系超过 30 秒', 'Out of touch for over 30 seconds') },
-    { only: 'direct', icon: <Power className="size-4" />, popup: t('你关掉了「允许 Agent 免确认使用」。', 'You turned off “Let Agents use this browser without asking”.'), chat: t('你关掉了这个浏览器的「允许 Agent 免确认使用」，浏览器已收回。', 'You turned off “use without asking” for this browser; the browser was taken back.'), short: t('你关掉了免确认', 'You turned off “without asking”') },
+    { only: 'direct', icon: <Power className="size-4" />, popup: t('你关掉了免确认使用。', 'You turned off “Use this browser without asking”.'), chat: t('你关掉了这个浏览器的免确认使用，浏览器已收回。', 'You turned off “Use this browser without asking”; the browser was taken back.'), short: t('你关掉了免确认使用', 'You turned off use without asking') },
   ];
 }
