@@ -783,15 +783,38 @@ def _wire_fake_resident_agent_manager(
     store_args: list[str],
     servers: list[_StatefulResidentAgentServer],
 ):
+    import hashlib
+    import os
     import tempfile
 
+    from core.avault_verification import VerifiedAvaultLaunch, clear_agent_launch_receipt
     from vibe import api
     from vibe.avault_agent import AvaultAgentManager
 
+    home = tmp_path / "avibe-home-fetch"
+    home.mkdir(parents=True, exist_ok=True)
     socket_path = Path(tempfile.mkdtemp(prefix="avault-fetch-", dir="/tmp")) / "avault.sock"
+
+    def _current_launch() -> VerifiedAvaultLaunch:
+        data = binary.read_bytes()
+        return VerifiedAvaultLaunch(
+            exec_path=str(binary),
+            exec_dir=str(binary.parent),
+            source_path=str(binary),
+            resolved_source_path=str(binary),
+            version="0.1.16",
+            sha256=hashlib.sha256(data).hexdigest(),
+            size=len(data),
+            target="macos-arm64",
+        )
+
     manager = AvaultAgentManager(
         socket_path=socket_path,
-        binary_resolver=lambda: str(binary),
+        home_dir=lambda: home,
+        launch_preparer=_current_launch,
+        current_digest_resolver=lambda: hashlib.sha256(binary.read_bytes()).hexdigest() if binary.exists() else None,
+        version_lookup=lambda _t, _d: "0.1.16",
+        staged_verifier=lambda p, d, _t: Path(p).exists() and hashlib.sha256(Path(p).read_bytes()).hexdigest() == d,
         store_args=lambda: list(store_args),
     )
 
@@ -799,16 +822,15 @@ def _wire_fake_resident_agent_manager(
         def __init__(self, server: _StatefulResidentAgentServer) -> None:
             self.server = server
             self._alive = True
+            self.pid = os.getpid()
 
         def poll(self):
             return None if self._alive else 0
 
     def _spawn_locked() -> None:
-        from vibe.avault_agent import _binary_identity
-
+        clear_agent_launch_receipt(home_dir=home, socket_path=socket_path)
         manager.binary_identity_path.unlink(missing_ok=True)
-        manager._spawned_binary = manager._binary_resolver()
-        manager._spawned_identity = _binary_identity(manager._spawned_binary)
+        manager._spawned_launch = manager._prepare_launch()
         manager._spawned_store_args = manager._store_args()
         manager._spawned_fingerprint = None
         gen = f"{binary.read_text(encoding='utf-8')}-{len(servers)}"
@@ -888,20 +910,16 @@ def test_stale_resident_agent_after_upgrade_rotates_before_approval_and_delivers
     tmp_path, capfd, monkeypatch
 ):
     """Exact 11:18 reproduction: stale pre-rc11 resident agent on socket -> approve once -> POST delivered."""
-    from vibe.avault_agent import _binary_identity
-
     binary = tmp_path / "avault"
     binary.write_text("avault-0.1.15", encoding="utf-8")
     servers: list[_StatefulResidentAgentServer] = []
     manager = _wire_fake_resident_agent_manager(tmp_path, monkeypatch, binary=binary, store_args=[], servers=servers)
 
-    # Seed a stale pre-rc11 resident agent (legacy binary.json lacking store_args -> defaults to ["--store", "file"])
+    # Seed a stale pre-rc11 resident agent (legacy binary.json lacking an OS-runtime receipt)
     # still listening on avault.sock, matching the pre-rc11 -> rc11 upgrade state on macOS.
     stale_server = _StatefulResidentAgentServer(manager.socket_path, generation="stale-pre-rc11").start()
     servers.append(stale_server)
-    legacy_identity = _binary_identity(str(binary))
-    assert legacy_identity is not None
-    manager.binary_identity_path.write_text(json.dumps(legacy_identity), encoding="utf-8")
+    manager.binary_identity_path.write_text(json.dumps({"binary": str(binary)}), encoding="utf-8")
     assert manager.serves_current_binary() is False
 
     with cli._open_vault_engine().begin() as conn:

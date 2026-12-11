@@ -2999,28 +2999,11 @@ def _vault_engine():
     return get_cached_sqlite_engine(paths.get_sqlite_state_path())
 
 
-@lru_cache(maxsize=16)
-def _cached_hd_bitcoin_capability(path: str, mtime_ns: int, size: int, inode: int, interval: int) -> bool:
-    # Cache only a public version capability, never keys, custody state or authorization.
-    # File identity invalidates upgrades/downgrades immediately; the time bucket retries failures.
-    return _version_at_least(_probe_avault_version(path), AVAULT_HD_BITCOIN_TYPES_MIN_VERSION)
-
-
 def _hd_bitcoin_types_available() -> bool:
     path = _resolve_avault_cli_path()
     if not path:
         return False
-    try:
-        stat = Path(path).stat()
-    except OSError:
-        return False
-    return _cached_hd_bitcoin_capability(path, stat.st_mtime_ns, stat.st_size, stat.st_ino, int(time.monotonic() // 30))
-
-
-@lru_cache(maxsize=16)
-def _cached_avault_totp_capability(path: str, mtime_ns: int, size: int, inode: int, interval: int) -> bool:
-    # Cache only the public TOTP version capability, never keys or authorization state.
-    return _version_at_least(_probe_avault_version(path), AVAULT_TOTP_MIN_VERSION)
+    return _version_at_least(_probe_avault_version(path), AVAULT_HD_BITCOIN_TYPES_MIN_VERSION)
 
 
 def avault_supports_totp() -> bool:
@@ -3028,11 +3011,7 @@ def avault_supports_totp() -> bool:
     path = _resolve_avault_cli_path()
     if not path:
         return False
-    try:
-        st = Path(path).stat()
-    except OSError:
-        return False
-    return _cached_avault_totp_capability(path, st.st_mtime_ns, st.st_size, st.st_ino, int(time.monotonic() // 30))
+    return _version_at_least(_probe_avault_version(path), AVAULT_TOTP_MIN_VERSION)
 
 
 def vault_totp_capabilities() -> dict[str, bool]:
@@ -10934,11 +10913,14 @@ def _get_or_publish_avault_agent_lock_manager(
             if existing_manager is not None
             else default_agent_socket_path()
         )
+        from core.avault_verification import build_avault_subprocess_env
+
         created = AvaultAgentManager(
             socket_path=socket_path,
             binary_resolver=_require_avault_path,
+            launch_preparer=_prepare_verified_avault_launch,
             store_args=_avault_store_args,
-            command_env=_command_env_for,
+            command_env=lambda _binary: build_avault_subprocess_env(deliver_run=False),
         )
         if existing_manager is None:
             _AVAULT_AGENT_MANAGER = created
@@ -10957,20 +10939,24 @@ def _reset_avault_agent_after_binary_change(*, reason: str, lock_manager: Any | 
     reaped = 0
     try:
         with owner_manager.lifecycle_lock(create_parent=False):
+            # If receipt storage itself cannot be validated, fail closed without detaching
+            # a potentially healthy live listener or expiring its grants.
+            live_state = owner_manager.inspect_live_agent()
+            if live_state == "storage_unavailable":
+                return 0
             # If another process or concurrent pubkey call already rotated the resident
             # agent onto the newly installed binary, do not wipe that fresh generation.
-            if owner_manager.serves_current_binary():
+            if live_state == "current":
                 live_fp = owner_manager._socket_fingerprint()
                 if live_fp is not None and _manager_serves_current_binary(owner_manager, fingerprint=live_fp):
                     return 0
-                # An inconclusive probe (busy/timeout) against a live listener whose sidecar
+                # An inconclusive probe (busy/timeout) against a live listener whose receipt
                 # already matches the new binary is not evidence of a stale agent; defer cleanup.
                 if live_fp is None and _socket_is_connectable(socket_path):
                     return 0
 
-            identity_path = socket_path.with_name(f"{socket_path.name}.binary.json")
-            had_agent = False
-            for candidate in (socket_path, identity_path):
+            had_agent = live_state == "mismatch"
+            for candidate in (socket_path, owner_manager.binary_identity_path):
                 try:
                     candidate.lstat()
                     had_agent = True
@@ -11044,7 +11030,10 @@ def reap_superseded_avault_agents(*, reason: str = "service_startup") -> int:
         return 0
     try:
         with owner_manager.lifecycle_lock(create_parent=False):
-            has_socket_or_sidecar = False
+            live_state = owner_manager.inspect_live_agent()
+            if live_state == "storage_unavailable":
+                return 0
+            has_socket_or_sidecar = live_state == "mismatch"
             for candidate in (socket_path, owner_manager.binary_identity_path):
                 try:
                     candidate.lstat()
@@ -11052,20 +11041,12 @@ def reap_superseded_avault_agents(*, reason: str = "service_startup") -> int:
                 except FileNotFoundError:
                     continue
             if has_socket_or_sidecar:
-                try:
-                    current_matches = owner_manager.serves_current_binary()
-                except Exception:  # noqa: BLE001
-                    current_matches = False
+                current_matches = live_state == "current"
                 if current_matches:
                     live_fp = owner_manager._socket_fingerprint()
                     if live_fp is not None and not _manager_serves_current_binary(owner_manager, fingerprint=live_fp):
                         current_matches = False
                 if not current_matches:
-                    # If the socket is live/ambiguous and its peer PID cannot be attested,
-                    # fail closed instead of quarantining or expiring grants on an inconclusive probe.
-                    live_pid, connected_or_ambiguous = _probe_socket_owner_pid(socket_path)
-                    if connected_or_ambiguous and live_pid is None:
-                        return 0
                     return _reset_avault_agent_after_binary_change(reason=reason, lock_manager=owner_manager)
             return owner_manager.reap_superseded_agents(keep_live_owner=True)
     except Exception:  # noqa: BLE001
@@ -11240,13 +11221,10 @@ def _configured_avault_cli_path() -> str:
 
 
 def _resolve_avault_cli_path() -> str | None:
-    configured = _configured_avault_cli_path()
-    resolved = resolve_cli_path(configured)
-    if resolved:
-        return resolved
-    if configured != "avault":
-        return resolve_cli_path("avault")
-    return None
+    from core.avault_verification import resolve_verified_avault_for_status
+
+    verified = resolve_verified_avault_for_status(_configured_avault_cli_path())
+    return verified.resolved_path if verified is not None else None
 
 
 def _avault_target() -> tuple[str | None, str]:
@@ -11401,12 +11379,33 @@ def install_avault(force: bool = False) -> dict:
                 }
             tmp_path = Path(tmp_dir) / member_name
             _extract_avault_binary(archive_path.read_bytes(), tmp_path, member_name)
+            from core.avault_verification import (
+                clear_avault_verification_cache,
+                expected_avault_binary_digest,
+            )
+
+            expected_bin = expected_avault_binary_digest(AVAULT_VERSION, target)
+            if expected_bin is not None:
+                expected_bin_sha256, expected_bin_size = expected_bin
+                extracted_bytes = tmp_path.read_bytes()
+                actual_bin_sha256 = hashlib.sha256(extracted_bytes).hexdigest()
+                if len(extracted_bytes) != expected_bin_size or actual_bin_sha256 != expected_bin_sha256:
+                    return {
+                        "ok": False,
+                        "message": backend_t("dependencies.avault.checksumMismatch"),
+                        "reason": "avault_checksum_mismatch",
+                        "expected_sha256": expected_bin_sha256,
+                        "actual_sha256": actual_bin_sha256,
+                        "platform": target,
+                        "url": archive_url,
+                        "output": f"expected binary {expected_bin_sha256}, got {actual_bin_sha256}",
+                        "path": None,
+                    }
             if not target.startswith("windows-"):
                 tmp_path.chmod(0o755)
+                _clear_macos_quarantine(tmp_path)
             os.replace(tmp_path, install_path)
-        if not target.startswith("windows-"):
-            install_path.chmod(0o755)
-            _clear_macos_quarantine(install_path)
+        clear_avault_verification_cache()
         _persist_avault_cli_path(str(install_path))
         _reset_avault_agent_after_binary_change(reason="install_avault")
         if path:
@@ -11521,21 +11520,10 @@ def ensure_avault_installed(force: bool = False) -> dict:
 def _probe_avault_version(path: str | None) -> str | None:
     if not path:
         return None
-    try:
-        proc = subprocess.run(
-            [path, "version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env=_command_env_for(path),
-            **isolated_subprocess_kwargs(),
-        )
-        text = (proc.stdout or proc.stderr or "").strip()
-        if proc.returncode == 0 and text:
-            return text.split()[-1]
-    except Exception:  # noqa: BLE001
-        return None
-    return None
+    from core.avault_verification import verify_avault_binary_for_status
+
+    verified = verify_avault_binary_for_status(path)
+    return verified.version if verified is not None else None
 
 
 def refresh_avault_if_stale() -> dict:
@@ -11683,7 +11671,7 @@ def _require_avault_totp_surface(feature: str, *, resident_agent: bool = False) 
         managed_available=_version_at_least(AVAULT_VERSION, AVAULT_TOTP_MIN_VERSION),
     )
     if resident_agent:
-        _require_current_resident_agent_binary(_avault_agent_manager())
+        _require_current_resident_agent_binary(_avault_agent_manager(), min_version=AVAULT_TOTP_MIN_VERSION)
 
 
 # ---------------------------------------------------------------------------
@@ -11796,11 +11784,43 @@ def _require_avault_path() -> str:
     return path
 
 
-def _avault_agent_client():
-    return _avault_agent_manager().client()
+def _prepare_verified_avault_launch(
+    *,
+    min_version: str | None = None,
+    feature: str | None = None,
+    managed_available: bool = True,
+):
+    from core.avault_verification import (
+        AvaultVerificationError,
+        AvaultVersionTooOldError,
+        prepare_verified_avault_launch,
+    )
+
+    try:
+        return prepare_verified_avault_launch(
+            configured_path=_configured_avault_cli_path(),
+            min_version=min_version,
+        )
+    except AvaultVersionTooOldError as exc:
+        label = feature or "this vault operation"
+        detail = f"{label} requires avault >= {exc.minimum_version}; installed {exc.actual_version}"
+        if not managed_available:
+            detail = f"{detail}; managed avault install is pinned to {AVAULT_VERSION}"
+        error = AvaultPreHandoffError(detail)
+        error.minimum_version = exc.minimum_version
+        raise error from exc
+    except AvaultVerificationError as exc:
+        if feature:
+            raise AvaultPreHandoffError(f"avault is required for {feature}") from exc
+        raise AvaultPreHandoffError(backend_t("dependencies.avault.missing")) from exc
+
+
+def _avault_agent_client(*, min_version: str | None = None):
+    return _avault_agent_manager().client(min_version=min_version)
 
 
 def _avault_agent_manager():
+    from core.avault_verification import build_avault_subprocess_env
     from vibe.avault_agent import AvaultAgentManager
 
     global _AVAULT_AGENT_MANAGER
@@ -11808,8 +11828,9 @@ def _avault_agent_manager():
         if _AVAULT_AGENT_MANAGER is None:
             _AVAULT_AGENT_MANAGER = AvaultAgentManager(
                 binary_resolver=_require_avault_path,
+                launch_preparer=_prepare_verified_avault_launch,
                 store_args=_avault_store_args,
-                command_env=_command_env_for,
+                command_env=lambda _binary: build_avault_subprocess_env(deliver_run=False),
             )
         manager = _AVAULT_AGENT_MANAGER
     return manager
@@ -11832,6 +11853,9 @@ def _run_avault(
     *,
     stdin: bytes | None = None,
     timeout: float = _AVAULT_TIMEOUT_SECONDS,
+    min_version: str | None = None,
+    feature: str | None = None,
+    managed_available: bool = True,
 ) -> "subprocess.CompletedProcess":
     """Run a capturing one-shot avault command. Bulk blobs go via ``stdin``.
 
@@ -11839,14 +11863,25 @@ def _run_avault(
     avault's keychain_authorization_required (older releases exit 70 for every
     failure) and success shows the key is readable.
     """
-    path = _require_avault_path()
+    from core.avault_verification import AvaultVerificationError, build_avault_subprocess_env
+
+    launch = _prepare_verified_avault_launch(
+        min_version=min_version,
+        feature=feature,
+        managed_available=managed_available,
+    )
+    try:
+        env = build_avault_subprocess_env(deliver_run=False)
+    except AvaultVerificationError as exc:
+        raise AvaultPreHandoffError(str(exc)) from exc
     try:
         proc = subprocess.run(
-            [path, *_avault_args(args)],
+            [launch.exec_path, *_avault_args(args)],
             input=stdin,
             capture_output=True,
             timeout=timeout,
-            env=_command_env_for(path),
+            cwd=launch.exec_dir,
+            env=env,
             **isolated_subprocess_kwargs(),
         )
     except FileNotFoundError as exc:
@@ -11894,17 +11929,24 @@ def avault_supports_system_secrets() -> bool:
 
 def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     from config.credential_fields import validate_system_key
+    from core.avault_verification import AvaultVerificationError, build_avault_subprocess_env
 
     validate_system_key(key)
-    path = _require_avault_path()
-    if not _version_at_least(_probe_avault_version(path), AVAULT_SYSTEM_SECRETS_MIN_VERSION):
-        raise AvaultPreHandoffError("system credentials require avault >= " + AVAULT_SYSTEM_SECRETS_MIN_VERSION)
+    launch = _prepare_verified_avault_launch(
+        min_version=AVAULT_SYSTEM_SECRETS_MIN_VERSION,
+        feature="system credentials",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_SYSTEM_SECRETS_MIN_VERSION),
+    )
+    try:
+        env = build_avault_subprocess_env(deliver_run=False)
+    except AvaultVerificationError:
+        raise AvaultError("system credential transport unavailable") from None
     # Neither stream is diagnostic data: stdout may contain a credential and
     # an incompatible executable could reflect its stdin to stderr.
     try:
-        proc = subprocess.run([path, *_avault_args(["system", operation, "--key", key])],
+        proc = subprocess.run([launch.exec_path, *_avault_args(["system", operation, "--key", key])],
                               input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              env=_command_env_for(path), timeout=_AVAULT_TIMEOUT_SECONDS,
+                              cwd=launch.exec_dir, env=env, timeout=_AVAULT_TIMEOUT_SECONDS,
                               **isolated_subprocess_kwargs())
     except (OSError, subprocess.TimeoutExpired):
         raise AvaultError("system credential transport unavailable") from None
@@ -11978,8 +12020,12 @@ def _envelope_payload(sealed) -> dict:
 
 def avault_pubkey() -> dict:
     """Return avault's blind-box public key + fingerprint."""
-    _require_avault_p2_surface("blind-box pubkey")
-    proc = _run_avault(["pubkey"])
+    proc = _run_avault(
+        ["pubkey"],
+        min_version=AVAULT_P2_MIN_VERSION,
+        feature="blind-box pubkey",
+        managed_available=_managed_avault_release_satisfies_p2(),
+    )
     if proc.returncode != 0:
         raise AvaultError(_avault_detail(proc) or "avault pubkey failed")
     try:
@@ -12001,13 +12047,43 @@ def _avault_agent_lock(manager, *, create_parent: bool = True):
     return getattr(manager, "_lock", None) or nullcontext()
 
 
-def _manager_serves_current_binary(manager, *, fingerprint: str | None = None) -> bool:
-    if fingerprint is None:
-        return bool(manager.serves_current_binary())
+def _manager_serves_current_binary(
+    manager,
+    *,
+    fingerprint: str | None = None,
+    min_version: str | None = None,
+) -> bool:
     try:
-        return bool(manager.serves_current_binary(fingerprint=fingerprint))
+        return bool(manager.serves_current_binary(fingerprint=fingerprint, min_version=min_version))
     except TypeError:
-        return bool(manager.serves_current_binary())
+        if fingerprint is None:
+            return bool(manager.serves_current_binary())
+        try:
+            return bool(manager.serves_current_binary(fingerprint=fingerprint))
+        except TypeError:
+            return bool(manager.serves_current_binary())
+
+
+def _manager_client_for_min_version(manager, *, direct: bool, timeout: float | None = None, min_version: str | None = None):
+    kwargs: dict[str, Any] = {}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if min_version is not None:
+        kwargs["min_version"] = min_version
+    if direct and hasattr(manager, "direct_client"):
+        method = manager.direct_client
+    elif hasattr(manager, "client"):
+        method = manager.client
+    else:
+        try:
+            return _avault_agent_client(min_version=min_version)
+        except TypeError:
+            return _avault_agent_client()
+    try:
+        return method(**kwargs)
+    except TypeError:
+        kwargs.pop("min_version", None)
+        return method(**kwargs)
 
 
 def avault_agent_pubkey() -> dict:
@@ -12018,15 +12094,21 @@ def avault_agent_pubkey() -> dict:
     manager = _avault_agent_manager()
     try:
         with _avault_agent_lock(manager, create_parent=True):
-            manager.ensure_current_binary(on_mismatch=_fail_closed_resident_agent_after_release_failure)
-            client = manager.direct_client() if hasattr(manager, "direct_client") else manager.client()
+            try:
+                manager.ensure_current_binary(
+                    on_mismatch=_fail_closed_resident_agent_after_release_failure,
+                    min_version=AVAULT_P2_MIN_VERSION,
+                )
+            except TypeError:
+                manager.ensure_current_binary(on_mismatch=_fail_closed_resident_agent_after_release_failure)
+            client = _manager_client_for_min_version(manager, direct=True, min_version=AVAULT_P2_MIN_VERSION)
             payload = client.pubkey()
             public_key = payload.get("public_key")
             fingerprint = payload.get("fingerprint")
             if not isinstance(public_key, str) or not isinstance(fingerprint, str) or not public_key or not fingerprint:
                 raise AvaultError("avault agent pubkey returned malformed output")
             if hasattr(manager, "serves_current_binary") and not _manager_serves_current_binary(
-                manager, fingerprint=fingerprint
+                manager, fingerprint=fingerprint, min_version=AVAULT_P2_MIN_VERSION
             ):
                 _fail_closed_resident_agent_after_release_failure()
                 raise AvaultPreHandoffError(
@@ -12071,7 +12153,12 @@ def avault_generate_secret(name: str, recipe: dict):
             args.append("--no-lookalikes")
     else:
         args += ["--bytes", str(recipe["bytes"])]
-    proc = _run_avault(args)
+    proc = _run_avault(
+        args,
+        min_version=AVAULT_GENERATE_SECRET_MIN_VERSION,
+        feature="static secret generation",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_GENERATE_SECRET_MIN_VERSION),
+    )
     if proc.returncode != 0:
         # Do not reflect custody process output in exceptions or control JSON.
         raise AvaultError("avault could not generate and seal a static secret")
@@ -12109,7 +12196,13 @@ def avault_seal_blind_box(name_or_blind_box, blind_box: dict | None = None):
         raise AvaultError("secret name is required for blind-box seal")
     _require_avault_p2_surface("blind-box seal")
     body = json.dumps(blind_box).encode("utf-8")
-    proc = _run_avault(["seal", "--name", name, "--blind-box"], stdin=body)
+    proc = _run_avault(
+        ["seal", "--name", name, "--blind-box"],
+        stdin=body,
+        min_version=AVAULT_P2_MIN_VERSION,
+        feature="blind-box seal",
+        managed_available=_managed_avault_release_satisfies_p2(),
+    )
     if proc.returncode != 0:
         raise AvaultError(_avault_detail(proc) or "avault blind-box seal failed")
     try:
@@ -12151,7 +12244,14 @@ def avault_hd_seed_import(name: str, blind_box: dict, *, profile: str | None = N
     args = ["keypair", "import", "--name", name, "--type", "hd-seed", "--format", "raw-seed", "--blind-box"]
     if profile is not None:
         args += ["--profile", profile]
-    proc = _run_avault(args, stdin=json.dumps(blind_box).encode("utf-8"))
+    hd_min = AVAULT_HD_BITCOIN_TYPES_MIN_VERSION if profile is not None else AVAULT_HD_SEED_MIN_VERSION
+    proc = _run_avault(
+        args,
+        stdin=json.dumps(blind_box).encode("utf-8"),
+        min_version=hd_min,
+        feature="HD Bitcoin address types" if profile is not None else "HD seed wallet creation and signing",
+        managed_available=_version_at_least(AVAULT_VERSION, hd_min),
+    )
     if proc.returncode != 0:
         raise AvaultError(_avault_detail(proc) or "avault HD seed import failed")
     try:
@@ -12174,7 +12274,13 @@ def avault_hd_seed_derive_public(name: str, key_envelope) -> list[dict]:
 
     _require_avault_hd_seed_surface(bitcoin_types=True)
     body = {"name": name, "key_envelope": _envelope_payload(key_envelope), "profile": vault_hd.BITCOIN_PROFILE}
-    proc = _run_avault(["keypair", "derive-public"], stdin=json.dumps(body).encode("utf-8"))
+    proc = _run_avault(
+        ["keypair", "derive-public"],
+        stdin=json.dumps(body).encode("utf-8"),
+        min_version=AVAULT_HD_BITCOIN_TYPES_MIN_VERSION,
+        feature="HD Bitcoin address types",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_HD_BITCOIN_TYPES_MIN_VERSION),
+    )
     if proc.returncode != 0:
         raise AvaultError(_avault_detail(proc) or "avault HD public derivation failed")
     try:
@@ -12190,8 +12296,15 @@ def avault_hd_seed_derive_public(name: str, key_envelope) -> list[dict]:
 
 def avault_sign_hd_seed(key_envelope, *, name: str, derivation: dict, scheme: str, digest: str | None, message_hex: str | None) -> dict:
     _require_avault_hd_seed_surface(bitcoin_types="address_type" in derivation)
+    hd_min = AVAULT_HD_BITCOIN_TYPES_MIN_VERSION if "address_type" in derivation else AVAULT_HD_SEED_MIN_VERSION
     sign_input = {"digest": digest} if message_hex is None else {"message_hex": message_hex}
-    return _avault_sign({**sign_input, "scheme": scheme, "derivation": derivation}, key_envelope, name)
+    return _avault_sign(
+        {**sign_input, "scheme": scheme, "derivation": derivation},
+        key_envelope,
+        name,
+        min_version=hd_min,
+        feature="HD Bitcoin address types" if "address_type" in derivation else "HD seed wallet creation and signing",
+    )
 
 
 def _require_avault_ed25519_surface(feature: str) -> None:
@@ -12228,7 +12341,12 @@ def _avault_keypair_result(proc: "subprocess.CompletedProcess", *, action: str) 
 def avault_keypair_generate(name: str) -> dict:
     """Have avault create a standard Solana key and return only its envelope and public key."""
     _require_avault_ed25519_surface("Solana key generation")
-    proc = _run_avault(["keypair", "generate", "--name", name, "--curve", "ed25519"])
+    proc = _run_avault(
+        ["keypair", "generate", "--name", name, "--curve", "ed25519"],
+        min_version=AVAULT_ED25519_MIN_VERSION,
+        feature="Solana key generation",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_ED25519_MIN_VERSION),
+    )
     return _avault_keypair_result(proc, action="generate")
 
 
@@ -12241,6 +12359,9 @@ def avault_keypair_import(name: str, import_format: str, blind_box: dict) -> dic
     proc = _run_avault(
         ["keypair", "import", "--name", name, "--curve", "ed25519", "--format", import_format, "--blind-box"],
         stdin=json.dumps(blind_box).encode("utf-8"),
+        min_version=AVAULT_ED25519_MIN_VERSION,
+        feature="Solana key import",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_ED25519_MIN_VERSION),
     )
     return _avault_keypair_result(proc, action="import")
 
@@ -12259,15 +12380,34 @@ def avault_sign(
 def avault_sign_message(key_envelope, message_hex: str, *, name: str | None = None) -> dict:
     """Ask avault for a pure Ed25519 signature over the exact bytes in ``message_hex``."""
     _require_avault_ed25519_surface("ed25519 signing")
-    return _avault_sign({"message_hex": message_hex, "scheme": "ed25519"}, key_envelope, name)
+    return _avault_sign(
+        {"message_hex": message_hex, "scheme": "ed25519"},
+        key_envelope,
+        name,
+        min_version=AVAULT_ED25519_MIN_VERSION,
+        feature="ed25519 signing",
+    )
 
 
-def _avault_sign(sign_input: dict[str, Any], key_envelope, name: str | None) -> dict:
+def _avault_sign(
+    sign_input: dict[str, Any],
+    key_envelope,
+    name: str | None,
+    *,
+    min_version: str = AVAULT_P2_MIN_VERSION,
+    feature: str = "vault signing",
+) -> dict:
     if not name:
         raise AvaultError("secret name is required for avault sign")
     _require_avault_p2_surface("vault signing")
     body = json.dumps({"name": name, "key_envelope": _envelope_payload(key_envelope), **sign_input}).encode("utf-8")
-    proc = _run_avault(["sign"], stdin=body)
+    proc = _run_avault(
+        ["sign"],
+        stdin=body,
+        min_version=min_version,
+        feature=feature,
+        managed_available=_version_at_least(AVAULT_VERSION, min_version),
+    )
     if proc.returncode != 0:
         raise AvaultError(_avault_detail(proc) or "avault sign failed")
     try:
@@ -12297,9 +12437,18 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
     """
     if macos_login_session_state() == "stale_login_session":
         raise AvaultStaleLoginSessionBeforeHandoffError(backend_t("errors.staleLoginSession"))
-    if any(s.get("totp") for s in secrets):
-        _require_avault_totp_surface("TOTP code delivery (deliver run)")
-    path = _require_avault_path()
+    from core.avault_verification import AvaultVerificationError, build_avault_subprocess_env
+
+    has_totp = any(s.get("totp") for s in secrets)
+    launch = _prepare_verified_avault_launch(
+        min_version=AVAULT_TOTP_MIN_VERSION if has_totp else None,
+        feature="TOTP code delivery (deliver run)" if has_totp else None,
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_TOTP_MIN_VERSION),
+    )
+    try:
+        env = build_avault_subprocess_env(deliver_run=True)
+    except AvaultVerificationError as exc:
+        raise AvaultPreHandoffError(str(exc)) from exc
     payload = json.dumps(
         [
             {
@@ -12314,9 +12463,9 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
     ).encode("utf-8")
     try:
         proc = subprocess.Popen(
-            [path, *_avault_args(["deliver", "run"]), "--", *command],
+            [launch.exec_path, *_avault_args(["deliver", "run"]), "--", *command],
             stdin=subprocess.PIPE,
-            env=_command_env_for(path),
+            env=env,
             **isolated_subprocess_kwargs(),
         )
     except FileNotFoundError as exc:
@@ -12330,12 +12479,12 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
         # which surfaces its exit code.
         pass
     exit_code = proc.wait()
-    if exit_code == _AVAULT_EXIT_AUTHORIZATION_REQUIRED and _deliver_run_needed_authorization(path):
+    if exit_code == _AVAULT_EXIT_AUTHORIZATION_REQUIRED and _deliver_run_needed_authorization(launch.version):
         raise _avault_authorization_required(before_handoff=False)
     return {"exit_code": exit_code, "delivered": True}
 
 
-def _deliver_run_needed_authorization(path: str) -> bool:
+def _deliver_run_needed_authorization(path_or_version: str) -> bool:
     """Whether one-shot ``deliver run``'s exit 77 most likely was avault's own.
 
     ``deliver run`` exits with its child's status, so 77 alone is ambiguous. A
@@ -12344,7 +12493,12 @@ def _deliver_run_needed_authorization(path: str) -> bool:
     Keychain may have locked while one did), so callers keep the delivery
     fail-closed and only report the authorization the user must give.
     """
-    return _avault_supports_keychain_authorization(path) and _avault_master_key_needs_authorization() is True
+    supports = (
+        _version_at_least(path_or_version, AVAULT_KEYCHAIN_AUTHORIZATION_MIN_VERSION)
+        if path_or_version and path_or_version[0].isdigit()
+        else _avault_supports_keychain_authorization(path_or_version)
+    )
+    return supports and _avault_master_key_needs_authorization() is True
 
 
 def _agent_secret_payload(secret: dict, *, target_field: str) -> dict:
@@ -12363,14 +12517,28 @@ def _agent_secret_payload(secret: dict, *, target_field: str) -> dict:
     return payload
 
 
-def _require_current_resident_agent_binary(manager, *, fingerprint: str | None = None) -> None:
+def _require_current_resident_agent_binary(
+    manager,
+    *,
+    fingerprint: str | None = None,
+    min_version: str | None = None,
+) -> None:
     with _avault_agent_lock(manager, create_parent=False):
-        if not _manager_serves_current_binary(manager, fingerprint=fingerprint):
-            _fail_closed_resident_agent_after_release_failure()
-            raise AvaultPreHandoffError(
-                "resident avault agent predates the installed avault binary; "
-                "the grant is missing or expired and must be approved again"
-            )
+        if hasattr(manager, "inspect_live_agent"):
+            state = manager.inspect_live_agent(fingerprint=fingerprint, min_version=min_version)
+            if state == "storage_unavailable":
+                raise AvaultPreHandoffError(
+                    "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
+                )
+            if state == "current":
+                return
+        elif _manager_serves_current_binary(manager, fingerprint=fingerprint, min_version=min_version):
+            return
+        _fail_closed_resident_agent_after_release_failure()
+        raise AvaultPreHandoffError(
+            "resident avault agent predates the installed avault binary; "
+            "the grant is missing or expired and must be approved again"
+        )
 
 
 def avault_agent_grant(
@@ -12384,6 +12552,7 @@ def avault_agent_grant(
     """Cache browser-released protected DEKs in the resident agent."""
     from vibe.avault_agent import AvaultAgentError
 
+    ready_floor = _avault_ready_min_version()
     _require_avault_grant_delivery_surface("resident agent grant")
     manager = _avault_agent_manager()
     with _avault_agent_lock(manager, create_parent=True):
@@ -12393,8 +12562,8 @@ def avault_agent_grant(
             if isinstance(expected_pubkey, dict) and expected_pubkey.get("fingerprint")
             else None
         )
-        _require_current_resident_agent_binary(manager, fingerprint=expected_fp)
-        client = manager.direct_client() if hasattr(manager, "direct_client") else _avault_agent_client()
+        _require_current_resident_agent_binary(manager, fingerprint=expected_fp, min_version=ready_floor)
+        client = _manager_client_for_min_version(manager, direct=True, min_version=ready_floor)
         try:
             return client.grant(
                 grant_id=grant_id,
@@ -12424,11 +12593,18 @@ def validate_avault_agent_pubkey(expected_pubkey: dict | None) -> None:
 
 def avault_agent_release(*, grant_id: str) -> dict:
     """Drop a resident-agent protected grant if present."""
-    from vibe.avault_agent import AvaultAgentClient, AvaultAgentError
+    from vibe.avault_agent import AvaultAgentError
 
     _require_avault_grant_protocol_surface("resident agent release")
+    manager = _avault_agent_manager()
     try:
-        return AvaultAgentClient(_avault_agent_manager().socket_path, timeout=1.0).release(grant_id=grant_id)
+        client = _manager_client_for_min_version(
+            manager,
+            direct=True,
+            timeout=1.0,
+            min_version=AVAULT_GRANT_DELIVERY_MIN_VERSION,
+        )
+        return client.release(grant_id=grant_id)
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
         raise AvaultError(str(exc)) from exc
@@ -12565,11 +12741,19 @@ def avault_agent_deliver_run(
     """Run a child under a protected grant. Plaintext stays inside avault."""
     from vibe.avault_agent import AvaultAgentError
 
+    has_totp = any(s.get("totp") for s in secrets)
+    floor = AVAULT_TOTP_MIN_VERSION if has_totp else _avault_ready_min_version()
     _require_avault_grant_delivery_surface("resident agent deliver run")
-    if any(s.get("totp") for s in secrets):
+    if has_totp:
         _require_avault_totp_surface("resident agent TOTP delivery (deliver run)", resident_agent=True)
     try:
-        result = _avault_agent_manager().client(timeout=None).deliver_run(
+        client = _manager_client_for_min_version(
+            _avault_agent_manager(),
+            direct=False,
+            timeout=None,
+            min_version=floor,
+        )
+        result = client.deliver_run(
             grant_id=grant_id,
             command=command,
             secrets=[_agent_secret_payload(secret, target_field="env") for secret in secrets],
@@ -12598,15 +12782,23 @@ def avault_agent_deliver_fetch(
     """Broker an HTTP request under a protected grant."""
     from vibe.avault_agent import AvaultAgentError
 
-    _require_avault_fetch_surface("resident agent deliver fetch", floor=_avault_ready_min_version())
+    ready_floor = _avault_ready_min_version()
+    fetch_floor = AVAULT_FETCH_TLS_MIN_VERSION if _version_at_least(AVAULT_FETCH_TLS_MIN_VERSION, ready_floor) else ready_floor
+    _require_avault_fetch_surface("resident agent deliver fetch", floor=ready_floor)
     manager = _avault_agent_manager()
     # The version check above probed the executable on disk; a resident agent
     # started from an older binary must not receive the credential. Drop it and
     # its DEK cache (expiring the grants it held) so the request is approved
     # again against an agent running the current binary.
-    _require_current_resident_agent_binary(manager)
+    _require_current_resident_agent_binary(manager, min_version=fetch_floor)
     try:
-        return manager.client(timeout=_AVAULT_FETCH_TIMEOUT_SECONDS).deliver_fetch(
+        client = _manager_client_for_min_version(
+            manager,
+            direct=False,
+            timeout=_AVAULT_FETCH_TIMEOUT_SECONDS,
+            min_version=fetch_floor,
+        )
+        return client.deliver_fetch(
             grant_id=grant_id,
             name=name,
             envelope=_envelope_payload(sealed),
@@ -12630,11 +12822,17 @@ def avault_agent_deliver_inject(
     """Render a protected-grant secret file inside avault."""
     from vibe.avault_agent import AvaultAgentError
 
+    has_totp = any(s.get("totp") for s in secrets)
+    floor = AVAULT_TOTP_MIN_VERSION if has_totp else _avault_ready_min_version()
     _require_avault_grant_delivery_surface("resident agent deliver inject")
-    if any(s.get("totp") for s in secrets):
+    if has_totp:
         _require_avault_totp_surface("resident agent TOTP delivery (deliver inject)", resident_agent=True)
     try:
-        result = _avault_agent_client().deliver_inject(
+        try:
+            client = _avault_agent_client(min_version=floor)
+        except TypeError:
+            client = _avault_agent_client()
+        result = client.deliver_inject(
             grant_id=grant_id,
             path=str(path),
             fmt=fmt,
@@ -12659,7 +12857,14 @@ def avault_deliver_fetch(name: str, sealed, request: dict) -> dict:
     body = json.dumps(
         {"name": name, "envelope": _envelope_payload(sealed), "request": request}
     ).encode("utf-8")
-    proc = _run_avault(["deliver", "fetch"], stdin=body, timeout=_AVAULT_FETCH_TIMEOUT_SECONDS)
+    proc = _run_avault(
+        ["deliver", "fetch"],
+        stdin=body,
+        timeout=_AVAULT_FETCH_TIMEOUT_SECONDS,
+        min_version=AVAULT_FETCH_TLS_MIN_VERSION,
+        feature="deliver fetch",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_FETCH_TLS_MIN_VERSION),
+    )
     # avault exits 0 for 2xx and 1 for a non-2xx HTTP status; both still emit the
     # response JSON. Any higher code is an avault-level failure (no response).
     if proc.returncode not in (0, 1):
@@ -12709,7 +12914,14 @@ def avault_totp(name: str, sealed, *, min_ttl_secs: int | None = None) -> dict:
     if min_ttl_secs is not None:
         req["min_ttl_secs"] = min_ttl_secs
     timeout = max(_AVAULT_TIMEOUT_SECONDS, float(min_ttl_secs or 0) + 20.0)
-    proc = _run_avault(["totp"], stdin=json.dumps(req).encode("utf-8"), timeout=timeout)
+    proc = _run_avault(
+        ["totp"],
+        stdin=json.dumps(req).encode("utf-8"),
+        timeout=timeout,
+        min_version=AVAULT_TOTP_MIN_VERSION,
+        feature="TOTP code generation",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_TOTP_MIN_VERSION),
+    )
     if proc.returncode != 0:
         detail = _avault_detail(proc) or "avault totp failed"
         if "unrecognized subcommand 'totp'" in detail.lower() or "unknown subcommand" in detail.lower():
@@ -12737,7 +12949,13 @@ def avault_agent_totp(
     _require_avault_totp_surface("resident agent totp", resident_agent=True)
     timeout = max(_AVAULT_TIMEOUT_SECONDS, float(min_ttl_secs or 0) + 20.0)
     try:
-        result = _avault_agent_manager().client(timeout=timeout).totp(
+        client = _manager_client_for_min_version(
+            _avault_agent_manager(),
+            direct=False,
+            timeout=timeout,
+            min_version=AVAULT_TOTP_MIN_VERSION,
+        )
+        result = client.totp(
             grant_id=grant_id,
             name=name,
             tier=tier,
@@ -12757,7 +12975,8 @@ def avault_deliver_inject(path: str, fmt: str, secrets: list[dict]) -> None:
 
     ``secrets`` is ``[{"name": <secret name>, "key": <file key>, "envelope": <Sealed>}]``.
     """
-    if any(s.get("totp") for s in secrets):
+    has_totp = any(s.get("totp") for s in secrets)
+    if has_totp:
         _require_avault_totp_surface("TOTP code delivery (deliver inject)")
     body = json.dumps(
         {
@@ -12775,7 +12994,13 @@ def avault_deliver_inject(path: str, fmt: str, secrets: list[dict]) -> None:
             ],
         }
     ).encode("utf-8")
-    proc = _run_avault(["deliver", "inject"], stdin=body)
+    proc = _run_avault(
+        ["deliver", "inject"],
+        stdin=body,
+        min_version=AVAULT_TOTP_MIN_VERSION if has_totp else None,
+        feature="TOTP code delivery (deliver inject)" if has_totp else None,
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_TOTP_MIN_VERSION),
+    )
     if proc.returncode != 0:
         raise AvaultError(_avault_detail(proc) or "avault inject failed")
 
@@ -12819,18 +13044,31 @@ def avault_key_authorize() -> dict:
     """
     if platform.system() != "Darwin":
         return {"ok": True, "reason": "not_applicable"}
-    path = _resolve_avault_cli_path()
-    if not path:
-        return {"ok": False, "reason": "avault_missing"}
-    if not _avault_supports_keychain_authorization(path):
+    from core.avault_verification import (
+        AvaultVerificationError,
+        AvaultVersionTooOldError,
+        build_avault_subprocess_env,
+        prepare_verified_avault_launch,
+    )
+
+    try:
+        launch = prepare_verified_avault_launch(
+            configured_path=_configured_avault_cli_path(),
+            min_version=AVAULT_KEYCHAIN_AUTHORIZATION_MIN_VERSION,
+        )
+        env = build_avault_subprocess_env(deliver_run=False)
+    except AvaultVersionTooOldError:
         return {"ok": False, "reason": "avault_upgrade_required"}
+    except AvaultVerificationError:
+        return {"ok": False, "reason": "avault_missing"}
     try:
         proc = subprocess.run(
-            [path, *_avault_args(["key", "authorize"])],
+            [launch.exec_path, *_avault_args(["key", "authorize"])],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=_AVAULT_AUTHORIZE_TIMEOUT_SECONDS,
-            env=_command_env_for(path),
+            cwd=launch.exec_dir,
+            env=env,
             **isolated_subprocess_kwargs(),
         )
     except FileNotFoundError:

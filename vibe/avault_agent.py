@@ -1,9 +1,10 @@
 """Resident avault agent socket client.
 
 The resident agent is the protected-tier delivery boundary: Python sends names,
-    sealed envelopes, grant ids, and browser-sealed DEK blind boxes over a Unix socket.
-User Vault plaintext and DEKs stay inside ``avault``. Only the domain-separated
-system credential verbs deliver runtime values to their local consumer.
+sealed envelopes, grant ids, and browser-sealed DEK blind boxes over a Unix
+socket. User Vault plaintext and DEKs stay inside ``avault``. Only the
+domain-separated system credential verbs deliver runtime values to their local
+consumer.
 """
 
 from __future__ import annotations
@@ -15,9 +16,9 @@ import logging
 import os
 import signal
 import socket
+import stat
 import struct
 import subprocess
-import stat
 import sys
 import threading
 import time
@@ -30,8 +31,25 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None
 
 from config import paths
+from core.avault_verification import (
+    AvaultReceiptStorageUnavailableError,
+    AvaultVerificationError,
+    VerifiedAvaultLaunch,
+    avault_binary_name_for_target,
+    build_avault_subprocess_env,
+    clear_agent_launch_receipt,
+    expected_avault_binary_digest,
+    lookup_verified_avault_version,
+    prepare_verified_avault_launch,
+    read_agent_launch_receipt,
+    verify_avault_binary_for_status,
+    verify_staged_avault_path,
+    version_at_least,
+    write_agent_launch_receipt,
+)
 from core.process_isolation import KILL_SIGNAL, isolated_subprocess_kwargs, signal_process_tree
 from vibe.i18n import t as backend_t
+from vibe.runtime import process_start_token
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +77,10 @@ class AvaultAgentBinaryMismatchError(AvaultAgentError):
     """The resident agent does not match the current avault binary or store configuration."""
 
 
+class AvaultAgentReceiptStorageError(AvaultAgentError):
+    """The OS-runtime receipt store could not be validated; fail closed without detaching."""
+
+
 class AvaultAgentClient:
     """Length-prefixed JSON client for ``avault agent``."""
 
@@ -68,10 +90,12 @@ class AvaultAgentClient:
         *,
         timeout: float | None = DEFAULT_AGENT_SOCKET_TIMEOUT,
         ensure_agent: Callable[[], None] | None = None,
+        peer_verifier: Callable[[socket.socket], None] | None = None,
     ) -> None:
         self.socket_path = Path(socket_path) if socket_path is not None else default_agent_socket_path()
         self.timeout = timeout
         self._ensure_agent = ensure_agent
+        self._peer_verifier = peer_verifier
 
     def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -106,6 +130,8 @@ class AvaultAgentClient:
                     if self.timeout is not None:
                         sock.settimeout(self.timeout)
                     sock.connect(str(self.socket_path))
+                    if self._peer_verifier is not None:
+                        self._peer_verifier(sock)
                     write_started = True
                     _write_frame(sock, body)
                     return _read_json_frame(sock)
@@ -261,6 +287,30 @@ class AvaultAgentClient:
         return self.request(payload)
 
 
+def _default_staged_verifier(exec_path: str, sha256: str, target: str) -> bool:
+    version = lookup_verified_avault_version(target, sha256)
+    if version is None:
+        return False
+    expected = expected_avault_binary_digest(version, target)
+    if expected is None or expected[0] != sha256:
+        return False
+    return verify_staged_avault_path(
+        exec_path,
+        expected_sha256=sha256,
+        expected_size=expected[1],
+        expected_binary_name=avault_binary_name_for_target(target),
+    )
+
+
+def _default_current_digest(binary_resolver: Callable[[], str]) -> str | None:
+    try:
+        binary = binary_resolver()
+    except Exception:  # noqa: BLE001
+        return None
+    verified = verify_avault_binary_for_status(binary)
+    return verified.sha256 if verified is not None else None
+
+
 class AvaultAgentManager:
     """Start-on-demand supervisor for the long-lived resident agent."""
 
@@ -269,6 +319,11 @@ class AvaultAgentManager:
         *,
         socket_path: str | Path | None = None,
         binary_resolver: Callable[[], str] | None = None,
+        launch_preparer: Callable[[], VerifiedAvaultLaunch] | None = None,
+        current_digest_resolver: Callable[[], str | None] | None = None,
+        version_lookup: Callable[[str, str], str | None] | None = None,
+        staged_verifier: Callable[[str, str, str], bool] | None = None,
+        home_dir: Callable[[], Path] | None = None,
         command_env: Callable[[str], dict[str, str] | None] | None = None,
         store_args: Callable[[], list[str]] | None = None,
         idle_timeout_secs: int = DEFAULT_AGENT_IDLE_TIMEOUT_SECS,
@@ -276,22 +331,59 @@ class AvaultAgentManager:
     ) -> None:
         self.socket_path = Path(socket_path) if socket_path is not None else default_agent_socket_path()
         self._binary_resolver = binary_resolver or _missing_binary_resolver
+        self._launch_preparer = launch_preparer
+        self._current_digest_resolver = current_digest_resolver
+        self._version_lookup = version_lookup or lookup_verified_avault_version
+        self._staged_verifier = staged_verifier or _default_staged_verifier
+        self._home_dir_resolver = home_dir
         self._store_args = store_args or (lambda: ["--store", "file"])
         self._spawned_store_args: list[str] | None = None
-        self._command_env = command_env
+        self._command_env = command_env or (lambda _binary: build_avault_subprocess_env(deliver_run=False))
         self.idle_timeout_secs = idle_timeout_secs
         self.start_timeout = start_timeout
         self._lock = threading.RLock()
         self._file_lock_fd: int | None = None
         self._file_lock_depth = 0
         self._process: subprocess.Popen | None = None
-        self._spawned_binary: str | None = None
-        self._spawned_identity: dict[str, Any] | None = None
+        self._spawned_launch: VerifiedAvaultLaunch | None = None
         self._spawned_fingerprint: str | None = None
+
+    def _home_dir(self) -> Path:
+        if self._home_dir_resolver is not None:
+            return Path(os.path.realpath(str(self._home_dir_resolver())))
+        return paths.physical_home(paths.get_vibe_remote_dir())
+
+    def _canonical_socket_str(self) -> str:
+        parent = os.path.realpath(str(self.socket_path.parent))
+        return os.path.join(parent, self.socket_path.name)
+
+    def _prepare_launch(self) -> VerifiedAvaultLaunch:
+        if self._launch_preparer is not None:
+            return self._launch_preparer()
+        binary = self._binary_resolver()
+        try:
+            return prepare_verified_avault_launch(candidate_path=binary)
+        except AvaultVerificationError as exc:
+            raise AvaultAgentError(str(exc)) from exc
+
+    def _current_expected_digest(self) -> str | None:
+        if self._current_digest_resolver is not None:
+            return self._current_digest_resolver()
+        if self._launch_preparer is not None:
+            try:
+                return self._launch_preparer().sha256
+            except Exception:  # noqa: BLE001
+                return None
+        return _default_current_digest(self._binary_resolver)
 
     @property
     def lock_path(self) -> Path:
         return self.socket_path.with_name(f"{self.socket_path.name}.lock")
+
+    @property
+    def binary_identity_path(self) -> Path:
+        """Legacy in-home sidecar path (never trusted for attestation; unlinked on reset/spawn)."""
+        return self.socket_path.with_name(f"{self.socket_path.name}.binary.json")
 
     @contextmanager
     def lifecycle_lock(self, *, create_parent: bool = True) -> Iterator[None]:
@@ -335,12 +427,201 @@ class AvaultAgentManager:
                 except OSError:
                     pass
 
-    def client(self, *, timeout: float | None = DEFAULT_AGENT_SOCKET_TIMEOUT) -> AvaultAgentClient:
-        return AvaultAgentClient(self.socket_path, timeout=timeout, ensure_agent=self.ensure_running)
+    def _make_peer_verifier(
+        self,
+        *,
+        min_version: str | None = None,
+        expected_fingerprint: str | None = None,
+    ) -> Callable[[socket.socket], None]:
+        def _verify(sock: socket.socket) -> None:
+            self._attest_connected_socket(
+                sock,
+                min_version=min_version,
+                expected_fingerprint=expected_fingerprint,
+            )
 
-    def direct_client(self, *, timeout: float | None = DEFAULT_AGENT_SOCKET_TIMEOUT) -> AvaultAgentClient:
+        return _verify
+
+    def client(
+        self,
+        *,
+        timeout: float | None = DEFAULT_AGENT_SOCKET_TIMEOUT,
+        min_version: str | None = None,
+    ) -> AvaultAgentClient:
+        return AvaultAgentClient(
+            self.socket_path,
+            timeout=timeout,
+            ensure_agent=self.ensure_running,
+            peer_verifier=self._make_peer_verifier(min_version=min_version),
+        )
+
+    def direct_client(
+        self,
+        *,
+        timeout: float | None = DEFAULT_AGENT_SOCKET_TIMEOUT,
+        min_version: str | None = None,
+    ) -> AvaultAgentClient:
         """Connect directly to the verified socket without spawning behind the caller's guard."""
-        return AvaultAgentClient(self.socket_path, timeout=timeout, ensure_agent=None)
+        return AvaultAgentClient(
+            self.socket_path,
+            timeout=timeout,
+            ensure_agent=None,
+            peer_verifier=self._make_peer_verifier(min_version=min_version),
+        )
+
+    def _read_receipt_or_raise(self) -> dict[str, Any] | None:
+        try:
+            return read_agent_launch_receipt(home_dir=self._home_dir(), socket_path=self.socket_path)
+        except AvaultReceiptStorageUnavailableError as exc:
+            raise AvaultAgentReceiptStorageError(str(exc)) from exc
+
+    def recorded_identity(self) -> dict[str, Any] | None:
+        with self.lifecycle_lock(create_parent=False):
+            try:
+                return self._read_receipt_or_raise()
+            except AvaultAgentReceiptStorageError:
+                return None
+
+    def _validate_receipt_binding(
+        self,
+        receipt: dict[str, Any],
+        *,
+        peer_pid: int | None,
+        peer_uid: int | None,
+        min_version: str | None = None,
+        expected_fingerprint: str | None = None,
+    ) -> str:
+        """Validate receipt fields and live peer credentials; return authenticated version."""
+        if receipt.get("schema") != 2:
+            raise AvaultAgentBinaryMismatchError("resident avault agent receipt schema is unsupported")
+        if receipt.get("home_id") != str(self._home_dir()):
+            raise AvaultAgentBinaryMismatchError("resident avault agent receipt belongs to another home")
+        if receipt.get("socket_path") != self._canonical_socket_str():
+            raise AvaultAgentBinaryMismatchError("resident avault agent receipt socket mismatch")
+        if receipt.get("store_args") != self._store_args():
+            raise AvaultAgentBinaryMismatchError("resident avault agent store configuration changed")
+        receipt_fp = receipt.get("fingerprint")
+        if not isinstance(receipt_fp, str) or not receipt_fp:
+            raise AvaultAgentBinaryMismatchError("resident avault agent receipt is missing fingerprint")
+        if expected_fingerprint is not None and receipt_fp != expected_fingerprint:
+            raise AvaultAgentBinaryMismatchError("resident avault agent fingerprint mismatch")
+
+        receipt_pid = receipt.get("pid")
+        receipt_token = receipt.get("start_token")
+        if type(receipt_pid) is not int or receipt_pid <= 1 or not isinstance(receipt_token, str) or not receipt_token:
+            raise AvaultAgentBinaryMismatchError("resident avault agent receipt is missing process identity")
+
+        if os.name != "nt":
+            if peer_uid != os.getuid() or peer_pid != receipt_pid:
+                raise AvaultAgentBinaryMismatchError("resident avault agent socket peer does not match launch receipt")
+            live_token = process_start_token(peer_pid)
+            if live_token is None or live_token != receipt_token:
+                raise AvaultAgentBinaryMismatchError("resident avault agent process identity changed")
+
+        target = receipt.get("target")
+        sha256 = receipt.get("sha256")
+        exec_path = receipt.get("exec_path")
+        if not isinstance(target, str) or not isinstance(sha256, str) or not isinstance(exec_path, str):
+            raise AvaultAgentBinaryMismatchError("resident avault agent receipt is missing binary identity")
+
+        # Never read a trusted version from the receipt itself; derive it from the code-owned table.
+        authenticated_version = self._version_lookup(target, sha256)
+        if authenticated_version is None:
+            raise AvaultAgentBinaryMismatchError("resident avault agent binary digest is not in the verified release table")
+        if min_version is not None and not version_at_least(authenticated_version, min_version):
+            raise AvaultAgentBinaryMismatchError(
+                f"resident avault agent {authenticated_version} is older than required {min_version}"
+            )
+        if not self._staged_verifier(exec_path, sha256, target):
+            raise AvaultAgentBinaryMismatchError("resident avault agent staged executable failed verification")
+        return authenticated_version
+
+    def _attest_connected_socket(
+        self,
+        sock: socket.socket,
+        *,
+        min_version: str | None = None,
+        expected_fingerprint: str | None = None,
+    ) -> str:
+        if _socket_path_has_untrusted_symlink(self.socket_path):
+            raise AvaultAgentError("refusing to talk over symlinked resident avault agent path")
+        peer_pid, peer_uid = _socket_peer_credentials(sock)
+        receipt = self._read_receipt_or_raise()
+        if receipt is None:
+            raise AvaultAgentBinaryMismatchError(
+                "resident avault agent has no verified launch receipt; "
+                "the grant is missing or expired and must be approved again"
+            )
+        return self._validate_receipt_binding(
+            receipt,
+            peer_pid=peer_pid,
+            peer_uid=peer_uid,
+            min_version=min_version,
+            expected_fingerprint=expected_fingerprint,
+        )
+
+    def inspect_live_agent(
+        self,
+        *,
+        fingerprint: str | None = None,
+        min_version: str | None = None,
+    ) -> str:
+        """Inspect live socket + OS-runtime receipt.
+
+        Returns one of:
+        - ``"current"``: live attested peer matches current binary, store args, fingerprint, and floor
+        - ``"absent"``: no live socket and no stale receipt/sidecar
+        - ``"mismatch"``: confirmed absent/mismatched receipt or binary/store mismatch
+        - ``"storage_unavailable"``: receipt store could not be validated (do NOT detach or expire grants)
+        """
+        with self.lifecycle_lock(create_parent=False):
+            try:
+                receipt = self._read_receipt_or_raise()
+            except AvaultAgentReceiptStorageError:
+                return "storage_unavailable"
+
+            try:
+                mode = self.socket_path.lstat().st_mode
+                socket_is_sock = stat.S_ISSOCK(mode)
+            except FileNotFoundError:
+                socket_is_sock = False
+            except OSError:
+                return "mismatch"
+
+            if not socket_is_sock:
+                return "mismatch" if receipt is not None else "absent"
+
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(0.5)
+                    sock.connect(str(self.socket_path))
+                    peer_pid, peer_uid = _socket_peer_credentials(sock)
+            except (FileNotFoundError, ConnectionRefusedError):
+                return "mismatch" if receipt is not None else "absent"
+            except OSError:
+                return "mismatch"
+
+            if receipt is None:
+                return "mismatch"
+            try:
+                self._validate_receipt_binding(
+                    receipt,
+                    peer_pid=peer_pid,
+                    peer_uid=peer_uid,
+                    min_version=min_version,
+                    expected_fingerprint=fingerprint,
+                )
+            except AvaultAgentError:
+                return "mismatch"
+
+            current_digest = self._current_expected_digest()
+            if not current_digest or receipt.get("sha256") != current_digest:
+                return "mismatch"
+            return "current"
+
+    def serves_current_binary(self, *, fingerprint: str | None = None, min_version: str | None = None) -> bool:
+        """Whether the live resident agent was started here from the verified binary resolved now."""
+        return self.inspect_live_agent(fingerprint=fingerprint, min_version=min_version) == "current"
 
     def ensure_running(self) -> None:
         if self._socket_responds():
@@ -355,12 +636,60 @@ class AvaultAgentManager:
             else:
                 self._process = None
             if _socket_is_connectable(self.socket_path):
-                raise AvaultAgentError(
-                    "resident avault agent socket is busy; refusing to spawn over a live listener"
+                # Never adopt or spawn over an unattested live listener without explicit rotation.
+                raise AvaultAgentBinaryMismatchError(
+                    "resident avault agent socket has an unattested listener; refusing to adopt"
                 )
             self._spawn_locked()
             self._wait_for_socket_locked()
             self._record_binary_identity_locked()
+
+    def ensure_current_binary(
+        self,
+        *,
+        on_mismatch: Callable[[], None],
+        min_version: str | None = None,
+    ) -> None:
+        """Ensure a live resident agent runs the current verified binary and store args.
+
+        Fails closed WITHOUT calling ``on_mismatch`` or detaching a live listener
+        when receipt storage itself cannot be validated.
+        """
+        with self.lifecycle_lock(create_parent=True):
+            state = self.inspect_live_agent(min_version=min_version)
+            if state == "storage_unavailable":
+                raise AvaultAgentReceiptStorageError(
+                    "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
+                )
+            if state == "current":
+                live_fp = self._socket_fingerprint()
+                if live_fp is not None and self.serves_current_binary(fingerprint=live_fp, min_version=min_version):
+                    return
+            for attempt in range(2):
+                state = self.inspect_live_agent(min_version=min_version)
+                if state == "storage_unavailable":
+                    raise AvaultAgentReceiptStorageError(
+                        "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
+                    )
+                if self._has_existing_agent_locked() or state == "mismatch":
+                    on_mismatch()
+                try:
+                    self.ensure_running()
+                except AvaultAgentBinaryMismatchError:
+                    if attempt == 0:
+                        continue
+                    on_mismatch()
+                    raise
+                live_fp = self._socket_fingerprint()
+                if live_fp is not None and self.serves_current_binary(fingerprint=live_fp, min_version=min_version):
+                    return
+                if attempt == 0:
+                    continue
+                on_mismatch()
+                raise AvaultAgentBinaryMismatchError(
+                    "resident avault agent predates the installed avault binary; "
+                    "the grant is missing or expired and must be approved again"
+                )
 
     def reset(self) -> Any:
         with self.lifecycle_lock(create_parent=False):
@@ -368,20 +697,26 @@ class AvaultAgentManager:
             reaped = self._reap_superseded_agents_locked(keep_live_owner=False)
             if reaped is RESET_DEFERRED:
                 return RESET_DEFERRED
-            self._spawned_binary = None
+            self._spawned_launch = None
             self._spawned_store_args = None
-            self._spawned_identity = None
             self._spawned_fingerprint = None
+            clear_agent_launch_receipt(home_dir=self._home_dir(), socket_path=self.socket_path)
             self.binary_identity_path.unlink(missing_ok=True)
+            if not _socket_path_has_untrusted_symlink(self.socket_path):
+                try:
+                    mode = self.socket_path.lstat().st_mode
+                    if stat.S_ISSOCK(mode):
+                        self.socket_path.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
             return reaped
 
     def reap_superseded_agents(self, *, keep_live_owner: bool = True) -> int:
-        """Terminate orphaned or superseded ``avault agent`` processes bound to this socket path.
+        """Identity-bound cleanup for receipt-attested agents only.
 
-        When ``keep_live_owner`` is True, any live listener currently serving ``self.socket_path``
-        is preserved (and if the socket is connectable or ambiguous but its peer PID cannot be
-        attested, no process is terminated). Only same-UID ``avault agent`` processes whose
-        ``--socket`` path matches ``self.socket_path`` are ever targeted.
+        Never signals an unattested PID merely on ``argv`` / ``cmdline``.
         """
         with self.lifecycle_lock(create_parent=False):
             reaped = self._reap_superseded_agents_locked(keep_live_owner=keep_live_owner)
@@ -390,50 +725,29 @@ class AvaultAgentManager:
     def _reap_superseded_agents_locked(self, *, keep_live_owner: bool) -> Any:
         if os.name == "nt":
             return 0
-        # Never follow or reap through an untrusted symlink in Avibe-owned path components
-        # (such as `.avibe`, `.avibe/run`, or `avault.sock` aliasing another home).
         if _socket_path_has_untrusted_symlink(self.socket_path):
             return RESET_DEFERRED
-        # Require an actually held interprocess flock before scanning, signaling, or
-        # authorizing filesystem cleanup so an initially absent run/ directory cannot race
-        # a concurrent first spawn.
         if fcntl is not None and self._file_lock_fd is None:
             return RESET_DEFERRED
-        keep_pids: set[int] = set()
-        reaped = 0
-        socket_exists = False
         try:
-            socket_exists = stat.S_ISSOCK(self.socket_path.lstat().st_mode)
-        except FileNotFoundError:
-            socket_exists = False
-        except OSError:
+            receipt = self._read_receipt_or_raise()
+        except AvaultAgentReceiptStorageError:
             return RESET_DEFERRED
-        if keep_live_owner:
-            if self._process is not None and self._process.poll() is None:
-                if type(self._process.pid) is int and self._process.pid > 1:
-                    keep_pids.add(self._process.pid)
-            if socket_exists:
-                live_pid, connected_or_ambiguous = _probe_socket_owner_pid(self.socket_path)
-                if live_pid is not None:
-                    keep_pids.add(live_pid)
-                elif connected_or_ambiguous:
-                    # Socket appears live or ambiguous but peer PID could not be attested;
-                    # fail closed so we never kill an active agent we could not identify.
-                    return RESET_DEFERRED
-        else:
-            if socket_exists:
-                live_pid, connected_or_ambiguous = _probe_socket_owner_pid(self.socket_path)
-                if connected_or_ambiguous and live_pid is None:
-                    # Do not turn an inconclusive owner probe into an unrestricted sweep or
-                    # destructive cleanup; propagate deferred status to callers.
-                    return RESET_DEFERRED
-                if live_pid is not None:
-                    if _terminate_verified_agent_pid(live_pid, socket_path=self.socket_path):
-                        reaped += 1
-                    keep_pids.add(live_pid)
-
-        reaped += _reap_matching_agent_processes(self.socket_path, keep_pids=keep_pids)
-        return reaped
+        if keep_live_owner or receipt is None:
+            return 0
+        if (
+            receipt.get("schema") != 2
+            or receipt.get("home_id") != str(self._home_dir())
+            or receipt.get("socket_path") != self._canonical_socket_str()
+        ):
+            return 0
+        pid = receipt.get("pid")
+        start_token = receipt.get("start_token")
+        if type(pid) is not int or pid <= 1 or not isinstance(start_token, str) or not start_token:
+            return 0
+        if _terminate_receipted_agent_pid(pid, expected_start_token=start_token):
+            return 1
+        return 0
 
     def _has_existing_agent_locked(self) -> bool:
         if self._process is not None and self._process.poll() is None:
@@ -444,90 +758,26 @@ class AvaultAgentManager:
                 return True
             except FileNotFoundError:
                 continue
-        return False
-
-    def ensure_current_binary(self, *, on_mismatch: Callable[[], None]) -> None:
-        """Ensure a live resident agent runs the current binary and store args.
-
-        When an existing socket or recorded identity does not match the current
-        executable or store flags, invoke ``on_mismatch`` under the cross-process
-        lifecycle lock before spawning a fresh agent so approvals never bind to
-        a stale agent.
-        """
-        with self.lifecycle_lock(create_parent=True):
-            if self.serves_current_binary():
-                self.ensure_running()
-                live_fp = self._socket_fingerprint()
-                if self.serves_current_binary(fingerprint=live_fp):
-                    return
-            for attempt in range(2):
-                if self._has_existing_agent_locked():
-                    on_mismatch()
-                try:
-                    self.ensure_running()
-                except AvaultAgentBinaryMismatchError:
-                    if attempt == 0:
-                        continue
-                    on_mismatch()
-                    raise
-                live_fp = self._socket_fingerprint()
-                if self.serves_current_binary(fingerprint=live_fp):
-                    return
-                if attempt == 0:
-                    continue
-                on_mismatch()
-                raise AvaultAgentBinaryMismatchError(
-                    "resident avault agent predates the installed avault binary; "
-                    "the grant is missing or expired and must be approved again"
-                )
-
-    @property
-    def binary_identity_path(self) -> Path:
-        return self.socket_path.with_name(f"{self.socket_path.name}.binary.json")
-
-    def recorded_identity(self) -> dict[str, Any] | None:
-        with self.lifecycle_lock(create_parent=False):
-            try:
-                recorded = json.loads(self.binary_identity_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return None
-            return recorded if isinstance(recorded, dict) else None
-
-    def serves_current_binary(self, *, fingerprint: str | None = None) -> bool:
-        """Whether the resident agent was started here from the binary resolved now.
-
-        A resident agent outlives the service and keeps running the executable it
-        was started from, so a binary replaced on disk (or an agent this code did
-        not start) says nothing about the code behind the socket.
-        """
-        with self.lifecycle_lock(create_parent=False):
-            try:
-                recorded = json.loads(self.binary_identity_path.read_text(encoding="utf-8"))
-                current = _binary_identity(self._binary_resolver())
-            except (OSError, ValueError, AvaultAgentError):
-                return False
-            # Legacy identity records only ever selected the file store.
-            if not isinstance(recorded, dict):
-                return False
-            if recorded.pop("store_args", ["--store", "file"]) != self._store_args():
-                return False
-            recorded_fp = recorded.pop("fingerprint", None)
-            if fingerprint is not None and recorded_fp != fingerprint:
-                return False
-            return current is not None and recorded == current
+        try:
+            return self._read_receipt_or_raise() is not None
+        except AvaultAgentReceiptStorageError:
+            return False
 
     def _record_binary_identity_locked(self) -> None:
-        if self._spawned_binary is None:
+        launch = self._spawned_launch
+        if launch is None:
             return
-        post_identity = _binary_identity(self._spawned_binary)
         expected_pid = getattr(self._process, "pid", None)
-        if type(expected_pid) is not int:
+        if type(expected_pid) is not int or expected_pid <= 1:
             expected_pid = None
         fp = self._spawned_fingerprint or self._socket_fingerprint(expected_pid=expected_pid)
+        start_token = process_start_token(expected_pid) if expected_pid is not None else None
+        staged_ok = self._staged_verifier(launch.exec_path, launch.sha256, launch.target)
         if (
-            self._spawned_identity is None
-            or post_identity != self._spawned_identity
+            not staged_ok
             or not fp
+            or expected_pid is None
+            or not start_token
             or (self._process is not None and self._process.poll() is not None)
         ):
             self._terminate_process_locked()
@@ -537,30 +787,40 @@ class AvaultAgentManager:
                     self.socket_path.unlink(missing_ok=True)
             except FileNotFoundError:
                 pass
+            clear_agent_launch_receipt(home_dir=self._home_dir(), socket_path=self.socket_path)
             self.binary_identity_path.unlink(missing_ok=True)
-            self._spawned_binary = None
+            self._spawned_launch = None
             self._spawned_store_args = None
-            self._spawned_identity = None
             self._spawned_fingerprint = None
             raise AvaultAgentBinaryMismatchError(
                 "avault binary changed or failed verification during resident agent startup; "
                 "the grant is missing or expired and must be approved again"
             )
-        identity = dict(self._spawned_identity)
-        if self._spawned_store_args is not None:
-            identity["store_args"] = self._spawned_store_args
-        identity["fingerprint"] = fp
-        tmp = self.binary_identity_path.with_name(f"{self.binary_identity_path.name}.tmp")
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(identity, handle)
-            os.replace(tmp, self.binary_identity_path)
-        except OSError:
-            logger.warning("failed to record the resident avault agent binary", exc_info=True)
+            write_agent_launch_receipt(
+                home_dir=self._home_dir(),
+                socket_path=self.socket_path,
+                pid=expected_pid,
+                start_token=start_token,
+                exec_path=launch.exec_path,
+                sha256=launch.sha256,
+                target=launch.target,
+                store_args=list(self._spawned_store_args or []),
+                fingerprint=fp,
+            )
+            self.binary_identity_path.unlink(missing_ok=True)
+        except AvaultReceiptStorageUnavailableError as exc:
+            self._terminate_process_locked()
+            try:
+                mode = self.socket_path.lstat().st_mode
+                if stat.S_ISSOCK(mode):
+                    self.socket_path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+            raise AvaultAgentReceiptStorageError(str(exc)) from exc
 
     def _spawn_locked(self) -> None:
-        binary = self._binary_resolver()
+        launch = self._prepare_launch()
         _ensure_agent_socket_parent(self.socket_path.parent)
         _remove_stale_agent_socket(self.socket_path)
         try:
@@ -569,18 +829,15 @@ class AvaultAgentManager:
             pass
         else:
             raise AvaultAgentError("resident avault agent socket is already occupied; refusing to spawn")
+        clear_agent_launch_receipt(home_dir=self._home_dir(), socket_path=self.socket_path)
         self.binary_identity_path.unlink(missing_ok=True)
-        pre_identity = _binary_identity(binary)
-        if pre_identity is None:
-            raise AvaultAgentError("avault binary not found")
-        self._spawned_binary = binary
-        self._spawned_identity = pre_identity
+        self._spawned_launch = launch
         self._spawned_store_args = self._store_args()
         self._spawned_fingerprint = None
         try:
             self._process = subprocess.Popen(
                 [
-                    binary,
+                    launch.exec_path,
                     "agent",
                     *self._spawned_store_args,
                     "--socket",
@@ -591,7 +848,8 @@ class AvaultAgentManager:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=self._command_env(binary) if self._command_env else None,
+                cwd=launch.exec_dir,
+                env=self._command_env(launch.exec_path) if self._command_env else None,
                 **isolated_subprocess_kwargs(),
             )
         except FileNotFoundError as exc:
@@ -622,18 +880,20 @@ class AvaultAgentManager:
     def _socket_fingerprint(self, *, expected_pid: int | None = None) -> str | None:
         if expected_pid is None:
             try:
-                client = AvaultAgentClient(self.socket_path, timeout=0.5)
+                client = self.direct_client(timeout=0.5)
                 payload = client.pubkey()
                 fp = payload.get("fingerprint")
                 return fp if isinstance(fp, str) and fp else None
+            except AvaultAgentReceiptStorageError:
+                raise
             except AvaultAgentError:
                 return None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(0.5)
                 sock.connect(str(self.socket_path))
-                peer_pid = _socket_peer_pid(sock)
-                if peer_pid != expected_pid:
+                peer_pid, peer_uid = _socket_peer_credentials(sock)
+                if peer_pid != expected_pid or (os.name != "nt" and peer_uid != os.getuid()):
                     return None
                 _write_frame(sock, json.dumps({"type": "pubkey"}).encode("utf-8"))
                 response = _read_json_frame(sock)
@@ -691,20 +951,32 @@ def _socket_is_connectable(path: Path) -> bool:
         return False
 
 
-def _socket_peer_pid(sock: socket.socket) -> int | None:
+def _socket_peer_credentials(sock: socket.socket) -> tuple[int | None, int | None]:
+    """Return kernel-reported ``(peer_pid, peer_uid)`` for a connected Unix stream socket."""
     try:
         if sys.platform == "darwin":
             # SOL_LOCAL (0), LOCAL_PEERPID (0x002) -> int32 pid
-            return struct.unpack("i", sock.getsockopt(0, 0x002, 4))[0]
+            pid = struct.unpack("i", sock.getsockopt(0, 0x002, 4))[0]
+            # SOL_LOCAL (0), LOCAL_PEERCRED (0x001) -> struct xucred { u32 cr_version; u32 cr_uid; ... }
+            raw = sock.getsockopt(0, 0x001, 76)
+            cr_version, cr_uid = struct.unpack_from("II", raw, 0)
+            if cr_version != 0:
+                return None, None
+            return pid, cr_uid
         if sys.platform.startswith("linux"):
             # SO_PEERCRED -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }
             so_peercred = getattr(socket, "SO_PEERCRED", None)
             if so_peercred is None:
-                return None
-            return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, so_peercred, 12))[0]
+                return None, None
+            pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, so_peercred, 12))
+            return pid, uid
     except OSError:
-        return None
-    return None
+        return None, None
+    return None, None
+
+
+def _socket_peer_pid(sock: socket.socket) -> int | None:
+    return _socket_peer_credentials(sock)[0]
 
 
 def _probe_socket_owner_pid(path: Path) -> tuple[int | None, bool]:
@@ -726,8 +998,8 @@ def _probe_socket_owner_pid(path: Path) -> tuple[int | None, bool]:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(0.2)
             sock.connect(str(path))
-            pid = _socket_peer_pid(sock)
-            if type(pid) is int and pid > 1:
+            pid, uid = _socket_peer_credentials(sock)
+            if type(pid) is int and pid > 1 and (os.name == "nt" or uid == os.getuid()):
                 return pid, True
             return None, True
     except (FileNotFoundError, ConnectionRefusedError):
@@ -737,15 +1009,7 @@ def _probe_socket_owner_pid(path: Path) -> tuple[int | None, bool]:
 
 
 def _socket_path_has_untrusted_symlink(socket_path: Path) -> bool:
-    """Return True if the socket entry or any Avibe-owned component below home is a symlink.
-
-    Resolves the Avibe home directory (``paths.get_vibe_remote_dir()``) once via
-    ``paths.physical_home()`` as the trust anchor (allowing symlinked homes such as
-    ``~/.avibe -> /Volumes/...`` or legacy ``~/.vibe_remote``), then rejects symlinks on
-    every Avibe-owned component strictly below that anchor (``run/``, any intermediate
-    subdirectories, and ``avault.sock``). For non-home socket paths, both ``socket_path``
-    and ``socket_path.parent`` are checked.
-    """
+    """Return True if the socket entry or any Avibe-owned component below home is a symlink."""
     if ".." in socket_path.parts:
         return True
     candidates: list[Path] = []
@@ -774,227 +1038,64 @@ def _socket_path_has_untrusted_symlink(socket_path: Path) -> bool:
     return False
 
 
-def _canonical_socket_entry(path_str: str) -> tuple[str, str] | None:
-    """Return ``(canonical_parent, basename)`` for an absolute socket path without following
-    a symlink on the final socket entry or accepting parent-traversal (``..``) components.
+def _terminate_receipted_agent_pid(pid: int, *, expected_start_token: str) -> bool:
+    """Signal a receipt-attested non-child agent ONLY via an identity-bound handle (Linux pidfd).
 
-    Relative paths and ``..`` segments are rejected so lexical collapsing can never alias a
-    symlinked parent component onto this home's socket path.
+    On platforms without ``pidfd_open`` / ``pidfd_send_signal`` (such as macOS),
+    returns False without sending a numeric ``kill(pid)`` so there is no PID-reuse
+    signalling window; callers detach the socket cleanly instead.
     """
-    if not path_str or not os.path.isabs(path_str):
-        return None
-    parts = Path(path_str).parts
-    if ".." in parts:
-        return None
-    normalized = os.path.normpath(path_str)
-    parent, name = os.path.split(normalized)
-    if not parent or not name or name in {".", ".."}:
-        return None
-    try:
-        if Path(parent).is_symlink():
-            return None
-        real_parent = os.path.realpath(parent)
-    except OSError:
-        return None
-    return real_parent, name
-
-
-def _exe_matches_avault(exe_path: str | None) -> bool:
-    """Return True only when kernel-reported process image path is an ``avault`` executable.
-
-    Handles upgraded/unlinked executables on Linux where ``/proc/<pid>/exe`` carries a
-    trailing ``" (deleted)"`` suffix.
-    """
-    if not exe_path or not isinstance(exe_path, str):
-        return False
-    cleaned = exe_path[:-10] if exe_path.endswith(" (deleted)") else exe_path
-    if not cleaned:
-        return False
-    return Path(cleaned).name.lower() in {"avault", "avault.exe"}
-
-
-def _read_linux_proc_exe(pid: int) -> str:
-    return os.readlink(f"/proc/{pid}/exe")
-
-
-def _read_linux_proc_comm(pid: int) -> bytes:
-    return Path(f"/proc/{pid}/comm").read_bytes()
-
-
-def _proc_image_matches_avault(proc: Any, *, pid: int, psutil_mod: Any) -> bool:
-    """Verify that a verified same-UID process runs the ``avault`` executable.
-
-    Bypasses ``psutil.Process.exe()``'s ``argv[0]`` substitution and instance cache on
-    real ``psutil.Process`` objects by reading ``/proc/<pid>/exe`` directly via
-    ``os.readlink`` on Linux (and native ``proc._proc.exe()`` on other Unix hosts).
-    Whenever the kernel executable path is readable, enforces a strict
-    ``_exe_matches_avault()`` check. Only on Linux and only when ``/proc/<pid>/exe``
-    raises kernel ``PermissionError`` / ``AccessDenied`` (as caused by ``avault``'s
-    ``prctl(PR_SET_DUMPABLE, 0)``), falls back to verifying the exact kernel task-name
-    bytes ``/proc/<pid>/comm == b"avault\\n"``.
-    """
-    proc_cls = getattr(psutil_mod, "Process", None)
-    is_real_psutil = isinstance(proc_cls, type) and isinstance(proc, proc_cls)
-    try:
-        if sys.platform.startswith("linux") and is_real_psutil:
-            exe_path = _read_linux_proc_exe(pid)
-        elif is_real_psutil and hasattr(proc, "_proc") and hasattr(proc._proc, "exe"):
-            exe_path = proc._proc.exe()
-        else:
-            exe_path = proc.exe()
-    except (psutil_mod.AccessDenied, PermissionError):
-        if not sys.platform.startswith("linux"):
-            return False
-        try:
-            if is_real_psutil:
-                return _read_linux_proc_comm(pid) == b"avault\n"
-            comm = proc.name()
-        except (psutil_mod.NoSuchProcess, psutil_mod.AccessDenied, psutil_mod.ZombieProcess, OSError):
-            return False
-        return isinstance(comm, str) and comm == "avault"
-    except (psutil_mod.NoSuchProcess, psutil_mod.ZombieProcess, OSError):
-        return False
-    return _exe_matches_avault(exe_path)
-
-
-def _cmdline_matches_avault_agent_socket(cmdline: list[str] | tuple[str, ...] | None, socket_path: Path) -> bool:
-    """Return True only for an ``avault`` binary invoked as ``agent`` on absolute ``socket_path``."""
-    if not cmdline or not isinstance(cmdline[0], str):
-        return False
-    if _socket_path_has_untrusted_symlink(socket_path):
-        return False
-    exe_name = Path(cmdline[0]).name.lower()
-    if exe_name not in {"avault", "avault.exe"}:
-        return False
-    target_key = _canonical_socket_entry(str(socket_path))
-    if target_key is None:
-        return False
-    args = list(cmdline[1:])
-    idx = 0
-    # Optional top-level `--store <backend>` / `--store=<backend>` before `agent`.
-    while idx < len(args):
-        token = args[idx]
-        if token == "--store":
-            idx += 2
-            continue
-        if token.startswith("--store="):
-            idx += 1
-            continue
-        break
-    if idx >= len(args) or args[idx] != "agent":
-        return False
-    agent_args = args[idx + 1 :]
-    i = 0
-    while i < len(agent_args):
-        token = agent_args[i]
-        candidate: str | None = None
-        if token == "--socket" and i + 1 < len(agent_args):
-            candidate = agent_args[i + 1]
-            i += 2
-        elif token.startswith("--socket="):
-            candidate = token.split("=", 1)[1]
-            i += 1
-        else:
-            i += 1
-            continue
-        if candidate and _canonical_socket_entry(candidate) == target_key:
-            return True
-    return False
-
-
-def _terminate_verified_agent_pid(
-    pid: int,
-    *,
-    socket_path: Path,
-    expected_create_time: float | None = None,
-) -> bool:
     if os.name == "nt" or type(pid) is not int or pid <= 1 or pid == os.getpid():
         return False
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+    if pidfd_open is None or pidfd_send_signal is None:
+        return False
     try:
         import psutil
     except ImportError:
         return False
     try:
-        proc = psutil.Process(pid)
+        pidfd = pidfd_open(pid, 0)
+    except OSError:
+        return False
+    try:
         my_uid = os.getuid()
-        uids = proc.uids()
-        if uids.real != my_uid or getattr(uids, "effective", my_uid) != my_uid:
-            return False
-        create_time = proc.create_time()
-        if not isinstance(create_time, (int, float)) or create_time <= 0:
-            return False
-        if expected_create_time is not None and create_time != expected_create_time:
-            return False
-        if not _proc_image_matches_avault(proc, pid=pid, psutil_mod=psutil):
-            return False
-        if not _cmdline_matches_avault_agent_socket(proc.cmdline(), socket_path):
-            return False
-        proc.terminate()
         try:
-            proc.wait(timeout=1.5)
-            return True
-        except psutil.TimeoutExpired:
-            # Re-verify UID, exact birth time, process image, and cmdline before SIGKILL.
-            recheck_uids = proc.uids()
-            if (
-                proc.is_running()
-                and recheck_uids.real == my_uid
-                and getattr(recheck_uids, "effective", my_uid) == my_uid
-                and proc.create_time() == create_time
-                and _proc_image_matches_avault(proc, pid=pid, psutil_mod=psutil)
-                and _cmdline_matches_avault_agent_socket(proc.cmdline(), socket_path)
-            ):
-                proc.kill()
-                try:
-                    proc.wait(timeout=1.0)
-                except psutil.TimeoutExpired:
-                    pass
-            return True
-    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-        return False
-
-
-def _reap_matching_agent_processes(socket_path: Path, *, keep_pids: set[int]) -> int:
-    if os.name == "nt":
-        return 0
-    if _socket_path_has_untrusted_symlink(socket_path):
-        return 0
-    try:
-        import psutil
-    except ImportError:
-        return 0
-    my_uid = os.getuid()
-    my_pid = os.getpid()
-    reaped = 0
-    for proc in psutil.process_iter(["pid", "uids", "cmdline", "create_time"]):
+            proc = psutil.Process(pid)
+            uids = proc.uids()
+            if uids.real != my_uid or getattr(uids, "effective", my_uid) != my_uid:
+                return False
+        except (psutil.Error, OSError):
+            return False
+        live_token = process_start_token(pid)
+        if live_token is None or live_token != expected_start_token:
+            return False
         try:
-            info = proc.info
-            pid = info.get("pid")
-            if type(pid) is not int or pid <= 1 or pid == my_pid or pid in keep_pids:
-                continue
-            uids = info.get("uids")
-            if uids is None or uids.real != my_uid or getattr(uids, "effective", my_uid) != my_uid:
-                continue
-            create_time = info.get("create_time")
-            if not isinstance(create_time, (int, float)) or create_time <= 0:
-                continue
-            cmdline = info.get("cmdline")
-            if not _cmdline_matches_avault_agent_socket(cmdline, socket_path):
-                continue
-            if hasattr(proc, "exe"):
-                if not _proc_image_matches_avault(proc, pid=pid, psutil_mod=psutil):
-                    continue
-            elif not _exe_matches_avault(info.get("exe")):
-                continue
-            if _terminate_verified_agent_pid(
-                pid,
-                socket_path=socket_path,
-                expected_create_time=create_time,
-            ):
-                reaped += 1
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-            continue
-    return reaped
+            pidfd_send_signal(pidfd, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            try:
+                pidfd_send_signal(pidfd, 0)
+            except ProcessLookupError:
+                return True
+            except OSError:
+                break
+            time.sleep(0.05)
+        try:
+            pidfd_send_signal(pidfd, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            pass
+        return True
+    finally:
+        try:
+            os.close(pidfd)
+        except OSError:
+            pass
 
 
 def _remove_stale_agent_socket(path: Path) -> None:
@@ -1013,21 +1114,6 @@ def _remove_stale_agent_socket(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         return
-
-
-def _binary_identity(binary: str) -> dict[str, Any] | None:
-    try:
-        resolved = Path(binary).resolve()
-        st = resolved.stat()
-    except OSError:
-        return None
-    return {
-        "binary": str(resolved),
-        "dev": st.st_dev,
-        "ino": st.st_ino,
-        "size": st.st_size,
-        "mtime_ns": st.st_mtime_ns,
-    }
 
 
 def _missing_binary_resolver() -> str:

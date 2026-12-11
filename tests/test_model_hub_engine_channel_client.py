@@ -601,6 +601,8 @@ def test_a_source_checkout_version_adopts_nothing(tmp_path) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="the stand-in avault is a POSIX shell script")
 def test_the_default_verifier_only_locates_avault_and_runs_its_keyless_verbs(tmp_path, monkeypatch) -> None:
+    from core import avault_verification
+    from core.avault_verification import VerifiedAvaultLaunch
     from vibe import api
 
     calls = tmp_path / "calls"
@@ -626,9 +628,33 @@ exit 70
     signer = Signer()
     fetch = Fetch(_index(signer, 2))
     channel = EngineChannel(EngineRuntimeManager(runtime_dir=tmp_path / "engine"), roots=signer.roots(), fetch=fetch)
+    assert channel.verifier.verifies_binary_before_use is True
 
+    # Unverified stand-in script must be rejected before executing even `version`.
+    rejected = channel.refresh()
+    assert rejected.state == "rejected"
+    assert rejected.reason == "verifier_unavailable"
+    assert not calls.exists()
+
+    # Once verified against the trust root, only keyless `verify` runs (no `version` subprocess).
+    from core import model_hub_engine_channel as channel_mod
+
+    monkeypatch.setattr(
+        channel_mod,
+        "prepare_verified_avault_launch",
+        lambda **_kwargs: VerifiedAvaultLaunch(
+            exec_path=str(script),
+            exec_dir=str(tmp_path),
+            source_path=str(script),
+            resolved_source_path=str(script),
+            version="0.1.10",
+            sha256="0" * 64,
+            size=script.stat().st_size,
+            target="linux-x64",
+        ),
+    )
     assert channel.refresh().state == "accepted"
-    assert calls.read_text().splitlines() == ["version", "verify"]
+    assert calls.read_text().splitlines() == ["verify"]
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):

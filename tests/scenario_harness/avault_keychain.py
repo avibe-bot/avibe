@@ -148,6 +148,7 @@ exit 70
 
 def use_fake_avault_on_mac(monkeypatch, root: Path, **options) -> FakeAvault:
     """Point Avibe at a fake avault on a Mac with a desktop session and no attempt in flight."""
+    from core import avault_verification
     from vibe import api, avault_authorization
 
     avault = make_fake_avault(root, **options)
@@ -155,5 +156,29 @@ def use_fake_avault_on_mac(monkeypatch, root: Path, **options) -> FakeAvault:
     # The desktop session is pinned, so the host's real session is never probed.
     monkeypatch.setattr(api, "macos_login_session_state", lambda **_kwargs: "healthy")
     monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: str(avault.script))
+    monkeypatch.setattr(api, "_probe_avault_version", lambda path: avault.version if path == str(avault.script) else None)
+
+    def _fake_prepare_launch(*, min_version: str | None = None, **_kwargs):
+        resolved = api._resolve_avault_cli_path()
+        if not resolved:
+            raise avault_verification.AvaultVerificationError("no verified avault binary found")
+        if min_version is not None and not avault_verification.version_at_least(avault.version, min_version):
+            raise avault_verification.AvaultVersionTooOldError(
+                f"avault {avault.version} is older than required {min_version}",
+                actual_version=avault.version,
+                minimum_version=min_version,
+            )
+        return avault_verification.VerifiedAvaultLaunch(
+            exec_path=resolved,
+            exec_dir=str(Path(resolved).parent),
+            source_path=resolved,
+            resolved_source_path=resolved,
+            version=avault.version,
+            sha256="0" * 64,
+            size=Path(resolved).stat().st_size,
+            target="macos-arm64",
+        )
+
+    monkeypatch.setattr(avault_verification, "prepare_verified_avault_launch", _fake_prepare_launch)
     monkeypatch.setattr(avault_authorization, "_ATTEMPT", None)
     return avault

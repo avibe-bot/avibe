@@ -311,13 +311,19 @@ def test_custody_wrapper_has_only_recipe_flags_and_sealed_output(monkeypatch, re
     run = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps({"ciphertext": "opaque", "nonce": "nonce", "wrap_meta": "wrap"})))
     monkeypatch.setattr(api, "_run_avault", run)
     assert api.avault_generate_secret("LOGIN.token", recipe) == Sealed("opaque", "nonce", "wrap")
-    run.assert_called_once_with(["generate-secret", "--name", "LOGIN.token", *flags])
+    run.assert_called_once()
+    assert run.call_args.args == (["generate-secret", "--name", "LOGIN.token", *flags],)
+    assert run.call_args.kwargs.get("min_version") == api.AVAULT_GENERATE_SECRET_MIN_VERSION
 
 
 @pytest.mark.parametrize("returncode,stdout", [(1, "known-plaintext"), (0, '{"value":"known-plaintext"}'), (0, 'known-plaintext')])
 def test_custody_errors_do_not_reflect_process_output(monkeypatch, returncode, stdout):
     monkeypatch.setattr(api, "_require_avault_min_version", lambda *args, **kw: None)
-    monkeypatch.setattr(api, "_run_avault", lambda *args: SimpleNamespace(returncode=returncode, stdout=stdout, stderr="known-plaintext"))
+    monkeypatch.setattr(
+        api,
+        "_run_avault",
+        lambda *args, **_kw: SimpleNamespace(returncode=returncode, stdout=stdout, stderr="known-plaintext"),
+    )
     with pytest.raises(api.AvaultError) as error:
         api.avault_generate_secret("LOGIN", {"type": "hex", "bytes": 32})
     assert "known-plaintext" not in str(error.value)

@@ -123,12 +123,26 @@ def _installable_avault_release(
     target: str = "macos-arm64",
     sha256: str | None = None,
     content: bytes | None = None,
+    version: str | None = None,
 ):
+    from core import avault_verification
+
+    release_version = version or api.AVAULT_VERSION
     if content is None:
-        content = f"#!/bin/sh\necho avault {api.AVAULT_VERSION}\n".encode()
+        content = f"#!/bin/sh\necho avault {release_version}\n".encode()
     member_name = api._avault_binary_name_for_target(target)
     archive = _fake_avault_archive(content=content, member_name=member_name)
     monkeypatch.setattr(api, "_AVAULT_ARCHIVES", {target: (sha256 or hashlib.sha256(archive).hexdigest(), len(archive))})
+    bin_digest = hashlib.sha256(content).hexdigest()
+    bin_size = len(content)
+    fake_table = avault_verification._DigestTable(
+        releases={release_version: {target: (bin_digest, bin_size)}},
+        by_target_digest={target: {bin_digest: (release_version, bin_size)}},
+        by_target_sizes={target: frozenset({bin_size})},
+        versions=(release_version,),
+    )
+    monkeypatch.setattr(avault_verification, "_load_digest_table", lambda: fake_table)
+    avault_verification.clear_avault_verification_cache()
     calls = _serve_release_asset(monkeypatch, f"/avault-{api.AVAULT_VERSION}-{target}.tar.gz", archive)
     def fake_candidate_cli_paths(binary: str, *, include_npm_global: bool = True):
         expanded = api.Path(api.os.path.expanduser(binary))
@@ -423,8 +437,7 @@ def test_askill_status_present_parses_version(monkeypatch):
 
 
 def test_install_avault_uses_existing_configured_binary(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "/opt/avault/bin/avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/opt/avault/bin/avault" if b == "/opt/avault/bin/avault" else None)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/opt/avault/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api.AVAULT_P2_MIN_VERSION)
 
     out = api.install_avault()
@@ -435,8 +448,7 @@ def test_install_avault_uses_existing_configured_binary(monkeypatch):
 
 
 def test_install_avault_existing_binary_below_p2_is_accepted_for_standard_surface(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "/opt/avault/bin/avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/opt/avault/bin/avault" if b == "/opt/avault/bin/avault" else None)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/opt/avault/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: "0.1.1")
     monkeypatch.setattr(api.urllib.request, "urlopen", lambda *a, **k: pytest.fail("should not download old avault"))
 
@@ -448,8 +460,7 @@ def test_install_avault_existing_binary_below_p2_is_accepted_for_standard_surfac
 
 
 def test_install_avault_unsupported_platform_is_clear_failure(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda _b: None)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
     monkeypatch.setattr("platform.system", lambda: "FreeBSD")
     monkeypatch.setattr("platform.machine", lambda: "riscv64")
     monkeypatch.setattr(api.urllib.request, "urlopen", lambda *a, **k: pytest.fail("should not download"))
@@ -463,8 +474,7 @@ def test_install_avault_unsupported_platform_is_clear_failure(monkeypatch):
 
 
 def test_install_avault_force_keeps_existing_binary_on_unsupported_platform(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "/opt/avault/bin/avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/opt/avault/bin/avault" if b == "/opt/avault/bin/avault" else None)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/opt/avault/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api.AVAULT_P2_MIN_VERSION)
     monkeypatch.setattr("platform.system", lambda: "FreeBSD")
     monkeypatch.setattr("platform.machine", lambda: "riscv64")
@@ -478,8 +488,7 @@ def test_install_avault_force_keeps_existing_binary_on_unsupported_platform(monk
 
 
 def test_install_avault_force_keeps_old_existing_binary_on_unsupported_platform(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "/opt/avault/bin/avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/opt/avault/bin/avault" if b == "/opt/avault/bin/avault" else None)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/opt/avault/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: "0.1.1")
     monkeypatch.setattr("platform.system", lambda: "FreeBSD")
     monkeypatch.setattr("platform.machine", lambda: "riscv64")
@@ -555,13 +564,13 @@ def test_install_avault_downloads_the_pinned_archive_verifies_and_installs(monke
 @pytest.mark.parametrize(
     ("system", "machine", "target", "had_binary", "new_version", "pubkey_status", "expected_calls", "required"),
     [
-        # Replacing an ad-hoc binary on a Mac: one silent master-key read decides.
-        ("Darwin", "arm64", "macos-arm64", True, None, 77, ["version", "pubkey"], True),
-        ("Darwin", "arm64", "macos-arm64", True, None, 0, ["version", "pubkey"], False),
+        # Replacing an ad-hoc binary on a Mac: one silent master-key read decides (version comes from digest table).
+        ("Darwin", "arm64", "macos-arm64", True, None, 77, ["pubkey"], True),
+        ("Darwin", "arm64", "macos-arm64", True, None, 0, ["pubkey"], False),
         # Nothing to migrate, no Keychain, or an avault whose background reads may still prompt.
         ("Darwin", "arm64", "macos-arm64", False, None, 77, [], False),
         ("Linux", "x86_64", "linux-x64", True, None, 77, [], False),
-        ("Darwin", "arm64", "macos-arm64", True, "0.1.7", 77, ["version"], False),
+        ("Darwin", "arm64", "macos-arm64", True, "0.1.7", 77, [], False),
     ],
 )
 def test_install_avault_checks_keychain_authorization_after_replacing_a_binary(
@@ -576,7 +585,7 @@ def test_install_avault_checks_keychain_authorization_after_replacing_a_binary(
         f'echo "$*" >> "{calls}"\n'
         f'case "$1" in version) echo "avault {new_version or api.AVAULT_VERSION}";; pubkey) exit {pubkey_status};; esac\n'
     ).encode()
-    _installable_avault_release(monkeypatch, target=target, content=content)
+    _installable_avault_release(monkeypatch, target=target, content=content, version=new_version)
     installed = api._avault_managed_bin_path(target)
     if had_binary:
         installed.parent.mkdir(parents=True, exist_ok=True)
@@ -610,8 +619,7 @@ def test_install_avault_checksum_mismatch_installs_nothing(monkeypatch):
 
 
 def test_install_avault_generic_failure_has_structured_identity(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda _binary: None)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
     monkeypatch.setattr("platform.system", lambda: "Darwin")
     monkeypatch.setattr("platform.machine", lambda: "arm64")
     monkeypatch.setattr(
@@ -628,13 +636,12 @@ def test_install_avault_generic_failure_has_structured_identity(monkeypatch):
 
 
 def test_install_avault_is_idempotent_when_present(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api.shutil, "which", lambda _binary: None)
-    monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api.AVAULT_P2_MIN_VERSION)
     installed = api.Path.home() / ".local" / "bin" / "avault"
     installed.parent.mkdir(parents=True, exist_ok=True)
     installed.write_text("#!/bin/sh\n", encoding="utf-8")
     installed.chmod(0o755)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: str(installed))
+    monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api.AVAULT_P2_MIN_VERSION)
     monkeypatch.setattr(api.urllib.request, "urlopen", lambda *a, **k: pytest.fail("should not download"))
 
     out = api.install_avault()
@@ -701,24 +708,33 @@ def test_ensure_avault_force_uses_managed_binary_after_install(monkeypatch):
     assert api._resolve_avault_cli_path() == str(installed)
 
 
-def test_avault_resolves_path_fallback_when_configured_path_missing(monkeypatch):
-    seen = []
+def test_avault_resolves_path_fallback_when_configured_path_missing(monkeypatch, tmp_path):
+    from core import avault_verification
 
+    fallback_dir = tmp_path / "bin"
+    fallback_dir.mkdir()
+    fallback_bin = fallback_dir / "avault"
+    content = b"#!/bin/sh\necho avault 0.1.16\n"
+    fallback_bin.write_bytes(content)
+    fallback_bin.chmod(0o755)
+    digest = hashlib.sha256(content).hexdigest()
+    target = avault_verification.avault_platform_target()[0] or "macos-arm64"
+    fake_table = avault_verification._DigestTable(
+        releases={"0.1.16": {target: (digest, len(content))}},
+        by_target_digest={target: {digest: ("0.1.16", len(content))}},
+        by_target_sizes={target: frozenset({len(content)})},
+        versions=("0.1.16",),
+    )
+    monkeypatch.setattr(avault_verification, "_load_digest_table", lambda: fake_table)
+    avault_verification.clear_avault_verification_cache()
     monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "/missing/avault")
+    monkeypatch.setenv("PATH", str(fallback_dir))
 
-    def fake_resolve(binary):
-        seen.append(binary)
-        return "/usr/local/bin/avault" if binary == "avault" else None
-
-    monkeypatch.setattr(api, "resolve_cli_path", fake_resolve)
-
-    assert api._resolve_avault_cli_path() == "/usr/local/bin/avault"
-    assert seen == ["/missing/avault", "avault"]
+    assert api._resolve_avault_cli_path() == str(fallback_bin.resolve())
 
 
 def test_ensure_avault_idempotent_when_present(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/usr/local/bin/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api._avault_ready_min_version())
     flag = {"installed": False}
     monkeypatch.setattr(api, "install_avault", lambda force=False: flag.__setitem__("installed", True) or {"ok": True})
@@ -737,8 +753,7 @@ def test_ensure_avault_idempotent_when_present(monkeypatch):
 
 def test_ensure_avault_force_rechecks_existing_binary(monkeypatch):
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_p2", lambda: True)
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/usr/local/bin/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api.AVAULT_P2_MIN_VERSION)
     flag = {"installed": False}
     monkeypatch.setattr(api, "install_avault", lambda force=False: flag.__setitem__("installed", True) or {"ok": True})
@@ -753,8 +768,7 @@ def test_ensure_avault_force_rechecks_existing_binary(monkeypatch):
 
 def test_ensure_avault_force_does_not_downgrade_compatible_binary_when_pin_is_old(monkeypatch):
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_ready_minimum", lambda: False)
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/usr/local/bin/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api._avault_ready_min_version())
     monkeypatch.setattr(api, "install_avault", lambda force=False: pytest.fail("should not downgrade avault"))
 
@@ -775,8 +789,7 @@ def test_ensure_avault_force_does_not_downgrade_newer_binary(monkeypatch):
     newer = "9.9.9"
     assert api._version_at_least(newer, api.AVAULT_VERSION)
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_p2", lambda: True)
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/usr/local/bin/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: newer)
     monkeypatch.setattr(api, "install_avault", lambda force=False: pytest.fail("should not downgrade a newer avault"))
 
@@ -793,8 +806,7 @@ def test_ensure_avault_force_does_not_downgrade_newer_binary(monkeypatch):
 
 def test_ensure_avault_upgrades_existing_binary_below_grant_delivery_minimum(monkeypatch):
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_ready_minimum", lambda: True)
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/usr/local/bin/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault")
     seen_force: list[bool] = []
     versions = iter([api.AVAULT_P2_MIN_VERSION, api.AVAULT_GRANT_DELIVERY_MIN_VERSION])
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: next(versions))
@@ -815,8 +827,7 @@ def test_ensure_avault_upgrades_existing_binary_below_grant_delivery_minimum(mon
 
 def test_ensure_avault_keeps_existing_standard_release_when_ready_pin_unavailable(monkeypatch):
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_ready_minimum", lambda: False)
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/usr/local/bin/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: "0.1.1")
     monkeypatch.setattr(api, "install_avault", lambda force=False: pytest.fail("should not install old avault"))
 
@@ -831,8 +842,7 @@ def test_ensure_avault_keeps_existing_standard_release_when_ready_pin_unavailabl
 
 def test_ensure_avault_force_reports_manual_upgrade_when_pin_is_below_ready_minimum(monkeypatch):
     monkeypatch.setattr(api, "_managed_avault_release_satisfies_ready_minimum", lambda: False)
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/usr/local/bin/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: "0.1.1")
     monkeypatch.setattr(api, "install_avault", lambda force=False: pytest.fail("should not reinstall old avault"))
 
@@ -852,7 +862,7 @@ def test_ensure_avault_installs_pinned_release_even_when_ready_pin_unavailable(m
     monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
     monkeypatch.setattr("platform.system", lambda: "Darwin")
     monkeypatch.setattr("platform.machine", lambda: "arm64")
-    _installable_avault_release(monkeypatch, target="macos-arm64", content=b"#!/bin/sh\necho avault 0.1.1\n")
+    _installable_avault_release(monkeypatch, target="macos-arm64", content=b"#!/bin/sh\necho avault 0.1.1\n", version="0.1.1")
     monkeypatch.setattr(api, "_probe_avault_version", lambda path: "0.1.1" if path else None)
 
     out = api.ensure_avault_installed()
@@ -867,32 +877,38 @@ def test_ensure_avault_installs_pinned_release_even_when_ready_pin_unavailable(m
 
 
 def test_avault_status_missing(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: None)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
     s = api.avault_status()
     assert s["id"] == "avault"
     assert s["installed"] is False and s["status"] == "missing" and s["version"] is None
 
 
-def test_avault_status_present_parses_version(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/x/avault")
-    monkeypatch.setattr(api, "_command_env_for", lambda p: {})
-    monkeypatch.setattr(api, "isolated_subprocess_kwargs", lambda: {})
+def test_avault_status_present_parses_version(monkeypatch, tmp_path):
+    from core import avault_verification
 
-    class _R:
-        returncode = 0
-        stdout = f"avault {api._avault_ready_min_version()}\n"
-        stderr = ""
-
-    monkeypatch.setattr(api.subprocess, "run", lambda *a, **k: _R())
+    binary = tmp_path / "avault"
+    content = b"fake-verified-avault"
+    binary.write_bytes(content)
+    binary.chmod(0o755)
+    digest = hashlib.sha256(content).hexdigest()
+    target = avault_verification.avault_platform_target()[0] or "macos-arm64"
+    ready_ver = api._avault_ready_min_version()
+    fake_table = avault_verification._DigestTable(
+        releases={ready_ver: {target: (digest, len(content))}},
+        by_target_digest={target: {digest: (ready_ver, len(content))}},
+        by_target_sizes={target: frozenset({len(content)})},
+        versions=(ready_ver,),
+    )
+    monkeypatch.setattr(avault_verification, "_load_digest_table", lambda: fake_table)
+    avault_verification.clear_avault_verification_cache()
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(binary))
+    monkeypatch.setattr(api.subprocess, "run", lambda *a, **k: pytest.fail("status must not execute avault"))
     s = api.avault_status()
-    assert s["installed"] and s["version"] == api._avault_ready_min_version() and s["status"] == "ready"
+    assert s["installed"] and s["version"] == ready_ver and s["status"] == "ready"
 
 
 def test_avault_status_marks_p2_only_version_upgrade_required(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/x/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/x/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api.AVAULT_P2_MIN_VERSION)
 
     s = api.avault_status()
@@ -903,8 +919,7 @@ def test_avault_status_marks_p2_only_version_upgrade_required(monkeypatch):
 
 
 def test_avault_status_marks_old_version_upgrade_required(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda b: "/x/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/x/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: "0.1.1")
 
     s = api.avault_status()
@@ -1092,8 +1107,7 @@ def test_refresh_avault_if_stale_upgrades_a_binary_below_the_pin(monkeypatch):
 
 def test_refresh_avault_if_stale_installs_when_missing(monkeypatch):
     state = {"path": None}
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda _b: state["path"])
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: state["path"])
     monkeypatch.setattr(api, "_probe_avault_version", lambda path: api.AVAULT_VERSION if path else None)
     calls = []
 
@@ -1115,8 +1129,7 @@ def test_refresh_avault_if_stale_installs_when_missing(monkeypatch):
 def _stub_avault_install_state(monkeypatch, *, version, ready_floor):
     """Answer every avault code path from one fake on-disk install."""
     state = {"version": version, "installs": 0}
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda _b: "/usr/local/bin/avault" if state["version"] else None)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault" if state["version"] else None)
     monkeypatch.setattr(api, "_probe_avault_version", lambda path: state["version"] if path else None)
     monkeypatch.setattr(api, "_avault_ready_min_version", lambda: ready_floor)
     monkeypatch.setattr(

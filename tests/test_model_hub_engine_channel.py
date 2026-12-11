@@ -914,6 +914,7 @@ exit 70
 
 
 def _verifier(script: Path | None, **options) -> channel.AvaultVerifier:
+    options.setdefault("verify_binary", None)
     return channel.AvaultVerifier(lambda: str(script) if script else None, **options)
 
 

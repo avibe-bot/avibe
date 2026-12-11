@@ -576,17 +576,37 @@ def test_policy_turn_off_returns_the_same_capability_projection_as_other_respons
 
 
 def test_capability_probe_is_cached_by_binary_identity_outside_serialization(tmp_path, monkeypatch):
+    from core import avault_verification
+
     path = tmp_path / "avault"
     path.write_bytes(b"public fake executable identity")
-    probe = Mock(return_value="0.1.12")
+    path.chmod(0o755)
+    real_path = str(path.resolve())
+    v12 = avault_verification.VerifiedAvaultBinary(
+        source_path=real_path,
+        resolved_path=real_path,
+        version="0.1.12",
+        sha256="a" * 64,
+        size=path.stat().st_size,
+        target="linux-x64",
+    )
+    probe = Mock(return_value=v12)
+    monkeypatch.setattr(avault_verification, "avault_platform_target", lambda: ("linux-x64", "Linux-x86_64"))
+    monkeypatch.setattr(avault_verification, "_verify_single_path_uncached", probe)
     monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: str(path))
-    monkeypatch.setattr(api, "_probe_avault_version", probe)
-    api._cached_hd_bitcoin_capability.cache_clear()
+    avault_verification.clear_avault_verification_cache()
     for _ in range(20):
         assert api._hd_bitcoin_types_available()
-    probe.assert_called_once_with(str(path))
+    probe.assert_called_once()
     path.write_bytes(b"different old executable")
-    probe.return_value = "0.1.11"
+    probe.return_value = avault_verification.VerifiedAvaultBinary(
+        source_path=real_path,
+        resolved_path=real_path,
+        version="0.1.11",
+        sha256="b" * 64,
+        size=path.stat().st_size,
+        target="linux-x64",
+    )
     assert not api._hd_bitcoin_types_available()
     assert probe.call_count == 2
 
