@@ -415,7 +415,9 @@ def test_predecessor_shell_namespace_isolates_compact_fallback_loopback_and_ro_w
 
     # Relax only the EUID == 0 root check in a temp copy so we can execute the real --namespace setup unprivileged.
     ns_script = tmp_path / "ns_launcher.sh"
-    ns_script.write_text(raw.replace("[[ $EUID == 0 && $# -ge 8 ]]", "[[ $# -ge 8 ]]"), encoding="utf-8")
+    root_check = '$EUID == 0 && '
+    assert raw.count(root_check) == 1
+    ns_script.write_text(raw.replace(root_check, '', 1), encoding="utf-8")
     ns_script.chmod(0o755)
 
     bins = tmp_path / "bin"
@@ -447,7 +449,7 @@ def test_predecessor_shell_namespace_isolates_compact_fallback_loopback_and_ro_w
             f"PATH={bins}:/usr/bin:/bin",
             "bash", "--noprofile", "--norc", str(ns_script),
             "--namespace", str(root), str(volume), str(source),
-            "/usr/bin/python", "/usr", "/usr/bin/uv", "1000", "1000",
+            "/usr/bin/python", "/usr", "/usr/bin/uv", "1000", "1000", "",
             "gh-v3.2.12rc12", "3.2.12rc12", "--repo", "avibe-bot/avibe", "--capacity-phase", "compact-fallback",
         ],
         capture_output=True, text=True, timeout=15,
@@ -466,4 +468,9 @@ def test_predecessor_shell_namespace_isolates_compact_fallback_loopback_and_ro_w
     assert chroot_call["argv"][0] == str(root)
     assert "--no-new-privs" in chroot_call["argv"]
     assert "/usr/bin/env" in chroot_call["argv"] and "-i" in chroot_call["argv"]
+    assert [arg for arg in chroot_call['argv'] if arg.startswith('AVIBE_BUILD_TAG=')] == ['AVIBE_BUILD_TAG=gh-v3.2.12rc12']
+    assert [arg for arg in chroot_call['argv'] if arg.startswith('SETUPTOOLS_SCM_PRETEND_VERSION=')] == [
+        'SETUPTOOLS_SCM_PRETEND_VERSION=3.2.12rc12']
+    assert not any(arg.startswith('AVIBE_SQLITE_RELEASES_TOKEN=') for arg in chroot_call['argv'])
+    assert not any(f'{root}/release-metadata.json' in args for args in mount_argvs)
 
