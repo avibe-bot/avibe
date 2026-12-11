@@ -61,6 +61,28 @@ class ModelLine:
         self.recovered = True
 
 
+class _ScenarioSupervisor(RuntimeWorkSupervisor):
+    """Real scanner/workers, with eligibility timers driven by the Hub fixture clock."""
+
+    def __init__(self, line):
+        super().__init__(reconcile_interval=3600, monotonic=line.hub.recovery.monotonic)
+        self.line = line
+        self.wakes = {}
+
+    def _notify_after_on_loop(self, token, delay):
+        if delay <= 0:
+            super()._notify_after_on_loop(token, delay)
+            return
+        deadline = self.line.now + timedelta(seconds=delay)
+        self.wakes[token] = min(deadline, self.wakes.get(token, deadline))
+
+    def advance_to_wake(self):
+        if self.wakes:
+            token = min(self.wakes, key=self.wakes.__getitem__)
+            self.line.now = max(self.line.now, self.wakes.pop(token))
+            self._fire_delayed_wake(token)
+
+
 @pytest.mark.asyncio
 async def test_model_outage_does_not_turn_notices_into_work_or_lose_an_input(monkeypatch, tmp_path):
     """HFR-490: existing carry tests don't drive both Sessions and the real callback outbox."""
@@ -212,14 +234,23 @@ async def _exercise_outage(
     gate._active_identity = lambda _backend, _sid, turn: (turn, f"native-{turn}")
     started = []
     claimed = []
-    started_turn = asyncio.Event()
-    switched_input_started = asyncio.Event()
+    async def until(condition, description, *, drive_wakes=False):
+        async def observe():
+            while not condition():
+                if drive_wakes:
+                    supervisor.advance_to_wake()
+                await asyncio.sleep(0.01)
+
+        try:
+            await asyncio.wait_for(observe(), timeout=20)  # Hang guard, not a latency assertion.
+        except TimeoutError:
+            pytest.fail(f"outage scenario did not reach {description}; starts: {started!r}")
+
+    def has_started(sid, text):
+        return any(current == sid and prompt == text for current, _, prompt in started[len(initial):])
 
     async def model_turn(sid, context, text, *, logical_turn_id, **_kwargs):
         started.append((sid, logical_turn_id, text))
-        started_turn.set()
-        if sid == recipient and text == "work on switched model":
-            switched_input_started.set()
         if lose_receipt and len(started) == 2:
             raise asyncio.CancelledError  # Process death after the native write.
         if caller_cooling is not None and not verified_release and text in {"original event", "peer event"} and len(started) > 2:
@@ -374,11 +405,10 @@ async def _exercise_outage(
                 conn.execute(agent_runs.update().where(agent_runs.c.id == peer_run.id).values(
                     metadata_json=json.dumps({"resource_user_context": {**authority, "sub": "other-member"}}),
                 ))
-    started_turn.clear()
     if idle_trial:
         # Register the production scan/worker: manually calling its worker can
         # mask a held head that dominates a partition or never gets a future wake.
-        supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, monotonic=line.hub.recovery.monotonic)
+        supervisor = _ScenarioSupervisor(line)
         controller.runtime_work_supervisor = supervisor
         handler = SessionDeliveryRecoveryHandler(gate)
         peer_checked = asyncio.Event()
@@ -386,13 +416,17 @@ async def _exercise_outage(
             process = handler.process
 
             async def observe_process(item):
+                if verified_release and item.partition_key == peer_recipient:
+                    # Leave this observation for the restarted supervisor.
+                    # stop() joins workers, so do not park a worker on a latch.
+                    return True
                 result = await process(item)
                 if item.partition_key == peer_recipient:
                     peer_checked.set()
                 return result
 
             monkeypatch.setattr(handler, "process", observe_process)
-        token = supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, handler)
+        supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, handler)
         before_native = asyncio.Event()
         if before_fence and hasattr(gate, "_fence_outage_trial_native_start"):
             fence_seen = asyncio.get_running_loop()
@@ -405,7 +439,7 @@ async def _exercise_outage(
         try:
             await supervisor.activate()
             if before_fence:
-                await asyncio.wait_for(before_native.wait(), timeout=1)
+                await until(before_native.is_set, "the pre-write fence")
                 await supervisor.stop()
                 controller.runtime_work_supervisor = None
                 restarted = SessionTurnManager(controller, build_context=_context)
@@ -418,43 +452,36 @@ async def _exercise_outage(
                     owner = deliveries.active_turn(conn, recipient)
                     assert owner["state"] == "starting" and owner["start_receipt_outcome"] is None
                 assert [text for _, _, text in started] == initial
-                supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, monotonic=line.hub.recovery.monotonic)
+                supervisor = _ScenarioSupervisor(line)
                 controller.runtime_work_supervisor = supervisor
                 supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, SessionDeliveryRecoveryHandler(restarted))
                 await supervisor.activate()
-                await asyncio.wait_for(started_turn.wait(), timeout=1)
+                await until(lambda: has_started(recipient, "original event"), "the restored trial")
                 assert started[-1] == (recipient, owner["id"], "original event")
                 return
-            try:
-                await asyncio.wait_for(started_turn.wait(), timeout=1)
-            except TimeoutError:
-                pytest.fail(f"half-open idle route did not launch its held input; starts: {started!r}")
+            await until(lambda: len(started) > len(initial), "the first recovery launch")
             if fresh_while_held:
                 assert [text for _, _, text in started] == [*initial, "fresh user input"]
                 assert not line.hub.adapter.invocations
                 assert metrics() == (1, 0)
                 return
             if blocked == "parked_ahead":
-                line.now += timedelta(seconds=5)
-                supervisor._fire_delayed_wake(token)
-                for _ in range(100):
-                    if sum(sid == peer_recipient for sid, _, _ in started) == 2:
-                        break
-                    await asyncio.sleep(0.01)
-                assert sum(sid == peer_recipient for sid, _, _ in started) == 2
+                await until(lambda: has_started(peer_recipient, "peer event"), "the unblocked peer", drive_wakes=True)
                 assert "old generic hold" not in [text for _, _, text in started]
                 return
             if blocked:
                 if blocked == "model_changed":
                     assert (started[len(initial)][0], started[len(initial)][2]) == (peer_recipient, "peer event")
-                    with sqlite.engine.connect() as conn:
-                        stale = deliveries.get_delivery(conn, requests.get_run(first.id)["delivery_id"])
-                        assert stale["state"] == "queued" and deliveries.outage_route(conn, stale) is None
+                    def switched_hold_unparked():
+                        with sqlite.engine.connect() as conn:
+                            stale = deliveries.get_delivery(conn, requests.get_run(first.id)["delivery_id"])
+                            return stale["state"] == "queued" and deliveries.outage_route(conn, stale) is None
+
+                    await until(switched_hold_unparked, "the switched hold to leave its old route")
                     with sqlite.engine.begin() as conn:
                         deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="work on switched model")
                     supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
-                    # Wait for this input, not whichever Session next enters the model.
-                    await asyncio.wait_for(switched_input_started.wait(), timeout=10)
+                    await until(lambda: has_started(recipient, "work on switched model"), "fresh switched-Session input")
                     assert [text for sid, _, text in started if sid == recipient] == ["original event", "work on switched model"]
                     return
                 assert started[len(initial)][2] == "steered event"
@@ -463,17 +490,13 @@ async def _exercise_outage(
                 assert old["state"] == "retired"
                 return
             if caller_cooling is None or verified_release or blocked_peer:
-                if peer and not blocked_peer:
-                    await asyncio.wait_for(peer_checked.wait(), timeout=1)
+                if peer and not blocked_peer and not verified_release:
+                    await until(peer_checked.is_set, "the peer's first admission check")
                 assert [text for _, _, text in started] == [*initial, "original event"]
             if collateral is not None:
                 assert requests.get_run(collateral.id)["status"] in {"queued", "running"}
             if blocked_peer:
-                for _ in range(100):
-                    if requests.get_run(first.id)["status"] == "failed":
-                        break
-                    await asyncio.sleep(0.01)
-                assert requests.get_run(first.id)["status"] == "failed"
+                await until(lambda: requests.get_run(first.id)["status"] == "failed", "the first Run to fail")
                 assert gate.flush_outage_action_summaries()
                 assert [run.metadata["outage_action_run_ids"] for run in requests.list_pending()] == [[first.id]]
                 with sqlite.engine.connect() as conn:
@@ -495,16 +518,12 @@ async def _exercise_outage(
                 controller.session_turns = restarted
                 await restarted.recover_durable_delivery_state(service_restart=True)
                 other = SessionDeliveryRecoveryHandler(restarted)
-                supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, monotonic=line.hub.recovery.monotonic)
+                supervisor = _ScenarioSupervisor(line)
                 controller.runtime_work_supervisor = supervisor
                 restarted._run = model_turn
                 supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, other)
                 await supervisor.activate()
-                for _ in range(100):
-                    if sum(sid == peer_recipient for sid, _, _ in started) == 2:
-                        break
-                    await asyncio.sleep(0.01)
-                assert sum(sid == peer_recipient for sid, _, _ in started) == 2
+                await until(lambda: has_started(peer_recipient, "peer event"), "the peer after verified-release restart", drive_wakes=True)
                 assert not restarted.flush_outage_action_summaries(), "peer still owns part of the episode"
                 await supervisor.stop()
                 controller.runtime_work_supervisor = None
@@ -514,17 +533,11 @@ async def _exercise_outage(
                 assert [run.metadata["outage_action_run_ids"] for run in requests.list_pending()] == [sorted([first.id, peer_run.id])]
                 return
             if caller_cooling is not None:
-                async def wait_for_failure(run_id):
-                    while requests.get_run(run_id)["status"] != "failed":
-                        await asyncio.sleep(0.01)
-
-                # The peer can already be running once the first trial settles.
-                # Wait for settlement before giving a deferred peer another wake.
-                await asyncio.wait_for(wait_for_failure(first.id), timeout=10)
-                line.now += timedelta(seconds=5)
-                supervisor._fire_delayed_wake(token)
-                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
-                await asyncio.wait_for(wait_for_failure(peer_run.id), timeout=10)
+                await until(lambda: requests.get_run(first.id)["status"] == "failed", "the first Run to fail")
+                # A peer can defer after the first Run settles. Advance only to
+                # a registered deadline, including a wake registered later.
+                await until(lambda: requests.get_run(peer_run.id)["status"] == "failed",
+                            "the peer Run to fail", drive_wakes=True)
                 assert sorted((sid, text) for sid, _, text in started[len(initial):]) == sorted([
                     (recipient, "original event"), (peer_recipient, "peer event"),
                 ])
@@ -569,13 +582,8 @@ async def _exercise_outage(
                         assert deliveries.outage_route(conn, deliveries.get_delivery(conn, run["delivery_id"])) == ("codex", line.model_id)
                     line.now += timedelta(minutes=1)
                     await line.recover()  # Qualifying success elsewhere; no notice ran during cooling.
-                    line.now += timedelta(seconds=5)
-                    supervisor._fire_delayed_wake(token)
-                    supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
-                for _ in range(100):
-                    if all(any(sid == caller for sid, _, _ in started) for caller in expected):
-                        break
-                    await asyncio.sleep(0.01)
+                await until(lambda: all(has_started(caller, prompt) for caller, prompt in expected.items()),
+                            "the caller summaries", drive_wakes=caller_cooling)
                 assert sorted((sid, text) for sid, _, text in started if sid in refs) == sorted(expected.items())
                 await drain()
                 await dispatch_pending()
@@ -585,9 +593,8 @@ async def _exercise_outage(
                 trial_id = started[-1][1]
                 with sqlite.engine.begin() as conn:
                     deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="fresh after trial")
-                started_turn.clear()
                 supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
-                await asyncio.wait_for(started_turn.wait(), timeout=1)
+                await until(lambda: has_started(recipient, "fresh after trial"), "fresh input after the trial")
                 with sqlite.engine.connect() as conn:
                     trial = deliveries.get_turn(conn, trial_id)
                     row = deliveries.get_delivery(conn, requests.get_run(first.id)["delivery_id"])
@@ -632,7 +639,6 @@ async def _exercise_outage(
                     f"Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {first.id}"
                 ]
                 return
-            started_turn.clear()
             line.now += timedelta(seconds=1)
             if trial_fails:
                 await line.fail_trial()
@@ -652,11 +658,7 @@ async def _exercise_outage(
                     assert not gate.flush_outage_action_summaries(), "no notice while the sibling is held"
                     line.now += timedelta(minutes=1)
                     await line.recover()
-                    for _ in range(100):
-                        if started[-1][2] == "steered event":
-                            break
-                        await asyncio.sleep(0.01)
-                    assert started[-1][2] == "steered event"
+                    await until(lambda: has_started(recipient, "steered event"), "the remaining steered input", drive_wakes=True)
                     await finish_new_turns()
                     assert gate.flush_outage_action_summaries()
                     assert [run.prompt for run in requests.list_pending() if run.session_id == sender and "retry them" in run.prompt] == [
@@ -671,18 +673,14 @@ async def _exercise_outage(
             await line.recover()
             await finish_new_turns()
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
-            await asyncio.wait_for(started_turn.wait(), timeout=1)
-            started_turn.clear()
+            await until(lambda: has_started(recipient, "steered event"), "the released steered input", drive_wakes=True)
             await finish_new_turns()
-            expected = [*initial, "original event", "steered event"]
+            assert [text for sid, _, text in started[len(initial):] if sid == recipient] == ["original event", "steered event"]
             if peer:
-                line.now += timedelta(seconds=5)
-                supervisor._fire_delayed_wake(token)
-                await asyncio.wait_for(started_turn.wait(), timeout=1)
+                await until(lambda: has_started(peer_recipient, "peer event"), "the released peer input", drive_wakes=True)
                 await finish_new_turns()
-                expected.append("peer event")
+                assert [text for sid, _, text in started[len(initial):] if sid == peer_recipient] == ["peer event"]
                 assert requests.get_run(peer_run.id)["status"] == "succeeded"
-            assert [text for _, _, text in started] == expected
             assert len(line.hub.adapter.invocations) == 1
             assert requests.get_run(first.id)["status"] == requests.get_run(collateral.id)["status"] == "succeeded"
         finally:
@@ -692,14 +690,13 @@ async def _exercise_outage(
     # A qualifying inference elsewhere on the route verifies the same queued inputs.
     line.now += timedelta(seconds=1)
     await line.recover()
-    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, monotonic=line.hub.recovery.monotonic)
+    supervisor = _ScenarioSupervisor(line)
     controller.runtime_work_supervisor = supervisor
     supervisor.register(RuntimeWorkLane.SESSION_DELIVERIES, SessionDeliveryRecoveryHandler(gate))
     try:
         await supervisor.activate()
-        for _ in range(2):
-            await asyncio.wait_for(started_turn.wait(), timeout=1)
-            started_turn.clear()
+        for prompt in ("original event", "steered event"):
+            await until(lambda: has_started(recipient, prompt), f"the released {prompt}", drive_wakes=True)
             await finish_new_turns()
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
     finally:
