@@ -2626,6 +2626,16 @@ class Controller:
                 child_owner.sweep()
             except Exception:
                 logger.warning("Configured ACP recovery deferred", exc_info=False)
+        if not getattr(self, "_avault_orphans_reaped", False) and not (cancel_event and cancel_event.is_set()):
+            from vibe import api
+
+            try:
+                reaped = api.reap_superseded_avault_agents(reason="service_startup")
+                if reaped:
+                    logger.info("Reaped %d superseded resident avault agent(s) at startup", reaped)
+            except Exception:
+                logger.warning("Superseded avault agent startup reap deferred", exc_info=False)
+            self._avault_orphans_reaped = True
         now = time.monotonic()
         if now >= getattr(self, "_next_credential_check", 0):
             from vibe.system_secrets import maintain_config_credentials

@@ -39,6 +39,7 @@ MAX_AGENT_FRAME_BYTES = 1024 * 1024
 DEFAULT_AGENT_SOCKET_TIMEOUT = 20.0
 DEFAULT_AGENT_START_TIMEOUT = 5.0
 DEFAULT_AGENT_IDLE_TIMEOUT_SECS = 3600
+RESET_DEFERRED = object()
 
 
 # Error-frame ``code`` avault 0.1.8+ sets when macOS Keychain has not yet
@@ -307,6 +308,8 @@ class AvaultAgentManager:
                     self._file_lock_depth -= 1
                 return
             parent = self.socket_path.parent
+            if _socket_path_has_untrusted_symlink(self.socket_path):
+                raise AvaultAgentError("refusing to operate on symlinked resident avault agent path")
             if create_parent:
                 parent.mkdir(parents=True, exist_ok=True)
             elif not parent.is_dir():
@@ -359,14 +362,78 @@ class AvaultAgentManager:
             self._wait_for_socket_locked()
             self._record_binary_identity_locked()
 
-    def reset(self) -> None:
+    def reset(self) -> Any:
         with self.lifecycle_lock(create_parent=False):
             self._terminate_process_locked()
+            reaped = self._reap_superseded_agents_locked(keep_live_owner=False)
+            if reaped is RESET_DEFERRED:
+                return RESET_DEFERRED
             self._spawned_binary = None
             self._spawned_store_args = None
             self._spawned_identity = None
             self._spawned_fingerprint = None
             self.binary_identity_path.unlink(missing_ok=True)
+            return reaped
+
+    def reap_superseded_agents(self, *, keep_live_owner: bool = True) -> int:
+        """Terminate orphaned or superseded ``avault agent`` processes bound to this socket path.
+
+        When ``keep_live_owner`` is True, any live listener currently serving ``self.socket_path``
+        is preserved (and if the socket is connectable or ambiguous but its peer PID cannot be
+        attested, no process is terminated). Only same-UID ``avault agent`` processes whose
+        ``--socket`` path matches ``self.socket_path`` are ever targeted.
+        """
+        with self.lifecycle_lock(create_parent=False):
+            reaped = self._reap_superseded_agents_locked(keep_live_owner=keep_live_owner)
+            return reaped if isinstance(reaped, int) else 0
+
+    def _reap_superseded_agents_locked(self, *, keep_live_owner: bool) -> Any:
+        if os.name == "nt":
+            return 0
+        # Never follow or reap through an untrusted symlink in Avibe-owned path components
+        # (such as `.avibe`, `.avibe/run`, or `avault.sock` aliasing another home).
+        if _socket_path_has_untrusted_symlink(self.socket_path):
+            return RESET_DEFERRED
+        # Require an actually held interprocess flock before scanning, signaling, or
+        # authorizing filesystem cleanup so an initially absent run/ directory cannot race
+        # a concurrent first spawn.
+        if fcntl is not None and self._file_lock_fd is None:
+            return RESET_DEFERRED
+        keep_pids: set[int] = set()
+        reaped = 0
+        socket_exists = False
+        try:
+            socket_exists = stat.S_ISSOCK(self.socket_path.lstat().st_mode)
+        except FileNotFoundError:
+            socket_exists = False
+        except OSError:
+            return RESET_DEFERRED
+        if keep_live_owner:
+            if self._process is not None and self._process.poll() is None:
+                if type(self._process.pid) is int and self._process.pid > 1:
+                    keep_pids.add(self._process.pid)
+            if socket_exists:
+                live_pid, connected_or_ambiguous = _probe_socket_owner_pid(self.socket_path)
+                if live_pid is not None:
+                    keep_pids.add(live_pid)
+                elif connected_or_ambiguous:
+                    # Socket appears live or ambiguous but peer PID could not be attested;
+                    # fail closed so we never kill an active agent we could not identify.
+                    return RESET_DEFERRED
+        else:
+            if socket_exists:
+                live_pid, connected_or_ambiguous = _probe_socket_owner_pid(self.socket_path)
+                if connected_or_ambiguous and live_pid is None:
+                    # Do not turn an inconclusive owner probe into an unrestricted sweep or
+                    # destructive cleanup; propagate deferred status to callers.
+                    return RESET_DEFERRED
+                if live_pid is not None:
+                    if _terminate_verified_agent_pid(live_pid, socket_path=self.socket_path):
+                        reaped += 1
+                    keep_pids.add(live_pid)
+
+        reaped += _reap_matching_agent_processes(self.socket_path, keep_pids=keep_pids)
+        return reaped
 
     def _has_existing_agent_locked(self) -> bool:
         if self._process is not None and self._process.poll() is None:
@@ -638,6 +705,245 @@ def _socket_peer_pid(sock: socket.socket) -> int | None:
     except OSError:
         return None
     return None
+
+
+def _probe_socket_owner_pid(path: Path) -> tuple[int | None, bool]:
+    """Return ``(peer_pid, live_or_ambiguous)`` for a Unix socket path.
+
+    ``live_or_ambiguous`` is False only when the path is absent, not a socket, or
+    definitively refused (no live listener). When True and ``peer_pid`` is None,
+    callers preserving a live owner must fail closed.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        return None, True
+    if not stat.S_ISSOCK(mode):
+        return None, False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.2)
+            sock.connect(str(path))
+            pid = _socket_peer_pid(sock)
+            if type(pid) is int and pid > 1:
+                return pid, True
+            return None, True
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None, False
+    except OSError:
+        return None, True
+
+
+def _socket_path_has_untrusted_symlink(socket_path: Path) -> bool:
+    """Return True if the socket entry or any Avibe-owned component below home is a symlink.
+
+    Resolves the Avibe home directory (``paths.get_vibe_remote_dir()``) once via
+    ``paths.physical_home()`` as the trust anchor (allowing symlinked homes such as
+    ``~/.avibe -> /Volumes/...`` or legacy ``~/.vibe_remote``), then rejects symlinks on
+    every Avibe-owned component strictly below that anchor (``run/``, any intermediate
+    subdirectories, and ``avault.sock``). For non-home socket paths, both ``socket_path``
+    and ``socket_path.parent`` are checked.
+    """
+    if ".." in socket_path.parts:
+        return True
+    candidates: list[Path] = []
+    vibe_home = paths.get_vibe_remote_dir()
+    physical_vibe_home = paths.physical_home(vibe_home)
+    rel: Path | None = None
+    for anchor in (vibe_home, physical_vibe_home):
+        try:
+            rel = socket_path.relative_to(anchor)
+            break
+        except ValueError:
+            continue
+    if rel is not None and rel.parts:
+        cur = physical_vibe_home
+        for part in rel.parts:
+            cur = cur / part
+            candidates.append(cur)
+    else:
+        candidates.extend([socket_path.parent, socket_path])
+    for candidate in candidates:
+        try:
+            if candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _canonical_socket_entry(path_str: str) -> tuple[str, str] | None:
+    """Return ``(canonical_parent, basename)`` for an absolute socket path without following
+    a symlink on the final socket entry or accepting parent-traversal (``..``) components.
+
+    Relative paths and ``..`` segments are rejected so lexical collapsing can never alias a
+    symlinked parent component onto this home's socket path.
+    """
+    if not path_str or not os.path.isabs(path_str):
+        return None
+    parts = Path(path_str).parts
+    if ".." in parts:
+        return None
+    normalized = os.path.normpath(path_str)
+    parent, name = os.path.split(normalized)
+    if not parent or not name or name in {".", ".."}:
+        return None
+    try:
+        if Path(parent).is_symlink():
+            return None
+        real_parent = os.path.realpath(parent)
+    except OSError:
+        return None
+    return real_parent, name
+
+
+def _exe_matches_avault(exe_path: str | None) -> bool:
+    """Return True only when kernel-reported process image path is an ``avault`` executable.
+
+    Handles upgraded/unlinked executables on Linux where ``/proc/<pid>/exe`` carries a
+    trailing ``" (deleted)"`` suffix.
+    """
+    if not exe_path or not isinstance(exe_path, str):
+        return False
+    cleaned = exe_path[:-10] if exe_path.endswith(" (deleted)") else exe_path
+    if not cleaned:
+        return False
+    return Path(cleaned).name.lower() in {"avault", "avault.exe"}
+
+
+def _cmdline_matches_avault_agent_socket(cmdline: list[str] | tuple[str, ...] | None, socket_path: Path) -> bool:
+    """Return True only for an ``avault`` binary invoked as ``agent`` on absolute ``socket_path``."""
+    if not cmdline or not isinstance(cmdline[0], str):
+        return False
+    if _socket_path_has_untrusted_symlink(socket_path):
+        return False
+    exe_name = Path(cmdline[0]).name.lower()
+    if exe_name not in {"avault", "avault.exe"}:
+        return False
+    target_key = _canonical_socket_entry(str(socket_path))
+    if target_key is None:
+        return False
+    args = list(cmdline[1:])
+    idx = 0
+    # Optional top-level `--store <backend>` / `--store=<backend>` before `agent`.
+    while idx < len(args):
+        token = args[idx]
+        if token == "--store":
+            idx += 2
+            continue
+        if token.startswith("--store="):
+            idx += 1
+            continue
+        break
+    if idx >= len(args) or args[idx] != "agent":
+        return False
+    agent_args = args[idx + 1 :]
+    i = 0
+    while i < len(agent_args):
+        token = agent_args[i]
+        candidate: str | None = None
+        if token == "--socket" and i + 1 < len(agent_args):
+            candidate = agent_args[i + 1]
+            i += 2
+        elif token.startswith("--socket="):
+            candidate = token.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+            continue
+        if candidate and _canonical_socket_entry(candidate) == target_key:
+            return True
+    return False
+
+
+def _terminate_verified_agent_pid(
+    pid: int,
+    *,
+    socket_path: Path,
+    expected_create_time: float | None = None,
+) -> bool:
+    if os.name == "nt" or type(pid) is not int or pid <= 1 or pid == os.getpid():
+        return False
+    try:
+        import psutil
+    except ImportError:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        uids = proc.uids()
+        if uids.real != os.getuid():
+            return False
+        create_time = proc.create_time()
+        if not isinstance(create_time, (int, float)) or create_time <= 0:
+            return False
+        if expected_create_time is not None and create_time != expected_create_time:
+            return False
+        if not _exe_matches_avault(proc.exe()):
+            return False
+        if not _cmdline_matches_avault_agent_socket(proc.cmdline(), socket_path):
+            return False
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+            return True
+        except psutil.TimeoutExpired:
+            # Re-verify exact birth time, kernel executable image, and cmdline before SIGKILL.
+            if (
+                proc.is_running()
+                and proc.create_time() == create_time
+                and _exe_matches_avault(proc.exe())
+                and _cmdline_matches_avault_agent_socket(proc.cmdline(), socket_path)
+            ):
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except psutil.TimeoutExpired:
+                    pass
+            return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return False
+
+
+def _reap_matching_agent_processes(socket_path: Path, *, keep_pids: set[int]) -> int:
+    if os.name == "nt":
+        return 0
+    if _socket_path_has_untrusted_symlink(socket_path):
+        return 0
+    try:
+        import psutil
+    except ImportError:
+        return 0
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    reaped = 0
+    for proc in psutil.process_iter(["pid", "uids", "exe", "cmdline", "create_time"]):
+        try:
+            info = proc.info
+            pid = info.get("pid")
+            if type(pid) is not int or pid <= 1 or pid == my_pid or pid in keep_pids:
+                continue
+            uids = info.get("uids")
+            if uids is None or uids.real != my_uid:
+                continue
+            create_time = info.get("create_time")
+            if not isinstance(create_time, (int, float)) or create_time <= 0:
+                continue
+            if not _exe_matches_avault(info.get("exe")):
+                continue
+            cmdline = info.get("cmdline")
+            if not _cmdline_matches_avault_agent_socket(cmdline, socket_path):
+                continue
+            if _terminate_verified_agent_pid(
+                pid,
+                socket_path=socket_path,
+                expected_create_time=create_time,
+            ):
+                reaped += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+    return reaped
 
 
 def _remove_stale_agent_socket(path: Path) -> None:
