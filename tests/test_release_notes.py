@@ -49,7 +49,7 @@ def generate(commits, *, tag="v3.2.13", limit="", **env):
     })
 
 
-def fake_notes(commits, *, omit=None):
+def fake_notes(commits, *, fail_at=None):
     remaining = list(commits)
 
     def answer(request):
@@ -61,11 +61,10 @@ def fake_notes(commits, *, omit=None):
         part = json.loads(prompt.split("\nCommit data:\n", 1)[1])
         assert 0 < len(part) <= 32
         assert [(item["sha"], item["subject"]) for item in part] == remaining[:len(part)]
+        if any(item["sha"] == fail_at for item in part):
+            return 200, chat("")
         del remaining[:len(part)]
-        return 200, chat(json.dumps({
-            "covered_shas": [item["sha"] for item in part if item["sha"] != omit],
-            "summary": f"Observed changes through {part[-1]['subject'][:120]}",
-        }))
+        return 200, chat(json.dumps({"summary": f"Observed changes through {part[-1]['subject'][:120]}"}))
 
     return answer
 
@@ -132,12 +131,13 @@ def test_rehearsal_missing_accounting_fails_closed_even_for_rc(
 ):
     git, _ = rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.11..gh-v3.2.12rc9")
     commits = [tuple(line.split(" ", 1)) for line in git("log", "--format=%H %s", "v3.2.11..gh-v3.2.12rc9").splitlines()]
-    fake_api(fake_notes(commits, omit=commits[-1][0]))
+    calls = fake_api(fake_notes(commits, fail_at=commits[-1][0]))
     assert notes.main() == 1
     out, err = capsys.readouterr()
-    assert not out and "405 of 406 commits" in err and "fallback" not in err
-    assert "outcome=mismatched_shas" in err
-    assert "405 of 406 commits" in (tmp_path / "summary.md").read_text()
+    assert not out and "384 of 406 commits" in err and "fallback" not in err
+    assert err.count("outcome=empty_answer") == 2
+    assert len(calls) == 14 and calls[-1].data == calls[-2].data
+    assert "384 of 406 commits" in (tmp_path / "summary.md").read_text()
     assert not (tmp_path / "release.md").exists()
 
 
@@ -176,6 +176,37 @@ def test_406_commits_are_all_sent_and_accounted_for_before_bilingual_merge(fake_
     assert commits[-1][1] in json.loads(calls[-1].data)["messages"][-1]["content"]
 
 
+@pytest.mark.parametrize("extras", [{}, {"covered_shas": ["short", None, "short"]}], ids=["no-ids", "mangled-ids"])
+def test_summary_accounts_for_sent_commits_without_model_ids(fake_api, commits, extras):
+    seen = []
+
+    def answer(request):
+        prompt = json.loads(request.data)["messages"][-1]["content"]
+        _, separator, data = prompt.partition("\nCommit data:\n")
+        if not separator:
+            return 200, chat("English\n\n---\n\n中文")
+        seen.extend((item["sha"], item["subject"]) for item in json.loads(data))
+        return 200, chat(json.dumps({"summary": "Fixture summary", **extras}))
+
+    calls = fake_api(answer)
+    provider = notes.Provider(notes.DEFAULT_BASE, notes.DEFAULT_MODEL, "fixture-key")
+    result = notes.render_notes(provider, commits, {}, 406, "avibe-bot/avibe", "v3.2.11..v3.2.12", "")
+    assert seen == commits  # No omissions, repeats or reordered commits across the parts.
+    assert result.accounted == 406
+    assert len(calls) == 14  # No retry when the only bad data is an unused extra field.
+    for call in calls[:-1]:
+        prompt = json.loads(call.data)["messages"][-1]["content"]
+        assert "covered_shas" not in prompt.partition("\nCommit data:\n")[0]
+
+
+def test_incomplete_part_plan_cannot_reach_merge(fake_api, commits, monkeypatch):
+    monkeypatch.setattr(notes, "plan_parts", lambda *args: [])
+    calls = fake_api(lambda _: pytest.fail("An incomplete plan must not reach the merge request"))
+    with pytest.raises(notes.NotesError, match="accounted for 0 of 406 commits"):
+        generate(commits)
+    assert not calls
+
+
 def test_byte_budget_splits_before_the_commit_count_limit(fake_api):
     commits = [(f"{i:040x}", "改" * 3_000) for i in range(5)]
     calls = fake_api(fake_notes(commits))
@@ -193,11 +224,10 @@ def test_large_summary_set_reduces_all_parts_before_final_merge(fake_api, commit
     def answer(request):
         prompt = json.loads(request.data)["messages"][-1]["content"]
         if "\nCommit data:\n" in prompt:
-            status, body = answers(request)
-            part = json.loads(body["choices"][0]["message"]["content"])
-            part["summary"] = part["covered_shas"][0] + "x" * 1_960
-            covered_parts.add(part["covered_shas"][0])
-            return status, chat(json.dumps(part))
+            status, _ = answers(request)
+            sha = json.loads(prompt.split("\nCommit data:\n", 1)[1])[0]["sha"]
+            covered_parts.add(sha)
+            return status, chat(json.dumps({"summary": sha + "x" * 1_960}))
         batch = json.loads(prompt.split("\nSummaries:\n", 1)[1])
         if prompt.startswith("Combine ALL"):
             return 200, chat(" ".join(summary[:40] for summary in batch))
@@ -210,10 +240,10 @@ def test_large_summary_set_reduces_all_parts_before_final_merge(fake_api, commit
 
 
 @pytest.mark.parametrize("stable", [True, False])
-def test_unaccounted_for_commit_blocks_stable_or_falls_back_to_the_whole_rc(fake_api, commits, stable, capsys):
-    fake_api(fake_notes(commits, omit=commits[-1][0]))
+def test_unaccounted_part_blocks_stable_or_falls_back_to_the_whole_rc(fake_api, commits, stable, capsys):
+    fake_api(fake_notes(commits, fail_at=commits[-1][0]))
     if stable:
-        with pytest.raises(notes.NotesError, match="405 of 406 commits"):
+        with pytest.raises(notes.NotesError, match="384 of 406 commits"):
             generate(commits)
     else:
         body = generate(commits, tag="gh-v3.2.13rc1")
@@ -221,12 +251,12 @@ def test_unaccounted_for_commit_blocks_stable_or_falls_back_to_the_whole_rc(fake
         assert [line.split()[1] for line in body.splitlines() if line.startswith("- ")] == [
             sha for sha, _ in commits
         ]
-        assert "405 of 406 commits" in capsys.readouterr().err
+        assert "384 of 406 commits" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("transient", [429, 503, None], ids=["rate-limit", "server-error", "network"])
 def test_transient_retry_keeps_accounting_and_resends_only_failed_part(fake_api, commits, transient):
-    answer = fake_notes(commits, omit=commits[-1][0])
+    answer = fake_notes(commits)
     attempts = 0
 
     def flaky(request):
@@ -239,8 +269,7 @@ def test_transient_retry_keeps_accounting_and_resends_only_failed_part(fake_api,
         return answer(request)
 
     calls = fake_api(flaky)
-    with pytest.raises(notes.NotesError, match="405 of 406 commits"):
-        generate(commits)
+    assert generate(commits).count("**Full Changelog**:") == 2
     assert calls[0].data == calls[1].data
     assert all(call.data != calls[0].data for call in calls[2:])
 
@@ -411,7 +440,7 @@ def test_part_response_retry_cannot_exceed_global_budget(fake_api, monkeypatch, 
     ((200, chat("")), "outcome=empty_answer, http_status=200", 2),
     ((200, chat("not JSON")), "outcome=malformed_json, http_status=200", 2),
     ((200, chat("fixture-key")), "outcome=unsafe_output, http_status=200", 1),
-    ((200, chat(json.dumps({"covered_shas": [], "summary": "\\\"" * 800}))), "outcome=oversized_summary", 2),
+    ((200, chat(json.dumps({"summary": "\\\"" * 800}))), "outcome=oversized_summary", 2),
 ])
 def test_bad_provider_answer_is_safe_and_stops_stable(fake_api, commits, response, facts, attempts):
     calls = fake_api(lambda _: response)
@@ -420,14 +449,6 @@ def test_bad_provider_answer_is_safe_and_stops_stable(fake_api, commits, respons
     assert facts in str(error.value)
     assert "fixture-key" not in str(error.value)
     assert len(calls) == attempts
-
-
-@pytest.mark.parametrize("ids", [["0" * 39 + "1"] * 2, ["0" * 39 + "1", "f" * 40]])
-def test_duplicate_or_foreign_shas_are_not_accepted(fake_api, commits, ids):
-    calls = fake_api(lambda _: (200, chat(json.dumps({"covered_shas": ids, "summary": "Some notes"}))))
-    with pytest.raises(notes.NotesError, match="outcome=mismatched_shas.*; accounted for 1 of 406 commits"):
-        generate(commits)
-    assert len(calls) == 1
 
 
 def test_manual_limit_cannot_cut_stable_and_visibly_marks_partial_rc(fake_api, commits, capsys):
