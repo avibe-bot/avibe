@@ -1080,9 +1080,12 @@ def test_terminate_verified_agent_pid_linux_nondumpable_comm_fallback(monkeypatc
         lambda: (_ for _ in ()).throw(AssertionError("psutil.Process.exe() must not be used on Linux")),
     )
     monkeypatch.setattr(avault_agent_mod, "_read_linux_proc_exe", lambda _pid: (_ for _ in ()).throw(PermissionError("EACCES")))
-    monkeypatch.setattr(avault_agent_mod, "_read_linux_proc_comm", lambda _pid: "not_avault")
+    monkeypatch.setattr(avault_agent_mod, "_read_linux_proc_comm", lambda _pid: b"not_avault\n")
     assert not avault_agent_mod._proc_image_matches_avault(real_proc, pid=os.getpid(), psutil_mod=psutil)
-    monkeypatch.setattr(avault_agent_mod, "_read_linux_proc_comm", lambda _pid: "avault")
+    # A task name containing a trailing newline (b"avault\n\n") must NOT match exact b"avault\n".
+    monkeypatch.setattr(avault_agent_mod, "_read_linux_proc_comm", lambda _pid: b"avault\n\n")
+    assert not avault_agent_mod._proc_image_matches_avault(real_proc, pid=os.getpid(), psutil_mod=psutil)
+    monkeypatch.setattr(avault_agent_mod, "_read_linux_proc_comm", lambda _pid: b"avault\n")
     assert avault_agent_mod._proc_image_matches_avault(real_proc, pid=os.getpid(), psutil_mod=psutil)
     monkeypatch.setattr(avault_agent_mod, "_read_linux_proc_exe", lambda _pid: "/usr/bin/python3")
     assert not avault_agent_mod._proc_image_matches_avault(real_proc, pid=os.getpid(), psutil_mod=psutil)

@@ -817,8 +817,8 @@ def _read_linux_proc_exe(pid: int) -> str:
     return os.readlink(f"/proc/{pid}/exe")
 
 
-def _read_linux_proc_comm(pid: int) -> str:
-    return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").rstrip("\n")
+def _read_linux_proc_comm(pid: int) -> bytes:
+    return Path(f"/proc/{pid}/comm").read_bytes()
 
 
 def _proc_image_matches_avault(proc: Any, *, pid: int, psutil_mod: Any) -> bool:
@@ -830,8 +830,8 @@ def _proc_image_matches_avault(proc: Any, *, pid: int, psutil_mod: Any) -> bool:
     Whenever the kernel executable path is readable, enforces a strict
     ``_exe_matches_avault()`` check. Only on Linux and only when ``/proc/<pid>/exe``
     raises kernel ``PermissionError`` / ``AccessDenied`` (as caused by ``avault``'s
-    ``prctl(PR_SET_DUMPABLE, 0)``), falls back to verifying the kernel process name
-    ``/proc/<pid>/comm == "avault"``.
+    ``prctl(PR_SET_DUMPABLE, 0)``), falls back to verifying the exact kernel task-name
+    bytes ``/proc/<pid>/comm == b"avault\\n"``.
     """
     proc_cls = getattr(psutil_mod, "Process", None)
     is_real_psutil = isinstance(proc_cls, type) and isinstance(proc, proc_cls)
@@ -846,7 +846,9 @@ def _proc_image_matches_avault(proc: Any, *, pid: int, psutil_mod: Any) -> bool:
         if not sys.platform.startswith("linux"):
             return False
         try:
-            comm = _read_linux_proc_comm(pid) if is_real_psutil else proc.name()
+            if is_real_psutil:
+                return _read_linux_proc_comm(pid) == b"avault\n"
+            comm = proc.name()
         except (psutil_mod.NoSuchProcess, psutil_mod.AccessDenied, psutil_mod.ZombieProcess, OSError):
             return False
         return isinstance(comm, str) and comm == "avault"
