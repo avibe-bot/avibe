@@ -31,8 +31,8 @@ SIGNIN_PREFIX = (
 # Even before excluding impossible combinations, the global physical bound suffices.
 # The widest Swift Send row includes a continued issue, longest trace, a
 # non-text value, unread placeholder and comparisons, and a known text-field match.
-SEND_LINE_BUDGET = 617
-SEND_NOT_HITTABLE_LINE_BUDGET = 615
+SEND_LINE_BUDGET = 828
+SEND_NOT_HITTABLE_LINE_BUDGET = 828
 CONVERSATION_LINE_BUDGET = 672
 ACCOUNT_LINE_BUDGET = 940
 
@@ -58,6 +58,8 @@ def verify(executable: Path) -> tuple[int, int]:
     send_not_hittable_origins = set()
     send_pass_modes = set()
     send_fail_modes = set()
+    send_settled_values = set()
+    send_before_shots = set()
     longest_account_row = b""
     longest_account_prefix = b""
     account_origins = set()
@@ -101,6 +103,9 @@ def verify(executable: Path) -> tuple[int, int]:
                         send_pass_modes.add(send_fields["send_by"])
                     else:
                         send_fail_modes.add(send_fields["send_by"])
+                    if "send_frame_settled" in send_fields:
+                        send_settled_values.add(send_fields["send_frame_settled"])
+                        send_before_shots.add(send_fields["send_before_tap_shot"])
                 if (step, result, detail) == ("send_message", "failed", "no_bubble") and len(raw) > len(longest_send_row):
                     longest_send_row, longest_send_prefix = raw, prefix
                 if (step, result, detail) == ("send_message", "failed", "not_hittable"):
@@ -163,7 +168,9 @@ def verify(executable: Path) -> tuple[int, int]:
         raise ValueError(f"The widest Swift Send diagnostic must exercise {SEND_LINE_BUDGET} bytes, got {len(longest_send_row)}")
     if send_pass_modes != {"hittable", "coordinate"} or send_fail_modes != {"hittable", "coordinate"}:
         raise ValueError("Swift Send fixtures must cover both send_by=hittable and send_by=coordinate on pass and failure")
-    verify_publication(reader, longest_send_prefix, longest_send_row, "send_by=coordinate")
+    if send_settled_values != {"true", "false", "unknown"} or send_before_shots != {"ok", "withheld"}:
+        raise ValueError("Swift Send fixtures must cover all send_frame_settled and send_before_tap_shot tokens")
+    verify_publication(reader, longest_send_prefix, longest_send_row, "send_before_tap_shot=withheld")
     verify_publication(reader, longest_send_prefix, longest_send_row, "matches_known_chat_placeholder=unknown")
     print(f"Send diagnostics: longest fixture {len(longest_send_row)} bytes (global budget {reader['STEP_LINE_LIMIT']})")
     if send_not_hittable_targets != {"composer", "send_button"}:

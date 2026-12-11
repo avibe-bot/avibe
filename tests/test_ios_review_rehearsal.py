@@ -96,6 +96,15 @@ LINE = re.compile(
     r"(?:,(?:known|budget_exhausted|late_issue|query_error|not_attempted)){10})?"
     r"(?: composer_empty_by=(?:nil|empty|placeholder|whitespace|not_empty|unknown))?"
     r"(?: send_by=(?:hittable|coordinate))?"
+    r"(?: send_tap_x=(?:unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
+    r" send_tap_y=(?:unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
+    r" send_frame_x=(?:unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
+    r" send_frame_y=(?:unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
+    r" send_frame_w=(?:unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
+    r" send_frame_h=(?:unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
+    r" window_w=(?:unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
+    r" window_h=(?:unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
+    r" send_frame_settled=(?:true|false|unknown) send_before_tap_shot=(?:ok|withheld))?"
     r"(?: issues_before=[1-9][0-9]?)?"
 )
 SUMMARY = re.compile(
@@ -159,6 +168,14 @@ SEND_NOT_HITTABLE_COMPOSER = (
     " target=composer send_stage=composer_tap exists=true hittable=false enabled=true in_window=false keyboard_up=false"
     " covered_by_keyboard=false covered_by_tabbar=true covered_by_cards=false composer_count=1 home_cards_present=true"
     " scroll_needed=true send_unknowns=" + ",".join(["known"] * 11)
+)
+SEND_TAP_GEOMETRY = (
+    " send_tap_x=396 send_tap_y=548 send_frame_x=376 send_frame_y=528 send_frame_w=40 send_frame_h=40"
+    " window_w=440 window_h=956 send_frame_settled=true send_before_tap_shot=ok"
+)
+SEND_TAP_GEOMETRY_UNKNOWN = (
+    " send_tap_x=unknown send_tap_y=unknown send_frame_x=unknown send_frame_y=unknown send_frame_w=unknown"
+    " send_frame_h=unknown window_w=unknown window_h=unknown send_frame_settled=unknown send_before_tap_shot=withheld"
 )
 CONVERSATION_ROW = b"[rehearsal] step=open_conversation result=failed ms=999999 detail=new_conversation_unavailable"
 CONVERSATION_DIAGNOSTICS = (
@@ -886,18 +903,26 @@ def _published_report(frame, cleanup="ok"):
     return f"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup={cleanup}\n".encode() + verdict + body
 
 
-def _step_row(step, result, detail, suffix="", *, ms=42, empty_by=None, send_by=None):
+def _step_row(step, result, detail, suffix="", *, ms=42, empty_by=None, send_by=None, send_geom=None):
     if step == "send_message":
         fields, sep, before = suffix.partition(" issues_before=")
         extra = ""
         if empty_by != "":
             how = empty_by or ("empty" if result == "passed" else "unknown")
             extra += f" composer_empty_by={how}"
+        effective_send_by = None
         if send_by != "" and result != "skipped":
-            mode = send_by or "hittable"
-            extra += f" send_by={mode}"
+            effective_send_by = send_by or "hittable"
+            extra += f" send_by={effective_send_by}"
         elif send_by:
+            effective_send_by = send_by
             extra += f" send_by={send_by}"
+        if send_geom == "":
+            pass
+        elif send_geom is not None:
+            extra += send_geom
+        elif result == "failed" or effective_send_by == "coordinate":
+            extra += SEND_TAP_GEOMETRY if effective_send_by == "coordinate" else SEND_TAP_GEOMETRY_UNKNOWN
         suffix = f"{fields}{extra}" + sep + before
     return f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{suffix}\n".encode()
 
@@ -984,73 +1009,7 @@ def test_send_diagnostics_are_scanned_and_do_not_clear_recovered_open_issue(cred
     else:
         assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT
         assert not Path(env["SCANNED"]).exists()
-    _assert_screens_handoff(env, "none unknown" if password == MARKER else None)
-
-
-@pytest.mark.parametrize(("result", "detail", "send_by", "accepted"), [
-    ("passed", "ok", "hittable", True),
-    ("passed", "ok", "coordinate", True),
-    ("passed", "ok", "", False),
-    ("passed", "ok", "magic", False),
-    ("failed", "no_bubble", "hittable", True),
-    ("failed", "no_bubble", "coordinate", True),
-    ("failed", "no_bubble", "", False),
-    ("failed", "not_hittable", "hittable", True),
-    ("failed", "not_hittable", "coordinate", False),
-    ("failed", "not_hittable", "", False),
-    ("skipped", "after_failure", "", True),
-    ("skipped", "after_failure", "hittable", False),
-])
-def test_send_by_field_enforces_closed_alphabet_and_step_scope(tmp_path, result, detail, send_by, accepted):
-    prefix = [CANDIDATES[0], _step_row("list_instance", "failed", "not_found")] if result == "skipped" else CANDIDATES[:SEND_MESSAGE]
-    extra = SEND_PROBE if detail == "no_bubble" else (SEND_NOT_HITTABLE_SEND if detail == "not_hittable" else "")
-    row = _step_row("send_message", result, detail, extra, send_by=send_by)
-    _, lines = _run_report(tmp_path, b"".join([*prefix, row]), "failed")
-    assert (lines[SEND_MESSAGE].encode() + b"\n" == row) is accepted
-    if not accepted:
-        assert lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
-
-
-@pytest.mark.parametrize(("raw_102", "coord", "reply_failed", "receipt", "status", "expected"), [
-    (False, False, False, b"0\n", "passed", b"counts limit=none"),
-    (False, True, False, b"0\n", "passed", b"counts limit=send_by_coordinate"),
-    (True, True, False, b"1\n", "failed", b"counts limit=issue_102_landing_probe+send_by_coordinate"),
-    (False, True, True, b"0\n", "failed", b"fails reason=reviewer_step_unproven"),
-    (False, True, False, b"1\n", "failed", b"fails reason=unallowed_issue"),
-    (False, True, False, b"0\n", "failed", b"fails reason=xctest_unproven"),
-])
-def test_submission_verdict_handles_send_by_coordinate_and_combined_102_limits(
-    tmp_path, raw_102, coord, reply_failed, receipt, status, expected
-):
-    rows = (_raw_102_continued_rows() if raw_102 else CANDIDATES).copy()
-    if coord:
-        rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(b"send_by=hittable", b"send_by=coordinate")
-    if reply_failed:
-        reply_idx = STEPS.index("agent_reply")
-        rows[reply_idx] = _step_row("agent_reply", "failed", "no_reply", " agent_bubble=false")
-        rows[reply_idx + 1:] = [_step_row(step, "skipped", "after_failure") for step in STEPS[reply_idx + 1:]]
-    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(rows) + b"[rehearsal-completion] strict_issues=" + receipt)
-    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
-    verdict, _ = _staged_report(rehearsal.render_report(tmp_path, "success", status, "exited", submission=True))
-    assert verdict == b"[rehearsal] verdict=" + expected + b"\n"
-
-
-@pytest.mark.parametrize("password", [
-    "send_by=coordinate",
-    "verdict=counts limit=send_by_coordinate",
-    "verdict=counts limit=issue_102_landing_probe+send_by_coordinate",
-])
-def test_send_by_coordinate_verdict_is_covered_by_credential_scan(credential_step, password):
-    env, sign_in, _ = credential_step
-    rows = _raw_102_continued_rows() if "102" in password else CANDIDATES.copy()
-    rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(b"send_by=hittable", b"send_by=coordinate")
-    receipt = b"[rehearsal-completion] strict_issues=1\n" if "102" in password else b"[rehearsal-completion] strict_issues=0\n"
-    Path(env["UI_ROWS"]).write_bytes(b"".join(rows) + receipt)
-    env.update(XCODE_STATUS="65" if "102" in password else "0", TEST_RUNNER_REHEARSAL_PASSWORD=password)
-    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
-    assert (run.returncode, run.stderr) == (1, b"")
-    assert b"password_in_public_output=true reason=password_found\n" in run.stdout
-    assert not Path(env["SCANNED"]).exists()
+    _assert_screens_handoff(env, rehearsal.SCREEN_UNVERIFIED if password == MARKER else None)
 
 
 @pytest.mark.parametrize(("composer", "base"), [
@@ -1204,7 +1163,7 @@ def test_send_not_hittable_diagnostics_are_covered_by_credential_scan(credential
     else:
         assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT
         assert not Path(env["SCANNED"]).exists()
-    _assert_screens_handoff(env, "none unknown" if password == MARKER else None)
+    _assert_screens_handoff(env, rehearsal.SCREEN_UNVERIFIED if password == MARKER else None)
 
 
 @pytest.mark.parametrize(("result", "detail", "send_by", "accepted"), [
@@ -1244,7 +1203,9 @@ def test_submission_verdict_handles_send_by_coordinate_and_combined_102_limits(
 ):
     rows = (_raw_102_continued_rows() if raw_102 else CANDIDATES).copy()
     if coord:
-        rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(b"send_by=hittable", b"send_by=coordinate")
+        rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(
+            b"send_by=hittable", b"send_by=coordinate" + SEND_TAP_GEOMETRY.encode()
+        )
     if reply_failed:
         reply_idx = STEPS.index("agent_reply")
         rows[reply_idx] = _step_row("agent_reply", "failed", "no_reply", " agent_bubble=false")
@@ -1263,7 +1224,9 @@ def test_submission_verdict_handles_send_by_coordinate_and_combined_102_limits(
 def test_send_by_coordinate_verdict_is_covered_by_credential_scan(credential_step, password):
     env, sign_in, _ = credential_step
     rows = _raw_102_continued_rows() if "102" in password else CANDIDATES.copy()
-    rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(b"send_by=hittable", b"send_by=coordinate")
+    rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(
+        b"send_by=hittable", b"send_by=coordinate" + SEND_TAP_GEOMETRY.encode()
+    )
     receipt = b"[rehearsal-completion] strict_issues=1\n" if "102" in password else b"[rehearsal-completion] strict_issues=0\n"
     Path(env["UI_ROWS"]).write_bytes(b"".join(rows) + receipt)
     env.update(XCODE_STATUS="65" if "102" in password else "0", TEST_RUNNER_REHEARSAL_PASSWORD=password)
@@ -2713,9 +2676,11 @@ def test_simulator_selection_suppresses_unexpected_tool_diagnostics(tmp_path):
     assert not (tmp_path / "env").exists()
 
 
+@pytest.mark.parametrize("kind", ["account", "send"])
 @pytest.mark.parametrize(("mode", "expected"), [
     ("pair", "ready 2m-8m"), ("pair_256k", "ready 256k-1m"), ("pair_1m", "ready 1m-2m"),
     ("missing", rehearsal.SCREEN_UNVERIFIED), ("extra", rehearsal.SCREEN_UNVERIFIED),
+    ("wrong_pair", rehearsal.SCREEN_UNVERIFIED),
     ("oversize", rehearsal.SCREEN_UNVERIFIED), ("symlink", rehearsal.SCREEN_UNVERIFIED),
     ("not_png", rehearsal.SCREEN_UNVERIFIED), ("wrong_bucket", rehearsal.SCREEN_UNVERIFIED),
     ("non_ascii", rehearsal.SCREEN_UNVERIFIED), ("two_lines", rehearsal.SCREEN_UNVERIFIED),
@@ -2725,10 +2690,12 @@ def test_simulator_selection_suppresses_unexpected_tool_diagnostics(tmp_path):
     ("secure_field_unreadable unknown", "secure_field_unreadable unknown"),
     ("png_too_large lt256k", rehearsal.SCREEN_UNVERIFIED),
 ])
-def test_failure_screens_stage_only_the_fixed_bounded_pair(tmp_path, mode, expected):
+def test_failure_screens_stage_only_the_fixed_bounded_pair(tmp_path, kind, mode, expected):
     source, destination = tmp_path / "private", tmp_path / "upload"
     source.mkdir()
     receipt = source / "screens.status"
+    pair_names = rehearsal.SCREEN_PAIRS[kind]
+    other_names = rehearsal.SCREEN_PAIRS["send" if kind == "account" else "account"]
     if " " in mode:
         receipt.write_text(mode + "\n", encoding="ascii")
     else:
@@ -2737,7 +2704,8 @@ def test_failure_screens_stage_only_the_fixed_bounded_pair(tmp_path, mode, expec
             status = "ready lt256k"
         receipt.write_bytes({"non_ascii": b"\xff\n", "two_lines": b"ready 2m-8m\nready lt256k\n"}
                             .get(mode, status.encode("ascii") + b"\n"))
-        previous, failed = (source / name for name in rehearsal.SCREEN_NAMES)
+        write_names = other_names if mode == "wrong_pair" else pair_names
+        previous, failed = (source / name for name in write_names)
         size = {"pair_256k": 256 * 1024, "pair_1m": 1024 * 1024}.get(mode, 8 * 1024 * 1024)
         png = rehearsal.PNG_SIGNATURE + b"\0" * (size - len(rehearsal.PNG_SIGNATURE))
         previous.write_bytes(png)
@@ -2747,10 +2715,10 @@ def test_failure_screens_stage_only_the_fixed_bounded_pair(tmp_path, mode, expec
             failed.write_bytes(b"not_png" if mode == "not_png" else png + (b"\0" if mode == "oversize" else b""))
         if mode == "extra":
             (source / "extra.png").touch()
-    assert rehearsal.stage_failure_screens(source, destination) == expected
+    assert rehearsal.stage_failure_screens(source, destination, kind) == expected
     if expected.startswith("ready "):
-        assert {entry.name for entry in destination.iterdir()} == set(rehearsal.SCREEN_NAMES)
-        assert all((destination / name).read_bytes() == png for name in rehearsal.SCREEN_NAMES)
+        assert {entry.name for entry in destination.iterdir()} == set(pair_names)
+        assert all((destination / name).read_bytes() == png for name in pair_names)
     else:
         assert not destination.exists()
 
@@ -2764,41 +2732,76 @@ def _assert_screens_handoff(env, expected):
     assert not any(Path(env[key]).exists() for key in COMMAND_FILES if key not in {"GITHUB_ENV", "GITHUB_OUTPUT"})
 
 
-@pytest.mark.parametrize(("account_failed", "fault", "expected"), [
-    (True, "", "ready lt256k"), (True, "scan", None), (True, "bucket_scan", None),
-    (True, "cleanup", rehearsal.SCREEN_UNVERIFIED), (False, "", rehearsal.SCREEN_UNVERIFIED),
+@pytest.mark.parametrize(("failed_kind", "file_kind", "fault", "expected"), [
+    ("account", "account", "", "ready lt256k"),
+    ("send", "send", "", "ready lt256k"),
+    ("send", "account", "", rehearsal.SCREEN_UNVERIFIED),
+    ("account", "send", "", rehearsal.SCREEN_UNVERIFIED),
+    ("account", "account", "scan", None),
+    ("send", "send", "scan", None),
+    ("account", "account", "bucket_scan", None),
+    ("account", "account", "cleanup", rehearsal.SCREEN_UNVERIFIED),
+    ("send", "send", "cleanup", rehearsal.SCREEN_UNVERIFIED),
+    ("none", "account", "", rehearsal.SCREEN_UNVERIFIED),
+    ("none", "send", "", rehearsal.SCREEN_UNVERIFIED),
 ])
-def test_workflow_only_stages_screens_for_verified_account_failure(credential_step, account_failed, fault, expected):
+def test_workflow_only_stages_screens_for_verified_account_or_send_failure(
+    credential_step, failed_kind, file_kind, fault, expected
+):
     env, sign_in, sweep = credential_step
     source = Path(env["PRIVATE_DIR"]) / "failure-screens"
     source.mkdir()
     (source / "screens.status").write_bytes(b"ready lt256k\n")
     png = rehearsal.PNG_SIGNATURE + b"synthetic PNG bytes"
-    for name in rehearsal.SCREEN_NAMES:
+    file_names = rehearsal.SCREEN_PAIRS[file_kind]
+    for name in file_names:
         (source / name).write_bytes(png)
-    if account_failed:
+    failure = b""
+    if failed_kind == "account":
         index = STEPS.index("account_and_data")
         failure = _step_row("account_and_data", "failed", "not_hittable", ACCOUNT_SNAPSHOT + ACCOUNT_ORIGINS)
         Path(env["UI_ROWS"]).write_bytes(b"".join(CANDIDATES[:index]) + failure)
         env["XCODE_STATUS"] = "65"
+    elif failed_kind == "send":
+        index = SEND_MESSAGE
+        failure = _step_row("send_message", "failed", "no_bubble", SEND_PROBE, send_by="coordinate")
+        Path(env["UI_ROWS"]).write_bytes(b"".join(CANDIDATES[:index]) + failure)
+        env["XCODE_STATUS"] = "65"
     if fault == "scan":
-        env["TEST_RUNNER_REHEARSAL_PASSWORD"] = "budget_exhausted"
+        env["TEST_RUNNER_REHEARSAL_PASSWORD"] = "send_tap_x=396" if failed_kind == "send" else "budget_exhausted"
     elif fault == "bucket_scan":
         env["TEST_RUNNER_REHEARSAL_PASSWORD"] = "shot_bytes_class=lt256k"
     elif fault == "cleanup":
         env["FAIL_SIM"] = "erase"
     result = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
-    assert (result.returncode, result.stderr) == (int(account_failed), b"")
+    assert (result.returncode, result.stderr) == (int(failed_kind != "none"), b"")
     _assert_screens_handoff(env, expected)
     destination = Path(env["RUNNER_TEMP"]) / "review-rehearsal-screens"
     assert destination.exists() is (expected == "ready lt256k")
     if expected == "ready lt256k":
         assert failure in result.stdout
-        assert {entry.name for entry in destination.iterdir()} == set(rehearsal.SCREEN_NAMES)
-        assert all((destination / name).read_bytes() == png for name in rehearsal.SCREEN_NAMES)
+        assert {entry.name for entry in destination.iterdir()} == set(file_names)
+        assert all((destination / name).read_bytes() == png for name in file_names)
         env["SIMULATOR_ID"] = ""
         assert subprocess.run(["/bin/bash", "-c", sweep], env=env, capture_output=True, timeout=8).returncode == 0
         assert not source.exists() and destination.is_dir()
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (SEND_TAP_GEOMETRY, ""),
+    ("send_tap_x=396", "send_tap_x=2001"),
+    ("send_tap_x=396", "send_tap_x=-1"),
+    ("send_tap_x=396", "send_tap_x=0396"),
+    ("send_tap_x=396", "send_tap_x=unknown"),
+    ("window_w=440", "window_w=unknown"),
+    ("send_frame_settled=true", "send_frame_settled=yes"),
+    ("send_before_tap_shot=ok", "send_before_tap_shot=ready"),
+])
+def test_send_tap_geometry_rejects_out_of_range_or_inconsistent_fields(tmp_path, old, new):
+    mutated = SEND_TAP_GEOMETRY.replace(old, new, 1) if old != SEND_TAP_GEOMETRY else ""
+    row = _step_row("send_message", "failed", "no_bubble", SEND_PROBE, send_by="coordinate", send_geom=mutated)
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
+    assert rc == 1 and lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
 
 
 @pytest.mark.parametrize("password", [

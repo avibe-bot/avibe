@@ -248,6 +248,19 @@ struct RehearsalStepContractFixture {
         scrollNeeded: .false
     )
 
+    private static let defaultSendTapGeometry = RehearsalSendTapGeometry(
+        sendTapX: .pt(396),
+        sendTapY: .pt(548),
+        sendFrameX: .pt(376),
+        sendFrameY: .pt(528),
+        sendFrameW: .pt(40),
+        sendFrameH: .pt(40),
+        windowW: .pt(440),
+        windowH: .pt(956),
+        sendFrameSettled: .true,
+        sendBeforeTapShot: .ok
+    )
+
     private static func emitNonOpenSteps() {
         let msBounds = [0, RehearsalRecordFormatter.maxMilliseconds]
         let cases: [(RehearsalStep, [(RehearsalResult, RehearsalDetail)])] = [
@@ -1976,7 +1989,21 @@ struct RehearsalStepContractFixture {
             } else {
                 emptyBy = .unknown
             }
-            let sendBy: RehearsalSendBy = (idx == diagSamples.count - 1 || idx % 2 == 1) ? .coordinate : .hittable
+            let sendBy: RehearsalSendBy = (idx < diagSamples.count - 1 && idx % 2 == 1) ? .coordinate : .hittable
+            let sendGeom: RehearsalSendTapGeometry = (sendBy == .coordinate)
+                ? defaultSendTapGeometry
+                : (idx == diagSamples.count - 1 ? .allUnknown(beforeTapShot: .withheld) : RehearsalSendTapGeometry(
+                    sendTapX: .pt(396),
+                    sendTapY: .pt(548),
+                    sendFrameX: .pt(376),
+                    sendFrameY: .pt(528),
+                    sendFrameW: .pt(40),
+                    sendFrameH: .pt(40),
+                    windowW: .pt(440),
+                    windowH: .pt(956),
+                    sendFrameSettled: .false,
+                    sendBeforeTapShot: .withheld
+                ))
             print(RehearsalRecordFormatter.formatRecord(
                 step: .sendMessage,
                 result: .failed,
@@ -1985,6 +2012,7 @@ struct RehearsalStepContractFixture {
                 sendMessageDiagnostic: sample.diag,
                 sendComposerEmptyBy: emptyBy,
                 sendBy: sendBy,
+                sendTapGeometry: sendGeom,
                 issuesBefore: sample.issuesBefore
             ))
         }
@@ -1992,8 +2020,9 @@ struct RehearsalStepContractFixture {
         // 6. Passed `send_message` across all 4 positive `composer_empty_by` reasons (incl. `whitespace`)
         //    and both `send_by` modes (`hittable`, `coordinate`)
         //    + presence guard proving non-`no_bubble` outcomes emit NO send/composer diagnostic group,
-        //    `not_hittable` forces `send_by=hittable`, `skipped` omits `send_by`, and non-pass/non-no_bubble
-        //    outcomes force `composer_empty_by=unknown`.
+        //    `not_hittable` forces `send_by=hittable`, `skipped` omits `send_by`/geometry,
+        //    `passed` + `send_by=hittable` omits geometry, `passed` + `send_by=coordinate` includes
+        //    geometry, and non-pass/non-no_bubble outcomes force `composer_empty_by=unknown`.
         for reason in [
             RehearsalComposerEmptyBy.nilValue,
             .empty,
@@ -2009,6 +2038,7 @@ struct RehearsalStepContractFixture {
                     sendMessageDiagnostic: defaultSendMessageDiag,
                     sendComposerEmptyBy: reason,
                     sendBy: mode,
+                    sendTapGeometry: mode == .coordinate ? defaultSendTapGeometry : nil,
                     issuesBefore: reason == .whitespace ? 1 : nil
                 ))
             }
@@ -2035,6 +2065,7 @@ struct RehearsalStepContractFixture {
                 sendNotHittableDiagnostic: defaultSendNotHittableDiag,
                 sendComposerEmptyBy: .whitespace,
                 sendBy: .coordinate,
+                sendTapGeometry: defaultSendTapGeometry,
                 stepIssue: (result == .failed && detail == .testIssue) ? guardStepIssue : nil,
                 issuesBefore: nil
             ))

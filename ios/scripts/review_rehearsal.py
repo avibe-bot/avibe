@@ -94,6 +94,18 @@ SEND_NOT_HITTABLE_DIAGNOSTICS = (
     + rb" home_cards_present=" + SEND_TRI + rb" scroll_needed=" + SEND_TRI
     + rb" send_unknowns=(" + rb",".join([rb"(?:known|budget_exhausted|late_issue|query_error|not_attempted)"] * 11) + rb")"
 )
+SEND_TAP_METRIC = rb"(unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
+SEND_TAP_GEOMETRY_FIELDS = (
+    "send_tap_x", "send_tap_y", "send_frame_x", "send_frame_y", "send_frame_w", "send_frame_h",
+    "window_w", "window_h", "send_frame_settled", "send_before_tap_shot",
+)
+SEND_TAP_GEOMETRY_DIAGNOSTICS = (
+    rb" send_tap_x=" + SEND_TAP_METRIC + rb" send_tap_y=" + SEND_TAP_METRIC
+    + rb" send_frame_x=" + SEND_TAP_METRIC + rb" send_frame_y=" + SEND_TAP_METRIC
+    + rb" send_frame_w=" + SEND_TAP_METRIC + rb" send_frame_h=" + SEND_TAP_METRIC
+    + rb" window_w=" + SEND_TAP_METRIC + rb" window_h=" + SEND_TAP_METRIC
+    + rb" send_frame_settled=" + SEND_TRI + rb" send_before_tap_shot=(ok|withheld)"
+)
 CONVERSATION_ENTRIES = ("home_composer", "plus_sheet")
 SEND_BY_VALUES = ("hittable", "coordinate")
 CONVERSATION_COUNTS = ("nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total")
@@ -157,6 +169,7 @@ LINE = re.compile(
     + rb"(?:" + SEND_NOT_HITTABLE_DIAGNOSTICS + rb")?"
     rb"(?: composer_empty_by=(nil|empty|placeholder|whitespace|not_empty|unknown))?"
     rb"(?: send_by=(hittable|coordinate))?"
+    + rb"(?:" + SEND_TAP_GEOMETRY_DIAGNOSTICS + rb")?"
     rb"(?:" + b"".join(b" " + key.encode("ascii") + b"=" + pattern for key, pattern in zip(ACCOUNT_FIELDS, ACCOUNT_DIAGNOSTICS))
     + ACCOUNT_ORIGINS + rb")?"
     rb"(?: issues_before=([1-9][0-9]?))?"
@@ -462,6 +475,17 @@ def valid_send_not_hittable_fields(fields: list[str], origins_raw: str) -> bool:
     )
 
 
+def valid_send_tap_geometry_fields(fields: list[str], send_by: str) -> bool:
+    tap_x, tap_y, _fx, _fy, _fw, _fh, win_w, win_h, _settled, _shot = fields
+    if (tap_x == "unknown") != (tap_y == "unknown"):
+        return False
+    if (win_w == "unknown") != (win_h == "unknown"):
+        return False
+    if send_by == "coordinate" and tap_x == "unknown":
+        return False
+    return True
+
+
 def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int]]:
     # XCTest chatter is outside the reserved protocol. Only reserved-marker lines are records.
     records = {}
@@ -489,9 +513,11 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         )
         page = tail[:len(PAGE_FIELDS)]
         agent_bubble, entry, *diagnostics = tail[len(PAGE_FIELDS):]
-        account_start = len(diagnostics) - len(ACCOUNT_FIELDS) - 4
-        empty_by, send_by, *account_diag, account_origins, issues_before = diagnostics[account_start:]
-        diagnostics = diagnostics[:account_start]
+        tail_start = len(diagnostics) - len(ACCOUNT_FIELDS) - len(SEND_TAP_GEOMETRY_FIELDS) - 4
+        empty_by, send_by, *rest_tail = diagnostics[tail_start:]
+        send_geom = rest_tail[:len(SEND_TAP_GEOMETRY_FIELDS)]
+        *account_diag, account_origins, issues_before = rest_tail[len(SEND_TAP_GEOMETRY_FIELDS):]
+        diagnostics = diagnostics[:tail_start]
         conversation = diagnostics[:len(CONVERSATION_FIELDS)]
         send_start = len(CONVERSATION_FIELDS)
         composer_start = send_start + len(SEND_FIELDS)
@@ -566,6 +592,10 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             valid = valid and valid_send_not_hittable_fields(send_not_hittable, send_not_hittable_origins)
         valid = valid and bool(empty_by) == (step == "send_message")
         valid = valid and bool(send_by) == (step == "send_message" and result != "skipped")
+        needs_send_geom = step == "send_message" and (result == "failed" or send_by == "coordinate")
+        valid = valid and bool(send_geom[0]) == needs_send_geom
+        if needs_send_geom:
+            valid = valid and valid_send_tap_geometry_fields(send_geom, send_by)
         if step == "send_message":
             if result == "passed":
                 valid = valid and empty_by in {"nil", "empty", "placeholder", "whitespace"}
@@ -623,7 +653,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 ("agent_bubble", agent_bubble), ("entry", entry), *zip(CONVERSATION_FIELDS, conversation),
                 *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer),
                 *zip(SEND_NOT_HITTABLE_FIELDS, send_not_hittable), ("send_unknowns", send_not_hittable_origins),
-                ("composer_empty_by", empty_by), ("send_by", send_by), *zip(ACCOUNT_FIELDS, account_diag),
+                ("composer_empty_by", empty_by), ("send_by", send_by),
+                *zip(SEND_TAP_GEOMETRY_FIELDS, send_geom), *zip(ACCOUNT_FIELDS, account_diag),
                 ("account_unknowns", account_origins), ("issues_before", issues_before),
             ) if value
         )
@@ -1057,15 +1088,19 @@ def configure_test_run(products: Path) -> None:
         plistlib.dump(spec, stream)
 
 
-SCREEN_NAMES = ("previous_step.png", "account_step_failed.png")
+ACCOUNT_SCREEN_NAMES = ("previous_step.png", "account_step_failed.png")
+SEND_SCREEN_NAMES = ("send_before_tap.png", "send_after_tap.png")
+SCREEN_PAIRS = {"account": ACCOUNT_SCREEN_NAMES, "send": SEND_SCREEN_NAMES}
+SCREEN_NAMES = (*ACCOUNT_SCREEN_NAMES, *SEND_SCREEN_NAMES)
 SCREEN_LIMIT = 8 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SCREEN_UNVERIFIED = "publication_unverified unknown"
 
 
-def stage_failure_screens(source: Path, destination: Path) -> str:
+def stage_failure_screens(source: Path, destination: Path, kind: str = "account") -> str:
     """Stage an all-or-nothing pair from the private XCTest writer, never read the result bundle."""
-    if source.is_symlink() or not source.is_dir():
+    expected_names = SCREEN_PAIRS.get(kind)
+    if expected_names is None or source.is_symlink() or not source.is_dir():
         return SCREEN_UNVERIFIED
     try:
         names = {entry.name for entry in source.iterdir()}
@@ -1079,10 +1114,10 @@ def stage_failure_screens(source: Path, destination: Path) -> str:
         state, bucket = status.split(" ")
         if state != "ready":
             return status if state != "none" and names == {"screens.status"} else SCREEN_UNVERIFIED
-        if names != {"screens.status", *SCREEN_NAMES}:
+        if names != {"screens.status", *expected_names}:
             return SCREEN_UNVERIFIED
         images = []
-        for name in SCREEN_NAMES:
+        for name in expected_names:
             with open_log(source / name) as image:
                 data = image.read(SCREEN_LIMIT + 1)
             if not len(PNG_SIGNATURE) < len(data) <= SCREEN_LIMIT or not data.startswith(PNG_SIGNATURE):
@@ -1094,13 +1129,13 @@ def stage_failure_screens(source: Path, destination: Path) -> str:
             return SCREEN_UNVERIFIED
         destination.mkdir(mode=0o700)
         try:
-            for name, data in zip(SCREEN_NAMES, images):
+            for name, data in zip(expected_names, images):
                 with (destination / name).open("xb") as image:
                     if image.write(data) != len(data):
                         raise OSError
         except OSError:
             # We created this directory; remove only the two exact names we could have written.
-            for name in SCREEN_NAMES:
+            for name in expected_names:
                 (destination / name).unlink(missing_ok=True)
             destination.rmdir()
             return SCREEN_UNVERIFIED
@@ -1110,8 +1145,9 @@ def stage_failure_screens(source: Path, destination: Path) -> str:
 
 
 def main(args: list[str]) -> int:
-    if len(args) == 3 and args[0] == "stage-failure-screens":
-        print(stage_failure_screens(Path(args[1]), Path(args[2])))
+    if len(args) in (3, 4) and args[0] == "stage-failure-screens":
+        kind = args[3] if len(args) == 4 else "account"
+        print(stage_failure_screens(Path(args[1]), Path(args[2]), kind))
         return 0
     if len(args) == 2 and args[0] == "configure-test-run":
         try:

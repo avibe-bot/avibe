@@ -468,6 +468,21 @@ enum RehearsalInstancePredicates {
             && abs(previous.height - current.height) <= tolerancePt
     }
 
+    /// Pure check whether two valid AX frames round to identical 1pt integer `(x, y, w, h)` values
+    /// (used to verify the Send button frame has settled after keyboard layout reflow).
+    static func areFramesEqualRounded(
+        _ previous: GeometryRect?,
+        _ current: GeometryRect?
+    ) -> Bool {
+        guard let previous, let current, previous.isValid, current.isValid else {
+            return false
+        }
+        return previous.minX.rounded() == current.minX.rounded()
+            && previous.minY.rounded() == current.minY.rounded()
+            && previous.width.rounded() == current.width.rounded()
+            && previous.height.rounded() == current.height.rounded()
+    }
+
     /// Pure row-relative geometry matcher for a legacy bilingual `New`/`新建` button in the bottom
     /// tab bar (`open_conversation` Path 1 `row_geometry`; never used by `open_instance`'s
     /// read-only landing predicate). Restores the `#5146` primary criterion without any hard
@@ -2957,6 +2972,177 @@ enum RehearsalSendBy: String, CaseIterable, Equatable {
     case coordinate
 }
 
+enum RehearsalSendTapMetric: Equatable {
+    case unknown
+    case pt(Int)
+
+    static let minPt = 0
+    static let maxPt = 2_000
+
+    static func rounded(_ raw: Double) -> RehearsalSendTapMetric {
+        guard raw.isFinite else { return .unknown }
+        let value = raw.rounded()
+        guard value.isFinite,
+              value >= Double(minPt),
+              value <= Double(maxPt) else {
+            return .unknown
+        }
+        return .pt(Int(value))
+    }
+
+    var rawValue: String {
+        switch self {
+        case .unknown:
+            return "unknown"
+        case .pt(let n):
+            return "\(min(Self.maxPt, max(Self.minPt, n)))"
+        }
+    }
+}
+
+enum RehearsalSendBeforeTapShot: String, CaseIterable, Equatable {
+    case ok
+    case withheld
+}
+
+/// Closed 10-field Send tap geometry + frame-settling + before-tap-screenshot group emitted on
+/// `step=send_message` whenever `result == .failed` or `send_by == .coordinate`.
+/// All integer point metrics are bounded to `0...2000` (rounded to 1pt) or `unknown`.
+struct RehearsalSendTapGeometry: Equatable {
+    let sendTapX: RehearsalSendTapMetric
+    let sendTapY: RehearsalSendTapMetric
+    let sendFrameX: RehearsalSendTapMetric
+    let sendFrameY: RehearsalSendTapMetric
+    let sendFrameW: RehearsalSendTapMetric
+    let sendFrameH: RehearsalSendTapMetric
+    let windowW: RehearsalSendTapMetric
+    let windowH: RehearsalSendTapMetric
+    let sendFrameSettled: RehearsalTriState
+    let sendBeforeTapShot: RehearsalSendBeforeTapShot
+
+    static func allUnknown(
+        beforeTapShot: RehearsalSendBeforeTapShot = .withheld
+    ) -> RehearsalSendTapGeometry {
+        RehearsalSendTapGeometry(
+            sendTapX: .unknown,
+            sendTapY: .unknown,
+            sendFrameX: .unknown,
+            sendFrameY: .unknown,
+            sendFrameW: .unknown,
+            sendFrameH: .unknown,
+            windowW: .unknown,
+            windowH: .unknown,
+            sendFrameSettled: .unknown,
+            sendBeforeTapShot: beforeTapShot
+        )
+    }
+
+    static func fromFrames(
+        buttonMinX: Double?,
+        buttonMinY: Double?,
+        buttonWidth: Double?,
+        buttonHeight: Double?,
+        windowWidth: Double?,
+        windowHeight: Double?,
+        settled: RehearsalTriState,
+        beforeTapShot: RehearsalSendBeforeTapShot
+    ) -> RehearsalSendTapGeometry {
+        let tapX: RehearsalSendTapMetric
+        let tapY: RehearsalSendTapMetric
+        let frameX: RehearsalSendTapMetric
+        let frameY: RehearsalSendTapMetric
+        let frameW: RehearsalSendTapMetric
+        let frameH: RehearsalSendTapMetric
+        if let bx = buttonMinX, let by = buttonMinY, let bw = buttonWidth, let bh = buttonHeight,
+           bx.isFinite, by.isFinite, bw.isFinite, bh.isFinite, bw > 0, bh > 0,
+           (bx + bw).isFinite, (by + bh).isFinite
+        {
+            let rawTapX = RehearsalSendTapMetric.rounded(bx + bw / 2.0)
+            let rawTapY = RehearsalSendTapMetric.rounded(by + bh / 2.0)
+            if rawTapX != .unknown, rawTapY != .unknown {
+                tapX = rawTapX
+                tapY = rawTapY
+            } else {
+                tapX = .unknown
+                tapY = .unknown
+            }
+            frameX = RehearsalSendTapMetric.rounded(bx)
+            frameY = RehearsalSendTapMetric.rounded(by)
+            frameW = RehearsalSendTapMetric.rounded(bw)
+            frameH = RehearsalSendTapMetric.rounded(bh)
+        } else {
+            tapX = .unknown
+            tapY = .unknown
+            frameX = .unknown
+            frameY = .unknown
+            frameW = .unknown
+            frameH = .unknown
+        }
+
+        let winW: RehearsalSendTapMetric
+        let winH: RehearsalSendTapMetric
+        if let ww = windowWidth, let wh = windowHeight, ww.isFinite, wh.isFinite, ww > 0, wh > 0 {
+            let rawW = RehearsalSendTapMetric.rounded(ww)
+            let rawH = RehearsalSendTapMetric.rounded(wh)
+            if rawW != .unknown, rawH != .unknown {
+                winW = rawW
+                winH = rawH
+            } else {
+                winW = .unknown
+                winH = .unknown
+            }
+        } else {
+            winW = .unknown
+            winH = .unknown
+        }
+
+        return RehearsalSendTapGeometry(
+            sendTapX: tapX,
+            sendTapY: tapY,
+            sendFrameX: frameX,
+            sendFrameY: frameY,
+            sendFrameW: frameW,
+            sendFrameH: frameH,
+            windowW: winW,
+            windowH: winH,
+            sendFrameSettled: settled,
+            sendBeforeTapShot: beforeTapShot
+        )
+    }
+
+    func withBeforeTapShot(_ shot: RehearsalSendBeforeTapShot) -> RehearsalSendTapGeometry {
+        RehearsalSendTapGeometry(
+            sendTapX: sendTapX,
+            sendTapY: sendTapY,
+            sendFrameX: sendFrameX,
+            sendFrameY: sendFrameY,
+            sendFrameW: sendFrameW,
+            sendFrameH: sendFrameH,
+            windowW: windowW,
+            windowH: windowH,
+            sendFrameSettled: sendFrameSettled,
+            sendBeforeTapShot: shot
+        )
+    }
+
+    var suffix: String {
+        let effectiveTapX: RehearsalSendTapMetric = (sendTapX != .unknown && sendTapY != .unknown) ? sendTapX : .unknown
+        let effectiveTapY: RehearsalSendTapMetric = (sendTapX != .unknown && sendTapY != .unknown) ? sendTapY : .unknown
+        let effectiveWinW: RehearsalSendTapMetric = (windowW != .unknown && windowH != .unknown) ? windowW : .unknown
+        let effectiveWinH: RehearsalSendTapMetric = (windowW != .unknown && windowH != .unknown) ? windowH : .unknown
+        return " send_tap_x=\(effectiveTapX.rawValue)"
+            + " send_tap_y=\(effectiveTapY.rawValue)"
+            + " send_frame_x=\(sendFrameX.rawValue)"
+            + " send_frame_y=\(sendFrameY.rawValue)"
+            + " send_frame_w=\(sendFrameW.rawValue)"
+            + " send_frame_h=\(sendFrameH.rawValue)"
+            + " window_w=\(effectiveWinW.rawValue)"
+            + " window_h=\(effectiveWinH.rawValue)"
+            + " send_frame_settled=\(sendFrameSettled.rawValue)"
+            + " send_before_tap_shot=\(sendBeforeTapShot.rawValue)"
+    }
+}
+
 enum RehearsalSendNotHittableStage: String, CaseIterable, Equatable {
     case composerInspect = "composer_inspect"
     case composerTap = "composer_tap"
@@ -3269,6 +3455,7 @@ enum RehearsalRecordFormatter {
         sendNotHittableDiagnostic: RehearsalSendNotHittableDiagnostic? = nil,
         sendComposerEmptyBy: RehearsalComposerEmptyBy? = nil,
         sendBy: RehearsalSendBy? = nil,
+        sendTapGeometry: RehearsalSendTapGeometry? = nil,
         accountAndDataDiagnostic: RehearsalAccountAndDataDiagnostic? = nil,
         stepIssue: RehearsalStepIssueDiagnostic? = nil,
         agentBubble: RehearsalAgentBubble? = nil,
@@ -3313,6 +3500,7 @@ enum RehearsalRecordFormatter {
         }
         let sendEmptyBySuffix: String
         let sendBySuffix: String
+        let sendTapGeometrySuffix: String
         if step == .sendMessage {
             let forcedUnknown = result == .skipped
                 || (result == .failed && (detail == .testIssue || detail == .notHittable))
@@ -3324,15 +3512,23 @@ enum RehearsalRecordFormatter {
                     ? .hittable
                     : (sendBy ?? .hittable)
                 sendBySuffix = " send_by=\(effectiveSendBy.rawValue)"
+                if result == .failed || effectiveSendBy == .coordinate {
+                    let effectiveGeometry = sendTapGeometry ?? .allUnknown()
+                    sendTapGeometrySuffix = effectiveGeometry.suffix
+                } else {
+                    sendTapGeometrySuffix = ""
+                }
             } else {
                 sendBySuffix = ""
+                sendTapGeometrySuffix = ""
             }
         } else {
             sendEmptyBySuffix = ""
             sendBySuffix = ""
+            sendTapGeometrySuffix = ""
         }
         let issuesBeforeSuffix = issuesBefore.map { " issues_before=\(clampIssuesBefore($0))" } ?? ""
-        return "[rehearsal] step=\(step.rawValue) result=\(result.rawValue) ms=\(clampedMs) detail=\(detail.rawValue)\(suffix)\(sendEmptyBySuffix)\(sendBySuffix)\(issuesBeforeSuffix)"
+        return "[rehearsal] step=\(step.rawValue) result=\(result.rawValue) ms=\(clampedMs) detail=\(detail.rawValue)\(suffix)\(sendEmptyBySuffix)\(sendBySuffix)\(sendTapGeometrySuffix)\(issuesBeforeSuffix)"
     }
 }
 
@@ -3475,8 +3671,35 @@ struct RehearsalPortraitWindow: Equatable {
 /// after `agent_reply` passes, `account_step_failed.png` captured immediately after
 /// `account_and_data` fails). Never emits stdout lines or `XCTAttachment`s.
 enum RehearsalFailureScreenshots {
+    enum FailurePair: Equatable {
+        case account
+        case send
+
+        var firstFilename: String {
+            switch self {
+            case .account: return RehearsalFailureScreenshots.previousStepFilename
+            case .send: return RehearsalFailureScreenshots.sendBeforeTapFilename
+            }
+        }
+
+        var secondFilename: String {
+            switch self {
+            case .account: return RehearsalFailureScreenshots.accountStepFailedFilename
+            case .send: return RehearsalFailureScreenshots.sendAfterTapFilename
+            }
+        }
+    }
+
     static let previousStepFilename = "previous_step.png"
     static let accountStepFailedFilename = "account_step_failed.png"
+    static let sendBeforeTapFilename = "send_before_tap.png"
+    static let sendAfterTapFilename = "send_after_tap.png"
+    static let allImageFilenames: [String] = [
+        previousStepFilename,
+        accountStepFailedFilename,
+        sendBeforeTapFilename,
+        sendAfterTapFilename,
+    ]
     static let statusFilename = "screens.status"
     static let strictIssueMarkerLine = "[rehearsal-screenshot-issue] strict=true"
     static let maxImageBytes = 8 * 1024 * 1024
@@ -3658,18 +3881,20 @@ enum RehearsalFailureScreenshots {
     @discardableResult
     static func publish(
         plan: PublishPlan,
-        toDirectory directoryPath: String
+        toDirectory directoryPath: String,
+        pair: FailurePair = .account
     ) -> StatusReceipt? {
         guard !directoryPath.isEmpty else { return nil }
         let fm = FileManager.default
         let dirURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
-        let prevURL = dirURL.appendingPathComponent(previousStepFilename)
-        let failedURL = dirURL.appendingPathComponent(accountStepFailedFilename)
+        let prevURL = dirURL.appendingPathComponent(pair.firstFilename)
+        let failedURL = dirURL.appendingPathComponent(pair.secondFilename)
         let statusURL = dirURL.appendingPathComponent(statusFilename)
 
         func removeAllPNGs() {
-            try? fm.removeItem(at: prevURL)
-            try? fm.removeItem(at: failedURL)
+            for filename in allImageFilenames {
+                try? fm.removeItem(at: dirURL.appendingPathComponent(filename))
+            }
         }
 
         do {
@@ -4637,6 +4862,43 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var sendNotHittableDiag: RehearsalSendNotHittableDiagnostic?
         var sendComposerEmptyBy: RehearsalComposerEmptyBy = .unknown
         var sendBy: RehearsalSendBy = .hittable
+        var sendTapGeometry: RehearsalSendTapGeometry = .allUnknown()
+        var sendBeforeTapShot: RehearsalFailureScreenshots.ShotResult?
+        var sendFailureCaptureDone = false
+        func currentBeforeTapShotStatus() -> RehearsalSendBeforeTapShot {
+            if case .captured = sendBeforeTapShot {
+                return .ok
+            }
+            return .withheld
+        }
+        func captureSendBeforeTapShotIfEnabled() {
+            guard screensDirPath != nil else {
+                sendBeforeTapShot = nil
+                sendTapGeometry = sendTapGeometry.withBeforeTapShot(.withheld)
+                return
+            }
+            sendBeforeTapShot = captureGuardedScreenshot(
+                in: app,
+                onStrictIssue: emitScreenshotStrictIssueMarkerOnce
+            )
+            sendTapGeometry = sendTapGeometry.withBeforeTapShot(currentBeforeTapShotStatus())
+        }
+        func publishSendFailureScreenshotsIfNeeded() {
+            guard !sendFailureCaptureDone else { return }
+            sendFailureCaptureDone = true
+            let stagedBefore = sendBeforeTapShot
+            sendBeforeTapShot = nil
+            guard let screensDirPath, !screensDirPath.isEmpty else { return }
+            let afterShot = captureGuardedScreenshot(
+                in: app,
+                onStrictIssue: emitScreenshotStrictIssueMarkerOnce
+            )
+            let plan = RehearsalFailureScreenshots.makePublishPlan(
+                previous: stagedBefore,
+                accountFailed: afterShot
+            )
+            RehearsalFailureScreenshots.publish(plan: plan, toDirectory: screensDirPath, pair: .send)
+        }
         step(
             .sendMessage,
             sendMessageDiagnostic: { outcome in
@@ -4658,6 +4920,20 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             sendBy: { outcome in
                 guard outcome.0 != .skipped else { return nil }
                 return (outcome.0 == .failed && outcome.1 == .notHittable) ? .hittable : sendBy
+            },
+            sendTapGeometry: { outcome in
+                let effectiveSendBy: RehearsalSendBy = (outcome.0 == .failed && outcome.1 == .notHittable) ? .hittable : sendBy
+                guard outcome.0 == .failed || (outcome.0 == .passed && effectiveSendBy == .coordinate) else {
+                    return nil
+                }
+                return sendTapGeometry
+            },
+            onFinalize: { outcome in
+                if outcome.0 == .failed {
+                    publishSendFailureScreenshotsIfNeeded()
+                } else {
+                    sendBeforeTapShot = nil
+                }
             }
         ) {
             let baseline = activeStepIssueBaseline ?? issueCount
@@ -4666,7 +4942,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 target: XCUIElement?,
                 sendRoot: XCUIElement
             ) -> Outcome {
-                guard issueCount == baseline else { return (.failed, .testIssue) }
+                guard issueCount == baseline else {
+                    publishSendFailureScreenshotsIfNeeded()
+                    return (.failed, .testIssue)
+                }
+                publishSendFailureScreenshotsIfNeeded()
                 sendNotHittableDiag = observeFailedSendNotHittable(
                     stage: stage,
                     entry: openConversationEntry,
@@ -4744,28 +5024,67 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             ), issueCount == baseline else {
                 return failNotHittable(stage: .composerDraft, target: box, sendRoot: sendRoot)
             }
+            // Capture initial `send_before_tap.png` right after typing finishes (refreshed again
+            // right before any coordinate tap once the Send button frame settles).
+            captureSendBeforeTapShotIfEnabled()
             // Deliberately no scrolling, keyboard dismissal, keyboard Return, or retry of Send.
             // On `home_composer`, if `tapSendOnce` fails only because XCUITest reports the unique
-            // visible, enabled, unobstructed Send button as `isHittable == false`, allow ONE
-            // strictly guarded center-coordinate tap (`send_by=coordinate`) and rely on downstream
-            // positive evidence (emptied composer / user bubble + agent reply).
+            // visible, enabled, unobstructed Send button as `isHittable == false`, wait up to 3s
+            // for the Send button frame to settle (300ms consecutive reads), refresh the before-tap
+            // screenshot, then allow ONE strictly guarded center-coordinate tap (`send_by=coordinate`)
+            // and rely on downstream positive evidence (emptied composer / user bubble + agent reply).
             if tapSendOnce(in: sendRoot, within: 10, baseline: baseline) {
-                guard issueCount == baseline else { return (.failed, .testIssue) }
+                guard issueCount == baseline else {
+                    publishSendFailureScreenshotsIfNeeded()
+                    return (.failed, .testIssue)
+                }
                 sendBy = .hittable
             } else {
-                guard issueCount == baseline else { return (.failed, .testIssue) }
-                if entry == .homeComposer,
-                   let fallbackButton = evaluateStrictHomeSendCoordinateFallback(
-                       in: sendRoot,
-                       web: web,
-                       app: app,
-                       baseline: baseline
-                   )
-                {
-                    guard issueCount == baseline else { return (.failed, .testIssue) }
-                    sendBy = .coordinate
-                    fallbackButton.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                    guard issueCount == baseline else { return (.failed, .testIssue) }
+                guard issueCount == baseline else {
+                    publishSendFailureScreenshotsIfNeeded()
+                    return (.failed, .testIssue)
+                }
+                if entry == .homeComposer {
+                    let fallback = evaluateStrictHomeSendCoordinateFallback(
+                        in: sendRoot,
+                        web: web,
+                        app: app,
+                        baseline: baseline
+                    )
+                    sendTapGeometry = RehearsalSendTapGeometry.fromFrames(
+                        buttonMinX: fallback.buttonFrame.map { Double($0.origin.x) },
+                        buttonMinY: fallback.buttonFrame.map { Double($0.origin.y) },
+                        buttonWidth: fallback.buttonFrame.map { Double($0.size.width) },
+                        buttonHeight: fallback.buttonFrame.map { Double($0.size.height) },
+                        windowWidth: fallback.windowFrame.map { Double($0.size.width) },
+                        windowHeight: fallback.windowFrame.map { Double($0.size.height) },
+                        settled: fallback.settled,
+                        beforeTapShot: currentBeforeTapShotStatus()
+                    )
+                    guard issueCount == baseline else {
+                        publishSendFailureScreenshotsIfNeeded()
+                        return (.failed, .testIssue)
+                    }
+                    if let fallbackButton = fallback.button,
+                       sendTapGeometry.sendTapX != .unknown,
+                       sendTapGeometry.sendTapY != .unknown
+                    {
+                        // Refresh `send_before_tap.png` right after the Send button frame settles
+                        // and immediately before dispatching the single coordinate tap.
+                        captureSendBeforeTapShotIfEnabled()
+                        guard issueCount == baseline else {
+                            publishSendFailureScreenshotsIfNeeded()
+                            return (.failed, .testIssue)
+                        }
+                        sendBy = .coordinate
+                        fallbackButton.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                        guard issueCount == baseline else {
+                            publishSendFailureScreenshotsIfNeeded()
+                            return (.failed, .testIssue)
+                        }
+                    } else {
+                        return failNotHittable(stage: .sendTap, target: nil, sendRoot: sendRoot)
+                    }
                 } else {
                     return failNotHittable(stage: .sendTap, target: nil, sendRoot: sendRoot)
                 }
@@ -4845,10 +5164,12 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 )
                 return (.failed, .noBubble)
             }
-            // Normal 30s timeout (failure is now irrevocably chosen): only run the isolated `+30`
-            // boundary probe if we exited within its short 2s start window (`[30, 32]`). If a slow
-            // synchronous decisive AX poll returned well after 30s, emit an all-unknown timeout
-            // snapshot (`30:unknown`) instead of mislabeling an arbitrarily late read as `+30`.
+            // Normal 30s timeout (failure is now irrevocably chosen): capture `send_after_tap.png`
+            // BEFORE running the isolated `+30` boundary probe. Only run the `+30` probe if we
+            // exited within its short 2s start window (`[30, 32]`). If a slow synchronous decisive
+            // AX poll returned well after 30s, emit an all-unknown timeout snapshot (`30:unknown`)
+            // instead of mislabeling an arbitrarily late read as `+30`.
+            publishSendFailureScreenshotsIfNeeded()
             let timeoutElapsed = ProcessInfo.processInfo.systemUptime - sendReturnedAt
             if trace.canStartTimeoutBoundaryProbe(elapsed: timeoutElapsed) {
                 let finalSample = probeSendMessageSnapshot(
@@ -5103,6 +5424,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         sendNotHittableDiagnostic: (Outcome) -> RehearsalSendNotHittableDiagnostic? = { _ in nil },
         sendComposerEmptyBy: (Outcome) -> RehearsalComposerEmptyBy? = { _ in nil },
         sendBy: (Outcome) -> RehearsalSendBy? = { _ in nil },
+        sendTapGeometry: (Outcome) -> RehearsalSendTapGeometry? = { _ in nil },
         accountAndDataDiagnostic: (Outcome) -> RehearsalAccountAndDataDiagnostic? = { _ in nil },
         agentBubble: (Outcome) -> RehearsalAgentBubble? = { _ in nil },
         acceptedIssueCountForPassedWithIssue: () -> Int? = { nil },
@@ -5176,6 +5498,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             sendNotHittableDiagnostic: sendNotHittableDiagnostic(outcome),
             sendComposerEmptyBy: sendComposerEmptyBy(outcome),
             sendBy: sendBy(outcome),
+            sendTapGeometry: sendTapGeometry(outcome),
             accountAndDataDiagnostic: accountAndDataDiagnostic(outcome),
             stepIssue: stepIssue,
             agentBubble: agentBubble(outcome),
@@ -7956,50 +8279,124 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return nil
     }
 
+    private struct HomeSendCoordinateFallbackResult {
+        let button: XCUIElement?
+        let buttonFrame: CGRect?
+        let windowFrame: CGRect?
+        let settled: RehearsalTriState
+    }
+
+    /// Strict, read-only wait (300ms consecutive reads, max `seconds` = 3.0s) for the Send button's
+    /// AX frame to settle to identical 1pt integer coordinates after keyboard layout reflow
+    /// (`KeyboardViewportLayoutController`). Returns the latest valid frame together with
+    /// `.true` (settled), `.false` (changed throughout the window), or `.unknown` (no valid frame
+    /// or aborted by a strict issue).
+    private func waitForStableSendButtonFrame(
+        _ button: XCUIElement,
+        within seconds: TimeInterval = 3.0,
+        baseline: Int
+    ) -> (frame: CGRect?, settled: RehearsalTriState) {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        var previousRect: RehearsalInstancePredicates.GeometryRect?
+        var lastValidFrame: CGRect?
+        while ProcessInfo.processInfo.systemUptime < deadline && issueCount == baseline {
+            let exists = button.exists
+            guard issueCount == baseline else { return (nil, .unknown) }
+            if exists {
+                let frame = button.frame
+                guard issueCount == baseline else { return (nil, .unknown) }
+                if validFrame(frame) {
+                    lastValidFrame = frame
+                    let currentRect = RehearsalInstancePredicates.GeometryRect(
+                        minX: Double(frame.minX),
+                        minY: Double(frame.minY),
+                        width: Double(frame.width),
+                        height: Double(frame.height)
+                    )
+                    if RehearsalInstancePredicates.areFramesEqualRounded(previousRect, currentRect) {
+                        return (frame, .true)
+                    }
+                    previousRect = currentRect
+                } else {
+                    previousRect = nil
+                }
+            } else {
+                previousRect = nil
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 && issueCount == baseline {
+                Thread.sleep(forTimeInterval: min(0.3, remaining))
+            }
+        }
+        guard issueCount == baseline else { return (nil, .unknown) }
+        if let lastValidFrame {
+            return (lastValidFrame, .false)
+        }
+        return (nil, .unknown)
+    }
+
     /// Strict, read-only (zero `XCTExpectFailure`) guard deciding whether `send_message`'s
     /// `home_composer` branch may perform ONE center-coordinate tap on the unique Send button
-    /// after `tapSendOnce` timed out. Returns the button ONLY when every required reading is
-    /// strictly `.known` with zero strict issues and satisfies `allowsSendCoordinateFallback`:
-    /// unique Send button, `exists=true`, `hittable=false`, `enabled=true`, `in_window=true`,
-    /// `covered_by_keyboard=false`, `covered_by_tabbar=false`, `covered_by_cards=false`.
+    /// after `tapSendOnce` timed out. Waits up to 3.0s (300ms consecutive reads) for the Send
+    /// button frame to settle after keyboard appearance before validating `allowsSendCoordinateFallback`.
+    /// Always returns the observed `buttonFrame`, `windowFrame`, and `settled` state for closed
+    /// diagnostics even when the guard rejects the coordinate tap.
     private func evaluateStrictHomeSendCoordinateFallback(
         in sendRoot: XCUIElement,
         web: XCUIElement,
         app: XCUIApplication,
         baseline: Int
-    ) -> XCUIElement? {
-        guard issueCount == baseline else { return nil }
-        let candidates = sendRoot.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
-        guard issueCount == baseline, candidates.count == 1 else { return nil }
-        let button = candidates[0]
-        let isExists = button.exists
-        guard issueCount == baseline, isExists else { return nil }
-        let isHittable = button.isHittable
-        guard issueCount == baseline, !isHittable else { return nil }
-        let isEnabled = button.isEnabled
-        guard issueCount == baseline, isEnabled else { return nil }
-        let buttonFrame = button.frame
-        guard issueCount == baseline, validFrame(buttonFrame) else { return nil }
-
-        let windows = app.windows.allElementsBoundByIndex
-        guard issueCount == baseline else { return nil }
-        var refFrame: CGRect?
-        for win in windows.prefix(9) {
-            let rect = win.frame
+    ) -> HomeSendCoordinateFallbackResult {
+        func readWindowFrame() -> CGRect? {
+            let windows = app.windows.allElementsBoundByIndex
             guard issueCount == baseline else { return nil }
-            if validFrame(rect) {
-                refFrame = rect
-                break
+            for win in windows.prefix(9) {
+                let rect = win.frame
+                guard issueCount == baseline else { return nil }
+                if validFrame(rect) {
+                    return rect
+                }
             }
-        }
-        if refFrame == nil {
             let appRect = app.frame
             guard issueCount == baseline else { return nil }
-            if validFrame(appRect) {
-                refFrame = appRect
-            }
+            return validFrame(appRect) ? appRect : nil
         }
-        guard let ref = refFrame else { return nil }
+
+        guard issueCount == baseline else {
+            return HomeSendCoordinateFallbackResult(button: nil, buttonFrame: nil, windowFrame: nil, settled: .unknown)
+        }
+        let candidates = sendRoot.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
+        guard issueCount == baseline, candidates.count == 1 else {
+            return HomeSendCoordinateFallbackResult(button: nil, buttonFrame: nil, windowFrame: readWindowFrame(), settled: .unknown)
+        }
+        let button = candidates[0]
+        let isExists = button.exists
+        guard issueCount == baseline, isExists else {
+            return HomeSendCoordinateFallbackResult(button: nil, buttonFrame: nil, windowFrame: readWindowFrame(), settled: .unknown)
+        }
+        let settledRead = waitForStableSendButtonFrame(button, within: 3.0, baseline: baseline)
+        guard issueCount == baseline else {
+            return HomeSendCoordinateFallbackResult(button: nil, buttonFrame: nil, windowFrame: nil, settled: .unknown)
+        }
+        let refFrame = readWindowFrame()
+        guard issueCount == baseline else {
+            return HomeSendCoordinateFallbackResult(button: nil, buttonFrame: settledRead.frame, windowFrame: nil, settled: settledRead.settled)
+        }
+        func reject() -> HomeSendCoordinateFallbackResult {
+            HomeSendCoordinateFallbackResult(
+                button: nil,
+                buttonFrame: settledRead.frame,
+                windowFrame: refFrame,
+                settled: settledRead.settled
+            )
+        }
+
+        let isHittable = button.isHittable
+        guard issueCount == baseline, !isHittable else { return reject() }
+        let isEnabled = button.isEnabled
+        guard issueCount == baseline, isEnabled else { return reject() }
+        guard let buttonFrame = settledRead.frame, let ref = refFrame else { return reject() }
+
         let inWindow = RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
             elementMinX: Double(buttonFrame.origin.x),
             elementMinY: Double(buttonFrame.origin.y),
@@ -8010,14 +8407,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             windowWidth: Double(ref.size.width),
             windowHeight: Double(ref.size.height)
         )
-        guard inWindow == .true else { return nil }
+        guard inWindow == .true else { return reject() }
 
         let keyboardUp = app.keyboards.firstMatch.exists
-        guard issueCount == baseline else { return nil }
+        guard issueCount == baseline else { return reject() }
         let coveredByKeyboard: RehearsalTriState
         if keyboardUp {
             let kbFrame = app.keyboards.firstMatch.frame
-            guard issueCount == baseline, validFrame(kbFrame) else { return nil }
+            guard issueCount == baseline, validFrame(kbFrame) else { return reject() }
             coveredByKeyboard = RehearsalSendNotHittableDiagnostic.framesIntersect(
                 ax: Double(buttonFrame.origin.x), ay: Double(buttonFrame.origin.y),
                 aw: Double(buttonFrame.size.width), ah: Double(buttonFrame.size.height),
@@ -8027,7 +8424,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         } else {
             coveredByKeyboard = .false
         }
-        guard coveredByKeyboard == .false else { return nil }
+        guard coveredByKeyboard == .false else { return reject() }
 
         let tabBarCandidates: [XCUIElement] = [
             web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch,
@@ -8040,11 +8437,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var tabBarFrames: [CGRect] = []
         for item in tabBarCandidates {
             let itemExists = item.exists
-            guard issueCount == baseline else { return nil }
+            guard issueCount == baseline else { return reject() }
             if itemExists {
                 anyTabBarExists = true
                 let rect = item.frame
-                guard issueCount == baseline, validFrame(rect) else { return nil }
+                guard issueCount == baseline, validFrame(rect) else { return reject() }
                 tabBarFrames.append(rect)
             }
         }
@@ -8061,9 +8458,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 bw: Double(ref.width), bh: maxY - minY
             )
         } else {
-            return nil
+            return reject()
         }
-        guard coveredByTabbar == .false else { return nil }
+        guard coveredByTabbar == .false else { return reject() }
 
         let cardMarkers: [XCUIElement] = [
             web.staticTexts.matching(RehearsalInstancePredicates.homeSetupTitleLabel).firstMatch,
@@ -8075,11 +8472,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var cardFrames: [CGRect] = []
         for marker in cardMarkers {
             let markerExists = marker.exists
-            guard issueCount == baseline else { return nil }
+            guard issueCount == baseline else { return reject() }
             if markerExists {
                 homeCardsPresent = true
                 let rect = marker.frame
-                guard issueCount == baseline, validFrame(rect) else { return nil }
+                guard issueCount == baseline, validFrame(rect) else { return reject() }
                 cardFrames.append(rect)
             }
         }
@@ -8097,9 +8494,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
             coveredByCards = anyCardHit ? .true : .false
         } else {
-            return nil
+            return reject()
         }
-        guard coveredByCards == .false else { return nil }
+        guard coveredByCards == .false else { return reject() }
 
         let scrollNeeded = RehearsalSendNotHittableDiagnostic.frameScrollNeeded(
             elementMinY: Double(buttonFrame.origin.y),
@@ -8121,8 +8518,13 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             homeCardsPresent: homeCardsPresent ? .true : .false,
             scrollNeeded: scrollNeeded
         )
-        guard issueCount == baseline, diag.allowsSendCoordinateFallback else { return nil }
-        return button
+        guard issueCount == baseline, diag.allowsSendCoordinateFallback else { return reject() }
+        return HomeSendCoordinateFallbackResult(
+            button: button,
+            buttonFrame: buttonFrame,
+            windowFrame: ref,
+            settled: settledRead.settled
+        )
     }
 
     /// Post-failure isolated read-only diagnostic snapshot for `step=send_message result=failed
