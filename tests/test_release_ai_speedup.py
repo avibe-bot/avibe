@@ -209,11 +209,12 @@ def test_predecessor_shell_executes_parallel_phases_waits_for_both_and_fails_clo
         capture_output=True, text=True, timeout=10,
     )
     assert clean.returncode == 0, clean.stderr
-    leaked = subprocess.run(
-        ["env", "-i", f"PATH={os.environ['PATH']}", "GH_TOKEN=planted", "bash", "--noprofile", "--norc", str(script_path), "--check-env"],
-        capture_output=True, text=True, timeout=10,
-    )
-    assert leaked.returncode != 0
+    for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'AVIBE_SQLITE_RELEASES_TOKEN'):
+        leaked = subprocess.run(
+            ['env', '-i', f"PATH={os.environ['PATH']}", f'{name}=planted', 'bash', '--noprofile', '--norc',
+             str(script_path), '--check-env'], capture_output=True, text=True, timeout=10,
+        )
+        assert leaked.returncode != 0 and 'planted' not in leaked.stderr
 
     # 2. Execute the launcher's orchestration in a hermetic workspace where only
     #    root/ext4/GNU-utility boundaries are stubbed.
@@ -266,7 +267,7 @@ def test_predecessor_shell_executes_parallel_phases_waits_for_both_and_fails_clo
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
         "argv = sys.argv[1:]\n"
-        "if argv[:2] == ['-B', '-m'] and argv[2] == 'scripts.sqlite_compact_roundtrip':\n"
+        "if argv[:2] == ['-SB', '-m'] and argv[2] == 'scripts.sqlite_compact_roundtrip':\n"
         f"    with open({str(events_log)!r}, 'a') as f:\n"
         "        f.write(json.dumps({'event': 'roundtrip_check', 'receipt': argv[3], 'exists': pathlib.Path(argv[3]).is_file()}) + '\\n')\n"
         "    sys.exit(0)\n"

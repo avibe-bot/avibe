@@ -7,20 +7,21 @@ umask 077
 # before the proof. Never print a variable's value, even on failure.
 for name in $(compgen -e); do
     case "$name" in
-        GH_TOKEN|GITHUB_TOKEN|ACTIONS_*|OIDC*|*OIDC_TOKEN*)
+        GH_TOKEN|GITHUB_TOKEN|AVIBE_SQLITE_RELEASES_TOKEN|ACTIONS_*|OIDC*|*OIDC_TOKEN*)
             echo 'Credential variable reached the SQLite proof launcher' >&2; exit 1 ;;
     esac
 done
 if [[ ${1:-} == --check-env && $# == 1 ]]; then
     echo 'Planted GitHub, Actions runtime and OIDC variables were absent after launch'
+    echo 'SQLite release metadata handoff supported'
     exit 0
 fi
 # Private mount/PID namespace setup, invoked with an empty environment.
 if [[ ${1:-} == --namespace ]]; then
     shift
-    [[ $EUID == 0 && $# -ge 8 ]]
-    root=$1 volume=$2 source=$3 python=$4 prefix=$5 uv=$6 uid=$7 gid=$8
-    shift 8
+    [[ $EUID == 0 && $# -ge 9 ]]
+    root=$1 volume=$2 source=$3 python=$4 prefix=$5 uv=$6 uid=$7 gid=$8 snapshot=$9
+    shift 9
     umask 022
     mount -t tmpfs -o mode=0755,size=4m,nosuid,nodev tmpfs "$root"
     mkdir -p "$root"/{etc,proc,dev,src,proof}
@@ -40,6 +41,7 @@ if [[ ${1:-} == --namespace ]]; then
     case "$prefix" in /usr|/usr/*) ;; *) rb "$prefix" "$prefix" ;; esac
     case "$uv" in /usr/*|"$prefix"/*) ;; *) rb "$uv" "$uv" ;; esac
     rb "$source" /src
+    if [[ -n $snapshot ]]; then rb "$snapshot" /release-metadata.json; fi
     # Minimal character devices only; never pass host block devices or sockets.
     for dev in null zero random urandom; do
         touch "$root/dev/$dev"
@@ -72,8 +74,9 @@ fi
 : "${AVIBE_DISPOSABLE_SQLITE_RUNNER:?explicit disposable runner approval required}"
 [[ $AVIBE_DISPOSABLE_SQLITE_RUNNER == 1 && $# -ge 2 && $1 == --repo ]]
 source=$(pwd -P)
+metadata=${AVIBE_SQLITE_RELEASE_METADATA:-}
 python=$(command -v python)
-prefix=$($python -IB -c 'import sys; print(sys.base_prefix)')
+prefix=$($python -ISB -c 'import sys; print(sys.base_prefix)')
 uv=$(realpath "$(command -v uv)")
 # Clear both sides of sudo: PAM/sudoers can supply a new environment even
 # when sudo itself was started without the caller's variables.
@@ -140,15 +143,20 @@ make_volume() {
 run_phase() {
     local stage=$1; shift
     local dir=$1; shift
-    local phase_jail=$jail
-    local unshare_extra=()
+    local phase_jail=$jail snapshot=
+    local unshare_extra=() metadata_args=()
+    if [[ -n $metadata && ( $stage == seed || $stage == exercise ) ]]; then
+        snapshot=$metadata/initial.json
+        metadata_args=(--release-metadata /release-metadata.json)
+    fi
     if [[ $stage == compact-fallback ]]; then
         phase_jail=$jail_compact
         unshare_extra=(--net)
     fi
     priv unshare --mount --propagation private --pid "${unshare_extra[@]+"${unshare_extra[@]}"}" --fork --kill-child -- /bin/bash "$source/scripts/run_sqlite_predecessor_contract.sh" \
-        --namespace "$phase_jail" "$dir" "$source" "$python" "$prefix" "$uv" "$uid" "$gid" \
-        "${AVIBE_BUILD_TAG:-}" "${SETUPTOOLS_SCM_PRETEND_VERSION:-}" "${args[@]}" --capacity-phase "$stage" "$@"
+        --namespace "$phase_jail" "$dir" "$source" "$python" "$prefix" "$uv" "$uid" "$gid" "$snapshot" \
+        "${AVIBE_BUILD_TAG:-}" "${SETUPTOOLS_SCM_PRETEND_VERSION:-}" "${args[@]}" --capacity-phase "$stage" \
+        ${metadata_args[@]+"${metadata_args[@]}"} "$@"
 }
 
 # Seed via the released wheel, then transplant before the final baseline.
@@ -157,7 +165,7 @@ run_phase seed "$bootstrap"
 # Copy only the quiescent synthetic fixture/installed wheels. Keeping /proof
 # constant preserves the released config and venv paths; no data is moved once
 # the measured final-volume baseline has been taken.
-size=$($python -IB - "$bootstrap" <<'PY'
+size=$($python -ISB - "$bootstrap" <<'PY'
 import json, math, pathlib, sys
 p = pathlib.Path(sys.argv[1]) / 'work'
 r = json.loads((p / 'bootstrap.json').read_text())
@@ -215,9 +223,15 @@ release_tag=
 for ((i=0; i<${#args[@]}; i++)); do
     if [[ ${args[i]} == --release-tag ]]; then release_tag=${args[i+1]:-}; fi
 done
-"$python" -B -m scripts.sqlite_compact_roundtrip "$compact/compact-result.json" "$(git rev-parse HEAD)" "$release_tag"
+"$python" -SB -m scripts.sqlite_compact_roundtrip "$compact/compact-result.json" "$(git rev-parse HEAD)" "$release_tag"
 if [[ -n ${RUNNER_TEMP:-} ]]; then cp -- "$compact/compact-result.json" "$RUNNER_TEMP/sqlite-compact-result.json"; fi
 if (( activate )); then
+    if [[ -n $metadata ]]; then
+        # The trusted caller will re-fetch and compare metadata before stamping.
+        [[ -f $final/verified.json && ! -L $final/verified.json ]]
+        cp -- "$final/verified.json" "$metadata/verified.json"
+        exit 0
+    fi
     # Only the parent applies the verified predecessor literal. All fixture and
     # proof processes ran with only /proof writable; no checkout write from jail.
     env -i PATH=/usr/bin:/bin "$python" -B - "$final/verified.json" <<'PY'

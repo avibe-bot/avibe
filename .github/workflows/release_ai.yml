@@ -379,6 +379,7 @@ jobs:
             scripts/show_runtime_manifest_asset.py
             scripts/release_asset_download.py
             scripts/release_package_version.py
+            scripts/sqlite_predecessor_contract.py
             scripts/release_workflow_artifacts.py
             scripts/verify_release_distributions.py
             scripts/release_dist_manifest.py
@@ -462,6 +463,7 @@ jobs:
         uses: ./release-automation/.github/actions/sqlite-predecessor-contract
         with:
           release-tag: ${{ needs.release-backstop.outputs.tag }}
+          releases-token: ${{ github.token }}
 
       - name: Verify release dependency constraints
         run: |
