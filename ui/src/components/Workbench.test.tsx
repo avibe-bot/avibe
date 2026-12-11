@@ -508,4 +508,41 @@ describe('the soft keyboard (ui/design: home/home/z-keyboard-phone)', () => {
       vi.resetModules();
     }
   });
+
+  it('keeps the held height when focus moves to a control inside the composer and releases outside', async () => {
+    viewport.desktop = false;
+    Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+    vi.resetModules();
+    try {
+      const { HomeLayout } = await import('./home/HomeLayout');
+      const { container } = render(
+        <HomeLayout>
+          <div data-composer-root="">
+            <textarea aria-label="draft" />
+            <button type="button">Send</button>
+          </div>
+          <button type="button">Outside</button>
+        </HomeLayout>,
+      );
+      const page = container.firstElementChild as HTMLElement;
+      page.getBoundingClientRect = () => ({ height: 700 }) as DOMRect;
+      const draft = screen.getByLabelText('draft');
+      const sendBtn = screen.getByRole('button', { name: 'Send' });
+      const outsideBtn = screen.getByRole('button', { name: 'Outside' });
+
+      fireEvent.focusIn(draft);
+      expect(page.style.minHeight).toBe('700px');
+
+      // Moving focus to an action button inside [data-composer-root] keeps held height.
+      fireEvent.focusOut(draft, { relatedTarget: sendBtn });
+      expect(page.style.minHeight).toBe('700px');
+
+      // Moving focus outside [data-composer-root] releases held height immediately.
+      fireEvent.focusOut(sendBtn, { relatedTarget: outsideBtn });
+      expect(page.style.minHeight).toBe('');
+    } finally {
+      Reflect.deleteProperty(navigator, 'maxTouchPoints');
+      vi.resetModules();
+    }
+  });
 });

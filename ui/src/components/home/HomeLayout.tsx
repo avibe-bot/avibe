@@ -51,6 +51,11 @@ const isEditable = (target: EventTarget | null): boolean =>
   target instanceof HTMLElement
   && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
 
+const isInsideComposer = (page: HTMLElement, target: EventTarget | null): boolean =>
+  target instanceof Element
+  && page.contains(target)
+  && Boolean(target.closest('[data-composer-root]'));
+
 /**
  * The soft keyboard must not re-center the group (ui/design: home/home/z-keyboard-phone). iOS pans
  * the locked shell and never resizes it, but Android's `resizes-content` (index.html) shrinks the
@@ -59,6 +64,9 @@ const isEditable = (target: EventTarget | null): boolean =>
  * keyboard came up: the shell scrolls instead, and the focused composer can move onto the
  * keyboard, the page moving up whole. In the native shell, AppShell separately removes its phone
  * tab bar and the Composer reveals its full action row after UIKit's viewport resize settles.
+ *
+ * Moving focus from the input to a control inside `[data-composer-root]` (e.g. voice finish,
+ * Send, Attach, Agent picker) keeps the held height until focus truly leaves the composer.
  */
 function useKeyboardFreeHeight(pageRef: RefObject<HTMLElement | null>): number | null {
   const [held, setHeld] = useState<number | null>(null);
@@ -70,8 +78,12 @@ function useKeyboardFreeHeight(pageRef: RefObject<HTMLElement | null>): number |
       setHeld((current) => current ?? page.getBoundingClientRect().height);
     };
     const onFocusOut = (event: FocusEvent) => {
-      // Moving between two fields on the page keeps the keyboard up.
-      if (isEditable(event.relatedTarget) && page.contains(event.relatedTarget as Node)) return;
+      // Moving between fields on the page or to a control inside the composer
+      // keeps the held height until focus leaves the input area.
+      if (
+        (isEditable(event.relatedTarget) && page.contains(event.relatedTarget as Node))
+        || isInsideComposer(page, event.relatedTarget)
+      ) return;
       setHeld(null);
     };
     page.addEventListener('focusin', onFocusIn);

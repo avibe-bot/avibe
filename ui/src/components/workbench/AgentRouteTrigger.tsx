@@ -74,6 +74,7 @@ export const AgentRouteTrigger = React.forwardRef<HTMLButtonElement, AgentRouteT
       fastActive,
       fastUnconfirmed,
       className,
+      onMouseDown,
       ...buttonProps
     },
     ref,
@@ -93,6 +94,13 @@ export const AgentRouteTrigger = React.forwardRef<HTMLButtonElement, AgentRouteT
           triggerClassName ?? (compact ? undefined : 'max-w-[62%]'),
           className,
         )}
+        onMouseDown={(event) => {
+          // Inside the composer's compact action row, keep focus on the input
+          // through press -> release so HomeLayout does not reflow before click
+          // opens the picker (the opened menu still moves focus intentionally).
+          if (compact && event.button === 0 && !disabled) event.preventDefault();
+          onMouseDown?.(event);
+        }}
         {...buttonProps}
       >
         {/* The composer's quiet trigger names the route without the backend
