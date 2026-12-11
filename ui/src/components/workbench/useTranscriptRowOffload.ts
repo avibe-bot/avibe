@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { MutableRefObject } from 'react';
+import { flushSync } from 'react-dom';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { chatRowKind, isAgentAuthored } from '../../lib/chatRowKind';
@@ -77,6 +78,21 @@ function hasIncompleteImages(el: HTMLElement): boolean {
   return false;
 }
 
+function hasActiveMediaElement(el: HTMLElement): boolean {
+  for (const tag of ['audio', 'video'] as const) {
+    const nodes = el.getElementsByTagName(tag);
+    for (let i = 0; i < nodes.length; i += 1) {
+      const media = nodes[i];
+      if (!media.paused || (media.currentTime > 0 && !media.ended)) return true;
+    }
+  }
+  return false;
+}
+
+function isPlaceholderRendered(el: HTMLElement): boolean {
+  return Boolean(el.firstElementChild?.hasAttribute('data-offloaded-body'));
+}
+
 function hasSelectionInContainer(container: HTMLElement): boolean {
   if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return false;
   const selection = window.getSelection();
@@ -107,6 +123,8 @@ export interface UseTranscriptRowOffloadOptions {
   messages: readonly WorkbenchMessage[];
   messageById: ReadonlyMap<string, WorkbenchMessage>;
   messageFontSize: number;
+  /** Secondary layout-affecting key (e.g. UI language + instanceKind) whose change invalidates cached heights. */
+  layoutVariantKey?: string;
   scrollRef: MutableRefObject<HTMLDivElement | null>;
   contentRef: MutableRefObject<HTMLDivElement | null>;
   disabled?: boolean;
@@ -136,6 +154,7 @@ export function useTranscriptRowOffload({
   messages,
   messageById,
   messageFontSize,
+  layoutVariantKey = '',
   scrollRef,
   contentRef,
   disabled = false,
@@ -143,24 +162,41 @@ export function useTranscriptRowOffload({
   ineligibleIds,
 }: UseTranscriptRowOffloadOptions): ReadonlyMap<string, number> {
   const [printing, setPrinting] = useState(false);
+
+  const active =
+    !disabled &&
+    !printing &&
+    messages.length > OFFLOAD_MIN_MESSAGES &&
+    typeof IntersectionObserver !== 'undefined';
+
+  // Increment an activation epoch whenever offloading transitions true -> false
+  // (e.g. Jump to latest dropping messages.length <= 60, skeleton toggle, print)
+  // so re-entering active=true can never synchronously reuse stale pre-resize heights.
+  const [activationEpoch, setActivationEpoch] = useState(0);
+  const [prevActive, setPrevActive] = useState(active);
+  if (prevActive !== active) {
+    setPrevActive(active);
+    if (!active) {
+      setActivationEpoch((n) => n + 1);
+    }
+  }
+
+  const scopeKey = `${sessionId}:${messageFontSize}:${layoutVariantKey}:${activationEpoch}`;
+
   const [offloadedState, setOffloadedState] = useState<{
-    sessionId: string;
-    fontSize: number;
+    scopeKey: string;
     heights: ReadonlyMap<string, number>;
   }>(() => ({
-    sessionId,
-    fontSize: messageFontSize,
+    scopeKey,
     heights: EMPTY_HEIGHT_MAP,
   }));
 
   const measuredRef = useRef<{
-    sessionId: string;
-    fontSize: number;
+    scopeKey: string;
     width: number;
     byId: Map<string, MeasuredRowEntry>;
   }>({
-    sessionId,
-    fontSize: messageFontSize,
+    scopeKey,
     width: 0,
     byId: new Map(),
   });
@@ -169,36 +205,27 @@ export function useTranscriptRowOffload({
   const observedElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const currentHeightsRef = useRef<ReadonlyMap<string, number>>(EMPTY_HEIGHT_MAP);
   const deferredRetryTimerRef = useRef<number | null>(null);
+  const postCommitRemeasureRafRef = useRef<number>(0);
   const needsSelectionRetryRef = useRef(false);
   const reconcileRef = useRef<(() => void) | null>(null);
   const ioControllerRef = useRef<{
     observer: IntersectionObserver | null;
     bucket: number;
-    sessionId: string;
-    fontSize: number;
+    scopeKey: string;
   }>({
     observer: null,
     bucket: 0,
-    sessionId,
-    fontSize: messageFontSize,
+    scopeKey,
   });
 
   const pinnedIdsRef = useRef(pinnedIds);
   const ineligibleIdsRef = useRef(ineligibleIds);
   const messageByIdRef = useRef(messageById);
 
-  const active =
-    !disabled &&
-    !printing &&
-    messages.length > OFFLOAD_MIN_MESSAGES &&
-    typeof IntersectionObserver !== 'undefined';
-
-  // Synchronously expose empty map when deactivated or on session/font-size switch
-  // before effects run — no cascading setState inside effects.
+  // Synchronously expose empty map when deactivated or on session/font-size/locale/
+  // activation-epoch change before effects run — no cascading setState inside effects.
   const activeHeights =
-    active &&
-    offloadedState.sessionId === sessionId &&
-    offloadedState.fontSize === messageFontSize
+    active && offloadedState.scopeKey === scopeKey
       ? offloadedState.heights
       : EMPTY_HEIGHT_MAP;
 
@@ -209,13 +236,16 @@ export function useTranscriptRowOffload({
     currentHeightsRef.current = activeHeights;
   }, [pinnedIds, ineligibleIds, messageById, activeHeights]);
 
-  // Disable offloading during browser print so every row prints in full, and
-  // clear any previously offloaded map so afterprint starts fresh via IO.
+  // Disable offloading during browser print and flush synchronously so every row
+  // body is committed to the DOM before `beforeprint` returns and the browser
+  // captures print layout.
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const onBeforePrint = () => {
-      setPrinting(true);
-      setOffloadedState((prev) => (prev.heights.size === 0 ? prev : { ...prev, heights: EMPTY_HEIGHT_MAP }));
+      flushSync(() => {
+        setPrinting(true);
+        setOffloadedState((prev) => (prev.heights.size === 0 ? prev : { ...prev, heights: EMPTY_HEIGHT_MAP }));
+      });
     };
     const onAfterPrint = () => setPrinting(false);
     window.addEventListener('beforeprint', onBeforePrint);
@@ -229,18 +259,22 @@ export function useTranscriptRowOffload({
   const commitHeights = useCallback(
     (next: ReadonlyMap<string, number>) => {
       setOffloadedState((prev) => {
-        if (
-          prev.sessionId === sessionId &&
-          prev.fontSize === messageFontSize &&
-          sameHeightMap(prev.heights, next)
-        ) {
+        if (prev.scopeKey === scopeKey && sameHeightMap(prev.heights, next)) {
           return prev;
         }
-        return { sessionId, fontSize: messageFontSize, heights: next };
+        return { scopeKey, heights: next };
       });
     },
-    [sessionId, messageFontSize],
+    [scopeKey],
   );
+
+  const schedulePostCommitRemeasure = useCallback(() => {
+    if (postCommitRemeasureRafRef.current || typeof requestAnimationFrame !== 'function') return;
+    postCommitRemeasureRafRef.current = requestAnimationFrame(() => {
+      postCommitRemeasureRafRef.current = 0;
+      reconcileRef.current?.();
+    });
+  }, []);
 
   const reconcileOffloadedFromKnownState = useCallback(
     (entryHeights?: ReadonlyMap<string, number>) => {
@@ -262,6 +296,7 @@ export function useTranscriptRowOffload({
         measuredRef.current.width = contentWidth;
         measuredRef.current.byId.clear();
         commitHeights(EMPTY_HEIGHT_MAP);
+        schedulePostCommitRemeasure();
         return;
       }
       if (contentWidth > 0 && measuredRef.current.width === 0) {
@@ -272,6 +307,7 @@ export function useTranscriptRowOffload({
       const selectionActive = hasSelectionInContainer(content);
       const canAddNewOffloads = !motionActive && !selectionActive;
       let deferredAny = false;
+      let needsRemeasureAfterCommit = false;
 
       const pinned = pinnedIdsRef.current;
       const ineligible = ineligibleIdsRef.current;
@@ -286,7 +322,10 @@ export function useTranscriptRowOffload({
         if (!message) continue;
 
         // Near viewport, pinned, or structurally ineligible -> always mounted in full.
+        // Drop any cached measurement so interactive height changes while mounted
+        // (such as toggling CodeBlock "Wrap Lines") are freshly measured next time.
         if (near.has(id) || pinned.has(id) || ineligible.has(id)) {
+          measuredRef.current.byId.delete(id);
           continue;
         }
 
@@ -298,23 +337,32 @@ export function useTranscriptRowOffload({
           continue;
         }
 
+        // Never measure an offloaded placeholder as a real height (e.g. when a
+        // message reference updated while offloaded, or right after width
+        // invalidation before React has committed the restored body). Omit the
+        // row so React mounts the real body first, then re-measure on the next frame.
+        if (isPlaceholderRendered(el)) {
+          measuredRef.current.byId.delete(id);
+          needsRemeasureAfterCommit = true;
+          continue;
+        }
+
         if (!canAddNewOffloads) {
           deferredAny = true;
           continue;
         }
 
-        if (isRowAnimating(el) || hasIncompleteImages(el)) {
+        if (isRowAnimating(el) || hasIncompleteImages(el) || hasActiveMediaElement(el)) {
           deferredAny = true;
           continue;
         }
 
-        // Reuse valid cached measurement for the exact same message object, or read the
-        // free IO bounding rect height (zero forced layout) / fallback to rect measurement.
-        let height = cached && cached.message === message ? cached.height : 0;
-        if (height <= 0) {
-          const ioHeight = entryHeights?.get(id) ?? 0;
-          height = ioHeight > 0 ? ioHeight : el.getBoundingClientRect().height;
-        }
+        // A mounted body is transitioning to offloaded: always take a fresh
+        // measurement (preferring the free IO bounding rect, falling back to
+        // getBoundingClientRect) so any interactive layout change while mounted
+        // (e.g. CodeBlock Wrap Lines toggle) is captured with zero scroll shift.
+        const ioHeight = entryHeights?.get(id) ?? 0;
+        const height = ioHeight > 0 ? ioHeight : el.getBoundingClientRect().height;
         if (Number.isFinite(height) && height > 0) {
           measuredRef.current.byId.set(id, { height, message });
           next.set(id, height);
@@ -334,8 +382,12 @@ export function useTranscriptRowOffload({
       }
 
       commitHeights(next);
+
+      if (needsRemeasureAfterCommit) {
+        schedulePostCommitRemeasure();
+      }
     },
-    [commitHeights, contentRef, scrollRef],
+    [commitHeights, contentRef, schedulePostCommitRemeasure, scrollRef],
   );
 
   useLayoutEffect(() => {
@@ -362,7 +414,6 @@ export function useTranscriptRowOffload({
     if (!active || typeof ResizeObserver === 'undefined') return undefined;
     const content = contentRef.current;
     if (!content) return undefined;
-    let remeasureRaf = 0;
     const ro = new ResizeObserver((entries) => {
       const entry = entries[0];
       const nextWidth = entry ? entry.contentRect.width : content.clientWidth;
@@ -374,11 +425,7 @@ export function useTranscriptRowOffload({
         measuredRef.current.width = nextWidth;
         measuredRef.current.byId.clear();
         commitHeights(EMPTY_HEIGHT_MAP);
-        if (remeasureRaf) cancelAnimationFrame(remeasureRaf);
-        remeasureRaf = requestAnimationFrame(() => {
-          remeasureRaf = 0;
-          reconcileOffloadedFromKnownState();
-        });
+        schedulePostCommitRemeasure();
       } else if (measuredRef.current.width === 0) {
         measuredRef.current.width = nextWidth;
       }
@@ -386,20 +433,15 @@ export function useTranscriptRowOffload({
     ro.observe(content);
     return () => {
       ro.disconnect();
-      if (remeasureRaf) cancelAnimationFrame(remeasureRaf);
     };
-  }, [active, contentRef, commitHeights, reconcileOffloadedFromKnownState]);
+  }, [active, contentRef, commitHeights, schedulePostCommitRemeasure]);
 
   // Create / sync the shared IntersectionObserver and observe all direct `[data-message-id]` rows.
   useEffect(() => {
     const ctrl = ioControllerRef.current;
-    if (
-      measuredRef.current.sessionId !== sessionId ||
-      measuredRef.current.fontSize !== messageFontSize
-    ) {
+    if (measuredRef.current.scopeKey !== scopeKey) {
       measuredRef.current = {
-        sessionId,
-        fontSize: messageFontSize,
+        scopeKey,
         width: 0,
         byId: new Map(),
       };
@@ -427,15 +469,13 @@ export function useTranscriptRowOffload({
     if (
       !ctrl.observer ||
       ctrl.bucket !== overscanPx ||
-      ctrl.sessionId !== sessionId ||
-      ctrl.fontSize !== messageFontSize
+      ctrl.scopeKey !== scopeKey
     ) {
       ctrl.observer?.disconnect();
       observedElsRef.current.clear();
       nearViewportIdsRef.current.clear();
       ctrl.bucket = overscanPx;
-      ctrl.sessionId = sessionId;
-      ctrl.fontSize = messageFontSize;
+      ctrl.scopeKey = scopeKey;
       ctrl.observer = new IntersectionObserver(
         (entries) => {
           const entryHeights = new Map<string, number>();
@@ -445,11 +485,14 @@ export function useTranscriptRowOffload({
             if (!id) continue;
             if (entry.isIntersecting) {
               nearViewportIdsRef.current.add(id);
+              measuredRef.current.byId.delete(id);
             } else {
               nearViewportIdsRef.current.delete(id);
-              const rectHeight = entry.boundingClientRect?.height ?? 0;
-              if (Number.isFinite(rectHeight) && rectHeight > 0) {
-                entryHeights.set(id, rectHeight);
+              if (!isPlaceholderRendered(el)) {
+                const rectHeight = entry.boundingClientRect?.height ?? 0;
+                if (Number.isFinite(rectHeight) && rectHeight > 0) {
+                  entryHeights.set(id, rectHeight);
+                }
               }
             }
           }
@@ -503,10 +546,10 @@ export function useTranscriptRowOffload({
       }
     }
     return undefined;
-  }, [active, contentRef, scrollRef, messages, messageById, sessionId, messageFontSize, reconcileOffloadedFromKnownState]);
+  }, [active, contentRef, scrollRef, messages, messageById, scopeKey, reconcileOffloadedFromKnownState]);
 
-  // Re-evaluate already-off-screen rows when pinnedIds or ineligibleIds change
-  // (e.g., Find closed or highlight faded) via microtask callback.
+  // Re-evaluate already-off-screen rows when messages, pinnedIds, or ineligibleIds
+  // change (e.g. message reference updated while offloaded, Find closed, highlight faded).
   useEffect(() => {
     if (!active || observedElsRef.current.size === 0) return undefined;
     let cancelled = false;
@@ -516,9 +559,9 @@ export function useTranscriptRowOffload({
     return () => {
       cancelled = true;
     };
-  }, [active, pinnedIds, ineligibleIds, reconcileOffloadedFromKnownState]);
+  }, [active, messages, pinnedIds, ineligibleIds, reconcileOffloadedFromKnownState]);
 
-  // Clean up observer and retry timer on unmount or session switch.
+  // Clean up observer, retry timer, and remeasure rAF on unmount or session switch.
   useEffect(() => {
     const ctrl = ioControllerRef.current;
     const observed = observedElsRef.current;
@@ -532,6 +575,10 @@ export function useTranscriptRowOffload({
       if (deferredRetryTimerRef.current !== null) {
         window.clearTimeout(deferredRetryTimerRef.current);
         deferredRetryTimerRef.current = null;
+      }
+      if (postCommitRemeasureRafRef.current) {
+        cancelAnimationFrame(postCommitRemeasureRafRef.current);
+        postCommitRemeasureRafRef.current = 0;
       }
     };
   }, [sessionId]);

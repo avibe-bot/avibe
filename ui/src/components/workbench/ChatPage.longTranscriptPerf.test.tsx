@@ -274,20 +274,62 @@ class MockIntersectionObserver {
   }
 }
 
+class MockResizeObserver {
+  static instances: MockResizeObserver[] = [];
+  readonly callback: ResizeObserverCallback;
+  readonly observed = new Set<Element>();
+
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    MockResizeObserver.instances.push(this);
+  }
+
+  observe(el: Element) {
+    this.observed.add(el);
+  }
+
+  unobserve(el: Element) {
+    this.observed.delete(el);
+  }
+
+  disconnect() {
+    this.observed.clear();
+  }
+
+  triggerWidth(target: Element, width: number) {
+    this.callback(
+      [
+        {
+          target,
+          contentRect: {
+            width,
+            height: 800,
+            top: 0,
+            left: 0,
+            right: width,
+            bottom: 800,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+          } as DOMRectReadOnly,
+          borderBoxSize: [],
+          contentBoxSize: [],
+          devicePixelContentBoxSize: [],
+        } as unknown as ResizeObserverEntry,
+      ],
+      this as unknown as ResizeObserver,
+    );
+  }
+}
+
 describe('Long-chat 300-row DOM offloading & safety invariants', () => {
   const emptyVaultMap = new Map<string, VaultRequest[]>();
 
   beforeEach(() => {
     MockIntersectionObserver.instances = [];
+    MockResizeObserver.instances = [];
     vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
-    vi.stubGlobal(
-      'ResizeObserver',
-      class {
-        observe() {}
-        unobserve() {}
-        disconnect() {}
-      },
-    );
+    vi.stubGlobal('ResizeObserver', MockResizeObserver);
     vi.stubGlobal('CSS', { escape: (value: string) => value });
     Element.prototype.scrollIntoView = vi.fn();
   });
@@ -392,6 +434,17 @@ describe('Long-chat 300-row DOM offloading & safety invariants', () => {
     expect(scroller.querySelector<HTMLElement>('[data-message-id="m10"]')).toBe(row10Before);
     expect(row10After.querySelector('[data-offloaded-body]')).toBeNull();
     expect(row10After.textContent).toContain('User turn 10');
+
+    // If the restored row's rendered height changes while mounted (e.g. toggling
+    // CodeBlock Wrap Lines), scrolling it away again locks the NEW measured height.
+    const updatedHeight = heightForIndex(10) + 140;
+    act(() => {
+      observer.trigger([{ target: row10After, isIntersecting: false, height: updatedHeight }]);
+    });
+    const refreshedPlaceholder10 = row10After.querySelector<HTMLElement>('[data-offloaded-body]');
+    expect(refreshedPlaceholder10).not.toBeNull();
+    expect(refreshedPlaceholder10!.style.height).toBe(`${updatedHeight}px`);
+    expect(refreshedPlaceholder10!.style.minHeight).toBe(`${updatedHeight}px`);
   });
 
   it('synchronously restores offloaded rows on ChatFind match, preserves interactive cards & active selections, and degrades gracefully on print/no-IO', () => {
@@ -488,16 +541,37 @@ describe('Long-chat 300-row DOM offloading & safety invariants', () => {
     expect(row11.querySelector('[data-offloaded-body]')).toBeNull();
     expect(row11.querySelector('mark[data-chat-find-mark="active"]')?.textContent).toBe('marker-11');
 
-    // Browser print (`beforeprint`) restores all offloaded rows in full.
-    act(() => {
+    // Browser print (`beforeprint`) flushes all offloaded rows synchronously
+    // BEFORE `beforeprint` returns so the browser captures full print layout.
+    let offloadedDuringBeforePrint = -1;
+    const checkSyncPrintRestore = () => {
+      offloadedDuringBeforePrint = scroller.querySelectorAll('[data-offloaded-body]').length;
+    };
+    window.addEventListener('beforeprint', checkSyncPrintRestore);
+    try {
       window.dispatchEvent(new Event('beforeprint'));
-    });
+    } finally {
+      window.removeEventListener('beforeprint', checkSyncPrintRestore);
+    }
+    expect(offloadedDuringBeforePrint).toBe(0);
     expect(scroller.querySelectorAll('[data-offloaded-body]').length).toBe(0);
 
     // After print ends (`afterprint`), offloading can re-engage without breaking rows.
     act(() => {
       window.dispatchEvent(new Event('afterprint'));
     });
+
+    // A row containing a playing <audio> element stays mounted when scrolled off-screen.
+    const row13 = scroller.querySelector<HTMLElement>('[data-message-id="m13"]')!;
+    const playingAudio = document.createElement('audio');
+    Object.defineProperty(playingAudio, 'paused', { configurable: true, value: false });
+    row13.appendChild(playingAudio);
+    const observerAfterPrint = MockIntersectionObserver.instances[MockIntersectionObserver.instances.length - 1];
+    act(() => {
+      observerAfterPrint.trigger([{ target: row13, isIntersecting: false, height: 120 }]);
+    });
+    expect(row13.querySelector('[data-offloaded-body]')).toBeNull();
+    playingAudio.remove();
 
     // Active non-collapsed text selection inside the transcript pauses new offloads.
     const row12 = scroller.querySelector<HTMLElement>('[data-message-id="m12"]')!;
@@ -508,11 +582,228 @@ describe('Long-chat 300-row DOM offloading & safety invariants', () => {
       focusNode: row12,
       containsNode: () => true,
     } as unknown as Selection);
-    const observerAfterPrint = MockIntersectionObserver.instances[MockIntersectionObserver.instances.length - 1];
     act(() => {
       observerAfterPrint.trigger([{ target: row12, isIntersecting: false, height: 120 }]);
     });
     expect(row12.querySelector('[data-offloaded-body]')).toBeNull();
+  });
+
+  it('never measures [data-offloaded-body] placeholders on message updates or ResizeObserver width changes (remounts real body first, then remeasures)', async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+    const messages = Array.from({ length: 100 }, (_, i) => makeRichMessage(i));
+    const followingTailRef = { current: true };
+    const baseProps = {
+      session: makeSession('ses-placeholder-guard'),
+      agentDisplayName: 'Vibey',
+      working: false,
+      hasOlder: false,
+      loadingOlder: false,
+      historyGap: false,
+      onLoadOlder: vi.fn(),
+      needsLatestReload: false,
+      onReloadLatest: vi.fn().mockResolvedValue(true),
+      jumpTarget: null,
+      onJumpHandled: vi.fn(),
+      highlightedId: null,
+      messageFontSize: 14,
+      onQuickReply: vi.fn(),
+      provisionRequestsByMessage: emptyVaultMap,
+      onVaultRequestResolved: vi.fn(),
+      onQuoteSelection: vi.fn(),
+      onAskInNewSession: vi.fn(),
+      readOnly: false,
+      followingTailRef,
+    };
+
+    const { container, rerender } = render(
+      <MemoryRouter>
+        <Transcript {...baseProps} messages={messages} />
+      </MemoryRouter>,
+    );
+
+    const scroller = container.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    // Use clientHeight=500 (500*1.5=750 -> MIN_OVERSCAN_PX=800) so jsdom's post-mount
+    // viewport mock matches the initial observer bucket without recreating the IO on rerender.
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 500 });
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 42000 });
+    const content = scroller.querySelector<HTMLElement>('.max-w-\\[1080px\\]')!;
+    Object.defineProperty(content, 'clientWidth', { configurable: true, value: 960 });
+    const observer = MockIntersectionObserver.instances[MockIntersectionObserver.instances.length - 1];
+    const rows = scroller.querySelectorAll<HTMLElement>('[data-message-id]');
+
+    act(() => {
+      observer.trigger(
+        Array.from(rows).map((el, i) => ({
+          target: el,
+          isIntersecting: i >= 75,
+          height: 120,
+        })),
+      );
+    });
+
+    const row10 = scroller.querySelector<HTMLElement>('[data-message-id="m10"]')!;
+    expect(row10.querySelector('[data-offloaded-body]')?.style.height).toBe('120px');
+
+    // Return a distinct height when row10 is a real mounted body vs when it is a placeholder.
+    vi.spyOn(row10, 'getBoundingClientRect').mockImplementation(() => {
+      const h = row10.querySelector('[data-offloaded-body]') ? 120 : 284;
+      return {
+        top: 0,
+        left: 0,
+        right: 800,
+        bottom: h,
+        width: 800,
+        height: h,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+
+    // (a) Message reference update while row 10 is offloaded:
+    // Reconcile must NOT measure the 120px placeholder; it restores the real body
+    // first, and only re-measures the updated real height (284px) on the next rAF.
+    const updatedMessages = messages.map((m, idx) =>
+      idx === 10
+        ? { ...m, text: `${m.text}\n\nExtra expanded lines after edit.` }
+        : m,
+    );
+    rerender(
+      <MemoryRouter>
+        <Transcript {...baseProps} messages={updatedMessages} />
+      </MemoryRouter>,
+    );
+
+    // Wait for the microtask reconcile pass that sees the new message reference.
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Real body MUST be mounted now (placeholder cleared, NOT re-locked at 120px).
+    expect(row10.querySelector('[data-offloaded-body]')).toBeNull();
+    expect(row10.textContent).toContain('Extra expanded lines after edit.');
+
+    // Next rAF measures the real mounted body (284px) and offloads cleanly.
+    act(() => {
+      const pending = rafCallbacks.splice(0);
+      for (const cb of pending) cb(16);
+    });
+    expect(row10.querySelector<HTMLElement>('[data-offloaded-body]')?.style.height).toBe('284px');
+
+    // (b) ResizeObserver width change while rows are offloaded (even if an IO
+    // callback fires before React commits the restored bodies):
+    // Must never lock the old placeholder height (284px); restores real bodies
+    // and then measures the new real height (360px) on the post-commit rAF.
+    const row10RectSpy = vi.spyOn(row10, 'getBoundingClientRect').mockImplementation(() => {
+      const h = row10.querySelector('[data-offloaded-body]') ? 284 : 360;
+      return {
+        top: 0,
+        left: 0,
+        right: 520,
+        bottom: h,
+        width: 520,
+        height: h,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+    Object.defineProperty(content, 'clientWidth', { configurable: true, value: 520 });
+    const ro = MockResizeObserver.instances[MockResizeObserver.instances.length - 1];
+    expect(ro).toBeDefined();
+
+    // Fire ResizeObserver AND an immediate IO callback with stale placeholder rect (284px)
+    // inside the same act batch before commit.
+    act(() => {
+      ro.triggerWidth(content, 520);
+      observer.trigger([{ target: row10, isIntersecting: false, height: 284 }]);
+    });
+
+    // After commit, row 10 MUST be mounted with its real body (never re-locked at 284px).
+    expect(row10.querySelector('[data-offloaded-body]')).toBeNull();
+
+    // Post-commit rAF measures the new 360px wrapped height.
+    act(() => {
+      const pending = rafCallbacks.splice(0);
+      for (const cb of pending) cb(32);
+    });
+    expect(row10.querySelector<HTMLElement>('[data-offloaded-body]')?.style.height).toBe('360px');
+    row10RectSpy.mockRestore();
+  });
+
+  it('resets offloaded heights and measurement cache when offloading deactivates and re-activates (no stale pre-resize blanks)', () => {
+    const messages100 = Array.from({ length: 100 }, (_, i) => makeRichMessage(i));
+    const messages30 = messages100.slice(0, 30);
+    const followingTailRef = { current: true };
+    const baseProps = {
+      session: makeSession('ses-active-toggle'),
+      agentDisplayName: 'Vibey',
+      working: false,
+      hasOlder: false,
+      loadingOlder: false,
+      historyGap: false,
+      onLoadOlder: vi.fn(),
+      needsLatestReload: false,
+      onReloadLatest: vi.fn().mockResolvedValue(true),
+      jumpTarget: null,
+      onJumpHandled: vi.fn(),
+      highlightedId: null,
+      messageFontSize: 14,
+      onQuickReply: vi.fn(),
+      provisionRequestsByMessage: emptyVaultMap,
+      onVaultRequestResolved: vi.fn(),
+      onQuoteSelection: vi.fn(),
+      onAskInNewSession: vi.fn(),
+      readOnly: false,
+      followingTailRef,
+    };
+
+    const { container, rerender } = render(
+      <MemoryRouter>
+        <Transcript {...baseProps} messages={messages100} />
+      </MemoryRouter>,
+    );
+
+    const scroller = container.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    setupMeasuredViewport(scroller);
+    const observer1 = MockIntersectionObserver.instances[MockIntersectionObserver.instances.length - 1];
+    const rows = scroller.querySelectorAll<HTMLElement>('[data-message-id]');
+
+    act(() => {
+      observer1.trigger(
+        Array.from(rows).map((el, i) => ({
+          target: el,
+          isIntersecting: i >= 75,
+          height: 132,
+        })),
+      );
+    });
+    expect(scroller.querySelector('[data-message-id="m10"] [data-offloaded-body]')).not.toBeNull();
+
+    // Transition active: true -> false (e.g. Jump to latest shrinks window to <= 60 rows).
+    rerender(
+      <MemoryRouter>
+        <Transcript {...baseProps} messages={messages30} />
+      </MemoryRouter>,
+    );
+    expect(scroller.querySelectorAll('[data-offloaded-body]').length).toBe(0);
+
+    // Transition active: false -> true again (e.g. older history paged back in).
+    // Before the fresh IntersectionObserver delivers any callback, ZERO rows may be
+    // synchronously blanked with stale heights from the previous activation epoch.
+    rerender(
+      <MemoryRouter>
+        <Transcript {...baseProps} messages={messages100} />
+      </MemoryRouter>,
+    );
+    expect(scroller.querySelectorAll('[data-offloaded-body]').length).toBe(0);
+    expect(scroller.querySelector('[data-message-id="m10"]')?.textContent).toContain('User turn 10');
   });
 });
 
@@ -620,6 +911,302 @@ describe('Session-switch & older-paging parallelization', () => {
 
     // Consumed the prefetched activity promise — still exactly 1 call, never a duplicate.
     expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards an activity prefetch superseded by an SSE turn.end during a slow bootstrap', async () => {
+    const SwitchButton = () => {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate('/chat/session-b')}>
+          switch to b
+        </button>
+      );
+    };
+
+    let eventHandlers: { onTurnEnd?: (data: { session_id: string }) => void } | null = null;
+    mocks.api.connectWorkbenchEvents.mockImplementation((handlers) => {
+      eventHandlers = handlers;
+      return () => {};
+    });
+
+    const bootstrapB = deferred<ReturnType<typeof makeBootstrap>>();
+    const makeBootstrap = (id: string) => ({
+      session: makeSession(id),
+      capabilities: { can_chat: true },
+      agents: [],
+      default_agent_name: null,
+      config: { ui: { show_agent_activity: true } },
+      messages: [makeRichMessage(0, { id: `${id}-m0`, session_id: id })],
+      next_before_id: null,
+      turn_state: idleTurnState,
+      queued: [],
+      draft: { text: '' },
+    });
+
+    const staleGroup: TurnActivityGroupWire = {
+      id: 'grp-stale',
+      open: true,
+      status: 'running',
+      steps: 1,
+      duration_ms: 100,
+      anchor_message_id: 'session-b-m0',
+      anchor_position: 'before',
+      started_at: '2026-12-11T00:00:00Z',
+    };
+    const freshGroup: TurnActivityGroupWire = {
+      id: 'grp-fresh',
+      open: false,
+      status: 'done',
+      steps: 2,
+      duration_ms: 500,
+      anchor_message_id: 'session-b-m0',
+      anchor_position: 'before',
+      started_at: '2026-12-11T00:00:00Z',
+      ended_at: '2026-12-11T00:00:01Z',
+    };
+
+    let bActivityCalls = 0;
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+      id === 'session-a' ? Promise.resolve(makeBootstrap('session-a')) : bootstrapB.promise,
+    );
+    mocks.api.getSessionActivity.mockImplementation((id: string) => {
+      if (id === 'session-a') return Promise.resolve({ groups: [] });
+      bActivityCalls += 1;
+      // Call 1 = early prefetch (stale); later calls = post-turn.end fresh summary.
+      return Promise.resolve({ groups: bActivityCalls === 1 ? [staleGroup] : [freshGroup] });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat/session-a']}>
+        <Routes>
+          <Route
+            path="/chat/:sessionId"
+            element={
+              <>
+                <SwitchButton />
+                <ChatPage />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(mocks.api.getSessionActivity).toHaveBeenCalledWith('session-a'));
+    fireEvent.click(screen.getByRole('button', { name: 'switch to b' }));
+
+    await waitFor(() => expect(bActivityCalls).toBe(1));
+
+    // While bootstrapB is still slow, SSE turn.end settles the turn and refreshes activity.
+    act(() => {
+      eventHandlers?.onTurnEnd?.({ session_id: 'session-b' });
+    });
+    await waitFor(() => expect(bActivityCalls).toBe(2));
+
+    // Now slow bootstrapB lands: it MUST discard the stale prefetch (call 1) rather
+    // than overwriting the newer settled groups with staleGroup.
+    await act(async () => {
+      bootstrapB.resolve(makeBootstrap('session-b'));
+    });
+    await waitFor(() => expect(bActivityCalls).toBeGreaterThanOrEqual(3));
+    expect(screen.queryByText('chat.agentActivity.interrupted')).toBeNull();
+  });
+
+  it('discards an early prefetch returning an open group when bootstrap settles idle, and clears queued prefetch on trailing turn.end', async () => {
+    const SwitchButton = () => {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate('/chat/session-b')}>
+          switch to b
+        </button>
+      );
+    };
+
+    let eventHandlers: { onTurnEnd?: (data: { session_id: string }) => void } | null = null;
+    mocks.api.connectWorkbenchEvents.mockImplementation((handlers) => {
+      eventHandlers = handlers;
+      return () => {};
+    });
+
+    const bootstrapB = deferred<ReturnType<typeof makeBootstrap>>();
+    const makeBootstrap = (id: string) => ({
+      session: makeSession(id),
+      capabilities: { can_chat: true },
+      agents: [],
+      default_agent_name: null,
+      config: { ui: { show_agent_activity: true } },
+      messages: [makeRichMessage(0, { id: `${id}-m0`, session_id: id })],
+      next_before_id: null,
+      turn_state: idleTurnState,
+      queued: [],
+      draft: { text: '' },
+    });
+
+    const openStaleGroup: TurnActivityGroupWire = {
+      id: 'grp-open-stale',
+      open: true,
+      status: 'running',
+      steps: 1,
+      duration_ms: 120,
+      anchor_message_id: 'session-b-m0',
+      anchor_position: 'before',
+      started_at: '2026-12-11T00:00:00Z',
+    };
+    const closedFreshGroup: TurnActivityGroupWire = {
+      id: 'grp-closed-fresh',
+      open: false,
+      status: 'done',
+      steps: 3,
+      duration_ms: 480,
+      anchor_message_id: 'session-b-m0',
+      anchor_position: 'before',
+      started_at: '2026-12-11T00:00:00Z',
+      ended_at: '2026-12-11T00:00:01Z',
+    };
+
+    const activityA = deferred<{ groups: TurnActivityGroupWire[] }>();
+    let bActivityCalls = 0;
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+      id === 'session-a' ? Promise.resolve(makeBootstrap('session-a')) : bootstrapB.promise,
+    );
+    mocks.api.getSessionActivity.mockImplementation((id: string) => {
+      if (id === 'session-a') return activityA.promise;
+      bActivityCalls += 1;
+      // Call 1 = parallel prefetch issued while turn was still finishing (open: true);
+      // Call 2+ = fresh authoritative summary after turn settled (open: false).
+      return Promise.resolve({ groups: bActivityCalls === 1 ? [openStaleGroup] : [closedFreshGroup] });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat/session-a']}>
+        <Routes>
+          <Route
+            path="/chat/:sessionId"
+            element={
+              <>
+                <SwitchButton />
+                <ChatPage />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    // Wait for session-a's initial activity call to be in flight, then switch to session-b
+    // while session-a's refresh is still in flight so session-b's bootstrap queues its prefetch!
+    await waitFor(() => expect(mocks.api.getSessionActivity).toHaveBeenCalledWith('session-a'));
+    fireEvent.click(screen.getByRole('button', { name: 'switch to b' }));
+    await waitFor(() => expect(bActivityCalls).toBe(1));
+
+    // Resolve bootstrapB with foreground='idle' while activityA is still in flight:
+    // scheduleActivityRefresh queues session-b's prefetch in activityRefreshPendingPrefetchRef.
+    await act(async () => {
+      bootstrapB.resolve(makeBootstrap('session-b'));
+    });
+
+    // Now a trailing non-prefetched SSE turn.end arrives BEFORE activityA resolves:
+    // it MUST overwrite/clear the queued prefetch slot with null so the trailing refresh
+    // performs a fresh getSessionActivity('session-b') instead of reusing call 1!
+    act(() => {
+      eventHandlers?.onTurnEnd?.({ session_id: 'session-b' });
+    });
+
+    // Let activityA settle so the trailing refresh runs.
+    await act(async () => {
+      activityA.resolve({ groups: [] });
+    });
+    await waitFor(() => expect(bActivityCalls).toBe(2));
+    expect(screen.queryByText('chat.agentActivity.interrupted')).toBeNull();
+  });
+
+  it('discards a reused parallel prefetch that returned open:true once bootstrap settled idle and refetches fresh activity', async () => {
+    const SwitchButton = () => {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate('/chat/session-b')}>
+          switch to b
+        </button>
+      );
+    };
+
+    const bootstrapB = deferred<ReturnType<typeof makeBootstrap>>();
+    const makeBootstrap = (id: string) => ({
+      session: makeSession(id),
+      capabilities: { can_chat: true },
+      agents: [],
+      default_agent_name: null,
+      config: { ui: { show_agent_activity: true } },
+      messages: [makeRichMessage(0, { id: `${id}-m0`, session_id: id })],
+      next_before_id: null,
+      turn_state: idleTurnState,
+      queued: [],
+      draft: { text: '' },
+    });
+
+    const openStaleGroup: TurnActivityGroupWire = {
+      id: 'grp-open-stale',
+      open: true,
+      status: 'running',
+      steps: 1,
+      duration_ms: 120,
+      anchor_message_id: 'session-b-m0',
+      anchor_position: 'before',
+      started_at: '2026-12-11T00:00:00Z',
+    };
+    const closedFreshGroup: TurnActivityGroupWire = {
+      id: 'grp-closed-fresh',
+      open: false,
+      status: 'done',
+      steps: 3,
+      duration_ms: 480,
+      anchor_message_id: 'session-b-m0',
+      anchor_position: 'before',
+      started_at: '2026-12-11T00:00:00Z',
+      ended_at: '2026-12-11T00:00:01Z',
+    };
+
+    let bActivityCalls = 0;
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+      id === 'session-a' ? Promise.resolve(makeBootstrap('session-a')) : bootstrapB.promise,
+    );
+    mocks.api.getSessionActivity.mockImplementation((id: string) => {
+      if (id === 'session-a') return Promise.resolve({ groups: [] });
+      bActivityCalls += 1;
+      // Call 1 = early parallel prefetch (returned open:true while turn was ending);
+      // Call 2 = fallback fresh fetch triggered because foreground settled to 'idle'.
+      return Promise.resolve({ groups: bActivityCalls === 1 ? [openStaleGroup] : [closedFreshGroup] });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat/session-a']}>
+        <Routes>
+          <Route
+            path="/chat/:sessionId"
+            element={
+              <>
+                <SwitchButton />
+                <ChatPage />
+              </>
+            }
+          />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(mocks.api.getSessionActivity).toHaveBeenCalledWith('session-a'));
+    fireEvent.click(screen.getByRole('button', { name: 'switch to b' }));
+    await waitFor(() => expect(bActivityCalls).toBe(1));
+
+    // Bootstrap settles foreground='idle' with NO SSE turn.end in between.
+    // refreshActivity sees open:true in the early prefetch while foreground==='idle',
+    // discards it, and fetches fresh (call 2) so no orange interrupted chip ever renders.
+    await act(async () => {
+      bootstrapB.resolve(makeBootstrap('session-b'));
+    });
+
+    await waitFor(() => expect(bActivityCalls).toBe(2));
+    expect(screen.queryByText('chat.agentActivity.interrupted')).toBeNull();
   });
 
   it('starts server older-page fetch in parallel with local IndexedDB older read', async () => {

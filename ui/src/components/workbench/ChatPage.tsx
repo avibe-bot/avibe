@@ -290,6 +290,16 @@ const backgroundActivitySignature = (
 // activity version/sequence marker today, so steady idle ticks compare the
 // session id, turn epoch, live generation, recovery invalidation sequence,
 // and background-activity signature.
+type PrefetchedActivitySummary = {
+  sessionId: string;
+  promise: Promise<{ groups: TurnActivityGroupWire[] }>;
+  fetchSeq: number;
+  turnEpoch: number;
+  recoverySeq: number;
+  liveGen: number;
+  backgroundSig: string;
+};
+
 type IdleActivitySummaryMarker = {
   sessionId: string;
   turnEpoch: number;
@@ -969,7 +979,11 @@ export const ChatPage: React.FC = () => {
   // settle fetch schedules exactly one bounded retry (the next settle also rebuilds).
   const activityRefreshInFlightRef = useRef(false);
   const activityRefreshPendingRef = useRef(false);
-  const activityRefreshPendingPrefetchRef = useRef<Promise<{ groups: TurnActivityGroupWire[] }> | null>(null);
+  const activityRefreshPendingPrefetchRef = useRef<PrefetchedActivitySummary | null>(null);
+  // Monotonic sequence incremented whenever any `getSessionActivity` request is
+  // issued, so a prefetch started alongside bootstrap is discarded if a newer
+  // refresh (e.g. SSE turn settle) fired before bootstrap finished.
+  const activitySummaryFetchSeqRef = useRef(0);
   // Cross-cycle dedup state for repeated idle turn-state reconciliation ticks.
   const activityRecoverySeqRef = useRef(0);
   const backgroundActivitySigRef = useRef(backgroundActivitySignature(emptyRuntimeState()));
@@ -982,7 +996,7 @@ export const ChatPage: React.FC = () => {
   const activityRetryTimerRef = useRef<number | null>(null);
   // Latest ``scheduleActivityRefresh`` (assigned below) so its own async resolution
   // can re-enter for the trailing / retry pass without a definition cycle.
-  const scheduleActivityRefreshRef = useRef<(isRetry?: boolean, prefetched?: Promise<{ groups: TurnActivityGroupWire[] }>) => void>(() => {});
+  const scheduleActivityRefreshRef = useRef<(isRetry?: boolean, prefetched?: PrefetchedActivitySummary) => void>(() => {});
   // Advance the live-buffer state machine + mirror it into render state. The ref is
   // updated synchronously so same-tick reads (generation, settled) are current.
   const dispatchLive = useCallback((event: LiveActivityEvent) => {
@@ -1056,13 +1070,24 @@ export const ChatPage: React.FC = () => {
   const refreshActivity = useCallback(
     async (
       issuedGen: number,
-      prefetched?: Promise<{ groups: TurnActivityGroupWire[] }>,
+      prefetched?: PrefetchedActivitySummary,
     ): Promise<boolean> => {
       const sid = sessionIdRef.current;
       if (!sid || !showAgentActivityRef.current) return true;
-      const epochAtRequest = turnEpochRef.current;
-      const recoverySeqAtRequest = activityRecoverySeqRef.current;
-      const backgroundSigAtRequest = backgroundActivitySigRef.current;
+      // Only reuse a bootstrap-parallel prefetch if no newer activity fetch or
+      // lifecycle/recovery invalidation superseded it since issuance.
+      const canUsePrefetch = Boolean(
+        prefetched
+        && prefetched.sessionId === sid
+        && prefetched.fetchSeq === activitySummaryFetchSeqRef.current
+        && prefetched.turnEpoch === turnEpochRef.current
+        && prefetched.recoverySeq === activityRecoverySeqRef.current
+        && prefetched.liveGen === issuedGen
+        && prefetched.backgroundSig === backgroundActivitySigRef.current,
+      );
+      const epochAtRequest = canUsePrefetch ? prefetched!.turnEpoch : turnEpochRef.current;
+      const recoverySeqAtRequest = canUsePrefetch ? prefetched!.recoverySeq : activityRecoverySeqRef.current;
+      const backgroundSigAtRequest = canUsePrefetch ? prefetched!.backgroundSig : backgroundActivitySigRef.current;
       const idleMarkerAtRequest: IdleActivitySummaryMarker | null =
         activityForegroundRef.current === 'idle'
           ? {
@@ -1076,7 +1101,24 @@ export const ChatPage: React.FC = () => {
       inFlightIdleActivitySummaryRef.current = idleMarkerAtRequest;
       let res: { groups: TurnActivityGroupWire[] };
       try {
-        res = await (prefetched ?? api.getSessionActivity(sid));
+        if (canUsePrefetch) {
+          res = await prefetched!.promise;
+          if (sid !== sessionIdRef.current || !showAgentActivityRef.current) return true;
+          // If a turn finished between issuing the parallel prefetch and reading
+          // bootstrap's idle turn_state, the early prefetch can still carry an
+          // `open: true` group. Discard it and refetch fresh so a finished turn
+          // can never flash as an orange interrupted chip.
+          if (
+            activityForegroundRef.current === 'idle'
+            && (res.groups ?? []).some((group) => group.open)
+          ) {
+            activitySummaryFetchSeqRef.current += 1;
+            res = await api.getSessionActivity(sid);
+          }
+        } else {
+          activitySummaryFetchSeqRef.current += 1;
+          res = await api.getSessionActivity(sid);
+        }
       } catch {
         if (inFlightIdleActivitySummaryRef.current === idleMarkerAtRequest) {
           inFlightIdleActivitySummaryRef.current = null;
@@ -1155,11 +1197,13 @@ export const ChatPage: React.FC = () => {
   // interpreted against the latest controller foreground state at commit time. On
   // a transient failure schedule one bounded retry (the next settle also rebuilds).
   const scheduleActivityRefresh = useCallback(
-    (isRetry = false, prefetched?: Promise<{ groups: TurnActivityGroupWire[] }>) => {
+    (isRetry = false, prefetched?: PrefetchedActivitySummary) => {
       if (!showAgentActivityRef.current) return;
       if (activityRefreshInFlightRef.current) {
         activityRefreshPendingRef.current = true;
-        if (prefetched) activityRefreshPendingPrefetchRef.current = prefetched;
+        // Always overwrite the queued prefetch slot: a trailing non-prefetched
+        // refresh (e.g. turn.end / result) must clear any older queued prefetch.
+        activityRefreshPendingPrefetchRef.current = prefetched ?? null;
         return;
       }
       activityRefreshInFlightRef.current = true;
@@ -2351,13 +2395,25 @@ export const ChatPage: React.FC = () => {
       // When Agent Activity is already known to be enabled (e.g., switching
       // between chats), start the durable activity summary read in parallel
       // with bootstrap so session switching never pays a 2-RTT serial waterfall.
-      let prefetchedActivity: Promise<{ groups: TurnActivityGroupWire[] }> | null = null;
+      // Capture freshness markers at issuance so any SSE settle or newer fetch
+      // during a slow bootstrap supersedes and discards this prefetch cleanly.
+      let prefetchedActivity: PrefetchedActivitySummary | null = null;
       if (showAgentActivityRef.current) {
-        prefetchedActivity = api.getSessionActivity(sessionId);
+        const fetchSeq = ++activitySummaryFetchSeqRef.current;
+        const promise = api.getSessionActivity(sessionId);
         // Attach a no-op rejection handler so an early bailout (cancelled route,
         // bootstrap failure, or global toggle turned off elsewhere) never surfaces
         // an unhandled promise rejection.
-        void prefetchedActivity.catch(() => undefined);
+        void promise.catch(() => undefined);
+        prefetchedActivity = {
+          sessionId,
+          promise,
+          fetchSeq,
+          turnEpoch: epochAtRequest,
+          recoverySeq: activityRecoverySeqRef.current,
+          liveGen: liveStateRef.current.gen,
+          backgroundSig: backgroundActivitySigRef.current,
+        };
       }
       const bootstrap = await api.getSessionBootstrap(sessionId);
       // Drop a response if the user switched chats or a newer bootstrap for
@@ -2457,7 +2513,8 @@ export const ChatPage: React.FC = () => {
       // for the fresh page, so clear directly (Codex P2).
       // Hydrate the transcript even if live lifecycle events outran this read,
       // but never reinstall an older Turn's working state or recovery snapshot.
-      if (epochAtRequest === turnEpochRef.current) {
+      const bootstrapAppliedTurnState = epochAtRequest === turnEpochRef.current;
+      if (bootstrapAppliedTurnState) {
         if (bootstrap.turn_state.foreground !== 'unknown') turnKnownRef.current = true;
         activityForegroundRef.current = bootstrap.turn_state.foreground;
         if (bootstrap.turn_state.foreground === 'running') markWorking();
@@ -2483,7 +2540,21 @@ export const ChatPage: React.FC = () => {
       // Reconcile only after restoring the live generation above, so a recovered
       // running turn's history request is tagged with the generation it belongs to.
       if (activityEnabled) {
-        scheduleActivityRefresh(false, prefetchedActivity ?? undefined);
+        // Only reuse the parallel prefetch if no lifecycle, recovery, or activity
+        // fetch superseded it while bootstrap was in flight.
+        const usablePrefetch =
+          prefetchedActivity
+          && bootstrapAppliedTurnState
+          && prefetchedActivity.fetchSeq === activitySummaryFetchSeqRef.current
+          && prefetchedActivity.recoverySeq === activityRecoverySeqRef.current
+          && prefetchedActivity.liveGen === liveStateRef.current.gen
+            ? {
+                ...prefetchedActivity,
+                turnEpoch: turnEpochRef.current,
+                backgroundSig: backgroundActivitySigRef.current,
+              }
+            : undefined;
+        scheduleActivityRefresh(false, usablePrefetch);
       } else {
         setActivityGroups([]);
       }
@@ -6073,7 +6144,7 @@ export const Transcript = memo(function Transcript({
   onUnreadJumpHandled,
   unreadHydrated = false,
 }: TranscriptProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
@@ -6505,6 +6576,7 @@ export const Transcript = memo(function Transcript({
     messages,
     messageById,
     messageFontSize,
+    layoutVariantKey: `${i18n?.language ?? ''}:${instanceKind ?? ''}`,
     scrollRef,
     contentRef,
     disabled: skeleton,
