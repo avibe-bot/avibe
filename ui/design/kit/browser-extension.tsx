@@ -358,6 +358,23 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
   // The frame's sample: CoinSummer needs a newer extension, Max an Avibe update.
   const extOld = proto.extOld ?? [ORG.id];
   const updateAvibe = proto.avibeOld ?? [MAX.id];
+  // Requests from other chats while the browser is in use (handed over or without asking): listed, and
+  // can only be declined until the use ends.
+  const stillWaiting = (lease: TabRequest) => waiting.length > 0 && (
+    <div className="flex flex-col gap-2 border-t border-border pt-3">
+      <SectionLabel>{t(`还在等的请求 · ${waiting.length}`, `Still waiting · ${waiting.length}`)}</SectionLabel>
+      {waiting.map((request) => (
+        <div key={request.id} className="flex flex-col gap-2.5 rounded-xl border border-edge bg-surface p-3">
+          <Requester request={request} ask={false} />
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="outline" className="flex-1" disabled>{t('交出这个标签页', 'Hand over this tab')}</Button>
+            <Button size="sm" variant="ghost" onClick={proto.on('decline', request.id)}>{t('拒绝', 'Decline')}</Button>
+          </div>
+          <p className="text-2xs leading-4 text-muted">{t(`浏览器正交给「${say(t, lease.session)}」。收回后，这个请求没过期就能交出，仍要你点。`, `The browser is with “${say(t, lease.session)}”. Once you take it back, this request can be handed over if it has not expired; it still takes your click.`)}</p>
+        </div>
+      ))}
+    </div>
+  );
   // The connected instances while a hand-over is live: the holder is marked, and disconnecting it says
   // first that the browser is taken back too.
   const inUseInstances = (holder: TabRequest) => (
@@ -513,6 +530,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
           <p className="text-xs leading-5 text-muted">{t('你自己打开的标签页不在里面。Agent 做完会自动交还。', 'Tabs you opened yourself are not included. It is handed back when the Agent is done.')}</p>
           <Button variant="outline" className="w-full" onClick={proto.on('take-back-popup', user.id)}><Undo2 className="size-4" />{t('停止并收回', 'Stop and take back')}</Button>
           <DirectUseRow on compact />
+          {stillWaiting(user)}
           {inUseInstances(user)}
         </Popup>
       );
@@ -634,21 +652,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
           <p className="text-xs leading-5 text-muted">{t('不限时。Agent 做完会交还，你随时可以收回。', 'No time limit. The Agent hands it back when done, and you can take it back any time.')}</p>
           <Button variant="outline" className="w-full" onClick={proto.on('take-back-popup', lease.id)}><Undo2 className="size-4" />{t('收回', 'Take back')}</Button>
           <p className="text-2xs leading-4 text-muted">{t('关掉这些标签页、点 Chrome 调试提示上的「取消」，也会收回。', 'Closing these tabs, or Cancel on Chrome’s debugging bar, also takes it back.')}</p>
-          {state === 'active-waiting' && waiting.length > 0 && (
-            <div className="flex flex-col gap-2 border-t border-border pt-3">
-              <SectionLabel>{t(`还在等的请求 · ${waiting.length}`, `Still waiting · ${waiting.length}`)}</SectionLabel>
-              {waiting.map((request) => (
-                <div key={request.id} className="flex flex-col gap-2.5 rounded-xl border border-edge bg-surface p-3">
-                  <Requester request={request} ask={false} />
-                  <div className="flex items-center gap-2">
-                    <Button size="sm" variant="outline" className="flex-1" disabled>{t('交出这个标签页', 'Hand over this tab')}</Button>
-                    <Button size="sm" variant="ghost" onClick={proto.on('decline', request.id)}>{t('拒绝', 'Decline')}</Button>
-                  </div>
-                  <p className="text-2xs leading-4 text-muted">{t(`浏览器正交给「${say(t, lease.session)}」。收回后，这个请求没过期就能交出，仍要你点。`, `The browser is with “${say(t, lease.session)}”. Once you take it back, this request can be handed over if it has not expired; it still takes your click.`)}</p>
-                </div>
-              ))}
-            </div>
-          )}
+          {state === 'active-waiting' && stillWaiting(lease)}
           {inUseInstances(lease)}
         </Popup>
       );
@@ -815,6 +819,8 @@ export function TabRequestCard({ state, request = REQUEST_MAX, cause, old = 'ext
       ? t('浏览器已断开，请求随即取消，什么也没交出。', 'The browser was disconnected, so the request was cancelled; nothing was handed over.')
       : cause === 'offline'
         ? t('浏览器或实例不在线了，请求随即取消，什么也没交出；不会排队等它回来。', 'The browser or the instance went offline, so the request was cancelled; nothing was handed over and nothing waits for it to return.')
+        : cause === 'direct'
+          ? t('这个会话改为免确认使用浏览器，请求随即取消，不用再交出。', 'This chat now uses the browser without asking, so the request was cancelled; there is nothing to hand over.')
         : cause === 'update'
           ? t('版本需要更新，请求随即取消，什么也没交出。更新后再让 Agent 试一次。', 'A version needs updating, so the request was cancelled; nothing was handed over. Ask the Agent again after the update.')
           : t('请求已取消，什么也没交出。之后在 Chrome 里点这个请求不会生效。', 'The request was cancelled and nothing was handed over. Clicking it in Chrome afterwards has no effect.'),

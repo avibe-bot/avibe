@@ -85,8 +85,8 @@ export type PrototypeDriver = {
 };
 /** Why a waiting request was cancelled when the chat did not cancel it: the instance stopped being able
  *  to use this browser (disconnected or signed out, the browser or instance went offline, a version
- *  needs updating). */
-export type RequestCause = 'disconnected' | 'offline' | 'update';
+ *  needs updating), or its own chat switched to use without asking. */
+export type RequestCause = 'disconnected' | 'offline' | 'update' | 'direct';
 export const PrototypeContext = createContext<PrototypeDriver | null>(null);
 
 export function usePrototype() {
