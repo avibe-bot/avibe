@@ -242,4 +242,15 @@ describe('useIosKeyboardInset on the keyboard as iOS reports it', () => {
     editor().focus();
     expect(surface().style.height).toBe('609px');
   });
+
+  it('ignores a stale offsetTop on focusin when visualViewport height is uncontracted', () => {
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 956 });
+    render(<Surface />);
+
+    // Stale iOS 26 offsetTop left after a previous keyboard close, with a full-height viewport.
+    vv.height = 956;
+    vv.offsetTop = 120;
+    editor().focus();
+    expect(surface().style.height).toBe('');
+  });
 });

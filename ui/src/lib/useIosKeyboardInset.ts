@@ -87,11 +87,11 @@ export function useIosKeyboardInset(containerRef: RefObject<HTMLDivElement | nul
       if (!el || !(event.target instanceof Node) || !el.contains(event.target)) return;
       if (!isTextField(event.target instanceof Element ? event.target : null)) return;
       window.clearTimeout(blurTimer);
-      // Cover the race where visualViewport contracted or panned before focusin
-      // reached the editor (without locking an inline height for hardware keyboards
-      // or a keyboard-less pinch-zoom).
+      // Cover the race where visualViewport contracted before focusin reached
+      // the editor (without locking an inline height for hardware keyboards,
+      // pinch-zoom without a keyboard, or a stale iOS 26 offsetTop > 0).
       const scale = vv.scale || 1;
-      if (vv.height * scale < window.innerHeight - 1 || (vv.offsetTop > 0 && scale <= 1)) {
+      if (vv.height * scale < window.innerHeight - 1) {
         correct({ backstop: false });
         settled();
       }

@@ -155,6 +155,63 @@ describe('useKeepComposerAboveKeyboard', () => {
     expect(main.style.paddingBottom).toBe('');
   });
 
+  it('handles Safari visualViewport pan (offsetTop > 0) and clears inline padding on unmount while focused', () => {
+    const { getByTestId, unmount } = render(<ScrollableComposerHarness />);
+    const main = getByTestId('scroll-container');
+    const composer = getByTestId('composer');
+    const input = getByTestId('input');
+
+    const scrollTo = vi.fn();
+    main.scrollTo = scrollTo;
+    main.getBoundingClientRect = () => mockRect(44, 956);
+    // Visible band is [80, 689]; composer bottom (720) extends past desiredBottom (681).
+    composer.getBoundingClientRect = () => mockRect(626, 720);
+
+    act(() => {
+      input.focus();
+      viewport.offsetTop = 80;
+      viewport.height = 609;
+      viewport.dispatchEvent(new Event('resize'));
+      vi.advanceTimersByTime(160);
+    });
+
+    // Keyboard overlap = 956 - (80 + 609) = 267px -> paddingBottom = 267 + 8 = 275px.
+    expect(main.style.paddingBottom).toBe('275px');
+    // Delta = 720 - (689 - 8) = 39px.
+    expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 39 }));
+
+    // Unmounting while focused must still clear the temporary inline padding.
+    unmount();
+    expect(main.style.paddingBottom).toBe('');
+  });
+
+  it('does not call document scrollIntoView without a scroll container outside the native shell', () => {
+    function BareComposer() {
+      const composerRef = useRef<HTMLDivElement | null>(null);
+      useKeepComposerAboveKeyboard(composerRef);
+      return (
+        <div ref={composerRef} data-testid="composer">
+          <textarea data-testid="input" />
+        </div>
+      );
+    }
+    const { getByTestId } = render(<BareComposer />);
+    const composer = getByTestId('composer');
+    const input = getByTestId('input');
+    const scrollIntoView = vi.fn();
+    composer.scrollIntoView = scrollIntoView;
+    composer.getBoundingClientRect = () => mockRect(520, 640);
+
+    act(() => {
+      input.focus();
+      viewport.height = 500;
+      viewport.dispatchEvent(new Event('resize'));
+      vi.advanceTimersByTime(200);
+    });
+
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
   it('clears a visible fixed mobile tab bar in mobile browser resize mode', () => {
     const { getByTestId } = render(<ScrollableComposerHarness withTabBar />);
     const main = getByTestId('scroll-container');

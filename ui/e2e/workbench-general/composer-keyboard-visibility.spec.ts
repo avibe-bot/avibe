@@ -247,13 +247,13 @@ async function setupSurface(page: Page, surface: Surface) {
   return denied;
 }
 
-async function setSimulatedViewport(page: Page, height: number, mode: ViewportMode) {
+async function setSimulatedViewport(page: Page, height: number, mode: ViewportMode, offsetTop = 0) {
   if (mode === 'native-resize' || mode === 'browser-resize') {
     await page.setViewportSize({ width: IPHONE_FULL.width, height });
   }
-  await page.evaluate((nextHeight) => {
-    (window as unknown as { __setViewport: (h: number, offsetTop?: number) => void }).__setViewport(nextHeight, 0);
-  }, height);
+  await page.evaluate(({ nextHeight, nextOffsetTop }) => {
+    (window as unknown as { __setViewport: (h: number, offsetTop?: number) => void }).__setViewport(nextHeight, nextOffsetTop);
+  }, { nextHeight: height, nextOffsetTop: offsetTop });
   await page.evaluate(() => new Promise<void>((resolve) => {
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
   }));
@@ -291,26 +291,41 @@ async function measureComposer(page: Page) {
   });
 }
 
-const SURFACES: Surface[] = ['member-home', 'owner-home', 'chat'];
+async function expectComposerAboveKeyboard(page: Page, surface: Surface, mode: ViewportMode) {
+  await expect.poll(async () => {
+    const m = await measureComposer(page);
+    if (m.composerTop === null || m.composerBottom === null) return false;
+    if (m.sendBottom === null || m.attachBottom === null || m.micBottom === null) return false;
+    const aboveKeyboard = m.composerTop >= m.visTop - 1
+      && m.composerBottom <= m.visBottom + 1
+      && m.sendBottom <= m.visBottom + 1
+      && m.attachBottom <= m.visBottom + 1
+      && m.micBottom <= m.visBottom + 1;
+    if (!aboveKeyboard) return false;
+    if (mode === 'browser-resize' && surface !== 'chat' && m.tabBarTop !== null) {
+      return m.composerBottom <= m.tabBarTop + 1;
+    }
+    return true;
+  }).toBe(true);
+}
+
+const HOME_SURFACES: Array<'member-home' | 'owner-home'> = ['member-home', 'owner-home'];
 const MODES: ViewportMode[] = ['native-resize', 'safari-visual-viewport', 'browser-resize'];
 
 test.describe('composer action row stays above the soft keyboard', () => {
-  for (const surface of SURFACES) {
+  for (const surface of HOME_SURFACES) {
     for (const mode of MODES) {
       test(`${surface} (${mode}) keeps the whole composer box visible above the keyboard`, async ({ page }) => {
         const denied = await setupSurface(page, surface);
         await page.setViewportSize(IPHONE_FULL);
         await installKeyboardEnv(page, mode);
 
-        const routePath = surface === 'chat' ? '/chat/ses_demo_chat' : '/';
-        await open(page, routePath, { theme: 'light', lang: 'en' });
+        await open(page, '/', { theme: 'light', lang: 'en' });
         await setSimulatedViewport(page, IPHONE_FULL.height, mode);
         await expect(page.locator('[data-composer-root]')).toBeVisible();
 
         // Direct tap into the composer input and type one line.
-        const input = surface === 'chat'
-          ? page.locator('[data-composer-root] [contenteditable="true"]')
-          : page.locator('[data-composer-root] textarea');
+        const input = page.locator('[data-composer-root] textarea');
         await expect(input).toBeVisible();
         await input.click();
         await expect(input).toBeFocused();
@@ -318,24 +333,9 @@ test.describe('composer action row stays above the soft keyboard', () => {
 
         // Shrink the visible viewport by 347pt to simulate the docked soft keyboard.
         await setSimulatedViewport(page, IPHONE_SHRUNK.height, mode);
+        await expectComposerAboveKeyboard(page, surface, mode);
 
-        await expect.poll(async () => {
-          const m = await measureComposer(page);
-          if (m.composerTop === null || m.composerBottom === null) return false;
-          if (m.sendBottom === null || m.attachBottom === null || m.micBottom === null) return false;
-          const aboveKeyboard = m.composerTop >= m.visTop - 1
-            && m.composerBottom <= m.visBottom + 1
-            && m.sendBottom <= m.visBottom + 1
-            && m.attachBottom <= m.visBottom + 1
-            && m.micBottom <= m.visBottom + 1;
-          if (!aboveKeyboard) return false;
-          if (mode === 'browser-resize' && surface !== 'chat' && m.tabBarTop !== null) {
-            return m.composerBottom <= m.tabBarTop + 1;
-          }
-          return true;
-        }).toBe(true);
-
-        if (mode === 'safari-visual-viewport' && surface !== 'chat') {
+        if (mode === 'safari-visual-viewport') {
           await input.evaluate((node) => (node as HTMLElement).blur());
           await setSimulatedViewport(page, IPHONE_FULL.height, mode);
           await expect.poll(() =>
@@ -346,6 +346,77 @@ test.describe('composer action row stays above the soft keyboard', () => {
         expect(denied).toEqual([]);
       });
     }
+  }
+
+  test('member-home (native-resize) keeps the action row visible as multiline typing grows the textarea', async ({ page }) => {
+    const denied = await setupSurface(page, 'member-home');
+    await page.setViewportSize(IPHONE_FULL);
+    await installKeyboardEnv(page, 'native-resize');
+
+    await open(page, '/', { theme: 'light', lang: 'en' });
+    await setSimulatedViewport(page, IPHONE_FULL.height, 'native-resize');
+    const input = page.locator('[data-composer-root] textarea');
+    await expect(input).toBeVisible();
+    await input.click();
+    await page.keyboard.type(SAMPLE_LINE);
+
+    await setSimulatedViewport(page, IPHONE_SHRUNK.height, 'native-resize');
+    await expectComposerAboveKeyboard(page, 'member-home', 'native-resize');
+    const singleLineHeight = await page.locator('[data-composer-root]').evaluate((el) => el.getBoundingClientRect().height);
+
+    // Type additional lines so the textarea auto-grows and triggers ResizeObserver.
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('Line two of the message');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('Line three of the message');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('Line four of the message');
+
+    await expect.poll(() =>
+      page.locator('[data-composer-root]').evaluate((el) => el.getBoundingClientRect().height),
+    ).toBeGreaterThan(singleLineHeight);
+    await expectComposerAboveKeyboard(page, 'member-home', 'native-resize');
+    expect(denied).toEqual([]);
+  });
+
+  test('member-home (safari-visual-viewport) keeps the composer visible when visualViewport is panned (offsetTop > 0)', async ({ page }) => {
+    const denied = await setupSurface(page, 'member-home');
+    await page.setViewportSize(IPHONE_FULL);
+    await installKeyboardEnv(page, 'safari-visual-viewport');
+
+    await open(page, '/', { theme: 'light', lang: 'en' });
+    await setSimulatedViewport(page, IPHONE_FULL.height, 'safari-visual-viewport');
+    const input = page.locator('[data-composer-root] textarea');
+    await expect(input).toBeVisible();
+    await input.click();
+    await page.keyboard.type(SAMPLE_LINE);
+
+    // Simulate Safari panning the visual viewport while the keyboard is up.
+    await setSimulatedViewport(page, 520, 'safari-visual-viewport', 60);
+    await expectComposerAboveKeyboard(page, 'member-home', 'safari-visual-viewport');
+    expect(denied).toEqual([]);
+  });
+
+  // ChatPage already keeps the composer above the keyboard in the normal
+  // focus-then-shrink sequence; keep these three cases as regression guards.
+  for (const mode of MODES) {
+    test(`chat (${mode}) regression guard: composer remains above the keyboard`, async ({ page }) => {
+      const denied = await setupSurface(page, 'chat');
+      await page.setViewportSize(IPHONE_FULL);
+      await installKeyboardEnv(page, mode);
+
+      await open(page, '/chat/ses_demo_chat', { theme: 'light', lang: 'en' });
+      await setSimulatedViewport(page, IPHONE_FULL.height, mode);
+      const editor = page.locator('[data-composer-root] [contenteditable="true"]');
+      await expect(editor).toBeVisible();
+      await editor.click();
+      await expect(editor).toBeFocused();
+      await page.keyboard.type(SAMPLE_LINE);
+
+      await setSimulatedViewport(page, IPHONE_SHRUNK.height, mode);
+      await expectComposerAboveKeyboard(page, 'chat', mode);
+      expect(denied).toEqual([]);
+    });
   }
 
   test('chat (safari-visual-viewport) lifts the composer when focus arrives after visualViewport already shrank', async ({ page }) => {
@@ -363,14 +434,7 @@ test.describe('composer action row stays above the soft keyboard', () => {
     await editor.focus();
     await page.keyboard.type(SAMPLE_LINE);
 
-    await expect.poll(async () => {
-      const m = await measureComposer(page);
-      return m.composerBottom !== null
-        && m.sendBottom !== null
-        && m.composerBottom <= m.visBottom + 1
-        && m.sendBottom <= m.visBottom + 1;
-    }).toBe(true);
-
+    await expectComposerAboveKeyboard(page, 'chat', 'safari-visual-viewport');
     expect(denied).toEqual([]);
   });
 });

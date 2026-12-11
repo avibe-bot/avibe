@@ -13,7 +13,6 @@ const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
 const KEYBOARD_CLOSE_DELTA = 60;
 const VIEWPORT_GEOMETRY_EPSILON = 2;
 const VIEWPORT_SETTLE_MS = 140;
-const REVEAL_WINDOW_MS = 900;
 // Breathing room below the composer's action row above the keyboard (matches
 // HomeLayout's min-h-2 bottom spacer).
 const COMPOSER_BOTTOM_GAP = 8;
@@ -148,10 +147,12 @@ function revealComposerInViewport(
 
   // A composer inside a non-scrolling fixed surface (ChatPage on mobile) is
   // positioned by that surface's own height (fixed bottom-0 / useIosKeyboardInset).
-  // Calling scrollIntoView there would fight iOS or scroll the document behind it.
+  // Without a scrollable ancestor, only fall back to document scrollIntoView in
+  // the native WKWebView shell (preserving pre-existing native behavior without
+  // scrolling wide tablet/landscape document flows that never reset on blur).
   if (!container) {
     releaseScrollPadding(overrideRef);
-    if (insideFixed) return;
+    if (insideFixed || !hasNativeCapability('keyboardResizesViewport')) return;
     const rect = target.getBoundingClientRect();
     if (rect.height <= 0 && rect.width <= 0) return;
     if (
@@ -471,62 +472,4 @@ export function useKeepComposerAboveKeyboard(
   return useCallback(() => {
     triggerRef.current();
   }, []);
-}
-
-/**
- * A Home suggestion focuses the shared composer before UIKit has finished
- * shrinking the WKWebView. Keep listening through that animation and reveal
- * the whole composer after each settled viewport change.
- */
-export function revealComposerAfterNativeKeyboardResize(target: HTMLElement | null): () => void {
-  if (
-    !target
-    || !hasNativeCapability('keyboardResizesViewport')
-    || !window.matchMedia(MOBILE_QUERY).matches
-  ) {
-    return () => undefined;
-  }
-
-  const viewport = window.visualViewport;
-  const paddingOverride: { current: ScrollPaddingOverride | null } = { current: null };
-  let settleTimer = 0;
-  let stopTimer = 0;
-  let firstFrame = 0;
-  let secondFrame = 0;
-  let active = true;
-
-  const reveal = () => {
-    if (!active) return;
-    revealComposerInViewport(target, paddingOverride, { smooth: false });
-  };
-
-  const settle = () => {
-    window.clearTimeout(settleTimer);
-    settleTimer = window.setTimeout(reveal, VIEWPORT_SETTLE_MS);
-  };
-
-  const cleanup = () => {
-    if (!active) return;
-    active = false;
-    window.clearTimeout(settleTimer);
-    window.clearTimeout(stopTimer);
-    window.cancelAnimationFrame(firstFrame);
-    window.cancelAnimationFrame(secondFrame);
-    viewport?.removeEventListener('resize', settle);
-    window.removeEventListener('resize', settle);
-    releaseScrollPadding(paddingOverride);
-  };
-
-  viewport?.addEventListener('resize', settle);
-  window.addEventListener('resize', settle);
-  firstFrame = window.requestAnimationFrame(() => {
-    secondFrame = window.requestAnimationFrame(reveal);
-  });
-  settle();
-  stopTimer = window.setTimeout(() => {
-    reveal();
-    cleanup();
-  }, REVEAL_WINDOW_MS);
-
-  return cleanup;
 }
