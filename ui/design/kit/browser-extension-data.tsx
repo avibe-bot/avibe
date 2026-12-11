@@ -73,6 +73,8 @@ export type PrototypeDriver = {
   /** Instances this browser is connected to, and those whose connection failed (Retry). */
   linked?: string[];
   failed?: string[];
+  /** The last hand-over's span and step count, as its end record shows them. */
+  span?: { from: string; to: string; steps: number };
 };
 export const PrototypeContext = createContext<PrototypeDriver | null>(null);
 
@@ -91,6 +93,7 @@ export function usePrototype() {
     selected: driver?.selected,
     linked: driver?.linked,
     failed: driver?.failed,
+    span: driver?.span ?? { from: '11:02', to: '11:31', steps: 14 },
   };
 }
 
