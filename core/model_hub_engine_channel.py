@@ -46,6 +46,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
+from core.avault_verification import (
+    AvaultVerificationError,
+    AvaultVersionTooOldError,
+    VerifiedAvaultLaunch,
+    build_avault_subprocess_env,
+    prepare_verified_avault_launch,
+)
 from core.model_hub_engine_manifest import (
     ASSET_TAG_RE,
     SHA256_RE,
@@ -520,16 +527,21 @@ def _verifier_version_supported(reported: str) -> bool:
     return core > VERIFIER_MIN_VERSION or (core == VERIFIER_MIN_VERSION and match.group(4) is None)
 
 
+def _default_verify_avault_binary(binary: str) -> VerifiedAvaultLaunch:
+    return prepare_verified_avault_launch(candidate_path=binary)
+
+
 class AvaultVerifier:
     """Check a channel signature with avault's keyless ``verify`` verb.
 
     This is deliberately not Avibe's general avault caller. ``verify`` reads no
     master key, so nothing here selects a store, sends a passphrase line,
     records Keychain authorization state, or installs or upgrades avault. A
-    missing, old, slow, or confused binary is a failed verification.
+    missing, unverified, old, slow, or confused binary is a failed verification.
 
-    Each call starts two short processes (``version``, then ``verify``), both
-    bounded in time and output. It blocks; run it off any event loop.
+    The candidate binary is always verified against Avibe's shipped digest table
+    and staged before any subprocess runs, so unverified bytes are never
+    executed even for a version probe. It blocks; run it off any event loop.
     """
 
     def __init__(
@@ -539,11 +551,20 @@ class AvaultVerifier:
         timeout: float = 10.0,
         popen_kwargs: Mapping[str, Any] | None = None,
         environ: Mapping[str, str] | None = None,
+        verify_binary: Callable[[str], VerifiedAvaultLaunch] | None = None,
     ) -> None:
         self._resolve_binary = resolve_binary
         self._timeout = timeout
         self._popen_kwargs = dict(popen_kwargs or {})
         self._environ = environ
+        self._verify_binary: Callable[[str], VerifiedAvaultLaunch] = (
+            _default_verify_avault_binary if verify_binary is None else verify_binary
+        )
+
+    @property
+    def verifies_binary_before_use(self) -> bool:
+        """Whether this verifier authenticates the avault executable before invoking it."""
+        return callable(self._verify_binary)
 
     def _environment(self) -> dict[str, str]:
         source = os.environ if self._environ is None else self._environ
@@ -551,14 +572,22 @@ class AvaultVerifier:
         # unrelated store setting must not decide whether an index verifies.
         return {name: value for name, value in source.items() if not name.upper().startswith("AVAULT_")}
 
-    def _run(self, binary: str, verb: str, stdin: bytes) -> tuple[int, bytes]:
+    def _run(
+        self,
+        binary: str,
+        verb: str,
+        stdin: bytes,
+        *,
+        env: Mapping[str, str] | None = None,
+        popen_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[int, bytes]:
         return run_bounded(
             [binary, verb],
             stdin=stdin,
             timeout=self._timeout,
             output_limit=_VERIFY_OUTPUT_LIMIT,
-            env=self._environment(),
-            popen_kwargs=self._popen_kwargs,
+            env=self._environment() if env is None else env,
+            popen_kwargs=self._popen_kwargs if popen_kwargs is None else popen_kwargs,
         )
 
     def verify(self, *, public_key: str, digest: str, signature: str) -> None:
@@ -569,13 +598,24 @@ class AvaultVerifier:
         if not binary:
             raise ChannelError("verifier_unavailable", "avault is not installed")
 
-        status, output = self._run(binary, "version", b"")
-        fields = output.decode("utf-8", errors="replace").split()
-        if status != 0 or not fields:
-            raise ChannelError("verifier_unavailable", "avault did not report its version")
-        if not _verifier_version_supported(fields[-1]):
+        try:
+            launch = self._verify_binary(binary)
+        except AvaultVersionTooOldError as exc:
+            minimum = ".".join(str(part) for part in VERIFIER_MIN_VERSION)
+            raise ChannelError("verifier_too_old", f"signature checks need avault {minimum} or later") from exc
+        except (AvaultVerificationError, OSError) as exc:
+            raise ChannelError("verifier_unavailable", f"avault binary could not be verified ({type(exc).__name__})") from exc
+        except Exception as exc:  # noqa: BLE001 - any verification failure is "no verifier"
+            raise ChannelError("verifier_unavailable", f"avault binary could not be verified ({type(exc).__name__})") from exc
+        if not _verifier_version_supported(launch.version):
             minimum = ".".join(str(part) for part in VERIFIER_MIN_VERSION)
             raise ChannelError("verifier_too_old", f"signature checks need avault {minimum} or later")
+        try:
+            run_env = build_avault_subprocess_env(base_env=self._environment(), deliver_run=False)
+        except AvaultVerificationError as exc:
+            raise ChannelError("verifier_unavailable", f"avault launch environment unavailable ({type(exc).__name__})") from exc
+        merged_kwargs = dict(self._popen_kwargs)
+        merged_kwargs["cwd"] = launch.exec_dir
 
         request = json.dumps(
             {"scheme": SIGNATURE_SCHEME, "public_key": public_key, "digest": digest, "signature": signature},
@@ -583,7 +623,7 @@ class AvaultVerifier:
         ).encode("ascii")
         if len(request) > _VERIFY_REQUEST_LIMIT:
             raise ChannelError("verifier_failed", "the verification request is larger than avault accepts")
-        status, output = self._run(binary, "verify", request)
+        status, output = self._run(launch.exec_path, "verify", request, env=run_env, popen_kwargs=merged_kwargs)
         try:
             answer = strict_json(output)
         except (UnicodeDecodeError, ValueError):
