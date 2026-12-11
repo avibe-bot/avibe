@@ -5662,6 +5662,226 @@ def test_agent_deliver_fetch_refuses_a_resident_agent_started_from_another_binar
     assert fail_closed == [True]
 
 
+def test_reap_superseded_avault_agents_at_startup_does_not_deadlock_when_manager_is_none(monkeypatch, tmp_path):
+    """Startup reap with _AVAULT_AGENT_MANAGER=None and a stale socket must not self-deadlock,
+    must reap/retire the stale agent and expire resident grants while keeping standard grants."""
+    import socket as socket_mod
+    import tempfile
+    import threading
+    from sqlalchemy import select
+    import vibe.avault_agent as avault_agent_mod
+
+    run_dir = Path(tempfile.mkdtemp(prefix="avault-startup-", dir="/tmp"))
+    socket_path = run_dir / "avault.sock"
+    current_bin = tmp_path / "avault-current"
+    current_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    current_bin.chmod(0o755)
+    old_bin = tmp_path / "avault-old"
+    old_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    old_bin.chmod(0o755)
+
+    # Create a stale listener and legacy sidecar lacking store_args.
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve():
+        with socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(4)
+            listener.settimeout(0.1)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                conn.close()
+
+    srv = threading.Thread(target=_serve, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+    st_old = old_bin.stat()
+    socket_path.with_name(f"{socket_path.name}.binary.json").write_text(
+        json.dumps({"binary": str(old_bin), "dev": st_old.st_dev, "ino": st_old.st_ino, "size": st_old.st_size, "mtime_ns": st_old.st_mtime_ns}),
+        encoding="utf-8",
+    )
+
+    # Seed one protected resident grant and one standard grant.
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(conn, name="PROT_STARTUP", protection="protected", sealed=_sealed("prot"))
+        vault_service.create_secret(conn, name="STD_STARTUP", protection="standard", sealed=_sealed("std"), policy={"always_ask": True})
+        req_p = vault_service.create_access_request(conn, "PROT_STARTUP", purpose="fetch", requester={"source": "test"}, delivery={"mode": "fetch"})
+        req_s = vault_service.create_access_request(conn, "STD_STARTUP", purpose="fetch", requester={"source": "test"}, delivery={"mode": "fetch"})
+        grant_p = _grant_from_request(conn, req_p, session_id="ses_p")
+        grant_s = _grant_from_request(conn, req_s, session_id="ses_s")
+
+    terminated: list[int] = []
+    monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
+    monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: socket_path)
+    monkeypatch.setattr(api, "_require_avault_path", lambda: str(current_bin))
+    monkeypatch.setattr(api, "_avault_store_args", lambda: [])
+    monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 7777)
+    monkeypatch.setattr(
+        avault_agent_mod,
+        "_terminate_verified_agent_pid",
+        lambda pid, *, socket_path, expected_create_time=None: terminated.append(pid) or True,
+    )
+    monkeypatch.setattr(avault_agent_mod, "_reap_matching_agent_processes", lambda _sock, *, keep_pids: 0)
+
+    done = threading.Event()
+    result_box: list[int] = []
+    err_box: list[BaseException] = []
+
+    def _run():
+        try:
+            result_box.append(api.reap_superseded_avault_agents(reason="service_startup"))
+        except BaseException as exc:  # noqa: BLE001
+            err_box.append(exc)
+        finally:
+            done.set()
+
+    try:
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        assert done.wait(3.0), "reap_superseded_avault_agents deadlocked when _AVAULT_AGENT_MANAGER is None"
+        assert not err_box, f"unexpected error: {err_box}"
+        assert result_box == [1]
+        assert terminated == [7777]
+        assert not socket_path.exists()
+        assert not socket_path.with_name(f"{socket_path.name}.binary.json").exists()
+
+        with api._vault_engine().connect() as conn:
+            row_p = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_p["id"])).mappings().one()
+            row_s = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_s["id"])).mappings().one()
+            assert row_p["status"] == "expired"
+            assert row_s["status"] == "active"
+
+        # Singleton published during startup must be reused by concurrent _avault_agent_manager() callers.
+        assert api._avault_agent_manager() is api._AVAULT_AGENT_MANAGER
+    finally:
+        stop.set()
+        srv.join(2.0)
+
+
+def test_reap_superseded_avault_agents_defers_on_ambiguous_owner_probe_and_avoids_singleton_race(monkeypatch, tmp_path):
+    """Startup reap with a stale sidecar and inconclusive peer-PID attestation fails closed
+    (no socket quarantine, no grant expiry) and publishes the singleton before locking so
+    a concurrent _avault_agent_manager() call shares the exact same manager."""
+    import socket as socket_mod
+    import tempfile
+    import threading
+    from sqlalchemy import select
+    import vibe.avault_agent as avault_agent_mod
+
+    run_dir = Path(tempfile.mkdtemp(prefix="avault-ambig-", dir="/tmp"))
+    socket_path = run_dir / "avault.sock"
+    current_bin = tmp_path / "avault-current"
+    current_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    current_bin.chmod(0o755)
+    old_bin = tmp_path / "avault-old"
+    old_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    old_bin.chmod(0o755)
+
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve():
+        with socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(4)
+            listener.settimeout(0.1)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                conn.close()
+
+    srv = threading.Thread(target=_serve, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+    st_old = old_bin.stat()
+    socket_path.with_name(f"{socket_path.name}.binary.json").write_text(
+        json.dumps({"binary": str(old_bin), "dev": st_old.st_dev, "ino": st_old.st_ino, "size": st_old.st_size, "mtime_ns": st_old.st_mtime_ns}),
+        encoding="utf-8",
+    )
+
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(conn, name="PROT_AMBIG", protection="protected", sealed=_sealed("prot"))
+        req_p = vault_service.create_access_request(conn, "PROT_AMBIG", purpose="fetch", requester={"source": "test"}, delivery={"mode": "fetch"})
+        grant_p = _grant_from_request(conn, req_p, session_id="ses_ambig")
+
+    monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
+    monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: socket_path)
+    monkeypatch.setattr(api, "_require_avault_path", lambda: str(current_bin))
+    monkeypatch.setattr(api, "_avault_store_args", lambda: [])
+    monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
+
+    try:
+        # Case 1: first probe itself is inconclusive.
+        reaped = api.reap_superseded_avault_agents(reason="service_startup")
+        assert reaped == 0
+        assert socket_path.exists()
+        assert socket_path.with_name(f"{socket_path.name}.binary.json").exists()
+        assert api._AVAULT_AGENT_MANAGER is not None
+        assert api._avault_agent_manager() is api._AVAULT_AGENT_MANAGER
+        with api._vault_engine().connect() as conn:
+            row_p = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_p["id"])).mappings().one()
+            assert row_p["status"] == "active"
+
+        # Case 2: first probe returns an attested PID, then the second probe inside reset()
+        # becomes inconclusive (busy listener) -> RESET_DEFERRED propagates and preserves
+        # sidecar, socket, and active grants.
+        probe_results = iter([7777, None])
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: next(probe_results, None))
+        reaped2 = api.reap_superseded_avault_agents(reason="service_startup")
+        assert reaped2 == 0
+        assert socket_path.exists()
+        assert socket_path.with_name(f"{socket_path.name}.binary.json").exists()
+        with api._vault_engine().connect() as conn:
+            row_p = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_p["id"])).mappings().one()
+            assert row_p["status"] == "active"
+
+        # Case 3: symlinked run/ directory aliasing another home is rejected before locking/reaping,
+        # and direct lifecycle_lock() raises AvaultAgentError instead of yielding unlocked.
+        alias_home = Path(tempfile.mkdtemp(prefix="avault-alias-", dir="/tmp"))
+        (alias_home / "run").symlink_to(run_dir)
+        alias_sock = alias_home / "run" / "avault.sock"
+        with pytest.raises(avault_agent_mod.AvaultAgentError, match="symlinked"):
+            with avault_agent_mod.AvaultAgentManager(socket_path=alias_sock).lifecycle_lock():
+                pass
+        monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
+        monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: alias_sock)
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 7777)
+        assert api.reap_superseded_avault_agents(reason="service_startup") == 0
+        assert socket_path.exists()
+        assert socket_path.with_name(f"{socket_path.name}.binary.json").exists()
+
+        # Case 4: failed grant release with inconclusive owner probe still quarantines the trusted
+        # locked socket, removes the stale sidecar, and expires resident grants in SQLite, while
+        # never signaling any unattested PID.
+        signaled: list[int] = []
+        monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
+        monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: socket_path)
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
+        monkeypatch.setattr(
+            avault_agent_mod,
+            "_terminate_verified_agent_pid",
+            lambda pid, **_kw: signaled.append(pid) or True,
+        )
+        api._fail_closed_resident_agent_after_release_failure()
+        assert signaled == []
+        assert not socket_path.exists()
+        assert not socket_path.with_name(f"{socket_path.name}.binary.json").exists()
+        with api._vault_engine().connect() as conn:
+            row_p = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_p["id"])).mappings().one()
+            assert row_p["status"] == "expired"
+    finally:
+        stop.set()
+        srv.join(2.0)
+
+
 @pytest.mark.parametrize(("installed_version", "has_update"), [("0.1.6", True), (None, False)])
 def test_dependencies_status_reports_avault_below_the_pin(monkeypatch, installed_version, has_update):
     status = (

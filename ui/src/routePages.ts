@@ -7,8 +7,8 @@
 // index.html already preloads it: scripts/firstScreenPreload.ts), and once the
 // shell is up every other page is fetched in idle time, so moving between pages
 // later does not wait on the network.
-import { createElement, lazy, type ComponentType } from 'react';
 import { lazyPage } from './lib/lazyPage';
+import { preloadableLazy } from './lib/preloadableLazy';
 import { whenIdle } from './lib/chatPrefetch';
 import { hasDesktopClient } from './desktop/bridge';
 import { isNativeShell } from './lib/native';
@@ -16,42 +16,16 @@ import { isIosDevice, isStandalonePwa } from './lib/platform';
 import { readLastPwaPath } from './lib/pwaRouteMemory';
 import { isDesktopViewport } from './lib/useIsDesktop';
 import { DeferredMentionEditor } from './components/workbench/deferredMentionEditor';
-import { DeferredInboxPreview } from './components/workbench/InboxHoverPopover';
+import { DeferredInboxPreview } from './components/workbench/deferredInboxPreview';
 import { DeferredMarkdown } from './components/ui/deferredMarkdown';
 import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-lazy';
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
+import { LazyAgentRoutePickerMenu } from './components/workbench/lazyAgentRoutePickerMenu';
+import { LazySettingsOverlayDialog } from './components/settings/SettingsOverlayRouteSurface';
+import { LazyMainBotHoldActiveOverlay } from './components/voice/MainBotVoice';
+import { LazyBotHoldActiveLayer } from './components/workbench/bots/BotHold';
+import { VoiceRuntimePrefetch } from './lib/voiceRuntimeLoader';
 import { withCopy } from './i18n/surfaceCopy';
-
-// Standard React.lazy with preload + reset. Keeps a stable element type across
-// suspense resolution (no post-load remount) and avoids `use(promise)` re-checks
-// on shell-level desktop slots during unrelated route transitions.
-function preloadableLazy<P extends object>(load: () => Promise<ComponentType<P>>) {
-  let pending: Promise<{ default: ComponentType<P> }> | null = null;
-  let resolved = false;
-  const loadOnce = () => {
-    pending ??= load().then(
-      (component) => {
-        resolved = true;
-        return { default: component };
-      },
-      (error) => {
-        pending = null;
-        throw error;
-      },
-    );
-    return pending;
-  };
-  let LazyComponent = lazy(loadOnce);
-  const Component = (props: P) => createElement(LazyComponent, props);
-  return Object.assign(Component, {
-    preload: loadOnce,
-    reset: () => {
-      if (resolved) return;
-      pending = null;
-      LazyComponent = lazy(loadOnce);
-    },
-  });
-}
 
 // Desktop-only sidebar shell components and closed-by-default mobile overlays stay off
 // the phone's first-load entry (docs/plans/web-ui-first-load.md). On desktop viewports,
@@ -68,7 +42,22 @@ export const LazyVersionBadge = preloadableLazy(() =>
 export const LazyDesktopAccountRow = preloadableLazy(() =>
   import('./desktop/DesktopAccountRow').then((m) => m.DesktopAccountRow),
 );
-export const LazyMobileDockDrawer = lazyPage(() => import('./components/apps/MobileDockDrawer').then((m) => m.MobileDockDrawer));
+export const LazyAppsLauncher = preloadableLazy(() =>
+  import('./components/AppsLauncher').then((m) => m.AppsLauncher),
+);
+export const LazySystemScheduleForwarder = preloadableLazy(() =>
+  import('./components/workbench/SystemScheduleForwarder').then((m) => m.SystemScheduleForwarder),
+);
+export const LazyVaultHandoffReturn = preloadableLazy(() =>
+  import('./components/VaultHandoffReturn').then((m) => m.VaultHandoffReturn),
+);
+export const LazyAccessBlocked = preloadableLazy(() =>
+  import('./components/AccessBlocked').then((m) => m.AccessBlocked),
+);
+export const LazyMemberHome = preloadableLazy(() =>
+  import('./components/home/MemberHome').then((m) => m.MemberHome),
+);
+export const LazyMobileDockDrawer = preloadableLazy(() => import('./components/apps/MobileDockDrawer').then((m) => m.MobileDockDrawer));
 
 // The chat composer's editor arrives with the page, so the composer never waits on it.
 export const ChatPage = lazyPage(() => Promise.all([
@@ -89,7 +78,12 @@ export const SetupRemoteAccess = lazyPage(() => withCopy('setup', () => import('
 export const StandaloneAppRoute = lazyPage(() => import('./components/apps/StandaloneAppRoute').then((m) => m.StandaloneAppRoute));
 
 // One chunk for all of Settings (settingsRoutePages.ts), with its copy.
-const settings = () => withCopy('settings', () => import('./components/settings/settingsRoutePages'));
+// Preload the Settings overlay dialog in parallel so opening Settings over a
+// retained Workbench surface never waits on a second sequential chunk round-trip.
+const settings = () => {
+  void LazySettingsOverlayDialog.preload().catch(ignore);
+  return withCopy('settings', () => import('./components/settings/settingsRoutePages'));
+};
 
 export const SettingsLayout = lazyPage(() => settings().then((m) => m.SettingsLayout));
 export const SettingsGeneralPage = lazyPage(() => settings().then((m) => m.SettingsGeneralPage));
@@ -153,6 +147,7 @@ export function preloadInitialRoute(): void {
   if (isDesktopViewport()) {
     LazyWorkbenchSidebar.preload().catch(ignore);
     LazySidebarResizer.preload().catch(ignore);
+    LazyAppsLauncher.preload().catch(ignore);
     (hasDesktopClient() ? LazyDesktopAccountRow : LazyVersionBadge).preload().catch(ignore);
   }
 }
@@ -167,6 +162,10 @@ export function preloadInitialRoute(): void {
 const PREFETCH_ORDER = [
   LazyNewProjectDialog,
   ChatPage,
+  LazyAgentRoutePickerMenu,
+  VoiceRuntimePrefetch,
+  LazyMainBotHoldActiveOverlay,
+  LazyBotHoldActiveLayer,
   LazyImageViewerLightbox,
   DeferredInboxPreview,
   DeferredMarkdown,
@@ -176,6 +175,7 @@ const PREFETCH_ORDER = [
   SkillsPage,
   HarnessPage,
   VaultsPage,
+  LazySettingsOverlayDialog,
   SettingsLayout,
   StandaloneAppRoute,
   LazyMobileDockDrawer,

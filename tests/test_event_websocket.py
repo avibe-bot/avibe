@@ -308,8 +308,35 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
     stage_names = ("scope", "connect_received", "before_done", "stream_returned", "factory_returned",
                    "fence_returned", "accept_called", "accept_sent")
 
+    fed = {}
+    listener_reader = None
+    relay_queued = 0
+
     def mark(stage):
         stages.setdefault(stage, time.monotonic())
+
+    feed_data = asyncio.StreamReader.feed_data
+
+    def observed_feed(reader, data):
+        feed_data(reader, data)
+        fed[reader] = fed.get(reader, 0) + len(data)
+
+    open_connection = asyncio.open_connection
+
+    async def observed_connection(host, port, **kwargs):
+        nonlocal listener_reader
+        reader, writer = await open_connection(host, port, **kwargs)
+        if (host, port) == harness.ingress.address:
+            listener_reader = reader
+            write = writer.write
+
+            def observed_write(data):
+                nonlocal relay_queued
+                write(data)
+                relay_queued += len(data)  # queued on the inner connection, not acknowledged
+
+            monkeypatch.setattr(writer, "write", observed_write)
+        return reader, writer
 
     async def observed_app(scope, receive, send):
         if not tracing or scope["type"] != "websocket":
@@ -424,6 +451,9 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
                         f" {name}=" + (f"+{stages[name] - started:.3f}s" if name in stages else "not_seen")
                         for name in stage_names if tracing
                     )
+                    if tracing:
+                        server += (f" outer_fed={fed.get(stream._reader, 0) if stream else 0}B"
+                                   f" relay_queued={relay_queued}B listener_fed={fed.get(listener_reader, 0)}B")
                     print(
                         f"direct-ws handshake attempt={'authenticated' if cookie_value else 'anonymous'} "
                         f"connect={status} transport_rx={rx} transport_tx={tx} admission={admission} "
@@ -439,6 +469,8 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
             await subscribe("")
         assert error.value.response.status_code == 403
         tracing = True
+        monkeypatch.setattr(asyncio.StreamReader, "feed_data", observed_feed)
+        monkeypatch.setattr(asyncio, "open_connection", observed_connection)
         monkeypatch.setattr(ui_server.app, "dispatch_native_request", observed_dispatch)
         monkeypatch.setattr(InstanceStreamFence, "check", observed_check)
         frame = await subscribe(cookie)

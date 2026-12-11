@@ -10904,38 +10904,69 @@ def _managed_avault_release_satisfies_ready_minimum() -> bool:
     return _version_at_least(AVAULT_VERSION, _avault_ready_min_version())
 
 
-def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
-    from vibe.avault_agent import AvaultAgentManager, _socket_is_connectable, default_agent_socket_path
+def _get_or_publish_avault_agent_lock_manager(
+    *, lock_manager: Any | None = None
+) -> tuple[Any, Any | None]:
+    """Return ``(owner_manager, existing_non_manager_double)`` with a single real manager per process.
+
+    When ``_AVAULT_AGENT_MANAGER`` is None, publishes the real ``AvaultAgentManager`` singleton
+    under ``_AVAULT_AGENT_MANAGER_LOCK`` before any ``lifecycle_lock`` is acquired so a concurrent
+    Vault call cannot instantiate a second manager for the same socket and self-deadlock on flock.
+    """
+    global _AVAULT_AGENT_MANAGER
+    from vibe.avault_agent import AvaultAgentManager, default_agent_socket_path
 
     with _AVAULT_AGENT_MANAGER_LOCK:
         existing_manager = _AVAULT_AGENT_MANAGER
-    socket_path = existing_manager.socket_path if existing_manager is not None else default_agent_socket_path()
-    # Always own the interprocess lock through a single AvaultAgentManager instance
-    # so nested serves_current_binary() calls reuse its re-entrant lock instead of
-    # blocking on a second exclusive flock (and plain test doubles without a real
-    # lifecycle lock cannot break the context manager protocol).
-    lock_manager = (
-        existing_manager
-        if isinstance(existing_manager, AvaultAgentManager)
-        else AvaultAgentManager(
+        if isinstance(lock_manager, AvaultAgentManager):
+            if existing_manager is None:
+                _AVAULT_AGENT_MANAGER = lock_manager
+            non_manager = (
+                existing_manager
+                if existing_manager is not None and not isinstance(existing_manager, AvaultAgentManager)
+                else None
+            )
+            return lock_manager, non_manager
+        if isinstance(existing_manager, AvaultAgentManager):
+            return existing_manager, None
+        socket_path = (
+            existing_manager.socket_path
+            if existing_manager is not None
+            else default_agent_socket_path()
+        )
+        created = AvaultAgentManager(
             socket_path=socket_path,
             binary_resolver=_require_avault_path,
             store_args=_avault_store_args,
             command_env=_command_env_for,
         )
-    )
+        if existing_manager is None:
+            _AVAULT_AGENT_MANAGER = created
+            return created, None
+        # Preserve a non-AvaultAgentManager test double without overwriting it.
+        return created, existing_manager
+
+
+def _reset_avault_agent_after_binary_change(*, reason: str, lock_manager: Any | None = None) -> int:
+    from vibe.avault_agent import RESET_DEFERRED, _socket_is_connectable, _socket_path_has_untrusted_symlink
+
+    owner_manager, test_double_manager = _get_or_publish_avault_agent_lock_manager(lock_manager=lock_manager)
+    socket_path = owner_manager.socket_path
+    if _socket_path_has_untrusted_symlink(socket_path):
+        return 0
+    reaped = 0
     try:
-        with lock_manager.lifecycle_lock(create_parent=False):
+        with owner_manager.lifecycle_lock(create_parent=False):
             # If another process or concurrent pubkey call already rotated the resident
             # agent onto the newly installed binary, do not wipe that fresh generation.
-            if lock_manager.serves_current_binary():
-                live_fp = lock_manager._socket_fingerprint()
-                if live_fp is not None and _manager_serves_current_binary(lock_manager, fingerprint=live_fp):
-                    return
+            if owner_manager.serves_current_binary():
+                live_fp = owner_manager._socket_fingerprint()
+                if live_fp is not None and _manager_serves_current_binary(owner_manager, fingerprint=live_fp):
+                    return 0
                 # An inconclusive probe (busy/timeout) against a live listener whose sidecar
                 # already matches the new binary is not evidence of a stale agent; defer cleanup.
                 if live_fp is None and _socket_is_connectable(socket_path):
-                    return
+                    return 0
 
             identity_path = socket_path.with_name(f"{socket_path.name}.binary.json")
             had_agent = False
@@ -10945,15 +10976,30 @@ def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
                     had_agent = True
                 except FileNotFoundError:
                     continue
-            if existing_manager is not None and existing_manager is not lock_manager:
-                try:
-                    existing_manager.reset()
-                except Exception:  # noqa: BLE001
-                    logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
             try:
-                lock_manager.reset()
+                reset_reaped = owner_manager.reset()
+                if reset_reaped is RESET_DEFERRED:
+                    if test_double_manager is not None:
+                        try:
+                            test_double_manager.reset()
+                        except Exception:  # noqa: BLE001
+                            logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
+                        try:
+                            _quarantine_resident_agent_socket(socket_path)
+                        except Exception:  # noqa: BLE001
+                            logger.warning("%s: failed to quarantine resident avault agent socket after binary change", reason, exc_info=True)
+                    # No flock held, inconclusive owner probe, or untrusted symlink: abort
+                    # before removing real sidecar/socket files or expiring resident grants.
+                    return 0
+                if isinstance(reset_reaped, int):
+                    reaped += reset_reaped
             except Exception:  # noqa: BLE001
                 logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
+            if test_double_manager is not None:
+                try:
+                    test_double_manager.reset()
+                except Exception:  # noqa: BLE001
+                    logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
             try:
                 _quarantine_resident_agent_socket(socket_path)
             except Exception:  # noqa: BLE001
@@ -10974,6 +11020,57 @@ def _reset_avault_agent_after_binary_change(*, reason: str) -> None:
                     logger.warning("%s: failed to expire resident grants after binary change", reason, exc_info=True)
     except Exception:  # noqa: BLE001
         logger.warning("%s: failed to lock resident avault agent during binary change", reason, exc_info=True)
+    return reaped
+
+
+def reap_superseded_avault_agents(*, reason: str = "service_startup") -> int:
+    """Reap orphaned or older-generation resident ``avault agent`` processes for this home.
+
+    If the live agent currently serving ``avault.sock`` belongs to an older binary or
+    store-argument configuration, retire it cleanly (terminating the inherited process,
+    quarantining the socket, and expiring stale resident-agent grants under the same
+    single cross-process lifecycle lock). Otherwise preserve the healthy current listener
+    and reap only unlinked older-generation orphans for the same socket path.
+    """
+    if os.name == "nt":
+        return 0
+    from vibe.avault_agent import _probe_socket_owner_pid, _socket_path_has_untrusted_symlink
+
+    owner_manager, _ = _get_or_publish_avault_agent_lock_manager()
+    socket_path = owner_manager.socket_path
+    # Without an existing, non-symlink run directory, lifecycle_lock(create_parent=False)
+    # cannot hold a trusted cross-process flock; skip the startup sweep cleanly.
+    if _socket_path_has_untrusted_symlink(socket_path) or not socket_path.parent.is_dir():
+        return 0
+    try:
+        with owner_manager.lifecycle_lock(create_parent=False):
+            has_socket_or_sidecar = False
+            for candidate in (socket_path, owner_manager.binary_identity_path):
+                try:
+                    candidate.lstat()
+                    has_socket_or_sidecar = True
+                except FileNotFoundError:
+                    continue
+            if has_socket_or_sidecar:
+                try:
+                    current_matches = owner_manager.serves_current_binary()
+                except Exception:  # noqa: BLE001
+                    current_matches = False
+                if current_matches:
+                    live_fp = owner_manager._socket_fingerprint()
+                    if live_fp is not None and not _manager_serves_current_binary(owner_manager, fingerprint=live_fp):
+                        current_matches = False
+                if not current_matches:
+                    # If the socket is live/ambiguous and its peer PID cannot be attested,
+                    # fail closed instead of quarantining or expiring grants on an inconclusive probe.
+                    live_pid, connected_or_ambiguous = _probe_socket_owner_pid(socket_path)
+                    if connected_or_ambiguous and live_pid is None:
+                        return 0
+                    return _reset_avault_agent_after_binary_change(reason=reason, lock_manager=owner_manager)
+            return owner_manager.reap_superseded_agents(keep_live_owner=True)
+    except Exception:  # noqa: BLE001
+        logger.warning("%s: failed to reap superseded resident avault agents", reason, exc_info=True)
+        return 0
 
 
 def _askill_platform() -> str | None:
@@ -12389,14 +12486,26 @@ _UNCONDITIONAL_RESET = object()
 
 def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any = _UNCONDITIONAL_RESET) -> None:
     from storage import vault_service
+    from vibe.avault_agent import RESET_DEFERRED, AvaultAgentManager, fcntl as _fcntl
 
     manager = _avault_agent_manager()
     with _avault_agent_lock(manager, create_parent=False):
         if expected_identity is not _UNCONDITIONAL_RESET and hasattr(manager, "recorded_identity"):
             if manager.recorded_identity() != expected_identity:
                 return
-        manager.reset()
-        _quarantine_resident_agent_socket(manager.socket_path)
+        reset_result = manager.reset()
+        # Revocation fail-closed path: never signal an unattested PID (reset() already skipped
+        # signaling when returning RESET_DEFERRED), but still quarantine a trusted locked socket
+        # and expire resident grants in SQLite so a revoked grant can never keep authorizing.
+        flock_held = (
+            not isinstance(manager, AvaultAgentManager)
+            or _fcntl is None
+            or manager._file_lock_fd is not None
+        )
+        if reset_result is RESET_DEFERRED and flock_held and isinstance(manager, AvaultAgentManager):
+            manager.binary_identity_path.unlink(missing_ok=True)
+        if flock_held:
+            _quarantine_resident_agent_socket(manager.socket_path)
         engine = _vault_engine()
         with engine.begin() as conn:
             vault_service.expire_active_grants(

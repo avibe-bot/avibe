@@ -408,7 +408,14 @@ def test_release_workflows_gate_predecessor_contract_before_python_packaging():
             assert not job.get("continue-on-error")
             assert gate["with"]["release-tag"] == expected_tags[(path.name, job_name)]
             checkout, = [step for step in steps if step.get("with", {}).get("path") == "release-automation"]
-            assert f"{action_path}/action.yml" in checkout["with"]["sparse-checkout"].splitlines()
+            sparse = set(checkout["with"]["sparse-checkout"].splitlines())
+            assert f"{action_path}/action.yml" in sparse
+            if path.name == 'release_ai.yml':
+                assert gate["with"]["releases-token"] == "${{ github.token }}"
+                assert job["permissions"]["contents"] == "read"
+                assert "scripts/sqlite_predecessor_contract.py" in sparse
+            else:
+                assert 'releases-token' not in gate['with'], 'The classic uploader job has contents: write'
             assert all(s["with"]["persist-credentials"] is False for s in steps
                        if s.get("uses", "").startswith("actions/checkout@"))
             dependencies = _step(job, "Install build and test dependencies")
@@ -427,8 +434,8 @@ def test_release_workflows_gate_predecessor_contract_before_python_packaging():
 
 
 @pytest.mark.parametrize('activate,observe', [('true', 'false'), ('false', 'false'), ('false', 'true')])
-@pytest.mark.parametrize("status", [0, 42])
-def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status, activate, observe):
+@pytest.mark.parametrize('outcome, status', [('pass', 0), ('proof-fail', 42), ('metadata-changed', 1), ('legacy', 0), ('no-token', 0)])
+def test_shared_predecessor_action_propagates_contract_failure(tmp_path, outcome, status, activate, observe):
     action = yaml.safe_load(
         (ROOT / ".github/actions/sqlite-predecessor-contract/action.yml").read_text(encoding="utf-8")
     )
@@ -439,22 +446,56 @@ def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status,
     assert step["shell"] == "bash" and not step.get("continue-on-error")
     assert not step.get('if'), 'Missing proof prerequisites must fail, not skip'
     assert action['inputs']['observe-no-shm']['default'] == 'false'
+    assert action['inputs']['releases-token']['required'] is False
     assert step['env'] == {'RELEASE_TAG': '${{ inputs.release-tag }}', 'ACTIVATE': '${{ inputs.activate }}',
-                           'OBSERVE_NO_SHM': '${{ inputs.observe-no-shm }}'}
+                           'OBSERVE_NO_SHM': '${{ inputs.observe-no-shm }}',
+                           'AVIBE_SQLITE_RELEASES_TOKEN': '${{ inputs.releases-token }}'}
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     planted = dict.fromkeys(("GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-                            "ACTIONS_ID_TOKEN_REQUEST_URL", "OIDC_TOKEN", "UNRELATED_SECRET"), "planted-negative-control")
+                            "ACTIONS_ID_TOKEN_REQUEST_URL", "OIDC_TOKEN", "UNRELATED_SECRET",
+                            "AVIBE_SQLITE_RELEASES_TOKEN"), "planted-negative-control")
+    snapshot_used = outcome not in ('legacy', 'no-token')
+    handoff = 'echo "SQLite release metadata handoff supported"; ' if outcome != 'legacy' else ''
+    if outcome == 'no-token':
+        planted['AVIBE_SQLITE_RELEASES_TOKEN'] = ''
     (scripts / "run_sqlite_predecessor_contract.sh").write_text(
         "set -eu\n" + "\n".join(f'test -z "${{{key}+present}}"' for key in planted) + "\n"
-        'if [[ "$1" == --check-env ]]; then exit 0; fi\n'
+        f'if [[ "$1" == --check-env ]]; then {handoff}exit 0; fi\n'
         'printf "%s\\n" "$@" > arguments.txt\n'
-        f"exit {status}\n"
+        + ('test -z "$AVIBE_SQLITE_RELEASE_METADATA"\n' if not snapshot_used else
+           'test -f "$AVIBE_SQLITE_RELEASE_METADATA/initial.json"\n'
+           'touch proof-returned\n'
+           'printf "{}" > "$AVIBE_SQLITE_RELEASE_METADATA/verified.json"\n')
+        + f"exit {42 if outcome == 'proof-fail' else 0}\n"
     )
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    python = bin_dir / 'python'
+    python.write_text(
+        f'#!{sys.executable}\n'
+        'import os, pathlib, sys\n'
+        'assert sys.argv[1] == "-ISB"\n'
+        'assert pathlib.Path(sys.argv[2]).resolve() == pathlib.Path("scripts/sqlite_predecessor_contract.py").resolve()\n'
+        'if sys.argv[-1] == "--snapshot-releases":\n'
+        '    assert os.environ["AVIBE_SQLITE_RELEASES_TOKEN"] == "planted-negative-control"\n'
+        '    assert sys.argv[3:-1] == ["--repo", "fixture/repo", "--release-tag", "gh-v3.2.13rc1"]\n'
+        '    with open("snapshots.txt", "a") as calls: calls.write("lookup\\n")\n'
+        f'    print("changed" if {outcome == "metadata-changed"!r} and pathlib.Path("proof-returned").is_file() else "snapshot")\n'
+        'else:\n'
+        '    assert "AVIBE_SQLITE_RELEASES_TOKEN" not in os.environ\n'
+        '    assert sys.argv[-2] == "--activate-result" and pathlib.Path(sys.argv[-1]).is_file()\n'
+        '    assert pathlib.Path("snapshots.txt").read_text().splitlines() == ["lookup", "lookup"]\n'
+        '    pathlib.Path("stamp").touch()\n'
+    )
+    python.chmod(0o755)
+    action_path = tmp_path / '.github/actions/sqlite-predecessor-contract'
+    action_path.mkdir(parents=True)
     result = subprocess.run(
         ["bash", "-c", step["run"] + "\ntouch packaging-reached"], cwd=tmp_path,
-        env={"PATH": os.defpath, "GITHUB_REPOSITORY": "fixture/repo", "RUNNER_TEMP": str(tmp_path),
-             'RELEASE_TAG': 'gh-v3.2.13rc1', 'ACTIVATE': activate, 'OBSERVE_NO_SHM': observe, **planted}, capture_output=True, text=True,
+        env={"PATH": f'{bin_dir}:{os.defpath}', "GITHUB_REPOSITORY": "fixture/repo", "RUNNER_TEMP": str(tmp_path),
+             "GITHUB_ACTION_PATH": str(action_path), 'RELEASE_TAG': 'gh-v3.2.13rc1', 'ACTIVATE': activate,
+             'OBSERVE_NO_SHM': observe, **planted}, capture_output=True, text=True,
     )
     assert result.returncode == status, result.stdout + result.stderr
     args = ["--repo", "fixture/repo", "--release-tag", "gh-v3.2.13rc1"]
@@ -463,7 +504,14 @@ def test_shared_predecessor_action_propagates_contract_failure(tmp_path, status,
     if observe == 'true':
         args.append('--observe-no-shm')
     assert (tmp_path / 'arguments.txt').read_text().splitlines() == args
-    assert (tmp_path / "packaging-reached").exists() == (status == 0)
+    if snapshot_used:
+        lookups = (tmp_path / 'snapshots.txt').read_text().splitlines()
+        assert len(lookups) == (1 if outcome == 'proof-fail' else 2)
+        assert (tmp_path / 'packaging-reached').exists() == (status == 0)
+    else:
+        assert not (tmp_path / 'snapshots.txt').exists()
+    assert (tmp_path / 'stamp').exists() == (activate == 'true' and outcome == 'pass')
+    assert not list(tmp_path.glob('sqlite-releases.*'))
     (scripts / "run_sqlite_predecessor_contract.sh").unlink()
     missing = subprocess.run(["bash", "-c", step["run"]], cwd=tmp_path,
                              env={"PATH": os.defpath, "GITHUB_REPOSITORY": "fixture/repo", "RUNNER_TEMP": str(tmp_path),
@@ -498,6 +546,7 @@ def test_predecessor_rehearsal_has_no_publish_authority():
     assert artifact['with']['path'] == '${{ runner.temp }}/sqlite-proof-no-shm.json'
     assert gate['uses'] == './.github/actions/sqlite-predecessor-contract' and gate['with']['activate'] == 'false'
     assert gate['with']['release-tag'] == '${{ inputs.release-tag }}'
+    assert gate['with']['releases-token'] == '${{ github.token }}'
     assert workflow[True]['workflow_dispatch']['inputs']['release-tag']['required'] is False
     assert not re.search(r'\b(?:git push|gh release|python -m build|--activate)\b', text)
 

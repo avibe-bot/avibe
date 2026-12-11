@@ -28,6 +28,8 @@ import {
 import { SETTINGS_LAST_SECTION_STORAGE_KEY } from '../lib/settingsSectionMemory';
 import { saveWorkbenchWindows } from '../lib/workbenchPersistence';
 import type { WindowInstance } from '../context/WindowManagerContext';
+import { ToastProvider } from '../context/ToastProvider';
+import { LazyMobileDockDrawer } from '../routePages';
 import { AppShell, AppShellFooter } from './AppShell';
 
 const viewport = vi.hoisted(() => {
@@ -161,10 +163,14 @@ vi.mock('../context/ShowPageDragProvider', () => ({
 // Stands down when its boundary suspends it, exactly as the real launcher does
 // (`useRouteSurfaceActive() ? … : null`) — a stub that always rendered would
 // report a live Apps button in every state the shell retires it.
+const appsLauncherMockState = vi.hoisted(() => ({ error: null as Error | null }));
 vi.mock('./AppsLauncher', async () => {
   const { useRouteSurfaceActive } = await import('../lib/routeSurfaceActivity');
   return {
-    AppsLauncher: () => (useRouteSurfaceActive() ? <div data-testid="apps-launcher" /> : null),
+    AppsLauncher: () => {
+      if (appsLauncherMockState.error) throw appsLauncherMockState.error;
+      return useRouteSurfaceActive() ? <div data-testid="apps-launcher" /> : null;
+    },
   };
 });
 vi.mock('./AccountMenu', () => ({
@@ -179,10 +185,12 @@ vi.mock('./VersionBadge', () => ({
     return <div data-testid="version-badge" />;
   },
 }));
+const mobileDockDrawerMockState = vi.hoisted(() => ({ error: null as Error | null }));
 vi.mock('./apps/MobileDockDrawer', () => ({
-  MobileDockDrawer: ({ open }: { open: boolean }) => (
-    <div data-testid="mobile-dock-drawer" data-open={String(open)} />
-  ),
+  MobileDockDrawer: ({ open }: { open: boolean }) => {
+    if (mobileDockDrawerMockState.error) throw mobileDockDrawerMockState.error;
+    return <div data-testid="mobile-dock-drawer" data-open={String(open)} />;
+  },
 }));
 // The native launch fallback reads the real window manager, which this suite replaces.
 vi.mock('./apps/NativeAppLaunchFallback', () => ({ NativeAppLaunchFallback: () => null }));
@@ -1916,13 +1924,15 @@ it('shows recoverable retry UI when WindowLayer fails to load and mounts it on r
 
   try {
     render(
-      <MemoryRouter initialEntries={['/']}>
-        <Routes>
-          <Route element={<AppShell />}>
-            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
-          </Route>
-        </Routes>
-      </MemoryRouter>,
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>,
     );
 
     expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
@@ -1963,13 +1973,15 @@ it('isolates a failing optional desktop chrome widget without tearing down AppSh
 
     versionBadgeMockState.error = null;
     render(
-      <MemoryRouter initialEntries={['/']}>
-        <Routes>
-          <Route element={<AppShell />}>
-            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
-          </Route>
-        </Routes>
-      </MemoryRouter>,
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>,
     );
 
     expect(await screen.findByTestId('version-badge')).toBeTruthy();
@@ -1989,13 +2001,15 @@ it.each([
 
   try {
     render(
-      <MemoryRouter initialEntries={['/']}>
-        <Routes>
-          <Route element={<AppShell />}>
-            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
-          </Route>
-        </Routes>
-      </MemoryRouter>,
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>,
     );
 
     expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
@@ -2008,6 +2022,96 @@ it.each([
     expect(await screen.findByTestId('workbench-sidebar')).toBeTruthy();
   } finally {
     workbenchSidebarMockState.error = null;
+    consoleError.mockRestore();
+  }
+});
+
+it('defers AppsLauncher on mobile and isolates a failing desktop AppsLauncher without tearing down AppShell', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+  try {
+    viewport.isDesktop = false;
+    const mobileView = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
+    expect(screen.queryByTestId('apps-launcher')).toBeNull();
+    mobileView.unmount();
+
+    viewport.isDesktop = true;
+    appsLauncherMockState.error = new TypeError('Failed to fetch dynamically imported module: AppsLauncher.js');
+    const failedView = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
+    expect(await screen.findByTestId('workbench-sidebar')).toBeTruthy();
+    expect(screen.queryByTestId('apps-launcher')).toBeNull();
+    failedView.unmount();
+
+    appsLauncherMockState.error = null;
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByTestId('apps-launcher')).toBeTruthy();
+  } finally {
+    appsLauncherMockState.error = null;
+    consoleError.mockRestore();
+  }
+});
+
+it('resets LazyMobileDockDrawer after a transient load failure so reopening Apps succeeds', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const resetSpy = vi.spyOn(LazyMobileDockDrawer, 'reset');
+
+  try {
+    viewport.isDesktop = false;
+    mobileDockDrawerMockState.error = new TypeError('Failed to fetch dynamically imported module: MobileDockDrawer.js');
+
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+
+    expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'nav.apps' }));
+    await waitFor(() => expect(resetSpy).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('mobile-dock-drawer')).toBeNull();
+
+    mobileDockDrawerMockState.error = null;
+    await userEvent.click(screen.getByRole('button', { name: 'nav.apps' }));
+    expect((await screen.findByTestId('mobile-dock-drawer')).getAttribute('data-open')).toBe('true');
+  } finally {
+    mobileDockDrawerMockState.error = null;
+    resetSpy.mockRestore();
     consoleError.mockRestore();
   }
 });

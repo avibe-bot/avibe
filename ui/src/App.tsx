@@ -21,6 +21,7 @@ import {
   ChatPage,
   HarnessPage,
   InboxPage,
+  LazyAccessBlocked,
   PermissionsPage,
   preloadInitialRoute,
   ProjectsPage,
@@ -148,7 +149,6 @@ import { isNativeAppWindow } from './lib/desktopShell';
 import { useTranslation } from 'react-i18next';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card';
 import { Button } from './components/ui/button';
-import { AccessBlocked } from './components/AccessBlocked';
 import { legacySettingsRedirectTarget, LEGACY_SETTINGS_REDIRECTS } from './lib/settingsRoutes';
 import { installNavigationMotion } from './lib/navigationMotion';
 import { VoiceInputFallbackNotice } from './components/voice/VoiceInputFallbackNotice';
@@ -775,7 +775,13 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         );
     }
     if (guardStatus === 'access-blocked') {
-        return <AccessBlocked code={blockedCode} />;
+        return (
+            <ErrorBoundary variant="page" onError={LazyAccessBlocked.reset}>
+                <Suspense fallback={guardLoading}>
+                    <LazyAccessBlocked code={blockedCode} />
+                </Suspense>
+            </ErrorBoundary>
+        );
     }
     if (guardStatus === 'needs-setup' && !bypassSetupGuard && !setupRedirectExempt) {
         // Model Hub keeps its own grant; General needs only the wizard beneath it.

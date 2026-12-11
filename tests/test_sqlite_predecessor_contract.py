@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from email.message import Message
 from io import BytesIO
 import hashlib
 import json
@@ -11,6 +12,7 @@ import runpy
 import sqlite3
 from types import SimpleNamespace
 from urllib.error import HTTPError
+import urllib.request
 
 import pytest
 
@@ -209,6 +211,72 @@ def _release(tag, at, **values):
     return {'tag_name': tag, 'published_at': at, 'draft': False, **values}
 
 
+@pytest.mark.parametrize('token', [None, 'planted-lookup-only'])
+def test_release_api_auth_stops_at_the_initial_metadata_request(monkeypatch, token):
+    response = urllib.request.HTTPRedirectHandler()
+    checked = []
+
+    def open_request(request, *, timeout):
+        checked.append(request.full_url)
+        assert request.get_method() == 'GET'
+        assert request.full_url == 'https://api.github.com/repos/test/repo/releases/tags/v3.2.12'
+        assert request.get_header('Authorization') == (f'Bearer {token}' if token else None)
+        for destination in (
+            'https://api.github.com/repos/test/repo/issues',
+            'https://github.com/test/repo/releases/download/v3.2.12/asset.whl',
+            'https://release-assets.githubusercontent.com/asset.whl',
+        ):
+            redirected = response.redirect_request(request, None, 302, 'Found', {}, destination)
+            assert not redirected.has_header('Authorization')
+        body = BytesIO(json.dumps(_release('v3.2.12', '2026-12-08T00:00:00Z', prerelease=False)).encode())
+        body.headers = {}
+        return body
+
+    if token is None:
+        monkeypatch.delenv('AVIBE_SQLITE_RELEASES_TOKEN', raising=False)
+    else:
+        monkeypatch.setenv('AVIBE_SQLITE_RELEASES_TOKEN', token)
+    monkeypatch.setattr(urllib.request, 'urlopen', open_request)
+    assert contract.previous_release('test/repo', release_tag='v3.2.13')['tag_name'] == 'v3.2.12'
+    assert len(checked) == 1
+
+
+@pytest.mark.parametrize('repo, tail', [
+    ('test/..', '/tags/v3.2.12'),
+    ('github.com@test/repo', '/tags/v3.2.12'),
+    ('test/repo', '/assets/731'),
+    ('test/repo', '/tags/%2f..%2fissues'),
+    ('test/repo', '/tags/../../../issues'),
+])
+def test_release_api_rejects_nonmetadata_endpoints(monkeypatch, repo, tail):
+    monkeypatch.setenv('AVIBE_SQLITE_RELEASES_TOKEN', 'planted-lookup-only')
+    monkeypatch.setattr(urllib.request, 'urlopen', lambda *args, **kwargs: pytest.fail('unexpected outbound request'))
+    with pytest.raises(RuntimeError, match='Invalid public releases'):
+        contract._github_releases(repo, tail)
+
+
+@pytest.mark.parametrize('status, reason, headers, body', [
+    (403, 'rate limit exceeded', {}, b''),
+    (403, 'Forbidden', {'X-RateLimit-Remaining': '0'}, b''),
+    (403, 'Forbidden', {'Retry-After': '120'}, b''),
+    (403, 'Forbidden', {}, b'{"message":"You have exceeded a secondary rate limit."}'),
+    (429, 'Too Many Requests', {}, b''),
+])
+def test_command_reports_github_rate_limit_without_traceback(monkeypatch, capsys, status, reason, headers, body):
+    def open_request(request, *, timeout):
+        response_headers = Message()
+        for name, value in headers.items():
+            response_headers[name] = value
+        raise HTTPError(request.full_url, status, reason, response_headers, BytesIO(body))
+
+    monkeypatch.setattr(urllib.request, 'urlopen', open_request)
+    with pytest.raises(SystemExit) as stopped:
+        contract.main(['--repo', 'test/repo', '--require-refusal'])
+    assert str(stopped.value).startswith('GitHub releases API rate limit')
+    assert 'rerun' in str(stopped.value).lower()
+    assert capsys.readouterr().err == ''
+
+
 def test_selects_immediately_previous_publication_including_same_graph_rcs(monkeypatch):
     releases = [
         _release('v9.0.0', '2026-10-01T00:00:00Z'),
@@ -274,6 +342,7 @@ def test_published_wheel_is_public_and_not_exposed_before_verification(tmp_path,
     asset = {'id': 23, 'name': name, 'digest': digest, 'download_count': 7}
     release = _release('v3.2.12', '2026-12-08T00:00:00Z', id=17, assets=[asset])
     monkeypatch.setenv('GH_TOKEN', 'planted-negative-control')
+    monkeypatch.setenv('AVIBE_SQLITE_RELEASES_TOKEN', 'planted-lookup-only')
 
     def download(request, save):
         assert request.full_url == f'https://github.com/test/repo/releases/download/v3.2.12/{name}'
@@ -842,6 +911,7 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
         assert contract.verify_predecessor(predecessor, tmp_path, **args) == (4, None)
         assert used.index((writer, 'epoch3-seed')) < used.index((candidate, 'prepare-head')) < used.index((candidate, 'write-head'))
         assert used.index((candidate, 'write-head')) < used.index((predecessor, 'exercise')) < used.index((candidate, 'verify'))
+        assert used.index((predecessor, 'seed-bot-home')) < used.index((candidate, 'repair-bot-home')) < used.index((predecessor, 'read-bot-home'))
 
 
 def test_installed_post_cut_revisions_are_classified(tmp_path):
@@ -1247,7 +1317,14 @@ def test_seed_on_bootstrap_parallel_preserves_wheel_reuse_and_cleans_pre_cut_wri
     monkeypatch.setattr(capacity, 'allocated_main', lambda db, dev: db.stat().st_size)
     monkeypatch.setattr(capacity, 'volume_numbers', lambda vol, floor, alloc: {'floor_bytes': floor, 'main_allocated_bytes': alloc})
 
-    contract._seed_on_bootstrap('test/repo', None if predecessor_tag == 'v3.2.11' else 'gh-v3.2.12rc11', work)
+    tag = None if predecessor_tag == 'v3.2.11' else 'gh-v3.2.12rc11'
+    snapshot = contract._release_metadata('test/repo', tag)
+    assert set(snapshot) == {'predecessor', 'compact-history', 'compact-middle', 'below-parent'}
+    def no_http(*args, **kwargs):
+        pytest.fail('proof tried to read release metadata over the network')
+    for lookup in ('previous_release', '_stable_release', '_compact_middle_release'):
+        monkeypatch.setattr(contract, lookup, no_http)
+    contract._seed_on_bootstrap('test/repo', tag, work, snapshot)
     record = json.loads((work / 'bootstrap.json').read_text())
 
     assert record['predecessor']['tag'] == predecessor_tag

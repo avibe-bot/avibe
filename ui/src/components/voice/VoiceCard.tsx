@@ -3,13 +3,15 @@ import { AlertTriangle, ChevronUp, CloudOff, Loader2, MessagesSquare, MicOff, Ro
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 
-import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import type { VoiceLevelSource } from '@/lib/voiceLevel';
 import type { VoiceCaptureState } from '@/lib/voiceRecording';
 import { BotAvatar } from '../ui/bot-avatar';
 import { Button } from '../ui/button';
 import { LOCKED_WARN_SECONDS, type HoldInterruptReason } from './useHoldToTalk';
 import { VoiceMeter } from './VoiceMeter';
+import { VoiceClose, VoiceHalo, type VoiceTarget } from './VoicePrimitives';
+
+export { VoiceClose, VoiceHalo, type VoiceTarget };
 
 // The parts every hold-to-talk shares (ui/design: mobile/main-bot-voice/d-recording,
 // composer/hold-mobile/d-recording): the card the take is heard in, and the target the
@@ -17,10 +19,6 @@ import { VoiceMeter } from './VoiceMeter';
 // composer anchors them above itself.
 
 export type VoiceCardPhase = 'listening' | 'recording' | 'armed' | 'locked' | 'settling' | 'interrupted';
-
-/** Who the take goes to. `title` replaces "To {name}" (a Session's 发到「…」); with no avatar
- *  the card shows a neutral conversation icon. */
-export type VoiceTarget = { name: string; avatar?: BotAvatarSpec | null; title?: string };
 
 /** A microphone that gives the take no sound: its meter flat. */
 const NO_SOUND_LEVEL: VoiceLevelSource = { read: () => 0, still: Array.from({ length: 24 }, () => 0) };
@@ -257,15 +255,6 @@ export function VoiceInterruptedActions({
  *  attachments note), in the card's halo made small (`.voice-overlay-halo`, owner request
  *  2026-11-05): the page under it dims and blurs, so overlay text never sits on the page's own
  *  text. The halo is drawn behind `children`, never over their own background. */
-export function VoiceHalo({ children, className, shape }: { children: ReactNode; className?: string; shape?: 'cancel' }) {
-  return (
-    <span className={clsx('relative isolate flex max-w-full', className)}>
-      <span className={clsx('voice-overlay-halo', shape === 'cancel' && 'voice-cancel-halo')} aria-hidden="true" />
-      {children}
-    </span>
-  );
-}
-
 /** Where the finger goes to cancel, and the hint. Armed, it fills red and says "Release to cancel".
  *  One halo for both, shaped to them (`.voice-cancel-halo`), so neither part's halo blurs the other. */
 export function VoiceCancelTarget({ armed, hint }: { armed: boolean; hint?: ReactNode }) {
@@ -291,22 +280,6 @@ export function VoiceCancelTarget({ armed, hint }: { armed: boolean; hint?: Reac
         </span>
       </div>
     </VoiceHalo>
-  );
-}
-
-/** The small gray × on a voice toast (close) or on a card that is finishing (stop waiting): its
- *  target is a fingertip (44 pt) without making its line taller, overlapping the padding at the
- *  right edge, so nothing moves when it comes or goes. */
-export function VoiceClose({ label, onClick }: { label: string; onClick: () => void }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={label}
-      className="-my-3 -mr-3.5 grid size-11 shrink-0 place-items-center rounded-2xl text-muted hover:text-foreground"
-    >
-      <X className="size-4" />
-    </button>
   );
 }
 

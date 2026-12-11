@@ -158,7 +158,7 @@ describe.each(['standalone', 'inline'] as const)(
       await user.type(screen.getByLabelText('editor draft'), 'draft');
       window.history.replaceState({ idx: 0 }, '');
       await user.click(screen.getByRole('link', { name: 'shell-settings' }));
-      expect(settingsOpen()).toBe(true);
+      await waitFor(() => expect(settingsOpen()).toBe(true));
       return router;
     };
 
