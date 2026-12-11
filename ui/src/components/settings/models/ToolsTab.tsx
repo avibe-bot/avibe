@@ -16,13 +16,13 @@ import { ToggleSwitch } from '../SettingsPrimitives';
 import { cooldownTime, formatMonthDay, formatNameList, formatSmallUsd } from './format';
 import { executorOrderAfterMove, executorOrderAfterReorder, imageModelCopyKey, pairEvidence, refusalSummary, type PairEvidence, type RefusalSummary } from './hostedTools';
 import { foldRegionRead, regionFailed, type RegionRead } from './regionRead';
-import { KEYLESS_EXA_SOURCE_ID, candidateEnabled, searchServicesActive, serviceVendorForSource, webSearchTool } from './searchServices';
+import { KEYLESS_EXA_SOURCE_ID, candidateEnabled, searchServicesActive, webSearchTool } from './searchServices';
 import { ModelHubInfoHint } from './ModelHubInfoHint';
 import { OrderStepper } from './OrderStepper';
 import { OrderOrdinal, SortableOrderList } from './SortableOrderList';
 import { OrderPrice, SearchCandidateStatus, SearchServiceOrderPrice, SearchVendorGlyph } from './SearchServiceParts';
 import { WebFetchOrder } from './WebFetchOrder';
-import { fetchVendorForSource, webFetchTool } from './webFetch';
+import { webFetchTool } from './webFetch';
 import { ACCENT_ICON, ACCENT_PILL, ACCENT_TILE, sourceVisual } from './vendorMeta';
 import type {
   HostedExecutorCandidate,
@@ -30,6 +30,7 @@ import type {
   HostedImagePrice,
   HostedImageToolStatus,
   HostedModelRef,
+  HostedSearchServiceVendor,
   HostedSearchToolStatus,
   HostedWebSearchToolStatus,
   HostedToolClear,
@@ -56,19 +57,40 @@ const TOOL_GROUPS: { key: 'search' | 'generate'; tools: readonly HostedToolName[
   { key: 'generate', tools: ['image_generate'] },
 ];
 
+const EMPTY_SOURCES_LIST: Source[] = [];
+
 type SourceLookup = { name: (id: string) => string; source: (id: string) => Source | undefined };
 
-const SourceGlyph: React.FC<{ source: Source | undefined }> = ({ source }) => {
+const candidateIdOf = (candidate: HostedExecutorCandidate) => candidate.source_id;
+const candidateRowClassName = (candidate: HostedExecutorCandidate) => cn(
+  'model-hub-tool-executor-row grid items-center rounded-lg border border-edge bg-surface shadow-elevation-0',
+  !candidateEnabled(candidate) && 'is-off',
+);
+const candidateRowAttrs = (candidate: HostedExecutorCandidate) => ({ 'data-executor': candidate.source_id });
+
+const SourceGlyph = React.memo(function SourceGlyph({ source }: { source: Source | undefined }) {
   const { Icon, accent } = source ? sourceVisual(source) : { Icon: Globe, accent: 'muted' as const };
   return (
     <span className={cn('flex size-[22px] shrink-0 items-center justify-center rounded-[6px]', ACCENT_TILE[accent])}>
       <Icon className={cn('size-3', ACCENT_ICON[accent])} />
     </span>
   );
-};
+});
 
 /** One status line: what real use showed, with a clear when this line owns one. */
-const StatusLine: React.FC<{ tone: 'ok' | 'refused'; text: string; clear?: { label: string; onClick: () => void; disabled: boolean } }> = ({ tone, text, clear }) => {
+const StatusLine = React.memo(function StatusLine({
+  tone,
+  text,
+  clearLabel,
+  clearDisabled,
+  onClear,
+}: {
+  tone: 'ok' | 'refused';
+  text: string;
+  clearLabel?: string;
+  clearDisabled?: boolean;
+  onClear?: () => void;
+}) {
   const { t } = useTranslation();
   const Icon = tone === 'ok' ? CheckCircle2 : AlertCircle;
   return (
@@ -76,15 +98,15 @@ const StatusLine: React.FC<{ tone: 'ok' | 'refused'; text: string; clear?: { lab
       <Icon className={cn('mt-0.5 size-[14px] shrink-0', tone === 'ok' ? 'model-hub-ink-mint' : 'model-hub-ink-gold')} aria-hidden />
       <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
         <span className="min-w-0 text-foreground">{text}</span>
-        {clear && (
-          <button type="button" className="model-hub-accent-ink--cyan shrink-0 font-semibold disabled:opacity-50" aria-label={clear.label} disabled={clear.disabled} onClick={clear.onClick}>
+        {clearLabel && onClear && (
+          <button type="button" className="model-hub-accent-ink--cyan shrink-0 font-semibold disabled:opacity-50" aria-label={clearLabel} disabled={clearDisabled} onClick={onClear}>
             {t('settings.models.tools.clear.label')}
           </button>
         )}
       </span>
     </p>
   );
-};
+});
 
 /**
  * The card's status lines, only after something happened. With one Source
@@ -92,24 +114,39 @@ const StatusLine: React.FC<{ tone: 'ok' | 'refused'; text: string; clear?: { lab
  * the lines name the Sources and the clears move into Advanced. A call line that
  * says where the tool now runs stands in for the latest-run line.
  */
-const StatusLines: React.FC<{ tool: HostedToolStatus; summary: RefusalSummary; lookup: SourceLookup; pending: boolean; onClear: Clear }> = ({ tool, summary, lookup, pending, onClear }) => {
+const StatusLines = React.memo(function StatusLines({
+  tool,
+  summary,
+  lookup,
+  pending,
+  onClear,
+}: {
+  tool: HostedToolStatus;
+  summary: RefusalSummary;
+  lookup: SourceLookup;
+  pending: boolean;
+  onClear: Clear;
+}) {
   const { t, i18n } = useTranslation();
   const latest = tool.status.latest_ok;
   const inline = summary.sources === 1;
   const toolInline = t(`settings.models.tools.tool.${tool.name}.inline`) as string;
   const names = (groups: RefusalSummary['call']) => formatNameList(groups.map((group) => lookup.name(group.sourceId)), i18n.language);
-  const clearFor = (sourceId: string) => ({
-    label: t('settings.models.tools.clear.source', { source: lookup.name(sourceId), toolInline }) as string,
-    onClick: () => onClear(tool.name, { source_id: sourceId }),
-    disabled: pending,
-  });
   const call = summary.call;
+  const callSourceId = call[0]?.sourceId ?? null;
+  const replay = summary.replay;
+  const replaySourceId = replay[0]?.sourceId ?? null;
+  const handleClearCall = React.useCallback(() => {
+    if (callSourceId) onClear(tool.name, { source_id: callSourceId });
+  }, [callSourceId, onClear, tool.name]);
+  const handleClearReplay = React.useCallback(() => {
+    if (replaySourceId) onClear(tool.name, { source_id: replaySourceId });
+  }, [onClear, replaySourceId, tool.name]);
   const callLine = call.length === 0
     ? null
     : inline
       ? t('settings.models.tools.status.refused', { source: lookup.name(call[0].sourceId), models: formatNameList(call[0].models, i18n.language) }) as string
       : t('settings.models.tools.status.refusedMany', { sources: names(call) }) as string;
-  const replay = summary.replay;
   return (
     <>
       {latest && summary.switchedTo === null && (
@@ -121,7 +158,9 @@ const StatusLines: React.FC<{ tool: HostedToolStatus; summary: RefusalSummary; l
           text={summary.switchedTo === null
             ? callLine
             : t('settings.models.tools.status.switched', { line: callLine, source: lookup.name(summary.switchedTo) }) as string}
-          clear={inline ? clearFor(call[0].sourceId) : undefined}
+          clearLabel={inline && callSourceId ? t('settings.models.tools.clear.source', { source: lookup.name(callSourceId), toolInline }) as string : undefined}
+          clearDisabled={pending}
+          onClear={inline && callSourceId ? handleClearCall : undefined}
         />
       )}
       {replay.length > 0 && (
@@ -130,19 +169,21 @@ const StatusLines: React.FC<{ tool: HostedToolStatus; summary: RefusalSummary; l
           text={inline
             ? t('settings.models.tools.status.replay', { source: lookup.name(replay[0].sourceId) }) as string
             : t('settings.models.tools.status.replayMany', { sources: names(replay) }) as string}
-          clear={inline ? clearFor(replay[0].sourceId) : undefined}
+          clearLabel={inline && replaySourceId ? t('settings.models.tools.clear.source', { source: lookup.name(replaySourceId), toolInline }) as string : undefined}
+          clearDisabled={pending}
+          onClear={inline && replaySourceId ? handleClearReplay : undefined}
         />
       )}
     </>
   );
-};
+});
 
 /**
  * What one executor call costs, as one line in the row's price column: included on a subscription, else the
  * overlay's list price per thousand calls; unknown is never zero. The list price's date, the executor model's tokens
  * billed besides it, and any extra units are its tooltip.
  */
-const ExecutorPrice: React.FC<{ candidate: HostedExecutorCandidate }> = ({ candidate }) => {
+const ExecutorPrice = React.memo(function ExecutorPrice({ candidate }: { candidate: HostedExecutorCandidate }) {
   const { t } = useTranslation();
   if (candidate.kind === 'service') return <SearchServiceOrderPrice price={candidate.price} />;
   if (candidate.billing === 'monthly') {
@@ -157,10 +198,10 @@ const ExecutorPrice: React.FC<{ candidate: HostedExecutorCandidate }> = ({ candi
     .join(t('settings.models.tools.cost.extraSeparator'));
   // Per thousand of the unit billed: a search or call reads as a search, an X search post as a post.
   return <OrderPrice text={t(`settings.models.tools.cost.per1k.${price.unit}`, { usd: formatSmallUsd(price.usd_per_1k) })} title={title} href={price.url} />;
-};
+});
 
 /** Explain the automatic order and which service receives a query. */
-const SearchOrderHint: React.FC<{ tool: HostedWebSearchToolStatus; custom: boolean }> = ({ tool, custom }) => {
+const SearchOrderHint = React.memo(function SearchOrderHint({ tool, custom }: { tool: HostedWebSearchToolStatus; custom: boolean }) {
   const { t } = useTranslation();
   const keyless = tool.service_vendors?.some((vendor) => vendor.facts.built_in) === true;
   return (
@@ -170,30 +211,53 @@ const SearchOrderHint: React.FC<{ tool: HostedWebSearchToolStatus; custom: boole
       <span>{t('settings.models.searchServices.queryDestination')}</span>
     </span>
   );
-};
+});
 
 /**
  * The search executors in the order the gateway tries them, for models that
  * cannot run the search natively. Each move saves the whole order; Reset saves
  * `null`, which is automatic. The order shown is always the server's.
  */
-const ExecutorOrder: React.FC<{ tool: HostedSearchToolStatus; lookup: SourceLookup; pending: boolean; onSave: Save; onOpenService?: (sourceId: string, opener: HTMLButtonElement) => void; onRetryService?: (sourceId: string) => void }> = ({ tool, lookup, pending, onSave, onOpenService, onRetryService }) => {
+const ExecutorOrder = React.memo(function ExecutorOrder({
+  tool,
+  lookup,
+  pending,
+  onSave,
+  onOpenService,
+  onRetryService,
+}: {
+  tool: HostedSearchToolStatus;
+  lookup: SourceLookup;
+  pending: boolean;
+  onSave: Save;
+  onOpenService?: (sourceId: string, opener: HTMLButtonElement) => void;
+  onRetryService?: (sourceId: string) => void;
+}) {
   const { t, i18n } = useTranslation();
   const toolInline = t(`settings.models.tools.tool.${tool.name}.inline`) as string;
   const activeWeb = tool.name === 'web_search' && searchServicesActive(tool) ? tool : null;
   const candidates = tool.executor_candidates;
-  const movable = candidates.filter(candidateEnabled);
+  const movable = React.useMemo(() => candidates.filter(candidateEnabled), [candidates]);
   const custom = tool.executor_order !== null;
-  const candidateName = (candidate: HostedExecutorCandidate): string => {
+  const vendorBySourceId = React.useMemo(() => {
+    const map = new Map<string, HostedSearchServiceVendor>();
+    for (const vendor of activeWeb?.service_vendors ?? []) {
+      for (const sourceId of vendor.source_ids) {
+        map.set(sourceId, vendor);
+      }
+    }
+    return map;
+  }, [activeWeb?.service_vendors]);
+  const candidateName = React.useCallback((candidate: HostedExecutorCandidate): string => {
     const vendor = candidate.kind === 'service'
-      ? activeWeb?.service_vendors?.find((item) => item.source_ids.includes(candidate.source_id))
+      ? vendorBySourceId.get(candidate.source_id)
       : undefined;
     // A built-in service has no Source row: its localized catalog name stands in.
     if (vendor?.facts.built_in) return t(`settings.models.searchServices.vendorName.${vendor.id}`, { defaultValue: vendor.name }) as string;
     if (candidate.kind === 'service' && candidate.source_id === KEYLESS_EXA_SOURCE_ID) return t('settings.models.searchServices.vendorName.exa-mcp') as string;
     return lookup.source(candidate.source_id)?.display_name
       ?? (vendor ? t(`settings.models.searchServices.vendorName.${vendor.id}`, { defaultValue: vendor.name }) as string : lookup.name(candidate.source_id));
-  };
+  }, [lookup, t, vendorBySourceId]);
   // A move is announced, and focus follows the moved row, only once the server's
   // order shows it. One that did not land (refused, or lost and reconciled to
   // another order) is dropped once its write has been out and settled, without
@@ -207,7 +271,10 @@ const ExecutorOrder: React.FC<{ tool: HostedSearchToolStatus; lookup: SourceLook
     /** Its write has been seen out, so the tool no longer pending means it settled. */
     sent: boolean;
   } | null>(null);
-  const shownOrder = candidates.map((candidate) => candidate.source_id).join('\n');
+  const shownOrder = React.useMemo(
+    () => candidates.map((candidate) => candidate.source_id).join('\n'),
+    [candidates],
+  );
   const landed = requested !== null && shownOrder === requested.expected;
   if (requested !== null && !landed) {
     if (pending && !requested.sent) setRequested({ ...requested, sent: true });
@@ -227,7 +294,7 @@ const ExecutorOrder: React.FC<{ tool: HostedSearchToolStatus; lookup: SourceLook
     const direction = atEnd ? -requested.direction : requested.direction;
     buttons.current.get(`${requested.sourceId}:${direction}`)?.focus();
   }, [movable, landed, requested]);
-  const move = (index: number, direction: -1 | 1) => {
+  const move = React.useCallback((index: number, direction: -1 | 1) => {
     if (pending) return;
     const shown = movable.map((candidate) => candidate.source_id);
     setRequested({
@@ -239,7 +306,15 @@ const ExecutorOrder: React.FC<{ tool: HostedSearchToolStatus; lookup: SourceLook
       sent: false,
     });
     onSave(tool.name, { executor_order: executorOrderAfterMove(tool.executor_order, shown, index, direction) });
-  };
+  }, [candidates, movable, onSave, pending, tool.executor_order, tool.name]);
+  const handleReset = React.useCallback(() => {
+    setRequested(null);
+    onSave(tool.name, { executor_order: null });
+  }, [onSave, tool.name]);
+  const handleReorder = React.useCallback((shown: string[], from: number, to: number) => {
+    setRequested(null);
+    onSave(tool.name, { executor_order: executorOrderAfterReorder(tool.executor_order, shown, from, to) });
+  }, [onSave, tool.executor_order, tool.name]);
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-start justify-between gap-3">
@@ -253,7 +328,7 @@ const ExecutorOrder: React.FC<{ tool: HostedSearchToolStatus; lookup: SourceLook
             : t(custom ? 'settings.models.tools.order.captionCustom' : 'settings.models.tools.order.caption')}</p>
         </div>
         {custom && (
-          <Button variant="outline" size="xs" disabled={pending} onClick={() => { setRequested(null); onSave(tool.name, { executor_order: null }); }}>
+          <Button variant="outline" size="xs" disabled={pending} onClick={handleReset}>
             <RotateCcw aria-hidden />{t('settings.models.tools.order.reset')}
           </Button>
         )}
@@ -263,20 +338,20 @@ const ExecutorOrder: React.FC<{ tool: HostedSearchToolStatus; lookup: SourceLook
         : (
             <SortableOrderList
               rows={candidates}
-              idOf={(candidate) => candidate.source_id}
+              idOf={candidateIdOf}
               nameOf={candidateName}
               isOn={candidateEnabled}
               pending={pending}
               label={t(activeWeb ? 'settings.models.searchServices.order' : 'settings.models.tools.order.title') as string}
               listRef={list}
-              rowClassName={(candidate) => cn('model-hub-tool-executor-row grid items-center rounded-lg border border-edge bg-surface shadow-elevation-0', !candidateEnabled(candidate) && 'is-off')}
-              rowAttrs={(candidate) => ({ 'data-executor': candidate.source_id })}
-              onReorder={(shown, from, to) => { setRequested(null); onSave(tool.name, { executor_order: executorOrderAfterReorder(tool.executor_order, shown, from, to) }); }}
+              rowClassName={candidateRowClassName}
+              rowAttrs={candidateRowAttrs}
+              onReorder={handleReorder}
             >
               {(candidate, index, handle) => {
                 const source = lookup.source(candidate.source_id);
                 const vendor = candidate.kind === 'service'
-                  ? activeWeb?.service_vendors?.find((item) => item.source_ids.includes(candidate.source_id))
+                  ? vendorBySourceId.get(candidate.source_id)
                   : undefined;
                 const keyless = candidate.kind === 'service' && vendor?.facts.built_in === true;
                 const name = candidateName(candidate);
@@ -342,10 +417,22 @@ const ExecutorOrder: React.FC<{ tool: HostedSearchToolStatus; lookup: SourceLook
       <span role="status" data-order-moved className="sr-only">{landed && t('settings.models.tools.order.moved', { source: lookup.name(requested.sourceId), position: requested.position, count: requested.count })}</span>
     </div>
   );
-};
+});
 
 /** One (Source, model)'s record on the tool, as the Advanced status list states it. */
-const PairRow: React.FC<{ tool: HostedToolName; pair: PairEvidence; lookup: SourceLookup; pending: boolean; onClear: Clear }> = ({ tool, pair, lookup, pending, onClear }) => {
+const PairRow = React.memo(function PairRow({
+  tool,
+  pair,
+  lookup,
+  pending,
+  onClear,
+}: {
+  tool: HostedToolName;
+  pair: PairEvidence;
+  lookup: SourceLookup;
+  pending: boolean;
+  onClear: Clear;
+}) {
   const { t } = useTranslation();
   const name = lookup.name(pair.sourceId);
   const refusal = pair.kind === 'refused' ? pair.refusal : null;
@@ -380,11 +467,23 @@ const PairRow: React.FC<{ tool: HostedToolName; pair: PairEvidence; lookup: Sour
         : <span />}
     </li>
   );
-};
+});
 
 /** Every (Source, model) with a record, with the clears, once two or more Sources refused. */
-const SourceStatusList: React.FC<{ tool: HostedToolStatus; lookup: SourceLookup; pending: boolean; onClear: Clear }> = ({ tool, lookup, pending, onClear }) => {
+const SourceStatusList = React.memo(function SourceStatusList({
+  tool,
+  lookup,
+  pending,
+  onClear,
+}: {
+  tool: HostedToolStatus;
+  lookup: SourceLookup;
+  pending: boolean;
+  onClear: Clear;
+}) {
   const { t } = useTranslation();
+  const pairs = React.useMemo(() => pairEvidence(tool.status), [tool.status]);
+  const handleClearAll = React.useCallback(() => onClear(tool.name, {}), [onClear, tool.name]);
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-start justify-between gap-3">
@@ -397,26 +496,40 @@ const SourceStatusList: React.FC<{ tool: HostedToolStatus; lookup: SourceLookup;
           size="xs"
           disabled={pending}
           aria-label={t('settings.models.tools.clear.allLabel', { toolInline: t(`settings.models.tools.tool.${tool.name}.inline`) }) as string}
-          onClick={() => onClear(tool.name, {})}
+          onClick={handleClearAll}
         >
           <Eraser aria-hidden />{t('settings.models.tools.clear.all')}
         </Button>
       </div>
       <ul className="flex flex-col gap-1.5">
-        {pairEvidence(tool.status).map((pair) => (
+        {pairs.map((pair) => (
           <PairRow key={`${pair.sourceId}:${pair.modelId}`} tool={tool.name} pair={pair} lookup={lookup} pending={pending} onClear={onClear} />
         ))}
       </ul>
     </div>
   );
-};
+});
 
 /**
  * The collapsed Advanced section: a search tool's executor order, and every
  * tool's clears once two or more Sources refused it. A card with neither has
  * no Advanced section.
  */
-const Advanced: React.FC<{ tool: HostedToolStatus; summary: RefusalSummary; lookup: SourceLookup; pending: boolean; onSave: Save; onClear: Clear }> = ({ tool, summary, lookup, pending, onSave, onClear }) => {
+const Advanced = React.memo(function Advanced({
+  tool,
+  summary,
+  lookup,
+  pending,
+  onSave,
+  onClear,
+}: {
+  tool: HostedToolStatus;
+  summary: RefusalSummary;
+  lookup: SourceLookup;
+  pending: boolean;
+  onSave: Save;
+  onClear: Clear;
+}) {
   const { t } = useTranslation();
   const [open, setOpen] = React.useState(false);
   const bodyId = React.useId();
@@ -447,14 +560,13 @@ const Advanced: React.FC<{ tool: HostedToolStatus; summary: RefusalSummary; look
       )}
     </div>
   );
-};
+});
 
-/** One image's price: the vendor's list price, an estimate from token pricing (≈), or none known. */
 /**
  * One image's price: included on a subscription Source, else the vendor's list
  * price, an estimate from token pricing (≈), or none known; unknown is never zero.
  */
-const ImagePrice: React.FC<{ price: HostedImagePrice | null; billing: HostedImageModel['billing'] }> = ({ price, billing }) => {
+const ImagePrice = React.memo(function ImagePrice({ price, billing }: { price: HostedImagePrice | null; billing: HostedImageModel['billing'] }) {
   const { t } = useTranslation();
   if (billing === 'monthly') {
     return <span className="flex flex-col"><span className="font-semibold text-foreground">{t('settings.models.tools.cost.included')}</span><span className="model-hub-tool-cost-note">{t('settings.models.tools.cost.includedNote')}</span></span>;
@@ -467,12 +579,44 @@ const ImagePrice: React.FC<{ price: HostedImagePrice | null; billing: HostedImag
       <span className="model-hub-tool-cost-note">{t('settings.models.tools.cost.listNote')}</span>
     </span>
   );
-};
+});
 
 const pairValue = (pair: HostedModelRef) => JSON.stringify([pair.source_id, pair.model_id]);
 const samePair = (left: HostedModelRef | null, right: HostedModelRef | null) =>
   left !== null && right !== null && left.source_id === right.source_id && left.model_id === right.model_id;
 const AUTOMATIC = '';
+
+const ImageModelRow = React.memo(function ImageModelRow({
+  model,
+  source,
+  sourceName,
+  isDefault,
+}: {
+  model: HostedImageModel;
+  source: Source | undefined;
+  sourceName: string;
+  isDefault: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <li className="model-hub-tool-image-row grid items-center rounded-lg border border-edge bg-surface shadow-elevation-0" data-image-model={`${model.source_id}:${model.model_id}`}>
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="truncate font-mono font-semibold text-foreground" title={model.model_id}>{model.model_id}</span>
+          {isDefault && <span className="model-hub-pill model-hub-status-mint border">{t('settings.models.tools.image.defaultBadge')}</span>}
+        </span>
+        {/* A shipped model has its own copy in each locale; one without (a user's own) shows the overlay's line. */}
+        <span className="model-hub-tool-note">{t(`settings.models.tools.image.description.${imageModelCopyKey(model.model_id)}`, { defaultValue: model.description })}</span>
+      </span>
+      <span className="flex min-w-0 items-center gap-2">
+        <SourceGlyph source={source} />
+        <span className="truncate font-semibold text-foreground" title={sourceName}>{sourceName}</span>
+        {source && <span className={cn('model-hub-pill border', ACCENT_PILL[source.kind === 'api_key' ? 'cyan' : sourceVisual(source).accent])}>{t(`settings.models.upstream.kind.${source.kind === 'subscription' ? 'subscription' : 'apiKey'}`)}</span>}
+      </span>
+      <ImagePrice price={model.price} billing={model.billing} />
+    </li>
+  );
+});
 
 /**
  * The image models `image_generate` offers now, with the default Vibey names when
@@ -482,12 +626,29 @@ const AUTOMATIC = '';
  * model saved, the read does not say what automatic would pick, so the option
  * says how it picks instead.
  */
-const ImageModels: React.FC<{ tool: HostedImageToolStatus; lookup: SourceLookup; pending: boolean; onSave: Save }> = ({ tool, lookup, pending, onSave }) => {
+const ImageModels = React.memo(function ImageModels({
+  tool,
+  lookup,
+  pending,
+  onSave,
+}: {
+  tool: HostedImageToolStatus;
+  lookup: SourceLookup;
+  pending: boolean;
+  onSave: Save;
+}) {
   const { t, i18n } = useTranslation();
   const pairLabel = (pair: HostedModelRef) => t('settings.models.tools.image.pair', { model: pair.model_id, source: lookup.name(pair.source_id) }) as string;
   const saved = tool.default_model;
   const inUse = tool.effective_default;
-  const vendors = tool.image_offered_by.map((vendor) => t(`settings.models.tools.image.vendor.${vendor}`, { defaultValue: vendor }) as string);
+  const vendors = React.useMemo(
+    () => tool.image_offered_by.map((vendor) => t(`settings.models.tools.image.vendor.${vendor}`, { defaultValue: vendor }) as string),
+    [t, tool.image_offered_by],
+  );
+  const modelByPairValue = React.useMemo(
+    () => new Map(tool.models.map((model) => [pairValue(model), model])),
+    [tool.models],
+  );
   // With a current refusal, the list is empty because of it, and the refusal lines with their clears say so; a key
   // is the remedy only when nothing was refused.
   const refused = tool.status.refused.length > 0;
@@ -510,28 +671,15 @@ const ImageModels: React.FC<{ tool: HostedImageToolStatus; lookup: SourceLookup;
             <div className="flex flex-col gap-1.5">
               <h4 className="font-semibold text-foreground">{t('settings.models.tools.image.title')}</h4>
               <ul className="flex flex-col gap-1.5">
-                {tool.models.map((model) => {
-                  const source = lookup.source(model.source_id);
-                  const name = lookup.name(model.source_id);
-                  return (
-                    <li key={pairValue(model)} className="model-hub-tool-image-row grid items-center rounded-lg border border-edge bg-surface shadow-elevation-0" data-image-model={`${model.source_id}:${model.model_id}`}>
-                      <span className="flex min-w-0 flex-col gap-0.5">
-                        <span className="flex min-w-0 flex-wrap items-center gap-2">
-                          <span className="truncate font-mono font-semibold text-foreground" title={model.model_id}>{model.model_id}</span>
-                          {samePair(model, inUse) && <span className="model-hub-pill model-hub-status-mint border">{t('settings.models.tools.image.defaultBadge')}</span>}
-                        </span>
-                        {/* A shipped model has its own copy in each locale; one without (a user's own) shows the overlay's line. */}
-                        <span className="model-hub-tool-note">{t(`settings.models.tools.image.description.${imageModelCopyKey(model.model_id)}`, { defaultValue: model.description })}</span>
-                      </span>
-                      <span className="flex min-w-0 items-center gap-2">
-                        <SourceGlyph source={source} />
-                        <span className="truncate font-semibold text-foreground" title={name}>{name}</span>
-                        {source && <span className={cn('model-hub-pill border', ACCENT_PILL[source.kind === 'api_key' ? 'cyan' : sourceVisual(source).accent])}>{t(`settings.models.upstream.kind.${source.kind === 'subscription' ? 'subscription' : 'apiKey'}`)}</span>}
-                      </span>
-                      <ImagePrice price={model.price} billing={model.billing} />
-                    </li>
-                  );
-                })}
+                {tool.models.map((model) => (
+                  <ImageModelRow
+                    key={pairValue(model)}
+                    model={model}
+                    source={lookup.source(model.source_id)}
+                    sourceName={lookup.name(model.source_id)}
+                    isDefault={samePair(model, inUse)}
+                  />
+                ))}
               </ul>
             </div>
           )}
@@ -545,7 +693,7 @@ const ImageModels: React.FC<{ tool: HostedImageToolStatus; lookup: SourceLookup;
             disabled={pending}
             value={saved ? pairValue(saved) : AUTOMATIC}
             onChange={(event) => {
-              const picked = tool.models.find((model) => pairValue(model) === event.target.value);
+              const picked = modelByPairValue.get(event.target.value);
               onSave(tool.name, { default_model: picked ? { source_id: picked.source_id, model_id: picked.model_id } : null });
             }}
           >
@@ -568,7 +716,7 @@ const ImageModels: React.FC<{ tool: HostedImageToolStatus; lookup: SourceLookup;
       )}
     </div>
   );
-};
+});
 
 type ServiceActions = {
   onAddService?: (opener: HTMLButtonElement) => void;
@@ -577,29 +725,81 @@ type ServiceActions = {
   onRetryFetch?: (sourceId: string) => void;
 };
 
-const WebSearchServices: React.FC<{ tool: HostedWebSearchToolStatus; lookup: SourceLookup; pending: boolean; onSave: Save } & ServiceActions> = ({ tool, lookup, pending, onSave, onAddService, onOpenService, onRetryService }) => {
+const WebSearchServices = React.memo(function WebSearchServices({
+  tool,
+  lookup,
+  pending,
+  onSave,
+  onAddService,
+  onOpenService,
+  onRetryService,
+}: {
+  tool: HostedWebSearchToolStatus;
+  lookup: SourceLookup;
+  pending: boolean;
+  onSave: Save;
+} & Pick<ServiceActions, 'onAddService' | 'onOpenService' | 'onRetryService'>) {
   const { t } = useTranslation();
   const noServices = !tool.service_vendors?.some((vendor) => !vendor.facts.built_in && vendor.source_ids.length > 0);
   const hasKeyless = tool.service_vendors?.some((vendor) => vendor.facts.built_in) === true;
+  const handleTogglePreferNative = React.useCallback(
+    () => onSave('web_search', { prefer_native: !tool.prefer_native }),
+    [onSave, tool.prefer_native],
+  );
+  const handleAddService = React.useCallback(
+    (event: React.MouseEvent<HTMLButtonElement>) => onAddService?.(event.currentTarget),
+    [onAddService],
+  );
   return <div className="flex flex-col gap-4 border-t border-border p-4">
     <div className="flex items-center justify-between gap-4 rounded-lg border border-edge bg-surface p-3 shadow-elevation-0">
       <div className="flex min-w-0 flex-col gap-1"><h4 className="font-semibold text-foreground">{t('settings.models.searchServices.preferNative')}</h4><p className="model-hub-tool-note">{t(tool.prefer_native ? 'settings.models.searchServices.nativeOn' : 'settings.models.searchServices.nativeOff')}</p></div>
-      <ToggleSwitch enabled={tool.prefer_native} disabled={pending} label={t('settings.models.searchServices.preferNative')} onClick={() => onSave('web_search', { prefer_native: !tool.prefer_native })} />
+      <ToggleSwitch enabled={tool.prefer_native} disabled={pending} label={t('settings.models.searchServices.preferNative')} onClick={handleTogglePreferNative} />
     </div>
     <ExecutorOrder tool={tool} lookup={lookup} pending={pending} onSave={onSave} onOpenService={onOpenService} onRetryService={onRetryService} />
     <p className="model-hub-tool-note">{t('settings.models.searchServices.priceFootnote')}</p>
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <Button variant={noServices ? 'default' : 'outline'} size="sm" disabled={pending} onClick={(event) => onAddService?.(event.currentTarget)}><Plus aria-hidden />{t('settings.models.searchServices.add')}</Button>
+      <Button variant={noServices ? 'default' : 'outline'} size="sm" disabled={pending} onClick={handleAddService}><Plus aria-hidden />{t('settings.models.searchServices.add')}</Button>
       <p className="model-hub-tool-note flex items-center gap-1.5" title={t(hasKeyless ? 'settings.models.searchServices.keylessCustody' : 'settings.models.searchServices.custody') as string}><LockKeyhole className="size-3.5 shrink-0" aria-hidden />{t('settings.models.searchServices.custodyShort')}</p>
     </div>
   </div>;
-};
+});
 
-const ToolCard: React.FC<{ tool: HostedToolStatus; lookup: SourceLookup; pending: boolean; onSave: Save; onClear: Clear } & ServiceActions> = ({ tool, lookup, pending, onSave, onClear, ...serviceActions }) => {
+const ToolCard = React.memo(function ToolCard({
+  tool,
+  lookup,
+  pending,
+  onSave,
+  onClear,
+  onAddService,
+  onOpenService,
+  onRetryService,
+  onRetryFetch,
+}: {
+  tool: HostedToolStatus;
+  lookup: SourceLookup;
+  pending: boolean;
+  onSave: Save;
+  onClear: Clear;
+} & ServiceActions) {
   const { t } = useTranslation();
   const Icon = TOOL_ICON[tool.name];
   const name = t(`settings.models.tools.tool.${tool.name}.name`) as string;
-  const summary = refusalSummary(tool.status);
+  const summary = React.useMemo(() => refusalSummary(tool.status), [tool.status]);
+  const webFetchSources = React.useMemo(() => {
+    if (tool.name !== 'web_fetch') return EMPTY_SOURCES_LIST;
+    return tool.executor_candidates.flatMap((row) => {
+      const source = lookup.source(row.source_id);
+      return source ? [source] : [];
+    });
+  }, [lookup, tool]);
+  const handleToggleEnabled = React.useCallback(
+    () => onSave(tool.name, { enabled: !tool.enabled }),
+    [onSave, tool.enabled, tool.name],
+  );
+  const handleSaveWebFetch = React.useCallback(
+    (body: HostedToolPut) => onSave('web_fetch', body),
+    [onSave],
+  );
   return (
     <section className="model-hub-tool-card overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0" aria-label={name} data-tool={tool.name}>
       <header className="model-hub-tool-card-head flex items-center gap-3">
@@ -617,18 +817,38 @@ const ToolCard: React.FC<{ tool: HostedToolStatus; lookup: SourceLookup; pending
             enabled={tool.enabled}
             disabled={pending}
             label={t(tool.enabled ? 'settings.models.tools.toggle.turnOff' : 'settings.models.tools.toggle.turnOn', { name }) as string}
-            onClick={() => onSave(tool.name, { enabled: !tool.enabled })}
+            onClick={handleToggleEnabled}
           />
         </span>
       </header>
       <StatusLines tool={tool} summary={summary} lookup={lookup} pending={pending} onClear={onClear} />
-      {tool.name === 'web_search' && searchServicesActive(tool) && <WebSearchServices tool={tool} lookup={lookup} pending={pending} onSave={onSave} {...serviceActions} />}
-      {tool.name === 'web_fetch' && <WebFetchOrder tool={tool} sources={tool.executor_candidates.flatMap((row) => { const source = lookup.source(row.source_id); return source ? [source] : []; })} pending={pending} onSave={(body) => onSave('web_fetch', body)} onAdd={serviceActions.onAddService} onOpen={serviceActions.onOpenService} onRetry={serviceActions.onRetryFetch} />}
+      {tool.name === 'web_search' && searchServicesActive(tool) && (
+        <WebSearchServices
+          tool={tool}
+          lookup={lookup}
+          pending={pending}
+          onSave={onSave}
+          onAddService={onAddService}
+          onOpenService={onOpenService}
+          onRetryService={onRetryService}
+        />
+      )}
+      {tool.name === 'web_fetch' && (
+        <WebFetchOrder
+          tool={tool}
+          sources={webFetchSources}
+          pending={pending}
+          onSave={handleSaveWebFetch}
+          onAdd={onAddService}
+          onOpen={onOpenService}
+          onRetry={onRetryFetch}
+        />
+      )}
       {tool.name === 'image_generate' && <ImageModels tool={tool} lookup={lookup} pending={pending} onSave={onSave} />}
       <Advanced tool={tool} summary={summary} lookup={lookup} pending={pending} onSave={onSave} onClear={onClear} />
     </section>
   );
-};
+});
 
 export const ToolsTab: React.FC<{
   read: RegionRead<HostedToolsStatus>;
@@ -638,7 +858,18 @@ export const ToolsTab: React.FC<{
   onSave: Save;
   onClear: Clear;
   onRetry: () => void;
-} & ServiceActions> = ({ read, sources, pending, onSave, onClear, onRetry, ...serviceActions }) => {
+} & ServiceActions> = React.memo(function ToolsTab({
+  read,
+  sources,
+  pending,
+  onSave,
+  onClear,
+  onRetry,
+  onAddService,
+  onOpenService,
+  onRetryService,
+  onRetryFetch,
+}) {
   const { t } = useTranslation();
   const status = foldRegionRead<HostedToolsStatus, HostedToolsStatus | null>(read, {
     loading: () => null,
@@ -646,29 +877,53 @@ export const ToolsTab: React.FC<{
     unread: () => null,
     degraded: (staleData) => staleData,
   });
+  const searchTool = React.useMemo(() => webSearchTool(status), [status]);
+  const fetchTool = React.useMemo(() => webFetchTool(status), [status]);
   const lookup = React.useMemo<SourceLookup>(() => {
     const byId = new Map(sources.map((source) => [source.id, source]));
+    const builtinFetchNames = new Map<string, string>();
+    for (const vendor of fetchTool?.service_vendors ?? []) {
+      if (!vendor.facts.built_in) continue;
+      const label = t(`settings.models.webFetch.vendorName.${vendor.id}`, { defaultValue: vendor.name }) as string;
+      for (const sourceId of vendor.source_ids) builtinFetchNames.set(sourceId, label);
+    }
+    const builtinSearchNames = new Map<string, string>();
+    for (const vendor of searchTool?.service_vendors ?? []) {
+      if (!vendor.facts.built_in) continue;
+      const label = t(`settings.models.searchServices.vendorName.${vendor.id}`, { defaultValue: vendor.name }) as string;
+      for (const sourceId of vendor.source_ids) builtinSearchNames.set(sourceId, label);
+    }
     return {
       name: (id) => {
         const source = byId.get(id);
         if (source) return source.display_name;
         // Built-ins have catalog membership, not a persisted Source. Resolve
         // them here so status, fallback, evidence and action labels agree.
-        const fetchVendor = fetchVendorForSource(webFetchTool(status), id);
-        if (fetchVendor?.facts.built_in) return t(`settings.models.webFetch.vendorName.${fetchVendor.id}`, { defaultValue: fetchVendor.name }) as string;
-        const vendor = serviceVendorForSource(webSearchTool(status), id);
-        return vendor?.facts.built_in
-          ? t(`settings.models.searchServices.vendorName.${vendor.id}`, { defaultValue: vendor.name }) as string
-          : id;
+        return builtinFetchNames.get(id) ?? builtinSearchNames.get(id) ?? id;
       },
       source: (id) => byId.get(id),
     };
-  }, [sources, status, t]);
+  }, [fetchTool, searchTool, sources, t]);
+
+  const groupedTools = React.useMemo(() => {
+    if (status === null) return [];
+    const byName = new Map<HostedToolName, HostedToolStatus[]>();
+    for (const tool of status.tools) {
+      const list = byName.get(tool.name);
+      if (list) list.push(tool);
+      else byName.set(tool.name, [tool]);
+    }
+    return TOOL_GROUPS.flatMap((group) => {
+      const tools = group.tools.flatMap((name) => byName.get(name) ?? []);
+      return tools.length > 0 ? [{ key: group.key, tools }] : [];
+    });
+  }, [status]);
+
   return (
     <section className="model-hub-tools flex flex-col" aria-label={t('settings.models.tools.title') as string}>
       <div className="flex min-w-0 flex-col gap-1">
         <h2 className="model-hub-tools-title font-bold text-foreground">{t('settings.models.tools.title')}</h2>
-        <p className="model-hub-tools-subtitle">{t(searchServicesActive(webSearchTool(status)) ? 'settings.models.searchServices.subtitle' : 'settings.models.tools.subtitle')}</p>
+        <p className="model-hub-tools-subtitle">{t(searchServicesActive(searchTool) ? 'settings.models.searchServices.subtitle' : 'settings.models.tools.subtitle')}</p>
       </div>
       {regionFailed(read) && (
         <div className="model-hub-usage-failure flex items-center justify-between gap-3 rounded-xl border border-edge bg-surface text-destructive-ink shadow-elevation-0">
@@ -679,20 +934,27 @@ export const ToolsTab: React.FC<{
       {status === null
         ? read.kind === 'loading' && <p className="model-hub-usage-pending text-muted">{t('common.loading')}</p>
         : <>
-            {TOOL_GROUPS.map((group) => {
-              const tools = group.tools.flatMap((name) => status.tools.filter((tool) => tool.name === name));
-              if (tools.length === 0) return null;
-              return (
-                <section key={group.key} className="model-hub-tool-group flex flex-col" aria-label={t(`settings.models.tools.group.${group.key}`) as string}>
-                  <h3 className="model-hub-tool-group-title font-semibold">{t(`settings.models.tools.group.${group.key}`)}</h3>
-                  {tools.map((tool) => (
-                    <ToolCard key={tool.name} tool={tool} lookup={lookup} pending={pending.has(tool.name)} onSave={onSave} onClear={onClear} {...serviceActions} />
-                  ))}
-                </section>
-              );
-            })}
+            {groupedTools.map((group) => (
+              <section key={group.key} className="model-hub-tool-group flex flex-col" aria-label={t(`settings.models.tools.group.${group.key}`) as string}>
+                <h3 className="model-hub-tool-group-title font-semibold">{t(`settings.models.tools.group.${group.key}`)}</h3>
+                {group.tools.map((tool) => (
+                  <ToolCard
+                    key={tool.name}
+                    tool={tool}
+                    lookup={lookup}
+                    pending={pending.has(tool.name)}
+                    onSave={onSave}
+                    onClear={onClear}
+                    onAddService={onAddService}
+                    onOpenService={onOpenService}
+                    onRetryService={onRetryService}
+                    onRetryFetch={onRetryFetch}
+                  />
+                ))}
+              </section>
+            ))}
             <p className="model-hub-tools-foot">{t('settings.models.tools.footnote')}</p>
           </>}
     </section>
   );
-};
+});

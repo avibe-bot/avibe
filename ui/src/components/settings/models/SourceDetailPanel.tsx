@@ -1,7 +1,7 @@
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { keepOpenOnOutsideClick } from '@/components/ui/dialogOutsideClick';
-import { FlaskConical, Loader2, LogIn, MoreHorizontal, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { FlaskConical, Loader2, LogIn, MoreHorizontal, Plus, RefreshCw, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
@@ -16,7 +16,6 @@ import { formatRelativeTime } from '@/lib/relativeTime';
 import { AddApiKeyDialog } from './AddApiKeyDialog';
 import { PROTOCOL_COPY_KEYS } from './addApiKeyState';
 import { classifyModelHubFailure } from './asyncLifetime';
-import { FamilyEffortChips } from './FamilyEffortChips';
 import {
   collapseSourceModels,
   familyRowPresentation,
@@ -26,8 +25,8 @@ import {
 import { Field } from './dialogFields';
 import { GuardDialog } from './GuardDialog';
 import { GuardImpact } from './GuardImpact';
-import { HostedCapabilityChips } from './HostedCapabilityChips';
-import { modelCapabilities } from './hostedTools';
+import { modelCapabilities, type ModelCapability } from './hostedTools';
+import { SourceModelRow } from './SourceModelRow';
 import { searchServicesActive, serviceVendorForSource, webSearchTool, isSyntheticKeylessSource, keylessEndpoint as catalogKeylessEndpoint } from './searchServices';
 import { SearchServiceSettings, SearchVendorGlyph, SearchVendorPrivacy, ServiceMonthLine } from './SearchServiceParts';
 import { FetchServiceSettings } from './WebFetchOrder';
@@ -87,33 +86,26 @@ import type {
   SupplyGap,
 } from './types';
 
-const ManualModelMenu: React.FC<{
-  model: SuppliedModel;
-  busy: boolean;
-  onRemove: () => void;
-}> = ({ model, busy, onRemove }) => {
-  const { t } = useTranslation();
-  const [open, setOpen] = React.useState(false);
-  const label = `${t('settings.models.sourceDetail.row.remove')} ${model.id}`;
-  return (
-    <ResponsiveMenu
-      open={open}
-      onOpenChange={setOpen}
-      sheetTitle={model.id}
-      className="w-40"
-      trigger={<button type="button" disabled={busy} aria-label={label} title={label} className="model-hub-source-row-action grid place-items-center text-destructive-ink hover:bg-destructive/[0.08]"><Trash2 className="size-3.5" /></button>}
-    >
-      <button type="button" role="menuitem" className="flex w-full items-center rounded-md px-2.5 py-2 text-left text-[12px] font-semibold text-destructive-ink hover:bg-destructive/[0.08]" onClick={() => { setOpen(false); onRemove(); }}>{t('settings.models.sourceDetail.row.remove')}</button>
-    </ResponsiveMenu>
-  );
-};
+const EMPTY_ADDED_IDS: ReadonlySet<string> = new Set();
+const EMPTY_CAPABILITIES: ModelCapability[] = [];
 
-const SourceManageMenu: React.FC<{
+function useMountOnOpen(open: boolean): boolean {
+  const [mounted, setMounted] = React.useState(open);
+  if (open && !mounted) setMounted(true);
+  return mounted || open;
+}
+
+const SourceManageMenu = React.memo(function SourceManageMenu({
+  source,
+  busy,
+  onEdit,
+  onDelete,
+}: {
   source: Source;
   busy: boolean;
   onEdit: () => void;
   onDelete: () => void;
-}> = ({ source, busy, onEdit, onDelete }) => {
+}) {
   const { t } = useTranslation();
   const [open, setOpen] = React.useState(false);
   const label = t('settings.models.sourceDetail.manage.label', { source: source.display_name }) as string;
@@ -148,7 +140,7 @@ const SourceManageMenu: React.FC<{
       ))}
     </ResponsiveMenu>
   );
-};
+});
 
 type GuardedAction =
   | { kind: 'refetch'; plan: ManageGuardPlan }
@@ -235,7 +227,7 @@ export const SourceDetailPanel: React.FC<{
    * page read behind it lands the new state here.
    */
   onRefreshQuota?: () => Promise<void>;
-}> = ({ source, trackMutation, onReauth, onMutationCommitted, headingRef, activeBackends, hostedTools, onRetryHostedTools, hostedPending, onClearHostedRefusal, onSaveSearch, onSaveFetch, onRetryFetch, onRetryService, serviceView, onManageSource, onOpenUsage, onRefreshQuota }) => {
+}> = React.memo(function SourceDetailPanel({ source, trackMutation, onReauth, onMutationCommitted, headingRef, activeBackends, hostedTools, onRetryHostedTools, hostedPending, onClearHostedRefusal, onSaveSearch, onSaveFetch, onRetryFetch, onRetryService, serviceView, onManageSource, onOpenUsage, onRefreshQuota }) {
   const { t, i18n } = useTranslation();
   const [refreshingQuota, setRefreshingQuota] = React.useState(false);
   const refreshingQuotaAlive = React.useRef(true);
@@ -271,35 +263,85 @@ export const SourceDetailPanel: React.FC<{
         degraded: (staleData) => staleData,
       })
     : null;
-  const capabilities = new Map(source.models.map((model) => [
-    model.id,
-    capabilityStatus ? modelCapabilities(capabilityStatus, source.id, model.id) : [],
-  ]));
-  const savedModelIds = new Set((source.adopted_by ?? []).map((entry) => entry.menu_model));
-  const { models, exactIdModelIds } = collapseSourceModels(
+  const capabilities = React.useMemo(() => {
+    const map = new Map<string, ModelCapability[]>();
+    if (!capabilityStatus) return map;
+    for (const model of source.models) {
+      const caps = modelCapabilities(capabilityStatus, source.id, model.id);
+      if (caps.length > 0) map.set(model.id, caps);
+    }
+    return map;
+  }, [capabilityStatus, source.id, source.models]);
+  const savedModelIds = React.useMemo(
+    () => new Set((source.adopted_by ?? []).map((entry) => entry.menu_model)),
+    [source.adopted_by],
+  );
+  const sourceModelIdSet = React.useMemo(
+    () => new Set(source.models.map((model) => model.id)),
+    [source.models],
+  );
+  const removeFailureModelId = removeFailure?.modelId ?? null;
+  const { models, exactIdModelIds } = React.useMemo(() => collapseSourceModels(
     source.models,
     (model) => (capabilities.get(model.id)?.length ?? 0) > 0 || (model.refused_efforts?.length ?? 0) > 0,
-    (model) => removeFailure?.modelId === model.id,
+    (model) => removeFailureModelId === model.id,
     savedModelIds,
+  ), [capabilities, removeFailureModelId, savedModelIds, source.models]);
+  const showFamilyEfforts = React.useMemo(
+    () => models.some((model) => readFamilyEfforts(model).length > 0 || readFamilyId(model) !== null),
+    [models],
   );
-  const showFamilyEfforts = models.some((model) => readFamilyEfforts(model).length > 0 || readFamilyId(model) !== null);
-  const showModelNames = showFamilyEfforts
-    && models.some((model) => {
+  const modelRows = React.useMemo(() => {
+    const removePrefix = t('settings.models.sourceDetail.row.remove');
+    return models.map((model) => {
       const presentation = familyRowPresentation(model, exactIdModelIds.has(model.id) ? 2 : 1);
-      return presentation
-        ? Boolean(presentation.displayName)
-        : Boolean(model.display_name && model.display_name !== model.id);
+      const displayName = presentation
+        ? presentation.displayName
+        : (showFamilyEfforts && model.display_name && model.display_name !== model.id ? model.display_name : null);
+      const displayedId = presentation ? presentation.displayId : model.id;
+      const familyEfforts = readFamilyEfforts(model);
+      const familyId = readFamilyId(model);
+      const searchId = model.id.toLocaleLowerCase(i18n.language);
+      const searchFamilyId = familyId ? familyId.toLocaleLowerCase(i18n.language) : '';
+      const searchDisplayName = showFamilyEfforts && model.display_name
+        ? model.display_name.toLocaleLowerCase(i18n.language)
+        : '';
+      return {
+        model,
+        displayName,
+        displayedId,
+        removeLabel: `${removePrefix} ${model.id}`,
+        familyEfforts,
+        searchId,
+        searchFamilyId,
+        searchDisplayName,
+      };
     });
+  }, [exactIdModelIds, i18n.language, models, showFamilyEfforts, t]);
+  const showModelNames = React.useMemo(
+    () => showFamilyEfforts && modelRows.some((row) => Boolean(row.displayName)),
+    [modelRows, showFamilyEfforts],
+  );
   const normalizedQuery = query.trim().toLocaleLowerCase(i18n.language);
-  const filteredModels = normalizedQuery
-    ? models.filter((model) => {
-        const familyId = readFamilyId(model);
-        return model.id.toLocaleLowerCase(i18n.language).includes(normalizedQuery)
-          || (familyId?.toLocaleLowerCase(i18n.language).includes(normalizedQuery) ?? false)
-          || (showFamilyEfforts && (model.display_name?.toLocaleLowerCase(i18n.language).includes(normalizedQuery) ?? false));
-      })
-    : models;
-  const visibleModelIds = new Set(filteredModels.map((model) => model.id));
+  const visibleModelIds = React.useMemo(() => {
+    if (!normalizedQuery) return null;
+    const ids = new Set<string>();
+    for (const row of modelRows) {
+      if (
+        row.searchId.includes(normalizedQuery)
+        || (row.searchFamilyId !== '' && row.searchFamilyId.includes(normalizedQuery))
+        || (row.searchDisplayName !== '' && row.searchDisplayName.includes(normalizedQuery))
+      ) {
+        ids.add(row.model.id);
+      }
+    }
+    return ids;
+  }, [modelRows, normalizedQuery]);
+  const filteredModelCount = visibleModelIds === null ? models.length : visibleModelIds.size;
+  const addedModelIds = React.useMemo<ReadonlySet<string>>(
+    () => (result && result.added.length > 0 ? new Set(result.added) : EMPTY_ADDED_IDS),
+    [result],
+  );
   const searchTool = webSearchTool(capabilityStatus);
   const fetchTool = webFetchTool(capabilityStatus);
   const fetchSettings = fetchTool && fetchVendorForSource(fetchTool, source.id) && onSaveFetch && onRetryFetch
@@ -328,9 +370,12 @@ export const SourceDetailPanel: React.FC<{
       : <SearchServiceSettings {...settingsProps} month={undefined} />;
   }
   // The column appears only when a visible model has evidence: an unused model draws nothing.
-  const showCapabilities = models.some((model) => (
-    (capabilities.get(model.id)?.length ?? 0) > 0 || (model.refused_efforts?.length ?? 0) > 0
-  ));
+  const showCapabilities = React.useMemo(
+    () => models.some((model) => (
+      (capabilities.get(model.id)?.length ?? 0) > 0 || (model.refused_efforts?.length ?? 0) > 0
+    )),
+    [capabilities, models],
+  );
   // A failed read is not "nothing checked": say so where chips would be. Only a
   // hub Source can carry hosted-tool evidence.
   const capabilitiesFailed = source.supply_channel === 'hub' && hostedTools !== undefined && regionFailed(hostedTools);
@@ -343,15 +388,15 @@ export const SourceDetailPanel: React.FC<{
     ? assessSourceEdit(source, editDraft)
     : { valid: false as const, patch: null, reason: null };
 
-  const beginEdit = () => {
+  const beginEdit = React.useCallback(() => {
     dispatchManageStage({
       type: 'begin_edit',
       draft: { displayName: source.display_name, baseUrl: source.base_url ?? '' },
     });
-  };
-  const beginDelete = () => {
+  }, [source.base_url, source.display_name]);
+  const beginDelete = React.useCallback(() => {
     dispatchManageStage({ type: 'begin_delete' });
-  };
+  }, []);
 
   const refetch = (plan: ManageGuardPlan | null = null) => {
     if (busy) return Promise.resolve();
@@ -899,6 +944,49 @@ export const SourceDetailPanel: React.FC<{
     ? t('settings.models.sourceDetail.usageSummary', { count: source.models.length, backends: adoptedBackends.join(i18n.language.startsWith('zh') ? '、' : ', ') })
     : t('settings.models.gateway.modelCount', { count: source.models.length });
 
+  const rowActionRef = React.useRef({
+    clearEffort,
+    remove,
+    retryRemove: (model: SuppliedModel, retryRead: boolean) => {
+      if (!retryRead) void remove(model);
+      else {
+        setPendingAction('other');
+        void trackMutation(async (latest, settlement) => reconcileRemoval(latest.id, model, settlement))
+          .finally(() => setPendingAction(null));
+      }
+    },
+  });
+  React.useLayoutEffect(() => {
+    rowActionRef.current = {
+      clearEffort,
+      remove,
+      retryRemove: (model: SuppliedModel, retryRead: boolean) => {
+        if (!retryRead) void remove(model);
+        else {
+          setPendingAction('other');
+          void trackMutation(async (latest, settlement) => reconcileRemoval(latest.id, model, settlement))
+            .finally(() => setPendingAction(null));
+        }
+      },
+    };
+  });
+  const stableClearEffort = React.useCallback((modelId: string, effort: string) => {
+    void rowActionRef.current.clearEffort(modelId, effort);
+  }, []);
+  const stableRemoveModel = React.useCallback((model: SuppliedModel) => {
+    void rowActionRef.current.remove(model);
+  }, []);
+  const stableRetryRemoveModel = React.useCallback((model: SuppliedModel, retryRead: boolean) => {
+    rowActionRef.current.retryRemove(model, retryRead);
+  }, []);
+  const pendingTools = hostedPending ?? NO_TOOLS;
+
+  const guardOpen = guard !== null || manageGuardOpen;
+  const mountReauthConfirm = useMountOnOpen(confirmingReauth);
+  const mountReplaceKey = useMountOnOpen(replacingKey);
+  const mountEditDialog = useMountOnOpen(editDialogOpen);
+  const mountGuardDialog = useMountOnOpen(guardOpen);
+
   return (
     <div className="model-hub-source-detail">
       {serviceDetail ? <>
@@ -1024,64 +1112,29 @@ export const SourceDetailPanel: React.FC<{
           <span />
         </div>
         <div className="model-hub-source-table-scroll min-h-0 flex-1 overflow-y-auto">
-        {filteredModels.length === 0 && !manualDraft && <p className="px-5 py-12 text-center text-[12px] text-muted">{t(normalizedQuery ? 'settings.models.sourceDetail.searchEmpty' : source.last_discovered_at ? 'settings.models.sourceDetail.empty' : 'settings.models.sourceDetail.emptyNeverFetched')}</p>}
-        {models.map((model) => {
-          const presentation = familyRowPresentation(model, exactIdModelIds.has(model.id) ? 2 : 1);
-          const displayName = presentation
-            ? presentation.displayName
-            : (showFamilyEfforts && model.display_name && model.display_name !== model.id ? model.display_name : null);
-          const displayedId = presentation ? presentation.displayId : model.id;
-          const familyEfforts = readFamilyEfforts(model);
-          const hasAction = removeFailure?.modelId === model.id || model.origin === 'manual';
-          return (
-          <div key={model.id} data-model-id={model.id} hidden={!visibleModelIds.has(model.id)} className="model-hub-source-table-row grid gap-3 border-b border-border last:border-b-0 md:items-center md:gap-y-0">
-            {displayName ? (
-              <span className="model-hub-source-identity">
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className="model-hub-source-name">{displayName}</span>
-                  {model.origin !== 'discovered' && <span className="model-hub-source-pill model-hub-source-entry-pill model-hub-source-entry-pill--manual w-fit rounded-full border font-semibold">{t('settings.models.sourceDetail.entry.manual')}</span>}
-                  {result?.added.includes(model.id) && <span className="model-hub-accent-pill--mint model-hub-source-pill rounded-full border px-2 py-0.5 font-semibold">{t('settings.models.sourceDetail.refetch.added')}</span>}
-                </span>
-                <span className="model-hub-source-id font-mono" title={displayedId}>{displayedId}</span>
-              </span>
-            ) : (
-              <span className="flex min-w-0 items-center gap-2">
-                <span className={cn('model-hub-source-model font-mono text-foreground', showFamilyEfforts ? 'model-hub-source-model--full' : 'truncate')} title={displayedId}>{displayedId}</span>
-                {model.origin !== 'discovered' && <span className="model-hub-source-pill model-hub-source-entry-pill model-hub-source-entry-pill--manual w-fit rounded-full border font-semibold">{t('settings.models.sourceDetail.entry.manual')}</span>}
-                {result?.added.includes(model.id) && <span className="model-hub-accent-pill--mint model-hub-source-pill rounded-full border px-2 py-0.5 font-semibold">{t('settings.models.sourceDetail.refetch.added')}</span>}
-              </span>
-            )}
-            {showFamilyEfforts && (familyEfforts.length > 0 ? (
-              <span className="model-hub-source-efforts min-w-0">
-                <FamilyEffortChips efforts={familyEfforts} />
-              </span>
-            ) : (
-              <span className="hidden sm:block" aria-hidden="true" />
-            ))}
-            {showCapabilities && <span className="model-hub-source-capabilities min-w-0"><HostedCapabilityChips
-              modelId={model.id}
-              showMemberId={displayedId !== model.id}
-              capabilities={capabilities.get(model.id) ?? []}
-              refusedEfforts={model.refused_efforts}
-              pendingTools={hostedPending ?? NO_TOOLS}
-              sourceBusy={busy}
-              onClearTool={onClearHostedRefusal && ((tool) => onClearHostedRefusal(tool, model.id))}
-              onClearEffort={(effort) => void clearEffort(model.id, effort)}
-            /></span>}
-            <div className={cn('model-hub-source-row-actions flex items-center justify-end gap-1', showFamilyEfforts && !hasAction && 'hidden sm:flex')}>
-              {removeFailure?.modelId === model.id && <span className="model-hub-source-tier text-right text-destructive-ink">{t('settings.models.sourceDetail.fail.removeModel')} <button type="button" disabled={busy} onClick={() => {
-                if (!removeFailure.retryRead) void remove(model);
-                else {
-                  setPendingAction('other');
-                  void trackMutation(async (latest, settlement) => reconcileRemoval(latest.id, model, settlement))
-                    .finally(() => setPendingAction(null));
-                }
-              }} className="font-semibold underline underline-offset-2">{t('settings.models.sourceDetail.retry')}</button></span>}
-              {model.origin === 'manual' && <ManualModelMenu model={model} busy={busy} onRemove={() => void remove(model)} />}
-            </div>
-          </div>
-          );
-        })}
+        {filteredModelCount === 0 && !manualDraft && <p className="px-5 py-12 text-center text-[12px] text-muted">{t(normalizedQuery ? 'settings.models.sourceDetail.searchEmpty' : source.last_discovered_at ? 'settings.models.sourceDetail.empty' : 'settings.models.sourceDetail.emptyNeverFetched')}</p>}
+        {modelRows.map((row) => (
+          <SourceModelRow
+            key={row.model.id}
+            model={row.model}
+            visible={visibleModelIds === null || visibleModelIds.has(row.model.id)}
+            displayName={row.displayName}
+            displayedId={row.displayedId}
+            removeLabel={row.removeLabel}
+            familyEfforts={row.familyEfforts}
+            capabilities={capabilities.get(row.model.id) ?? EMPTY_CAPABILITIES}
+            showFamilyEfforts={showFamilyEfforts}
+            showCapabilities={showCapabilities}
+            isAdded={addedModelIds.has(row.model.id)}
+            removeFailureRetryRead={removeFailure?.modelId === row.model.id ? removeFailure.retryRead : null}
+            busy={busy}
+            pendingTools={pendingTools}
+            onClearTool={onClearHostedRefusal}
+            onClearEffort={stableClearEffort}
+            onRemove={stableRemoveModel}
+            onRetryRemove={stableRetryRemoveModel}
+          />
+        ))}
         {manualDraft && (
           <div
             data-manual-model-draft
@@ -1102,7 +1155,7 @@ export const SourceDetailPanel: React.FC<{
               /><span className="model-hub-source-pill model-hub-source-entry-pill model-hub-source-entry-pill--manual w-fit rounded-full border font-semibold">{t('settings.models.sourceDetail.entry.manual')}</span></span>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" size="xs" disabled={busy} onClick={() => setManualDraft(null)}>{t('common.cancel')}</Button>
-              <Button size="xs" disabled={busy || !manualDraft.modelId.trim() || source.models.some((model) => model.id === manualDraft.modelId.trim())} onClick={() => void addManualModel()}>{pendingAction === 'add_model' && <Loader2 className="animate-spin" />}{manualDraft.failed ? t('settings.models.sourceDetail.retry') : t('settings.models.sourceDetail.action.addModel')}</Button>
+              <Button size="xs" disabled={busy || !manualDraft.modelId.trim() || sourceModelIdSet.has(manualDraft.modelId.trim())} onClick={() => void addManualModel()}>{pendingAction === 'add_model' && <Loader2 className="animate-spin" />}{manualDraft.failed ? t('settings.models.sourceDetail.retry') : t('settings.models.sourceDetail.action.addModel')}</Button>
             </div>
             {manualDraft.failed && <p className="model-hub-source-draft-line text-[11px] text-destructive-ink">{t('settings.models.sourceDetail.fail.addModel')}</p>}
           </div>
@@ -1118,6 +1171,7 @@ export const SourceDetailPanel: React.FC<{
           confirm true on both channels; a single sentence over both warns a hub
           user about a loss that does not happen and stays silent about the one
           that does. */}
+      {mountReauthConfirm && (
       <ConfirmDialog
         open={confirmingReauth}
         onOpenChange={setConfirmingReauth}
@@ -1130,6 +1184,8 @@ export const SourceDetailPanel: React.FC<{
           onReauth(source);
         }}
       />
+      )}
+      {mountReplaceKey && (
       <AddApiKeyDialog
         mode="replace"
         open={replacingKey}
@@ -1137,6 +1193,8 @@ export const SourceDetailPanel: React.FC<{
         trackMutation={trackMutation}
         onClose={() => setReplacingKey(false)}
       />
+      )}
+      {mountEditDialog && (
       <DialogPrimitive.Root
         open={editDialogOpen}
         onOpenChange={(open) => { if (!open) cancelManage(); }}
@@ -1177,8 +1235,10 @@ export const SourceDetailPanel: React.FC<{
           </DialogPrimitive.Content>
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
+      )}
+      {mountGuardDialog && (
       <GuardDialog
-        open={guard !== null || manageGuardOpen}
+        open={guardOpen}
         title={manageGuardOpen
           ? t(`settings.models.guard.title.${manageCopyKind}`, { source: source.display_name })
           : t(`settings.models.guard.title.${guard ? GUARD_COPY_KIND[guard.kind] : 'refetch'}`, { model: guard?.kind === 'removeModel' ? guard.model.id : undefined, source: source.display_name })}
@@ -1194,6 +1254,7 @@ export const SourceDetailPanel: React.FC<{
           ? managePlan && <GuardImpact hops={managePlan.hops} gaps={managePlan.gaps} />
           : guard?.plan && <GuardImpact hops={guard.plan.hops} gaps={guard.plan.gaps} />}
       </GuardDialog>
+      )}
     </div>
   );
-};
+});
