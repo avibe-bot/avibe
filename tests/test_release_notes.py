@@ -17,6 +17,7 @@ def fake_api(monkeypatch):
     """Intercept the HTTPS transport; no request can reach a real provider."""
     def install(answer):
         calls = []
+        monkeypatch.setattr(notes, "sleep", lambda _: None)
 
         def open_request(request, *, timeout):
             calls.append(request)
@@ -126,7 +127,76 @@ def test_unaccounted_for_commit_blocks_stable_or_falls_back_to_the_whole_rc(fake
         assert "405 of 406 commits" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("response", [(401, {"error": "fixture-key"}), (200, chat("")), (200, chat("not JSON"))])
+@pytest.mark.parametrize("transient", [429, 503, None], ids=["rate-limit", "server-error", "network"])
+def test_transient_retry_keeps_accounting_and_resends_only_failed_part(fake_api, commits, transient):
+    answer = fake_notes(commits, omit=commits[-1][0])
+    attempts = 0
+
+    def flaky(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if transient is None:
+                raise urllib.error.URLError("fixture-key")
+            return transient, {"error": "fixture-key"}
+        return answer(request)
+
+    calls = fake_api(flaky)
+    with pytest.raises(notes.NotesError, match="405 of 406 commits"):
+        generate(commits)
+    assert calls[0].data == calls[1].data
+    assert all(call.data != calls[0].data for call in calls[2:])
+
+
+def test_fenced_chunk_and_crlf_final_are_accepted(fake_api, commits):
+    answer = fake_notes(commits[:1])
+
+    def wrapped(request):
+        status, body = answer(request)
+        message = body["choices"][0]["message"]
+        content = message["content"]
+        message["content"] = (
+            f"```json\r\n{content}\r\n```" if content.startswith("{") else content.replace("\n", "\r\n")
+        )
+        return status, body
+
+    fake_api(wrapped)
+    body = generate(commits[:1])
+    assert "\n\n---\n\n## 亮点" in body
+    assert "\r" not in body
+
+
+def test_nonshrinking_merge_fails_before_another_paid_request():
+    class Provider:
+        def complete(self, _prompt):
+            pytest.fail("A non-shrinking round must not make a request")
+
+    with pytest.raises(notes.NotesError, match="cannot reduce"):
+        notes.merge(Provider(), ["\x01" * 2500] * 2, "avibe-bot/avibe", "v3.2.12..v3.2.13", "")
+
+
+def test_planning_handles_700_commits_and_refuses_oversized_ranges_before_spending(fake_api):
+    commits = [(f"{i:040x}", f"Change number {i}") for i in range(2000)]
+    calls = fake_api(fake_notes(commits[:700]))
+    generate(commits[:700])
+    assert len(calls) == 23
+    with pytest.raises(notes.NotesError, match="exceeds the 48-attempt budget before generation"):
+        generate(commits)
+    assert len(calls) == 23
+
+
+def test_retries_consume_total_attempt_budget(fake_api, monkeypatch, commits):
+    monkeypatch.setattr(notes, "MAX_API_ATTEMPTS", 2)
+    calls = fake_api(lambda _: (503, {}))
+    with pytest.raises(notes.NotesError, match="request budget exhausted"):
+        generate(commits[:1])
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("response", [
+    (401, {"error": "fixture-key"}), (200, chat("")), (200, chat("not JSON")),
+    (200, chat(json.dumps({"covered_shas": [], "summary": "\x01" * 2500}))),
+])
 def test_bad_provider_answer_is_safe_and_stops_stable(fake_api, commits, response):
     calls = fake_api(lambda _: response)
     with pytest.raises(notes.NotesError, match="0 of 406 commits") as error:

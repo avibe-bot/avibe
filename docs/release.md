@@ -311,8 +311,9 @@ Before pushing a stable tag, check on its RC's exact commit without publishing:
   empty to `https://api.openai.com/v1` and `gpt-5.6-sol`. Leave the dispatch
   `model` blank to check the same model the tag push will use. Use only an HTTPS
   relay you trust with the bearer key and commit data; never put credentials in
-  variables. A relay must support model lookup and Chat Completions. Leave
-  `max_commits` blank for the whole range; a cap that would cut the range is
+  variables. A relay must support Chat Completions and enforce bearer
+  authentication on its model lookup; a public lookup cannot detect a revoked
+  key. Leave `max_commits` blank for the whole range; a cap that would cut the range is
   refused for stable, and marks generated RC notes partial.
 - **PyPI:** In GitHub Settings → Environments and the two PyPI projects'
   publishing settings, verify the `pypi` (`avibe-os`) and `pypi-vibe-remote`

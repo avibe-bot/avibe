@@ -1203,9 +1203,17 @@ def test_release_build_jobs_and_write_boundaries(event, sha, reused):
     if not dry:
         expected.add("release")
     assert enabled == expected
-    privileged = {name for name, job in jobs.items() if "secrets." in str(job)
-                  or set(job.get("permissions", workflow["permissions"]).values()) - {"read", "none"}}
-    assert privileged == {"release"} and (not dry or privileged.isdisjoint(enabled))
+    writers = {name for name, job in jobs.items()
+               if set(job.get("permissions", workflow["permissions"]).values()) - {"read", "none"}}
+    assert writers == {"release"} and (not dry or writers.isdisjoint(enabled))
+    probe = _step(jobs["release-backstop"], "Probe release notes provider (no publish)")
+    assert _workflow_value(probe["if"], inputs) == dry
+    assert {name: step for name, step in probe["env"].items() if "secrets." in step} == {
+        "OPENAI_API_KEY": "${{ secrets.OPENAI_API_KEY }}",
+    }
+    assert all("secrets." not in str(step) for name, job in jobs.items() if name != "release"
+               for step in job["steps"] if step is not probe)
+    assert probe["run"] == "python3 -I scripts/release_notes.py probe"
     # Real artifact names remain compatible with Stage 2 and reuse across runs;
     # rehearsals may consume real sets but must never become their producers.
     prefix = _workflow_value(workflow["env"]["ARTIFACT_PREFIX"], inputs)
@@ -1229,8 +1237,10 @@ def test_release_build_jobs_and_write_boundaries(event, sha, reused):
     gate = jobs["release-backstop"]["steps"]
     assert _workflow_value(gate[1]["with"]["ref"], {**inputs, "github.sha": "a" * 40, "github.ref": "master"}) == (
         "a" * 40 if dry else "master")
-    assert gate[-1]["env"]["DRY_RUN_SHA"] == "${{ inputs.dry_run_sha }}"
-    args = subprocess.check_output(["bash", "-ec", 'python() { printf "%s\\n" "$@"; }\n' + gate[-1]["run"]],
+    proof = _step(jobs["release-backstop"], "Require the full master backstop at the tag's exact SHA")
+    assert gate.index(proof) < gate.index(probe)
+    assert proof["env"]["DRY_RUN_SHA"] == "${{ inputs.dry_run_sha }}"
+    args = subprocess.check_output(["bash", "-ec", 'python() { printf "%s\\n" "$@"; }\n' + proof["run"]],
                                    env={"DRY_RUN_SHA": sha, "GITHUB_REPOSITORY": "o/r", "RELEASE_TAG": "gh-v4.2.0rc1"}, text=True)
     assert args.splitlines()[3:] == (["--source-sha", sha, "--unpublished-tag"] if dry else ["--tag"]) + ["gh-v4.2.0rc1"]
 
@@ -1631,6 +1641,25 @@ def test_release_backstop_refuses_malicious_tag_before_any_build(tmp_path, workf
     assert "::error::" in result.stderr
     assert not (tmp_path / "pwned").exists()
     assert not output.exists() or not output.read_text(encoding="utf-8").strip()
+
+
+@pytest.mark.parametrize(("model", "max_commits", "expected"), [
+    ("gpt-5.6 $(touch pwned)", "", "model ID"), (" ", "", "model ID"),
+    ("", "200; touch pwned", "max_commits"), ("", "-5", "max_commits"), ("", "000", "max_commits"),
+    ("", "", ""), ("vendor/model:free", "700", ""),
+])
+def test_release_ai_refuses_invalid_model_and_max_commits_inputs(tmp_path, model, max_commits, expected):
+    gate = _job("release_ai.yml", "release-backstop")
+    step = _step(gate, "Validate release notes inputs")
+    proof = _step(gate, "Require the full master backstop at the tag's exact SHA")
+    assert gate["steps"].index(step) < gate["steps"].index(proof)
+    assert "if" not in step  # Applies to dry runs as well as real releases.
+    assert step["env"] == {"RELEASE_NOTES_MANUAL_MODEL": "${{ inputs.model }}", "MAX_COMMITS": "${{ inputs.max_commits }}"}
+    result = subprocess.run(["bash", "-ec", step["run"]], cwd=ROOT, capture_output=True, text=True,
+                            env={"PATH": os.environ["PATH"], "HOME": str(tmp_path),
+                                 "RELEASE_NOTES_MANUAL_MODEL": model, "MAX_COMMITS": max_commits})
+    assert bool(result.returncode) == bool(expected)
+    assert expected in result.stderr
 
 
 def test_release_resolve_tag_steps_refuse_malicious_inputs(tmp_path):

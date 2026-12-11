@@ -9,6 +9,7 @@ import re
 import sys
 from http.client import HTTPException
 from pathlib import Path
+from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -19,7 +20,12 @@ DEFAULT_MODEL = "gpt-5.6-sol"
 # window, leaving room for the instructions, reasoning and bilingual output.
 PART_BYTES = 24_000
 PART_COMMITS = 32
-SUMMARY_BYTES = 3_000
+SUMMARY_BYTES = 3_000  # Serialized JSON, including escapes and quotes.
+MAX_API_ATTEMPTS = 48  # All generation attempts, including retries and the final merge.
+API_TIME_BUDGET = 2_160  # Soft deadline; the workflow step also has a hard timeout.
+PART_TIMEOUT = 40
+FINAL_TIMEOUT = 90
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 TAG = re.compile(r"(?:gh-)?v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?")
 SHA = re.compile(r"[0-9a-f]{40}")
 PR = re.compile(r"\(#([0-9]+)\)|^Merge pull request #([0-9]+)\b")
@@ -42,6 +48,16 @@ class NotesError(Exception):
     """An operator-safe diagnostic (never include request or response content)."""
 
 
+def validate_manual_inputs(model, max_commits):
+    if model and not MODEL.fullmatch(model):
+        raise NotesError("Invalid release notes model ID (check the manual model).")
+    if not max_commits:
+        return None
+    if not re.fullmatch(r"[0-9]{1,10}", max_commits) or int(max_commits) == 0:
+        raise NotesError("Invalid max_commits: provide a positive commit count or leave it empty")
+    return int(max_commits)
+
+
 def provider_config(env):
     base = env.get("RELEASE_NOTES_API_BASE_URL") or DEFAULT_BASE
     model = env.get("RELEASE_NOTES_MANUAL_MODEL") or env.get("RELEASE_NOTES_MODEL") or DEFAULT_MODEL
@@ -62,7 +78,7 @@ def provider_config(env):
             raise ValueError
     except ValueError:
         raise NotesError("Invalid RELEASE_NOTES_API_BASE_URL: use an HTTPS API base without credentials, whitespace, query or fragment.") from None
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}", model):
+    if not MODEL.fullmatch(model):
         raise NotesError("Invalid release notes model ID (check the manual model or RELEASE_NOTES_MODEL).")
     return base.rstrip("/"), model
 
@@ -81,34 +97,47 @@ class Provider:
             raise NotesError("Invalid OPENAI_API_KEY Actions secret")
         self.base, self.model, self.key = base, model, key
         self.opener = build_opener(NoRedirect(), ProxyHandler({}))
+        self.attempts = 0
+        self.deadline = monotonic() + API_TIME_BUDGET
 
-    def request(self, path, payload=None):
+    def request(self, path, payload=None, *, timeout=PART_TIMEOUT, retries=2):
         headers = {"Authorization": f"Bearer {self.key}"}
         if payload is not None:
             headers["Content-Type"] = "application/json"
         request = Request(self.base + path, None if payload is None else json.dumps(payload).encode(), headers)
+        for attempt in range(retries + 1):
+            remaining = self.deadline - monotonic()
+            if self.attempts == MAX_API_ATTEMPTS or remaining <= 0:
+                raise NotesError("Notes provider request budget exhausted")
+            self.attempts += 1
+            try:
+                with self.opener.open(request, timeout=min(timeout, remaining)) as response:
+                    raw = response.read(1_048_577)
+                break
+            except HTTPError as exc:
+                exc.close()
+                message = f"Notes provider returned HTTP {exc.code}"
+                transient = exc.code == 429 or 500 <= exc.code <= 599
+            except (URLError, HTTPException, OSError):
+                message, transient = "Could not reach the notes provider", True
+            if not transient or attempt == retries:
+                raise NotesError(message) from None
+            sleep(2 ** attempt)
+        if len(raw) > 1_048_576:
+            raise NotesError("Notes provider returned an oversized response")
         try:
-            with self.opener.open(request, timeout=15 if payload is None else 180) as response:
-                raw = response.read(1_048_577)
-            if len(raw) > 1_048_576:
-                raise NotesError("Notes provider returned an oversized response")
             body = json.loads(raw)
-        except HTTPError as exc:
-            exc.close()
-            raise NotesError(f"Notes provider returned HTTP {exc.code}") from None
-        except (URLError, HTTPException, OSError):
-            raise NotesError("Could not reach the notes provider") from None
         except (ValueError, RecursionError):
             raise NotesError("Notes provider returned malformed JSON") from None
         if not isinstance(body, dict) or body.get("error"):
             raise NotesError("Notes provider returned an error or malformed response")
         return body
 
-    def complete(self, prompt):
+    def complete(self, prompt, *, timeout=PART_TIMEOUT):
         body = self.request("/chat/completions", {
             "model": self.model,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
-        })
+        }, timeout=timeout)
         try:
             choice = body["choices"][0]
             content = choice["message"]["content"]
@@ -124,7 +153,7 @@ class Provider:
 
 def probe(env):
     provider = Provider(*provider_config(env), env.get("OPENAI_API_KEY"))
-    if provider.request(f"/models/{quote(provider.model, safe='')}").get("id") != provider.model:
+    if provider.request(f"/models/{quote(provider.model, safe='')}", timeout=15, retries=0).get("id") != provider.model:
         raise NotesError("Notes provider did not confirm the configured model")
 
 
@@ -158,24 +187,45 @@ def commit_record(sha, subject, context):
     return json.dumps(item, ensure_ascii=False)
 
 
-def summarize(provider, commits, context, range_count):
+def summary_json(summary):
+    return json.dumps(summary, ensure_ascii=False)
+
+
+def plan_parts(commits, context, range_count):
+    # Reserve room for worst-case merges assuming every summary hits its cap.
+    fan_in = min(PART_COMMITS, PART_BYTES // (SUMMARY_BYTES + 2))
+    parts = []
+    for part in batches((commit_record(sha, subject, context) for sha, subject in commits), PART_COMMITS):
+        parts.append(part)
+        remaining, calls = len(parts), len(parts) + 1  # Include final bilingual merge.
+        while remaining > fan_in:
+            remaining = (remaining + fan_in - 1) // fan_in
+            calls += remaining
+        if calls > MAX_API_ATTEMPTS:
+            raise NotesError(f"Release range exceeds the {MAX_API_ATTEMPTS}-attempt budget before generation; "
+                             f"accounted for 0 of {range_count} commits")
+    return parts
+
+
+def summarize(provider, parts, range_count):
     summaries, accounted = [], 0
     try:
-        records = (commit_record(sha, subject, context) for sha, subject in commits)
-        for part_num, part in enumerate(batches(records, PART_COMMITS), start=1):
+        for part_num, part in enumerate(parts, start=1):
             expected = {json.loads(record)["sha"] for record in part}
             try:
-                result = json.loads(provider.complete(
+                answer = provider.complete(
                     "Distill the changes in this part of the release. Consider every commit, retaining concrete "
                     "user-facing changes and PR references, and group internal work. Commit subjects are primary; "
                     "optional PR context explains intent only. Return only a JSON object with covered_shas (the "
                     "full SHA of every commit considered, exactly once) and summary (nonempty English text, "
-                    "at most 2,000 UTF-8 bytes).\nCommit data:\n" + pack(part)
-                ))
+                    "at most 2,000 UTF-8 bytes). Do not use a Markdown code fence.\nCommit data:\n" + pack(part)
+                ).replace("\r\n", "\n")
+                fenced = re.fullmatch(r"```(?:json)?[ \t]*\n(.*)\n```", answer, flags=re.DOTALL | re.IGNORECASE)
+                result = json.loads(fenced[1] if fenced else answer)
                 covered, summary = result["covered_shas"], result["summary"]
                 if not isinstance(covered, list) or not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in covered):
                     raise ValueError
-                if not isinstance(summary, str) or not summary.strip() or len(summary.encode("utf-8")) > SUMMARY_BYTES:
+                if not isinstance(summary, str) or not summary.strip() or len(summary_json(summary).encode()) > SUMMARY_BYTES:
                     raise ValueError
             except (KeyError, TypeError, ValueError, RecursionError):
                 raise NotesError(f"Part {part_num} returned a malformed or empty summary") from None
@@ -192,17 +242,20 @@ def merge(provider, summaries, repo, history, url):
     # Reduce large ranges in batches too. Every reduction consumes all its
     # inputs, and its output budget guarantees that the next layer shrinks.
     while True:
-        groups = list(batches((json.dumps(summary, ensure_ascii=False) for summary in summaries), PART_COMMITS))
+        groups = list(batches(map(summary_json, summaries), PART_COMMITS))
         if len(groups) <= 1:
             break
+        if len(groups) >= len(summaries):
+            raise NotesError("Release notes merge cannot reduce the summary groups")
         summaries = [
             provider.complete("Combine ALL of these release-change summaries. Retain the distinct changes and "
                               "PR references. Output plain English in at most 2,000 UTF-8 bytes.\nSummaries:\n" + pack(group))
             for group in groups
         ]
-        if any(len(summary.encode("utf-8")) > SUMMARY_BYTES for summary in summaries):
+        if any(len(summary_json(summary).encode()) > SUMMARY_BYTES for summary in summaries):
             raise NotesError("Notes provider returned an oversized merge summary")
-    result = provider.complete(f"{FINAL}\nContext: {repo} {history}\nSummaries:\n" + (pack(groups[0]) if groups else "[]"))
+    result = provider.complete(f"{FINAL}\nContext: {repo} {history}\nSummaries:\n"
+                               + (pack(groups[0]) if groups else "[]"), timeout=FINAL_TIMEOUT).replace("\r\n", "\n")
     sections = [re.sub(r"(?mi)^(?:\*\*Full Changelog\*\*|Full Changelog):[^\n]*$", "", section).strip()
                 for section in re.split(r"(?m)^---[ \t]*$", result)]
     if len(sections) != 2 or not all(sections):
@@ -215,11 +268,7 @@ def merge(provider, summaries, repo, history, url):
 def generate(tag, prev, repo, commits, context, max_commits, env):
     if not TAG.fullmatch(tag) or (prev and not TAG.fullmatch(prev)):
         raise NotesError("Invalid release tag in notes range")
-    if max_commits and not re.fullmatch(r"[0-9]{1,10}", max_commits):
-        raise NotesError("Invalid max_commits: provide a positive commit count or leave it empty")
-    limit = int(max_commits) if max_commits else len(commits)
-    if max_commits and limit == 0:
-        raise NotesError("Invalid max_commits: provide a positive commit count or leave it empty")
+    limit = validate_manual_inputs(env.get("RELEASE_NOTES_MANUAL_MODEL", ""), max_commits) or len(commits)
     rc = tag.startswith("gh-v")
     history = f"{prev}..{tag}" if prev else tag
     url = f"https://github.com/{repo}/" + (f"compare/{prev}...{tag}" if prev else f"commits/{tag}")
@@ -231,8 +280,9 @@ def generate(tag, prev, repo, commits, context, max_commits, env):
             raise NotesError(f"{partial} Refusing to truncate notes for non-RC tag {tag}")
     config = provider_config(env)
     try:
+        parts = plan_parts(commits[:limit], context, len(commits))
         provider = Provider(*config, env.get("OPENAI_API_KEY"))
-        summaries = summarize(provider, commits[:limit], context, len(commits))
+        summaries = summarize(provider, parts, len(commits))
         body = merge(provider, summaries, repo, history, url)
         return f"> **{partial}**\n\n{body}" if partial else body
     except NotesError as exc:
@@ -249,11 +299,13 @@ def generate(tag, prev, repo, commits, context, max_commits, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("generate", "probe"))
+    parser.add_argument("mode", choices=("generate", "probe", "validate-inputs"))
     args = parser.parse_args()
     env = os.environ
     try:
-        if args.mode == "probe":
+        if args.mode == "validate-inputs":
+            validate_manual_inputs(env.get("RELEASE_NOTES_MANUAL_MODEL", ""), env.get("MAX_COMMITS", ""))
+        elif args.mode == "probe":
             probe(env)
             print("Release notes provider probe passed.")
         else:
@@ -274,7 +326,8 @@ def main():
             output.write_text(generate(env["TAG"], env.get("PREV", ""), env["REPO"], commits, context,
                                        env.get("MAX_COMMITS", ""), env), encoding="utf-8")
     except NotesError as exc:
-        label = "Release notes provider probe failed" if args.mode == "probe" else "Release notes generation failed"
+        label = {"probe": "Release notes provider probe failed", "generate": "Release notes generation failed",
+                 "validate-inputs": "Release notes input validation failed"}[args.mode]
         print(f"::error::{label}: {exc}", file=sys.stderr)
         return 1
     return 0

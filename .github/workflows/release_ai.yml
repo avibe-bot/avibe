@@ -111,6 +111,11 @@ jobs:
         with:
           # A dispatch branch can move while queued. Rehearse its original commit.
           ref: ${{ inputs.dry_run_sha && github.sha || github.ref }}
+      - name: Validate release notes inputs
+        env:
+          RELEASE_NOTES_MANUAL_MODEL: ${{ inputs.model }}
+          MAX_COMMITS: ${{ inputs.max_commits }}
+        run: python3 -I scripts/release_notes.py validate-inputs
       - name: Require the full master backstop at the tag's exact SHA
         id: verify
         env:
@@ -128,6 +133,7 @@ jobs:
           fi
       - name: Probe release notes provider (no publish)
         if: inputs.dry_run_sha != ''
+        timeout-minutes: 1
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           # Actions may display env values before the script runs; never pass userinfo to that log.
@@ -731,6 +737,7 @@ jobs:
 
       - name: Generate release notes (OpenAI)
         id: notes
+        timeout-minutes: 38
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           # Actions may display env values before the script runs; never pass userinfo to that log.
