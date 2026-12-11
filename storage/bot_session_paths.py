@@ -34,19 +34,24 @@ def _inside(path: PurePath, home: PurePath) -> bool:
     return type(path) is type(home) and key(path.parts[:len(home.parts)]) == key(home.parts)
 
 
-def under_former_home(stored: str, tail: tuple[str, str], homes: tuple[str, ...]) -> bool:
-    """A foreign root and the exact case-sensitive tail the creator writes."""
+def former_home_parts(stored: str, homes: tuple[str, ...]) -> tuple[str, ...]:
+    """Absolute components outside every spelling of the present home, or no match."""
     path = _absolute(stored)
-    if not homes or path is None or path.parts[-2:] != tail:
-        return False
+    if not homes or path is None:
+        return ()
     for spelling in homes:
         home = _absolute(spelling)
         if home is None or _inside(path, home):
-            return False
+            return ()
         # A forward-slash UNC can also spell a POSIX path with redundant leading slashes.
         if stored.startswith("//") and _inside(PurePosixPath("/" + stored.lstrip("/")), home):
-            return False
-    return True
+            return ()
+    return path.parts
+
+
+def under_former_home(stored: str, tail: tuple[str, str], homes: tuple[str, ...]) -> bool:
+    """A foreign root and the exact case-sensitive tail the creator writes."""
+    return former_home_parts(stored, homes)[-2:] == tail
 
 
 def is_redirected(directory: Path) -> bool:

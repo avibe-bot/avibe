@@ -24,6 +24,7 @@ from core.message_context import (
     resolve_context_settings_key,
     resolve_context_thread_id,
 )
+from core.services.session_show_workdir import relocated_show_workdir
 from config.v2_settings import make_thread_native_id
 from modules.im import MessageContext
 from modules.agents.catalog import AGENT_BACKENDS
@@ -154,7 +155,7 @@ def resolve_agent_run_target(
                         session_key=session_key,
                         fallback_anchor=anchor,
                         workdir=_authoritative_session_workdir(
-                            row,
+                            conn, row,
                             platform=platform,
                             settings_key=settings_key,
                             session_key=session_key,
@@ -228,7 +229,7 @@ def resolve_agent_run_target(
                     session_key=session_key,
                     fallback_anchor=anchor,
                     workdir=_authoritative_session_workdir(
-                        existing,
+                        conn, existing,
                         platform=platform,
                         settings_key=settings_key,
                         session_key=session_key,
@@ -698,7 +699,8 @@ def _scope_row(conn, scope_id: str) -> Optional[dict[str, Any]]:
 
 
 def _authoritative_session_workdir(
-    row: dict[str, Any],
+    conn: Connection,
+    row: Mapping[str, Any],
     *,
     platform: str,
     settings_key: str,
@@ -708,6 +710,9 @@ def _authoritative_session_workdir(
     """Return the existing Session's stored workdir, without fallback."""
 
     session_id = _optional_str(row.get("id")) or "<unknown>"
+    relocated = relocated_show_workdir(conn, row["id"], row.get("workdir"))
+    if relocated is not None:
+        return relocated
     try:
         stored = _normalize_workdir(row.get("workdir"))
     except OSError as exc:
