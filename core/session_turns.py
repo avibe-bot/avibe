@@ -5337,7 +5337,7 @@ class SessionTurnManager:
         # An internal notice is never named to anyone as something to resend.
         notice_inputs = {
             entry["input"] for runs in runs_by_kind.values() for run_id, entry in runs.items()
-            if run_id in rows and delivery_store.is_carry_notice_run(rows[run_id]["source_actor"])
+            if run_id in rows and delivery_store.is_failure_notice_run(rows[run_id]["source_kind"], rows[run_id]["source_actor"])
         }
         exhausted = [
             input_id for input_id in dict.fromkeys(settled.get("exhausted_input_ids") or [])
@@ -5360,7 +5360,7 @@ class SessionTurnManager:
             for run_id, carried in runs.items():
                 input_id = carried["input"]
                 run = rows.get(run_id)
-                if run is None or delivery_store.is_carry_notice_run(run["source_actor"]):
+                if run is None or delivery_store.is_failure_notice_run(run["source_kind"], run["source_actor"]):
                     continue
                 try:
                     run_metadata = json.loads(run["metadata_json"] or "{}")

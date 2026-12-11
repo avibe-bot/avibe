@@ -809,7 +809,8 @@ def test_a_live_carried_turn_still_makes_the_old_retry_busy(managers):
         assert _validate_boundary(conn, notice, exclude_ids=set())["id"] == t0
 
 
-def test_notices_never_cause_notices_or_wake_parked_inputs(managers):
+@pytest.mark.parametrize("actor", ["ses_sender:turn-carry-parked", "failed-run:notice:failed"])
+def test_notices_never_cause_notices_or_wake_parked_inputs(managers, actor):
     """Two Sessions whose models both fail must not keep each other busy (#4010 review)."""
     from tests.test_session_delivery_fsm import _seed_session
 
@@ -825,7 +826,7 @@ def test_notices_never_cause_notices_or_wake_parked_inputs(managers):
         parked = store.list_queued(conn, "ses_fsm")[0]["id"]
     # A notice from another Session arrives; it is carried like any report, but it
     # neither releases the parked report nor produces a notice of its own.
-    notice = _merge_into_idle(manager, engine, "Not handled yet: ...", "ses_sender:turn-carry-parked")
+    notice = _merge_into_idle(manager, engine, "Not handled yet: ...", actor)
     with engine.connect() as conn:
         assert store.waiting_for_external_input(store.get_delivery(conn, parked))
         assert not store._is_new_work(conn, store.get_delivery(conn, notice))
@@ -899,7 +900,7 @@ def test_notices_split_by_authority_and_skip_internal_notices(managers):
     _run(engine, "run-local", local, callback_session_id="ses_sender")
     _run(engine, "run-remote", remote, callback_session_id="ses_sender",
          metadata_json=json.dumps({"resource_user_context": {"user_key": "remote:u1"}}))
-    _run(engine, "run-internal", internal, source_kind="callback", source_actor="x:turn-carry-parked",
+    _run(engine, "run-internal", internal, source_kind="callback", source_actor="x:notice:failed",
          metadata_json=json.dumps({"source_session_id": "ses_sender"}))
     _fail_through_manager(manager, turn_id, "auth")
     with engine.begin() as conn:

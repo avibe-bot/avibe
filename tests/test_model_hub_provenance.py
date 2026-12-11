@@ -224,6 +224,44 @@ def test_live_terminal_projection_requires_exact_unfrozen_owner(tmp_path, guard)
     ) == (projection if guard in {"valid", "closed"} else None)
 
 
+@pytest.mark.parametrize("earlier", ["returned", "streamed_exit", "streamed_attempt", "native"])
+def test_outage_after_possible_model_output_does_not_authorize_an_input_replay(tmp_path, earlier):
+    registry = _live_registry(tmp_path)
+    turn_id, model = "turn-live", "shared-model"
+    if earlier == "native":
+        registry.begin_native_attempt(backend="codex", process_scope="fixture", turn_id=turn_id,
+                                      requested_model_id=model, source_id="src_native01", resolved_model_id=model,
+                                      via_mapping=False)
+        registry.fail_native_attempt(turn_id, reason="rate_limited")
+    elif earlier == "streamed_exit":
+        registry.begin_attempt(turn_id, source_id="src_primary01", resolved_model_id=model,
+                               channel="hub", via_mapping=False)
+        registry.commit_gateway_exit(turn_id, request_id="turn", stream_started=True, fail_reason="protocol_error")
+    else:
+        registry.begin_attempt(turn_id, source_id="src_primary01", resolved_model_id=model,
+                               channel="hub", via_mapping=False)
+        registry.finish_attempt(
+            turn_id,
+            outcome=RawCallOutcome(
+                kind=RawOutcomeKind.SUCCESS if earlier == "returned" else RawOutcomeKind.HTTP_ERROR,
+                http_status=200 if earlier == "returned" else 503,
+                error_code=None, redacted_message=None, stream_started=earlier == "streamed_attempt",
+                model_id=model, source_id="src_primary01",
+            ),
+            decision=ResolutionDecision("return") if earlier == "returned" else ResolutionDecision(
+                "fallback", reason="server_error", cooldown_seconds=30,
+            ),
+        )
+    # A later request supersedes the presentation verdict, not the earlier output.
+    registry.record_turn_outcome(turn_id, TurnOutcomeProjectionInput(
+        "exhausted", "final_supply_state", TurnSupplyFacts(
+            "codex", model, "waiting", blockers=(TurnSupplyBlocker("Fixture", "rate_limited", "src_primary01"),),
+        ),
+    ))
+    assert registry.terminal_projection(turn_id, backend="codex") is not None
+    assert not registry.unprocessed_route_failure(turn_id, backend="codex")
+
+
 def test_recovery_callbacks_are_material_post_lock_and_snapshots_are_copies(tmp_path):
     calls = []
     registry = _live_registry(tmp_path)

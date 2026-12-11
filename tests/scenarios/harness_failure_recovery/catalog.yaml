@@ -4439,6 +4439,13 @@ scenarios:
     # nobody waits on it: the runtime retires quietly, as an idle EOF does, with no
     # notice, re-login prompt, Turn settlement or Model Hub failure record.
     test: tests/test_claude_agent_sessions.py::ClaudeRuntimeFailureAuthClassificationTests::test_idle_runtime_death_posts_nothing_to_its_conversation
+  - id: HFR-490
+    name: a known model-route outage does not spend Turns on failure notices or drop accepted Harness work
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_model_outage_does_not_turn_notices_into_work_or_lose_an_input
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor

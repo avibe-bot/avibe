@@ -807,6 +807,9 @@ class TurnTrace:
     scope_key: ScopeKey
     failed_attempts: list[dict] = field(default_factory=list)
     served: Optional[dict] = None
+    # Later gateway requests can replace `served`; a Turn that already got
+    # model output must not acquire permission to replay its initiating input.
+    model_output_possible: bool = False
     terminal_error: Optional[dict] = None
     # One entry per in-flight request, keyed by request id, in arrival order.
     # An attempt identity describes a request, not a turn, and one launched
@@ -1293,6 +1296,20 @@ class TurnCorrelationRegistry:
             ):
                 return None
             return trace.terminal_outcome
+
+    def unprocessed_route_failure(self, turn_id: str, *, backend: str) -> bool:
+        """Positive, exact Turn evidence for retaining work after a temporary refusal."""
+        with self._lock:
+            trace = self._readable_trace(turn_id, backend, allow_closed=True, allow_acknowledged=True)
+            projection = self.terminal_projection(turn_id, backend=backend)
+            return bool(
+                trace is not None and not trace.model_output_possible
+                and projection is not None and not projection.stream_started
+                and projection.outcome in {"exhausted", "no_candidate"}
+                and projection.supply_facts is not None
+                and projection.supply_facts.supply_state == "waiting"
+                and projection.supply_facts.blockers
+            )
 
     def recovery_snapshot(self, turn_id: str) -> list[dict]:
         with self._lock:
@@ -2351,6 +2368,7 @@ class TurnCorrelationRegistry:
                 )
             ):
                 return
+            trace.model_output_possible |= stream_started
             if reason == "engine_down":
                 # The engine, not one request, is what went down. Preserve
                 # correlation facts when a later forced finalization repeats
@@ -2438,7 +2456,9 @@ class TurnCorrelationRegistry:
                     scope_key=exact[1],
                 ),
             )
-            # A native turn is one request by construction.
+            # A native turn is one request by construction, but the Hub cannot
+            # prove it gave the backend no output.
+            trace.model_output_possible = True
             trace.pending_attempts[TURN_REQUEST] = AttemptIdentity(
                 source_id=source_id,
                 resolved_model_id=resolved_model_id,
@@ -2731,6 +2751,7 @@ class TurnCorrelationRegistry:
             if trace is None or trace.outcome_frozen or identity is None:
                 return
             trace.pending_attempts.pop(request_id, None)
+            trace.model_output_possible |= outcome.stream_started or decision.action == "return"
             if decision.action == "return":
                 trace.served = {
                     **identity.payload(),

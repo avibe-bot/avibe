@@ -230,6 +230,52 @@ class MessageDispatcherResultFallbackTests(unittest.IsolatedAsyncioTestCase):
         )
         store.get_run.assert_not_called()
 
+    async def test_model_outage_evidence_reaches_both_terminal_writers(self):
+        """A lost emitter stamp would let the Run settle before Delivery could retain it."""
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from core.handlers.model_hub.provenance import (
+            BoundedProvenanceStore, TurnCorrelationRegistry, TurnOutcomeProjectionInput,
+            TurnSupplyBlocker, TurnSupplyFacts,
+        )
+
+        with TemporaryDirectory() as path:
+            for streamed in (False, True):
+                with self.subTest(streamed=streamed):
+                    turn_id = f"turn-outage-{streamed}"
+                    registry = TurnCorrelationRegistry(BoundedProvenanceStore(Path(path) / "hub.json"))
+                    token = registry.credentials("codex", "fixture", turn_id)
+                    registry.begin_gateway_request(backend="codex", token=token, requested_model_id="fixture-model")
+                    registry.record_turn_outcome(turn_id, TurnOutcomeProjectionInput(
+                        "exhausted", "final_supply_state", TurnSupplyFacts(
+                            "codex", "fixture-model", "waiting",
+                            blockers=(TurnSupplyBlocker("Fixture", "rate_limited", "src_fixture"),),
+                        ), stream_started=streamed,
+                    ))
+                    controller = self._terminal_lifecycle_controller()
+                    controller.model_hub_turn_gateway = SimpleNamespace(correlation=registry)
+                    dispatcher = ConsolidatedMessageDispatcher(controller)
+                    dispatcher._collapse_status_bubble = mock.AsyncMock()
+                    dispatcher._clear_consolidated_state = mock.AsyncMock()
+                    context = MessageContext(
+                        user_id="U1", channel_id="C1", platform="slack",
+                        platform_specific={
+                            "agent_runtime_turn_key": "runtime-1", "agent_runtime_turn_token": "runtime-turn-1",
+                            "turn_token": turn_id, "agent_session_target": {"agent_backend": "codex"},
+                            "accepted_agent_run_ids": ["run-a"],
+                        },
+                    )
+                    store = mock.Mock()
+                    store.get_run.return_value = {"id": "run-a", "status": "running"}
+                    with mock.patch("core.message_dispatcher.SQLiteBackgroundTaskStore", return_value=store):
+                        await dispatcher.emit_agent_message(context, "result", "", is_error=True,
+                                                            output=MessageOutput(completes_turn=True))
+                    turn_evidence = controller.session_turns.on_terminal_result.call_args.kwargs["terminal_evidence"]
+                    for provenance in (turn_evidence["output_provenance"],
+                                       store.record_turn_run_outputs.call_args.kwargs["provenance"]):
+                        self.assertEqual(provenance.get("unprocessed_model_route_failure"), None if streamed else True)
+
     async def test_hfr_472_empty_failed_turn_creates_one_shared_fallback_contract(self):
         """HFR-472: empty failed Turn owns one fallback across all accepted Runs."""
 

@@ -2349,10 +2349,17 @@ def waiting_for_external_input(delivery: dict[str, Any]) -> bool:
 
 #: ``agent_runs.source_actor`` suffix of the notices a carry sends its senders.
 TURN_CARRY_NOTICE_ACTOR_MARKER = ":turn-carry-"
+AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER = ":notice:"
 
 
-def is_carry_notice_run(source_actor: Any) -> bool:
-    return TURN_CARRY_NOTICE_ACTOR_MARKER in str(source_actor or "")
+def is_failure_notice_run(source_kind: Any, source_actor: Any) -> bool:
+    if source_kind != "callback":
+        return False
+    actor = str(source_actor or "")
+    return actor.endswith((
+        f"{TURN_CARRY_NOTICE_ACTOR_MARKER}parked", f"{TURN_CARRY_NOTICE_ACTOR_MARKER}exhausted",
+        f"{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}failed", f"{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}canceled",
+    ))
 
 
 def _is_new_work(conn: Connection, delivery: Mapping[str, Any]) -> bool:
@@ -2365,9 +2372,11 @@ def _is_new_work(conn: Connection, delivery: Mapping[str, Any]) -> bool:
     if turn_carry(dict(delivery)) is not None:
         return False
     actors = conn.execute(
-        select(agent_runs.c.source_actor).where(agent_runs.c.delivery_id == str(delivery["id"]))
-    ).scalars().all()
-    return not any(is_carry_notice_run(actor) for actor in actors)
+        select(agent_runs.c.source_kind, agent_runs.c.source_actor).where(
+            agent_runs.c.delivery_id == str(delivery["id"]),
+        )
+    ).all()
+    return not any(is_failure_notice_run(kind, actor) for kind, actor in actors)
 
 
 def release_parked_inputs(conn: Connection, session_id: str, *, turn_id: str) -> None:
@@ -2438,9 +2447,9 @@ def carry_accepted_inputs(
     parked_runs: dict[str, dict[str, Any]] = {}
     exhausted_input_ids: list[str] = []
     exhausted_runs: dict[str, dict[str, Any]] = {}
-    provenance = _json_object(turn.get("terminal_evidence_json")).get("output_provenance")
-    kind = provenance.get("error_kind") if isinstance(provenance, Mapping) else None
-    provider_failed = reason == "failed" and kind in TRANSIENT_FAILURE_KINDS
+    provenance = _json_object(_json_object(turn.get("terminal_evidence_json")).get("output_provenance"))
+    outage = reason == "failed" and provenance.get("unprocessed_model_route_failure") is True
+    provider_failed = reason == "failed" and (outage or provenance.get("error_kind") in TRANSIENT_FAILURE_KINDS)
     if reason == "failed":
         initial = get_delivery(conn, turn["initial_delivery_id"])
         if initial and initial.get("message_id"):
@@ -2496,13 +2505,13 @@ def carry_accepted_inputs(
                     "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": turn_id,
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
-                    "wait_for_input": provider_failed and depth > 3,
+                    "wait_for_input": outage or (provider_failed and depth > 3),
                 },
             )
             _rebind_runs(conn, run_ids, carried_id, source_turn_id=turn_id)
             if late:
                 conn.info[LATE_CARRY_CREATED_KEY] = True
-            if provider_failed and depth == 4:
+            if provider_failed and depth == 4 and not outage:
                 # Parked from now on; its senders are told once, here.
                 parked_runs.update({
                     run_id: {"input": str(prior.get("original_id") or row["id"]), "authority": admitted_authority(envelope[0])}
@@ -2554,7 +2563,10 @@ def runs_carried_from_turn(
     turn = get_turn(conn, turn_id)
     if turn is None:
         return set()
-    provider_failed = provenance.get("error_kind") in TRANSIENT_FAILURE_KINDS
+    provider_failed = (
+        provenance.get("unprocessed_model_route_failure") is True
+        or provenance.get("error_kind") in TRANSIENT_FAILURE_KINDS
+    )
     carried: set[str] = set()
     for run in run_rows:
         delivery = get_delivery(conn, str(run["delivery_id"] or "")) if run["delivery_id"] else None

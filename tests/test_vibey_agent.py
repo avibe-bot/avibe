@@ -2312,14 +2312,29 @@ async def test_a_transient_failure_shows_one_notice_after_five_continuations(
 
     continuation_policy(initial_delay_s=0)
     failure = ProviderError("server", "temporary upstream failure", False, continuable=True)
-    harness = _Harness(engine, tmp_path, "telegram", [[failure]] * 6)
+    harness = _Harness(engine, tmp_path, "telegram", [[failure]] * 6 + [[Done(assistant("recovered"))]])
 
-    await harness.agent.handle_message(harness.request("finish the task"))
+    request = harness.request("finish the task")
+    await harness.agent.handle_message(request)
 
     assert len(harness.provider.requests) == 6
     assert len(harness.rows("notify")) == 1
     assert harness.controller.im_client.sent == [f"❌ {i18n_t('vibeyAgent.error.server', 'en')}"]
     assert harness.controller.terminals[-1]["is_error"] is True
+    with engine.begin() as conn:
+        message_deliveries.terminalize_turn(conn, _turn(request.context), outcome="failed",
+                                          settled_by="terminal_result", evidence_kind="terminal_result")
+    [original] = harness.rows("user")
+    assert original["content_text"] == "finish the task"
+
+    await harness.agent.handle_message(harness.request("please keep going"))
+
+    # No second delivery of the original chat input, but it is not lost to the model.
+    assert [row["content_text"] for row in harness.rows("user")] == ["finish the task", "please keep going"]
+    assert len(harness.provider.requests) == 7
+    assert "finish the task" in str(harness.provider.requests[-1].messages)
+    assert "please keep going" in str(harness.provider.requests[-1].messages)
+    assert harness.controller.im_client.sent[-1] == "recovered"
 
 
 @pytest.mark.parametrize(

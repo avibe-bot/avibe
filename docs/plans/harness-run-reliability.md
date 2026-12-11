@@ -48,6 +48,15 @@ parallel output ledger.
 
 ## 2. Invariants
 
+When Model Hub records a temporary outage and the Turn has not received model
+output, Avibe keeps accepted Harness input in the Session's queue. New work in
+that Session can resume it without a resend. Run failure and carry notices
+stay recorded but do not start a Turn on a route that is cooling or waiting for
+its first retry. A notice that fails during a recorded outage does not generate
+another owed notice; delivery on a usable route is unchanged. Read receipts and
+Vault auto-resume keep their existing paths. This does not start an idle
+recovery trial or combine notices.
+
 Every remaining change must preserve these rules:
 
 1. **One durable owner per phase.** Delivery owns input before native

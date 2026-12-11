@@ -563,6 +563,55 @@ def test_other_session_callback_only_quotes_harness_only_turns(harness, mixed, s
         assert callback["message"] == reply
 
 
+def test_outage_held_failure_notice_stays_private_after_recovery(harness, monkeypatch):
+    h = harness
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == "sesA").values(model="recipient-model"))
+    run = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"})
+    turn = _accept(h, run, finish=False)
+    reply = "Private reply to the person"
+    error = "Private failure detail"
+    evidence = {"settles_run": True, "result_text": reply, "terminal_error": error}
+    with h.engine.begin() as conn:
+        _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+        deliveries.terminalize_turn(conn, turn, outcome="failed", settled_by="terminal_result",
+                                    evidence_kind="terminal_result", evidence=evidence)
+    h.service.settle_agent_runs_from_terminal_turn(
+        [run.id], turn_id=turn, outcome="failed", settled_by="terminal_result",
+        evidence_kind="terminal_result", evidence=evidence,
+    )
+
+    waiting = True
+
+    async def route_waits_for_recovery(backend, model):
+        return waiting and (backend, model) == ("vibey", "recipient-model")
+
+    h.service.controller.model_hub_service = SimpleNamespace(route_waits_for_recovery=route_waits_for_recovery)
+    dispatched = []
+    monkeypatch.setattr(h.service, "_spawn_execution", lambda request, _key: dispatched.append(request))
+
+    async def drain():
+        await h.service._drain_callbacks()
+        callback_id = h.requests.get_run(run.id)["callback_run_id"]
+        assert callback_id
+        await h.service._drain_requests()
+        return callback_id
+
+    callback_id = asyncio.run(drain())
+    original = h.requests.get_run(run.id)
+    assert original["result_text"] == reply and original["error"] == error
+    assert h.requests.get_run(callback_id)["status"] == "queued"
+    assert not dispatched
+
+    waiting = False
+    assert asyncio.run(drain()) == callback_id
+    [released] = dispatched
+    assert released.id == callback_id
+    assert released.prompt == (
+        "The run failed. The Turn that took your message replied to the user; nothing was written back to you."
+    )
+
+
 @pytest.fixture
 def callback_clock(monkeypatch):
     import core.scheduled_tasks as scheduler
