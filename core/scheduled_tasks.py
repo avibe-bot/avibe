@@ -607,6 +607,10 @@ class _PendingClaimedTerminal:
     recover_queue: bool = False
 
 
+#: Allow late native acceptance to settle without holding a terminal callback forever.
+_CALLBACK_INPUT_WAIT = timedelta(minutes=1)
+
+
 class _CallbackTurnInputsPending(RuntimeError):
     """The callback must wait until it can classify the Turn's accepted inputs."""
 
@@ -8645,10 +8649,23 @@ class ScheduledTaskService:
         self, run: dict[str, Any], callback_session_id: str, terminal_turn_id: str, status: str,
     ) -> str | None:
         """Keep reply and free-form error text out of a mixed Turn's cross-Session return."""
-        store = self.request_store.sqlite_backend
-        run_session_id = str(run.get("session_id") or "").strip()
-        if store is None or callback_session_id == run_session_id:
+        if not self._callback_reply_is_private(run, callback_session_id, terminal_turn_id):
             return None
+        outcome = status if status in {"failed", "canceled"} else "ended"
+        return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
+
+    def _callback_reply_is_private(
+        self, run: dict[str, Any], callback_session_id: str, terminal_turn_id: str,
+    ) -> bool:
+        run_session_id = str(run.get("session_id") or "").strip()
+        if callback_session_id == run_session_id:
+            return False
+        # Legacy/non-Turn Runs have neither link and keep their existing payload.
+        # If a Turn-bound Run lost attribution, never guess that its text is public.
+        turn_bound = bool(terminal_turn_id or run.get("delivery_id"))
+        store = self.request_store.sqlite_backend
+        if store is None:
+            return turn_bound
         from storage.message_deliveries import get_turn, turn_has_unresolved_steer
 
         with store.engine.connect() as conn:
@@ -8658,16 +8675,24 @@ class ScheduledTaskService:
             if turn is None or turn["session_id"] != run_session_id:
                 turn = conn.execute(dispatched_turn_query(str(run.get("id") or ""))).mappings().first()
             if turn is None:
-                return None
+                return turn_bound
             turn_id = str(turn["id"])
             # Check unresolved steers before reading accepted inputs, so a late
             # acceptance cannot slip between those reads and disclose the result.
-            if turn["state"] != "terminal" or turn_has_unresolved_steer(conn, turn_id):
-                raise _CallbackTurnInputsPending(turn_id)
-            if not turn_took_person_input(conn, turn_id):
-                return None
-        outcome = status if status in {"failed", "canceled"} else "ended"
-        return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
+            if turn["state"] == "terminal" and not turn_has_unresolved_steer(conn, turn_id):
+                return turn_took_person_input(conn, turn_id)
+        # The durable completion time keeps the deadline across restarts. A legacy
+        # or damaged timestamp cannot establish a wait: send the safe copy now.
+        try:
+            completed = datetime.fromisoformat(str(run.get("completed_at") or ""))
+        except ValueError:
+            return True
+        if completed.tzinfo is None:
+            completed = completed.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - completed
+        if timedelta(0) <= age < _CALLBACK_INPUT_WAIT:
+            raise _CallbackTurnInputsPending(turn_id)
+        return True
 
     def _build_callback_message(self, run: dict[str, Any]) -> str:
         status = _normalize_requested_run_status(run.get("status")) or str(run.get("status") or "")
