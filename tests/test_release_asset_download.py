@@ -260,20 +260,19 @@ def test_releases_listing_auth_is_unredirected(asset_server, monkeypatch, token)
     assert "Authorization" not in asset_server.headers[1]
 
 
-@pytest.mark.parametrize("code,reason,headers,body", [
-    (403, "rate limit exceeded", {}, b""),
-    (403, "Forbidden", {}, b'{"message":"API rate limit exceeded"}'),
-    (403, "Forbidden", {"X-RateLimit-Remaining": "0"}, b""),
-    (429, "Too Many Requests", {}, b""),
+@pytest.mark.parametrize("reason,headers,body", [
+    ("rate limit exceeded", {}, b""),
+    ("Forbidden", {}, b'{"message":"API rate limit exceeded"}'),
+    ("Forbidden", {"X-RateLimit-Remaining": "0"}, b""),
 ])
 @pytest.mark.parametrize("token_sent", [False, True])
-def test_manifest_cli_primary_limit_exits_with_one_safe_sentence(monkeypatch, tmp_path, code, reason, headers, body, token_sent):
+def test_manifest_cli_primary_limit_exits_with_one_safe_sentence(monkeypatch, tmp_path, reason, headers, body, token_sent):
     module = _load_prepare_script(monkeypatch)
     calls = []
 
     def opener(request, *, timeout):
         calls.append(request.full_url)
-        raise urllib.error.HTTPError(request.full_url, code, reason, headers, io.BytesIO(body))
+        raise urllib.error.HTTPError(request.full_url, 403, reason, headers, io.BytesIO(body))
 
     monkeypatch.setattr(module, "prepare_manifest", partial(module.prepare_manifest, opener=opener))
     monkeypatch.setattr("sys.argv", ["prepare", "--output", str(tmp_path / "manifest")])
@@ -285,24 +284,68 @@ def test_manifest_cli_primary_limit_exits_with_one_safe_sentence(monkeypatch, tm
     assert calls == [_LIST_URL] and not (tmp_path / "manifest").exists()
 
 
-@pytest.mark.parametrize("code", [403, 429])
-def test_secondary_api_limit_still_retries_and_reads_the_body_once(retry_clock, code):
+@pytest.mark.parametrize("code,reason,headers,body,outcome", [
+    (403, "Forbidden", {"X-RateLimit-Remaining": "0"}, b"", "primary"),
+    (403, "rate limit exceeded", {}, b"", "primary"),
+    (403, "Forbidden", {"Retry-After": "2", "X-RateLimit-Remaining": "0"}, b"secondary rate limit", "retry"),
+    (403, "Forbidden", {"X-RateLimit-Remaining": "4999"}, b"permission denied", "forbidden"),
+    (403, "Forbidden", {"Retry-After": "2", "X-RateLimit-Remaining": "4999"}, b'{"message":"please retry"}', "forbidden"),
+    (429, "Too Many Requests", {"Retry-After": "2"}, b"secondary rate limit", "retry"),
+    (429, "Too Many Requests", {"Retry-After": "2"}, b"", "retry"),
+    (429, "Too Many Requests", {}, b"", "budget"),
+    (500, "Internal Server Error", {}, b"", "retry"),
+])
+def test_direct_listing_only_translates_primary_403(retry_clock, monkeypatch, code, reason, headers, body, outcome):
     class ReadOnce(io.BytesIO):
         def read(self, size):
-            assert self.tell() == 0
+            assert not getattr(self, "already_read", False)
+            self.already_read = True
             return super().read(size)
 
-    error = urllib.error.HTTPError(_LIST_URL, code, "Forbidden", {"Retry-After": "2"}, ReadOnce(b"secondary rate limit"))
-    responses = [error, io.BytesIO(b"[]")]
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    error = urllib.error.HTTPError(_LIST_URL, code, reason, headers, ReadOnce(body))
+    success = io.BytesIO(b"[]")
+    responses = [error, success]
 
     def opener(request, *, timeout):
+        assert request.full_url == _LIST_URL
         result = responses.pop(0)
         if isinstance(result, Exception):
             raise result
         return result
 
-    assert downloads.read_bytes(_LIST_URL, opener=opener) == b"[]"
-    assert retry_clock.sleeps == [2.0] and not responses
+    def lookup():
+        return downloads.read_bytes(_LIST_URL, opener=opener)
+
+    if outcome == "retry":
+        assert lookup() == b"[]" and not responses
+        assert retry_clock.sleeps == ([2.0] if code != 500 else [1.5])
+        return
+    if outcome == "primary":
+        with pytest.raises(downloads.GitHubApiRateLimit) as caught:
+            lookup()
+        assert str(caught.value) == ("GitHub's API rate limit was reached (token sent: False); "
+                                     "set GITHUB_TOKEN for this step or rerun it later.")
+    elif outcome == "budget":
+        with pytest.raises(RuntimeError) as caught:
+            lookup()
+        assert str(caught.value) == f"GitHub rate limit exceeds the 30s retry budget; retry later: {error}"
+    else:
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            lookup()
+        assert caught.value is error
+    assert retry_clock.sleeps == [] and responses == [success]
+
+
+def test_primary_403_from_a_redirect_is_not_a_direct_listing_failure(retry_clock):
+    error = urllib.error.HTTPError(_LIST_URL + "&redirected", 403, "rate limit exceeded", {}, io.BytesIO())
+
+    def opener(request, *, timeout):
+        raise error
+
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        downloads.read_bytes(_LIST_URL, opener=opener)
+    assert caught.value is error and retry_clock.sleeps == []
 
 
 _OWN_URL = f"https://github.com/avibe-bot/avibe/releases/download/{RELEASE_TAG}/show-runtime-manifest.json"

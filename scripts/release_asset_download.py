@@ -48,8 +48,8 @@ def _rate_limit_kind(exc: urllib.error.HTTPError) -> str | None:
         headers = exc.headers or {}
         if "secondary rate limit" in body or "abuse detection mechanism" in body:
             exc._rate_limit_kind = "secondary"
-        elif (exc.code == 429 or headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After")
-              or "rate limit" in str(exc.reason).lower() or "rate limit" in body):
+        elif (headers.get("X-RateLimit-Remaining") == "0" or "rate limit" in str(exc.reason).lower()
+              or "rate limit" in body):
             exc._rate_limit_kind = "primary"
         else:
             exc._rate_limit_kind = None
@@ -332,10 +332,9 @@ def _with_response(
             return resolved_opener(candidate, timeout=min(_REQUEST_TIMEOUT, remaining))
         except urllib.error.HTTPError as exc:
             # Preserve the browser fallback for opportunistic asset API requests.
-            if (candidate is request and exc.code in (403, 429)
+            if (candidate is request and exc.code == 403 and exc.url == request.full_url
                     and urllib.parse.urlsplit(exc.url).netloc == "api.github.com" and _rate_limit_kind(exc) == "primary"):
-                # An unredirected header is absent on the redirected request.
-                token_sent = candidate.full_url == exc.url and candidate.has_header("Authorization")
+                token_sent = request.has_header("Authorization")
                 exc.close()
                 raise GitHubApiRateLimit(
                     f"GitHub's API rate limit was reached (token sent: {token_sent}); "
