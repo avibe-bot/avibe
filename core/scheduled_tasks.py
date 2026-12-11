@@ -607,12 +607,76 @@ class _PendingClaimedTerminal:
     recover_queue: bool = False
 
 
-#: Allow late native acceptance to settle without holding a terminal callback forever.
+#: Allow late native acceptance to settle without holding a Run return forever.
 _CALLBACK_INPUT_WAIT = timedelta(minutes=1)
 
 
-class _CallbackTurnInputsPending(RuntimeError):
-    """The callback must wait until it can classify the Turn's accepted inputs."""
+class TurnInputsPending(RuntimeError):
+    """The Turn's accepted inputs cannot yet be classified for a Run return."""
+
+
+def private_turn_result_message(
+    request_store: TaskExecutionStore, run: dict[str, Any], *, recipient_session_id: str | None = None,
+    wait_for_inputs: bool = True,
+) -> str | None:
+    """The shared no-reply text for callback and CLI egress, never for stored results."""
+    run_metadata = run.get("metadata")
+    terminal_turn_id = str(run_metadata.get("turn_id") or "").strip() if isinstance(run_metadata, dict) else ""
+    try:
+        private = _turn_result_is_private(request_store, run, recipient_session_id, terminal_turn_id)
+    except TurnInputsPending:
+        if wait_for_inputs:
+            raise
+        private = True
+    if not private:
+        return None
+    status = _normalize_requested_run_status(run.get("status"))
+    outcome = status if status in {"failed", "canceled"} else "ended"
+    return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
+
+
+def _turn_result_is_private(
+    request_store: TaskExecutionStore, run: dict[str, Any], recipient_session_id: str | None, terminal_turn_id: str,
+) -> bool:
+    run_session_id = str(run.get("session_id") or "").strip()
+    if recipient_session_id == run_session_id:
+        return False
+    delivery_id = str(run.get("delivery_id") or "").strip()
+    store = request_store.sqlite_backend
+    if store is None:
+        # Without the store, a referenced Delivery cannot be classified as queued or accepted.
+        return bool(terminal_turn_id or delivery_id)
+    from storage.message_deliveries import get_delivery, get_turn, turn_has_unresolved_steer
+
+    with store.engine.connect() as conn:
+        # Terminal output records its Turn explicitly. Older or resultless
+        # Runs can instead be attributed by the Delivery that took them.
+        turn = get_turn(conn, terminal_turn_id) if terminal_turn_id else None
+        if turn is None or turn["session_id"] != run_session_id:
+            delivery = get_delivery(conn, delivery_id) if delivery_id else None
+            delivery_turn_id = delivery.get("turn_id") if delivery else None
+            turn = get_turn(conn, delivery_turn_id) if delivery_turn_id else None
+            if turn is None or turn["session_id"] != run_session_id:
+                # Admission assigns a Delivery ID before any Turn takes it.
+                # A queued failure still owes its original reason, not a claim that it replied.
+                return bool(terminal_turn_id or delivery_turn_id or (delivery and delivery["state"] == "accepted"))
+        turn_id = str(turn["id"])
+        # Check unresolved steers before reading accepted inputs, so a late
+        # acceptance cannot slip between those reads and disclose the result.
+        if turn["state"] == "terminal" and not turn_has_unresolved_steer(conn, turn_id):
+            return turn_took_person_input(conn, turn_id)
+    # The durable completion time keeps the deadline across restarts. A legacy
+    # or damaged timestamp cannot establish a wait: send the safe copy now.
+    try:
+        completed = datetime.fromisoformat(str(run.get("completed_at") or ""))
+    except ValueError:
+        return True
+    if completed.tzinfo is None:
+        completed = completed.replace(tzinfo=timezone.utc)
+    age = datetime.now(timezone.utc) - completed
+    if timedelta(0) <= age < _CALLBACK_INPUT_WAIT:
+        raise TurnInputsPending(turn_id)
+    return True
 
 
 class _TerminalDefinitionProjectionError(RuntimeError):
@@ -6628,7 +6692,7 @@ class ScheduledTaskService:
                 self._enqueue_callback_run,
                 run,
             )
-        except _CallbackTurnInputsPending:
+        except TurnInputsPending:
             # Keep the callback pending; the lane backs off and retries this Session.
             return False
         except Exception as exc:
@@ -8619,7 +8683,7 @@ class ScheduledTaskService:
         )
         if failure_only and status not in {"failed", "canceled"}:
             return None
-        private_message = self._private_callback_message(run, callback_session_id, terminal_turn_id, status)
+        private_message = private_turn_result_message(self.request_store, run, recipient_session_id=callback_session_id)
         if status in {"failed", "canceled"}:
             terminal_message = private_message or self._did_not_complete_text(run, status=status)
             # No callback was asked for on a failure-only Run. An explicit
@@ -8644,58 +8708,6 @@ class ScheduledTaskService:
             parent_run_id=run_id or None,
             metadata=callback_metadata,
         )
-
-    def _private_callback_message(
-        self, run: dict[str, Any], callback_session_id: str, terminal_turn_id: str, status: str,
-    ) -> str | None:
-        """Keep reply and free-form error text out of a mixed Turn's cross-Session return."""
-        if not self._callback_reply_is_private(run, callback_session_id, terminal_turn_id):
-            return None
-        outcome = status if status in {"failed", "canceled"} else "ended"
-        return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
-
-    def _callback_reply_is_private(
-        self, run: dict[str, Any], callback_session_id: str, terminal_turn_id: str,
-    ) -> bool:
-        run_session_id = str(run.get("session_id") or "").strip()
-        if callback_session_id == run_session_id:
-            return False
-        delivery_id = str(run.get("delivery_id") or "").strip()
-        store = self.request_store.sqlite_backend
-        if store is None:
-            # Without the store, a referenced Delivery cannot be classified as queued or accepted.
-            return bool(terminal_turn_id or delivery_id)
-        from storage.message_deliveries import get_delivery, get_turn, turn_has_unresolved_steer
-
-        with store.engine.connect() as conn:
-            # Terminal output records its Turn explicitly. Older or resultless
-            # Runs can instead be attributed by the Delivery that took them.
-            turn = get_turn(conn, terminal_turn_id) if terminal_turn_id else None
-            if turn is None or turn["session_id"] != run_session_id:
-                delivery = get_delivery(conn, delivery_id) if delivery_id else None
-                delivery_turn_id = delivery.get("turn_id") if delivery else None
-                turn = get_turn(conn, delivery_turn_id) if delivery_turn_id else None
-                if turn is None or turn["session_id"] != run_session_id:
-                    # Admission assigns a Delivery ID before any Turn takes it.
-                    # A queued failure still owes its original reason, not a claim that it replied.
-                    return bool(terminal_turn_id or delivery_turn_id or (delivery and delivery["state"] == "accepted"))
-            turn_id = str(turn["id"])
-            # Check unresolved steers before reading accepted inputs, so a late
-            # acceptance cannot slip between those reads and disclose the result.
-            if turn["state"] == "terminal" and not turn_has_unresolved_steer(conn, turn_id):
-                return turn_took_person_input(conn, turn_id)
-        # The durable completion time keeps the deadline across restarts. A legacy
-        # or damaged timestamp cannot establish a wait: send the safe copy now.
-        try:
-            completed = datetime.fromisoformat(str(run.get("completed_at") or ""))
-        except ValueError:
-            return True
-        if completed.tzinfo is None:
-            completed = completed.replace(tzinfo=timezone.utc)
-        age = datetime.now(timezone.utc) - completed
-        if timedelta(0) <= age < _CALLBACK_INPUT_WAIT:
-            raise _CallbackTurnInputsPending(turn_id)
-        return True
 
     def _build_callback_message(self, run: dict[str, Any]) -> str:
         status = _normalize_requested_run_status(run.get("status")) or str(run.get("status") or "")

@@ -1063,7 +1063,12 @@ Failed, cancelled, or interrupted runs still notify the caller. For a Turn that
 took input from a person, a failure notice or legacy callback to another Session
 reports the outcome without sharing the reply. If the Turn or a steer has not
 settled one minute after the Run ends, Avibe sends the notice without the reply.
-Use `--sync` only when the terminal should wait for completion.
+Use `--sync` only when the terminal should wait for completion. If the Run's
+Turn also took a person's input, the CLI reports the outcome without returning
+the reply. A terminal Run can still be waiting for its Turn or a late steer:
+`--sync` waits for that to settle until the same one-minute limit or its own
+wait timeout, whichever comes first. If the Run already ended but its inputs
+are still uncertain, the CLI returns only the outcome.
 
 Use `--no-reply` on an existing `--session-id` or `--bot` message for
 informational work: it creates no delegation or receipt, does not re-arm an
@@ -1104,7 +1109,12 @@ lists valid values.
 ## 5.4 `vibe runs`
 
 `vibe runs` inspects concrete Agent Run records produced by tasks, watches, or
-direct Agent Run calls.
+direct Agent Run calls. The CLI cannot reliably distinguish a person at the
+terminal from a Session, so both see the same protected result for a Run whose
+Turn also took a person's input. A one-shot read does not wait for unresolved
+Turn input. Interim replies are not printed while the Run is still active.
+A settled Harness-only reply and the reason for a Run that never reached a Turn
+remain available. The Web transcript and Runs view retain the full record.
 
 ### Supported subcommands
 

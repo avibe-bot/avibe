@@ -15,7 +15,9 @@ import pytest
 from config import paths
 from core.system_prompt_injection import build_system_prompt_injection
 from modules.im.base import MessageContext
+from storage import message_deliveries
 from storage.background import SQLiteBackgroundTaskStore
+from storage.models import agent_sessions
 from vibe import cli
 
 
@@ -439,6 +441,26 @@ def test_runs_show_prints_each_fact_once_without_delivery_bookkeeping(monkeypatc
     provenance = {"turn_id": "trn_1", "run_id": "run-delegate", "detached": False}
     store = SQLiteBackgroundTaskStore()
     try:
+        with store.engine.begin() as conn:
+            now = "2026-05-25T00:00:00+00:00"
+            conn.execute(agent_sessions.insert().values(
+                id="ses-delegate", session_anchor="ses-delegate", agent_backend="codex", agent_variant="codex",
+                native_session_id="", status="active", metadata_json="{}", created_at=now, updated_at=now,
+            ))
+            delivery = message_deliveries.insert_delivery(
+                conn, delivery_id="delivery-1", session_id="ses-delegate", priority="p3", state="queued",
+                dispatch_text="Review PR #1.", snapshot=message_deliveries.message_snapshot(
+                    scope_id=None, session_id="ses-delegate", platform="avibe", author="harness", source="harness",
+                    message_type="harness", text="Review PR #1.",
+                ),
+            )
+            message_deliveries.claim_start_batch(
+                conn, turn_id="trn_1", session_id="ses-delegate", backend="codex", deliveries=[delivery],
+                dispatch_text="Review PR #1.", attempt_id="attempt-1",
+            )
+            message_deliveries.terminalize_turn(
+                conn, "trn_1", outcome="completed", settled_by="terminal_result", evidence_kind="terminal_result",
+            )
         store.enqueue_run(
             {
                 "id": "run-delegate",
