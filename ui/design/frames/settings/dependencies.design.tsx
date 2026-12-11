@@ -41,6 +41,18 @@ const broken = [
   dep('tmux', '3.5a', { required: false }),
 ];
 
+// Voice hardware's plugin is listed once installed (on the voice hardware page), Owner-only.
+const voicebox = {
+  ok: true, enabled: true, model: 'm5stack-cores3', models: [{ id: 'm5stack-cores3', name: 'M5Stack CoreS3' }],
+  host_name: 'Studio Mac', bots: [{ id: 'main', name: 'Vibey' }], installed: true, state_unavailable: false,
+  running: false, paired: true, binding: null, ota_address: null, can_unpair: true,
+  plugin: { state: 'installed', source: 'shipped', version: '1.5.2', download_size: null },
+};
+const withVoiceHardware = settingsFixtures({
+  '/api/dependencies': { ok: true, deps: current },
+  '/api/settings/experimental/voicebox': voicebox,
+});
+
 const designFrames = frames([
   {
     name: 'default',
@@ -60,6 +72,27 @@ const designFrames = frames([
     status: 'shipped',
     route,
     fixtures: settingsFixtures({ '/api/dependencies': { ok: true, deps: broken } }),
+    render: page,
+  },
+  {
+    name: 'voice-hardware',
+    title: '设置 · 依赖 · 已装语音硬件插件（版本、重装、卸载）',
+    width: 1440,
+    height: 1000,
+    status: 'shipped',
+    route,
+    fixtures: withVoiceHardware,
+    render: page,
+  },
+  {
+    name: 'voice-hardware-uninstall',
+    title: '设置 · 依赖 · 卸载语音硬件插件的确认（保留配对）',
+    width: 1440,
+    height: 1000,
+    status: 'shipped',
+    route,
+    fixtures: withVoiceHardware,
+    click: ['[data-voicebox=uninstall]'],
     render: page,
   },
   {

@@ -133,7 +133,7 @@ function VoiceHardwareDependencyRow() {
               {working === 'reinstall' ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
               {t(working === 'reinstall' ? 'settings.dependencies.installing' : 'settings.dependencies.reinstall')}
             </Button>
-            <Button variant="destructive-soft" size="xs" disabled={working !== null} onClick={() => setConfirming(true)}>
+            <Button variant="destructive-soft" size="xs" disabled={working !== null} onClick={() => setConfirming(true)} data-voicebox="uninstall">
               {t('settings.dependencies.items.voice-hardware.uninstall')}
             </Button>
           </>
