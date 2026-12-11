@@ -2,7 +2,7 @@
 // `DevicesPageView`. Every change goes to the instance and the page then reads again; nothing
 // is shown as done before the instance said so. Routes: `/settings/remote-access` (the page) and
 // `/settings/remote-access/activity` (the full list).
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
@@ -13,10 +13,12 @@ import { useDesktopClaimRequest } from '@/desktop/useDesktopClaimRequest';
 import { useToast } from '@/context/ToastContext';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
+import { useLatestRef } from '@/lib/useLatestRef';
 import { copyTextToClipboard } from '@/lib/utils';
 import { DevicesApiError, LostAnswer, devicesApi as api } from './api';
 import { awayOnClaim, returnRefusal } from './claimFlow';
-import { DevicesPageView } from './DevicesPageView';
+import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
+import { computeDevicesTimeDisplayKey, enrichDevicesWithActivity, keepIfEqual, useStableOptimizeState } from './devicesPerf';
 import { deviceName } from './format';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
 import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
@@ -35,6 +37,13 @@ const FOLLOW_STEPS_MS = [2_000, 4_000, 8_000, 15_000];
 /** How long one thing is followed. After that the ordinary refresh is what reads. */
 const FOLLOW_FOR_MS = 120_000;
 const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null, deviceClearAction: null };
+const MemoDevicesPageView = memo(function MemoDevicesPageView({
+  timeDisplayKey: _timeDisplayKey,
+  ...props
+}: DevicesPageViewProps & { timeDisplayKey: string }) {
+  void _timeDisplayKey;
+  return <DevicesPageView {...props} />;
+});
 
 const hostOf = (status: RemoteAccessStatus | null): string | null => {
   if (!status?.public_url) return null;
@@ -128,7 +137,7 @@ export function DevicesPage() {
     const result = { readable: read !== null, status: read };
     if (!current()) return result;
     if (devices.status === 'fulfilled') {
-      setSnapshot(devices.value);
+      setSnapshot((prev) => keepIfEqual(prev, devices.value));
       setListRead('known');
       // Drop any open Clear confirmation whose action the instance no longer offers.
       setConfirm((current) => {
@@ -142,11 +151,12 @@ export function DevicesPage() {
     }
     if (reads) {
       if (remote.status === 'fulfilled' && remote.value && typeof remote.value.paired === 'boolean') {
-        setStatus(remote.value);
+        const nextStatus = remote.value;
+        setStatus((prev) => keepIfEqual(prev, nextStatus));
         setStatusRead('known');
         // Read again through a tunnel that was supposed to be gone: it was not turned off after
         // all. What is known is only that the answer was lost.
-        if (remote.value.running) setProblem((current) => (current === 'offFromAfar' || current === 'closedFromAfar' ? 'lost' : current));
+        if (nextStatus.running) setProblem((current) => (current === 'offFromAfar' || current === 'closedFromAfar' ? 'lost' : current));
       } else if (!closingFromAfar.current && !restrictingFromAfar.current) {
         setStatusRead('unknown');
       }
@@ -167,11 +177,12 @@ export function DevicesPage() {
     if (!current()) return result;
     if (events.status === 'fulfilled') {
       const page = events.value;
-      setFeed((current) => joinNewest(current, page));
+      setFeed((current) => keepIfEqual(current, joinNewest(current, page)));
     }
     // The notice must be seen; a failed read leaves the last answer as it was.
     if (owner && address.status === 'fulfilled') {
-      setUnrecognizedChange(address.value?.unrecognizedChange ? { hostname: address.value.unrecognizedChange.hostname } : undefined);
+      const nextUnrecognized = address.value?.unrecognizedChange ? { hostname: address.value.unrecognizedChange.hostname } : undefined;
+      setUnrecognizedChange((prev) => keepIfEqual(prev, nextUnrecognized));
     }
     return result;
   }, [language, owner, reads, t]);
@@ -219,9 +230,10 @@ export function DevicesPage() {
   }, [load, rebindReturn]);
 
   const onStatus = useCallback((next: RemoteAccessStatus) => {
-    setStatus(next);
+    setStatus((prev) => keepIfEqual(prev, next));
   }, []);
   const { optimize, recovering, run: optimizeRoute } = useOptimizeRoute({ status, now, onStatus, refresh: load });
+  const stableOptimize = useStableOptimizeState(optimize);
   // An evaluation that is running, and a connector still starting or connecting, are followed until they end.
   const startingStill = justStarted && Boolean(status) && (!status?.paired || !hostOf(status) || !(status.running || status.pid_state === 'unknown'));
   const connecting = startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting');
@@ -289,46 +301,79 @@ export function DevicesPage() {
   // Once remote access was turned off from afar, the list on the page is the last one read: the
   // connections it names are the ones that were just closed, so no path is said for them.
   const closed = problem === 'offFromAfar' || problem === 'closedFromAfar';
-  const devices = useMemo<Device[]>(() => snapshot.devices.map((each) => ({
-    ...each,
-    online: closed && each.kind !== 'host' ? undefined : each.online,
-    recent: activity.filter((item) => item.deviceId === each.id).slice(0, 3),
-  })), [activity, closed, snapshot.devices]);
-  const opened = devices.find((each) => each.id === detail);
-  const selfAccount = devices.find((each) => each.self)?.account;
-  const host = hostOf(status);
+  const devices = useMemo<Device[]>(
+    () => enrichDevicesWithActivity(snapshot.devices, activity, closed),
+    [activity, closed, snapshot.devices],
+  );
+  const opened = useMemo(() => devices.find((each) => each.id === detail), [detail, devices]);
+  const selfAccount = useMemo(() => devices.find((each) => each.self)?.account, [devices]);
+  const host = useMemo(() => hostOf(status), [status]);
 
-  let reach: Reach;
-  if (flow.lost) reach = { state: 'moved', host: flow.lost.host };
-  else if (flow.phase === 'waiting') reach = { state: 'starting', waiting: true };
-  else if (flow.phase === 'retrying') reach = { state: 'starting', retrying: true };
-  else if (flow.phase === 'binding') reach = { state: 'starting' };
-  else if (statusRead !== 'known' || !status) reach = { state: statusRead === 'loading' ? 'loading' : 'unknown' };
-  // Just after this page turned it on or bound it, a state read before that (not bound, not
-  // running) is not a close: nothing closed it, so it is still starting.
-  else if (startingStill) reach = { state: 'starting' };
-  // Inside Avibe Desktop this computer is bound by the App's own account sign-in, not by a claim
-  // from this page.
-  // Binding is the owner's: anyone else is offered nothing on an instance that is not bound.
-  else if ((!status.paired || !host) && !owner) reach = { state: 'unknown' };
-  // An Avibe this computer's own record calls an organization's is not bound by a person's claim,
-  // from here or from the App: the page says so and offers nothing.
-  else if ((!status.paired || !host) && instanceKind === 'organization') reach = { state: 'off', surface: 'browser', problem: { code: 'organization' } };
-  else if ((!status.paired || !host) && hasDesktopClient()) reach = { state: 'off', surface: 'desktop', busy: claimRequest.requested };
-  else if (!status.paired || !host) reach = { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
-  else if (status.running || status.pid_state === 'unknown') {
-    const tunnel = tunnelFromStatus(status, now, justStarted);
-    reach = {
-      state: 'on',
-      host,
-      // The owner's own account, where this session carries one (at the computer itself it does not).
-      account: owner ? selfAccount : undefined,
-      tunnel: tunnel.state,
-      ms: tunnel.ms,
-      direct: status.direct?.enabled === true && status.direct.state === 'running',
-      busy: switching,
-    };
-  } else reach = { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching };
+  const desktopClient = hasDesktopClient();
+  const statusPaired = status?.paired;
+  const statusRunning = status?.running;
+  const statusPidState = status?.pid_state;
+  const statusDirectOn = status?.direct?.enabled === true && status.direct.state === 'running';
+  const liveTunnel = status && (statusRunning || statusPidState === 'unknown')
+    ? tunnelFromStatus(status, now, justStarted)
+    : null;
+  const liveTunnelState = liveTunnel?.state;
+  const liveTunnelMs = liveTunnel?.ms;
+  const flowLostHost = flow.lost?.host;
+  const hasFlowLost = Boolean(flow.lost);
+
+  const reach = useMemo<Reach>((): Reach => {
+    if (hasFlowLost) return { state: 'moved', host: flowLostHost };
+    if (flow.phase === 'waiting') return { state: 'starting', waiting: true };
+    if (flow.phase === 'retrying') return { state: 'starting', retrying: true };
+    if (flow.phase === 'binding') return { state: 'starting' };
+    if (statusRead !== 'known' || statusPaired === undefined) return statusRead === 'loading' ? { state: 'loading' } : { state: 'unknown' };
+    // Just after this page turned it on or bound it, a state read before that (not bound, not
+    // running) is not a close: nothing closed it, so it is still starting.
+    if (startingStill) return { state: 'starting' };
+    // Inside Avibe Desktop this computer is bound by the App's own account sign-in, not by a claim
+    // from this page.
+    // Binding is the owner's: anyone else is offered nothing on an instance that is not bound.
+    if ((!statusPaired || !host) && !owner) return { state: 'unknown' };
+    // An Avibe this computer's own record calls an organization's is not bound by a person's claim,
+    // from here or from the App: the page says so and offers nothing.
+    if ((!statusPaired || !host) && instanceKind === 'organization') return { state: 'off', surface: 'browser', problem: { code: 'organization' } };
+    if ((!statusPaired || !host) && desktopClient) return { state: 'off', surface: 'desktop', busy: claimRequest.requested };
+    if (!statusPaired || !host) return { state: 'off', surface: 'browser', busy: flow.phase === 'sending', problem: claimIssue };
+    if (statusRunning || statusPidState === 'unknown') {
+      return {
+        state: 'on',
+        host,
+        // The owner's own account, where this session carries one (at the computer itself it does not).
+        account: owner ? selfAccount : undefined,
+        tunnel: liveTunnelState ?? 'unknown',
+        ms: liveTunnelMs,
+        direct: statusDirectOn,
+        busy: switching,
+      };
+    }
+    return { state: 'paused', host, account: owner ? selfAccount : undefined, busy: switching };
+  }, [
+    claimIssue,
+    claimRequest.requested,
+    desktopClient,
+    flow.phase,
+    flowLostHost,
+    hasFlowLost,
+    host,
+    instanceKind,
+    liveTunnelMs,
+    liveTunnelState,
+    owner,
+    selfAccount,
+    startingStill,
+    statusDirectOn,
+    statusPaired,
+    statusPidState,
+    statusRead,
+    statusRunning,
+    switching,
+  ]);
 
   // An answer that never arrived says nothing about what happened: the page reads again and says
   // that it does not know, never that it failed.
@@ -443,14 +488,28 @@ export function DevicesPage() {
     showToast(t('devices.signedOut.toast', { device: deviceName(t, device) }), 'success');
   }), [act, t, showToast]);
 
-  const confirmed = () => {
-    if (confirm === 'turn-off') return void switchRemoteAccess(false);
-    if (confirm === 'this-computer-only') return void restrictToThisComputer(true);
-    if (confirm === 'health-off' && opened) {
-      return void act(async () => { await api.revokeHealth(opened.id); });
+  const devicesRef = useLatestRef(devices);
+  const openedRef = useLatestRef(opened);
+  const confirmRef = useLatestRef(confirm);
+  const snapshotRef = useLatestRef(snapshot);
+  const hostRef = useLatestRef(host);
+  const flowRef = useLatestRef(flow);
+  const claimRequestRef = useLatestRef(claimRequest);
+  const readsRef = useLatestRef(reads);
+  const statusReadRef = useLatestRef(statusRead);
+  const listReadRef = useLatestRef(listRead);
+  const loadOlderRef = useLatestRef(loadOlder);
+
+  const confirmed = useCallback(() => {
+    const currentConfirm = confirmRef.current;
+    const currentOpened = openedRef.current;
+    if (currentConfirm === 'turn-off') return void switchRemoteAccess(false);
+    if (currentConfirm === 'this-computer-only') return void restrictToThisComputer(true);
+    if (currentConfirm === 'health-off' && currentOpened) {
+      return void act(async () => { await api.revokeHealth(currentOpened.id); });
     }
-    if (confirm === 'health-clear') {
-      if (snapshot.deviceClearAction !== 'health') {
+    if (currentConfirm === 'health-clear') {
+      if (snapshotRef.current.deviceClearAction !== 'health') {
         setConfirm(undefined);
         return undefined;
       }
@@ -468,8 +527,8 @@ export function DevicesPage() {
         showToast(t('devices.health.clearedToast'), 'success');
       });
     }
-    if (confirm === 'storage-clear') {
-      if (snapshot.deviceClearAction !== 'storage') {
+    if (currentConfirm === 'storage-clear') {
+      if (snapshotRef.current.deviceClearAction !== 'storage') {
         setConfirm(undefined);
         return undefined;
       }
@@ -506,7 +565,7 @@ export function DevicesPage() {
         }
       })();
     }
-    if (confirm === 'remove-others' || confirm === 'remove-all-remote') {
+    if (currentConfirm === 'remove-others' || currentConfirm === 'remove-all-remote') {
       return void act(async () => {
         const answer = await api.signOutOthers();
         // Only the devices the instance says it signed out leave at once: from afar that is the
@@ -518,15 +577,15 @@ export function DevicesPage() {
         showToast(t('devices.signedOut.toastOthers'), 'success');
       });
     }
-    if (typeof confirm === 'object') {
-      const { unlinkedHealth } = confirm;
+    if (typeof currentConfirm === 'object') {
+      const { unlinkedHealth } = currentConfirm;
       return void act(async () => { await api.revokeUnlinkedHealth(unlinkedHealth); });
     }
     return undefined;
-  };
+  }, [act, confirmRef, load, openedRef, restrictToThisComputer, showToast, snapshotRef, switchRemoteAccess, t]);
 
-  const changeFunction = (deviceId: string, kind: FunctionKind, on: boolean) => {
-    const device = devices.find((each) => each.id === deviceId);
+  const changeFunction = useCallback((deviceId: string, kind: FunctionKind, on: boolean) => {
+    const device = devicesRef.current.find((each) => each.id === deviceId);
     const fn = device?.functions.find((each) => each.kind === kind);
     if (!device || !fn || kind === 'computerUse') return;
     if (kind === 'health') {
@@ -544,21 +603,94 @@ export function DevicesPage() {
       }
       await load();
     })();
-  };
+  }, [devicesRef, failed, load]);
 
-  const copy = (url: string) => {
+  const copy = useCallback((url: string) => {
     void copyTextToClipboard(url).then((ok) => { if (ok) showToast(t('common.copied'), 'success'); });
-  };
+  }, [showToast, t]);
+
+  const originalAccountFlag = (location.state as Record<string, unknown> | null)?.[NAME_WITH_ORIGINAL_ACCOUNT] === true;
+  const unbindProp = useMemo(() => (
+    snapshot.unbind?.state === 'unbinding'
+      ? ({ state: 'unbinding' } as const)
+      : snapshot.unbind?.state === 'unbound'
+        ? ({
+          state: 'done',
+          host: snapshot.unbind.host,
+          releaseAt: snapshot.unbind.releaseAt,
+          holdDays: 30,
+          // Binding as a new computer, of another account's Avibe: the name is that account's.
+          originalAccount: originalAccountFlag || undefined,
+        } as const)
+        : undefined
+  ), [originalAccountFlag, snapshot.unbind]);
+
+  const handleTurnOn = useCallback(() => {
+    // The Desktop binds in the shell's own claim dialog; this page reads the result when shown again.
+    if (hasDesktopClient()) { claimRequestRef.current.request(); return; }
+    setClaimIssue(undefined); void flowRef.current.start();
+  }, [claimRequestRef, flowRef]);
+  const handleCancelClaim = useCallback((id?: string) => { setClaimIssue(undefined); void flowRef.current.cancel(id); }, [flowRef]);
+  const handleRemoteAccessChange = useCallback((on: boolean) => {
+    if (!on && turnOffNeedsConfirm(devicesRef.current)) setConfirm('turn-off');
+    else void switchRemoteAccess(on);
+  }, [devicesRef, switchRemoteAccess]);
+  const handleRetry = useCallback(() => {
+    if (readsRef.current && statusReadRef.current !== 'known') setStatusRead('loading');
+    if (listReadRef.current !== 'known') setListRead('loading');
+    void load();
+  }, [listReadRef, load, readsRef, statusReadRef]);
+  const handleCopyAddress = useCallback(() => { if (hostRef.current) copy(instanceUrl(hostRef.current)); }, [copy, hostRef]);
+  const handleOpenAddress = useCallback(() => { if (hostRef.current) openLinkInNewContext(instanceUrl(hostRef.current), 'noopener,noreferrer'); }, [hostRef]);
+  const handleOpenConnection = useCallback(() => go(CONNECTION_PATH), [go]);
+  const handleOpenRebind = useCallback(() => go(`${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`), [go]);
+  const handleThisComputerOnly = useCallback(() => {
+    // On the computer itself nothing is lost by it; from another device, that device is shut out.
+    if (devicesRef.current.find((each) => each.kind === 'host')?.self) void restrictToThisComputer(false);
+    else setConfirm('this-computer-only');
+  }, [devicesRef, restrictToThisComputer]);
+  const handleOpenDevice = useCallback((id: string) => setDetail(id), []);
+  const handleCloseDevice = useCallback(() => setDetail(undefined), []);
+  const handleSignOutDevice = useCallback((id: string) => {
+    const device = devicesRef.current.find((each) => each.id === id);
+    if (!device) return;
+    setDetail(id);
+    void signOut(device);
+  }, [devicesRef, signOut]);
+  const handleSignOutOthers = useCallback(
+    () => setConfirm(snapshotRef.current.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others'),
+    [snapshotRef],
+  );
+  const handleDisconnectHealth = useCallback((id: string) => setConfirm({ unlinkedHealth: id }), []);
+  const handleClearHealth = useCallback(() => setConfirm('health-clear'), []);
+  const handleClearStorage = useCallback(() => setConfirm('storage-clear'), []);
+  const handleCancelConfirm = useCallback(() => setConfirm(undefined), []);
+  const handleDismissNotice = useCallback(() => setProblem(undefined), []);
+  const handleShowActivity = useCallback(() => go(DEVICES_ACTIVITY_PATH), [go]);
+  const handleMoreActivity = useCallback(() => { void loadOlderRef.current(); }, [loadOlderRef]);
+  const handleAddDevice = useCallback(
+    () => setAdd(snapshotRef.current.deviceStorage?.state === 'waiting' || snapshotRef.current.deviceStorage?.state === 'unusable' ? 'computer' : 'iphone'),
+    [snapshotRef],
+  );
+  const handleCloseAdd = useCallback(() => setAdd(undefined), []);
+  const handleOpenDownloads = useCallback(() => openLinkInNewContext(AVIBE_DOWNLOAD_URL, 'noopener,noreferrer'), []);
+  const handleBack = useCallback(() => go(DEVICES_PATH), [go]);
+
+  const timeDisplayKey = useMemo(
+    () => computeDevicesTimeDisplayKey(devices, activity, snapshot.unlinkedHealth, now),
+    [activity, devices, now, snapshot.unlinkedHealth],
+  );
 
   return (
-    <DevicesPageView
+    <MemoDevicesPageView
+      timeDisplayKey={timeDisplayKey}
       reach={reach}
       devices={devices}
       list={listRead === 'known' ? undefined : listRead}
       activity={activity}
       viewer={owner ? 'owner' : 'member'}
       operate={operate}
-      optimize={operate ? optimize : undefined}
+      optimize={operate ? stableOptimize : undefined}
       onOptimizeRoute={optimizeRoute}
       viewerAccount={selfAccount}
       bulk={snapshot.bulk}
@@ -567,14 +699,7 @@ export function DevicesPage() {
       unrecognizedChange={unrecognizedChange}
       // 「解除绑定」 as the instance reports it: running, or done, with the name it had and its day
       // (30 days where the instance gives none).
-      unbind={snapshot.unbind?.state === 'unbinding' ? { state: 'unbinding' }
-        : snapshot.unbind?.state === 'unbound'
-          ? {
-            state: 'done', host: snapshot.unbind.host, releaseAt: snapshot.unbind.releaseAt, holdDays: 30,
-            // Binding as a new computer, of another account's Avibe: the name is that account's.
-            originalAccount: (location.state as Record<string, unknown> | null)?.[NAME_WITH_ORIGINAL_ACCOUNT] === true || undefined,
-          }
-          : undefined}
+      unbind={unbindProp}
       proxyAccess={snapshot.proxyAccess}
       deviceChannelWait={snapshot.deviceChannelWait}
       deviceChannelRestart={snapshot.deviceChannelRestart}
@@ -587,55 +712,35 @@ export function DevicesPage() {
       busy={busy || switching}
       add={add}
       view={location.pathname.replace(/\/+$/, '') === DEVICES_ACTIVITY_PATH ? 'activity' : 'page'}
-      onTurnOn={() => {
-        // The Desktop binds in the shell's own claim dialog; this page reads the result when shown again.
-        if (hasDesktopClient()) { claimRequest.request(); return; }
-        setClaimIssue(undefined); void flow.start();
-      }}
-      onCancelClaim={(id) => { setClaimIssue(undefined); void flow.cancel(id); }}
-      onRemoteAccessChange={(on) => {
-        if (!on && turnOffNeedsConfirm(devices)) setConfirm('turn-off');
-        else void switchRemoteAccess(on);
-      }}
-      onRetry={() => {
-        if (reads && statusRead !== 'known') setStatusRead('loading');
-        if (listRead !== 'known') setListRead('loading');
-        void load();
-      }}
-      onCopyAddress={() => { if (host) copy(instanceUrl(host)); }}
-      onOpenAddress={() => { if (host) openLinkInNewContext(instanceUrl(host), 'noopener,noreferrer'); }}
-      onOpenConnection={() => go(CONNECTION_PATH)}
-      onOpenRebind={() => go(`${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`)}
-      onThisComputerOnly={() => {
-        // On the computer itself nothing is lost by it; from another device, that device is shut out.
-        if (devices.find((each) => each.kind === 'host')?.self) void restrictToThisComputer(false);
-        else setConfirm('this-computer-only');
-      }}
-      onOpenDevice={(id) => setDetail(id)}
-      onCloseDevice={() => setDetail(undefined)}
+      onTurnOn={handleTurnOn}
+      onCancelClaim={handleCancelClaim}
+      onRemoteAccessChange={handleRemoteAccessChange}
+      onRetry={handleRetry}
+      onCopyAddress={handleCopyAddress}
+      onOpenAddress={handleOpenAddress}
+      onOpenConnection={handleOpenConnection}
+      onOpenRebind={handleOpenRebind}
+      onThisComputerOnly={handleThisComputerOnly}
+      onOpenDevice={handleOpenDevice}
+      onCloseDevice={handleCloseDevice}
       onFunctionChange={changeFunction}
-      onSignOutDevice={(id) => {
-        const device = devices.find((each) => each.id === id);
-        if (!device) return;
-        setDetail(id);
-        void signOut(device);
-      }}
-      onSignOutOthers={() => setConfirm(snapshot.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others')}
-      onDisconnectHealth={(id) => setConfirm({ unlinkedHealth: id })}
-      onClearHealth={() => setConfirm('health-clear')}
-      onClearStorage={() => setConfirm('storage-clear')}
+      onSignOutDevice={handleSignOutDevice}
+      onSignOutOthers={handleSignOutOthers}
+      onDisconnectHealth={handleDisconnectHealth}
+      onClearHealth={handleClearHealth}
+      onClearStorage={handleClearStorage}
       onConfirm={confirmed}
-      onCancelConfirm={() => setConfirm(undefined)}
-      onDismissNotice={() => { setProblem(undefined); }}
-      onShowActivity={() => go(DEVICES_ACTIVITY_PATH)}
+      onCancelConfirm={handleCancelConfirm}
+      onDismissNotice={handleDismissNotice}
+      onShowActivity={handleShowActivity}
       moreActivity={nextCursor ? (loadingOlder ? 'loading' : 'available') : undefined}
-      onMoreActivity={() => { void loadOlder(); }}
-      onAddDevice={() => setAdd(snapshot.deviceStorage?.state === 'waiting' || snapshot.deviceStorage?.state === 'unusable' ? 'computer' : 'iphone')}
+      onMoreActivity={handleMoreActivity}
+      onAddDevice={handleAddDevice}
       onAddKindChange={setAdd}
-      onCloseAdd={() => setAdd(undefined)}
-      onOpenDownloads={() => openLinkInNewContext(AVIBE_DOWNLOAD_URL, 'noopener,noreferrer')}
+      onCloseAdd={handleCloseAdd}
+      onOpenDownloads={handleOpenDownloads}
       onCopyLink={copy}
-      onBack={() => go(DEVICES_PATH)}
+      onBack={handleBack}
     />
   );
 }
