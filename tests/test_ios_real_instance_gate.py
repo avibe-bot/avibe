@@ -1089,18 +1089,24 @@ def test_verdict_and_timing_workflow_steps_are_secret_free_and_run_workflows_own
         assert ("note=device-channel legs not exercised" in done.stdout) is expect_note
 
 
-def test_swift_gate_reads_gate_legs_and_skips_foreground_loop_for_through_open_instance():
+def test_swift_gate_legs_env_keys_and_pass_markers_are_closed_alphabet():
+    """Only the externally visible byte contracts are source-pinned: the env keys, the
+    `through_open_instance` input token, the closed-alphabet pass markers, and the non-exercised
+    summary note. No private Swift identifier is matched, so identifier-only refactors cannot
+    break this test; the Mac gate dispatch is what exercises the UI test runtime control flow.
+    """
     text = GATE_TEST.read_text(encoding="utf-8")
-    assert 'env["GATE_LEGS"]' in text
-    assert 'env["TEST_RUNNER_GATE_LEGS"]' in text
-    assert '"through_open_instance"' in text
-    assert '"[real-gate] legs=through_open_instance stages_01_03_passed=true"' in text
-    assert '"[real-gate] legs=all all_stages_passed=true"' in text
-    assert '"device-channel legs not exercised"' in text
+    for literal in (
+        "GATE_LEGS",
+        "TEST_RUNNER_GATE_LEGS",
+        "through_open_instance",
+        "device-channel legs not exercised",
+    ):
+        assert f'"{literal}"' in text, literal
 
-    body = _swift_func_body(text, "func testRealInstanceGate()")
-    assert body.index("03-open-instance") < body.index(".throughOpenInstance")
-    assert body.index(".throughOpenInstance") < body.index("reactivateOnceIfNoSign")
-    assert body.index(".throughOpenInstance") < body.index("04-05-foreground-gate-loop")
-    partial_branch = body[body.index(".throughOpenInstance") : body.index("reactivateOnceIfNoSign")]
-    assert "return" in partial_branch
+    markers = _printed_lines(text, "[real-gate] legs=")
+    assert sorted(markers) == [
+        "[real-gate] legs=all all_stages_passed=true",
+        "[real-gate] legs=through_open_instance stages_01_03_passed=true",
+    ]
+    assert len(re.findall(r"\[real-gate\] legs=", text)) == 2
