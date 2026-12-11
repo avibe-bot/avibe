@@ -44,6 +44,7 @@ import {
 } from './vaultSandboxManifest';
 import { assertVaultEntryAvailable } from './vaultEntry';
 import { recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
+import { canRunDesktopVaultPasskey } from './desktopShell';
 import { reportVaultPasskeyHandoff, type VaultPasskeyStage } from './vaultPasskeyDiagnostics';
 import i18next from 'i18next';
 
@@ -989,7 +990,11 @@ export class VaultSandboxClient {
     await refreshVaultSandboxPolicy();
     return this.request<VaultSandboxSetupResult>(
       'setup',
-      { ...payload, policy: getVaultSandboxPolicy() },
+      {
+        ...payload,
+        policy: getVaultSandboxPolicy(),
+        ...(canRunDesktopVaultPasskey() ? { registrationSurface: 'top-level' } : {}),
+      },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS },
     );
   }

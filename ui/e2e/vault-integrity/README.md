@@ -1,16 +1,13 @@
 # Offline Vault integrity and entry fixtures (AUTH-SETUP-136 / 137)
 
-`release/` is an exact copy of vault-sandbox's reviewed immutable release
-`retained/v/31abc4f68a989990b27423d7121fd22cbf0068276ed5ff3afaf3a2b5296888c4/`
-from merged sandbox commit `a113fb881e00855522c393ee69cf989b5cec2ddd` (#50).
-`source.json` lists source-input hashes; the sandbox commit containing this
-snapshot locates its source. It is reproduced twice using the owning repository's
-release tools, not fetched from a deployed host. The packaged authority is
-`vibe/data/vault_sandbox_release.json`; `hosting.json` copies sandbox `vercel.json`.
-The release keeps 18570864's protected Bitcoin Taproot, Legacy and Native SegWit
-input/return support for ordinary and HD records, and adds one passkey when
-signing unlocks, the whole-secret reveal in the secure window and `notAfter` on
-displays. This fixture adds no backend APIs.
+`release/` is an exact copy of vault-sandbox's immutable release
+`retained/v/e06d95f8ad327762df73bc0c01573767336de7f7ecd2173d48f3da1c2cd9a4b1/`
+from sandbox source commit `6b69b004683487e3c8f741c9d79f22b633a091c5`.
+`source.json` lists source-input hashes. The owning repository's release tools
+reproduce the snapshot from source. The packaged authority is
+`vibe/data/vault_sandbox_release.json`. `hosting.json` copies sandbox `vercel.json`.
+The fixture covers the Desktop setup request opening the retained top-level
+registration window before any in-frame credential call.
 
 `legacy/` copies the frozen runtime HTML, JavaScript and CSS plus manifest from
 sandbox `retained/legacy/`, independently reproduced from reviewed commit

@@ -153,7 +153,7 @@ real ceremony; the joint browser exercise is a separate gate.
 
 ## Protected-HD secure-window release selection
 
-The current packaged pin and paired release fixture select sandbox build
+The previous packaged pin and paired release fixture selected sandbox build
 `31abc4f68a989990b27423d7121fd22cbf0068276ed5ff3afaf3a2b5296888c4`, retained by
 merged commit `a113fb881e00855522c393ee69cf989b5cec2ddd` (#50). The owning release
 tool derives the complete pin from that reviewed Git tree and retained snapshot.
@@ -179,6 +179,34 @@ Focused source/fixture checks and publication equality do not prove a real
 passkey ceremony or the composed HD flow. Authorized composed regression remains
 a separate gate before the coordinated merge/rollout decision. This pin-only
 change does not authorize installation, a service restart or feature enablement.
+
+## Desktop first registration
+
+The candidate pin selects `e06d95f8ad327762df73bc0c01573767336de7f7ecd2173d48f3da1c2cd9a4b1`
+from vault-sandbox #58. A Workbench with the native Vault window marker sends
+`registrationSurface: "top-level"` only on setup. The sandbox opens its existing
+same-build setup window from the click and takes the PRF assertion in the iframe
+when the user finishes setup. The ordinary browser path omits the field.
+The candidate preserves the prior exact pin's Bitcoin support and leaves the
+parent's Protected TOTP gate disabled.
+
+GitHub records Preview and Production environments for the sandbox. No separate
+test RP and matching Desktop entitlement are documented. Preview alone cannot
+exercise native credentials with the production build's associated domains.
+For native acceptance, serve the exact candidate on a dedicated HTTPS test RP
+and pin it in a test-only runtime and native shell signed for that RP. Verify its
+association, manifest and resources and use a disposable macOS credential
+store. Check the system sheet, initial registration, explicit Finish setup with
+PRF, and lock and unlock with that test credential. Keep the test origin and
+entitlements out of the production pin and shell.
+
+After isolated acceptance, merge and stage the reviewed sandbox snapshot.
+Verify the staged manifest and resources against the source-derived pin before
+requesting owner approval to promote. Verify the exact bytes, security headers,
+legacy root and prior immutable paths on the production origin after promotion.
+Then merge and ship the Avibe pin. Keep all published immutable paths available.
+A client rollback ships the previous reviewed pin. Rolling back the host after
+shipping a new pin must preserve that pin's resources for installed clients.
 
 ## Evidence and scope
 

@@ -680,7 +680,7 @@ def test_totp_grant_lookup_matches_requested_field_and_delivery_revalidates_fiel
 def test_totp_capability_gate_and_cli_refusal(vault_engine, monkeypatch, capsys):
     from vibe import vault_sandbox_release
 
-    # Current pinned 31abc4f6 sandbox build does not support Protected TOTP reveal.
+    # The parent does not advertise Protected TOTP reveal for the current pin.
     assert vault_sandbox_release.supports_totp_reveal() is False
 
     # When local helper lacks TOTP support, both capabilities are False and CLI refuses in one sentence.
