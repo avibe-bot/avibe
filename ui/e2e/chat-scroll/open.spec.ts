@@ -1,7 +1,81 @@
 import { expect, test, type Page } from '../support/browserTest';
+import type { LabWrite } from './recorder';
 
 const transcript = (page: Page) => page.locator('[data-testid="chat-transcript"]');
 const toLatest = (page: Page) => page.getByRole('button', { name: /scroll to bottom|滚动到底部|最新/i });
+
+interface ShrinkClampFrame {
+  t: number;
+  top: number;
+  height: number;
+  client: number;
+  gap: number;
+  scrolls: number;
+}
+
+interface ShrinkClampRecord {
+  final: {
+    scrollTop: number;
+    scrollHeight: number;
+    clientHeight: number;
+    fromBottom: number;
+  };
+  writes: LabWrite[];
+  frames: ShrinkClampFrame[];
+}
+
+function selectFramesAroundGrowth(frames: ShrinkClampFrame[]): Array<{ index: number; frame: ShrinkClampFrame }> {
+  if (frames.length <= 30) {
+    return frames.map((frame, index) => ({ index, frame }));
+  }
+  const keep = new Set<number>([0, 1, frames.length - 2, frames.length - 1]);
+  for (let i = 1; i < frames.length; i += 1) {
+    const prev = frames[i - 1];
+    const curr = frames[i];
+    if (
+      curr.height !== prev.height
+      || curr.top !== prev.top
+      || curr.gap !== prev.gap
+      || curr.scrolls > 0
+    ) {
+      keep.add(Math.max(0, i - 1));
+      keep.add(i);
+      keep.add(Math.min(frames.length - 1, i + 1));
+    }
+  }
+  return [...keep].sort((a, b) => a - b).map((index) => ({ index, frame: frames[index] }));
+}
+
+function formatShrinkClampRecord(record: ShrinkClampRecord): string {
+  const { final, writes, frames } = record;
+  const lines = [
+    `[chat-scroll/open:30] final scrollTop=${final.scrollTop} scrollHeight=${final.scrollHeight} clientHeight=${final.clientHeight} fromBottom=${final.fromBottom} writes=${writes.length} frames=${frames.length}`,
+  ];
+  if (writes.length === 0) {
+    lines.push('  writes: (none)');
+  } else {
+    writes.forEach((w, i) => {
+      const req = w.requested !== undefined ? ` req=${w.requested}` : '';
+      const dims = w.scrollHeight !== undefined || w.clientHeight !== undefined
+        ? ` sh=${w.scrollHeight ?? '?'} ch=${w.clientHeight ?? '?'}`
+        : '';
+      const site = w.site ? ` site=${w.site}` : '';
+      const stack = w.stack.length > 0 ? ` stack=[${w.stack.join(' | ')}]` : '';
+      lines.push(`  w[${i}] t=${w.t.toFixed(1)}ms kind=${w.kind} from=${w.from} to=${w.to}${req}${dims}${site}${stack}`);
+    });
+  }
+  const shownFrames = selectFramesAroundGrowth(frames);
+  if (shownFrames.length === 0) {
+    lines.push('  frames: (none)');
+  } else {
+    shownFrames.forEach(({ index, frame }) => {
+      lines.push(
+        `  f[${index}] t=${frame.t.toFixed(1)}ms top=${frame.top} sh=${frame.height} ch=${frame.client} gap=${frame.gap} scrolls=${frame.scrolls}`,
+      );
+    });
+  }
+  return lines.join('\n');
+}
 
 async function routeLabMedia(page: Page, delayMs = 60) {
   await page.route('**/lab-media/**', async (route) => {
@@ -26,10 +100,11 @@ async function openLab(page: Page, query = 'delay=0&images=0&count=120', imgDela
 const fromBottom = (page: Page) =>
   transcript(page).evaluate((el) => Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop));
 
-test('a small layout shrink-clamp before late growth stays pinned to the bottom', async ({ page }) => {
+test('a small layout shrink-clamp before late growth stays pinned to the bottom', async ({ page }, testInfo) => {
   await openLab(page, 'delay=0&images=0&count=120', 0);
   expect(await fromBottom(page)).toBeLessThanOrEqual(1);
 
+  await page.evaluate(() => window.__scrollLab.start());
   await page.evaluate(async () => {
     const content = document.querySelector<HTMLElement>('[data-testid="chat-transcript"] > div > div')!;
     const box = document.createElement('div');
@@ -46,7 +121,39 @@ test('a small layout shrink-clamp before late growth stays pinned to the bottom'
   });
 
   await page.waitForTimeout(250);
-  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+  await page.evaluate(() => window.__scrollLab.stop());
+  const gap = await fromBottom(page);
+  if (gap > 1) {
+    const record: ShrinkClampRecord = await page.evaluate(async () => {
+      const writes = await window.__scrollLab.resolveSites();
+      const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      return {
+        final: {
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          fromBottom: Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop),
+        },
+        writes: [...writes],
+        frames: window.__scrollLab.frames.map((f) => ({
+          t: f.t,
+          top: f.top,
+          height: f.height,
+          client: f.client,
+          gap: Math.max(0, f.height - f.client - f.top),
+          scrolls: f.scrolls,
+        })),
+      };
+    });
+    const summary = formatShrinkClampRecord(record);
+    await testInfo.attach('shrink-clamp-scroll-record.json', {
+      body: JSON.stringify(record, null, 2),
+      contentType: 'application/json',
+    });
+    console.log(summary);
+    expect(gap, summary).toBeLessThanOrEqual(1);
+  }
+  expect(gap).toBeLessThanOrEqual(1);
   await expect(toLatest(page)).toBeHidden();
 });
 
