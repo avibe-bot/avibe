@@ -301,4 +301,60 @@ describe('useKeepComposerAboveKeyboard', () => {
 
     expect(scrollIntoView).not.toHaveBeenCalled();
   });
+
+  it('keeps Safari scroll padding intact while pressing or focusing a button inside the composer', () => {
+    const ComposerWithAction = () => {
+      const ref = useRef<HTMLDivElement | null>(null);
+      useKeepComposerAboveKeyboard(ref);
+      return (
+        <main data-testid="scroll-container" style={{ overflowY: 'auto' }}>
+          <div ref={ref} data-testid="composer">
+            <textarea data-testid="input" />
+            <button type="button" data-testid="send">Send</button>
+          </div>
+        </main>
+      );
+    };
+
+    const { getByTestId } = render(<ComposerWithAction />);
+    const main = getByTestId('scroll-container');
+    const composer = getByTestId('composer');
+    const input = getByTestId('input');
+    const send = getByTestId('send');
+
+    main.scrollTo = vi.fn();
+    main.getBoundingClientRect = () => mockRect(44, 956);
+    composer.getBoundingClientRect = () => mockRect(540, 660);
+
+    act(() => {
+      input.focus();
+      viewport.height = 609;
+      viewport.dispatchEvent(new Event('resize'));
+      vi.advanceTimersByTime(160);
+    });
+    expect(main.style.paddingBottom).toBe('355px');
+
+    // Simulate WebKit tap on Send: pointerdown inside composer, then blur with null relatedTarget.
+    act(() => {
+      send.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      input.blur();
+      vi.advanceTimersByTime(150);
+    });
+    expect(main.style.paddingBottom).toBe('355px');
+
+    // Focus moving onto the Send button itself also preserves padding.
+    act(() => {
+      send.focus();
+      window.dispatchEvent(new Event('pointerup'));
+      vi.advanceTimersByTime(150);
+    });
+    expect(main.style.paddingBottom).toBe('355px');
+
+    // Once focus actually leaves the composer, Safari padding clears.
+    act(() => {
+      send.blur();
+      vi.advanceTimersByTime(150);
+    });
+    expect(main.style.paddingBottom).toBe('');
+  });
 });

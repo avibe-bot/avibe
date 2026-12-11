@@ -508,4 +508,60 @@ describe('the soft keyboard (ui/design: home/home/z-keyboard-phone)', () => {
       vi.resetModules();
     }
   });
+
+  it('keeps the held height across focus moves and WebKit presses inside the composer', async () => {
+    viewport.desktop = false;
+    Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+    vi.useFakeTimers();
+    vi.resetModules();
+    try {
+      const { HomeLayout } = await import('./home/HomeLayout');
+      const { container } = render(
+        <HomeLayout>
+          <div data-composer-root="">
+            <textarea aria-label="draft" />
+            <button type="button">Send</button>
+          </div>
+          <button type="button">Outside</button>
+        </HomeLayout>,
+      );
+      const page = container.firstElementChild as HTMLElement;
+      page.getBoundingClientRect = () => ({ height: 700 }) as DOMRect;
+      const draft = screen.getByLabelText('draft');
+      const sendBtn = screen.getByRole('button', { name: 'Send' });
+      const outsideBtn = screen.getByRole('button', { name: 'Outside' });
+
+      fireEvent.focusIn(draft);
+      expect(page.style.minHeight).toBe('700px');
+
+      // Moving focus to an action button inside [data-composer-root] keeps held height.
+      fireEvent.focusOut(draft, { relatedTarget: sendBtn });
+      expect(page.style.minHeight).toBe('700px');
+
+      // iOS WebKit press on Send: pointerdown inside composer, then focusout with
+      // relatedTarget === null before click lands -> still held until tap settles.
+      fireEvent.pointerDown(sendBtn);
+      fireEvent.focusOut(draft, { relatedTarget: null });
+      expect(page.style.minHeight).toBe('700px');
+      fireEvent.pointerUp(window);
+      expect(page.style.minHeight).toBe('700px');
+
+      // After the tap settles with focus outside the composer, height releases.
+      act(() => { vi.advanceTimersByTime(200); });
+      expect(page.style.minHeight).toBe('');
+
+      // Refocus, press inside composer, then tap outside -> releases immediately on outside press.
+      fireEvent.focusIn(draft);
+      expect(page.style.minHeight).toBe('700px');
+      fireEvent.pointerDown(sendBtn);
+      fireEvent.focusOut(draft, { relatedTarget: null });
+      fireEvent.pointerUp(window);
+      fireEvent.pointerDown(outsideBtn);
+      expect(page.style.minHeight).toBe('');
+    } finally {
+      vi.useRealTimers();
+      Reflect.deleteProperty(navigator, 'maxTouchPoints');
+      vi.resetModules();
+    }
+  });
 });
