@@ -10,7 +10,8 @@ from modules.im import MessageContext
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import agent_sessions
-from storage.workbench_sessions_service import create_session
+from storage.settings_service import upsert_scope
+from storage.workbench_sessions_service import create_session, update_session
 
 
 @pytest.fixture
@@ -64,7 +65,7 @@ def test_moved_session_follows_its_own_existing_show_directory(engine, tmp_path,
     assert not any(sql.startswith(("BEGIN IMMEDIATE", "UPDATE", "INSERT", "DELETE")) for sql in statements)
 
 
-@pytest.mark.parametrize("state", ["missing", "file", "redirect"])
+@pytest.mark.parametrize("state", ["missing", "file", "redirect", "show_link", "id_link"])
 def test_unusable_counterpart_does_not_recreate_former_path(engine, tmp_path, state):
     sid = reserve(engine)
     workspace = paths.get_show_page_dir(sid)
@@ -75,11 +76,59 @@ def test_unusable_counterpart_does_not_recreate_former_path(engine, tmp_path, st
         outside = tmp_path / "outside"
         (outside / "part").mkdir(parents=True)
         (workspace / "src").symlink_to(outside, target_is_directory=True)
+    elif state in ("show_link", "id_link"):
+        (workspace / "src/part").mkdir(parents=True)
+        link = workspace.parent if state == "show_link" else workspace
+        outside = tmp_path / "outside"
+        link.rename(outside)
+        link.symlink_to(outside, target_is_directory=True)
+        assert (workspace / "src/part").is_dir()  # The target exists, but is outside the home.
     set_workdir(engine, sid, old)
     before = snapshot(engine, sid)
     with pytest.raises(RuntimeError, match="workdir is not usable"):
         resolve(engine, sid)
     assert snapshot(engine, sid) == before and not (tmp_path / "former").exists()
+
+
+@pytest.mark.parametrize("counterpart", [True, False], ids=["present", "absent"])
+@pytest.mark.parametrize("obstruction", ["permission", "file_parent"])
+def test_unreachable_former_home_checks_the_counterpart(engine, tmp_path, obstruction, counterpart):
+    sid = reserve(engine)
+    workspace = paths.get_show_page_dir(sid)
+    if not counterpart:
+        workspace.rmdir()
+    former = tmp_path / "former"
+    old = former / "show" / sid
+    set_workdir(engine, sid, old)
+    before = snapshot(engine, sid)
+    if obstruction == "permission":
+        old.mkdir(parents=True)
+        mode = former.stat().st_mode
+        former.chmod(0)
+    else:
+        former.write_bytes(b"not a directory")
+    try:
+        if obstruction == "permission":
+            try:
+                old.stat()
+            except PermissionError:
+                pass
+            else:
+                pytest.skip("Host permits traversal despite chmod(0); file-parent cases run independently")
+        if counterpart:
+            assert resolve(engine, sid) == str(workspace)
+            assert snapshot(engine, sid) == {**before, "workdir": str(workspace)}
+        else:
+            with pytest.raises(RuntimeError, match="workdir is not usable"):
+                resolve(engine, sid)
+            assert snapshot(engine, sid) == before and not workspace.exists()
+    finally:
+        if obstruction == "permission":
+            former.chmod(mode)
+    if obstruction == "permission":
+        assert old.is_dir() and not list(old.iterdir())
+    else:
+        assert former.read_bytes() == b"not a directory"
 
 
 def test_existing_former_directory_wins(engine, tmp_path):
@@ -111,6 +160,51 @@ def test_busy_writer_cannot_hold_up_a_turn_or_persist_a_partial_correction(engin
         assert observed == [0] and snapshot(engine, sid) == before
     assert resolve(engine, sid) == destination and not old.exists()
     assert snapshot(engine, sid) == {**before, "workdir": destination}
+
+
+@pytest.mark.parametrize("winner", ["archive", "different_workdir"])
+def test_writer_winning_before_reservation_is_not_overwritten(engine, tmp_path, winner):
+    sid = reserve(engine)
+    old = tmp_path / "former" / "show" / sid
+    set_workdir(engine, sid, old)
+    before = snapshot(engine, sid)
+    chosen = tmp_path / "chosen"
+    change = {"status": "archived"} if winner == "archive" else {"workdir": str(chosen)}
+
+    def commit_winner(conn, cur, sql, *args):
+        if sql == "BEGIN IMMEDIATE":  # The reader has selected the old row but does not yet own the writer.
+            with engine.begin() as other:
+                other.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(**change))
+
+    event.listen(engine, "before_cursor_execute", commit_winner)
+    try:
+        if winner == "archive":
+            with pytest.raises(LookupError, match="target does not exist"):
+                resolve(engine, sid)
+        else:
+            with pytest.raises(RuntimeError, match="workdir is not usable"):
+                resolve(engine, sid)
+    finally:
+        event.remove(engine, "before_cursor_execute", commit_winner)
+    assert snapshot(engine, sid) == {**before, **change} and not old.exists()
+    if winner == "different_workdir":
+        assert not chosen.exists()
+        assert resolve(engine, sid) == str(chosen)  # A fresh turn follows the winning row.
+
+
+def test_scope_and_anchor_lookup_follows_the_existing_sessions_show_directory(engine, tmp_path):
+    sid = reserve(engine)
+    with engine.begin() as conn:
+        scope = upsert_scope(conn, "slack", "channel", "C123", now="2026-06-04T05:00:00Z")
+        update_session(conn, sid, scope_id=scope)
+    old = tmp_path / "former" / "show" / sid
+    set_workdir(engine, sid, old)
+    before = snapshot(engine, sid)
+    context = MessageContext(platform="slack", channel_id="C123", user_id="U1")  # No explicit Session ID.
+    target = resolve_agent_run_target(context, controller=SimpleNamespace(sqlite_engine=engine),
+                                      base_session_id=before["session_anchor"])
+    assert target.agent_session_id == sid and target.workdir == str(paths.get_show_page_dir(sid))
+    assert snapshot(engine, sid) == {**before, "workdir": target.workdir} and not old.exists()
 
 
 def test_fork_in_its_sources_show_directory_keeps_the_source_path(engine, tmp_path):

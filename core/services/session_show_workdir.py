@@ -29,7 +29,8 @@ def relocated_show_workdir(conn: Connection, session_id: str, stored: object) ->
     if os.path.isabs(stored):
         try:
             os.stat(stored)  # Only existence, never discover or walk a former home.
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError, NotADirectoryError):
+            # The former account may deny traversal, or an ancestor may now be a file.
             pass
         except OSError as exc:
             raise RuntimeError(unusable) from exc
