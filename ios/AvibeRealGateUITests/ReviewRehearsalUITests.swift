@@ -2952,6 +2952,11 @@ enum RehearsalSendNotHittableTarget: String, CaseIterable, Equatable {
     case sendButton = "send_button"
 }
 
+enum RehearsalSendBy: String, CaseIterable, Equatable {
+    case hittable
+    case coordinate
+}
+
 enum RehearsalSendNotHittableStage: String, CaseIterable, Equatable {
     case composerInspect = "composer_inspect"
     case composerTap = "composer_tap"
@@ -3148,6 +3153,34 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
         )
     }
 
+    /// Pure-Foundation gate for `send_message`'s single center-coordinate tap fallback on the
+    /// `home_composer` path: returns `true` ONLY when `send_tap` proves `exists=true`,
+    /// `hittable=false`, `enabled=true`, `in_window=true`, `covered_by_keyboard=false`,
+    /// `covered_by_tabbar=false`, `covered_by_cards=false`, and every underlying reading is
+    /// strictly `.known` (zero `unknown`, `budget_exhausted`, `late_issue`, `query_error`, or
+    /// `not_attempted`).
+    var allowsSendCoordinateFallback: Bool {
+        stage == .sendTap
+            && exists == .true
+            && hittable == .false
+            && enabled == .true
+            && inWindow == .true
+            && keyboardUp != .unknown
+            && coveredByKeyboard == .false
+            && coveredByTabbar == .false
+            && coveredByCards == .false
+            && homeCardsPresent != .unknown
+            && unknownReasons.exists == .known
+            && unknownReasons.hittable == .known
+            && unknownReasons.enabled == .known
+            && unknownReasons.inWindow == .known
+            && unknownReasons.keyboardUp == .known
+            && unknownReasons.coveredByKeyboard == .known
+            && unknownReasons.coveredByTabbar == .known
+            && unknownReasons.coveredByCards == .known
+            && unknownReasons.homeCardsPresent == .known
+    }
+
     var suffix: String {
         func normalizeReason(_ isUnknown: Bool, _ reason: RehearsalAccountFieldReason) -> RehearsalAccountFieldReason {
             if !isUnknown { return .known }
@@ -3235,6 +3268,7 @@ enum RehearsalRecordFormatter {
         sendMessageDiagnostic: RehearsalSendMessageDiagnostic? = nil,
         sendNotHittableDiagnostic: RehearsalSendNotHittableDiagnostic? = nil,
         sendComposerEmptyBy: RehearsalComposerEmptyBy? = nil,
+        sendBy: RehearsalSendBy? = nil,
         accountAndDataDiagnostic: RehearsalAccountAndDataDiagnostic? = nil,
         stepIssue: RehearsalStepIssueDiagnostic? = nil,
         agentBubble: RehearsalAgentBubble? = nil,
@@ -3278,17 +3312,27 @@ enum RehearsalRecordFormatter {
             suffix = ""
         }
         let sendEmptyBySuffix: String
+        let sendBySuffix: String
         if step == .sendMessage {
             let forcedUnknown = result == .skipped
                 || (result == .failed && (detail == .testIssue || detail == .notHittable))
                 || (result == .failed && detail == .noBubble && sendMessageDiagnostic?.source == .wait)
             let effectiveEmptyBy: RehearsalComposerEmptyBy = forcedUnknown ? .unknown : (sendComposerEmptyBy ?? .unknown)
             sendEmptyBySuffix = " composer_empty_by=\(effectiveEmptyBy.rawValue)"
+            if result != .skipped {
+                let effectiveSendBy: RehearsalSendBy = (result == .failed && detail == .notHittable)
+                    ? .hittable
+                    : (sendBy ?? .hittable)
+                sendBySuffix = " send_by=\(effectiveSendBy.rawValue)"
+            } else {
+                sendBySuffix = ""
+            }
         } else {
             sendEmptyBySuffix = ""
+            sendBySuffix = ""
         }
         let issuesBeforeSuffix = issuesBefore.map { " issues_before=\(clampIssuesBefore($0))" } ?? ""
-        return "[rehearsal] step=\(step.rawValue) result=\(result.rawValue) ms=\(clampedMs) detail=\(detail.rawValue)\(suffix)\(sendEmptyBySuffix)\(issuesBeforeSuffix)"
+        return "[rehearsal] step=\(step.rawValue) result=\(result.rawValue) ms=\(clampedMs) detail=\(detail.rawValue)\(suffix)\(sendEmptyBySuffix)\(sendBySuffix)\(issuesBeforeSuffix)"
     }
 }
 
@@ -4592,6 +4636,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var sendMessageDiag: RehearsalSendMessageDiagnostic?
         var sendNotHittableDiag: RehearsalSendNotHittableDiagnostic?
         var sendComposerEmptyBy: RehearsalComposerEmptyBy = .unknown
+        var sendBy: RehearsalSendBy = .hittable
         step(
             .sendMessage,
             sendMessageDiagnostic: { outcome in
@@ -4609,6 +4654,10 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     return .unknown
                 }
                 return sendComposerEmptyBy
+            },
+            sendBy: { outcome in
+                guard outcome.0 != .skipped else { return nil }
+                return (outcome.0 == .failed && outcome.1 == .notHittable) ? .hittable : sendBy
             }
         ) {
             let baseline = activeStepIssueBaseline ?? issueCount
@@ -4695,9 +4744,31 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             ), issueCount == baseline else {
                 return failNotHittable(stage: .composerDraft, target: box, sendRoot: sendRoot)
             }
-            // Deliberately no scrolling, coordinates, keyboard Return, retry of Send, or alternative send.
-            guard tapSendOnce(in: sendRoot, within: 10, baseline: baseline), issueCount == baseline else {
-                return failNotHittable(stage: .sendTap, target: nil, sendRoot: sendRoot)
+            // Deliberately no scrolling, keyboard dismissal, keyboard Return, or retry of Send.
+            // On `home_composer`, if `tapSendOnce` fails only because XCUITest reports the unique
+            // visible, enabled, unobstructed Send button as `isHittable == false`, allow ONE
+            // strictly guarded center-coordinate tap (`send_by=coordinate`) and rely on downstream
+            // positive evidence (emptied composer / user bubble + agent reply).
+            if tapSendOnce(in: sendRoot, within: 10, baseline: baseline) {
+                guard issueCount == baseline else { return (.failed, .testIssue) }
+                sendBy = .hittable
+            } else {
+                guard issueCount == baseline else { return (.failed, .testIssue) }
+                if entry == .homeComposer,
+                   let fallbackButton = evaluateStrictHomeSendCoordinateFallback(
+                       in: sendRoot,
+                       web: web,
+                       app: app,
+                       baseline: baseline
+                   )
+                {
+                    guard issueCount == baseline else { return (.failed, .testIssue) }
+                    sendBy = .coordinate
+                    fallbackButton.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                    guard issueCount == baseline else { return (.failed, .testIssue) }
+                } else {
+                    return failNotHittable(stage: .sendTap, target: nil, sendRoot: sendRoot)
+                }
             }
             let sendReturnedAt = ProcessInfo.processInfo.systemUptime
             var trace = RehearsalSendTraceScheduler()
@@ -5031,6 +5102,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         sendMessageDiagnostic: (Outcome) -> RehearsalSendMessageDiagnostic? = { _ in nil },
         sendNotHittableDiagnostic: (Outcome) -> RehearsalSendNotHittableDiagnostic? = { _ in nil },
         sendComposerEmptyBy: (Outcome) -> RehearsalComposerEmptyBy? = { _ in nil },
+        sendBy: (Outcome) -> RehearsalSendBy? = { _ in nil },
         accountAndDataDiagnostic: (Outcome) -> RehearsalAccountAndDataDiagnostic? = { _ in nil },
         agentBubble: (Outcome) -> RehearsalAgentBubble? = { _ in nil },
         acceptedIssueCountForPassedWithIssue: () -> Int? = { nil },
@@ -5103,6 +5175,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             sendMessageDiagnostic: sendMessageDiagnostic(outcome),
             sendNotHittableDiagnostic: sendNotHittableDiagnostic(outcome),
             sendComposerEmptyBy: sendComposerEmptyBy(outcome),
+            sendBy: sendBy(outcome),
             accountAndDataDiagnostic: accountAndDataDiagnostic(outcome),
             stepIssue: stepIssue,
             agentBubble: agentBubble(outcome),
@@ -7883,6 +7956,175 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         return nil
     }
 
+    /// Strict, read-only (zero `XCTExpectFailure`) guard deciding whether `send_message`'s
+    /// `home_composer` branch may perform ONE center-coordinate tap on the unique Send button
+    /// after `tapSendOnce` timed out. Returns the button ONLY when every required reading is
+    /// strictly `.known` with zero strict issues and satisfies `allowsSendCoordinateFallback`:
+    /// unique Send button, `exists=true`, `hittable=false`, `enabled=true`, `in_window=true`,
+    /// `covered_by_keyboard=false`, `covered_by_tabbar=false`, `covered_by_cards=false`.
+    private func evaluateStrictHomeSendCoordinateFallback(
+        in sendRoot: XCUIElement,
+        web: XCUIElement,
+        app: XCUIApplication,
+        baseline: Int
+    ) -> XCUIElement? {
+        guard issueCount == baseline else { return nil }
+        let candidates = sendRoot.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
+        guard issueCount == baseline, candidates.count == 1 else { return nil }
+        let button = candidates[0]
+        let isExists = button.exists
+        guard issueCount == baseline, isExists else { return nil }
+        let isHittable = button.isHittable
+        guard issueCount == baseline, !isHittable else { return nil }
+        let isEnabled = button.isEnabled
+        guard issueCount == baseline, isEnabled else { return nil }
+        let buttonFrame = button.frame
+        guard issueCount == baseline, validFrame(buttonFrame) else { return nil }
+
+        let windows = app.windows.allElementsBoundByIndex
+        guard issueCount == baseline else { return nil }
+        var refFrame: CGRect?
+        for win in windows.prefix(9) {
+            let rect = win.frame
+            guard issueCount == baseline else { return nil }
+            if validFrame(rect) {
+                refFrame = rect
+                break
+            }
+        }
+        if refFrame == nil {
+            let appRect = app.frame
+            guard issueCount == baseline else { return nil }
+            if validFrame(appRect) {
+                refFrame = appRect
+            }
+        }
+        guard let ref = refFrame else { return nil }
+        let inWindow = RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+            elementMinX: Double(buttonFrame.origin.x),
+            elementMinY: Double(buttonFrame.origin.y),
+            elementWidth: Double(buttonFrame.size.width),
+            elementHeight: Double(buttonFrame.size.height),
+            windowMinX: Double(ref.origin.x),
+            windowMinY: Double(ref.origin.y),
+            windowWidth: Double(ref.size.width),
+            windowHeight: Double(ref.size.height)
+        )
+        guard inWindow == .true else { return nil }
+
+        let keyboardUp = app.keyboards.firstMatch.exists
+        guard issueCount == baseline else { return nil }
+        let coveredByKeyboard: RehearsalTriState
+        if keyboardUp {
+            let kbFrame = app.keyboards.firstMatch.frame
+            guard issueCount == baseline, validFrame(kbFrame) else { return nil }
+            coveredByKeyboard = RehearsalSendNotHittableDiagnostic.framesIntersect(
+                ax: Double(buttonFrame.origin.x), ay: Double(buttonFrame.origin.y),
+                aw: Double(buttonFrame.size.width), ah: Double(buttonFrame.size.height),
+                bx: Double(kbFrame.origin.x), by: Double(kbFrame.origin.y),
+                bw: Double(kbFrame.size.width), bh: Double(kbFrame.size.height)
+            )
+        } else {
+            coveredByKeyboard = .false
+        }
+        guard coveredByKeyboard == .false else { return nil }
+
+        let tabBarCandidates: [XCUIElement] = [
+            web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch,
+            web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch,
+            web.links.matching(RehearsalInstancePredicates.workbenchNavLabel).firstMatch,
+            web.links.matching(RehearsalInstancePredicates.appsNavLabel).firstMatch,
+            web.buttons.matching(RehearsalInstancePredicates.appsNavLabel).firstMatch,
+        ]
+        var anyTabBarExists = false
+        var tabBarFrames: [CGRect] = []
+        for item in tabBarCandidates {
+            let itemExists = item.exists
+            guard issueCount == baseline else { return nil }
+            if itemExists {
+                anyTabBarExists = true
+                let rect = item.frame
+                guard issueCount == baseline, validFrame(rect) else { return nil }
+                tabBarFrames.append(rect)
+            }
+        }
+        let coveredByTabbar: RehearsalTriState
+        if !anyTabBarExists {
+            coveredByTabbar = .false
+        } else if let minY = tabBarFrames.map({ (rect: CGRect) -> Double in Double(rect.minY) }).min(),
+                  let maxY = tabBarFrames.map({ (rect: CGRect) -> Double in Double(rect.maxY) }).max()
+        {
+            coveredByTabbar = RehearsalSendNotHittableDiagnostic.framesIntersect(
+                ax: Double(buttonFrame.origin.x), ay: Double(buttonFrame.origin.y),
+                aw: Double(buttonFrame.size.width), ah: Double(buttonFrame.size.height),
+                bx: Double(ref.minX), by: minY,
+                bw: Double(ref.width), bh: maxY - minY
+            )
+        } else {
+            return nil
+        }
+        guard coveredByTabbar == .false else { return nil }
+
+        let cardMarkers: [XCUIElement] = [
+            web.staticTexts.matching(RehearsalInstancePredicates.homeSetupTitleLabel).firstMatch,
+            web.staticTexts.matching(RehearsalInstancePredicates.homeTipsRegionLabel).firstMatch,
+            web.buttons.matching(RehearsalInstancePredicates.homeTipsHideLabel).firstMatch,
+            web.otherElements.matching(RehearsalInstancePredicates.homeTipsRegionLabel).firstMatch,
+        ]
+        var homeCardsPresent = false
+        var cardFrames: [CGRect] = []
+        for marker in cardMarkers {
+            let markerExists = marker.exists
+            guard issueCount == baseline else { return nil }
+            if markerExists {
+                homeCardsPresent = true
+                let rect = marker.frame
+                guard issueCount == baseline, validFrame(rect) else { return nil }
+                cardFrames.append(rect)
+            }
+        }
+        let coveredByCards: RehearsalTriState
+        if !homeCardsPresent {
+            coveredByCards = .false
+        } else if !cardFrames.isEmpty {
+            let anyCardHit = cardFrames.contains { (cardRect: CGRect) -> Bool in
+                RehearsalSendNotHittableDiagnostic.framesIntersect(
+                    ax: Double(buttonFrame.origin.x), ay: Double(buttonFrame.origin.y),
+                    aw: Double(buttonFrame.size.width), ah: Double(buttonFrame.size.height),
+                    bx: Double(cardRect.origin.x), by: Double(cardRect.origin.y),
+                    bw: Double(cardRect.size.width), bh: Double(cardRect.size.height)
+                ) != .false
+            }
+            coveredByCards = anyCardHit ? .true : .false
+        } else {
+            return nil
+        }
+        guard coveredByCards == .false else { return nil }
+
+        let scrollNeeded = RehearsalSendNotHittableDiagnostic.frameScrollNeeded(
+            elementMinY: Double(buttonFrame.origin.y),
+            elementHeight: Double(buttonFrame.size.height),
+            windowMinY: Double(ref.origin.y),
+            windowHeight: Double(ref.size.height)
+        )
+        let diag = RehearsalSendNotHittableDiagnostic(
+            stage: .sendTap,
+            exists: .true,
+            hittable: .false,
+            enabled: .true,
+            inWindow: inWindow,
+            keyboardUp: keyboardUp ? .true : .false,
+            coveredByKeyboard: coveredByKeyboard,
+            coveredByTabbar: coveredByTabbar,
+            coveredByCards: coveredByCards,
+            composerCount: .unknown,
+            homeCardsPresent: homeCardsPresent ? .true : .false,
+            scrollNeeded: scrollNeeded
+        )
+        guard issueCount == baseline, diag.allowsSendCoordinateFallback else { return nil }
+        return button
+    }
+
     /// Post-failure isolated read-only diagnostic snapshot for `step=send_message result=failed
     /// detail=not_hittable`, mirroring `observeFailedAccountAndData`'s bounded 5s provenance model.
     /// Runs ONLY after `not_hittable` is locked; never alters the step outcome, never interacts,
@@ -8094,7 +8336,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
         let tabBarProbe = probeValue(
             reason: "send_message not_hittable tabbar band probe"
-        ) { _, canContinue -> [CGRect]? in
+        ) { _, canContinue -> (anyExists: Bool, allValid: Bool, frames: [CGRect])? in
             let candidates: [XCUIElement] = [
                 web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch,
                 web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch,
@@ -8102,31 +8344,41 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 web.links.matching(RehearsalInstancePredicates.appsNavLabel).firstMatch,
                 web.buttons.matching(RehearsalInstancePredicates.appsNavLabel).firstMatch,
             ]
+            var anyExists = false
+            var allValid = true
             var frames: [CGRect] = []
             for item in candidates {
                 guard canContinue() else { return nil }
                 if item.exists {
+                    anyExists = true
                     guard canContinue() else { return nil }
                     let rect = item.frame
                     guard canContinue() else { return nil }
                     if self.validFrame(rect) {
                         frames.append(rect)
+                    } else {
+                        allValid = false
                     }
                 }
             }
-            return frames
+            return (anyExists, allValid, frames)
         }
         let coveredByTabbar: RehearsalTriState
         let coveredByTabbarReason: RehearsalAccountFieldReason
-        if let barFrames = tabBarProbe.value {
-            if barFrames.isEmpty {
+        if let bar = tabBarProbe.value {
+            if !bar.anyExists {
                 coveredByTabbar = .false
                 coveredByTabbarReason = .known
             } else if let el = targetFrame,
-                      let minY = barFrames.map({ Double($0.minY) }).min(),
-                      let maxY = barFrames.map({ Double($0.maxY) }).max() {
-                let bandMinX = refFrame.map { Double($0.minX) } ?? barFrames.map({ Double($0.minX) }).min() ?? 0.0
-                let bandMaxX = refFrame.map { Double($0.maxX) } ?? barFrames.map({ Double($0.maxX) }).max() ?? 0.0
+                      bar.allValid,
+                      let minY = bar.frames.map({ (rect: CGRect) -> Double in Double(rect.minY) }).min(),
+                      let maxY = bar.frames.map({ (rect: CGRect) -> Double in Double(rect.maxY) }).max() {
+                let bandMinX = refFrame.map { (rect: CGRect) -> Double in Double(rect.minX) }
+                    ?? bar.frames.map({ (rect: CGRect) -> Double in Double(rect.minX) }).min()
+                    ?? 0.0
+                let bandMaxX = refFrame.map { (rect: CGRect) -> Double in Double(rect.maxX) }
+                    ?? bar.frames.map({ (rect: CGRect) -> Double in Double(rect.maxX) }).max()
+                    ?? 0.0
                 coveredByTabbar = RehearsalSendNotHittableDiagnostic.framesIntersect(
                     ax: Double(el.origin.x), ay: Double(el.origin.y), aw: Double(el.size.width), ah: Double(el.size.height),
                     bx: bandMinX, by: minY, bw: bandMaxX - bandMinX, bh: maxY - minY
@@ -8147,7 +8399,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
 
         let cardsProbe = probeValue(
             reason: "send_message not_hittable home cards probe"
-        ) { _, canContinue -> (present: Bool, frames: [CGRect])? in
+        ) { _, canContinue -> (present: Bool, allValid: Bool, frames: [CGRect])? in
             let cardMarkers: [XCUIElement] = [
                 web.staticTexts.matching(RehearsalInstancePredicates.homeSetupTitleLabel).firstMatch,
                 web.staticTexts.matching(RehearsalInstancePredicates.homeTipsRegionLabel).firstMatch,
@@ -8155,6 +8407,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 web.otherElements.matching(RehearsalInstancePredicates.homeTipsRegionLabel).firstMatch,
             ]
             var present = false
+            var allValid = true
             var frames: [CGRect] = []
             for marker in cardMarkers {
                 guard canContinue() else { return nil }
@@ -8165,10 +8418,12 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     guard canContinue() else { return nil }
                     if self.validFrame(rect) {
                         frames.append(rect)
+                    } else {
+                        allValid = false
                     }
                 }
             }
-            return (present, frames)
+            return (present, allValid, frames)
         }
         let homeCardsPresent: RehearsalTriState
         let homeCardsPresentReason: RehearsalAccountFieldReason
@@ -8180,7 +8435,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             if !cards.present {
                 coveredByCards = .false
                 coveredByCardsReason = .known
-            } else if let el = targetFrame, !cards.frames.isEmpty {
+            } else if let el = targetFrame, cards.allValid, !cards.frames.isEmpty {
                 let anyHit = cards.frames.contains { (cardRect: CGRect) -> Bool in
                     RehearsalSendNotHittableDiagnostic.framesIntersect(
                         ax: Double(el.origin.x), ay: Double(el.origin.y), aw: Double(el.size.width), ah: Double(el.size.height),

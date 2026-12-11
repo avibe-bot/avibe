@@ -95,6 +95,7 @@ SEND_NOT_HITTABLE_DIAGNOSTICS = (
     + rb" send_unknowns=(" + rb",".join([rb"(?:known|budget_exhausted|late_issue|query_error|not_attempted)"] * 11) + rb")"
 )
 CONVERSATION_ENTRIES = ("home_composer", "plus_sheet")
+SEND_BY_VALUES = ("hittable", "coordinate")
 CONVERSATION_COUNTS = ("nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total")
 CONVERSATION_WINDOW_COUNTS = ("window_count", "window_valid_count")
 CONVERSATION_DIMENSIONS = ("window_w", "window_h", "web_w", "web_h")
@@ -155,6 +156,7 @@ LINE = re.compile(
     + rb"(?:" + SEND_DIAGNOSTICS + rb")?"
     + rb"(?:" + SEND_NOT_HITTABLE_DIAGNOSTICS + rb")?"
     rb"(?: composer_empty_by=(nil|empty|placeholder|whitespace|not_empty|unknown))?"
+    rb"(?: send_by=(hittable|coordinate))?"
     rb"(?:" + b"".join(b" " + key.encode("ascii") + b"=" + pattern for key, pattern in zip(ACCOUNT_FIELDS, ACCOUNT_DIAGNOSTICS))
     + ACCOUNT_ORIGINS + rb")?"
     rb"(?: issues_before=([1-9][0-9]?))?"
@@ -487,8 +489,8 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         )
         page = tail[:len(PAGE_FIELDS)]
         agent_bubble, entry, *diagnostics = tail[len(PAGE_FIELDS):]
-        account_start = len(diagnostics) - len(ACCOUNT_FIELDS) - 3
-        empty_by, *account_diag, account_origins, issues_before = diagnostics[account_start:]
+        account_start = len(diagnostics) - len(ACCOUNT_FIELDS) - 4
+        empty_by, send_by, *account_diag, account_origins, issues_before = diagnostics[account_start:]
         diagnostics = diagnostics[:account_start]
         conversation = diagnostics[:len(CONVERSATION_FIELDS)]
         send_start = len(CONVERSATION_FIELDS)
@@ -563,11 +565,14 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         if needs_send_not_hittable:
             valid = valid and valid_send_not_hittable_fields(send_not_hittable, send_not_hittable_origins)
         valid = valid and bool(empty_by) == (step == "send_message")
+        valid = valid and bool(send_by) == (step == "send_message" and result != "skipped")
         if step == "send_message":
             if result == "passed":
                 valid = valid and empty_by in {"nil", "empty", "placeholder", "whitespace"}
             elif not needs_send or send[0] == "wait":
                 valid = valid and empty_by == "unknown"
+            if needs_send_not_hittable:
+                valid = valid and send_by == "hittable"
         valid = valid and bool(account_diag[0]) == (step == "account_and_data" and result == "failed")
         if account_diag[0]:
             count_windows, count_valid = account_diag[9:11]
@@ -618,7 +623,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 ("agent_bubble", agent_bubble), ("entry", entry), *zip(CONVERSATION_FIELDS, conversation),
                 *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer),
                 *zip(SEND_NOT_HITTABLE_FIELDS, send_not_hittable), ("send_unknowns", send_not_hittable_origins),
-                ("composer_empty_by", empty_by), *zip(ACCOUNT_FIELDS, account_diag),
+                ("composer_empty_by", empty_by), ("send_by", send_by), *zip(ACCOUNT_FIELDS, account_diag),
                 ("account_unknowns", account_origins), ("issues_before", issues_before),
             ) if value
         )
@@ -777,10 +782,12 @@ def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password
                        xcode_wait: str | None = None, final_strict_issues: str | None = None,
                        strict_screenshot_issue: bool = False) -> bytes:
     # `counts` does not mean issue-free: every reviewer step has positive evidence,
-    # and the only allowed blemish is the declared raw-102 landing-probe limit.
+    # and the only allowed limits are the declared raw-102 landing-probe limit and
+    # the guarded single center-coordinate Send fallback (`send_by=coordinate`).
     # Voice probes and descriptive diagnostics (e.g. severity or agent_bubble) are not gates.
     reason = None
-    limit = "none"
+    has_102_limit = False
+    has_coordinate_limit = False
     if password_in_public_output != "false":
         reason = "publication_unverified"
     elif cleanup != "ok":
@@ -805,7 +812,7 @@ def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password
                 if not all(fields.get(key) == value for key, value in allowed.items()):
                     reason = "unallowed_issue"
                     break
-                limit = "issue_102_landing_probe"
+                has_102_limit = True
             elif result != "passed":
                 reason = "reviewer_step_unproven"
                 break
@@ -816,20 +823,35 @@ def submission_verdict(steps: dict[str, tuple[str, dict[str, str]]], *, password
                 ):
                     reason = "reviewer_step_unproven"
                     break
+            if step == "send_message":
+                send_by = fields.get("send_by")
+                if (status is not None and send_by not in SEND_BY_VALUES) or (
+                    send_by is not None and send_by not in SEND_BY_VALUES
+                ):
+                    reason = "reviewer_step_unproven"
+                    break
+                if send_by == "coordinate":
+                    has_coordinate_limit = True
             if (fields.get("ax_issues", "0") != "0"
-                    or fields.get("issues_before", "0") not in ({"0", "1"} if limit != "none" else {"0"})
+                    or fields.get("issues_before", "0") not in ({"0", "1"} if has_102_limit else {"0"})
                     or (result == "passed" and (fields.get("issue_type", "none") != "none" or "issue_raw_value" in fields))):
                 reason = "unallowed_issue"
                 break
     # Historical already-scanned rows have no run status/receipt and are replayed only
     # by the fixture test. A live report always requires independent end evidence.
     if not reason and status is not None:
-        expected_count = "0" if limit == "none" else "1"
+        expected_count = "1" if has_102_limit else "0"
         if final_strict_issues == "multiple" or final_strict_issues == "1" and expected_count == "0":
             reason = "unallowed_issue"
         elif (final_strict_issues != expected_count or xcode_wait != "exited"
-              or status not in ({"passed"} if limit == "none" else {"passed", "failed"})):
+              or status not in ({"passed", "failed"} if has_102_limit else {"passed"})):
             reason = "xctest_unproven"
+    limits = []
+    if has_102_limit:
+        limits.append("issue_102_landing_probe")
+    if has_coordinate_limit:
+        limits.append("send_by_coordinate")
+    limit = "+".join(limits) or "none"
     tokens = f"fails reason={reason}" if reason else f"counts limit={limit}"
     return PREFIX + f"verdict={tokens}\n".encode("ascii")
 

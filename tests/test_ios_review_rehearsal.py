@@ -95,6 +95,7 @@ LINE = re.compile(
     r" send_unknowns=(?:known|budget_exhausted|late_issue|query_error|not_attempted)"
     r"(?:,(?:known|budget_exhausted|late_issue|query_error|not_attempted)){10})?"
     r"(?: composer_empty_by=(?:nil|empty|placeholder|whitespace|not_empty|unknown))?"
+    r"(?: send_by=(?:hittable|coordinate))?"
     r"(?: issues_before=[1-9][0-9]?)?"
 )
 SUMMARY = re.compile(
@@ -119,7 +120,7 @@ PASSED_SUFFIX = {
     "open_instance": NO_ISSUE.replace(TAP_RETURNED, TAP_LEFT_LIST) + " landing=workbench",
     "open_conversation": " entry=home_composer",
     "agent_reply": " agent_bubble=unknown",
-    "send_message": " composer_empty_by=empty",
+    "send_message": " composer_empty_by=empty send_by=hittable",
 }
 CANDIDATES = [
     f"[rehearsal] step={step} result=passed ms=42 detail=ok{PASSED_SUFFIX.get(step, '')}\n".encode()
@@ -216,6 +217,12 @@ def _submission_line(steps, **overrides):
 @pytest.mark.parametrize(("mode", "expected"), [
     ("no_issue", b"counts limit=none"),
     ("landing_102", b"counts limit=issue_102_landing_probe"),
+    ("coord_only", b"counts limit=send_by_coordinate"),
+    ("coord_and_102", b"counts limit=issue_102_landing_probe+send_by_coordinate"),
+    ("coord_reply_failed", b"fails reason=reviewer_step_unproven"),
+    ("coord_send_failed", b"fails reason=reviewer_step_unproven"),
+    ("coord_unexpected_issue", b"fails reason=unallowed_issue"),
+    ("bad_send_by", b"fails reason=reviewer_step_unproven"),
     ("tap_102", b"fails reason=unallowed_issue"),
     ("other_raw", b"fails reason=unallowed_issue"),
     ("other_callsite", b"fails reason=unallowed_issue"),
@@ -248,8 +255,19 @@ def test_submission_verdict_truth_table(mode, expected):
         "landing": "workbench", "ax_issues": "0", "issue_severity": "unknown", "issue_is_failure": "unknown",
     }
     steps["agent_reply"][1]["agent_bubble"] = "unknown"
-    if mode != "no_issue":
+    steps["send_message"][1]["send_by"] = "hittable"
+    if mode not in {"no_issue", "coord_only", "coord_reply_failed", "coord_send_failed", "coord_unexpected_issue", "bad_send_by"}:
         steps["open_instance"] = ("passed_with_issue", open_fields)
+    if mode in {"coord_only", "coord_and_102", "coord_reply_failed", "coord_send_failed", "coord_unexpected_issue"}:
+        steps["send_message"][1]["send_by"] = "coordinate"
+    if mode == "bad_send_by":
+        steps["send_message"][1]["send_by"] = "magic"
+    if mode == "coord_reply_failed":
+        steps["agent_reply"] = ("failed", {"agent_bubble": "false"})
+    if mode == "coord_send_failed":
+        steps["send_message"] = ("failed", {"send_by": "coordinate"})
+    if mode == "coord_unexpected_issue":
+        steps["agent_reply"][1]["issues_before"] = "1"
     changes = {
         "tap_102": ("issue_first_phase", "tap"), "other_raw": ("issue_raw_value", "103"),
         "other_callsite": ("issue_callsite", "nav_query"), "unknown_phase": ("issue_first_phase", "unknown"),
@@ -868,11 +886,19 @@ def _published_report(frame, cleanup="ok"):
     return f"[rehearsal] password_in_public_output=false\n[rehearsal] cleanup={cleanup}\n".encode() + verdict + body
 
 
-def _step_row(step, result, detail, suffix="", *, ms=42, empty_by=None):
-    if step == "send_message" and empty_by != "":
+def _step_row(step, result, detail, suffix="", *, ms=42, empty_by=None, send_by=None):
+    if step == "send_message":
         fields, sep, before = suffix.partition(" issues_before=")
-        how = empty_by or ("empty" if result == "passed" else "unknown")
-        suffix = f"{fields} composer_empty_by={how}" + sep + before
+        extra = ""
+        if empty_by != "":
+            how = empty_by or ("empty" if result == "passed" else "unknown")
+            extra += f" composer_empty_by={how}"
+        if send_by != "" and result != "skipped":
+            mode = send_by or "hittable"
+            extra += f" send_by={mode}"
+        elif send_by:
+            extra += f" send_by={send_by}"
+        suffix = f"{fields}{extra}" + sep + before
     return f"[rehearsal] step={step} result={result} ms={ms} detail={detail}{suffix}\n".encode()
 
 
@@ -959,6 +985,72 @@ def test_send_diagnostics_are_scanned_and_do_not_clear_recovered_open_issue(cred
         assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT
         assert not Path(env["SCANNED"]).exists()
     _assert_screens_handoff(env, "none unknown" if password == MARKER else None)
+
+
+@pytest.mark.parametrize(("result", "detail", "send_by", "accepted"), [
+    ("passed", "ok", "hittable", True),
+    ("passed", "ok", "coordinate", True),
+    ("passed", "ok", "", False),
+    ("passed", "ok", "magic", False),
+    ("failed", "no_bubble", "hittable", True),
+    ("failed", "no_bubble", "coordinate", True),
+    ("failed", "no_bubble", "", False),
+    ("failed", "not_hittable", "hittable", True),
+    ("failed", "not_hittable", "coordinate", False),
+    ("failed", "not_hittable", "", False),
+    ("skipped", "after_failure", "", True),
+    ("skipped", "after_failure", "hittable", False),
+])
+def test_send_by_field_enforces_closed_alphabet_and_step_scope(tmp_path, result, detail, send_by, accepted):
+    prefix = [CANDIDATES[0], _step_row("list_instance", "failed", "not_found")] if result == "skipped" else CANDIDATES[:SEND_MESSAGE]
+    extra = SEND_PROBE if detail == "no_bubble" else (SEND_NOT_HITTABLE_SEND if detail == "not_hittable" else "")
+    row = _step_row("send_message", result, detail, extra, send_by=send_by)
+    _, lines = _run_report(tmp_path, b"".join([*prefix, row]), "failed")
+    assert (lines[SEND_MESSAGE].encode() + b"\n" == row) is accepted
+    if not accepted:
+        assert lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
+
+
+@pytest.mark.parametrize(("raw_102", "coord", "reply_failed", "receipt", "status", "expected"), [
+    (False, False, False, b"0\n", "passed", b"counts limit=none"),
+    (False, True, False, b"0\n", "passed", b"counts limit=send_by_coordinate"),
+    (True, True, False, b"1\n", "failed", b"counts limit=issue_102_landing_probe+send_by_coordinate"),
+    (False, True, True, b"0\n", "failed", b"fails reason=reviewer_step_unproven"),
+    (False, True, False, b"1\n", "failed", b"fails reason=unallowed_issue"),
+    (False, True, False, b"0\n", "failed", b"fails reason=xctest_unproven"),
+])
+def test_submission_verdict_handles_send_by_coordinate_and_combined_102_limits(
+    tmp_path, raw_102, coord, reply_failed, receipt, status, expected
+):
+    rows = (_raw_102_continued_rows() if raw_102 else CANDIDATES).copy()
+    if coord:
+        rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(b"send_by=hittable", b"send_by=coordinate")
+    if reply_failed:
+        reply_idx = STEPS.index("agent_reply")
+        rows[reply_idx] = _step_row("agent_reply", "failed", "no_reply", " agent_bubble=false")
+        rows[reply_idx + 1:] = [_step_row(step, "skipped", "after_failure") for step in STEPS[reply_idx + 1:]]
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(rows) + b"[rehearsal-completion] strict_issues=" + receipt)
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    verdict, _ = _staged_report(rehearsal.render_report(tmp_path, "success", status, "exited", submission=True))
+    assert verdict == b"[rehearsal] verdict=" + expected + b"\n"
+
+
+@pytest.mark.parametrize("password", [
+    "send_by=coordinate",
+    "verdict=counts limit=send_by_coordinate",
+    "verdict=counts limit=issue_102_landing_probe+send_by_coordinate",
+])
+def test_send_by_coordinate_verdict_is_covered_by_credential_scan(credential_step, password):
+    env, sign_in, _ = credential_step
+    rows = _raw_102_continued_rows() if "102" in password else CANDIDATES.copy()
+    rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(b"send_by=hittable", b"send_by=coordinate")
+    receipt = b"[rehearsal-completion] strict_issues=1\n" if "102" in password else b"[rehearsal-completion] strict_issues=0\n"
+    Path(env["UI_ROWS"]).write_bytes(b"".join(rows) + receipt)
+    env.update(XCODE_STATUS="65" if "102" in password else "0", TEST_RUNNER_REHEARSAL_PASSWORD=password)
+    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
+    assert (run.returncode, run.stderr) == (1, b"")
+    assert b"password_in_public_output=true reason=password_found\n" in run.stdout
+    assert not Path(env["SCANNED"]).exists()
 
 
 @pytest.mark.parametrize(("composer", "base"), [
@@ -1113,6 +1205,72 @@ def test_send_not_hittable_diagnostics_are_covered_by_credential_scan(credential
         assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT
         assert not Path(env["SCANNED"]).exists()
     _assert_screens_handoff(env, "none unknown" if password == MARKER else None)
+
+
+@pytest.mark.parametrize(("result", "detail", "send_by", "accepted"), [
+    ("passed", "ok", "hittable", True),
+    ("passed", "ok", "coordinate", True),
+    ("passed", "ok", "", False),
+    ("passed", "ok", "magic", False),
+    ("failed", "no_bubble", "hittable", True),
+    ("failed", "no_bubble", "coordinate", True),
+    ("failed", "no_bubble", "", False),
+    ("failed", "not_hittable", "hittable", True),
+    ("failed", "not_hittable", "coordinate", False),
+    ("failed", "not_hittable", "", False),
+    ("skipped", "after_failure", "", True),
+    ("skipped", "after_failure", "hittable", False),
+])
+def test_send_by_field_enforces_closed_alphabet_and_step_scope(tmp_path, result, detail, send_by, accepted):
+    prefix = [CANDIDATES[0], _step_row("list_instance", "failed", "not_found")] if result == "skipped" else CANDIDATES[:SEND_MESSAGE]
+    extra = SEND_PROBE if detail == "no_bubble" else (SEND_NOT_HITTABLE_SEND if detail == "not_hittable" else "")
+    row = _step_row("send_message", result, detail, extra, send_by=send_by)
+    _, lines = _run_report(tmp_path, b"".join([*prefix, row]), "failed")
+    assert (lines[SEND_MESSAGE].encode() + b"\n" == row) is accepted
+    if not accepted:
+        assert lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
+
+
+@pytest.mark.parametrize(("raw_102", "coord", "reply_failed", "receipt", "status", "expected"), [
+    (False, False, False, b"0\n", "passed", b"counts limit=none"),
+    (False, True, False, b"0\n", "passed", b"counts limit=send_by_coordinate"),
+    (True, True, False, b"1\n", "failed", b"counts limit=issue_102_landing_probe+send_by_coordinate"),
+    (False, True, True, b"0\n", "failed", b"fails reason=reviewer_step_unproven"),
+    (False, True, False, b"1\n", "failed", b"fails reason=unallowed_issue"),
+    (False, True, False, b"0\n", "failed", b"fails reason=xctest_unproven"),
+])
+def test_submission_verdict_handles_send_by_coordinate_and_combined_102_limits(
+    tmp_path, raw_102, coord, reply_failed, receipt, status, expected
+):
+    rows = (_raw_102_continued_rows() if raw_102 else CANDIDATES).copy()
+    if coord:
+        rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(b"send_by=hittable", b"send_by=coordinate")
+    if reply_failed:
+        reply_idx = STEPS.index("agent_reply")
+        rows[reply_idx] = _step_row("agent_reply", "failed", "no_reply", " agent_bubble=false")
+        rows[reply_idx + 1:] = [_step_row(step, "skipped", "after_failure") for step in STEPS[reply_idx + 1:]]
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(rows) + b"[rehearsal-completion] strict_issues=" + receipt)
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    verdict, _ = _staged_report(rehearsal.render_report(tmp_path, "success", status, "exited", submission=True))
+    assert verdict == b"[rehearsal] verdict=" + expected + b"\n"
+
+
+@pytest.mark.parametrize("password", [
+    "send_by=coordinate",
+    "verdict=counts limit=send_by_coordinate",
+    "verdict=counts limit=issue_102_landing_probe+send_by_coordinate",
+])
+def test_send_by_coordinate_verdict_is_covered_by_credential_scan(credential_step, password):
+    env, sign_in, _ = credential_step
+    rows = _raw_102_continued_rows() if "102" in password else CANDIDATES.copy()
+    rows[SEND_MESSAGE] = rows[SEND_MESSAGE].replace(b"send_by=hittable", b"send_by=coordinate")
+    receipt = b"[rehearsal-completion] strict_issues=1\n" if "102" in password else b"[rehearsal-completion] strict_issues=0\n"
+    Path(env["UI_ROWS"]).write_bytes(b"".join(rows) + receipt)
+    env.update(XCODE_STATUS="65" if "102" in password else "0", TEST_RUNNER_REHEARSAL_PASSWORD=password)
+    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
+    assert (run.returncode, run.stderr) == (1, b"")
+    assert b"password_in_public_output=true reason=password_found\n" in run.stdout
+    assert not Path(env["SCANNED"]).exists()
 
 
 @pytest.mark.parametrize(("result", "detail", "bubble", "accepted"), [
@@ -2171,6 +2329,26 @@ def test_submission_verdict_enforces_entry_on_live_runs_and_preserves_historical
     steps = {step: ("passed", {}) for step in STEPS}
     if entry is not None:
         steps["open_conversation"] = ("passed", {"entry": entry})
+    if status is not None:
+        steps["send_message"] = ("passed", {"send_by": "hittable"})
+    extra = {"status": status, "xcode_wait": "exited", "final_strict_issues": "0"} if status is not None else {}
+    assert _submission_line(steps, **extra) == b"[rehearsal] verdict=" + expected + b"\n"
+
+
+@pytest.mark.parametrize(("send_by", "status", "expected"), [
+    ("hittable", "passed", b"counts limit=none"),
+    ("coordinate", "passed", b"counts limit=send_by_coordinate"),
+    (None, "passed", b"fails reason=reviewer_step_unproven"),
+    ("unknown", "passed", b"fails reason=reviewer_step_unproven"),
+    ("unknown", None, b"fails reason=reviewer_step_unproven"),
+    (None, None, b"counts limit=none"),
+])
+def test_submission_verdict_enforces_send_by_on_live_runs_and_preserves_historical(send_by, status, expected):
+    steps = {step: ("passed", {}) for step in STEPS}
+    if status is not None:
+        steps["open_conversation"] = ("passed", {"entry": "home_composer"})
+    if send_by is not None:
+        steps["send_message"] = ("passed", {"send_by": send_by})
     extra = {"status": status, "xcode_wait": "exited", "final_strict_issues": "0"} if status is not None else {}
     assert _submission_line(steps, **extra) == b"[rehearsal] verdict=" + expected + b"\n"
 

@@ -1851,8 +1851,21 @@ build uses it), the deferred removal of fixture stores (it acts only on WebKit's
   `voice_transcribe` and `voice_consent` are not reviewer steps; diagnostic-only
   values such as issue severity and `agent_bubble` do not decide the verdict.
 - `verdict=counts limit=none` means all required evidence passed without an
-  issue. `verdict=counts limit=issue_102_landing_probe` means all required
-  evidence is positive with only the declared limit: 「观察到未分类的 XCTest issue（raw 102）；这些回合里重新观察到稳定的 Workbench 并继续」.
+  issue or fallback limit. The closed `limit=` values are:
+  - `issue_102_landing_probe`: all required evidence is positive with only the
+    declared raw-102 limit: 「观察到未分类的 XCTest issue（raw 102）；这些回合里重新观察到稳定的 Workbench 并继续」.
+  - `send_by_coordinate`: a declared test-tool limit on the home-composer Send
+    step — XCUITest reported the unique, visible, enabled, unobstructed Send
+    button (`exists=true`, `enabled=true`, `in_window=true`,
+    `covered_by_keyboard=false`, `covered_by_tabbar=false`,
+    `covered_by_cards=false`, all `known`) as non-hittable, so the driver tapped
+    the button center once by coordinate (`send_by=coordinate`, with no retry,
+    scroll, or keyboard dismissal), and the subsequent steps (emptied composer /
+    user bubble and `agent_reply`) proved delivery independently. This is an
+    internal test-tool limit only and is **not** written into the App Store
+    Review Notes for Apple.
+  - `issue_102_landing_probe+send_by_coordinate`: both declared limits occurred
+    in the same run while all nine reviewer steps produced positive evidence.
   Otherwise the report uses `verdict=fails reason=` with a closed reason:
   `publication_unverified`, `cleanup`, `preflight_not_clean`,
   `ui_records_withheld`, `reviewer_step_unproven`, `unallowed_issue`,
