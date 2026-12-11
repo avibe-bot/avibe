@@ -1128,12 +1128,13 @@ struct RehearsalBilingualPredicatesFixture {
             precondition(sched.gate5 == .unknown && sched.gate15 == .unknown)
         }
 
+        let unknownGeom = " send_tap_x=unknown send_tap_y=unknown send_frame_x=unknown send_frame_y=unknown send_frame_w=unknown send_frame_h=unknown window_w=unknown window_h=unknown send_frame_settled=unknown send_before_tap_shot=withheld"
         let earlyWaitDiag = RehearsalSendMessageDiagnostic.earlyCreateFailed(trace5: .sheetOpen, trace15: .unknown)
         let earlyWaitLine = RehearsalRecordFormatter.formatRecord(
             step: .sendMessage, result: .failed, ms: 8_400, detail: .noBubble,
             sendMessageDiagnostic: earlyWaitDiag, sendComposerEmptyBy: .unknown, issuesBefore: 1
         )
-        precondition(earlyWaitLine == "[rehearsal] step=send_message result=failed ms=8400 detail=no_bubble source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_static=unknown create_failed=true first_unmet=create_failed send_trace=5:sheet_open,15:unknown,30:unknown composer_empty_by=unknown send_by=hittable issues_before=1", earlyWaitLine)
+        precondition(earlyWaitLine == "[rehearsal] step=send_message result=failed ms=8400 detail=no_bubble source=wait sheet_visible=unknown chat_back=unknown composer_empty=unknown marker_static=unknown create_failed=true first_unmet=create_failed send_trace=5:sheet_open,15:unknown,30:unknown composer_empty_by=unknown send_by=hittable\(unknownGeom) issues_before=1", earlyWaitLine)
 
         let timeoutProbeDiag = RehearsalSendMessageDiagnostic.fromTimeoutProbe(
             sheetVisible: .false, chatBack: .true, composerEmpty: .true, markerCount: 15,
@@ -1143,7 +1144,7 @@ struct RehearsalBilingualPredicatesFixture {
             step: .sendMessage, result: .failed, ms: 30_100, detail: .noBubble,
             sendMessageDiagnostic: timeoutProbeDiag, sendComposerEmptyBy: .whitespace, issuesBefore: nil
         )
-        precondition(timeoutProbeLine == "[rehearsal] step=send_message result=failed ms=30100 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=true marker_static=9 create_failed=false first_unmet=unknown send_trace=5:sheet_open,15:marker,30:ready composer_empty_by=whitespace send_by=hittable", timeoutProbeLine)
+        precondition(timeoutProbeLine == "[rehearsal] step=send_message result=failed ms=30100 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=true marker_static=9 create_failed=false first_unmet=unknown send_trace=5:sheet_open,15:marker,30:ready composer_empty_by=whitespace send_by=hittable\(unknownGeom)", timeoutProbeLine)
 
         // 14. Deferred composer detail on `source=probe` + `first_unmet=composer_cleared`:
         //     UTF-8 byte length buckets, pure in-memory known chat placeholder matching,
@@ -1348,7 +1349,7 @@ struct RehearsalBilingualPredicatesFixture {
             sendComposerEmptyBy: .notEmpty,
             issuesBefore: 1
         )
-        precondition(composerClearedLine == "[rehearsal] step=send_message result=failed ms=30050 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=false marker_static=0 create_failed=false first_unmet=composer_cleared send_trace=5:sheet_open,15:composer_cleared,30:composer_cleared value_state=empty placeholder_state=absent equals_ax_placeholder=unknown matches_known_chat_placeholder=false equals_draft=false value_contains_marker=false composer_len=0 value_whitespace_only=true value_len_exact=0 composer_empty_by=not_empty send_by=hittable issues_before=1", composerClearedLine)
+        precondition(composerClearedLine == "[rehearsal] step=send_message result=failed ms=30050 detail=no_bubble source=probe sheet_visible=false chat_back=true composer_empty=false marker_static=0 create_failed=false first_unmet=composer_cleared send_trace=5:sheet_open,15:composer_cleared,30:composer_cleared value_state=empty placeholder_state=absent equals_ax_placeholder=unknown matches_known_chat_placeholder=false equals_draft=false value_contains_marker=false composer_len=0 value_whitespace_only=true value_len_exact=0 composer_empty_by=not_empty send_by=hittable\(unknownGeom) issues_before=1", composerClearedLine)
         precondition(!composerClearedLine.contains("composer_match_kind="))
 
         let markerUnmetWithPassedComposer = RehearsalRecordFormatter.formatRecord(
@@ -1362,7 +1363,7 @@ struct RehearsalBilingualPredicatesFixture {
             issuesBefore: nil
         )
         precondition(!markerUnmetWithPassedComposer.contains("value_state=") && !markerUnmetWithPassedComposer.contains("composer_len="), markerUnmetWithPassedComposer)
-        precondition(markerUnmetWithPassedComposer.hasSuffix(" composer_empty_by=whitespace send_by=hittable"), markerUnmetWithPassedComposer)
+        precondition(markerUnmetWithPassedComposer.hasSuffix(" composer_empty_by=whitespace send_by=hittable\(unknownGeom)"), markerUnmetWithPassedComposer)
 
         // 15. `send_message` whitespace/zero-width predicate fix (`classifySendComposerEmpty`) and
         //     `composer_empty_by` emission across all `send_message` outcomes.
@@ -1392,13 +1393,24 @@ struct RehearsalBilingualPredicatesFixture {
             step: .sendMessage, result: .failed, ms: 8_400, detail: .noBubble,
             sendMessageDiagnostic: earlyWaitDiag, sendComposerEmptyBy: .notEmpty, issuesBefore: 1
         )
-        precondition(earlyWaitForcedUnknown.hasSuffix(" composer_empty_by=unknown send_by=hittable issues_before=1"), earlyWaitForcedUnknown)
+        precondition(earlyWaitForcedUnknown.hasSuffix(" composer_empty_by=unknown send_by=hittable\(unknownGeom) issues_before=1"), earlyWaitForcedUnknown)
 
+        let sampleSendGeom = RehearsalSendTapGeometry.fromFrames(
+            buttonMinX: 376.4, buttonMinY: 527.6, buttonWidth: 40.0, buttonHeight: 40.0,
+            windowWidth: 440.0, windowHeight: 956.0, settled: .true, beforeTapShot: .ok
+        )
         let passedWhitespaceLine = RehearsalRecordFormatter.formatRecord(
             step: .sendMessage, result: .passed, ms: 250, detail: .ok,
-            sendMessageDiagnostic: timeoutProbeDiag, sendComposerEmptyBy: .whitespace, sendBy: .coordinate, issuesBefore: 1
+            sendMessageDiagnostic: timeoutProbeDiag, sendComposerEmptyBy: .whitespace,
+            sendBy: .coordinate, sendTapGeometry: sampleSendGeom, issuesBefore: 1
         )
-        precondition(passedWhitespaceLine == "[rehearsal] step=send_message result=passed ms=250 detail=ok composer_empty_by=whitespace send_by=coordinate issues_before=1", passedWhitespaceLine)
+        precondition(passedWhitespaceLine == "[rehearsal] step=send_message result=passed ms=250 detail=ok composer_empty_by=whitespace send_by=coordinate send_tap_x=396 send_tap_y=548 send_frame_x=376 send_frame_y=528 send_frame_w=40 send_frame_h=40 window_w=440 window_h=956 send_frame_settled=true send_before_tap_shot=ok issues_before=1", passedWhitespaceLine)
+        let passedHittableLine = RehearsalRecordFormatter.formatRecord(
+            step: .sendMessage, result: .passed, ms: 250, detail: .ok,
+            sendMessageDiagnostic: timeoutProbeDiag, sendComposerEmptyBy: .whitespace,
+            sendBy: .hittable, sendTapGeometry: sampleSendGeom, issuesBefore: 1
+        )
+        precondition(passedHittableLine == "[rehearsal] step=send_message result=passed ms=250 detail=ok composer_empty_by=whitespace send_by=hittable issues_before=1", passedHittableLine)
 
         for (res, det) in [
             (RehearsalResult.failed, RehearsalDetail.notHittable),
@@ -1407,17 +1419,18 @@ struct RehearsalBilingualPredicatesFixture {
         ] {
             let line = RehearsalRecordFormatter.formatRecord(
                 step: .sendMessage, result: res, ms: 10, detail: det,
-                sendMessageDiagnostic: timeoutProbeDiag, sendComposerEmptyBy: .whitespace, sendBy: .coordinate, issuesBefore: 1
+                sendMessageDiagnostic: timeoutProbeDiag, sendComposerEmptyBy: .whitespace,
+                sendBy: .coordinate, sendTapGeometry: sampleSendGeom, issuesBefore: 1
             )
             precondition(!line.contains("source=") && !line.contains("send_trace=") && !line.contains("value_state="), line)
             let expectedSuffix: String
             if res == .skipped {
                 expectedSuffix = " composer_empty_by=unknown issues_before=1"
-                precondition(!line.contains("send_by="), line)
+                precondition(!line.contains("send_by=") && !line.contains("send_tap_x="), line)
             } else if det == .notHittable {
-                expectedSuffix = " composer_empty_by=unknown send_by=hittable issues_before=1"
+                expectedSuffix = " composer_empty_by=unknown send_by=hittable\(sampleSendGeom.suffix) issues_before=1"
             } else {
-                expectedSuffix = " composer_empty_by=unknown send_by=coordinate issues_before=1"
+                expectedSuffix = " composer_empty_by=unknown send_by=coordinate\(sampleSendGeom.suffix) issues_before=1"
             }
             precondition(line.hasSuffix(expectedSuffix), line)
         }
@@ -2075,6 +2088,33 @@ struct RehearsalBilingualPredicatesFixture {
             )
             precondition(!makeSendFallbackDiag(unknownReasons: poisoned).allowsSendCoordinateFallback)
         }
+
+        // 18. Send failure screenshot pair publishing (`send_before_tap.png` + `send_after_tap.png`),
+        //     stale cross-pair cleanup, rounded frame-equality helper, and `RehearsalSendTapMetric` bounds.
+        let sendPairDir = fm.temporaryDirectory.appendingPathComponent("rehearsal-send-screens-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: sendPairDir) }
+        precondition(RehearsalFailureScreenshots.publish(plan: bothReadySmall, toDirectory: sendPairDir.path, pair: .account) == .init(status: .ready, bucket: .k256To1m))
+        precondition(fm.fileExists(atPath: sendPairDir.appendingPathComponent("previous_step.png").path))
+        // Publishing `.send` pair into the same dir must remove account PNGs and write ONLY send PNGs.
+        precondition(RehearsalFailureScreenshots.publish(plan: bothReadySmall, toDirectory: sendPairDir.path, pair: .send) == .init(status: .ready, bucket: .k256To1m))
+        precondition(!fm.fileExists(atPath: sendPairDir.appendingPathComponent("previous_step.png").path))
+        precondition(!fm.fileExists(atPath: sendPairDir.appendingPathComponent("account_step_failed.png").path))
+        precondition((try? Data(contentsOf: sendPairDir.appendingPathComponent("send_before_tap.png"))) == validPNG)
+        precondition((try? Data(contentsOf: sendPairDir.appendingPathComponent("send_after_tap.png"))) == midPNG)
+
+        precondition(P.areFramesEqualRounded(
+            P.GeometryRect(minX: 376.2, minY: 527.8, width: 40.1, height: 39.9),
+            P.GeometryRect(minX: 376.4, minY: 528.2, width: 39.8, height: 40.2)
+        ))
+        precondition(!P.areFramesEqualRounded(
+            P.GeometryRect(minX: 376.0, minY: 528.0, width: 40.0, height: 40.0),
+            P.GeometryRect(minX: 376.0, minY: 530.0, width: 40.0, height: 40.0)
+        ))
+        precondition(RehearsalSendTapMetric.rounded(0.0) == .pt(0))
+        precondition(RehearsalSendTapMetric.rounded(2000.0) == .pt(2000))
+        precondition(RehearsalSendTapMetric.rounded(2000.6) == .unknown)
+        precondition(RehearsalSendTapMetric.rounded(-0.6) == .unknown)
+        precondition(RehearsalSendTapMetric.rounded(.nan) == .unknown)
 
         print("bilingual-predicates=ok")
     }

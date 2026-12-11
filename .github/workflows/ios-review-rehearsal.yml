@@ -574,7 +574,14 @@ jobs:
                 if [[ -z "${failures[0]:-}" && "$xcode_wait" == exited ]]; then
                   screen_status=$(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
                     /usr/bin/python3 -I "$PRIVATE_DIR/report.py" stage-failure-screens \
-                    "$PRIVATE_DIR/failure-screens" "$RUNNER_TEMP/review-rehearsal-screens" 2>/dev/null) || screen_status='publication_unverified unknown'
+                    "$PRIVATE_DIR/failure-screens" "$RUNNER_TEMP/review-rehearsal-screens" account 2>/dev/null) || screen_status='publication_unverified unknown'
+                fi
+              elif /usr/bin/grep -Eq '^\[rehearsal\] step=send_message result=failed ms=[0-9]+ detail=(not_hittable|no_bubble|test_issue) ' <<< "$report_bytes"; then
+                screen_status='publication_unverified unknown'
+                if [[ -z "${failures[0]:-}" && "$xcode_wait" == exited ]]; then
+                  screen_status=$(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
+                    /usr/bin/python3 -I "$PRIVATE_DIR/report.py" stage-failure-screens \
+                    "$PRIVATE_DIR/failure-screens" "$RUNNER_TEMP/review-rehearsal-screens" send 2>/dev/null) || screen_status='publication_unverified unknown'
                 fi
               elif [[ -d "$PRIVATE_DIR/failure-screens" ]]; then
                 screen_status='publication_unverified unknown'
@@ -728,7 +735,7 @@ jobs:
           fi
           exit "$failed"
 
-      - name: Upload the approved Account failure screenshot pair
+      - name: Upload the approved failure screenshot pair
         id: upload-failure-screens
         if: ${{ !cancelled() && inputs.credential_run && steps.final-cleanup.outcome == 'success' && contains(fromJSON('["ready lt256k","ready 256k-1m","ready 1m-2m","ready 2m-8m"]'), steps.signin.outputs.screens) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -737,6 +744,8 @@ jobs:
           path: |
             ${{ runner.temp }}/review-rehearsal-screens/previous_step.png
             ${{ runner.temp }}/review-rehearsal-screens/account_step_failed.png
+            ${{ runner.temp }}/review-rehearsal-screens/send_before_tap.png
+            ${{ runner.temp }}/review-rehearsal-screens/send_after_tap.png
           if-no-files-found: error
           retention-days: 3
 

@@ -1888,9 +1888,12 @@ means the field has a value. An `unknown` field distinguishes `budget_exhausted`
 isolated query), `query_error` (an invalidated read), or `not_attempted`.
 These post-failure reads do not change the reviewer actions or rescue a failed step.
 
-The optional failure artifact remains exactly two fixed-name PNGs, at most 8 MiB
-per image and 16 MiB of PNG payload per pair, retained for three days. Each
-capture still requires a readable zero secure-field count; the subsequent
+The optional failure artifact remains at most two fixed-name PNGs per run
+(mutually exclusive: `previous_step.png` + `account_step_failed.png` on
+`account_and_data` failure, or `send_before_tap.png` + `send_after_tap.png` on
+`send_message` failure), at most 8 MiB per image and 16 MiB of PNG payload per
+pair, retained for three days, and uploaded only after password scan and cleanup.
+Each capture still requires a readable zero secure-field count; the subsequent
 text scan does not inspect pixels. `shot_bytes_class=` reports only a size
 bucket: the larger image for a published pair, the rejected shot for a PNG
 failure, or `unknown` when no usable size was observed. A missing capture,
