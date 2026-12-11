@@ -2,7 +2,7 @@ import { ExternalLink, Loader2, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import type { VaultRequest } from '@/context/ApiContext';
-import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
+import { openVaultsInBrowser, useVaultPasskeyHandoff, useVaultPasskeyPrfFallback } from '@/lib/vaultBrowserHandoff';
 import { useFullVaultRequest } from '@/lib/vaultFullRequest';
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 
@@ -53,6 +53,7 @@ function FullRequestReview({ request, onResolved, onClose }: {
   const { t } = useTranslation();
   const { state, retry } = useFullVaultRequest(request);
   const handoff = useVaultPasskeyHandoff();
+  const prfFallback = useVaultPasskeyPrfFallback();
   if (!state || state.phase === 'loading') {
     return (
       <div role="status" className="flex items-center gap-2 py-6 text-sm text-muted">
@@ -87,7 +88,8 @@ function FullRequestReview({ request, onResolved, onClose }: {
       <div className="flex flex-col gap-3">
         {/* Clear of the dialog's close button. */}
         <p className="mr-6 text-sm text-foreground">
-          {t(handoff === 'fallback' ? 'vaults.approval.browserFallbackNote' : 'vaults.approval.browserNote')}
+          {t(prfFallback ? 'vaults.protectedUnlock.browserPrfFallbackNote'
+                : handoff === 'fallback' ? 'vaults.approval.browserFallbackNote' : 'vaults.approval.browserNote')}
         </p>
         {session ? (
           <DetailRow label={t('vaults.approval.session')}>

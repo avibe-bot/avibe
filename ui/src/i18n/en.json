@@ -7277,6 +7277,7 @@
       "unlockUnavailableHere": "Use a compatible browser. On the computer running Avibe, open Vaults from localhost or 127.0.0.1; on other devices, use your HTTPS avibe.bot address. LAN HTTP addresses (such as 192.168.x.x) are not supported.",
       "browserNote": "This version of the desktop app can't use your passkey directly. Continue in your browser, on this same Avibe, and fill in this secret there.",
       "browserFallbackNote": "The passkey step didn't work in the app, so continue in your browser, on this same Avibe, and fill in this secret there.",
+      "browserPrfFallbackNote": "This passkey can't unlock protected items in the desktop app. Continue in your browser (same Avibe).",
       "openInBrowser": "Open in browser",
       "errors": {
         "prfUnavailable": "This passkey doesn’t support the encryption Protected needs, so setup didn’t finish. On a Mac, choose iCloud Keychain when your browser asks where to save the passkey. On Windows, you can use Chrome signed in to your Google account and save it to Google Password Manager. Then try again.",

@@ -17,7 +17,7 @@ import {
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { partitionTags } from '@/lib/vaultTags';
 import { useProtectedVault, useVaultSandboxWarm, type ProtectedUnlockMaterial } from '@/lib/useProtectedVault';
-import { isVaultPasskeyFallback, openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
+import { isVaultPasskeyFallback, openVaultsInBrowser, useVaultPasskeyHandoff, useVaultPasskeyPrfFallback } from '@/lib/vaultBrowserHandoff';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { VaultEntryNotice } from './vault-entry-notice';
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
@@ -508,6 +508,7 @@ export const VaultApprovalCard: React.FC<{
   // (no binding contexts, no sandbox ceremony) starts here. That includes a desktop app whose
   // in-app passkey step already failed on this page.
   const handoff = useVaultPasskeyHandoff();
+  const prfFallback = useVaultPasskeyPrfFallback();
   const entryIssue = needsProtectedApproval ? vaultEntryIssue() : null;
   const approveInBrowser = entryIssue === 'desktop';
   const entryBlocked = !!entryIssue && !approveInBrowser;
@@ -1022,7 +1023,8 @@ export const VaultApprovalCard: React.FC<{
             // Finished in the browser: say so, and for a signature also where its key stays, as the
             // browser's card does.
             <span className="flex flex-col gap-1">
-              <span>{t(handoff === 'fallback' ? 'vaults.approval.browserFallbackNote' : 'vaults.approval.browserNote')}</span>
+              <span>{t(prfFallback ? 'vaults.protectedUnlock.browserPrfFallbackNote'
+                : handoff === 'fallback' ? 'vaults.approval.browserFallbackNote' : 'vaults.approval.browserNote')}</span>
               {isSign ? <span>{t('vaults.approval.signNote')}</span> : null}
             </span>
           ) : isSign ? t('vaults.approval.signNote') : t('vaults.approval.accessNote')}

@@ -25,7 +25,7 @@ export type VaultPasskeyHandoff = 'desktop' | 'fallback';
 // relaunch tries the app again, by which time the system may have fetched the association (it does
 // so after first launch) or a fixed shell may be running; a stored flag would keep the user in
 // the browser after the cause is gone, with nothing in the app to undo it.
-let failedInApp = false;
+let fallbackReason: 'prf' | 'other' | null = null;
 // Some failures in the app look exactly like a user's cancel. A system refusal before any passkey
 // sheet reaches the sandbox as the same `NotAllowedError` a cancel does, so it reports
 // `passkey_cancelled` (the protected seed-phrase window reports both as `authorization_cancelled`).
@@ -41,7 +41,7 @@ const listeners = new Set<() => void>();
 export function vaultPasskeyHandoff(): VaultPasskeyHandoff | null {
   if (!isDesktopShell()) return null;
   if (!canRunDesktopVaultPasskey()) return 'desktop';
-  return failedInApp ? 'fallback' : null;
+  return fallbackReason ? 'fallback' : null;
 }
 
 /** Whether this document must hand protected-vault passkey steps to the user's browser. */
@@ -62,6 +62,10 @@ function subscribe(listener: () => void): () => void {
  */
 export function useVaultPasskeyHandoff(): VaultPasskeyHandoff | null {
   return useSyncExternalStore(subscribe, vaultPasskeyHandoff, () => null);
+}
+
+export function useVaultPasskeyPrfFallback(): boolean {
+  return useSyncExternalStore(subscribe, () => vaultPasskeyHandoff() === 'fallback' && fallbackReason === 'prf', () => false);
 }
 
 // The user ended the step: a passkey prompt or the sandbox window dismissed, or the attempt
@@ -90,7 +94,7 @@ const notWhereItRuns = (code: string): boolean =>
  * `passkey_cancelled` (see `cancelsInARow`). Returns true when this step caused the handoff.
  */
 export function recordVaultPasskeyOutcome(error: unknown, cancelMayBeFailure = false): boolean {
-  if (!canRunDesktopVaultPasskey() || failedInApp) return false;
+  if (!canRunDesktopVaultPasskey() || fallbackReason) return false;
   if (error == null) {
     cancelsInARow = 0;
     return false;
@@ -102,7 +106,7 @@ export function recordVaultPasskeyOutcome(error: unknown, cancelMayBeFailure = f
   } else if (CANCELLED.has(code) || notWhereItRuns(code)) {
     return false;
   }
-  failedInApp = true;
+  fallbackReason = code === 'passkey_prf_unavailable' ? 'prf' : 'other';
   if (typeof error === 'object') movedBy.add(error);
   for (const listener of [...listeners]) listener();
   return true;
@@ -115,7 +119,7 @@ export function recordVaultPasskeyOutcome(error: unknown, cancelMayBeFailure = f
  * other error, including one from a step that never asks for the passkey, is still the surface's.
  */
 export function isVaultPasskeyFallback(error: unknown): boolean {
-  if (!failedInApp || typeof error !== 'object' || error === null) return false;
+  if (!fallbackReason || typeof error !== 'object' || error === null) return false;
   return movedBy.has(error) || ('code' in error && error.code === 'sandbox_browser_required');
 }
 
