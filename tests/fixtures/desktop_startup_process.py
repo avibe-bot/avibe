@@ -7,6 +7,7 @@ The Rust parent supplies an empty environment with private homes before imports.
 """
 from __future__ import annotations
 
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -17,13 +18,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from types import SimpleNamespace
 
-# Leave the last initialization phase in the parent's stderr log. Do not walk
-# a live import thread's frames from a native faulthandler watchdog: the dump
-# itself can crash CPython. The Rust parent owns the initialization deadline.
-print("fixture: importing startup dependencies", file=sys.stderr, flush=True)
+# The Rust parent kills a late process at its existing deadline and includes
+# this stderr tail in the panic. Flush the start too: a killed import has no
+# return time. Do not inspect a live import thread's frames.
+_imports_started = time.monotonic()
+
+
+def _startup_import(name: str):
+    started_at = time.monotonic()
+    print(f"fixture: importing {name} at +{started_at - _imports_started:.3f}s", file=sys.stderr, flush=True)
+    module = import_module(name)
+    print(f"fixture: imported {name} in {time.monotonic() - started_at:.3f}s", file=sys.stderr, flush=True)
+    return module
+
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from vibe import cli, runtime  # noqa: E402
-from vibe import install_generations  # noqa: E402
+cli = _startup_import("vibe.cli")
+runtime = _startup_import("vibe.runtime")
+install_generations = _startup_import("vibe.install_generations")
 
 scratch = Path(sys.argv[1])
 mode, delay, housekeeping = sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
