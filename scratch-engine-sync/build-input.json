@@ -3,35 +3,35 @@
   "name": "cliproxyapi",
   "version": "v8.1.20",
   "source": "avibe-bot/CLIProxyAPI",
-  "source_url": "https://github.com/avibe-bot/CLIProxyAPI/tree/9412b98edeba382f6fcd38203dc72104e3c9f5ad",
-  "source_sha": "9412b98edeba382f6fcd38203dc72104e3c9f5ad",
+  "source_url": "https://github.com/avibe-bot/CLIProxyAPI/tree/4713d20eff8acffc39a314cffeebf753cdf3c872",
+  "source_sha": "4713d20eff8acffc39a314cffeebf753cdf3c872",
   "release_tag": "v8.1.20",
-  "asset_release_tag": "model-hub-engine-v8.1.20-2",
+  "asset_release_tag": "model-hub-engine-v8.1.20-3",
   "license": "MIT",
   "assets": [
     {
       "platform": "darwin-arm64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-2/CLIProxyAPI_8.1.20_darwin_aarch64.tar.gz"
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-3/CLIProxyAPI_8.1.20_darwin_aarch64.tar.gz"
     },
     {
       "platform": "darwin-x64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-2/CLIProxyAPI_8.1.20_darwin_amd64.tar.gz"
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-3/CLIProxyAPI_8.1.20_darwin_amd64.tar.gz"
     },
     {
       "platform": "linux-amd64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-2/CLIProxyAPI_8.1.20_linux_amd64.tar.gz"
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-3/CLIProxyAPI_8.1.20_linux_amd64.tar.gz"
     },
     {
       "platform": "linux-arm64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-2/CLIProxyAPI_8.1.20_linux_aarch64.tar.gz"
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-3/CLIProxyAPI_8.1.20_linux_aarch64.tar.gz"
     },
     {
       "platform": "windows-amd64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-2/CLIProxyAPI_8.1.20_windows_amd64.tar.gz"
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-3/CLIProxyAPI_8.1.20_windows_amd64.tar.gz"
     },
     {
       "platform": "windows-arm64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-2/CLIProxyAPI_8.1.20_windows_aarch64.tar.gz"
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.20-3/CLIProxyAPI_8.1.20_windows_aarch64.tar.gz"
     }
   ],
   "build": {

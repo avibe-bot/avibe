@@ -1,7 +1,7 @@
 {
-  "purpose": "candidate-v8.1.20-2-linux-measurement",
-  "fork_sha": "9412b98edeba382f6fcd38203dc72104e3c9f5ad",
-  "fork_tree": "19f4ecf9fa9ca58dabeff3452d5dc48cac1bb215",
+  "purpose": "candidate-v8.1.20-3-linux-measurement",
+  "fork_sha": "4713d20eff8acffc39a314cffeebf753cdf3c872",
+  "fork_tree": "744f754ff4ab52e71837e6d95dcec3b84cf177c7",
   "qualification_authorized": false,
   "publication_authorized": false
 }
