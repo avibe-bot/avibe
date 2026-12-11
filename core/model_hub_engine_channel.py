@@ -551,20 +551,16 @@ class AvaultVerifier:
         timeout: float = 10.0,
         popen_kwargs: Mapping[str, Any] | None = None,
         environ: Mapping[str, str] | None = None,
-        verify_binary: Callable[[str], VerifiedAvaultLaunch] | None = None,
     ) -> None:
         self._resolve_binary = resolve_binary
         self._timeout = timeout
         self._popen_kwargs = dict(popen_kwargs or {})
         self._environ = environ
-        self._verify_binary: Callable[[str], VerifiedAvaultLaunch] = (
-            _default_verify_avault_binary if verify_binary is None else verify_binary
-        )
 
     @property
     def verifies_binary_before_use(self) -> bool:
         """Whether this verifier authenticates the avault executable before invoking it."""
-        return callable(self._verify_binary)
+        return True
 
     def _environment(self) -> dict[str, str]:
         source = os.environ if self._environ is None else self._environ
@@ -599,7 +595,7 @@ class AvaultVerifier:
             raise ChannelError("verifier_unavailable", "avault is not installed")
 
         try:
-            launch = self._verify_binary(binary)
+            launch = _default_verify_avault_binary(binary)
         except AvaultVersionTooOldError as exc:
             minimum = ".".join(str(part) for part in VERIFIER_MIN_VERSION)
             raise ChannelError("verifier_too_old", f"signature checks need avault {minimum} or later") from exc

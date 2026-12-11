@@ -616,11 +616,18 @@ def _darwin_acl_text_has_untrusted_mutation(acl_text: str, my_uid: int) -> bool:
         parts = line.split(":", 5)
         if len(parts) < 6:
             return True
-        principal_type, _uuid, _name, principal_id, action, perms_raw = parts
-        if action == "deny":
-            continue
-        if action != "allow":
+        principal_type, _uuid, _name, principal_id, action_raw, perms_raw = parts
+        action_tokens = [tok.strip().lower() for tok in action_raw.split(",") if tok.strip()]
+        if not action_tokens:
             return True
+        verb = action_tokens[0]
+        action_flags = set(action_tokens[1:])
+        if verb == "deny":
+            continue
+        if verb != "allow":
+            return True
+        if "only_inherit" in action_flags:
+            continue
         if principal_type == "user" and principal_id in trusted_uids:
             continue
         perms = {p.strip().lower() for p in perms_raw.split(",") if p.strip()}
@@ -1303,14 +1310,18 @@ def build_avault_subprocess_env(
     """
     source = os.environ if base_env is None else base_env
     cleaned: dict[str, str] = {}
+    caller_cwd: str | None = None
     for key, value in source.items():
         upper = key.upper()
         if upper in _POSIX_STRIPPED_ENV_EXACT or upper.startswith(("LD_", "DYLD_")):
             continue
-        if upper == "AVAULT_HOME" and value and not os.path.isabs(value):
-            # Resolve relative AVAULT_HOME against the caller's cwd BEFORE spawning in launch.exec_dir
-            # so avault never writes machine.key inside the immutable staged generation directory.
-            cleaned[key] = os.path.abspath(value)
+        if upper in {"AVAULT_HOME", "HOME"} and not os.path.isabs(value):
+            # Anchor empty or relative AVAULT_HOME / HOME against the caller's cwd BEFORE
+            # spawning in launch.exec_dir (preserving symlinks/.. rather than lexically
+            # collapsing via abspath) so avault never selects the immutable staged directory.
+            if caller_cwd is None:
+                caller_cwd = os.getcwd()
+            cleaned[key] = caller_cwd if value == "" else os.path.join(caller_cwd, value)
             continue
         cleaned[key] = value
 

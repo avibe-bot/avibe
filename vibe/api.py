@@ -11472,13 +11472,20 @@ def install_avault(force: bool = False) -> dict:
 
     from core.avault_verification import iter_passive_avault_candidates
 
-    # Passively note whether any prior avault executable existed on disk (including
-    # pre-0.1.8 ad-hoc installs treated as unverified) so upgrading to the signed
-    # pinned binary still runs the post-upgrade macOS Keychain authorization check.
-    had_prior_binary = bool(path) or any(
-        Path(candidate).is_file()
-        for candidate in iter_passive_avault_candidates(_configured_avault_cli_path())
-    )
+    # On macOS, passively note whether any prior avault executable existed on disk
+    # (including pre-0.1.8 ad-hoc installs treated as unverified) so upgrading to the
+    # signed pinned binary still runs the post-upgrade Keychain authorization check.
+    # Guard per candidate so unreadable/overlong configured paths never block install.
+    had_prior_binary = bool(path)
+    if not had_prior_binary and platform.system() == "Darwin":
+        for candidate in iter_passive_avault_candidates(_configured_avault_cli_path()):
+            try:
+                st = Path(candidate).stat()
+                if stat.S_ISREG(st.st_mode) and os.access(candidate, os.X_OK):
+                    had_prior_binary = True
+                    break
+            except OSError:
+                continue
 
     import tempfile
 

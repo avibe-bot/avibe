@@ -913,25 +913,43 @@ exit 70
     return script
 
 
-def _verifier(script: Path | None, *, version: str = "0.1.10", **options) -> channel.AvaultVerifier:
+_SYNTHETIC_AVAULT_VERSIONS: dict[str, str] = {}
+
+
+@pytest.fixture(autouse=True)
+def _register_synthetic_avault_scripts(monkeypatch):
+    """Allow synthetic test shell scripts in this file to pass AvaultVerifier's verification boundary."""
     from core.avault_verification import AvaultVerificationError, VerifiedAvaultLaunch
 
-    def _fake_verify(binary: str) -> VerifiedAvaultLaunch:
-        path = Path(binary)
-        if not path.is_file():
-            raise AvaultVerificationError("missing synthetic test script")
-        return VerifiedAvaultLaunch(
-            exec_path=str(path),
-            exec_dir=str(path.parent),
-            source_path=str(path),
-            resolved_source_path=str(path),
-            version=version,
-            sha256="0" * 64,
-            size=path.stat().st_size,
-            target="linux-x64",
-        )
+    _SYNTHETIC_AVAULT_VERSIONS.clear()
+    real_verify = channel._default_verify_avault_binary
 
-    options.setdefault("verify_binary", _fake_verify)
+    def _verify_or_synthetic(binary: str) -> VerifiedAvaultLaunch:
+        version = _SYNTHETIC_AVAULT_VERSIONS.get(binary)
+        if version is not None:
+            path = Path(binary)
+            if not path.is_file():
+                raise AvaultVerificationError("missing synthetic test script")
+            return VerifiedAvaultLaunch(
+                exec_path=str(path),
+                exec_dir=str(path.parent),
+                source_path=str(path),
+                resolved_source_path=str(path),
+                version=version,
+                sha256="0" * 64,
+                size=path.stat().st_size,
+                target="linux-x64",
+            )
+        return real_verify(binary)
+
+    monkeypatch.setattr(channel, "_default_verify_avault_binary", _verify_or_synthetic)
+    yield
+    _SYNTHETIC_AVAULT_VERSIONS.clear()
+
+
+def _verifier(script: Path | None, *, version: str = "0.1.10", **options) -> channel.AvaultVerifier:
+    if script is not None:
+        _SYNTHETIC_AVAULT_VERSIONS[str(script)] = version
     return channel.AvaultVerifier(lambda: str(script) if script else None, **options)
 
 

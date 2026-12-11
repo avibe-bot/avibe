@@ -374,8 +374,8 @@ def test_repair_decisions_bypass_poisoned_status_cache_and_install_rejects_missi
 
 
 def test_engine_channel_verifier_always_verifies_and_producer_uses_verified_launch(tmp_path, monkeypatch):
-    # AvaultVerifier(resolve, verify_binary=None) still verifies before execution.
-    verifier = channel.AvaultVerifier(lambda: str(tmp_path / "missing-avault"), verify_binary=None)
+    # AvaultVerifier always verifies before execution (no verify_binary override parameter).
+    verifier = channel.AvaultVerifier(lambda: str(tmp_path / "missing-avault"))
     assert verifier.verifies_binary_before_use is True
 
     # Producer signing script launches via prepare_verified_avault_launch.
@@ -432,7 +432,7 @@ def test_totp_inject_binds_min_version_to_launched_executable_even_if_selection_
         version="0.1.15",
         extra_entries={"0.1.16": (new_bytes, "0.1.16")},
     )
-    old_bin = tmp_path / "old" / "avault"
+    old_bin = tmp_path / "old" / av.avault_binary_name_for_target(target)
     old_bin.parent.mkdir()
     old_bin.write_bytes(old_bytes)
     old_bin.chmod(0o755)
@@ -458,8 +458,8 @@ def test_totp_inject_binds_min_version_to_launched_executable_even_if_selection_
 
 def test_outdated_genuine_helper_raises_pre_handoff_error_not_attribute_error(tmp_path, monkeypatch):
     old_bytes = b"#!/bin/sh\necho 'avault 0.1.14'\n"
-    _patch_single_binary_table(monkeypatch, content=old_bytes, version="0.1.14")
-    old_bin = tmp_path / "avault"
+    target, _ = _patch_single_binary_table(monkeypatch, content=old_bytes, version="0.1.14")
+    old_bin = tmp_path / av.avault_binary_name_for_target(target)
     old_bin.write_bytes(old_bytes)
     old_bin.chmod(0o755)
 
@@ -477,12 +477,14 @@ def test_ld_trace_loaded_objects_stripped_and_relative_avault_home_normalized_an
 ):
     monkeypatch.setattr(av.os, "name", "posix")
     monkeypatch.chdir(tmp_path)
+    cwd_now = os.getcwd()
     env = av.build_avault_subprocess_env(
         base_env={
             "LD_TRACE_LOADED_OBJECTS": "1",
             "LD_USE_LOAD_BIAS": "0",
             "DYLD_FORCE_FLAT_NAMESPACE": "1",
             "AVAULT_HOME": "./relative-store",
+            "HOME": "rel-home",
             "PATH": "/usr/bin",
         },
         deliver_run=True,
@@ -490,7 +492,13 @@ def test_ld_trace_loaded_objects_stripped_and_relative_avault_home_normalized_an
     assert "LD_TRACE_LOADED_OBJECTS" not in env
     assert "LD_USE_LOAD_BIAS" not in env
     assert "DYLD_FORCE_FLAT_NAMESPACE" not in env
-    assert env["AVAULT_HOME"] == str((tmp_path / "relative-store").resolve())
+    assert env["AVAULT_HOME"] == os.path.join(cwd_now, "./relative-store")
+    assert env["HOME"] == os.path.join(cwd_now, "rel-home")
+
+    # Explicitly empty AVAULT_HOME="" selects cwd in avault's file store; anchor to caller cwd.
+    empty_env = av.build_avault_subprocess_env(base_env={"AVAULT_HOME": "", "HOME": ""}, deliver_run=False)
+    assert empty_env["AVAULT_HOME"] == cwd_now
+    assert empty_env["HOME"] == cwd_now
 
     # _avault_subprocess_env(deliver_run=True, path_anchor=source_bin) prepends source dir, NOT staged dir.
     pkg_dir = tmp_path / "pkg-bin"
@@ -512,19 +520,25 @@ def test_ld_trace_loaded_objects_stripped_and_relative_avault_home_normalized_an
 
 
 def test_darwin_acl_parser_and_noexec_detection_and_safe_tmp_leaf_ownership(tmp_path, monkeypatch):
-    # Harmless deny-only macOS home ACL is accepted.
+    # Harmless deny-only and native Darwin flag-annotated ACL entries are accepted.
     assert av._darwin_acl_text_has_untrusted_mutation(
         "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n",
         my_uid=501,
     ) is False
-    # Owner allow ACE is accepted.
     assert av._darwin_acl_text_has_untrusted_mutation(
-        "!#acl 1\nuser:00000000-0000-0000-0000-000000000000:cyh:501:allow:write,delete_child\n",
+        "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,inherited:read\n"
+        "group:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny,file_inherit:read\n"
+        "group:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:staff:20:allow,directory_inherit,only_inherit:write,delete_child\n",
         my_uid=501,
     ) is False
-    # Non-owner allow ACE granting write / delete_child is rejected.
+    # Owner allow ACE is accepted.
     assert av._darwin_acl_text_has_untrusted_mutation(
-        "!#acl 1\nuser:11111111-1111-1111-1111-111111111111:other:502:allow:add_file,delete_child\n",
+        "!#acl 1\nuser:00000000-0000-0000-0000-000000000000:cyh:501:allow,inherited:write,delete_child\n",
+        my_uid=501,
+    ) is False
+    # Non-owner allow ACE granting write / delete_child (even when inherited) is rejected.
+    assert av._darwin_acl_text_has_untrusted_mutation(
+        "!#acl 1\nuser:11111111-1111-1111-1111-111111111111:other:502:allow,inherited:add_file,delete_child\n",
         my_uid=501,
     ) is True
     assert av._darwin_acl_text_has_untrusted_mutation(
@@ -533,6 +547,31 @@ def test_darwin_acl_parser_and_noexec_detection_and_safe_tmp_leaf_ownership(tmp_
     ) is True
 
     if sys.platform == "darwin":
+        # Live in-memory round-trip via Darwin acl_from_text/acl_to_text (writes nothing to disk).
+        import ctypes
+
+        libc, _ = av._get_darwin_libc()
+        libc.acl_from_text.argtypes = [ctypes.c_char_p]
+        libc.acl_from_text.restype = ctypes.c_void_p
+        for raw, expect_untrusted in (
+            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,inherited:read\n", False),
+            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny,file_inherit:read\n", False),
+            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,directory_inherit,only_inherit:write\n", False),
+            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,inherited:write\n", True),
+        ):
+            acl_ptr = libc.acl_from_text(raw)
+            assert acl_ptr
+            txt_ptr = None
+            try:
+                txt_ptr = libc.acl_to_text(acl_ptr, None)
+                assert txt_ptr
+                roundtripped = ctypes.string_at(txt_ptr).decode("utf-8")
+                assert av._darwin_acl_text_has_untrusted_mutation(roundtripped, my_uid=os.getuid()) is expect_untrusted
+            finally:
+                if txt_ptr:
+                    libc.acl_free(txt_ptr)
+                libc.acl_free(acl_ptr)
+
         # Live Darwin statfs check on tmp_path returns bool False (executable mount) without error.
         assert av._darwin_path_is_noexec(tmp_path) is False
 
@@ -628,3 +667,30 @@ def test_signing_trust_inputs_covered_by_codeowners_qualification_and_manifest_p
     assert [c["argv"][:2] for c in run_calls] == [[str(staged_bin), "key"], [str(staged_bin), "sign"]]
     assert all(c["cwd"] == str(staged_dir) for c in run_calls)
     assert verifier_paths == [str(staged_bin)]
+
+    # Frozen rehearsal revision 275e15031676 uses its revision-specific file list and every blob exists in git.
+    frozen_rev = "275e150316765a3b5f1e467b249ccdca08327832"
+    frozen_files = qual_mod.harness_files_for_revision(frozen_rev)
+    assert "core/avault_verification.py" not in frozen_files
+    assert "core/avault_verification.py" in qual_mod.harness_files_for_revision("0" * 40)
+    rev_check = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "-e", f"{frozen_rev}^{{commit}}"],
+        capture_output=True,
+    )
+    if rev_check.returncode == 0:
+        for rel in frozen_files:
+            blob_check = subprocess.run(
+                ["git", "-C", str(root), "cat-file", "-e", f"{frozen_rev}:{rel}"],
+                capture_output=True,
+            )
+            assert blob_check.returncode == 0, f"missing {rel} in frozen producer revision {frozen_rev}"
+
+
+def test_install_avault_ignores_overlong_configured_cli_path_without_raising(monkeypatch):
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("platform.machine", lambda: "riscv64")
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "/" + ("a" * 5000) + "/avault")
+    monkeypatch.setattr(api, "_resolve_avault_uncached", lambda: (None, None))
+    out = api.install_avault(force=False)
+    assert out["ok"] is False
+    assert out["reason"] == "avault_platform_unsupported"

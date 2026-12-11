@@ -69,11 +69,12 @@ def verify(repo, run, attempt, tag, *, supplied=None, previous=None):
         raise Error('artifact records a different run or attempt')
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        for path in q.HARNESS_FILES:
+        harness_files = q.harness_files_for_revision(H)
+        for path in harness_files:
             dest = root / path
             dest.parent.mkdir(exist_ok=True, parents=True)
             dest.write_bytes(blob(repo, path))
-        expected = q.harness_digest(root)
+        expected = q.harness_digest(root, files=harness_files)
         record = root / tag
         record.mkdir()
         for file in (q.CANDIDATE_FILE, q.MANIFEST_FILE):
