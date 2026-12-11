@@ -1059,7 +1059,10 @@ no pending work, Avibe sends the sender one read receipt. It quotes the Turn's
 last reply only if the Turn took no input from a person, including input that
 joined after it started. Otherwise the receipt confirms the message was read
 without sharing the reply.
-Failed, cancelled, or interrupted runs still notify the caller immediately.
+Failed, cancelled, or interrupted runs still notify the caller. For a Turn that
+took input from a person, a failure notice or legacy callback to another Session
+reports the outcome without sharing the reply. If a steer is still settling,
+Avibe checks whether it was accepted before sending that notice.
 Use `--sync` only when the terminal should wait for completion.
 
 Use `--no-reply` on an existing `--session-id` or `--bot` message for

@@ -506,6 +506,93 @@ def test_callback_and_failure_notice_preempt_safety_net_only_until_they_land(har
     assert not _notices(h)
 
 
+@pytest.mark.parametrize("mixed", [False, True], ids=["harness-only", "mixed"])
+@pytest.mark.parametrize(("status", "count", "public_status"), [
+    ("failed", 1, "The run failed."),
+    ("canceled", 1, "The run was canceled."),
+    ("succeeded", 1, "The run ended."),
+    ("succeeded", 2, "The run ended."),
+], ids=["failed", "canceled", "explicit-callback", "two-runs"])
+def test_other_session_callback_only_quotes_harness_only_turns(harness, mixed, status, count, public_status):
+    """Scenario: MESSAGE-DELIVERY-314. One callback per Turn/caller, with no mixed-Turn text."""
+    h = harness
+    runs = [_send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"}
+                  if status != "succeeded" else {}) for _ in range(count)]
+    turn = _accept(h, *runs, finish=False)
+    reply = "A reply that can contain private information"
+    evidence = {"settles_run": True, "result_text": reply,
+                "terminal_error": reply if status == "failed" else None}
+    outcome = "completed" if status == "succeeded" else status
+    with h.engine.begin() as conn:
+        if mixed:
+            _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+        deliveries.terminalize_turn(conn, turn, outcome=outcome, settled_by="terminal_result",
+                                    evidence_kind="terminal_result", evidence=evidence)
+    h.service.settle_agent_runs_from_terminal_turn(
+        [run.id for run in runs], turn_id=turn, outcome=outcome, settled_by="terminal_result",
+        evidence_kind="terminal_result", evidence=evidence,
+    )
+    asyncio.run(h.service._drain_callbacks())
+    asyncio.run(h.service._drain_callbacks())
+    rows = [h.requests.get_run(run.id) for run in runs]
+    assert [row["status"] for row in rows] == [status] * count
+    # The owner and synchronous clients still read the durable result as before.
+    assert [row["result_text"] for row in rows] == [reply] * count
+    assert {row["callback_status"] for row in rows} == {"sent"}
+    callbacks = [run for run in h.requests.list_runs() if run["source_kind"] == "callback"]
+    [callback] = callbacks
+    assert callback["session_id"] == "sesA"
+    assert {row["callback_run_id"] for row in rows} == {callback["id"]}
+    if mixed:
+        assert callback["message"] == (
+            f"{public_status} The Turn that took your message replied to the user; nothing was written back to you."
+        )
+    elif status == "failed":
+        assert callback["message"] == f"The run failed after producing the result below.\n\nError: {reply}\n\n{reply}"
+    elif status == "canceled":
+        assert callback["message"] == f"The run was canceled after producing the result below.\n\n{reply}"
+    else:
+        assert callback["message"] == reply
+
+
+@pytest.mark.parametrize("person", [False, True], ids=["late-harness", "late-person"])
+def test_callback_waits_for_a_native_steer_to_report_acceptance(harness, person):
+    h = harness
+    run = _send(h, callback_session_id="sesA")
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        if person:
+            steer = _person_input(conn, platform="avibe")
+        else:
+            steer = deliveries.insert_delivery(
+                conn, delivery_id="steered-task", session_id="sesB", priority="p1", state="queued",
+                dispatch_text="Task input", snapshot=deliveries.message_snapshot(
+                    scope_id=None, session_id="sesB", platform="avibe", author="harness", source="harness",
+                    message_type="harness", text="Task input",
+                ),
+            )
+        assert deliveries.open_steer_attempt(
+            conn, steer["id"], expected_version=steer["version"], turn_id=turn,
+            attempt_id="steer-attempt", expected_native_turn_id=turn,
+        )
+    _finish(h, turn, [run])
+    h.requests.sqlite_backend.record_run_message(run.id, text="The completed reply")
+    asyncio.run(h.service._drain_callbacks())
+    assert h.requests.get_run(run.id)["callback_status"] == "pending"
+    with h.engine.begin() as conn:
+        assert deliveries.materialize_steer_acceptance(
+            conn, leader_delivery_id=steer["id"], expected_attempt_id="steer-attempt",
+            turn_id=turn, evidence={"kind": "accepted"},
+        )
+    asyncio.run(h.service._drain_callbacks())
+    original = h.requests.get_run(run.id)
+    assert original["callback_status"] == "sent"
+    assert h.requests.get_run(original["callback_run_id"])["message"] == (
+        "The run ended. The Turn that took your message replied to the user; nothing was written back to you."
+        if person else "The completed reply"
+    )
+
+
 @pytest.mark.parametrize("status", ["succeeded", "failed", "canceled"])
 def test_legacy_pending_callbacks_drain_once_across_restart(harness, status):
     h = harness
