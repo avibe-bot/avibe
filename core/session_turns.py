@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iter
 
 from sqlalchemy import and_, exists, literal, or_, select, update
 from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.exc import OperationalError
 
 from core.delivery_target import normalize_message_kind
 from core.agent_input import AgentInputMetadata, harness_hint, harness_source
@@ -69,11 +68,12 @@ from core.services.agent_steering import (
     result as steer_result,
     steer_active_turn,
 )
-from storage import loop_writers, messages_service
+from storage import messages_service
 from storage import message_deliveries as delivery_store
 from storage.delivery_states import ENQUEUED_SUBMISSION_STATES
 from storage.agent_transcript import last_response, recovered_watch_ids
 from storage.agent_session_rows import accept_backend_handoff, decode_session_value, reserve_write_lock
+from storage.agent_session_rows import try_reserve_write_lock as _try_reserve_write_lock
 from storage.db import get_cached_sqlite_engine
 from storage.background import (
     OWED_FAILURE_NOTICE_KEY,
@@ -693,23 +693,6 @@ class _RuntimeStartOwner:
     identity: RuntimeActivationIdentity | None = None
 
 
-
-def _try_reserve_write_lock(conn: Connection) -> bool:
-    """``reserve_write_lock`` without waiting: ``False`` when another connection holds
-    SQLite's writer, instead of blocking the caller for the busy timeout."""
-
-    loop_writers.mark_never_waits(conn)
-    previous = conn.exec_driver_sql("PRAGMA busy_timeout").scalar()
-    conn.exec_driver_sql("PRAGMA busy_timeout = 0")
-    try:
-        reserve_write_lock(conn)
-    except OperationalError as exc:
-        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
-            raise
-        return False
-    finally:
-        conn.exec_driver_sql(f"PRAGMA busy_timeout = {int(previous)}")
-    return True
 
 class SessionTurnManager:
     """Owns the live per-session turn state + lifecycle for avibe sessions.

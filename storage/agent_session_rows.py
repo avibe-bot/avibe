@@ -249,6 +249,22 @@ def reserve_write_lock(conn: Connection) -> None:
     conn.exec_driver_sql("BEGIN IMMEDIATE")
 
 
+def try_reserve_write_lock(conn: Connection) -> bool:
+    """Reserve this connection's writer slot without waiting for another writer."""
+    loop_writers.mark_never_waits(conn)
+    previous = conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+    conn.exec_driver_sql("PRAGMA busy_timeout = 0")
+    try:
+        reserve_write_lock(conn)
+    except OperationalError as exc:
+        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+            raise
+        return False
+    finally:
+        conn.exec_driver_sql(f"PRAGMA busy_timeout = {int(previous)}")
+    return True
+
+
 def new_session_id(conn: Connection) -> str:
     used = {str(value) for value in conn.execute(select(agent_sessions.c.id)).scalars()}
     while True:

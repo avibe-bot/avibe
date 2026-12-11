@@ -123,6 +123,39 @@ def _probe(action: str, home: Path) -> dict:
         probe = runpy.run_path(str(Path(__file__).with_name('sqlite_compact_roundtrip.py')))
         probe['run'](action.removeprefix('compact-roundtrip-'), home)
         return {**identity, 'stage': action, 'verdict': 'passed'}
+    if action in ('seed-show-workdir', 'repair-show-workdir', 'read-show-workdir'):
+        from types import SimpleNamespace
+        from config import paths
+        from core.services.agent_run_target import resolve_agent_run_target
+        from modules.im import MessageContext
+        from storage.db import create_sqlite_engine
+        from storage.workbench_sessions_service import create_session
+
+        engine = create_sqlite_engine(db)
+        marker = home / 'reader-contract-show-id'
+        try:
+            with engine.begin() as conn:
+                if action == 'seed-show-workdir':
+                    sid = create_session(conn, scope_id=None, agent_backend='codex')['id']
+                    marker.write_text(sid)
+                else:
+                    sid = marker.read_text()
+                row = dict(conn.exec_driver_sql('SELECT * FROM agent_sessions WHERE id=?', (sid,)).mappings().one())
+                destination = paths.get_show_page_dir(sid)
+                former = home.with_name(home.name + '-former-show') / 'show' / sid
+                if action == 'seed-show-workdir':
+                    assert row['workdir'] == str(destination) and destination.is_dir() and not former.exists()
+                    conn.exec_driver_sql('UPDATE agent_sessions SET workdir=? WHERE id=?', (str(former), sid))
+                    return {**identity, 'row': row}
+            context = MessageContext(platform='avibe', channel_id=sid, user_id='workbench',
+                                     platform_specific={'agent_session_id': sid})
+            target = resolve_agent_run_target(context, controller=SimpleNamespace(sqlite_engine=engine))
+            assert target.agent_session_id == sid and target.workdir == str(destination) and not former.exists()
+            with engine.connect() as conn:
+                row = dict(conn.exec_driver_sql('SELECT * FROM agent_sessions WHERE id=?', (sid,)).mappings().one())
+            return {**identity, 'row': row}
+        finally:
+            engine.dispose()
     if action in ('seed-bot-home', 'repair-bot-home', 'read-bot-home'):
         from core.bots import BotService
         from storage import messages_service
@@ -1157,6 +1190,11 @@ def _cross_and_reopen(python, candidate, home, reader, *, strict, seed, source, 
         raise RuntimeError('Released predecessor read mutated the crossed home')
     # Use the same home and the identity-checked installed interpreters, after
     # the non-mutating fallback check and before the synthetic future schema.
+    original_show = probe('seed-show-workdir', 'fallback')['row']
+    corrected_show = probe('repair-show-workdir', 'candidate')['row']
+    reopened_show = probe('read-show-workdir', 'fallback')['row']
+    if not original_show == corrected_show == reopened_show:
+        raise RuntimeError('Released reader did not reopen its original Show workspace and complete Session row')
     baseline = probe('seed-bot-home', 'fallback')
     repaired = probe('repair-bot-home', 'candidate')
     reopened = probe('read-bot-home', 'fallback')
@@ -1823,6 +1861,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument('--activate', action='store_true', help='Stamp the proven predecessor epoch in the release build')
     parser.add_argument("--require-refusal", action="store_true", help="Negative floor control: require unsupported-reader refusal, never activate")
     parser.add_argument('--probe', choices=('identity', 'prepare-head', 'post-cut-openers', 'seed', 'seed-head',
+                                            'seed-show-workdir', 'repair-show-workdir', 'read-show-workdir',
                                             'open', 'open-read-only', 'seed-bot-home', 'repair-bot-home', 'read-bot-home',
                                             'exercise', 'verify', 'projection-seed', 'projection-read', 'write-head',
                                             'epoch3-prepare', 'epoch3-seed', 'epoch3-read', 'epoch3-exercise', 'epoch3-return',
