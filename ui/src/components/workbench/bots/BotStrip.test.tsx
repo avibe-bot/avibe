@@ -376,6 +376,9 @@ describe('BotStrip', () => {
     const mainButton = screen.getByRole('button', { name: 'Vibey' }) as HTMLButtonElement;
     expect(mainButton.disabled).toBe(true);
     expect(mainButton.title).toBe('workbench.home.mainBotUnavailable');
+    const describedBy = mainButton.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)?.textContent).toBe('workbench.home.mainBotUnavailable');
     expect(mainButton.hasAttribute('aria-keyshortcuts')).toBe(false);
     fireEvent.click(mainButton);
     fireEvent.contextMenu(mainButton);

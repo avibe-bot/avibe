@@ -191,7 +191,17 @@ describe('BotConversationTitle', () => {
     const sheet = screen.getByRole('dialog');
     const mainRow = within(sheet).getByRole('button', { name: /Vibey/ }) as HTMLButtonElement;
     expect(mainRow.disabled).toBe(true);
-    expect(mainRow.textContent).toContain('workbench.home.mainBotUnavailable');
+    expect(mainRow.className).not.toContain('opacity-50');
+    const mainName = within(mainRow).getByText('Vibey');
+    expect(mainName.className).toContain('opacity-50');
+    expect(within(mainRow).getByText('bots.mainBadge')).toBeTruthy();
+    const unavailableLine = within(mainRow).getByText('workbench.home.mainBotUnavailable');
+    expect(unavailableLine.className).toContain('text-muted');
+    expect(unavailableLine.className).not.toContain('truncate');
+    expect(unavailableLine.className).not.toContain('opacity-50');
+    // Other rows keep their one-line truncated preview.
+    const csoRow = within(sheet).getByRole('button', { name: /Security lead/ });
+    expect(within(csoRow).getByText('Security lead role').className).toContain('truncate');
     fireEvent.click(mainRow);
     expect(screen.getByTestId('route').textContent).toBe('ses_cso');
     expect(screen.getByRole('dialog')).toBeTruthy();

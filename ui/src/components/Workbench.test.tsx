@@ -280,8 +280,9 @@ describe('the Owner home when the main Bot cannot be opened (ui/design: home/mai
       : botsState({ mainBotUnavailable: code, bots: [pm], mainBot: null });
     renderHome({ bots });
 
-    const status = screen.getByRole('status');
-    expect(status.textContent).toBe(expectedCopy[lng]);
+    const line = screen.getByText(expectedCopy[lng]);
+    expect(line.tagName).toBe('P');
+    expect(screen.queryByRole('status')).toBeNull();
     expect(screen.queryByRole('textbox')).toBeNull();
     expect(screen.queryAllByRole('button')).toHaveLength(0);
     expect(screen.queryAllByRole('link')).toHaveLength(0);

@@ -11,7 +11,12 @@ import { botConversationApi, demoBots, demoProjects, demoSessions, inboxRow, typ
 import { PhoneConversation } from '../../shell/PhoneScreen';
 import { SidebarColumn } from '../../shell/SidebarColumn';
 import { agentsApi, csoTranscript } from '../../shell/teamFixtures';
+import { settingsConfig } from '../settings/fixtures';
 import { homeFactsApi, phoneShell, workbenchFixtures } from '../workbench/fixtures';
+
+// The shell adopts the instance's saved language, so an `--lang en` capture needs `/api/config` to match.
+const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
+const langConfig = { ...settingsConfig, platforms: { ...settingsConfig.platforms, enabled: ['slack'] }, language: isEn ? 'en' : 'zh' };
 
 const [, cso, pm] = demoBots;
 const otherBots = [cso, pm];
@@ -47,12 +52,12 @@ const archivedBase: WorkbenchFixtures = {
 };
 
 const homeFixtures = (base: WorkbenchFixtures, desktopShell: boolean): WorkbenchFixtures =>
-  workbenchFixtures({ ...agentsApi, ...homeFactsApi(readyFacts) }, { ...base, desktopShell });
+  workbenchFixtures({ ...agentsApi, ...homeFactsApi(readyFacts), '/api/config': langConfig }, { ...base, desktopShell });
 
 const switchInvalidFixtures: WorkbenchFixtures = {
   ...invalidBase,
   unreadBySession: { ses_main: 1, ses_pm: 2, ses_demo_cache: 3 },
-  api: { '/api/session': { remote: false }, ...agentsApi, ...botConversationApi(cso, demoBots, csoTranscript) },
+  api: { '/api/session': { remote: false }, '/api/config': langConfig, ...agentsApi, ...botConversationApi(cso, demoBots, csoTranscript) },
 };
 
 const home = phoneShell('/', <Workbench />);

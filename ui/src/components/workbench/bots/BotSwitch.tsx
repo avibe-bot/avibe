@@ -167,23 +167,25 @@ export function BotSwitchRow({
         'flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition',
         // The open Bot: its avatar's edge lit (the shared selected look) on a soft row.
         disabled
-          ? 'cursor-not-allowed opacity-50'
+          ? 'cursor-not-allowed'
           : selected
             ? 'bg-mint-soft'
             : 'hover:bg-foreground/3',
       )}
     >
-      <BotFace avatar={bot.avatar} name={name} size={44} unread={unread} running={running} inList selected={selected && !disabled} dotWell={selected && !disabled ? 'bg-mint-soft' : 'bg-surface'} />
+      <span className={clsx('shrink-0', disabled && 'opacity-50')}>
+        <BotFace avatar={bot.avatar} name={name} size={44} unread={unread} running={running} inList selected={selected && !disabled} dotWell={selected && !disabled ? 'bg-mint-soft' : 'bg-surface'} />
+      </span>
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex items-center gap-1.5">
-          <span className="truncate text-base font-semibold text-foreground">{name}</span>
+          <span className={clsx('truncate text-base font-semibold text-foreground', disabled && 'opacity-50')}>{name}</span>
           {bot.builtin && (
             <span className="shrink-0 rounded bg-mint-soft px-1 text-3xs font-semibold leading-3.5 text-mint-ink">
               {t('bots.mainBadge')}
             </span>
           )}
         </span>
-        <span className={clsx('truncate text-xs', unread > 0 ? 'text-foreground' : 'text-muted')}>
+        <span className={clsx('text-xs', disabled ? 'leading-snug text-muted' : clsx('truncate', unread > 0 ? 'text-foreground' : 'text-muted'))}>
           {running ? (
             <Trans
               i18nKey="bots.runningPreview"

@@ -116,8 +116,9 @@ test('main_session_invalid shows the home line, disables the main strip slot, an
   const denied = await serveUnavailableMain(page, 'en', 'main_session_invalid');
   await open(page, '/', { lang: 'en' });
 
-  const status = page.locator('main [role="status"]');
-  await expect(status).toHaveText("The main Bot can't be opened right now. Your other Bots are not affected.");
+  const line = page.locator('main p');
+  await expect(line).toHaveText("The main Bot can't be opened right now. Your other Bots are not affected.");
+  await expect(page.locator('main [role="status"]')).toHaveCount(0);
   await expect(page.locator('main textarea')).toHaveCount(0);
   await expect(page.locator('main button, main a')).toHaveCount(0);
 
@@ -136,8 +137,9 @@ test('main_session_archived shows the zh line, omits main from the strip, and dr
   const denied = await serveUnavailableMain(page, 'zh', 'main_session_archived');
   await open(page, '/', { lang: 'zh' });
 
-  const status = page.locator('main [role="status"]');
-  await expect(status).toHaveText('主伙伴暂时打不开，其他伙伴不受影响。');
+  const line = page.locator('main p');
+  await expect(line).toHaveText('主伙伴暂时打不开，其他伙伴不受影响。');
+  await expect(page.locator('main [role="status"]')).toHaveCount(0);
   await expect(page.locator('main textarea')).toHaveCount(0);
   await expect(page.getByTestId('mobile-tab-bar-new-chat')).toBeVisible();
   await expect(page.locator('[data-bot-handle="main"]')).toHaveCount(0);

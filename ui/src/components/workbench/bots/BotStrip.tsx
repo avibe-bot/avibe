@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Loader2, MessageCircle, Mic, Pencil, Plus, Send, UserMinus, X } from 'lucide-react';
@@ -404,6 +404,7 @@ const BotSlot: React.FC<BotSlotProps> = ({
   showNumber,
 }) => {
   const { t } = useTranslation();
+  const unavailableNoteId = useId();
   const { held, bind } = useBotHold();
   const heldHere = held?.handle === bot.handle ? held : null;
   const api = useApi();
@@ -551,6 +552,7 @@ const BotSlot: React.FC<BotSlotProps> = ({
               setMenuOpen(true);
             }}
             aria-label={unavailable ? name : label}
+            aria-describedby={unavailable ? unavailableNoteId : undefined}
             title={unavailable ? t('workbench.home.mainBotUnavailable') : shortcut ? t('bots.shortcutTooltip', { name, shortcut }) : name}
             aria-keyshortcuts={shortcut ? `${shortcut.startsWith('⌘') ? 'Meta' : 'Control'}+${index + 1}` : undefined}
             aria-current={selected && !unavailable ? 'page' : undefined}
@@ -591,6 +593,11 @@ const BotSlot: React.FC<BotSlotProps> = ({
           >
             {name}
           </span>
+          {unavailable && (
+            <span id={unavailableNoteId} className="sr-only">
+              {t('workbench.home.mainBotUnavailable')}
+            </span>
+          )}
         </div>
       </PopoverAnchor>
       {showMenu ? (

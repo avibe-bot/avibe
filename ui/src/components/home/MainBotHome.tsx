@@ -139,10 +139,7 @@ export function MainBotHome() {
     // ui/design: home/main-bot-unavailable/invalid-desktop … archived-phone
     return (
       <HomeLayout>
-        <p
-          role="status"
-          className="rounded-2xl border border-edge bg-surface px-5 py-4 text-center text-sm text-muted shadow-elevation-0"
-        >
+        <p className="rounded-2xl border border-edge bg-surface px-5 py-4 text-center text-sm text-muted shadow-elevation-0">
           {t('workbench.home.mainBotUnavailable')}
         </p>
       </HomeLayout>
