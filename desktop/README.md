@@ -435,9 +435,11 @@ Desktop account sign-in requests a credential from native
 AuthenticationServices for `webcredentials:avibe.bot`. Protected Vault uses
 WebAuthn in its WKWebView sandbox for `webcredentials:sandbox.avibe.bot` and
 needs the passkey's PRF extension. A saved account credential can work while
-the system has no eligible Vault credential. For example, a Vault passkey
-saved in Google Password Manager is available to Chrome on macOS. If the
-provider is unavailable to the system, WKWebView may not see that passkey.
+the system has no eligible Vault credential or does not return the PRF
+output. A passkey saved with the 1Password browser extension may reach the
+browser and WKWebView through different provider paths. Apple and WebKit
+document PRF support. That alone does not establish how a particular
+provider handles PRF requests from a WKWebView child.
 
 | Event fields | What they identify |
 | --- | --- |
@@ -448,8 +450,13 @@ provider is unavailable to the system, WKWebView may not see that passkey.
 | `reply` with `passkey_cancelled` | The sandbox received a generic WebAuthn refusal or cancellation. Unavailable credentials, a site association problem and user cancellation can produce the same code. |
 | `reply` with `sandbox_request_timeout` | The Workbench posted the request but did not receive a terminal reply before its deadline. |
 
-See [Chrome passkey storage](https://support.google.com/chrome/answer/13168025),
-[Apple's passkey integration guide](https://developer.apple.com/documentation/authenticationservices/supporting-passkeys),
+An explicit `passkey_prf_unavailable` switches to the browser on the first
+failure with a message about this passkey. A generic refusal keeps the
+existing retry and handoff behavior.
+
+See [1Password's browser passkey guide](https://support.1password.com/save-use-passkeys/),
+[Apple's PRF request input](https://developer.apple.com/documentation/authenticationservices/aspasskeyassertioncredentialextensioninput-swift.struct/prf),
+[WebKit's PRF support](https://webkit.org/blog/15865/webkit-features-in-safari-18-0/),
 and [WebAuthn error definitions](https://www.w3.org/TR/webauthn-3/#sctn-defined-errors).
 For replacement web views, also: the marker and the window on a Workbench after
 a real instance switch, and back on the local instance afterwards; a remote
