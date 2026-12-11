@@ -3,7 +3,7 @@ import asyncio, hashlib, json, os, shutil
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from aiohttp import web, WSMsgType
+from aiohttp import web, WSMsgType, StreamReader
 import pytest
 from config.paths import get_state_dir
 from tests.test_native_responses_gateway import claim, accept, settle, launch
@@ -47,7 +47,7 @@ async def test_real(engine,tmp_path,monkeypatch,case):
         body=json.loads(raw); record['provider'].append(dict(kind=kind,path=req.raw_path,method=req.method,length=len(raw),sha256=sha(raw),file=name,account='fixture-key-A',model=body.get('model'),parent=body.get('previous_response_id'),input=body['input'])); flush(); return n
     async def peer(req):
         if req.method=='POST':
-            n=captured(req,await req.read(),'http'); return web.Response(content_type='text/event-stream',body=b''.join(b'data: '+json.dumps(e).encode()+b'\n\n' for e in events(n)))
+            n=captured(req,await req.read(),'http'); return web.Response(content_type='text/event-stream',body=b''.join(b'event: '+e['type'].encode()+b'\ndata: '+json.dumps(e,separators=(',',':')).encode()+b'\n\n' for e in events(n)))
         ws=web.WebSocketResponse(); await ws.prepare(req); record['upgrades'].append(req.raw_path); flush()
         async for m in ws:
             assert m.type==WSMsgType.TEXT; n=captured(req,m.data.encode(),'ws')
@@ -69,7 +69,23 @@ async def test_real(engine,tmp_path,monkeypatch,case):
         else: source.credential_ref=store.store_api_key(KEY,vendor='openai',protocol='openai_responses',base_url=URL)
         svc=_vibey_service(tmp_path,[source]); sup=EngineSupervisor(installer=mgr,state_store=store); assert sup.native_responses_opted_in is enabled
         adapter=CLIProxyEngineAdapter(supervisor=sup); svc.adapter=adapter
-        await svc._ensure_engine_synced(); await adapter.ensure_installed(); await asyncio.to_thread(sup.ensure_running)
+        # Fix *inputs* only: CPA derives prompt_cache_key from the per-launch gateway token.
+        # Both OFF trials use the same deterministic synthetic token and prefix, not filtered output.
+        if not enabled:
+            orig=store.prepare_instance
+            def prepare(install_id):
+                d,s=orig(install_id); return d,replace(s,gateway_token='controlled-off-loopback-token')
+            monkeypatch.setattr(store,'prepare_instance',prepare)
+        feed=StreamReader.feed_data
+        def capture_feed(reader,data,*a,**kw):
+            if b'data:' in data or b'event:' in data:
+                with (OUT/f'{case}-sse-fragments.bin').open('ab') as f: f.write(data+b'\n')
+            return feed(reader,data,*a,**kw)
+        monkeypatch.setattr(StreamReader,'feed_data',capture_feed)
+        await svc._ensure_engine_synced()
+        if not enabled:
+            rec=store.get_source(SRC); sf=next(p for p in (tmp_path/'engine-state').rglob('*.json') if rec.prefix.encode() in p.read_bytes() and SRC.encode() in p.read_bytes()); sf.write_bytes(sf.read_bytes().replace(rec.prefix.encode(),b'avibe-0123456789abcdef01234567')); assert store.get_source(SRC).prefix=='avibe-0123456789abcdef01234567'
+        await adapter.ensure_installed(); await asyncio.to_thread(sup.ensure_running)
         gen=sup._generation; proc=sup._process; record['binary']={'pid':proc.pid,'sha':sha(Path(f'/proc/{proc.pid}/exe').read_bytes()),'manifest':gen.manifest_sha256,'version':gen.runtime_version,'uid':Path(f'/proc/{proc.pid}/status').read_text().split('Uid:')[1].splitlines()[0].strip()}; assert record['binary']['sha']==ELF[tag] and gen.manifest_sha256==MAN[tag]; flush()
         def traced_socket(sock):
             class Tap:
@@ -85,7 +101,7 @@ async def test_real(engine,tmp_path,monkeypatch,case):
         monkeypatch.setattr(wire,'dial',dial)
         oi=EngineClient.invoke
         async def invoke(self,*a,**kw):
-            record['ordinary'].append({'args':str([type(x).__name__ for x in a]),'kw':list(kw)}); flush(); return await oi(self,*a,**kw)
+            record['ordinary'].append({'source':a[0].source_id,'prefix':a[0].prefix,'model':a[1],'canonical_input':a[2]['input']}); flush(); return await oi(self,*a,**kw)
         monkeypatch.setattr(EngineClient,'invoke',invoke)
         g=ModelHubTurnGateway(svc); router=ModelHubRuntimeRouter(service=svc,turn_gateway=g); hub=SimpleNamespace(controller=SimpleNamespace(model_hub_runtime=router)); client=OpenAIResponsesAdapter(gateway=True); history=()
         for i in range(1 if case=='oauth' else 2):
@@ -122,5 +138,8 @@ async def test_real(engine,tmp_path,monkeypatch,case):
         flush()
         if client: await client.aclose()
         if g: await g.close()
-        if sup: await asyncio.to_thread(sup.stop)
+        if sup:
+            for f in (tmp_path/'engine-state').rglob('main.log'):
+                lines=[s for s in f.read_text(errors='replace').splitlines() if any(k in s.lower() for k in ('error','warn','disconnect','upstream','websocket'))]; (OUT/f'{case}-engine.log').write_text('\n'.join(lines[-60:]))
+            await asyncio.to_thread(sup.stop)
         await runner.cleanup()
