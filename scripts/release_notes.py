@@ -172,11 +172,9 @@ class Provider:
             raise ProviderError("Notes provider returned an error or malformed response", "malformed_response", status)
         return status, body
 
-    def completion(self, prompt, *, timeout=PART_TIMEOUT, max_completion_tokens=None, retries=2):
+    def completion(self, prompt, *, timeout=PART_TIMEOUT, retries=2):
         payload = {"model": self.model,
                    "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]}
-        if max_completion_tokens is not None:
-            payload["max_completion_tokens"] = max_completion_tokens
         status, body = self.request("/chat/completions", payload, timeout=timeout, retries=retries)
         usage = body.get("usage")
         prompt_tokens = reported_count(usage.get("prompt_tokens")) if isinstance(usage, dict) else None
@@ -314,13 +312,10 @@ def summarize(provider, parts, range_count):
             "input SHA once; summary is brief, nonempty English. Keep the JSON string for summary within "
             f"{SUMMARY_BYTES:,} UTF-8 bytes including quotes and escapes.\nCommit data:\n" + records
         )
-        # Allow one token per visible byte (40 hex digits + JSON overhead per SHA),
-        # plus headroom for the object and reasoning. Don't rely on the provider's default.
-        max_tokens = SUMMARY_BYTES + 2_048 + 48 * len(part)
         failures = []
         for attempt in (1, 2):
             try:
-                completion = provider.completion(prompt, max_completion_tokens=max_tokens, retries=2 if attempt == 1 else 0)
+                completion = provider.completion(prompt, retries=2 if attempt == 1 else 0)
             except ProviderError as exc:
                 completion = Completion(exc.status, outcome=exc.outcome)
             outcome, json_parsed, covered, summary = parse_part(completion)

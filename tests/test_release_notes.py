@@ -333,18 +333,29 @@ def test_length_finish_fails_closed_even_with_valid_part_json(fake_api, commits)
         status, body = good(request)
         if len(calls) == 2:
             body["choices"][0]["finish_reason"] = "length"
-            body["usage"] = {"prompt_tokens": 413, "completion_tokens": 5096}
+            body["usage"] = {"prompt_tokens": 413, "completion_tokens": 4096}
         return status, body
 
     calls = fake_api(answer)
     with pytest.raises(notes.NotesError, match=(
         r"outcome=truncated, http_status=200, finish_reason=length, prompt_tokens=413, "
-        r"completion_tokens=5096, answer_chars=\d+, json_parsed=true\]; accounted for 32 of 33 commits"
+        r"completion_tokens=4096, answer_chars=\d+, json_parsed=true\]; accounted for 32 of 33 commits"
     )):
         generate(commits[:33])
     assert len(calls) == 2
-    budgets = [json.loads(call.data)["max_completion_tokens"] for call in calls]
-    assert budgets == [6584, 5096]
+
+
+def test_parts_work_with_relays_that_reject_explicit_completion_limits(fake_api, commits):
+    good = fake_notes(commits[:33])
+
+    def answer(request):
+        if "max_completion_tokens" in json.loads(request.data):
+            return 400, {"error": "unsupported parameter"}
+        return good(request)
+
+    calls = fake_api(answer)
+    assert generate(commits[:33]).count("**Full Changelog**:") == 2
+    assert len(calls) == 3
 
 
 def test_nonshrinking_merge_fails_before_another_paid_request():
