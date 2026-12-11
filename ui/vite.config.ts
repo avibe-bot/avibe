@@ -6,6 +6,7 @@ import { configDefaults, defineConfig } from 'vitest/config'
 import { emojiCatalog } from './scripts/emojiCatalog.ts'
 import { firstScreenPreload } from './scripts/firstScreenPreload.ts'
 import { localeSurfaces } from './scripts/localeSurfaces.ts'
+import { precompressAssets } from './scripts/precompressAssets.ts'
 
 // Chat's lazy entry modules (scripts/firstScreenPreload.ts preloads both for `/chat/:id`).
 // Grouping lightweight shared app helpers statically imported by Chat into one `chat-shared`
@@ -130,7 +131,7 @@ export default defineConfig({
     execArgv: process.allowedNodeEnvironmentFlags.has('--no-experimental-webstorage')
       ? ['--no-experimental-webstorage'] : [],
   },
-  plugins: [react(), emojiCatalog(), localeSurfaces(), firstScreenPreload()],
+  plugins: [react(), emojiCatalog(), localeSurfaces(), firstScreenPreload(), precompressAssets()],
   build: {
     rolldownOptions: {
       output: {
