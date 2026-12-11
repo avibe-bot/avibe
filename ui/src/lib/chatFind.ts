@@ -546,6 +546,46 @@ function visibleTranscriptBlocks(
   return blocks;
 }
 
+/**
+ * Exact, zero-false-negative prefilter before running a full unified/remark/rehype
+ * AST parse in `buildLocalFindMatches`. Markdown parsing only removes syntax
+ * delimiters (except HTML entities `&...;`, the `🖼 ` prefix on non-proxy images,
+ * and line endings collapsed to spaces inside code spans / soft breaks), so if
+ * `lowerQuery` is not even a subsequence of normalized `rawText.toLowerCase()`
+ * when none of those exceptions apply, no rendered HAST block can match.
+ */
+function canRawTextMatchQuery(rawText: string, lowerQuery: string): boolean {
+  if (!rawText) return false;
+  if (
+    rawText.includes('&')
+    || rawText.includes('![')
+    || rawText.includes('[^')
+    || lowerQuery.includes('\u{1f5bc}')
+    || lowerQuery.includes('\u03c3')
+    || lowerQuery.includes('\u03c2')
+    || lowerQuery.includes('\n')
+    || lowerQuery.includes('\r')
+  ) {
+    return true;
+  }
+  let lowerRaw = rawText.toLowerCase();
+  if (lowerRaw.length !== rawText.length) return true;
+  // CommonMark collapses line endings to spaces in inline code spans (`a\nb` -> `a b`)
+  // and in soft line breaks when remark-breaks is off. Normalize line endings to spaces
+  // before subsequence checking whenever the query contains a space.
+  if (lowerQuery.includes(' ') && (lowerRaw.includes('\n') || lowerRaw.includes('\r'))) {
+    lowerRaw = lowerRaw.replace(/\r\n?|\n/g, ' ');
+  }
+  if (lowerRaw.includes(lowerQuery)) return true;
+  let pos = 0;
+  for (let i = 0; i < lowerQuery.length; i += 1) {
+    const found = lowerRaw.indexOf(lowerQuery[i], pos);
+    if (found === -1) return false;
+    pos = found + 1;
+  }
+  return true;
+}
+
 export function buildLocalFindMatches(
   messages: readonly WorkbenchMessage[],
   query: string,
@@ -555,6 +595,11 @@ export function buildLocalFindMatches(
   const lowerQuery = query.toLowerCase();
   const matches: FindMessageMatch[] = [];
   for (const message of messages) {
+    const cacheKey = `${showHarnessMessages ? 1 : 0}:${message.text}`;
+    const cached = renderedBlocksCache.get(message);
+    if (!cached || cached.key !== cacheKey) {
+      if (!canRawTextMatchQuery(message.text, lowerQuery)) continue;
+    }
     const blocks = visibleTranscriptBlocks(message, showHarnessMessages);
     let count = 0;
     for (const block of blocks) {

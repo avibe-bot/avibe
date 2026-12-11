@@ -8,7 +8,7 @@ import { ToastProvider } from '@/context/ToastProvider';
 import i18n from '@/i18n';
 import * as supplyRelations from './supplyRelations';
 import { modelsApi } from './modelsApi';
-import type { AgentSupply, RuntimeDependency, Source } from './types';
+import { CONTRACT_VERSION, type AgentSupply, type RuntimeDependency, type Source } from './types';
 
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => ({
@@ -49,7 +49,7 @@ const sampleAgents: AgentSupply[] = [
 ];
 
 const sampleRuntime: RuntimeDependency = {
-  contract_version: 1,
+  contract_version: CONTRACT_VERSION,
   enabled: true,
   manifest: { resolution: 'ready' },
   status: { health: 'ok', listening: { host: '127.0.0.1', port: 19999 } },
