@@ -5,6 +5,7 @@ import signal
 import stat
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -990,3 +991,168 @@ def test_lifecycle_lock_allows_symlinked_avibe_home_but_rejects_symlinks_below_h
     with pytest.raises(avault_agent_mod.AvaultAgentError, match="symlinked"):
         with mgr.lifecycle_lock(create_parent=False):
             pass
+
+
+def test_terminate_verified_agent_pid_linux_nondumpable_comm_fallback(monkeypatch, tmp_path):
+    """On Linux, real avault calls PR_SET_DUMPABLE=0 so /proc/<pid>/exe raises AccessDenied
+    for same-UID non-root callers. Only on Linux and only on AccessDenied should verification
+    fall back to kernel comm=='avault'; readable non-avault executables and non-Linux hosts
+    must still fail closed."""
+    import os
+    from types import SimpleNamespace
+    import psutil
+    from vibe.avault_agent import _reap_matching_agent_processes, _terminate_verified_agent_pid
+
+    sock = tmp_path / "run" / "avault.sock"
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    my_uid = os.getuid()
+    called: list[int] = []
+
+    class _FakeProc:
+        def __init__(self, *, pid: int, exe_value: str | Exception, comm: str, uid: int = my_uid):
+            self._pid = pid
+            self._exe = exe_value
+            self._comm = comm
+            self._uid = uid
+            self.info = {
+                "pid": pid,
+                "uids": SimpleNamespace(real=uid, effective=uid),
+                "exe": None if isinstance(exe_value, Exception) else exe_value,
+                "cmdline": ["/old/avault", "agent", "--store", "file", "--socket", str(sock)],
+                "create_time": 3000.0 + pid,
+            }
+
+        def uids(self):
+            return SimpleNamespace(real=self._uid, effective=self._uid)
+
+        def create_time(self):
+            return 3000.0 + self._pid
+
+        def exe(self):
+            if isinstance(self._exe, Exception):
+                raise self._exe
+            return self._exe
+
+        def name(self):
+            return self._comm
+
+        def cmdline(self):
+            return self.info["cmdline"]
+
+        def terminate(self):
+            called.append(self._pid)
+
+        def wait(self, timeout=None):
+            return 0
+
+    # Linux + AccessDenied on exe + comm == "avault" -> terminated.
+    monkeypatch.setattr(sys, "platform", "linux")
+    p_nondump = _FakeProc(pid=9101, exe_value=psutil.AccessDenied(9101), comm="avault")
+    p_wrong_comm = _FakeProc(pid=9102, exe_value=psutil.AccessDenied(9102), comm="python3")
+    p_readable_lookalike = _FakeProc(pid=9103, exe_value="/usr/bin/python3", comm="avault")
+    p_other_uid = _FakeProc(pid=9104, exe_value=psutil.AccessDenied(9104), comm="avault", uid=my_uid + 1)
+
+    procs_by_pid = {p._pid: p for p in (p_nondump, p_wrong_comm, p_readable_lookalike, p_other_uid)}
+    monkeypatch.setattr(psutil, "Process", lambda pid: procs_by_pid[pid])
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(procs_by_pid.values()))
+
+    reaped = _reap_matching_agent_processes(sock, keep_pids=set())
+    assert reaped == 1
+    assert called == [9101]
+
+    # Non-Linux (macOS) must NEVER fall back to comm on AccessDenied.
+    called.clear()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert not _terminate_verified_agent_pid(9101, socket_path=sock, expected_create_time=3000.0 + 9101)
+    assert called == []
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux PR_SET_DUMPABLE=0 kernel test")
+def test_reap_superseded_agents_real_linux_nondumpable_child_and_dumpable_lookalike(tmp_path):
+    """Real Linux kernel proof: a child that calls prctl(PR_SET_DUMPABLE, 0) has an unreadable
+    /proc/<pid>/exe for non-root same-UID callers yet is still reaped when comm=='avault' and
+    --socket matches, whereas a dumpable look-alike with forged argv[0] and comm=='avault' is
+    still rejected because its /proc/<pid>/exe is readable."""
+    import os
+    import shutil
+    import subprocess
+    import psutil
+
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        pytest.skip("C compiler unavailable for Linux PR_SET_DUMPABLE=0 child test")
+
+    src = tmp_path / "stub.c"
+    src.write_text(
+        """
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+int main(void) {
+    if (getenv("TEST_FORGE_COMM")) {
+        prctl(PR_SET_NAME, "avault", 0, 0, 0);
+    }
+    if (getenv("TEST_NONDUMPABLE")) {
+        if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return 2;
+    }
+    const char *ready = getenv("TEST_READY_FILE");
+    if (ready) {
+        FILE *fp = fopen(ready, "w");
+        if (fp) { fputs("ready\\n", fp); fclose(fp); }
+    }
+    for (;;) pause();
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    avault_bin = tmp_path / "avault"
+    lookalike_bin = tmp_path / "not_avault"
+    subprocess.run([cc, "-O2", str(src), "-o", str(avault_bin)], check=True)
+    shutil.copy2(avault_bin, lookalike_bin)
+
+    socket_dir = Path(tempfile.mkdtemp(prefix="avault-linux-reap-", dir="/tmp"))
+    socket_path = socket_dir / "avault.sock"
+    ready_real = socket_dir / "real.ready"
+    ready_fake = socket_dir / "fake.ready"
+
+    env_real = {**os.environ, "TEST_NONDUMPABLE": "1", "TEST_READY_FILE": str(ready_real)}
+    env_fake = {**os.environ, "TEST_FORGE_COMM": "1", "TEST_READY_FILE": str(ready_fake)}
+
+    real_child = subprocess.Popen(
+        [str(avault_bin), "agent", "--store", "file", "--socket", str(socket_path)],
+        env=env_real,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    fake_child = subprocess.Popen(
+        ["/fake/avault", "agent", "--store", "file", "--socket", str(socket_path)],
+        executable=str(lookalike_bin),
+        env=env_fake,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not (ready_real.exists() and ready_fake.exists()):
+            time.sleep(0.02)
+        assert ready_real.exists() and ready_fake.exists()
+        assert real_child.poll() is None and fake_child.poll() is None
+
+        if os.geteuid() != 0:
+            with pytest.raises(psutil.AccessDenied):
+                psutil.Process(real_child.pid).exe()
+        assert Path(psutil.Process(fake_child.pid).exe()).name == "not_avault"
+
+        manager = AvaultAgentManager(socket_path=socket_path)
+        assert manager.reap_superseded_agents(keep_live_owner=True) == 1
+        assert real_child.wait(timeout=3.0) is not None
+        assert fake_child.poll() is None, "dumpable look-alike with readable non-avault exe must survive"
+    finally:
+        for child in (real_child, fake_child):
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=3.0)
+        shutil.rmtree(socket_dir, ignore_errors=True)

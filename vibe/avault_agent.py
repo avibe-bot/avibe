@@ -813,6 +813,28 @@ def _exe_matches_avault(exe_path: str | None) -> bool:
     return Path(cleaned).name.lower() in {"avault", "avault.exe"}
 
 
+def _proc_image_matches_avault(proc: Any, *, psutil_mod: Any) -> bool:
+    """Verify that a verified same-UID process runs the ``avault`` executable.
+
+    Enforces a strict kernel executable-path check via ``proc.exe()`` whenever the path
+    is readable (all macOS processes and all ordinary dumpable Linux processes). On Linux,
+    real ``avault`` calls ``prctl(PR_SET_DUMPABLE, 0)`` so ``/proc/<pid>/exe`` raises
+    ``AccessDenied`` for same-UID non-root callers; only on Linux and only on that
+    ``AccessDenied`` error, fall back to the kernel process name ``comm == "avault"``.
+    """
+    try:
+        exe_path = proc.exe()
+    except (psutil_mod.AccessDenied, PermissionError):
+        if not sys.platform.startswith("linux"):
+            return False
+        try:
+            comm = proc.name()
+        except (psutil_mod.NoSuchProcess, psutil_mod.AccessDenied, psutil_mod.ZombieProcess, OSError):
+            return False
+        return isinstance(comm, str) and comm == "avault"
+    return _exe_matches_avault(exe_path)
+
+
 def _cmdline_matches_avault_agent_socket(cmdline: list[str] | tuple[str, ...] | None, socket_path: Path) -> bool:
     """Return True only for an ``avault`` binary invoked as ``agent`` on absolute ``socket_path``."""
     if not cmdline or not isinstance(cmdline[0], str):
@@ -872,15 +894,16 @@ def _terminate_verified_agent_pid(
         return False
     try:
         proc = psutil.Process(pid)
+        my_uid = os.getuid()
         uids = proc.uids()
-        if uids.real != os.getuid():
+        if uids.real != my_uid or getattr(uids, "effective", my_uid) != my_uid:
             return False
         create_time = proc.create_time()
         if not isinstance(create_time, (int, float)) or create_time <= 0:
             return False
         if expected_create_time is not None and create_time != expected_create_time:
             return False
-        if not _exe_matches_avault(proc.exe()):
+        if not _proc_image_matches_avault(proc, psutil_mod=psutil):
             return False
         if not _cmdline_matches_avault_agent_socket(proc.cmdline(), socket_path):
             return False
@@ -889,11 +912,14 @@ def _terminate_verified_agent_pid(
             proc.wait(timeout=1.5)
             return True
         except psutil.TimeoutExpired:
-            # Re-verify exact birth time, kernel executable image, and cmdline before SIGKILL.
+            # Re-verify UID, exact birth time, process image, and cmdline before SIGKILL.
+            recheck_uids = proc.uids()
             if (
                 proc.is_running()
+                and recheck_uids.real == my_uid
+                and getattr(recheck_uids, "effective", my_uid) == my_uid
                 and proc.create_time() == create_time
-                and _exe_matches_avault(proc.exe())
+                and _proc_image_matches_avault(proc, psutil_mod=psutil)
                 and _cmdline_matches_avault_agent_socket(proc.cmdline(), socket_path)
             ):
                 proc.kill()
@@ -925,15 +951,22 @@ def _reap_matching_agent_processes(socket_path: Path, *, keep_pids: set[int]) ->
             if type(pid) is not int or pid <= 1 or pid == my_pid or pid in keep_pids:
                 continue
             uids = info.get("uids")
-            if uids is None or uids.real != my_uid:
+            if uids is None or uids.real != my_uid or getattr(uids, "effective", my_uid) != my_uid:
                 continue
             create_time = info.get("create_time")
             if not isinstance(create_time, (int, float)) or create_time <= 0:
                 continue
-            if not _exe_matches_avault(info.get("exe")):
-                continue
             cmdline = info.get("cmdline")
             if not _cmdline_matches_avault_agent_socket(cmdline, socket_path):
+                continue
+            exe_path = info.get("exe")
+            if isinstance(exe_path, str) and exe_path:
+                if not _exe_matches_avault(exe_path):
+                    continue
+            elif hasattr(proc, "exe"):
+                if not _proc_image_matches_avault(proc, psutil_mod=psutil):
+                    continue
+            else:
                 continue
             if _terminate_verified_agent_pid(
                 pid,
