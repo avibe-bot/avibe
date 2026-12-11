@@ -9,6 +9,7 @@ import json
 import httpx
 import pytest
 from aiohttp import web
+from independent_wire import body_bytes
 from core.agent_core.agent.events import AgentError, RunEnded
 from core.agent_core.agent.loop import Agent
 from core.agent_core.agent.models import ModelSelection, RetryPolicy
@@ -35,12 +36,14 @@ def frame(kind, **body):
 @pytest.mark.parametrize('name', ('list_resources', 'read_resource', 'manage_task', 'fixture_canary'))
 async def test_joined_tool_and_ordinary_turn(tmp_path, monkeypatch, name):
     requests = []
+    peer_wire = []
     call_id = 'toolu_neutral_fixture'
     model = 'claude-sonnet-4-6'
     synthetic_key = 'sk-local-fixture-not-a-credential'
 
     async def peer(req):
         body = await req.json()
+        peer_wire.append(body_bytes(await req.read()))
         auth = [req.headers.get(h) for h in ('X-Api-Key', 'Authorization') if h in req.headers]
         requests.append((req.path, bool(auth) and all(v in {synthetic_key, f'Bearer {synthetic_key}'} for v in auth), body))
         i = len(requests)
@@ -102,7 +105,10 @@ async def test_joined_tool_and_ordinary_turn(tmp_path, monkeypatch, name):
                             'exact_peer_route': all(path == '/v1/messages' for path, _, _ in requests),
                             'synthetic_credential_matched': all(auth for _, auth, _ in requests),
                             'agent_tool_result_count': 1, 'local_tool_invocations': len(canary.calls),
-                            'ordinary_turn_completed': True})
+                            'ordinary_turn_completed': True,
+                            'peer_wire': peer_wire,
+                            'peer_egress': [{'path': p, 'source': 'custom-fixture' if match else 'unexpected',
+                                             'body_model': body.get('model')} for p, match, body in requests]})
     assert len(requests) == 3 and events_match
     prior = json.dumps(requests[-1][2]['messages'])
     assert prior.count(FIRST) == prior.count(NEXT) == 1

@@ -14,6 +14,7 @@ from aiohttp import web
 from core.handlers.model_hub.provenance import SERVED_HOP_HEADER
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
+from independent_wire import body_bytes
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from tests.e2e.drivers.mock_llm_upstream import _buffered_response, _stream_frames
 from tests.e2e.test_model_hub_runtime import _isolated_engine_adapter
@@ -240,11 +241,13 @@ async def _exercise(tmp_path, adapter, source, client_protocol, seen, *, trace=N
                     note(f'{ordinal}:headers:{r.status}')
                     mime = r.headers.get('Content-Type', '').split(';', 1)[0]
                     path_origin = r.headers.get(SERVED_HOP_HEADER)
+                    response_raw = await r.read()
                     response_text = await r.text()
                     note(f'{ordinal}:body')
                     turns.append({'status': r.status, 'content_type': mime,
                                   'origin': json.loads(path_origin) if path_origin else None,
                                   'body': _parse(response_text, mime), 'requests': seen[count:],
+                                  'downstream_body_bytes': body_bytes(response_raw),
                                   'retry_after': list(r.headers.getall('Retry-After', ())),
                                   'retry_after_ms': list(r.headers.getall('Retry-After-Ms', ()))})
                 completion = router.settle_turn(turn_id, settled_by=SETTLED_BY_TERMINAL_RESULT,
@@ -319,7 +322,8 @@ async def test_api_key_ordinary_turn(tmp_path, monkeypatch, vendor, protocol):
 
     async def upstream(request):
         req = {'method': request.method, 'path': request.path, 'query': dict(request.query),
-               'headers': _safe_headers(request.headers, key), 'body': await request.json()}
+               'headers': _safe_headers(request.headers, key), 'body': await request.json(),
+               'peer_body_bytes': body_bytes(await request.read())}
         seen.append(req)
         if len(seen) > 3:
             return web.json_response({'error': 'duplicate fixture call'}, status=409)

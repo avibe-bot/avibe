@@ -9,6 +9,7 @@ from urllib.parse import unquote
 import aiohttp
 import pytest
 from aiohttp import web
+from independent_wire import body_bytes
 
 from tests.e2e.test_model_hub_runtime import _isolated_engine_adapter
 from tests.test_model_hub_google import _server, _sse
@@ -29,7 +30,7 @@ def cases(phase):
     if phase == 'missing':
         return [(MEMBERS['low'], 'high')]
     rows = [(member, effort) for member in MEMBERS.values() for effort in (*LEVELS, None)]
-    if os.environ['REGRESSION_SIDE'] == 'rc':
+    if os.environ['REGRESSION_SIDE'] == 'rc' and os.environ.get('EFFORT_FULL_MATRIX') != '1':
         rows.remove((MEMBERS['low'], 'high'))
     return [*rows, (OTHER, 'high')]
 
@@ -84,6 +85,8 @@ async def test_effort_routes_exact_binary(phase, tmp_path, monkeypatch):
                    'body_model': None, 'nested_model': None, 'json_object': False}
         events.append(attempt)
         try:
+            raw = await req.read()
+            attempt['peer_body_bytes'] = body_bytes(raw)
             body = await req.json()
         except (ValueError, UnicodeError):
             return web.json_response({'error': 'invalid fixture request JSON'}, status=400)
@@ -131,6 +134,7 @@ async def test_effort_routes_exact_binary(phase, tmp_path, monkeypatch):
                     for _ in range(95):
                         observed = {source: {version: await listing(version, source) for version in ('v0', 'v8')}
                                     for source in accounts}
+                        expect_metadata = side == 'rc' or os.environ.get('PICKER_BOTH_GROUPED') == '1'
                         if all(
                             all(f'{source}/{m}' in {model['id'] for model in observed[source]['v0'][1].get('models', [])}
                                 for m in registered[source])
@@ -138,7 +142,7 @@ async def test_effort_routes_exact_binary(phase, tmp_path, monkeypatch):
                             for source in accounts
                         ):
                             snapshots = [observed[s]['v8'][1].get('model_family_status') for s in accounts]
-                            if side == 'base' or snapshots == [state, state]:
+                            if not expect_metadata or snapshots == [state, state]:
                                 break
                         await asyncio.sleep(.10)
                     else:
@@ -152,7 +156,7 @@ async def test_effort_routes_exact_binary(phase, tmp_path, monkeypatch):
                         other = SECOND_SOURCE if source == SOURCE else SOURCE
                         assert not any(m['id'].endswith('/' + p) for m in old['models'] for p in
                                        (registered[other] - registered[source]))
-                        if side == 'rc':
+                        if expect_metadata:
                             assert v8_stat == 200 and v8['model_family_status'] == state
                             if missing:
                                 assert 'model_families' not in v8 and all(
@@ -180,12 +184,13 @@ async def test_effort_routes_exact_binary(phase, tmp_path, monkeypatch):
                         restored = json.loads(wire)
                         assert restored['model'] == model_id and ('reasoning_effort' in restored) == (effort is not None)
                         start, controls, unknown_start = len(events), len(discovery), len(unknown)
-                        outcome, status, complete = None, None, False
+                        outcome, status, complete, response_bytes = None, None, False, None
                         try:
                             async with client.post(conn.base_url + '/v1/chat/completions', data=wire,
                                                    headers={'Authorization': f'Bearer {conn.gateway_token}',
                                                             'Content-Type': 'application/json'}) as resp:
                                 status = resp.status
+                                response_bytes = body_bytes(await resp.read())
                                 reply = await resp.text()
                                 complete = 'neutral effort fixture reply' in reply and '[DONE]' in reply
                         except (TimeoutError, aiohttp.ClientError) as error:
@@ -215,7 +220,7 @@ async def test_effort_routes_exact_binary(phase, tmp_path, monkeypatch):
                               'extra_attempt_count': max(0, len(attempts) - 1),
                               'other_source_seen': any(a['source'] != SOURCE for a in attempts),
                               'discovery_delta': len(discovery) - controls, 'unexpected_calls': unknown[unknown_start:],
-                              'status': status, 'completed': complete,
+                              'status': status, 'completed': complete, 'downstream_body_bytes': response_bytes,
                               'transport_failure': outcome, 'result': result})
     except Exception as error:
         emit({'type': 'fixture_blocker', 'phase': phase, 'side': side, 'stage': stage,

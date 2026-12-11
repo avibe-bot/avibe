@@ -6,6 +6,7 @@ from pathlib import Path
 
 import aiohttp
 from aiohttp import web
+from independent_wire import body_bytes
 import pytest
 
 from tests.e2e.test_model_hub_runtime import _isolated_engine_adapter
@@ -78,18 +79,21 @@ async def test_binary_picker_isolated_reads(tmp_path, monkeypatch):
             conn = await asyncio.to_thread(adapter.supervisor.ensure_running)
             try:
                 async with aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=4)) as client:
+                    raw_listings = {}
+
                     async def get(path, name):
                         async with client.get(conn.base_url + path, params={'name': name},
                                               headers={'X-Management-Key': conn.management_key}) as resp:
                             if resp.status != 200:
                                 return resp.status, None
+                            raw_listings[(path, name)] = body_bytes(await resp.read())
                             return resp.status, await resp.json()
 
                     await asyncio.wait_for(entered.wait(), 8)
                     pre = await get(V8, names['alpha'])
                     gate.set()
                     stable = {}
-                    rc = os.environ['REGRESSION_SIDE'] == 'rc'
+                    rc = os.environ.get('PICKER_BOTH_GROUPED') == '1' or os.environ['REGRESSION_SIDE'] == 'rc'
                     try:
                         for _ in range(70):
                             stable = {s: await get(V0, names[s]) for s in accounts}
@@ -145,6 +149,8 @@ async def test_binary_picker_isolated_reads(tmp_path, monkeypatch):
                                         'v0_order_without_synthetic_address': {
                                             s: [row['id'].removeprefix(prefixes[s] + '/') for row in body['models']]
                                             for s, (status, body) in stable.items() if status == 200},
-                                        'v8_statuses': {s: status for s, (status, _) in locals().get('v8', {}).items()}})
+                                        'v8_statuses': {s: status for s, (status, _) in locals().get('v8', {}).items()},
+                                        'list_body_bytes': {s: {'v0': raw_listings.get((V0, names[s])),
+                                                                 'v8': raw_listings.get((V8, names[s]))} for s in accounts}})
             finally:
                 gate.set()

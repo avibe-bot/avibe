@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from aiohttp import web
+from independent_wire import body_bytes
 
 from tests.e2e.sync_grouping_tls_peer import tls_grant_peer
 from tests.e2e.test_model_hub_runtime import _isolated_engine_adapter
@@ -75,6 +76,7 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
     async def peer(request):
         stages.append('headers')
         raw = await request.read()
+        peer_bytes = body_bytes(raw)
         stages.append('read')
         if request.headers.get('Content-Encoding', '').lower() == 'gzip' and raw.startswith(b'\x1f\x8b'):
             raw = gzip.decompress(raw)
@@ -86,7 +88,7 @@ async def test_oauth_ordinary_turn(tmp_path, monkeypatch, vendor, provider, fron
             controls.append(request.path)
             return web.json_response({'cloudaicompanionProject': 'fixture-project'})
         seen.append({'method': request.method, 'path': request.path, 'query': dict(request.query),
-                     'headers': _safe_headers(request.headers, key), 'body': body})
+                     'headers': _safe_headers(request.headers, key), 'body': body, 'peer_body_bytes': peer_bytes})
         ordinal = len(seen)
         if ordinal > 3:
             return web.json_response({'error': 'duplicate fixture call'}, status=409)
