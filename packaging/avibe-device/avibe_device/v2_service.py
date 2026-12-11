@@ -13,10 +13,12 @@ import sys
 import threading
 import time
 
+from . import listener_log
 from .v2 import DEFAULT_PORT, Identity, PairingError, Store, descriptor
 from .v2_server import check_bind, listener, stop_v2
 
 API_VERSION = 2
+LISTENER_ACTION_SOURCE = True
 OPERATIONS = ("status", "start", "stop", "bind", "target", "unpair", "reset")
 
 
@@ -36,7 +38,7 @@ def status(root: Path) -> dict:
     return {"version": API_VERSION, "state": "ok", **projection, "listener": address, "descriptor": link}
 
 
-def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8.0) -> dict:
+def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8.0, source: str = "service") -> dict:
     root = Path(root).absolute()  # The child's cwd and --state-dir must name the same directory.
     check_bind(bind, port)
     if listener(root) is not None:
@@ -48,10 +50,11 @@ def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8
     child = subprocess.Popen(
         [sys.executable, "-m", "avibe_device.cli", "--state-dir", str(root), "serve-v2",
          "--bind", bind, "--port", str(port)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         start_new_session=True, close_fds=True, cwd=str(root), env=dict(os.environ))
     # The host never leaves a zombie behind: reap this child whenever it exits.
-    threading.Thread(target=child.wait, name="avibe-device-reaper", daemon=True).start()
+    listener_log.event(root, "spawn", source, pid=child.pid)
+    threading.Thread(target=listener_log.reap, args=(root, child, source), name="avibe-device-reaper", daemon=True).start()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if listener(root) is not None:
@@ -60,6 +63,7 @@ def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8
             raise PairingError("listener_failed")
         time.sleep(0.05)
     # A start reported as failed must never come up later: end this invocation's own child.
+    listener_log.event(root, "startup_timeout", source, pid=child.pid)
     child.terminate()
     try:
         child.wait(timeout=5)
@@ -80,8 +84,8 @@ def _another_listener_may_start(root: Path) -> bool:
     return isinstance(owner, dict) and owner.get("pid") != os.getpid() and _alive(owner)
 
 
-def stop(root: Path) -> dict:
-    stop_v2(Path(root))
+def stop(root: Path, *, source: str = "service") -> dict:
+    stop_v2(Path(root), source=source)
     return status(root)
 
 

@@ -6161,9 +6161,10 @@ async def model_hub_source_filter_put(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
-def _voicebox_settings():
+def _voicebox_settings(model=None):
     """Owner-only, verified here as well as by the route policy (docs/plans/cores3-experimental-settings.md)."""
     from core.bots import BotService, voice_target_refusal
+    from storage import voice_hardware_setting
     from vibe.voicebox_settings import VoiceboxSettings
 
     context = _bot_owner_context()
@@ -6172,16 +6173,56 @@ def _voicebox_settings():
         # Only Bots voice can talk with are offered, and bind/target accept nothing else.
         bots = [bot.to_payload() for bot in service.list_bots(authorization_context=context)
                 if voice_target_refusal(bot.agent) is None]
-    return VoiceboxSettings(bots)
+    with _projects_engine().connect() as conn:
+        enabled = voice_hardware_setting.enabled(conn)
+    return VoiceboxSettings(bots, model=model, enabled=enabled)
 
 
-async def _voicebox_call(operation, *args):
+# One voice hardware change at a time in this process: reading the switch, starting or stopping the
+# listener and recording the switch happen together, so a successful "off" can never be followed by a
+# listener that a concurrent start began against the old switch value. Reads (status) do not wait.
+_VOICEBOX_CHANGE_LOCK = threading.Lock()
+
+
+def _voicebox_change(operation, *args, model=None):
+    """Read the switch and act on it as one step (see _VOICEBOX_CHANGE_LOCK)."""
+    if operation == "status":
+        return _voicebox_settings(model).status()
+    with _VOICEBOX_CHANGE_LOCK:
+        if operation == "uninstall":
+            from vibe import api
+            from vibe.voicebox_settings import MODELS, VoiceboxError
+
+            # An accepted install job that has not reached the codec lock yet would reinstall
+            # right after this uninstall reported success: refuse while one is running.
+            if api.get_agent_install_job(backend="voice-hardware").get("status") == "running":
+                raise VoiceboxError("busy")
+            # Every model shares the codec: no model's listener may keep using it.
+            for each in MODELS:
+                _voicebox_settings(each).switch_off(source="uninstall")
+        return getattr(_voicebox_settings(model), operation)(*args)
+
+
+def _voicebox_switch(enabled: bool) -> None:
+    """Off stops every model's connection point first; a stop that fails records nothing."""
+    from storage import voice_hardware_setting
+    from vibe.voicebox_settings import MODELS
+
+    with _VOICEBOX_CHANGE_LOCK:
+        if not enabled:
+            for model in MODELS:
+                _voicebox_settings(model).switch_off()
+        with _projects_engine().begin() as conn:
+            voice_hardware_setting.set_enabled(conn, enabled)
+
+
+async def _voicebox_call(operation, *args, model=None):
+    return await _voicebox_run(lambda: _voicebox_change(operation, *args, model=model))
+
+
+async def _voicebox_run(run):
     from vibe.authorization import InstanceAuthorizationError
     from vibe.voicebox_settings import VoiceboxError
-
-    def run():
-        settings = _voicebox_settings()
-        return getattr(settings, operation)(*args)
 
     try:
         return jsonify({"ok": True, **await asyncio.to_thread(run)})
@@ -6193,8 +6234,10 @@ async def _voicebox_call(operation, *args):
 
 
 def _voicebox_body(*keys):
+    """The exact keys, each a string; ``model`` may also be named (the page's hardware model)."""
     body = request.json
-    if not isinstance(body, dict) or set(body) != set(keys) or not all(isinstance(body[k], str) for k in keys):
+    if (not isinstance(body, dict) or set(body) - {"model"} != set(keys)
+            or not all(isinstance(body[k], str) for k in keys)):
         return None
     return body
 
@@ -6202,7 +6245,74 @@ def _voicebox_body(*keys):
 @app.get("/api/settings/experimental/voicebox", include_in_schema=False)
 async def voicebox_settings_get(starlette_request: FastAPIRequest):
     async def handler():
-        return await _voicebox_call("status")
+        return await _voicebox_call("status", model=request.args.get("model"))
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.put("/api/settings/experimental/voicebox/enabled", include_in_schema=False)
+async def voicebox_settings_enabled(starlette_request: FastAPIRequest):
+    """The Experimental switch. Off stops every model's connection point; plugin and pairings stay."""
+    async def handler():
+        body = request.json
+        if not isinstance(body, dict) or set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+
+        def run():
+            _bot_owner_context()  # Owner-only, before anything changes.
+            _voicebox_switch(body["enabled"])
+            return _voicebox_settings().status()
+
+        return await _voicebox_run(run)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get("/api/settings/experimental/voicebox/plugin/{job_id}", include_in_schema=False)
+async def voicebox_settings_plugin_job(starlette_request: FastAPIRequest, job_id: str):
+    """One install job's step and outcome. Owner-only, like starting it."""
+    async def handler():
+        def run():
+            from vibe import api
+            from vibe.voicebox_settings import VoiceboxError
+
+            _bot_owner_context()
+            job = api.get_agent_install_job(job_id)
+            if not job.get("ok", True) and job.get("error") == "job_not_found" or job.get("backend") != "voice-hardware":
+                raise VoiceboxError("job_not_found")
+            return {"job": {key: job.get(key) for key in ("job_id", "status", "step", "error", "plugin")}}
+
+        return await _voicebox_run(run)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/settings/experimental/voicebox/plugin", include_in_schema=False)
+async def voicebox_settings_plugin(starlette_request: FastAPIRequest):
+    """Install the selected model's plugin (a background job, polled at .../voicebox/plugin/<job_id>)
+    or uninstall it. Owner-only: the generic dependency install route does not offer it."""
+    async def handler():
+        body = _voicebox_body("action")
+        if body is None or body["action"] not in {"install", "uninstall"}:
+            return jsonify({"ok": False, "error": "invalid_request"}), 400
+        if body["action"] == "uninstall":
+            return await _voicebox_call("uninstall", model=body.get("model"))
+
+        def run():
+            from vibe import api
+            from vibe.voicebox_settings import VoiceboxError
+
+            # Under the change lock: an uninstall or off either finished before this reads the
+            # switch, or sees this job running (it only registers the job and returns).
+            with _VOICEBOX_CHANGE_LOCK:
+                settings = _voicebox_settings(body.get("model"))
+                if not settings.enabled:
+                    raise VoiceboxError("voice_hardware_off")
+                if settings.codec.status()["state"] == "unsupported":
+                    raise VoiceboxError("unsupported_platform")
+                return {"job": api.start_dependency_install_job("voice-hardware")}
+
+        return await _voicebox_run(run)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -6213,7 +6323,7 @@ async def voicebox_settings_listener(starlette_request: FastAPIRequest):
         body = _voicebox_body("action")
         if body is None or body["action"] not in {"start", "stop"}:
             return jsonify({"ok": False, "error": "invalid_request"}), 400
-        return await _voicebox_call(body["action"])
+        return await _voicebox_call(body["action"], model=body.get("model"))
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -6224,7 +6334,7 @@ async def voicebox_settings_bind(starlette_request: FastAPIRequest):
         body = _voicebox_body("code", "bot_id")
         if body is None:
             return jsonify({"ok": False, "error": "invalid_request"}), 400
-        return await _voicebox_call("bind", body["code"], body["bot_id"])
+        return await _voicebox_call("bind", body["code"], body["bot_id"], model=body.get("model"))
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -6235,7 +6345,7 @@ async def voicebox_settings_target(starlette_request: FastAPIRequest):
         body = _voicebox_body("bot_id")
         if body is None:
             return jsonify({"ok": False, "error": "invalid_request"}), 400
-        return await _voicebox_call("target", body["bot_id"])
+        return await _voicebox_call("target", body["bot_id"], model=body.get("model"))
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -6246,7 +6356,7 @@ async def voicebox_settings_reset(starlette_request: FastAPIRequest):
         body = _voicebox_body("confirm")
         if body is None or body["confirm"] != "reset":
             return jsonify({"ok": False, "error": "invalid_request"}), 400
-        return await _voicebox_call("reset")
+        return await _voicebox_call("reset", model=body.get("model"))
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -6257,7 +6367,7 @@ async def voicebox_settings_unpair(starlette_request: FastAPIRequest):
         body = _voicebox_body("binding_id")
         if body is None:
             return jsonify({"ok": False, "error": "invalid_request"}), 400
-        return await _voicebox_call("unpair", body["binding_id"])
+        return await _voicebox_call("unpair", body["binding_id"], model=body.get("model"))
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 

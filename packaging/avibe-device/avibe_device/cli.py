@@ -223,8 +223,23 @@ def main(argv=None) -> int:
                     from .codec import Codec
                     from .v2_server import serve_v2
 
-                    Codec()  # Fail dependency checks before opening a listener.
-                    asyncio.run(serve_v2(args.state_dir, bind=args.bind, port=args.port))
+                    try:
+                        Codec()  # Fail dependency checks before opening a listener.
+                        asyncio.run(serve_v2(args.state_dir, bind=args.bind, port=args.port))
+                    except Exception as exc:
+                        import errno
+                        import sys
+                        from .listener_log import DIAGNOSTICS
+
+                        reason = "startup_error"
+                        if isinstance(exc, PairingError) and exc.code in DIAGNOSTICS:
+                            reason = exc.code
+                        elif isinstance(exc, ImportError):
+                            reason = "codec_unavailable"
+                        elif isinstance(exc, OSError):
+                            reason = {errno.EADDRINUSE: "address_in_use", errno.EACCES: "permission_denied"}.get(exc.errno, "os_error")
+                        print(reason, file=sys.stderr)  # Never write exception text, addresses or argv.
+                        return 1
                     return 0
                 if args.command == "stop-v2":
                     from .v2_server import stop_v2

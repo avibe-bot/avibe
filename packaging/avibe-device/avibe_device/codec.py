@@ -35,25 +35,38 @@ def wav_bytes(pcm: bytes, rate: int = 16000) -> bytes:
     return out.getvalue()
 
 
-class Codec:
-    def __init__(self):
-        try:
-            import opuslib_next
-        except Exception as exc:
-            # The binding raises a plain Exception when native libopus is absent.
-            # Keep that optional capability failure on the diagnostic boundary.
-            raise ImportError("opus_unavailable") from exc
+def _library(path: str | None = None):
+    """libopus from the copy the host installed and verified for voice hardware, never a search."""
+    from . import opus
 
-        self.decoder = opuslib_next.Decoder(16000, 1)
-        self.encoder = opuslib_next.Encoder(16000, 1, opuslib_next.APPLICATION_VOIP)
-        self.encoder.bitrate = 24000
+    if path is None:
+        try:
+            from core.voice_codec_runtime import verified_library
+        except ImportError as exc:
+            raise ImportError("opus_unavailable") from exc
+        path = verified_library()
+    if path is None:
+        raise ImportError("opus_unavailable")
+    try:
+        return opus.Library(str(path))
+    except OSError as exc:
+        raise ImportError("opus_unavailable") from exc
+
+
+class Codec:
+    def __init__(self, library_path: str | None = None):
+        from . import opus
+
+        library = _library(library_path)
+        self.decoder = opus.Decoder(library, 16000, 1)
+        self.encoder = opus.Encoder(library, 16000, 1, opus.APPLICATION_VOIP, 24000)
 
     def decode(self, packet: bytes) -> bytes:
-        import opuslib_next
+        from .opus import OpusError
 
         try:
-            pcm = self.decoder.decode(unpack_audio(packet), 960, decode_fec=False)
-        except opuslib_next.OpusError:
+            pcm = self.decoder.decode(unpack_audio(packet), 960)
+        except OpusError:
             raise ValueError("invalid_opus") from None
         if len(pcm) != FRAME_BYTES:
             raise ValueError("invalid_frame_duration")

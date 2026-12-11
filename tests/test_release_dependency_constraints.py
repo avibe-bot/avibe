@@ -172,7 +172,8 @@ def _build_source(tmp_path: Path) -> Path:
         shutil.copyfile(ROOT / name, target)
     # Payload content is unrelated to the metadata contract; use a tiny valid
     # source tree but the real project configuration, hooks, lock, and exporter.
-    for name in ("vibe/__init__.py", "main.py", "skills/example/SKILL.md", "ui/dist/index.html", "vibe/show_router.tsx"):
+    for name in ("vibe/__init__.py", "main.py", "skills/example/SKILL.md", "ui/dist/index.html", "vibe/show_router.tsx",
+                 "packaging/avibe-device/avibe_device/__init__.py"):
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("# fixture\n")
