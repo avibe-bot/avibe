@@ -117,7 +117,14 @@ from vibe.service_logging import (
     configure_service_logging,
     shutdown_service_logging,
 )
-from vibe import desktop_claim_admission, instance_address, instance_address_responses, service_claim_binding, ui_asset_archive
+from vibe import (
+    desktop_claim_admission,
+    instance_address,
+    instance_address_responses,
+    service_claim_binding,
+    ui_asset_archive,
+    ui_static_compression,
+)
 from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
 
 if TYPE_CHECKING:
@@ -22211,23 +22218,7 @@ def _compress_materialized_api_response(response: Response) -> Response:
 
 
 def _accept_encoding_allows_gzip(accept_encoding: str | None) -> bool:
-    if not accept_encoding:
-        return False
-    for item in accept_encoding.split(","):
-        parts = [part.strip() for part in item.split(";") if part.strip()]
-        if not parts or parts[0].lower() != "gzip":
-            continue
-        q = 1.0
-        for param in parts[1:]:
-            name, separator, value = param.partition("=")
-            if separator and name.strip().lower() == "q":
-                try:
-                    q = float(value.strip())
-                except ValueError:
-                    q = 0.0
-                break
-        return q > 0
-    return False
+    return ui_static_compression.accept_encoding_allows(accept_encoding, "gzip")
 
 
 def _set_response_header(headers: dict[str, str], name: str, value: str) -> None:
@@ -23776,20 +23767,23 @@ async def serve_public_show_page(share_id, asset_path):
         store.close()
 
 
-def _ui_static_file_response(resolved_path: Path, *, content_type: str, cache_control: str) -> Response:
-    response = send_file(resolved_path, mimetype=content_type)
-    response.headers["Cache-Control"] = cache_control
-    if hasattr(response, "set_stat_headers"):
-        response.set_stat_headers(resolved_path.stat())
-    if request.method != "GET" or request.headers.get("range"):
-        return response
-    headers = response.headers
-    content = resolved_path.read_bytes()
-    compressed = _compress_response_content(content, headers, request._request)
-    if compressed is content:
-        return response
-    _remove_response_header(headers, "accept-ranges")
-    return Response(content=compressed, headers=headers)
+def _ui_static_file_response(
+    resolved_path: Path,
+    *,
+    content_type: str,
+    cache_control: str,
+    allowed_sidecar_root: Path | None = None,
+) -> Response:
+    return ui_static_compression.build_static_file_response(
+        resolved_path,
+        content_type=content_type,
+        cache_control=cache_control,
+        method=request.method,
+        accept_encoding=request.headers.get("accept-encoding"),
+        if_none_match=request.headers.get("if-none-match"),
+        range_header=request.headers.get("range"),
+        allowed_sidecar_root=allowed_sidecar_root,
+    )
 
 
 def _mark_workbench_document(response: Response) -> Response:
@@ -23809,7 +23803,11 @@ def serve_static(path):
     # Unknown API paths are not client-side navigation routes.
     if path == "api" or path.startswith("api/"):
         return jsonify({"error": "not_found"}), 404
+    # Precompressed Brotli sidecars are served only via Accept-Encoding negotiation.
+    if path.lower().endswith(".br"):
+        return jsonify({"error": "not_found"}), 404
     ui_dist = get_ui_dist_path()
+    ui_dist_resolved = ui_dist.resolve()
 
     if path.startswith("assets/"):
         file_path = ui_dist / path
@@ -23821,14 +23819,19 @@ def serve_static(path):
     resolved_path = file_path.resolve()
 
     # Security check: ensure path is within ui_dist
-    if ui_dist.resolve() not in resolved_path.parents and resolved_path != ui_dist.resolve():
+    if ui_dist_resolved not in resolved_path.parents and resolved_path != ui_dist_resolved:
         return jsonify({"error": "not_found"}), 404
 
-    if not (resolved_path.exists() and resolved_path.is_file()) and path.startswith("assets/"):
+    allowed_sidecar_root: Path | None = None
+    if resolved_path.exists() and resolved_path.is_file():
+        if path.startswith("assets/"):
+            allowed_sidecar_root = (ui_dist_resolved / "assets").resolve()
+    elif path.startswith("assets/"):
         # A page loaded before an upgrade still requests its own build's chunks.
         archived_path = ui_asset_archive.find_archived_asset(path.removeprefix("assets/"))
         if archived_path is not None:
             resolved_path = archived_path
+            allowed_sidecar_root = ui_asset_archive.archived_files_dir()
 
     if resolved_path.exists() and resolved_path.is_file():
         mime_type, _ = mimetypes.guess_type(str(resolved_path))
@@ -23843,8 +23846,9 @@ def serve_static(path):
             resolved_path,
             content_type=mime_type or "application/octet-stream",
             cache_control=cache_control,
+            allowed_sidecar_root=allowed_sidecar_root,
         )
-        if device_channel_release.SHIPS_V1 and path in {'', 'index.html'} and resolved_path == ui_dist.resolve() / 'index.html':
+        if device_channel_release.SHIPS_V1 and path in {'', 'index.html'} and resolved_path == ui_dist_resolved / 'index.html':
             return _mark_workbench_document(response)
         return response
 
@@ -23861,9 +23865,15 @@ def serve_static(path):
                     (request.args.get("msg") or "")[:80],
                 )
             ui_asset_archive.record_served_build(ui_dist)
-            response = _ui_static_file_response(index_path, content_type='text/html', cache_control='no-store, private')
+            index_resolved = index_path.resolve()
+            response = _ui_static_file_response(
+                index_resolved,
+                content_type='text/html',
+                cache_control='no-store, private',
+                allowed_sidecar_root=None,
+            )
             if (device_channel_release.SHIPS_V1 and not _is_show_page_response_path('/' + path) and path != 'assets' and not path.startswith('assets/')
-                    and index_path.resolve() == ui_dist.resolve() / 'index.html'):
+                    and index_resolved == ui_dist_resolved / 'index.html'):
                 return _mark_workbench_document(response)
             return response
 

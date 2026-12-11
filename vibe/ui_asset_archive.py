@@ -53,12 +53,25 @@ def _archive_dir() -> Path:
     return paths.get_runtime_dir() / "ui-assets"
 
 
+def archived_files_dir() -> Path:
+    return (_archive_dir() / "files").resolve()
+
+
 def find_archived_asset(name: str) -> Path | None:
     """Return the archived file for a flat ``/assets/<name>`` request, if any."""
-    if not _ASSET_NAME.fullmatch(name):
+    if not _ASSET_NAME.fullmatch(name) or name.lower().endswith(".br"):
         return None
-    candidate = _archive_dir() / "files" / name
-    return candidate if candidate.is_file() else None
+    files_root = archived_files_dir()
+    candidate = files_root / name
+    if candidate.is_symlink():
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if resolved == files_root or not resolved.is_relative_to(files_root) or not resolved.is_file():
+        return None
+    return resolved
 
 
 def record_served_build(ui_dist: Path) -> None:
@@ -97,7 +110,9 @@ def _archive_build(assets_dir: Path, archive: Path) -> None:
     if not assets_dir.is_dir():
         return
     names = sorted(
-        entry.name for entry in os.scandir(assets_dir) if entry.is_file() and _ASSET_NAME.fullmatch(entry.name)
+        entry.name
+        for entry in os.scandir(assets_dir)
+        if entry.is_file(follow_symlinks=False) and _ASSET_NAME.fullmatch(entry.name)
     )
     if not names:
         return
