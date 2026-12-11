@@ -6990,12 +6990,12 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         shouldContinue: () -> Bool = { true }
     ) -> RehearsalInstancePredicates.HomeComposerInspectionOutcome<XCUIElement> {
         var loadedAborted = false
-        let outcome = RehearsalInstancePredicates.selectHomeComposer(
+        let outcome: RehearsalInstancePredicates.HomeComposerInspectionOutcome<XCUIElement> = RehearsalInstancePredicates.selectHomeComposer(
             shouldContinue: { shouldContinue() && !loadedAborted },
             hasOpenNewSessionSheet: {
                 self.isNewSessionSheetVisible(in: web, shouldContinue: shouldContinue)
             },
-            loadHomeComposers: {
+            loadHomeComposers: { () -> [XCUIElement] in
                 guard let matches = self.matchingHomeComposers(in: web, shouldContinue: shouldContinue) else {
                     loadedAborted = true
                     return []
@@ -7014,21 +7014,21 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 if loadError { return true }
                 return self.text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists
             },
-            isComposerEnabled: { box in
+            isComposerEnabled: { (box: XCUIElement) -> Bool in
                 box.isEnabled
             },
-            isComposerEmpty: { box in
+            isComposerEmpty: { (box: XCUIElement) -> Bool in
                 let rawValue = box.value
                 guard shouldContinue() else { return false }
                 return RehearsalInstancePredicates.isHomeComposerEmpty(
                     rawValue: rawValue,
-                    readAXPlaceholder: {
+                    readAXPlaceholder: { () -> String? in
                         guard shouldContinue() else { return nil }
                         return box.placeholderValue
                     }
                 )
             },
-            isHomeSendDisabledWhileEmpty: {
+            isHomeSendDisabledWhileEmpty: { () -> Bool? in
                 self.checkHomeSendDisabledWhileEmpty(in: web, shouldContinue: shouldContinue)
             }
         )
@@ -7080,7 +7080,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         var homeComposerObserved = false
         var lastHomeOutcome: RehearsalInstancePredicates.HomeComposerInspectionOutcome<XCUIElement>?
         while issueCount == baseline {
-            let currentDeadline = { homeComposerObserved ? homeReadyDeadline : homePresenceDeadline }
+            let currentDeadline: () -> TimeInterval = { homeComposerObserved ? homeReadyDeadline : homePresenceDeadline }
             guard ProcessInfo.processInfo.systemUptime < currentDeadline() else { break }
             let homeActive: () -> Bool = {
                 self.issueCount == baseline && ProcessInfo.processInfo.systemUptime < currentDeadline()
