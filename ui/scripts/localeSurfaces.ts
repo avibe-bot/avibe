@@ -78,6 +78,9 @@ export const SURFACES: Record<string, string[]> = {
   ],
   update: ['src/components/update/UpdatePanel.tsx'],
   pet: ['src/pet/PetPage.tsx'],
+  inbox: ['src/components/workbench/InboxPage.tsx'],
+  projects: ['src/components/workbench/ProjectsPage.tsx'],
+  sidebar: ['src/components/workbench/WorkbenchSidebar.tsx'],
 };
 /**
  * Shared copy chunks loaded by a fixed group of lazy surfaces (never the first
@@ -85,6 +88,8 @@ export const SURFACES: Record<string, string[]> = {
  */
 export const SHARED_SURFACES: Record<string, readonly string[]> = {
   settingsSetup: ['settings', 'setup'],
+  agentsHarness: ['agents', 'harness'],
+  sidebarProjects: ['sidebar', 'projects'],
 };
 /**
  * Catalog top-level roots belonging solely to standalone non-Web-UI entries
@@ -117,7 +122,7 @@ const SURFACE_ROOTS = [
   'channelList', 'larkConfig', 'telegramConfig', 'discordConfig', 'slackConfig', 'wechatConfig',
   'permissions', 'userList', 'logs', 'bindCode', 'globalPrompts', 'projectSettings', 'agentsMd',
   'agentDetection', 'remoteAccess', 'pet', 'domainField', 'wechat', 'doctor',
-  'dashboard', 'apps', 'update', 'showPages',
+  'dashboard', 'apps', 'update', 'showPages', 'backendLifecycle', 'projects', 'workbench',
 ];
 
 type ModuleGraph = { getModuleInfo: (id: string) => { importedIds: readonly string[]; dynamicallyImportedIds: readonly string[] } | null };

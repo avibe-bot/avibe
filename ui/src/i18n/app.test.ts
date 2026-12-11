@@ -195,9 +195,13 @@ describe('the surfaces\' copy', () => {
     expect(i18n.t(settingsKey as never)).toBe(lookup(en, settingsKey));
   });
 
-  it('loads shared settingsSetup copy alongside either settings or setup, and switches language cleanly', async () => {
-    const sharedKey = keyOf('settingsSetup');
-    for (const surface of ['settings', 'setup'] as const) {
+  it.each([
+    ['settingsSetup', ['settings', 'setup']],
+    ['agentsHarness', ['agents', 'harness']],
+    ['sidebarProjects', ['sidebar', 'projects']],
+  ] as const)('loads shared %s copy alongside any member surface and switches language cleanly', async (shared, members) => {
+    const sharedKey = keyOf(shared);
+    for (const surface of members) {
       const i18n = await open('zh');
       expect(i18n.exists(sharedKey)).toBe(false);
 
