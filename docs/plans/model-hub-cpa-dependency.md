@@ -65,17 +65,20 @@ publication. A scheduled guard verifies that release and preserves a
 manifest-keyed backup that can restore missing assets without overwriting a
 mismatched asset.
 
-The packaged target is `model-hub-engine-v8.1.12-1`: CLIProxyAPI `v8.1.12` at
-`1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd`, built with Go 1.26.10 for
-macOS, Linux and Windows on x64 and arm64. The packaged manifest is an exact
-copy of the [candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.12-1/model-hub-engine-manifest.json).
-The [nine-patch series](../../patches/model-hub-cpa-v8.1.12/README.md)
-reuses five patches, ports the OAuth callback forwarder, incorporates
-error comparability into the Claude retry-header patch, encodes Gemini
-Antigravity tool `parameters` as protojson Schema, and adds an opt-in
-Antigravity CLI client profile (`client-profile: cli`) to match AGY.
-Reverting the pin and its frozen contract restores the previous engine target
-in subsequent Avibe builds; it does not alter already published releases.
+The packaged target is `model-hub-engine-v8.1.20-2`: `avibe-bot/CLIProxyAPI`
+`v8.1.20` at `9412b98edeba382f6fcd38203dc72104e3c9f5ad` (upstream `v8.1.20`
+plus the Content Profile fork commits and scoped aggregate tool-replay fix),
+built with Go 1.26.10 for macOS, Linux and Windows on x64 and arm64. The
+packaged manifest is an exact copy of the
+[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.20-2/model-hub-engine-manifest.json).
+The seven-patch build series reuses the first six patches of the previous pin
+(five from `patches/model-hub-cpa-v8.1.2/` and the OAuth callback forwarder
+from `patches/model-hub-cpa-v8.1.12/`) and ports the Claude retry-header patch
+under `patches/model-hub-cpa-v8.1.20/claude-retry-headers-on-error-responses.patch`;
+the Gemini Antigravity tool schema and CLI/AGY content-profile changes live in
+the fork source. Reverting the pin and its frozen contract restores the
+previous engine target in subsequent Avibe builds; it does not alter already
+published releases.
 
 ### Hosted passthrough
 

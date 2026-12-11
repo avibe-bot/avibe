@@ -84,6 +84,8 @@ HARNESS_FILES = (
     "scripts/model_hub_engine_qualification_origins.py",
     "scripts/model_hub_failure_signature.py",
     "scripts/model_hub_minimum_diagnostic.json",
+    "scripts/model_hub_minimum_diagnostic_v4/observations.json",
+    "scripts/model_hub_minimum_diagnostic_v4/provenance.json",
     "scripts/model_hub_engine_scenario_inventory.py",
     "scripts/model_hub_engine_release_guard.py",
     "scripts/model_hub_hosted_wire_gate.py",
@@ -524,6 +526,70 @@ def _diagnosed_cases(identity):
     return record['cases']
 
 
+# Independent evidence for the published fork -2 / candidate -4 pair only.
+# These are the exact redacted artifact members from Actions run 48522354516.
+_V4_DIAGNOSTIC_IDENTITY = (
+    'minimum', '3.2.8', '71f37919f62ad76d4355ce6f226d288811a278a0b83250a9b7f9e0f3cb199d66',
+    'a86dbc79f277bd9a8edfe6390f7a4709c7414dea92015f28e287136a5ac31f92',
+    '5b388825b55926cc8b6e4f3790d4d8392377f021b58e4643d8fce2a4ed9d2645',
+)
+_V4_DIAGNOSTIC_FILES = {
+    'observations.json': '04cf792764a2f535f529e0a276531179cac426e37f4e85129808ba08ada1011d',
+    'provenance.json': 'ef588fa6051fbaf539a05af1d7c988ba5cec2f5653d3fdb528c95e876d290178',
+}
+
+
+def _v4_diagnostic_cases(identity, provenance):
+    if identity != _V4_DIAGNOSTIC_IDENTITY or not isinstance(provenance, dict):
+        return {}
+    artifacts = {}
+    directory = Path(__file__).with_name('model_hub_minimum_diagnostic_v4')
+    for name, expected in _V4_DIAGNOSTIC_FILES.items():
+        try:
+            raw = (directory / name).read_bytes()
+        except OSError:
+            return {}
+        if hashlib.sha256(raw).hexdigest() != expected:
+            return {}
+        artifacts[name] = channel.strict_json(raw)
+    origin = artifacts['provenance.json']
+    if (origin['github_run_id'] != '48522354516' or origin['github_run_attempt'] != '1'
+            or (origin['wheel']['sha256'], origin['base']['manifest_sha256'], origin['candidate']['manifest_sha256']) != identity[2:]
+            or (provenance.get('tests_commit'), provenance.get('tests_sha256'))
+            != (origin['tests_sha'], origin['test_tree_sha256'])):
+        return {}
+
+    chat_file = 'tests/e2e/test_model_hub_google_chat.py::test_chat_google_text_finish_reason_and_usage'
+    cases = {
+        'refresh': ('tests/e2e/test_model_hub_engine_contract.py::test_antigravity_source_refresh_right_after_engine_start',
+                    'AssertionError: engine never reached: entitlement narrowing applied', 62,
+                    ['refresh_at_start', 'narrowing_state', 'listing_membership', 'trace_structure'],
+                    {'outcome': 'failed', 'symptom': 'narrowing_timeout', 'fixture_lines': [
+                        ['test_antigravity_source_refresh_right_after_engine_start', 630], ['_await', 62]]}),
+        **{finish: (f'{chat_file}[{finish}-{reason}-{reason}-True]', "KeyError: 'content'", 179,
+                    ['stream_order', 'content', 'finish', 'usage', 'trace_structure'],
+                    {'outcome': 'failed', 'symptom': 'missing_terminal_content',
+                     'fixture_lines': [['test_chat_google_text_finish_reason_and_usage', 179]]})
+           for finish, reason in (('MAX_TOKENS', 'length'), ('SAFETY', 'content_filter'), ('STOP', 'stop'))},
+    }
+    observed = artifacts['observations.json']
+    if (observed['negatives_rejected'] != dict.fromkeys(('changed-list', 'dropped-content', 'missing-vs-null'), True)
+            or observed['controls'] != {
+                'refresh': [{'changed-list': True}] * 2, 'MAX_TOKENS': [{'dropped-content': True}] * 2,
+                'SAFETY': [{}, {}], 'STOP': [{'dropped-content': True}] * 2,
+            }
+            or set(observed['cases']) != set(cases)):
+        return {}
+    result = {}
+    for name, (case_id, message, line, equal, symptom) in cases.items():
+        row = observed['cases'][name]
+        if (row['first_event_difference'] is not None or row['first_contract_difference'] is not None
+                or row['display_normalized_digest_equal'] is not True or row['outcomes'] != [symptom, symptom]):
+            return {}
+        result[case_id] = {'message': message, 'line': line, 'equal': equal}
+    return result
+
+
 def _original_symptom(cases, group, name, node):
     if not cases or '/' in group:
         return False
@@ -541,10 +607,12 @@ def _original_symptom(cases, group, name, node):
 
 
 def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path | None = None,
-                           components: Path | None = None, identity: tuple[str, ...] = ()) -> dict[str, list[str]]:
+                           components: Path | None = None, identity: tuple[str, ...] = (),
+                           provenance: dict | None = None) -> dict[str, list[str]]:
     """Compare the complete case inventories; a missing test is not a fix."""
     component_rows = {}
-    listed = _diagnosed_cases(identity)
+    v4_cases = _v4_diagnostic_cases(identity, provenance)
+    listed = v4_cases or _diagnosed_cases(identity)
     matched = {'baseline': set(), 'candidate': set()}
 
     def observations(report: Path, side: str) -> dict[str, tuple[str, ...]]:
@@ -590,6 +658,10 @@ def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path
         ], indent=2) + '\n', encoding='utf-8')
     if before.keys() != after.keys():
         raise QualificationError('different comparison case inventories')
+    if v4_cases and any(len(matching) != len(v4_cases) for matching in matched.values()):
+        # All four original failures have to be present on both sides; partial
+        # matches fall back to the ordinary strict comparison, not this record.
+        matched = {'baseline': set(), 'candidate': set()}
     ignored, fixed, regressions, diagnosed = [], [], [], []
     for name in sorted(before):
         if before[name] == after[name]:
@@ -1305,6 +1377,7 @@ def _build_parser() -> argparse.ArgumentParser:
     compare.add_argument('--released', type=Path)
     compare.add_argument('--wheel', type=Path)
     compare.add_argument('--candidate-manifest', type=Path)
+    compare.add_argument('--provenance', type=Path, help='Matched baseline and candidate released-test provenance.')
     compare.add_argument("--components", type=Path)
     compare.add_argument("--diagnostics", type=Path)
     compare.add_argument("--output", type=Path, required=True)
@@ -1385,7 +1458,8 @@ def main(argv: list[str] | None = None) -> int:
                             _sha256(REPO_ROOT / 'vibe/model_hub_runtime/cliproxyapi_manifest.json'),
                             _sha256(args.candidate_manifest))
             delta = compare_released_cases(args.baseline, args.candidate, diagnostics=args.diagnostics,
-                                           components=args.components, identity=identity)
+                                           components=args.components, identity=identity,
+                                           provenance=_read_json(args.provenance) if args.provenance else None)
             args.output.write_text(json.dumps(delta, indent=2) + '\n', encoding='utf-8')
             summary = os.environ.get('GITHUB_STEP_SUMMARY')
             if summary:

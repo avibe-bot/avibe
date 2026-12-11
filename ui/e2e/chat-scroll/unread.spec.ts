@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from '../support/browserTest';
 
 const transcript = (page: Page) => page.locator('[data-testid="chat-transcript"]');
 const unreadDivider = (page: Page) => page.locator('[data-unread-divider]');
@@ -8,6 +8,13 @@ const toLatest = (page: Page) => page.getByRole('button', { name: /scroll to (bo
 async function openLab(page: Page, query: string) {
   await page.goto(`/e2e/chat-scroll/fixture.html?${query}`);
   await transcript(page).waitFor({ state: 'visible' });
+  // Match motion.spec.ts: the lazy MentionEditor mounts after the transcript and
+  // grows the composer by one line (~36px). Wait for it on writable views so
+  // initial pin-to-bottom assertions don't race the editor swap on slow runners.
+  if (!/(^|&)viewer=1(&|$)/.test(query)) {
+    await expect(page.locator('[contenteditable="true"]').first()).toBeAttached();
+  }
+  await expect.poll(() => fromBottom(page)).toBeLessThanOrEqual(1);
   await page.waitForTimeout(300);
 }
 

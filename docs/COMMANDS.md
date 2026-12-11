@@ -1055,8 +1055,14 @@ makes it user-facing, and `--same-scope` or `--scope-id` places it.
 Runs are asynchronous by default: the command queues the run and prints one
 `run` object with its `id` and `session_id`. Recipients are told how to report
 explicitly; if one handles a message without writing back and becomes idle with
-no pending work, Avibe sends the sender a read receipt with its last reply.
-Failed, cancelled, or interrupted runs still notify the caller immediately.
+no pending work, Avibe sends the sender one read receipt. It quotes the Turn's
+last reply only if the Turn took no input from a person, including input that
+joined after it started. Otherwise the receipt confirms the message was read
+without sharing the reply.
+Failed, cancelled, or interrupted runs still notify the caller. For a Turn that
+took input from a person, a failure notice or legacy callback to another Session
+reports the outcome without sharing the reply. If the Turn or a steer has not
+settled one minute after the Run ends, Avibe sends the notice without the reply.
 Use `--sync` only when the terminal should wait for completion.
 
 Use `--no-reply` on an existing `--session-id` or `--bot` message for

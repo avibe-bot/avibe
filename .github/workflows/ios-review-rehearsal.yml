@@ -554,13 +554,42 @@ jobs:
             elif [[ "$scan" != false ]]; then
               reason="$scan_reason"
             fi
+            # Stage only after the text report is attested. Its scan covers every
+            # fixed screenshot disposition and the closed workflow handoff, not pixels.
+            if [[ -z "$reason" ]]; then
+              local screen_status='none unknown'
+              if /usr/bin/grep -Eq '^\[rehearsal\] step=account_and_data result=failed ms=[0-9]+ detail=(not_hittable|not_found|test_issue) ' <<< "$report_bytes"; then
+                screen_status='publication_unverified unknown'
+                if [[ -z "${failures[0]:-}" && "$xcode_wait" == exited ]]; then
+                  screen_status=$(env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE \
+                    /usr/bin/python3 -I "$PRIVATE_DIR/report.py" stage-failure-screens \
+                    "$PRIVATE_DIR/failure-screens" "$RUNNER_TEMP/review-rehearsal-screens" 2>/dev/null) || screen_status='publication_unverified unknown'
+                fi
+              elif [[ -d "$PRIVATE_DIR/failure-screens" ]]; then
+                screen_status='publication_unverified unknown'
+              fi
+              (( ! interrupted )) || exit 1
+              case "$screen_status" in
+                'none unknown'|'secure_field_present unknown'|'secure_field_unreadable unknown'|'capture_nil unknown'|\
+                'png_empty lt256k'|'png_too_large gt8m'|'publication_unverified unknown'|\
+                'ready lt256k'|'ready 256k-1m'|'ready 1m-2m'|'ready 2m-8m'|\
+                'png_signature lt256k'|'png_signature 256k-1m'|'png_signature 1m-2m'|'png_signature 2m-8m')
+                  printf 'screens=%s\n' "$screen_status" >> "$GITHUB_OUTPUT" || true ;;
+              esac
+            fi
             if [[ -n "$reason" ]]; then
-              printf '[rehearsal] password_in_public_output=%s reason=%s\n[rehearsal] cleanup=%s\n' \
+              printf '[rehearsal] password_in_public_output=%s reason=%s\n[rehearsal] cleanup=%s\n[rehearsal] verdict=fails reason=publication_unverified\n' \
                 "$scan" "$reason" "${failures[*]:-ok}"
               exit 1
             fi
-            printf '[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=%s\n%s' \
-              "${failures[*]:-ok}" "$report_bytes"
+            # The verified frame contains two scanned alternatives and a shared body.
+            # Select only by actual cleanup outcome; do not recompute the verdict here.
+            local verdict=${report_bytes%%$'\n'*}
+            report_bytes=${report_bytes#*$'\n'}
+            if [[ -n "${failures[0]:-}" ]]; then verdict=${report_bytes%%$'\n'*}; fi
+            report_bytes=${report_bytes#*$'\n'}
+            printf '[rehearsal] password_in_public_output=false\n[rehearsal] cleanup=%s\n%s\n%s' \
+              "${failures[*]:-ok}" "$verdict" "$report_bytes"
             [[ -z "${failures[0]:-}" && "$report_bytes" == *$'[rehearsal] overall=passed failed_step=none\n' ]] || exit 1
           }
           trap 'cleanup 2>/dev/null' EXIT
@@ -571,7 +600,7 @@ jobs:
             # The shell can print its own child-signal notice, even if the child
             # has private stdout and stderr. Keep the launch and both waits quiet.
             {
-              TEST_RUNNER_REHEARSAL_PASSWORD="$password" \
+              TEST_RUNNER_REHEARSAL_PASSWORD="$password" TEST_RUNNER_REHEARSAL_SCREENS_DIR="$PRIVATE_DIR/failure-screens" \
                 env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_STEP_SUMMARY -u GITHUB_PATH -u GITHUB_STATE /usr/bin/xcodebuild \
                 -xctestrun "$PRIVATE_DIR/RealGateDerivedData/Build/Products/ReviewRehearsal.xctestrun" \
                 -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
@@ -641,6 +670,7 @@ jobs:
           [[ "$scan" == false ]]
 
       - name: Erase the signed-in simulator and remove private evidence
+        id: final-cleanup
         if: ${{ always() }}
         timeout-minutes: 4
         run: |
@@ -668,3 +698,37 @@ jobs:
             bounded_sweep /usr/bin/xcrun simctl erase "$SIMULATOR_ID" || failed=1
           fi
           exit "$failed"
+
+      - name: Upload the approved Account failure screenshot pair
+        id: upload-failure-screens
+        if: ${{ !cancelled() && inputs.credential_run && steps.final-cleanup.outcome == 'success' && contains(fromJSON('["ready lt256k","ready 256k-1m","ready 1m-2m","ready 2m-8m"]'), steps.signin.outputs.screens) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rehearsal-screens-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/review-rehearsal-screens/previous_step.png
+            ${{ runner.temp }}/review-rehearsal-screens/account_step_failed.png
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Report the screenshot disposition and discard staging
+        if: ${{ always() && inputs.credential_run && steps.signin.outcome != '' && steps.signin.outcome != 'skipped' }}
+        env:
+          SCREENS: ${{ steps.signin.outputs.screens }}
+          UPLOAD: ${{ steps.upload-failure-screens.outcome }}
+        run: |
+          set -euo pipefail
+          /bin/rm -rf -- "$RUNNER_TEMP/review-rehearsal-screens"
+          case "$SCREENS" in
+            'ready lt256k'|'ready 256k-1m'|'ready 1m-2m'|'ready 2m-8m')
+              if [[ "$UPLOAD" == success ]]; then
+                printf '[rehearsal] screens=uploaded count=2 shot_bytes_class=%s\n' "${SCREENS#* }"
+              else
+                printf '[rehearsal] screens=withheld reason=publication_unverified shot_bytes_class=unknown\n'
+              fi ;;
+            'secure_field_present unknown'|'secure_field_unreadable unknown'|'capture_nil unknown'|\
+            'png_empty lt256k'|'png_too_large gt8m'|'publication_unverified unknown'|\
+            'png_signature lt256k'|'png_signature 256k-1m'|'png_signature 1m-2m'|'png_signature 2m-8m')
+              printf '[rehearsal] screens=withheld reason=%s shot_bytes_class=%s\n' "${SCREENS%% *}" "${SCREENS#* }" ;;
+            'none unknown') printf '[rehearsal] screens=none shot_bytes_class=unknown\n' ;;
+          esac

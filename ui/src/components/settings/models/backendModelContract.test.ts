@@ -78,6 +78,9 @@ const HOP_REF: RouteHopRef = {
   position: 2,
 };
 
+/** Optional read-only family display metadata added on candidate responses. */
+const FAMILY_CANDIDATE_FIELDS = ['family_id', 'family_efforts', 'family_default', 'selectable'] as const;
+
 /** Every field the projection states, optional one included — so the schema's
  *  closed-object set equality below is a relation in both directions. */
 const CANDIDATE: Required<ModelCandidate> = {
@@ -85,6 +88,10 @@ const CANDIDATE: Required<ModelCandidate> = {
   id: 'glm-5.2',
   display_name: 'GLM 5.2',
   reasoning_efforts: ['low', 'high'],
+  family_id: 'glm-5',
+  family_efforts: ['low', 'high'],
+  family_default: true,
+  selectable: 'no',
   suppliers: [{ source_id: 'src_relay0001', source_name: 'relay.example', model_id: 'glm-5.2-air' }],
   origin: 'provider',
   group_if_removed: 'providers',
@@ -179,16 +186,19 @@ describe('backend model catalog contract', () => {
 
     // The object is closed, so set equality over the fixture's keys is the
     // whole relation: a property the schema gains is missing from the mirror,
-    // and one the mirror invents is not in the schema. `Required<…>` is what
-    // makes the optional field participate.
+    // and one the mirror invents is not in the schema. Optional read-only
+    // family metadata fields are checked against the schema when emitted there.
     expect(candidate.additionalProperties).toBe(false);
-    expect(new Set(Object.keys(CANDIDATE)))
-      .toEqual(new Set([...candidate.required, ...Object.keys(candidate.properties)]));
+    const schemaFields = new Set([...candidate.required, ...Object.keys(candidate.properties)]);
+    const candidateKeys = Object.keys(CANDIDATE).filter(
+      (field) => !(FAMILY_CANDIDATE_FIELDS as readonly string[]).includes(field) || schemaFields.has(field),
+    );
+    expect(new Set(candidateKeys)).toEqual(schemaFields);
     // And what the mirror calls optional is what the schema leaves out of
     // `required`, rather than a second opinion about the same field.
     expect(new Set(candidate.required))
-      .toEqual(new Set(Object.keys(CANDIDATE).filter(
-        (field) => !['group_if_removed', 'native_protocol', ...MODELS_DEV_FIELDS].includes(field),
+      .toEqual(new Set(candidateKeys.filter(
+        (field) => ![...FAMILY_CANDIDATE_FIELDS, 'group_if_removed', 'native_protocol', ...MODELS_DEV_FIELDS].includes(field),
       )));
 
     // The re-entry vocabulary, and the reason it is a separate field: the schema

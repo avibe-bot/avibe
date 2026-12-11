@@ -12,9 +12,11 @@ import { BotStrip } from '../../src/components/workbench/bots/BotStrip';
 import { Composer, type ComposerHandle } from '../../src/components/workbench/Composer';
 import { ApiProvider } from '../../src/context/ApiContext';
 import { BotsContext, type BotsState } from '../../src/context/BotsContext';
+import { InstanceAuthorizationContext } from '../../src/context/InstanceAuthorizationContext';
 import { ToastProvider } from '../../src/context/ToastProvider';
 import { UnsavedChangesContext } from '../../src/context/unsavedChangesContext';
 import type { Bot } from '../../src/lib/bots';
+import { OWNER_INSTANCE_CAPABILITIES } from '../../src/lib/sessionInfo';
 import { setVoiceVocabulary } from '../../src/lib/voiceVocabulary';
 import i18n from '../../src/i18n';
 import '../../src/index.css';
@@ -228,20 +230,22 @@ function Opened() {
 export function BotStripHarness() {
   return (
     <MemoryRouter>
-      <ApiProvider>
-        <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => ({ runNavigation: (navigation) => navigation() }) }}>
-          <BotsContext.Provider value={stripBots}>
-            <BotHoldProvider>
-              <div className="w-[248px] p-4 pt-24">
-                <BotStrip unreadBySession={{ ses_cso: 2 }} />
-              </div>
-              <Routes>
-                <Route path="*" element={<Opened />} />
-              </Routes>
-            </BotHoldProvider>
-          </BotsContext.Provider>
-        </UnsavedChangesContext.Provider>
-      </ApiProvider>
+      <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}>
+        <ApiProvider>
+          <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => ({ runNavigation: (navigation) => navigation() }) }}>
+            <BotsContext.Provider value={stripBots}>
+              <BotHoldProvider>
+                <div className="w-[248px] p-4 pt-24">
+                  <BotStrip unreadBySession={{ ses_cso: 2 }} />
+                </div>
+                <Routes>
+                  <Route path="*" element={<Opened />} />
+                </Routes>
+              </BotHoldProvider>
+            </BotsContext.Provider>
+          </UnsavedChangesContext.Provider>
+        </ApiProvider>
+      </InstanceAuthorizationContext.Provider>
     </MemoryRouter>
   );
 }

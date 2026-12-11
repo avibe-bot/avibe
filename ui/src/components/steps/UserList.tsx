@@ -27,6 +27,7 @@ import { PlatformIcon } from '../visual';
 import { RoutingConfigPanel } from '../shared/RoutingConfigPanel';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { scopeSettingsChange, USER_SCOPE_FIELDS } from '../../lib/scopeSettingsPatch';
+import { startVisibleTicker } from '../../lib/useVisibleNow';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog';
@@ -139,12 +140,6 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
 
   useEffect(() => { loadCodes(); }, [refreshTrigger]);
 
-  // Tick every second to refresh the countdown for expiring codes
-  useEffect(() => {
-    const id = setInterval(() => setTick((v) => v + 1), 1000);
-    return () => clearInterval(id);
-  }, []);
-
   const getCodeStatus = (bc: BindCodeItem) => {
     if (!bc.is_active) return bc.type === 'one_time' && bc.used_by.length > 0 ? 'used' : 'inactive';
     if (bc.type === 'expiring' && bc.expires_at && new Date(bc.expires_at) < new Date()) return 'expired';
@@ -153,8 +148,21 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
 
   const activeCodes = useMemo(() => codes.filter((bc) => getCodeStatus(bc) === 'active'), [codes, tick]);
   const otherCodes = useMemo(() => codes.filter((bc) => getCodeStatus(bc) !== 'active'), [codes, tick]);
+  const hasActiveExpiringCode = activeCodes.some((bc) => bc.type === 'expiring' && Boolean(bc.expires_at));
   const primary = activeCodes[0];
   const moreCount = Math.max(0, activeCodes.length - 1);
+
+  // Tick every second only when an active expiring bind code exists and the tab is visible.
+  useEffect(() => {
+    if (!hasActiveExpiringCode) return undefined;
+    let skipInitial = true;
+    const stop = startVisibleTicker(() => {
+      if (skipInitial) return;
+      setTick((v) => v + 1);
+    }, 1000);
+    skipInitial = false;
+    return stop;
+  }, [hasActiveExpiringCode]);
 
   const handleCreate = async () => {
     setLoading(true);

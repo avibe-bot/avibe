@@ -25,7 +25,7 @@ const deferred = <T,>(): Deferred<T> => {
   return { promise, resolve, reject };
 };
 
-const BUDGET = 3; // At most three at a time (plan section 4.2).
+const BUDGET = 2; // At most two at a time.
 
 const bootstrapResponse = (sessionId: string, title = `live ${sessionId}`) => Response.json({
   session: { id: sessionId, title },
@@ -172,7 +172,7 @@ describe('conversation prefetch', () => {
     expect(await titleOf('ses a')).toBe('live ses a');
   });
 
-  it('takes the most recent Sessions with no snapshot, in idle time, three at a time', async () => {
+  it('takes the most recent Sessions with no snapshot, in idle time, two at a time', async () => {
     await storeAs('ses_1', 'opened before');
     const responses = new Map<string, Deferred<Response>>();
     let inFlight = 0;
@@ -192,23 +192,25 @@ describe('conversation prefetch', () => {
     await runIdle();
     // ses_1 already has a snapshot, so it takes a slot only to find that out.
     // No more idle work runs until this is seen, so nothing can overtake it.
-    await vi.waitFor(() => expect(requested()).toEqual(['ses_0', 'ses_2']), SETTLE);
+    await vi.waitFor(() => expect(requested()).toEqual(['ses_0']), SETTLE);
     // From here on every slot is taken until a response lands, so running more
     // idle work starts nothing more.
-    await idleUntil(() => expect(requested()).toEqual(['ses_0', 'ses_2', 'ses_3']));
+    await idleUntil(() => expect(requested()).toEqual(['ses_0', 'ses_2']));
     await runIdle();
-    await vi.waitFor(() => expect(requested()).toEqual(['ses_0', 'ses_2', 'ses_3']), SETTLE);
+    await vi.waitFor(() => expect(requested()).toEqual(['ses_0', 'ses_2']), SETTLE);
 
     responses.get('ses_0')!.resolve(bootstrapResponse('ses_0'));
-    await idleUntil(() => expect(requested()).toEqual(['ses_0', 'ses_2', 'ses_3', 'ses_4']));
-    for (const id of ['ses_2', 'ses_3', 'ses_4']) responses.get(id)!.resolve(bootstrapResponse(id));
+    await idleUntil(() => expect(requested()).toEqual(['ses_0', 'ses_2', 'ses_3']));
+    for (const id of ['ses_2', 'ses_3']) responses.get(id)!.resolve(bootstrapResponse(id));
+    await idleUntil(() => expect(requested()).toEqual(['ses_0', 'ses_2', 'ses_3', 'ses_4', 'ses_5']));
+    for (const id of ['ses_4', 'ses_5']) responses.get(id)!.resolve(bootstrapResponse(id));
     await idleUntil(async () => expect(await titleOf('ses_4')).toBe('live ses_4'));
 
     expect(mostInFlight).toBe(BUDGET);
     expect(await titleOf('ses_0')).toBe('live ses_0');
     expect(await titleOf('ses_4')).toBe('live ses_4');
     expect(await titleOf('ses_1')).toBe('opened before');
-    // Past the five newest, the rest of the Inbox's first page is warmed too.
+    // Past the five newest, the rest of the candidate budget is warmed too.
     await idleUntil(() => expect(requested()).toEqual(['ses_0', 'ses_2', 'ses_3', 'ses_4', 'ses_5', 'ses_6']));
   });
 
@@ -328,7 +330,7 @@ describe('conversation prefetch', () => {
     prefetch.prefetchChatSnapshots(['ses_0', 'ses_1', 'ses_2'], { pinned: 'ses_main' });
     await runIdle();
 
-    expect(requested()).toEqual(['ses_main', 'ses_0', 'ses_1']);
+    expect(requested()).toEqual(['ses_main', 'ses_0']);
     expect(apiFetch.mock.calls[0]).toEqual(['/api/sessions/ses_main/bootstrap', { headers: { 'X-Avibe-Prefetch': '1' } }]);
     await runIdle();
     await vi.waitFor(async () => expect(await titleOf('ses_main')).toBe('live ses_main'), SETTLE);
@@ -347,10 +349,10 @@ describe('conversation prefetch', () => {
     prefetch.prefetchChatSnapshots(['ses_0', 'ses_1', 'ses_2', 'ses_main']);
     prefetch.prefetchChatSnapshots(['ses_0', 'ses_1', 'ses_2', 'ses_main'], { pinned: 'ses_main' });
     await runIdle();
-    await vi.waitFor(() => expect(requested()).toEqual(['ses_main', 'ses_0', 'ses_1']), SETTLE);
+    await vi.waitFor(() => expect(requested()).toEqual(['ses_main', 'ses_0']), SETTLE);
     // Its place among the recent was given up for the pinned one, so a slow
     // refresh is not fetched a second time.
-    for (let round = 0; round < 4; round += 1) await runIdle();
+    for (let round = 0; round < 5; round += 1) await runIdle();
     expect(requested()).toEqual(['ses_main', 'ses_0', 'ses_1', 'ses_2']);
     main.resolve(bootstrapResponse('ses_main'));
     await runIdle();

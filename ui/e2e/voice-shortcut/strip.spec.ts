@@ -32,7 +32,7 @@ test.describe('with a mouse', () => {
     await page.mouse.down();
     const card = page.getByRole('dialog', { name: 'To Product' });
     await expect(card).toBeVisible();
-    await expect(page.getByText('Release to send · move off the avatar or press')).toBeVisible();
+    await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintHomeMouse);
     await page.waitForTimeout(1_200);
     await page.mouse.up();
     await expect.poll(() => posted(page)).toEqual([
@@ -73,7 +73,7 @@ test.describe('with a mouse', () => {
     await expect(page.getByRole('dialog', { name: 'To Product' })).toBeVisible();
     await page.waitForTimeout(700);
     await page.mouse.move(at.x + 120, at.y + 60, { steps: 4 });
-    await expect(page.getByText(en.voice.avatar.mouseArmed)).toBeVisible();
+    await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintCancel);
     await page.mouse.up();
     await expect(page.getByRole('status').filter({ hasText: en.voice.cancelled })).toBeVisible();
 
@@ -102,7 +102,7 @@ test('a take the system interrupts keeps its words, and Send posts them to that 
   await expect(card).toContainText('Send this transcript');
   await page.mouse.up();
   expect(await posted(page)).toEqual([]);
-  await card.getByRole('button', { name: en.voice.send }).click();
+  await page.getByRole('button', { name: en.voice.send }).click();
   await expect.poll(() => posted(page)).toEqual([
     { session: 'ses_pm', text: 'Send this transcript', metadata: { input: 'voice' } },
   ]);
@@ -129,7 +129,7 @@ test.describe('with a finger', () => {
     await cdp.detach();
   }
 
-  test('holding an avatar speaks to that Bot, and sliding up cancels', async ({ page }) => {
+  test('holding an avatar speaks to that Bot, and sliding to Cancel cancels', async ({ page }) => {
     const region = await strip(page);
     const at = await centerOf(region.getByRole('button', { name: 'Product' }));
 
@@ -139,7 +139,23 @@ test.describe('with a finger', () => {
     ]);
     await expect(page.getByRole('status').filter({ hasText: 'Sent to Product' })).toBeVisible();
 
-    await touch(page, at, 1_000, [1, 2, 3, 4, 5, 6].map((step) => ({ x: at.x, y: at.y - step * 20 })));
+    const cdp = await page.context().newCDPSession(page);
+    const sendTouch = (type: 'touchStart' | 'touchMove' | 'touchEnd', point?: { x: number; y: number }) => cdp.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: point ? [{ x: point.x, y: point.y, id: 1 }] : [],
+    });
+    await sendTouch('touchStart', at);
+    const cancelTarget = page.locator('[data-voice-target="cancel"]');
+    await expect(cancelTarget).toBeVisible();
+    const cancelAt = await centerOf(cancelTarget);
+    for (const step of [1, 2, 3, 4, 5, 6]) {
+      const t = step / 6;
+      await sendTouch('touchMove', { x: at.x + (cancelAt.x - at.x) * t, y: at.y + (cancelAt.y - at.y) * t });
+      await page.waitForTimeout(40);
+    }
+    await expect(page.locator('[data-voice-hint]')).toHaveText(en.voice.hintCancel);
+    await sendTouch('touchEnd');
+    await cdp.detach();
     await expect(page.getByRole('status').filter({ hasText: en.voice.cancelled })).toBeVisible();
     expect(await posted(page)).toHaveLength(1);
   });

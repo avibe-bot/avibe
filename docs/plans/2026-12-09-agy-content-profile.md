@@ -57,6 +57,9 @@ Non-goals:
 - 2026-12-09: `<USER_REQUEST>` wrapper kept; tool results use `role: model`
   and separate contents.
 - 2026-12-09: built-in tools are `omit` by default; `client` is opt-in.
+- 2026-12-11: both modes are retained; Avibe/Vibey uses `client`, so the
+  captured built-ins are declared and an unknown call gets the agent loop's
+  "Tool <name> is not available." result. `omit` remains the safe opt-out.
 - 2026-12-09: `compact` tool catalog is the default.
 - 2026-12-09: cascade/trajectory are derived deterministically under this
   profile.
@@ -90,7 +93,6 @@ oauth:
     antigravity:
       client-profile: cli        # patch 9; required by content-profile
       content-profile: agy       # opt-in in CPA; Avibe writes it by default
-      agy-builtin-tools: omit    # omit (default) | client
       agy-mcp-server-name: tools # default tools
       agy-tool-catalog: compact  # compact (default) | off | full
       agy-user-information: off  # reserved; no values are rendered when off
@@ -101,8 +103,6 @@ Validation:
 - `content-profile: agy` requires `client-profile: cli`; mismatched config
   fails validation.
 - `content-profile: agy` applies only to Gemini-family Antigravity models.
-- Changing `agy-builtin-tools` changes the request shape; it requires a new
-  conversation. Document this.
 
 Layering: CPA is the generic engine and keeps `content-profile` opt-in
 (default `off`) and `client-profile` default `hub`, so an upstream user is never

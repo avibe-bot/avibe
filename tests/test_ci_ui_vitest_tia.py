@@ -595,6 +595,9 @@ def test_real_repo_ui_tree_guards_have_no_drift_and_real_graph_builds_cleanly() 
         "scripts/modelCatalogDiscovery.test.mjs",
         "scripts/typecheck-e2e.test.mjs",
         "src/components/settings/models/contractLocaleKeys.test.ts",
+        # Walks ui/e2e/ only (Playwright suite bases). A changed ui/e2e/ path is a
+        # non-src UI path, which already routes the whole Vitest suite.
+        "src/lib/e2eVoiceWorkletBase.test.ts",
     }
     unregistered: list[str] = []
     for rel in sorted(discovered):

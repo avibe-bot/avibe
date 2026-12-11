@@ -48,12 +48,14 @@ export interface ActiveFindMatch {
 export interface FindTextSegment {
   text: string;
   kind: 'plain' | 'match' | 'active';
+  occ?: number;
 }
 
 export interface FindHighlightRange {
   start: number;
   end: number;
   active: boolean;
+  occ?: number;
 }
 
 const SECRET_LINK_SCHEME = 'avibe-secret';
@@ -107,6 +109,22 @@ function findCaseInsensitiveRanges(
   if (!haystack || !query.trim()) return [];
   const lowerQuery = query.toLowerCase();
   const lowered = haystack.toLowerCase();
+  let idx = lowered.indexOf(lowerQuery);
+  if (idx === -1) return [];
+
+  const ranges: Array<{ start: number; end: number }> = [];
+  if (lowered.length === haystack.length) {
+    // No UTF-16 length-changing case fold occurred (`toLowerCase()` never
+    // shrinks UTF-16 length), so indices in `lowered` map 1:1 to `haystack`.
+    const step = lowerQuery.length;
+    while (idx !== -1) {
+      const end = idx + step;
+      ranges.push({ start: idx, end });
+      idx = lowered.indexOf(lowerQuery, end);
+    }
+    return ranges;
+  }
+
   const origStart: number[] = [];
   const origEnd: number[] = [];
 
@@ -121,22 +139,28 @@ function findCaseInsensitiveRanges(
     i += charLen;
   }
 
-  const ranges: Array<{ start: number; end: number }> = [];
-  let from = 0;
-  let idx = lowered.indexOf(lowerQuery, from);
   while (idx !== -1) {
     const endIdx = idx + lowerQuery.length - 1;
     const start = origStart[idx] ?? Math.min(idx, haystack.length);
     const end = origEnd[endIdx] ?? Math.min(endIdx + 1, haystack.length);
     ranges.push({ start, end });
-    from = idx + lowerQuery.length;
-    idx = lowered.indexOf(lowerQuery, from);
+    idx = lowered.indexOf(lowerQuery, idx + lowerQuery.length);
   }
   return ranges;
 }
 
-function countSubstringMatches(haystack: string, query: string): number {
-  return findCaseInsensitiveRanges(haystack, query).length;
+function countSubstringMatches(haystack: string, lowerQuery: string): number {
+  if (!haystack || !lowerQuery) return 0;
+  const lowered = haystack.toLowerCase();
+  let idx = lowered.indexOf(lowerQuery);
+  if (idx === -1) return 0;
+  let count = 0;
+  const step = lowerQuery.length;
+  while (idx !== -1) {
+    count += 1;
+    idx = lowered.indexOf(lowerQuery, idx + step);
+  }
+  return count;
 }
 
 /** Split plain text (such as a notify pill body) into highlighted segments. */
@@ -178,7 +202,11 @@ export function splitTextByFindRanges(
     const end = Math.max(start, Math.min(text.length, range.end));
     if (start > pos) segments.push({ text: text.slice(pos, start), kind: 'plain' });
     if (end > start) {
-      segments.push({ text: text.slice(start, end), kind: range.active ? 'active' : 'match' });
+      segments.push({
+        text: text.slice(start, end),
+        kind: range.active ? 'active' : 'match',
+        ...(range.occ !== undefined ? { occ: range.occ } : {}),
+      });
     }
     pos = end;
   }
@@ -197,7 +225,8 @@ export function parseFindRangesAttr(raw: unknown): FindHighlightRange[] {
         typeof item === 'object' &&
         typeof (item as FindHighlightRange).start === 'number' &&
         typeof (item as FindHighlightRange).end === 'number' &&
-        typeof (item as FindHighlightRange).active === 'boolean',
+        typeof (item as FindHighlightRange).active === 'boolean' &&
+        ((item as FindHighlightRange).occ === undefined || typeof (item as FindHighlightRange).occ === 'number'),
     );
   } catch {
     return [];
@@ -357,9 +386,10 @@ export function rehypeFindHighlights(
       if (rawRanges.length === 0) return;
 
       const ranges: FindHighlightRange[] = rawRanges.map((r) => {
-        const active = activeOccurrence !== null && occurrenceCount === activeOccurrence;
+        const occ = occurrenceCount;
+        const active = activeOccurrence !== null && occ === activeOccurrence;
         occurrenceCount += 1;
-        return { start: r.start, end: r.end, active };
+        return { start: r.start, end: r.end, active, occ };
       });
 
       for (const slot of slots) {
@@ -373,6 +403,7 @@ export function rehypeFindHighlights(
               start: Math.max(0, r.start - slot.start),
               end: Math.min(slot.text.length, r.end - slot.start),
               active: r.active,
+              occ: r.occ,
             }))
             .filter((r) => r.end > r.start);
           if (localRanges.length > 0) {
@@ -400,6 +431,7 @@ export function rehypeFindHighlights(
               tagName: 'mark',
               properties: {
                 'data-chat-find-mark': range.active ? 'active' : 'match',
+                ...(range.occ !== undefined ? { 'data-chat-find-occ': String(range.occ) } : {}),
                 className: [range.active ? CHAT_FIND_ACTIVE_MARK_CLASS : CHAT_FIND_PASSIVE_MARK_CLASS],
               },
               children: [{ type: 'text', value: raw.slice(localStart, localEnd) }],
@@ -520,12 +552,13 @@ export function buildLocalFindMatches(
   showHarnessMessages: boolean,
 ): FindMessageMatch[] {
   if (!query.trim()) return [];
+  const lowerQuery = query.toLowerCase();
   const matches: FindMessageMatch[] = [];
   for (const message of messages) {
     const blocks = visibleTranscriptBlocks(message, showHarnessMessages);
     let count = 0;
     for (const block of blocks) {
-      count += countSubstringMatches(block, query);
+      count += countSubstringMatches(block, lowerQuery);
     }
     if (count > 0) matches.push({ message_id: message.id, count });
   }

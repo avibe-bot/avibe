@@ -403,6 +403,20 @@ const candidateModelsDev = (row: Record<string, unknown>): ModelCandidateModelsD
  * server omits `origin`. It is not a guess about the model: the group a
  * candidate arrives in IS its creation path, so the two can never disagree.
  */
+/** Verified effort levels and read-only display metadata for an explicitly declared model family row. */
+const familyEfforts = (raw: unknown): { family_efforts: string[] } | Record<string, never> => {
+  if (!Array.isArray(raw)) return {};
+  const efforts = [...new Set(raw.filter((effort): effort is string => typeof effort === 'string' && effort.length > 0))];
+  return efforts.length > 0 ? { family_efforts: efforts } : {};
+};
+
+const familyMetadata = (row: Record<string, unknown>): Pick<ModelCandidate, 'family_id' | 'family_efforts' | 'family_default' | 'selectable'> => ({
+  ...(typeof row.family_id === 'string' && row.family_id ? { family_id: row.family_id } : {}),
+  ...familyEfforts(row.family_efforts),
+  ...(row.family_default === true ? { family_default: true } : {}),
+  ...(row.selectable === 'no' ? { selectable: 'no' as const } : {}),
+});
+
 const modelCandidates = (raw: unknown, fallbackOrigin: CandidateOrigin): ModelCandidate[] =>
   Array.isArray(raw)
     ? raw.flatMap((entry) => {
@@ -415,6 +429,7 @@ const modelCandidates = (raw: unknown, fallbackOrigin: CandidateOrigin): ModelCa
           reasoning_efforts: Array.isArray(row.reasoning_efforts)
             ? row.reasoning_efforts.filter((effort): effort is string => typeof effort === 'string')
             : [],
+          ...familyMetadata(row),
           suppliers: candidateSuppliers(row.suppliers),
           origin: CANDIDATE_ORIGINS.includes(row.origin as CandidateOrigin)
             ? row.origin as CandidateOrigin

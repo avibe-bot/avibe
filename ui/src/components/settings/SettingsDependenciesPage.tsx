@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Trans, useTranslation } from 'react-i18next';
 import {
   ArrowUpRight,
+  Cpu,
   AlertTriangle,
   Download,
   Hexagon,
@@ -38,6 +39,8 @@ import {
 import { errorMessage } from '@/lib/errorMessage';
 import { useDependencyChecks } from './useDependencyChecks';
 import { AvaultAuthorizationNotice } from '../ui/avault-authorization-notice';
+import { ConfirmDialog } from '../ui/confirm-dialog';
+import { voiceboxApi, type VoiceboxStatus } from './experimental/voiceboxApi';
 
 // ui/design: settings/dependencies/default. One card per
 // required local runtime (icon tile + name/REQUIRED + detail + status pill +
@@ -61,6 +64,94 @@ const DEP_META: Record<string, DepMeta> = {
   tmux: { icon: SquareTerminal, tileCls: 'bg-surface-3', iconCls: 'text-foreground' },
   node: { icon: Hexagon, tileCls: 'bg-violet-soft', iconCls: 'text-violet-ink' },
 };
+
+/** Voice hardware's plugin, listed once it is installed (it is installed on the voice hardware page):
+ *  its version, a reinstall and an uninstall. Uninstalling stops the connection point first and keeps
+ *  pairings. Hidden from anyone the voice hardware API refuses (it is Owner-only). */
+function VoiceHardwareDependencyRow() {
+  const { t } = useTranslation();
+  const { showToast } = useToast();
+  const [status, setStatus] = useState<VoiceboxStatus | null>(null);
+  const [working, setWorking] = useState<'reinstall' | 'uninstall' | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    voiceboxApi.get().then((next) => { if (live.current) setStatus(next); }, () => undefined);
+    return () => { live.current = false; };
+  }, []);
+  if (!status || status.plugin.state !== 'installed') return null;
+  const name = t('settings.dependencies.items.voice-hardware.label');
+
+  const reinstall = async () => {
+    setWorking('reinstall');
+    try {
+      let job = await voiceboxApi.installPlugin(status.model);
+      while (live.current && job.status === 'running') {
+        await new Promise((resolve) => window.setTimeout(resolve, 400));
+        job = await voiceboxApi.pluginJob(job.job_id);
+      }
+      showToast(job.status === 'succeeded' ? t('settings.dependencies.installed', { name }) : t('settings.dependencies.installFailed'),
+        job.status === 'succeeded' ? 'success' : 'error');
+      if (live.current) setStatus(await voiceboxApi.get(status.model));
+    } catch {
+      showToast(t('settings.dependencies.installFailed'), 'error');
+    } finally {
+      if (live.current) setWorking(null);
+    }
+  };
+
+  const uninstall = async () => {
+    setConfirming(false);
+    setWorking('uninstall');
+    try {
+      const next = await voiceboxApi.uninstallPlugin(status.model);
+      if (live.current) setStatus(next);
+    } catch {
+      showToast(t('settings.dependencies.items.voice-hardware.uninstallFailed'), 'error');
+    } finally {
+      if (live.current) setWorking(null);
+    }
+  };
+
+  return (
+    <>
+      <SettingsResourceRow
+        icon={Cpu}
+        tileClassName="bg-mint-soft"
+        iconClassName="text-mint-ink"
+        title={name}
+        detail={t('settings.dependencies.items.voice-hardware.detail')}
+        actions={
+          <>
+            <Badge variant="success" className="font-mono">
+              {status.plugin.version
+                ? t('settings.dependencies.items.voice-hardware.readyVersion', { version: status.plugin.version })
+                : t('settings.dependencies.statusReady')}
+            </Badge>
+            <Button variant="secondary" size="xs" disabled={working !== null} onClick={() => { void reinstall(); }}>
+              {working === 'reinstall' ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
+              {t(working === 'reinstall' ? 'settings.dependencies.installing' : 'settings.dependencies.reinstall')}
+            </Button>
+            <Button variant="destructive-soft" size="xs" disabled={working !== null} onClick={() => setConfirming(true)} data-voicebox="uninstall">
+              {t('settings.dependencies.items.voice-hardware.uninstall')}
+            </Button>
+          </>
+        }
+      />
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        title={t('settings.dependencies.items.voice-hardware.uninstallTitle')}
+        description={t('settings.dependencies.items.voice-hardware.uninstallBody')}
+        confirmLabel={t('settings.dependencies.items.voice-hardware.uninstall')}
+        cancelLabel={t('settings.dependencies.items.voice-hardware.keep')}
+        destructive
+        onConfirm={uninstall}
+      />
+    </>
+  );
+}
 
 export const SettingsDependenciesPage: React.FC = () => {
   const { t } = useTranslation();
@@ -410,6 +501,8 @@ export const SettingsDependenciesPage: React.FC = () => {
               />
             );
           })}
+
+          <VoiceHardwareDependencyRow />
 
           <SettingsResourceRow
             icon={Terminal}

@@ -212,16 +212,43 @@ remain mandatory.
   predecessor proof on the cut SHA decides this via the `OPENER_NEEDS_NOTHING`
   vs `OPENER_REQUIRES_REFUSAL` classification in
   `scripts/sqlite_predecessor_contract.py`.
-- **Pre-tag release-job rehearsal:** Whenever `.github/workflows/release_ai.yml`
-  or any release script or release-lane test (`scripts/sqlite_predecessor_contract.py`,
-  `scripts/sqlite_proof_capacity.py`, or the lane tests under `tests/` that the
-  release job runs) changed since the last published tag, the pre-tag rehearsal
-  on the cut SHA must run the release build job itself in no-publish mode (same
-  steps and same cleanup, no upload, no tag) before the tag is pushed, because
-  the workflow and its tests come from the tagged commit and a tag cannot be
-  moved. The dry-run input for this mode is introduced by the release-workflow
-  fix PR; until it exists, check this rule by hand by running the same lanes in
-  a scratch run and confirming the cleanup step.
+- **Pre-tag release-job rehearsal:** Whenever a release-lane file
+  (`.github/workflows/release_ai.yml`, a release script such as
+  `scripts/sqlite_predecessor_contract.py` or `scripts/sqlite_proof_capacity.py`,
+  or a lane test under `tests/` that the release job runs) changed since the
+  last published tag, no tag is pushed unless a green dry run on that exact
+  commit exists, because the workflow and its tests come from the tagged commit
+  and a tag cannot be moved. Dispatch the dry run with:
+
+  ```bash
+  gh workflow run release_ai.yml \
+    --ref <ref-at-candidate-commit> \
+    -f tag=<gh-vX.Y.ZrcN> \
+    -f dry_run_sha=<40-hex-sha>
+  ```
+
+  The dry run refuses:
+  - a `dry_run_sha` that is not a full 40-character SHA or is not the dispatch
+    ref's own commit (dispatch from `master` while the candidate is its tip,
+    otherwise from a temporary branch created at the candidate);
+  - a `tag` that is not a `gh-v` candidate tag;
+  - a tag name that already exists as a git ref or a published release;
+  - a commit that is not on `master`, or lacks the full master backstop proof,
+    or lacks the iOS release-candidate proof for that commit (an `ios-gate` run
+    named `ios-gate rc <sha>` with a passing `ios-gate-verdict` job); no
+    unverified-job override is accepted.
+
+  The dry run can only start after `ios-gate` for that commit is green, so run
+  it after the iOS gate, not beside it. A green dry run means the build and
+  verification jobs (`release-backstop`, Show Runtime resolution/build, and
+  `build-assets`) pass, the `release` job shows as skipped, the run summary's
+  first line is `DRY RUN: nothing published.`, and the
+  `Reconcile the release mirror` job in `release-mirror.yml` that follows the
+  run is skipped.
+
+  Limits: a draft release of that name is not visible to the check; a stable
+  `v*` tag has no dry run here (it is cut from a commit a candidate already
+  built).
 
 ## Tags and notifications
 

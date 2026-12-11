@@ -19,6 +19,7 @@ import aiohttp
 import pytest
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="The device plugin is a POSIX process")
+from tests.fixtures.voice_codec import voice_codec  # noqa: F401 - fixture
 from tests.fixtures.device_test_helpers import (  # noqa: E402
     ASYNC_WAIT_TIMEOUT_SECONDS,
     CHILD_READY_TIMEOUT_SECONDS,
@@ -295,12 +296,11 @@ async def test_old_listener_epoch_refuses_both_discovery_paths_and_new_sockets(t
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop_command", ["stop", "disable"])
 @pytest.mark.parametrize("unresponsive", [False, True])
-async def test_stop_enable_cannot_revive_paused_server_socket_or_provision_window(tmp_path, stop_command, short_device_dir, monkeypatch, unresponsive):
+async def test_stop_enable_cannot_revive_paused_server_socket_or_provision_window(tmp_path, stop_command, short_device_dir, monkeypatch, unresponsive, voice_codec):
     tmp_path = short_device_dir
     from avibe_device import lifecycle
 
     monkeypatch.setattr(lifecycle, "CONTROL_TIMEOUT", 0.2 if unresponsive else 3)
-    pytest.importorskip("opuslib_next")
     from avibe_device.cli import main
     from avibe_device.pairing import Pairing
     from avibe_device.server import AUDIO

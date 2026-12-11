@@ -114,8 +114,8 @@
             "description": "Optional actual upstream HTTP status, independent of the native-compatible recovery-exhausted gateway response. Absent for unobserved/native transport failures and historical records."
           },
           "upstream_error_code": {
-            "enum": ["misalignment_policy_violation"],
-            "description": "Optional structured policy code observed on this exact attempt; independent of the fallback reason."
+            "enum": ["misalignment_policy_violation", "model_not_found", "unknown_model"],
+            "description": "Optional structured policy or model-refusal code observed on this exact attempt; independent of the fallback reason."
           },
           "upstream_error_type": { "$ref": "#/properties/terminal_error/properties/upstream_error_type" },
           "upstream_detail": {
@@ -137,6 +137,7 @@
               "rate_limited",
               "server_error",
               "request_refused",
+              "model_unavailable",
               "network",
               "credential_expired",
               "credential_revoked",
@@ -263,6 +264,7 @@
             "validation_error",
             "context_length_exceeded",
             "model_not_found",
+            "unknown_model",
             "not_found_error",
             "rate_limit_error",
             "rate_limit_exceeded",

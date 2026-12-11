@@ -29,6 +29,7 @@ from vibe.i18n import t as i18n_t
 
 from .adapter import RawCallOutcome, sanitize_response_correlation_ids
 from .classification import (
+    MODEL_UNAVAILABLE_CODES,
     UPSTREAM_MACHINE_ERROR_CODES,
     UPSTREAM_POLICY_CODES,
     ResolutionDecision,
@@ -281,6 +282,13 @@ TURN_OUTCOME_RENDERING_AUTHORITY: dict[str, TurnOutcomeRenderingRule] = {
         connection_failure_key="modelHub.launch.last_connection_failure",
         passthrough_model_key="modelHub.launch.passthrough_model_unlisted",
     ),
+    "turn.model_unavailable": TurnOutcomeRenderingRule(
+        outcome="exhausted", discriminator="model_unavailable",
+        copy_keys=(
+            ("attributed", "modelHub.launch.model_unavailable"),
+            ("default", "modelHub.launch.model_unavailable_no_source"),
+        ),
+    ),
     "turn.refused": TurnOutcomeRenderingRule(
         outcome="exhausted", discriminator="request_refused",
         copy_keys=(("default", "modelHub.launch.request_refused"),),
@@ -370,6 +378,7 @@ class TurnOutcomeProjectionInput:
     # Display-only inventory context; never a verdict about why upstream failed.
     passthrough_model: str | None = None
     refused_sources: tuple[str, ...] = ()
+    unavailable_model: str | None = None
 
 
 def turn_outcome_failing_source_id(projection: TurnOutcomeProjectionInput) -> str | None:
@@ -417,6 +426,8 @@ def _turn_outcome_variant(
         and "transition_unpersisted" in copy_keys
     ):
         return "transition_unpersisted"
+    if "attributed" in copy_keys and projection.last_upstream_failure and projection.last_upstream_failure.source:
+        return "attributed"
     if projection.next_current_changed and "next_current" in copy_keys:
         return "next_current"
     if projection.stream_started and "stream_started" in copy_keys:
@@ -448,6 +459,7 @@ def produce_turn_outcome(
     source_transition_persisted: bool | None = None,
     upstream_detail: str | None = None,
     refused_sources: tuple[str, ...] = (),
+    unavailable_model: str | None = None,
     last_upstream_failure: TurnUpstreamFailure | None = None,
 ) -> TurnOutcomeProjectionInput:
     """Produce complete terminal facts from one authoritative matrix row."""
@@ -456,6 +468,8 @@ def produce_turn_outcome(
     if rule is None:
         raise TurnOutcomeProductionError("Unknown turn-outcome matrix decision")
     variants = {variant for variant, _key in rule.copy_keys}
+    if decision == "turn.model_unavailable" and not unavailable_model:
+        raise TurnOutcomeProductionError("Model refusal requires the attempted model")
     if decision == "turn.streamed_fallback" and source_transition_persisted is None:
         raise TurnOutcomeProductionError(
             "Streamed fallback is missing its Source-transition persistence fact"
@@ -521,8 +535,9 @@ def produce_turn_outcome(
             else None
         ),
         refused_sources=refused_sources,
+        unavailable_model=unavailable_model,
         last_upstream_failure=(
-            last_upstream_failure if rule.upstream_failure_key is not None or refused_sources else None
+            last_upstream_failure if rule.upstream_failure_key is not None or refused_sources or unavailable_model else None
         ),
         # Names the hop that failed last, so a mapped target or a later fallback
         # hop is attributed exactly; a connection failure is no upstream answer.
@@ -708,6 +723,12 @@ def project_turn_outcome_copy(
     key = copy_keys[variant]
     if key is None:
         return None
+    if projection.unavailable_model:
+        params = {"model": projection.unavailable_model}
+        if variant == "attributed":
+            assert projection.last_upstream_failure is not None
+            params["source"] = projection.last_upstream_failure.source
+        return TurnOutcomeCopy(key, params)
     facts = projection.supply_facts
     return TurnOutcomeCopy(
         key=key,
@@ -2735,6 +2756,10 @@ class TurnCorrelationRegistry:
                 decision.reason or decision.error_code, outcome.stream_started, outcome.upstream_detail,
             )
             if decision.action == "fallback" and decision.reason is not None:
+                if decision.reason == "model_unavailable" and "upstream_error_code" not in detail:
+                    observed = next((code for code in machine_error_codes(outcome) if code in MODEL_UNAVAILABLE_CODES), None)
+                    if observed:
+                        detail["upstream_error_code"] = observed
                 trace.failed_attempts.append(
                     {
                         **identity.payload(), "reason": decision.reason,

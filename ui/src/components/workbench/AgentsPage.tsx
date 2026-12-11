@@ -51,7 +51,7 @@ import { onPageReactivated } from '../../lib/pageActivity';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
-import { loadBackendModelsWithRefresh, modelOptionLabel, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
+import { backendModelComboboxOptions, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
 import { compatibleEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 // Backend order / labels / accent classes live in lib/backendAccent, shared
 // with the Skills surface (BACKEND_TEXT is this page's old BACKEND_ICON_CLASS).
@@ -1872,13 +1872,13 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // backend doesn't know about yet (e.g. a freshly-released preview). Read
   // again when Settings uncovers the page: the Model Hub there edits the list,
   // so the rows read before the visit go when Settings covers it.
-  const applyModelCatalog = useCallback((backend: string, { models, modelLabels, reasoningOptions: opts, effortMenus }: BackendModels) => {
+  const applyModelCatalog = useCallback((backend: string, catalog: BackendModels) => {
     setModelCatalogs((current) => ({
       ...current,
       [backend]: {
-        modelOptions: models.map((m) => ({ value: m, label: modelOptionLabel(m, modelLabels) })),
-        reasoningOptions: opts ?? {},
-        effortMenus,
+        modelOptions: backendModelComboboxOptions(catalog),
+        reasoningOptions: catalog.reasoningOptions ?? {},
+        effortMenus: catalog.effortMenus,
       },
     }));
   }, []);
@@ -1922,6 +1922,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // during pointer entry/focus swallows the click. A choice made during the
   // read waits for its answer and is validated before it can write an effort.
   const effortRefreshRef = useRef<(() => void) | null>(null);
+  const modelRefreshRef = useRef<(() => void) | null>(null);
   const effortPointerInsideRef = useRef(false);
   const effortFieldRef = useCallback((node: HTMLDivElement | null) => {
     // A model with no efforts removes the field without a pointerleave event.
@@ -1957,11 +1958,23 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       settle,
     );
   }, [agent.backend, api, surfaceActive, takeModelCatalog]);
+  const refreshModelCatalog = useCallback(() => {
+    if (!surfaceActive || !hubKnownRef.current || effortRefreshOutRef.current) return;
+    modelRefreshRef.current?.();
+    const backend = agent.backend;
+    modelRefreshRef.current = loadBackendModelsWithRefresh(
+      api,
+      backend,
+      (result) => takeModelCatalog(backend, result),
+    );
+  }, [agent.backend, api, surfaceActive, takeModelCatalog]);
   // A refresh still out when the page is covered or its backend changes answers
   // for a catalog this page no longer shows, so it is dropped.
   useEffect(() => () => {
     effortRefreshRef.current?.();
     effortRefreshRef.current = null;
+    modelRefreshRef.current?.();
+    modelRefreshRef.current = null;
     effortRefreshOutRef.current = false;
     effortPointerInsideRef.current = false;
     pendingEffortChoiceRef.current = null;
@@ -2148,11 +2161,11 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       submitFields(patch, 'reasoning_effort' in patch ? ['model', 'effort'] : ['model']),
     );
   };
-  // Added in place, the new model is the one chosen.
+  // Added in place, the new model is the one chosen when routeable.
   // The list the add left decides the new model's efforts, and is the catalog now.
   const addModel = useAddModelDialog(agent.backend, canEdit, (modelId, catalog) => {
     if (catalog) applyModelCatalog(agent.backend, catalog);
-    chooseModel(modelId, catalog?.reasoningOptions ?? reasoningOptions);
+    if (modelId) chooseModel(modelId, catalog?.reasoningOptions ?? reasoningOptions);
   });
   return (
     <div className="flex flex-col gap-4">
@@ -2304,6 +2317,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
             options={modelOptions}
             value={model}
             onValueChange={chooseModel}
+            onOpenChange={(next) => { if (next) refreshModelCatalog(); }}
             placeholder={t('agents.detail.modelPlaceholder')}
             emptyText={t('agents.detail.modelEmpty')}
             allowCustomValue

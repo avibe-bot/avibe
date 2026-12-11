@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import math
+import platform
 import random
 import re
 import secrets
@@ -1439,12 +1440,32 @@ _SUBSCRIPTION_QUOTA_URLS: dict[str, tuple[str, ...]] = {
 }
 
 # The client identity the pinned engine itself sends to each upstream (CLIProxyAPI
-# v8.0.63). Antigravity: `misc.AntigravityUserAgent()` at its fallback release
-# (`internal/misc/antigravity_version.go`). Grok: `applyXAIChatHeaders` for the
-# CLI chat proxy, at `helps.DefaultXAIFallbackClientVersion`
+# v8.0.63). Antigravity inference runs the AGY CLI profile, so its quota read must
+# carry the same CLI identity rather than the Hub app's. Grok:
+# `applyXAIChatHeaders` for the CLI chat proxy, at
+# `helps.DefaultXAIFallbackClientVersion`
 # (`internal/runtime/executor/xai_executor_request.go`). `/api-call` sends the
 # headers it is given, so the read must name that identity itself.
-_ANTIGRAVITY_USER_AGENT = "antigravity/hub/2.34.0 (aidev_client; os_type=darwin; arch=arm64; cl=1026637980)"
+_ANTIGRAVITY_CLI_VERSION = "1.5.28"
+_ANTIGRAVITY_CLI_CHANGELIST = "1040625269"
+
+
+def _antigravity_cli_user_agent() -> str:
+    """The AGY CLI UA for the host, matching the engine's client profile."""
+    os_type = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}.get(
+        platform.system(), "darwin"
+    )
+    arch = {
+        "aarch64": "arm64",
+        "arm64": "arm64",
+        "x86_64": "amd64",
+        "amd64": "amd64",
+    }.get(platform.machine().lower(), "arm64")
+    return (
+        f"antigravity/cli/{_ANTIGRAVITY_CLI_VERSION} "
+        f"(aidev_client; os_type={os_type}; arch={arch}; "
+        f"cl={_ANTIGRAVITY_CLI_CHANGELIST}; auth_method=consumer)"
+    )
 _GROK_CLI_VERSION = "1.0.46"
 _GROK_CLIENT_HEADERS = {
     "X-XAI-Token-Auth": "xai-grok-cli",
@@ -1496,7 +1517,7 @@ def _fetch_subscription_quota(
             header={
                 "Content-Type": "application/json",
                 "Authorization": "Bearer $TOKEN$",
-                "User-Agent": _ANTIGRAVITY_USER_AGENT,
+                "User-Agent": _antigravity_cli_user_agent(),
             },
             data=json.dumps({"project": auth.project_id}, separators=(",", ":")),
         )
@@ -2448,6 +2469,19 @@ class CLIProxyEngineAdapter:
             )
         return projected
 
+    async def registered_source_models(self) -> dict[str, frozenset[str]] | None:
+        # Snapshot before sending the worker and fence the event-loop handoff:
+        # a reload can keep the same process and port but replace the binding.
+        bindings = self.supervisor.registry_bindings()
+        if bindings is None:
+            return None
+        timeout = _ENGINE_MODEL_LISTING_TIMEOUT_SECONDS
+        try:
+            listing = await asyncio.wait_for(asyncio.to_thread(bindings.read, timeout), timeout)
+        except (EngineClientError, OSError, asyncio.TimeoutError):
+            return None
+        return listing if self.supervisor.registry_bindings() is bindings else None
+
     @engine_operation
     async def gateway_token(self) -> str:
         connection = await self._engine_call(self.supervisor.ensure_running)
@@ -3334,18 +3368,19 @@ class CLIProxyEngineAdapter:
             # Owned and bounded: a cancelled listing (Hub shutdown) returns only
             # once its worker has stopped using the engine, within the
             # controller's runtime-work shutdown grace.
-            payload = await run_owned_in_thread(
-                client.management_request,
-                "GET",
-                "/auth-files/models",
-                query={"name": str(metadata["auth_name"])},
-                timeout=_ENGINE_MODEL_LISTING_TIMEOUT_SECONDS,
-            )
-            prefix = metadata.get("prefix")
-            return _discovered_models(
-                payload,
-                str(prefix) if isinstance(prefix, str) and prefix else None,
-            )
+            name, prefix = str(metadata['auth_name']), metadata.get('prefix')
+            prefix = prefix if isinstance(prefix, str) and prefix else None
+            if normalized_vendor == 'gemini':
+                try:
+                    payload = await run_owned_in_thread(client.credential_models_v8, name, timeout=_ENGINE_MODEL_LISTING_TIMEOUT_SECONDS)
+                except EngineClientError as exc:
+                    if exc.status_code != 404 or exc.error_code != 'unsupported_route':
+                        raise
+                else:
+                    return _discovered_models(payload, prefix, declared_families=True)
+            payload = await run_owned_in_thread(client.management_request, 'GET', '/auth-files/models',
+                                                query={'name': name}, timeout=_ENGINE_MODEL_LISTING_TIMEOUT_SECONDS)
+            return _discovered_models(payload, prefix)
         normalized_base_url = await run_owned_in_thread(
             self.state_store.validate_api_key_target,
             credential_ref,
@@ -3628,7 +3663,7 @@ class CLIProxyEngineAdapter:
                 authenticated=True,
                 protocol=proved_protocol,
                 discovery=discovery,
-                models=tuple(models),
+                models=models,
             )
 
         considered_protocols = frozenset(protocol_order)
@@ -3669,7 +3704,7 @@ class CLIProxyEngineAdapter:
                 authenticated=True,
                 protocol=proved_protocol,
                 discovery=discovery,
-                models=tuple(models),
+                models=models,
             )
 
         answered_protocol = _answered_format(protocol_order, answering_protocols, frozenset(ruled_out_protocols))
@@ -4648,8 +4683,11 @@ def _auth_inventory(client: EngineClient) -> dict[str, _AuthRecord]:
 def _discovered_models(
     payload: Mapping[str, Any],
     prefix: str | None = None,
+    *, declared_families: bool = False,
 ) -> tuple[DiscoveredModel, ...]:
     models = payload.get("models")
+    if declared_families and not isinstance(models, list):
+        raise ModelDiscoveryError('invalid credential listing')
     if not isinstance(models, list):
         return ()
     coalesced: dict[str, tuple[str, ...] | None] = {}
@@ -4695,9 +4733,11 @@ def _discovered_models(
             coalesced[value] = supported_parameters
             continue
         coalesced[value] = tuple(dict.fromkeys(held + supported_parameters))
-    return tuple(
-        DiscoveredModel(id=model_id, supported_parameters=parameters) for model_id, parameters in coalesced.items()
-    )
+    rows = tuple(DiscoveredModel(id=model_id, supported_parameters=parameters) for model_id, parameters in coalesced.items())
+    if declared_families:
+        from .family_listing import decode
+        return decode(payload, prefix, rows)
+    return rows
 
 
 _adapter: CLIProxyEngineAdapter | None = None

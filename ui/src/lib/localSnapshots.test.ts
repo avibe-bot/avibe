@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   LOCAL_SNAPSHOT_MAX_BYTES,
@@ -22,6 +22,7 @@ const read = (key: string, schema = 1) => readLocalSnapshot(key, schema, asText)
 const idle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   setLocalSnapshotPrincipal(null);
   await clearLocalSnapshots();
   window.localStorage.clear();
@@ -74,6 +75,35 @@ describe('local snapshots', () => {
     // Another tab signs out: it bumps the generation every tab shares.
     window.localStorage.setItem('avibe.sign-out-generation.v1', String(Date.now()));
     await writeLocalSnapshot('inbox', 1, 'alice rows after sign-out');
+    expect(await read('inbox')).toBeNull();
+  });
+
+  it('uses a readonly getAllKeys fast path on cold boot without getAll blob deserialization or readwrite locks', async () => {
+    setLocalSnapshotPrincipal('remote:alice');
+    await writeLocalSnapshot('inbox', 1, 'alice rows');
+    setLocalSnapshotPrincipal(null);
+
+    const getAllSpy = vi.spyOn(IDBObjectStore.prototype, 'getAll');
+    const getAllKeysSpy = vi.spyOn(IDBObjectStore.prototype, 'getAllKeys');
+    const txSpy = vi.spyOn(IDBDatabase.prototype, 'transaction');
+
+    // Same principal signing back in: readonly key scan finds zero stale records, no write tx opened.
+    setLocalSnapshotPrincipal('remote:alice');
+    await idle();
+    expect(getAllSpy).not.toHaveBeenCalled();
+    expect(getAllKeysSpy).toHaveBeenCalled();
+    expect(txSpy.mock.calls.filter(([, mode]) => mode === 'readwrite')).toHaveLength(0);
+    expect(await read('inbox')).toBe('alice rows');
+
+    // Different principal signing in: still uses getAllKeys (never getAll) and removes Alice's keys.
+    getAllSpy.mockClear();
+    setLocalSnapshotPrincipal('remote:bob');
+    await idle();
+    expect(getAllSpy).not.toHaveBeenCalled();
+    expect(await read('inbox')).toBeNull();
+
+    setLocalSnapshotPrincipal('remote:alice');
+    await idle();
     expect(await read('inbox')).toBeNull();
   });
 });

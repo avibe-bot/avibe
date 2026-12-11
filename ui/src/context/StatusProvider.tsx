@@ -1,7 +1,33 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../lib/apiFetch';
 import { onPageReactivated } from '../lib/pageActivity';
 import { StatusContext, type RuntimeStatus } from './StatusContext';
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameJsonValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b) || typeof a !== 'object') return false;
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA);
+  const keysB = Object.keys(recB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(recB, key)) return false;
+    if (!sameJsonValue(recA[key], recB[key])) return false;
+  }
+  return true;
+}
+
+const isDocumentVisible = (): boolean =>
+  typeof document === 'undefined' || document.visibilityState === 'visible';
 
 // Polling cadence for GET /status. The probe is cheap server-side (it reads a
 // small state file plus a process-liveness check), so the steady-state interval
@@ -39,13 +65,9 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const res = await fetch('/status');
       if (res.ok) {
         const data = await res.json();
-        // Set a fresh object every poll ON PURPOSE. Relative-time consumers
-        // recompute "started … ago" / "last updated … ago" relative-time labels
-        // from Date.now() during render and have no timer of their own, so they
-        // rely on this per-poll re-render to keep those labels ticking. Do NOT
-        // content-dedup this (reusing the reference for byte-identical polls
-        // freezes those labels until an unrelated status change).
-        setStatus(data);
+        // Keep the existing reference when the payload is deeply identical so
+        // steady-state 30s polls do not trigger whole-shell re-renders.
+        setStatus((prev) => (sameJsonValue(prev, data) ? prev : data));
         setHealth(true);
         return data;
       }
@@ -84,7 +106,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         // next poll.
         const body = await res.json().catch(() => ({}));
         if (body?.status && typeof body.status === 'object' && !Array.isArray(body.status)) {
-          setStatus(body.status);
+          setStatus((prev) => (sameJsonValue(prev, body.status) ? prev : body.status));
           setHealth(true);
         }
         const err = new Error(`Control action ${action} failed with status ${res.status}`) as Error & {
@@ -95,7 +117,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       const body = await res.json().catch(() => null);
       if (body?.status && typeof body.status === 'object' && !Array.isArray(body.status)) {
-        setStatus(body.status);
+        setStatus((prev) => (sameJsonValue(prev, body.status) ? prev : body.status));
         setHealth(true);
       }
       await refreshStatus();
@@ -155,6 +177,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       inFlight = true;
       window.clearTimeout(timer);
+      timer = undefined;
       let data: RuntimeStatus | null = null;
       try {
         data = await refreshStatus();
@@ -167,6 +190,9 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         void tick();
         return;
       }
+      // Pause background polling while the document is hidden; returning to
+      // visibility (or page reactivation) immediately refreshes and re-arms.
+      if (!isDocumentVisible()) return;
       // On fetch failure (e.g. the UI server is itself mid-restart) keep the
       // fast cadence if we were already tracking a restart, so recovery is
       // noticed quickly; otherwise treat it as the steady idle state.
@@ -183,7 +209,28 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
     wakePollRef.current = refreshNow;
 
-    void tick();
+    if (isDocumentVisible()) {
+      void tick();
+    }
+
+    const onVisibilityChange = () => {
+      if (cancelled) return;
+      if (!isDocumentVisible()) {
+        window.clearTimeout(timer);
+        timer = undefined;
+        return;
+      }
+      // Defer by a macrotask so a synchronous onPageReactivated firing on the
+      // same visibilitychange clears this timer and issues one single fetch,
+      // while a visible-without-focus return still refreshes and re-arms.
+      if (!inFlight && timer === undefined) {
+        timer = window.setTimeout(() => {
+          timer = undefined;
+          if (!cancelled && isDocumentVisible()) void tick();
+        }, 0);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     // Wrap so the reactivation callback's arguments are not forwarded as
     // `enterRestartWindow`, which would wrongly open the fast restart window.
@@ -193,17 +240,18 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cancelled = true;
       wakePollRef.current = null;
       window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       stopReactivation();
     };
   }, [refreshStatus]);
 
-  // Intentionally NOT memoized (unlike the other providers in this PR). ``status``
-  // is a fresh object every poll by design (see refreshStatus), so consumers
-  // re-render on the 30s cadence to tick their relative-time labels — a useMemo
-  // here would be a no-op, and reference-stabilizing status to make it meaningful
-  // would freeze those labels. The re-render is load-bearing, not waste.
+  const value = useMemo(
+    () => ({ status, health, refreshStatus, control, controlPending }),
+    [status, health, refreshStatus, control, controlPending],
+  );
+
   return (
-    <StatusContext.Provider value={{ status, health, refreshStatus, control, controlPending }}>
+    <StatusContext.Provider value={value}>
       {children}
     </StatusContext.Provider>
   );

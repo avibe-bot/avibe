@@ -14,7 +14,13 @@ export const selectTestModel = (
   models: readonly SuppliedModel[],
   selected = '',
 ): string => {
-  const ids = models.filter((model) => !model.retired).map((model) => model.id);
+  const active = models.filter((model) => !model.retired);
+  const ids = active.map((model) => model.id);
   if (selected && ids.includes(selected)) return selected;
-  return PREFERRED_TEST_MODEL_IDS.find((id) => ids.includes(id)) ?? ids[0] ?? '';
+  const preferred = PREFERRED_TEST_MODEL_IDS.find((id) => ids.includes(id));
+  if (preferred) return preferred;
+  const selectable = active.filter((model) => model.selectable !== 'no');
+  const familyDefault = selectable.find((model) => model.family_default === true);
+  if (familyDefault) return familyDefault.id;
+  return selectable[0]?.id ?? ids[0] ?? '';
 };

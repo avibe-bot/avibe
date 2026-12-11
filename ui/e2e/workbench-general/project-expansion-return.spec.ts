@@ -3,7 +3,7 @@
 // from a conversation in the same document or in a new one (a reload, or a tab
 // the browser discarded in the background, which reloads the conversation and
 // then loads the list afresh on the way back).
-import { devices, expect, test, type Page } from '@playwright/test';
+import { devices, expect, test, type Page } from '../support/browserTest';
 import { open, serveProduct } from './support';
 
 test.use({ viewport: { width: 390, height: 664 }, isMobile: true, hasTouch: true, userAgent: devices['iPhone 13'].userAgent });

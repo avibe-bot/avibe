@@ -617,7 +617,7 @@ describe('conversation reset divider row', () => {
     };
     expect(isConversationResetNotice(dividerMessage)).toBe(true);
 
-    render(wrap(<MessageRow message={dividerMessage} session={botSession} messageFontSize={14} />));
+    render(wrap(<MessageRow message={dividerMessage} messageFontSize={14} />));
     const separator = screen.getByRole('separator');
     expect(separator).toBeTruthy();
     expect(screen.getByText(label)).toBeTruthy();

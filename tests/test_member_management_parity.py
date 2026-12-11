@@ -122,6 +122,10 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/settings/experimental/voicebox/target"),
     ("DELETE", "/api/settings/experimental/voicebox/pairing"),
     ("POST", "/api/settings/experimental/voicebox/reset"),
+    # Turning voice hardware on or off, and installing its codec on this computer: Owner-only.
+    ("PUT", "/api/settings/experimental/voicebox/enabled"),
+    ("POST", "/api/settings/experimental/voicebox/plugin"),
+    ("GET", "/api/settings/experimental/voicebox/plugin/{job_id}"),
     ("GET", "/api/mcp/{name}/oauth/start"),
     ("POST", "/api/mcp/{name}/oauth/complete"),
     ("POST", "/api/mcp/{name}/oauth/logout"),
@@ -312,11 +316,12 @@ def test_complete_registered_api_management_inventory():
     # + 6 Owner-only Settings › Experimental › Voice hardware methods.
     # + 1 whole-device clear method (Editor; only an unusable device pool).
     # + 1 Viewer pending device schedule requests read (GET /api/devices/requests/pending; handler scopes strictly to caller's own linked devices).
+    # + 3 Owner-only voice hardware on/off and codec install routes (start + job status).
     # + 4 configured assistant settings operations; all require backend-settings write authority.
     # + 1 read-only credential health summary (Member, like Settings diagnostics).
     # + 4 Local database storage slimming diagnostics and control routes (Member, matching GET /api/doctor & POST /api/control).
     # + 1 Standard Vault TOTP code generation route (Member, matching Vault secret use; handler enforces per-secret ACL).
-    assert len(endpoints) == 434
+    assert len(endpoints) == 437
     assert ("POST", "/api/vault/secrets/{name}/totp") in endpoints
     assert http_authorization_policy("POST", "/api/vault/secrets/GITHUB_LOGIN/totp").minimum_role == "member"
     assert ("GET", "/api/storage/slim") in endpoints

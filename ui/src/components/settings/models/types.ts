@@ -113,6 +113,19 @@ export type SuppliedModel = {
   origin: ModelOrigin;
   reasoning_efforts: string[];
   reasoning_efforts_source: ReasoningEffortsSource | null;
+  /** Server-derived, read-only: display-only declared model family ID. Never an
+   *  action value and never written back. */
+  family_id?: string | null;
+  /** Server-derived, read-only: verified reasoning efforts for an explicitly
+   *  declared model family row. Present only on a projected declared family;
+   *  never inferred from spelling and never written back. */
+  family_efforts?: string[];
+  /** Server-derived, read-only: true only when this exact registered member is
+   *  the eligible declared default of its family. */
+  family_default?: boolean;
+  /** Server-derived, read-only: `'no'` for a declared non-selectable member
+   *  hidden from automatic offers; absent otherwise. */
+  selectable?: 'no';
   /** Persistent retirement tombstone; retired entries stay readable but are not callable. */
   retired?: boolean;
   discovered_at?: string | null;
@@ -234,6 +247,11 @@ export type BackendModel = {
   /** Server-derived: false only for a backend-owned selector such as Claude
    *  Code's `Default`, which never names a Route key. */
   routeable: boolean;
+  /** Server-derived, read-only display metadata on catalog reads; stripped before PUT. */
+  family_id?: string | null;
+  family_efforts?: string[];
+  family_default?: boolean;
+  selectable?: 'no';
 };
 
 /**
@@ -319,6 +337,19 @@ export type ModelCandidate = {
   native_protocol?: NativeProtocol;
   display_name: string | null;
   reasoning_efforts: string[];
+  /** Server-derived, read-only: display-only declared model family ID. Never an
+   *  action value and never written back. */
+  family_id?: string | null;
+  /** Server-derived, read-only: verified reasoning efforts for an explicitly
+   *  declared model family candidate. Present only on a projected declared
+   *  family; rendered as separate effort chips without grouping or parsing. */
+  family_efforts?: string[];
+  /** Server-derived, read-only: true only when this exact registered member is
+   *  the eligible declared default of its family. */
+  family_default?: boolean;
+  /** Server-derived, read-only: `'no'` for a declared non-selectable member;
+   *  absent otherwise. */
+  selectable?: 'no';
   /** In the backend's Source order. Empty is meaningful: nothing supplies this
    *  id yet, so adding it starts with an empty route. */
   suppliers: ModelCandidateSupplier[];
@@ -588,6 +619,7 @@ export type ResolutionReason =
   // Non-self-healing causes mirror the source-state detail vocabulary.
   | 'credential_expired'
   | 'request_refused'
+  | 'model_unavailable'
   | 'credential_revoked'
   | 'balance_exhausted'
   | 'account_banned'

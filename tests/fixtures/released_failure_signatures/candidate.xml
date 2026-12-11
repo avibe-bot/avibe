@@ -1,0 +1,657 @@
+<testsuite>
+  <testcase classname="tests.e2e.test_model_hub_engine_contract" name="test_antigravity_grant_routes_at_once_and_narrows_when_the_probe_answers[delayed_success]">
+    <failure message="AssertionError: ('after_grant_load', [{'t': 0.01, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 0.53, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 1.03, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 1.54, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 2.05, 'listed': 15, 'excluded_listed': True, 'entitled_s...&#10;[+1 more line; full report in element text]">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_antigravity_grant_routes_0')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b341351520&gt;
+probe = 'delayed_success'
+
+    @pytest.mark.parametrize("probe", ["delayed_success", "failure"])
+    def test_antigravity_grant_routes_at_once_and_narrows_when_the_probe_answers(tmp_path, monkeypatch, probe) -&gt; None:
+        """A Gemini (Antigravity) grant routes from the moment the engine loads it.
+&#32;&#32;&#32;&#32;
+        Avibe discovers a new grant's models right after the OAuth flow and routes
+        to them right after every engine start. Since v8.0.14 the stock engine
+        lists nothing until its per-account entitlement probe answers; Avibe's
+        engine patch registers the static catalog meanwhile, the probe narrows it,
+        and a failed probe leaves it in place (router-for-me/CLIProxyAPI#6531).
+        """
+        auth_name = "antigravity-window-fixture.json"
+        evidence: dict = {"probe": probe}
+        with _antigravity_upstream(probe) as (upstream, seen), _isolated_engine_adapter(tmp_path, monkeypatch) as adapter:
+            client = EngineClient(adapter.supervisor.ensure_running())
+            adapter.state_store.write_oauth_auth_file(auth_name, _antigravity_grant(upstream, prefix=_ANTIGRAVITY_PREFIX))
+            loaded = time.monotonic()
+            _await(
+                lambda: any(item.get("name") == auth_name
+                            for item in client.management_request("GET", "/auth-files").get("files") or []),
+                what="antigravity grant listed",
+            )
+            evidence["after_grant_load"] = _antigravity_timeline(
+                client, auth_name, loaded, seconds=_ANTIGRAVITY_PROBE_DELAY + 5)
+            adapter.supervisor.stop()
+            restarted = time.monotonic()
+            client = EngineClient(adapter.supervisor.ensure_running())
+            evidence["after_engine_restart"] = _antigravity_timeline(
+                client, auth_name, restarted, seconds=_ANTIGRAVITY_PROBE_DELAY + 5)
+            evidence["probe_calls"] = sum(1 for item in seen if "fetchAvailableModels" in item["path"])
+        _write_evidence(tmp_path, evidence)
+        for phase in ("after_grant_load", "after_engine_restart"):
+            samples = evidence[phase]
+&gt;           assert samples[0]["listed"] &gt; 0 and samples[0]["entitled_status"] == 200, (phase, samples)
+E           AssertionError: ('after_grant_load', [{'t': 0.01, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 0.53, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 1.03, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 1.54, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 2.05, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 2.56, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 3.08, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 3.6, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 4.11, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 4.62, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 5.13, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 5.64, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 6.15, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 6.67, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 7.18, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 7.69, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}])
+E           assert (15 &gt; 0 and 500 == 200)
+
+tests/e2e/test_model_hub_engine_contract.py:586: AssertionError</failure>
+  </testcase>
+  <testcase classname="tests.e2e.test_model_hub_engine_contract" name="test_antigravity_grant_routes_at_once_and_narrows_when_the_probe_answers[failure]">
+    <failure message="AssertionError: ('after_grant_load', [{'t': 0.01, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 0.52, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 1.03, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 1.54, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 2.05, 'listed': 15, 'excluded_listed': True, 'entitled_s...&#10;[+1 more line; full report in element text]">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_antigravity_grant_routes_1')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b341351700&gt;
+probe = 'failure'
+
+    @pytest.mark.parametrize("probe", ["delayed_success", "failure"])
+    def test_antigravity_grant_routes_at_once_and_narrows_when_the_probe_answers(tmp_path, monkeypatch, probe) -&gt; None:
+        """A Gemini (Antigravity) grant routes from the moment the engine loads it.
+&#32;&#32;&#32;&#32;
+        Avibe discovers a new grant's models right after the OAuth flow and routes
+        to them right after every engine start. Since v8.0.14 the stock engine
+        lists nothing until its per-account entitlement probe answers; Avibe's
+        engine patch registers the static catalog meanwhile, the probe narrows it,
+        and a failed probe leaves it in place (router-for-me/CLIProxyAPI#6531).
+        """
+        auth_name = "antigravity-window-fixture.json"
+        evidence: dict = {"probe": probe}
+        with _antigravity_upstream(probe) as (upstream, seen), _isolated_engine_adapter(tmp_path, monkeypatch) as adapter:
+            client = EngineClient(adapter.supervisor.ensure_running())
+            adapter.state_store.write_oauth_auth_file(auth_name, _antigravity_grant(upstream, prefix=_ANTIGRAVITY_PREFIX))
+            loaded = time.monotonic()
+            _await(
+                lambda: any(item.get("name") == auth_name
+                            for item in client.management_request("GET", "/auth-files").get("files") or []),
+                what="antigravity grant listed",
+            )
+            evidence["after_grant_load"] = _antigravity_timeline(
+                client, auth_name, loaded, seconds=_ANTIGRAVITY_PROBE_DELAY + 5)
+            adapter.supervisor.stop()
+            restarted = time.monotonic()
+            client = EngineClient(adapter.supervisor.ensure_running())
+            evidence["after_engine_restart"] = _antigravity_timeline(
+                client, auth_name, restarted, seconds=_ANTIGRAVITY_PROBE_DELAY + 5)
+            evidence["probe_calls"] = sum(1 for item in seen if "fetchAvailableModels" in item["path"])
+        _write_evidence(tmp_path, evidence)
+        for phase in ("after_grant_load", "after_engine_restart"):
+            samples = evidence[phase]
+&gt;           assert samples[0]["listed"] &gt; 0 and samples[0]["entitled_status"] == 200, (phase, samples)
+E           AssertionError: ('after_grant_load', [{'t': 0.01, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 0.52, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 1.03, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 1.54, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 2.05, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 2.56, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 3.06, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 3.57, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 4.08, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 4.59, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 5.1, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 5.61, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 6.11, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 6.62, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 7.13, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}, {'t': 7.64, 'listed': 15, 'excluded_listed': True, 'entitled_status': 500, 'excluded_status': 500}])
+E           assert (15 &gt; 0 and 500 == 200)
+
+tests/e2e/test_model_hub_engine_contract.py:586: AssertionError</failure>
+  </testcase>
+  <testcase classname="tests.e2e.test_model_hub_engine_contract" name="test_antigravity_source_refresh_right_after_engine_start">
+    <failure message="AssertionError: engine never reached: entitlement narrowing applied">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_antigravity_source_refres0')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b33d84a4b0&gt;
+
+    async def test_antigravity_source_refresh_right_after_engine_start(tmp_path, monkeypatch) -&gt; None:
+        """A Gemini subscription Source refreshed right after the engine starts keeps its models."""
+        auth_name = "antigravity-refresh-fixture.json"
+        with _antigravity_upstream("delayed_success") as (upstream, seen), \
+                _isolated_engine_adapter(tmp_path, monkeypatch) as adapter:
+            adapter.state_store.write_oauth_auth_file(auth_name, _antigravity_grant(upstream))
+            source = _source("src_gemini0001", "Gemini subscription", vendor="gemini", protocol="openai_chat",
+                             model_id="gemini-3-flash")
+            source.kind = "subscription"
+            source.billing = "monthly"
+            source.credential_ref = adapter.state_store.bind_oauth_credential("src_gemini0001", "gemini", auth_name)
+            config = _vibey_service(tmp_path, [source]).store.config
+            service = service_for(tmp_path, MemoryModelHubStore(config), adapter)
+            await service.runtime_start()
+            started = time.monotonic()
+            first = await _refresh(service, "src_gemini0001")
+            first["after_seconds"] = round(time.monotonic() - started, 2)
+            client = adapter.supervisor.client_if_running()
+&#32;&#32;&#32;&#32;
+            def narrowed():
+                listing = client.management_request("GET", "/auth-files/models", query={"name": auth_name})
+                ids = {item.get("id") for item in listing.get("models") or []}
+                return ids and _ANTIGRAVITY_NOT_ENTITLED not in ids
+&#32;&#32;&#32;&#32;
+&gt;           await asyncio.to_thread(_await, narrowed, what="entitlement narrowing applied")
+
+tests/e2e/test_model_hub_engine_contract.py:630:&#32;
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _&#32;
+
+func = &lt;function _await at 0x71b33b81be20&gt;
+args = (&lt;function test_antigravity_source_refresh_right_after_engine_start.&lt;locals&gt;.narrowed at 0x71b33cd6efc0&gt;,)
+kwargs = {'what': 'entitlement narrowing applied'}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/asyncio/threads.py:25:&#32;
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _&#32;
+
+self = None
+
+
+
+
+
+
+
+
+
+/opt/hostedtoolcache/Python/3.12.16/x64/lib/python3.12/concurrent/futures/thread.py:59:&#32;
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _&#32;
+
+condition = &lt;function test_antigravity_source_refresh_right_after_engine_start.&lt;locals&gt;.narrowed at 0x71b33cd6efc0&gt;
+what = 'entitlement narrowing applied', seconds = 15.0
+
+    def _await(condition, *, what: str, seconds: float = _READY_SECONDS):
+        """Wait for an engine-side effect Avibe also waits for, never longer than ``seconds``."""
+        deadline = time.monotonic() + seconds
+        while True:
+            value = condition()
+            if value:
+                return value
+            if time.monotonic() &gt;= deadline:
+&gt;               raise AssertionError(f"engine never reached: {what}")
+E               AssertionError: engine never reached: entitlement narrowing applied
+
+tests/e2e/test_model_hub_engine_contract.py:62: AssertionError</failure>
+  </testcase>
+  <testcase classname="tests.e2e.test_model_hub_google_chat" name="test_chat_google_text_finish_reason_and_usage[MAX_TOKENS-length-length-True]">
+    <failure message="KeyError: 'content'">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_chat_google_text_finish_r0')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b33d807d70&gt;
+stream = True, finish = 'MAX_TOKENS', buffered_reason = 'length'
+stream_reason = 'length'
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(("finish", "buffered_reason", "stream_reason"), [
+        ("STOP", "stop", "stop"),
+        ("MAX_TOKENS", "length", "length"),
+        ("SAFETY", "content_filter", "content_filter"),
+    ])
+    async def test_chat_google_text_finish_reason_and_usage(
+        tmp_path, monkeypatch, stream, finish, buffered_reason, stream_reason,
+    ):
+        """Chat normalizes the public finish reason; the native field retains the Google value."""
+        requests = []
+&#32;&#32;&#32;&#32;
+        async def upstream(request):
+            requests.append((request.path, await request.json()))
+            reply = _gemini_reply([{"text": "Fixture answer: 上海"}] if finish != "SAFETY" else [], finish)
+            return web.Response(
+                body=_sse(reply) if stream else json.dumps(reply).encode(),
+                content_type="text/event-stream" if stream else "application/json",
+            )
+&#32;&#32;&#32;&#32;
+        async with _chat_gateway(tmp_path, monkeypatch, upstream) as post:
+            frames = await post([{"role": "user", "content": "Fixture question: 上海"}], stream=stream)
+            assert len(requests) == 1
+            path, body = requests[0]
+            action = "streamGenerateContent" if stream else "generateContent"
+            assert path == f"/v1beta/models/gemini-3-pro-preview:{action}"
+            assert body["contents"] == [{"role": "user", "parts": [{"text": "Fixture question: 上海"}]}]
+            assert body["generationConfig"]["maxOutputTokens"] == 128
+            assert frames[-1]["usage"] == CHAT_USAGE
+            choice = frames[-1]["choices"][0]
+            message = choice["delta" if stream else "message"]
+&gt;           assert message["content"] == ("Fixture answer: 上海" if finish != "SAFETY" else None)
+                   ^^^^^^^^^^^^^^^^^^
+E           KeyError: 'content'
+
+tests/e2e/test_model_hub_google_chat.py:179: KeyError</failure>
+  </testcase>
+  <testcase classname="tests.e2e.test_model_hub_google_chat" name="test_chat_google_text_finish_reason_and_usage[SAFETY-content_filter-content_filter-True]">
+    <failure message="KeyError: 'content'">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_chat_google_text_finish_r1')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b33b806000&gt;
+stream = True, finish = 'SAFETY', buffered_reason = 'content_filter'
+stream_reason = 'content_filter'
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(("finish", "buffered_reason", "stream_reason"), [
+        ("STOP", "stop", "stop"),
+        ("MAX_TOKENS", "length", "length"),
+        ("SAFETY", "content_filter", "content_filter"),
+    ])
+    async def test_chat_google_text_finish_reason_and_usage(
+        tmp_path, monkeypatch, stream, finish, buffered_reason, stream_reason,
+    ):
+        """Chat normalizes the public finish reason; the native field retains the Google value."""
+        requests = []
+&#32;&#32;&#32;&#32;
+        async def upstream(request):
+            requests.append((request.path, await request.json()))
+            reply = _gemini_reply([{"text": "Fixture answer: 上海"}] if finish != "SAFETY" else [], finish)
+            return web.Response(
+                body=_sse(reply) if stream else json.dumps(reply).encode(),
+                content_type="text/event-stream" if stream else "application/json",
+            )
+&#32;&#32;&#32;&#32;
+        async with _chat_gateway(tmp_path, monkeypatch, upstream) as post:
+            frames = await post([{"role": "user", "content": "Fixture question: 上海"}], stream=stream)
+            assert len(requests) == 1
+            path, body = requests[0]
+            action = "streamGenerateContent" if stream else "generateContent"
+            assert path == f"/v1beta/models/gemini-3-pro-preview:{action}"
+            assert body["contents"] == [{"role": "user", "parts": [{"text": "Fixture question: 上海"}]}]
+            assert body["generationConfig"]["maxOutputTokens"] == 128
+            assert frames[-1]["usage"] == CHAT_USAGE
+            choice = frames[-1]["choices"][0]
+            message = choice["delta" if stream else "message"]
+&gt;           assert message["content"] == ("Fixture answer: 上海" if finish != "SAFETY" else None)
+                   ^^^^^^^^^^^^^^^^^^
+E           KeyError: 'content'
+
+tests/e2e/test_model_hub_google_chat.py:179: KeyError</failure>
+  </testcase>
+  <testcase classname="tests.e2e.test_model_hub_google_chat" name="test_chat_google_text_finish_reason_and_usage[STOP-stop-stop-True]">
+    <failure message="KeyError: 'content'">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_chat_google_text_finish_r2')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b33bcb9940&gt;
+stream = True, finish = 'STOP', buffered_reason = 'stop', stream_reason = 'stop'
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(("finish", "buffered_reason", "stream_reason"), [
+        ("STOP", "stop", "stop"),
+        ("MAX_TOKENS", "length", "length"),
+        ("SAFETY", "content_filter", "content_filter"),
+    ])
+    async def test_chat_google_text_finish_reason_and_usage(
+        tmp_path, monkeypatch, stream, finish, buffered_reason, stream_reason,
+    ):
+        """Chat normalizes the public finish reason; the native field retains the Google value."""
+        requests = []
+&#32;&#32;&#32;&#32;
+        async def upstream(request):
+            requests.append((request.path, await request.json()))
+            reply = _gemini_reply([{"text": "Fixture answer: 上海"}] if finish != "SAFETY" else [], finish)
+            return web.Response(
+                body=_sse(reply) if stream else json.dumps(reply).encode(),
+                content_type="text/event-stream" if stream else "application/json",
+            )
+&#32;&#32;&#32;&#32;
+        async with _chat_gateway(tmp_path, monkeypatch, upstream) as post:
+            frames = await post([{"role": "user", "content": "Fixture question: 上海"}], stream=stream)
+            assert len(requests) == 1
+            path, body = requests[0]
+            action = "streamGenerateContent" if stream else "generateContent"
+            assert path == f"/v1beta/models/gemini-3-pro-preview:{action}"
+            assert body["contents"] == [{"role": "user", "parts": [{"text": "Fixture question: 上海"}]}]
+            assert body["generationConfig"]["maxOutputTokens"] == 128
+            assert frames[-1]["usage"] == CHAT_USAGE
+            choice = frames[-1]["choices"][0]
+            message = choice["delta" if stream else "message"]
+&gt;           assert message["content"] == ("Fixture answer: 上海" if finish != "SAFETY" else None)
+                   ^^^^^^^^^^^^^^^^^^
+E           KeyError: 'content'
+
+tests/e2e/test_model_hub_google_chat.py:179: KeyError</failure>
+  </testcase>
+  <testcase classname="tests.e2e.test_model_hub_google_chat" name="test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives[False-False]">
+    <failure message="AssertionError: assert {'name': 'weather', 'args': {'city': '上海'}, 'id': 'weather-1796938367948838946-1'} == {'name': 'weather', 'args': {'city': '上海'}}&#10;  &#10;  Common items:&#10;  {'args': {'city': '上海'}, 'name': 'weather'}&#10;  Left contains 1 more item:&#10;  {'id': 'weather-1796938367948838946-1'}&#10;  &#10;  Full diff: (-: missing in left side, +: extra in left side)&#10;    {&#10;        'name': 'weather',&#10;        'args': {&#10;            'city': '上海',&#10;        },&#10;  +     'id': 'weather-1796938367948838946-1',&#10;    }">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_chat_google_tool_round_tr0')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b33d852b70&gt;
+stream = False, supply_signature = False
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("supply_signature", [False, True])
+    async def test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives(
+        tmp_path, monkeypatch, stream, supply_signature,
+    ):
+        """Replay the actual first response, not a fake that supplies CPA's missing fields.
+&#32;&#32;&#32;&#32;
+        The separate input-carrier control complements MH-VIBEY-005: it proves
+        whether the Hub strips a signature when the frontend differs but the
+        provider/api/model origin is unchanged, without claiming a failover test.
+        """
+        requests = []
+        function_part = {"functionCall": {"name": "weather", "args": TOOL_ARGS}, "thoughtSignature": THOUGHT_SIGNATURE}
+&#32;&#32;&#32;&#32;
+        async def upstream(request):
+            body = await request.json()
+            requests.append(body)
+            reply = _gemini_reply([function_part] if len(requests) == 1 else [{"text": "Weather: 21"}])
+            if stream:
+                content = copy.deepcopy(reply)
+                content.pop("usageMetadata")
+                content["candidates"][0].pop("finishReason")
+                terminal = _gemini_reply([])
+                raw = _sse(content) + _sse(terminal)
+            else:
+                raw = json.dumps(reply).encode()
+            return web.Response(body=raw, content_type="text/event-stream" if stream else "application/json")
+&#32;&#32;&#32;&#32;
+        async with _chat_gateway(tmp_path, monkeypatch, upstream) as post:
+            messages = [{"role": "user", "content": "Weather in 上海?"}]
+            frames = await post(messages, stream=stream, tools=TOOLS)
+            call_message = next(
+                choice["delta" if stream else "message"]
+                for frame in frames for choice in frame["choices"]
+                if choice["delta" if stream else "message"].get("tool_calls")
+            )
+            tool = copy.deepcopy(call_message["tool_calls"][0])
+            tool.pop("index", None)
+            # v8.1.2 emits the provider signature on the public Chat tool call.
+            # Replay that exact carrier, and separately simulate a client that drops it.
+            assert tool["extra_content"]["google"]["thought_signature"] == THOUGHT_SIGNATURE
+            assert tool["type"] == "function"
+            assert tool["id"]
+            assert tool["function"]["name"] == "weather"
+            assert json.loads(tool["function"]["arguments"]) == TOOL_ARGS
+            assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"
+            assert frames[-1]["usage"] == CHAT_USAGE
+            if not supply_signature:
+                del tool["extra_content"]
+            messages.extend([
+                {"role": "assistant", "content": None, "tool_calls": [tool]},
+                {"role": "tool", "tool_call_id": tool["id"], "content": TOOL_RESULT},
+            ])
+            final = await post(messages, stream=stream, tools=TOOLS)
+            assert len(requests) == 2
+            for body in requests:
+                assert body["tools"] == [{"functionDeclarations": [{
+                    "name": "weather",
+                    "description": "Return the fixture weather.",
+                    "parametersJsonSchema": TOOLS[0]["function"]["parameters"],
+                }]}]
+            assert "Weather: 21" in json.dumps(final)
+            calls = [part for content in requests[1]["contents"] for part in content["parts"] if "functionCall" in part]
+            results = [part for content in requests[1]["contents"] for part in content["parts"] if "functionResponse" in part]
+            assert len(calls) == len(results) == 1
+&gt;           assert calls[0]["functionCall"] == {"name": "weather", "args": TOOL_ARGS}
+E           AssertionError: assert {'name': 'weather', 'args': {'city': '上海'}, 'id': 'weather-1796938367948838946-1'} == {'name': 'weather', 'args': {'city': '上海'}}
+E&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;
+E             Common items:
+E             {'args': {'city': '上海'}, 'name': 'weather'}
+E             Left contains 1 more item:
+E             {'id': 'weather-1796938367948838946-1'}
+E&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;
+E             Full diff: (-: missing in left side, +: extra in left side)
+E               {
+E                   'name': 'weather',
+E                   'args': {
+E                       'city': '上海',
+E                   },
+E             +     'id': 'weather-1796938367948838946-1',
+E               }
+
+tests/e2e/test_model_hub_google_chat.py:271: AssertionError</failure>
+  </testcase>
+  <testcase classname="tests.e2e.test_model_hub_google_chat" name="test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives[False-True]">
+    <failure message="AssertionError: assert {'name': 'weather', 'args': {'city': '上海'}, 'id': 'weather-1796938369177638713-1'} == {'name': 'weather', 'args': {'city': '上海'}}&#10;  &#10;  Common items:&#10;  {'args': {'city': '上海'}, 'name': 'weather'}&#10;  Left contains 1 more item:&#10;  {'id': 'weather-1796938369177638713-1'}&#10;  &#10;  Full diff: (-: missing in left side, +: extra in left side)&#10;    {&#10;        'name': 'weather',&#10;        'args': {&#10;            'city': '上海',&#10;        },&#10;  +     'id': 'weather-1796938369177638713-1',&#10;    }">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_chat_google_tool_round_tr1')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b33b83a390&gt;
+stream = True, supply_signature = False
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("supply_signature", [False, True])
+    async def test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives(
+        tmp_path, monkeypatch, stream, supply_signature,
+    ):
+        """Replay the actual first response, not a fake that supplies CPA's missing fields.
+&#32;&#32;&#32;&#32;
+        The separate input-carrier control complements MH-VIBEY-005: it proves
+        whether the Hub strips a signature when the frontend differs but the
+        provider/api/model origin is unchanged, without claiming a failover test.
+        """
+        requests = []
+        function_part = {"functionCall": {"name": "weather", "args": TOOL_ARGS}, "thoughtSignature": THOUGHT_SIGNATURE}
+&#32;&#32;&#32;&#32;
+        async def upstream(request):
+            body = await request.json()
+            requests.append(body)
+            reply = _gemini_reply([function_part] if len(requests) == 1 else [{"text": "Weather: 21"}])
+            if stream:
+                content = copy.deepcopy(reply)
+                content.pop("usageMetadata")
+                content["candidates"][0].pop("finishReason")
+                terminal = _gemini_reply([])
+                raw = _sse(content) + _sse(terminal)
+            else:
+                raw = json.dumps(reply).encode()
+            return web.Response(body=raw, content_type="text/event-stream" if stream else "application/json")
+&#32;&#32;&#32;&#32;
+        async with _chat_gateway(tmp_path, monkeypatch, upstream) as post:
+            messages = [{"role": "user", "content": "Weather in 上海?"}]
+            frames = await post(messages, stream=stream, tools=TOOLS)
+            call_message = next(
+                choice["delta" if stream else "message"]
+                for frame in frames for choice in frame["choices"]
+                if choice["delta" if stream else "message"].get("tool_calls")
+            )
+            tool = copy.deepcopy(call_message["tool_calls"][0])
+            tool.pop("index", None)
+            # v8.1.2 emits the provider signature on the public Chat tool call.
+            # Replay that exact carrier, and separately simulate a client that drops it.
+            assert tool["extra_content"]["google"]["thought_signature"] == THOUGHT_SIGNATURE
+            assert tool["type"] == "function"
+            assert tool["id"]
+            assert tool["function"]["name"] == "weather"
+            assert json.loads(tool["function"]["arguments"]) == TOOL_ARGS
+            assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"
+            assert frames[-1]["usage"] == CHAT_USAGE
+            if not supply_signature:
+                del tool["extra_content"]
+            messages.extend([
+                {"role": "assistant", "content": None, "tool_calls": [tool]},
+                {"role": "tool", "tool_call_id": tool["id"], "content": TOOL_RESULT},
+            ])
+            final = await post(messages, stream=stream, tools=TOOLS)
+            assert len(requests) == 2
+            for body in requests:
+                assert body["tools"] == [{"functionDeclarations": [{
+                    "name": "weather",
+                    "description": "Return the fixture weather.",
+                    "parametersJsonSchema": TOOLS[0]["function"]["parameters"],
+                }]}]
+            assert "Weather: 21" in json.dumps(final)
+            calls = [part for content in requests[1]["contents"] for part in content["parts"] if "functionCall" in part]
+            results = [part for content in requests[1]["contents"] for part in content["parts"] if "functionResponse" in part]
+            assert len(calls) == len(results) == 1
+&gt;           assert calls[0]["functionCall"] == {"name": "weather", "args": TOOL_ARGS}
+E           AssertionError: assert {'name': 'weather', 'args': {'city': '上海'}, 'id': 'weather-1796938369177638713-1'} == {'name': 'weather', 'args': {'city': '上海'}}
+E&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;
+E             Common items:
+E             {'args': {'city': '上海'}, 'name': 'weather'}
+E             Left contains 1 more item:
+E             {'id': 'weather-1796938369177638713-1'}
+E&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;
+E             Full diff: (-: missing in left side, +: extra in left side)
+E               {
+E                   'name': 'weather',
+E                   'args': {
+E                       'city': '上海',
+E                   },
+E             +     'id': 'weather-1796938369177638713-1',
+E               }
+
+tests/e2e/test_model_hub_google_chat.py:271: AssertionError</failure>
+  </testcase>
+  <testcase classname="tests.e2e.test_model_hub_google_chat" name="test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives[True-False]">
+    <failure message="AssertionError: assert {'name': 'weather', 'args': {'city': '上海'}, 'id': 'weather-1796938370407392101-1'} == {'name': 'weather', 'args': {'city': '上海'}}&#10;  &#10;  Common items:&#10;  {'args': {'city': '上海'}, 'name': 'weather'}&#10;  Left contains 1 more item:&#10;  {'id': 'weather-1796938370407392101-1'}&#10;  &#10;  Full diff: (-: missing in left side, +: extra in left side)&#10;    {&#10;        'name': 'weather',&#10;        'args': {&#10;            'city': '上海',&#10;        },&#10;  +     'id': 'weather-1796938370407392101-1',&#10;    }">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_chat_google_tool_round_tr2')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b33b83a450&gt;
+stream = False, supply_signature = True
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("supply_signature", [False, True])
+    async def test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives(
+        tmp_path, monkeypatch, stream, supply_signature,
+    ):
+        """Replay the actual first response, not a fake that supplies CPA's missing fields.
+&#32;&#32;&#32;&#32;
+        The separate input-carrier control complements MH-VIBEY-005: it proves
+        whether the Hub strips a signature when the frontend differs but the
+        provider/api/model origin is unchanged, without claiming a failover test.
+        """
+        requests = []
+        function_part = {"functionCall": {"name": "weather", "args": TOOL_ARGS}, "thoughtSignature": THOUGHT_SIGNATURE}
+&#32;&#32;&#32;&#32;
+        async def upstream(request):
+            body = await request.json()
+            requests.append(body)
+            reply = _gemini_reply([function_part] if len(requests) == 1 else [{"text": "Weather: 21"}])
+            if stream:
+                content = copy.deepcopy(reply)
+                content.pop("usageMetadata")
+                content["candidates"][0].pop("finishReason")
+                terminal = _gemini_reply([])
+                raw = _sse(content) + _sse(terminal)
+            else:
+                raw = json.dumps(reply).encode()
+            return web.Response(body=raw, content_type="text/event-stream" if stream else "application/json")
+&#32;&#32;&#32;&#32;
+        async with _chat_gateway(tmp_path, monkeypatch, upstream) as post:
+            messages = [{"role": "user", "content": "Weather in 上海?"}]
+            frames = await post(messages, stream=stream, tools=TOOLS)
+            call_message = next(
+                choice["delta" if stream else "message"]
+                for frame in frames for choice in frame["choices"]
+                if choice["delta" if stream else "message"].get("tool_calls")
+            )
+            tool = copy.deepcopy(call_message["tool_calls"][0])
+            tool.pop("index", None)
+            # v8.1.2 emits the provider signature on the public Chat tool call.
+            # Replay that exact carrier, and separately simulate a client that drops it.
+            assert tool["extra_content"]["google"]["thought_signature"] == THOUGHT_SIGNATURE
+            assert tool["type"] == "function"
+            assert tool["id"]
+            assert tool["function"]["name"] == "weather"
+            assert json.loads(tool["function"]["arguments"]) == TOOL_ARGS
+            assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"
+            assert frames[-1]["usage"] == CHAT_USAGE
+            if not supply_signature:
+                del tool["extra_content"]
+            messages.extend([
+                {"role": "assistant", "content": None, "tool_calls": [tool]},
+                {"role": "tool", "tool_call_id": tool["id"], "content": TOOL_RESULT},
+            ])
+            final = await post(messages, stream=stream, tools=TOOLS)
+            assert len(requests) == 2
+            for body in requests:
+                assert body["tools"] == [{"functionDeclarations": [{
+                    "name": "weather",
+                    "description": "Return the fixture weather.",
+                    "parametersJsonSchema": TOOLS[0]["function"]["parameters"],
+                }]}]
+            assert "Weather: 21" in json.dumps(final)
+            calls = [part for content in requests[1]["contents"] for part in content["parts"] if "functionCall" in part]
+            results = [part for content in requests[1]["contents"] for part in content["parts"] if "functionResponse" in part]
+            assert len(calls) == len(results) == 1
+&gt;           assert calls[0]["functionCall"] == {"name": "weather", "args": TOOL_ARGS}
+E           AssertionError: assert {'name': 'weather', 'args': {'city': '上海'}, 'id': 'weather-1796938370407392101-1'} == {'name': 'weather', 'args': {'city': '上海'}}
+E&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;
+E             Common items:
+E             {'args': {'city': '上海'}, 'name': 'weather'}
+E             Left contains 1 more item:
+E             {'id': 'weather-1796938370407392101-1'}
+E&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;
+E             Full diff: (-: missing in left side, +: extra in left side)
+E               {
+E                   'name': 'weather',
+E                   'args': {
+E                       'city': '上海',
+E                   },
+E             +     'id': 'weather-1796938370407392101-1',
+E               }
+
+tests/e2e/test_model_hub_google_chat.py:271: AssertionError</failure>
+  </testcase>
+  <testcase classname="tests.e2e.test_model_hub_google_chat" name="test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives[True-True]">
+    <failure message="AssertionError: assert {'name': 'weather', 'args': {'city': '上海'}, 'id': 'weather-1796938371625641291-1'} == {'name': 'weather', 'args': {'city': '上海'}}&#10;  &#10;  Common items:&#10;  {'args': {'city': '上海'}, 'name': 'weather'}&#10;  Left contains 1 more item:&#10;  {'id': 'weather-1796938371625641291-1'}&#10;  &#10;  Full diff: (-: missing in left side, +: extra in left side)&#10;    {&#10;        'name': 'weather',&#10;        'args': {&#10;            'city': '上海',&#10;        },&#10;  +     'id': 'weather-1796938371625641291-1',&#10;    }">tmp_path = PosixPath('/home/runner/work/_temp/run/candidate/e2e-tmp/test_chat_google_tool_round_tr3')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x71b33d851400&gt;
+stream = True, supply_signature = True
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("supply_signature", [False, True])
+    async def test_chat_google_tool_round_trip_restores_signature_and_explicit_carrier_survives(
+        tmp_path, monkeypatch, stream, supply_signature,
+    ):
+        """Replay the actual first response, not a fake that supplies CPA's missing fields.
+&#32;&#32;&#32;&#32;
+        The separate input-carrier control complements MH-VIBEY-005: it proves
+        whether the Hub strips a signature when the frontend differs but the
+        provider/api/model origin is unchanged, without claiming a failover test.
+        """
+        requests = []
+        function_part = {"functionCall": {"name": "weather", "args": TOOL_ARGS}, "thoughtSignature": THOUGHT_SIGNATURE}
+&#32;&#32;&#32;&#32;
+        async def upstream(request):
+            body = await request.json()
+            requests.append(body)
+            reply = _gemini_reply([function_part] if len(requests) == 1 else [{"text": "Weather: 21"}])
+            if stream:
+                content = copy.deepcopy(reply)
+                content.pop("usageMetadata")
+                content["candidates"][0].pop("finishReason")
+                terminal = _gemini_reply([])
+                raw = _sse(content) + _sse(terminal)
+            else:
+                raw = json.dumps(reply).encode()
+            return web.Response(body=raw, content_type="text/event-stream" if stream else "application/json")
+&#32;&#32;&#32;&#32;
+        async with _chat_gateway(tmp_path, monkeypatch, upstream) as post:
+            messages = [{"role": "user", "content": "Weather in 上海?"}]
+            frames = await post(messages, stream=stream, tools=TOOLS)
+            call_message = next(
+                choice["delta" if stream else "message"]
+                for frame in frames for choice in frame["choices"]
+                if choice["delta" if stream else "message"].get("tool_calls")
+            )
+            tool = copy.deepcopy(call_message["tool_calls"][0])
+            tool.pop("index", None)
+            # v8.1.2 emits the provider signature on the public Chat tool call.
+            # Replay that exact carrier, and separately simulate a client that drops it.
+            assert tool["extra_content"]["google"]["thought_signature"] == THOUGHT_SIGNATURE
+            assert tool["type"] == "function"
+            assert tool["id"]
+            assert tool["function"]["name"] == "weather"
+            assert json.loads(tool["function"]["arguments"]) == TOOL_ARGS
+            assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"
+            assert frames[-1]["usage"] == CHAT_USAGE
+            if not supply_signature:
+                del tool["extra_content"]
+            messages.extend([
+                {"role": "assistant", "content": None, "tool_calls": [tool]},
+                {"role": "tool", "tool_call_id": tool["id"], "content": TOOL_RESULT},
+            ])
+            final = await post(messages, stream=stream, tools=TOOLS)
+            assert len(requests) == 2
+            for body in requests:
+                assert body["tools"] == [{"functionDeclarations": [{
+                    "name": "weather",
+                    "description": "Return the fixture weather.",
+                    "parametersJsonSchema": TOOLS[0]["function"]["parameters"],
+                }]}]
+            assert "Weather: 21" in json.dumps(final)
+            calls = [part for content in requests[1]["contents"] for part in content["parts"] if "functionCall" in part]
+            results = [part for content in requests[1]["contents"] for part in content["parts"] if "functionResponse" in part]
+            assert len(calls) == len(results) == 1
+&gt;           assert calls[0]["functionCall"] == {"name": "weather", "args": TOOL_ARGS}
+E           AssertionError: assert {'name': 'weather', 'args': {'city': '上海'}, 'id': 'weather-1796938371625641291-1'} == {'name': 'weather', 'args': {'city': '上海'}}
+E&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;
+E             Common items:
+E             {'args': {'city': '上海'}, 'name': 'weather'}
+E             Left contains 1 more item:
+E             {'id': 'weather-1796938371625641291-1'}
+E&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;
+E             Full diff: (-: missing in left side, +: extra in left side)
+E               {
+E                   'name': 'weather',
+E                   'args': {
+E                       'city': '上海',
+E                   },
+E             +     'id': 'weather-1796938371625641291-1',
+E               }
+
+tests/e2e/test_model_hub_google_chat.py:271: AssertionError</failure>
+  </testcase>
+</testsuite>

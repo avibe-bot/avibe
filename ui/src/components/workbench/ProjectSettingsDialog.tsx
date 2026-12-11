@@ -50,11 +50,41 @@ const ProjectDescriptionField: React.FC<{
   );
 };
 
-export const ProjectSettingsDialog: React.FC<{
+export interface ProjectSettingsDialogProps {
   project: WorkbenchProject;
   open: boolean;
   onClose: () => void;
-}> = ({ project, open, onClose }) => {
+  /** Optional shared handler so callers that already host ProjectAgentsMdDialog avoid mounting a duplicate. */
+  onEditAgentsMd?: () => void;
+}
+
+export const ProjectSettingsDialog: React.FC<ProjectSettingsDialogProps> = ({
+  project,
+  open,
+  onClose,
+  onEditAgentsMd,
+}) => {
+  // Stay unmounted until first opened so closed project rows pay zero dialog/hook cost,
+  // then remain mounted so Radix <Presence> plays the M6 close animation on open: true -> false.
+  const [hasOpened, setHasOpened] = useState(open);
+  if (open && !hasOpened) setHasOpened(true);
+  if (!hasOpened) return null;
+  return (
+    <ProjectSettingsDialogInner
+      project={project}
+      open={open}
+      onClose={onClose}
+      onEditAgentsMd={onEditAgentsMd}
+    />
+  );
+};
+
+const ProjectSettingsDialogInner: React.FC<{
+  project: WorkbenchProject;
+  open: boolean;
+  onClose: () => void;
+  onEditAgentsMd?: () => void;
+}> = ({ project, open, onClose, onEditAgentsMd }) => {
   const { t } = useTranslation();
   const api = useApi();
   const { setProjectDefaultAgent, isSavingDefaultAgent, updateProjectDescription } = useWorkbenchProjectsActions();
@@ -64,6 +94,8 @@ export const ProjectSettingsDialog: React.FC<{
   const canEditDefaultAgent = canManageProjects;
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
   const [agentsMdOpen, setAgentsMdOpen] = useState(false);
+  const [agentsMdMounted, setAgentsMdMounted] = useState(false);
+  if (agentsMdOpen && !agentsMdMounted) setAgentsMdMounted(true);
 
   // Agents feed the picker; fetch once per open (they rarely change).
   useEffect(() => {
@@ -80,7 +112,7 @@ export const ProjectSettingsDialog: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [open, api]);
+  }, [api, open]);
 
   // The cache (via the project prop) is the single source of truth for the
   // current default, so the picker reflects a save as soon as it lands.
@@ -173,7 +205,10 @@ export const ProjectSettingsDialog: React.FC<{
                 size="sm"
                 className="w-full justify-start gap-2"
                 disabled={!project.folder_path}
-                onClick={() => setAgentsMdOpen(true)}
+                onClick={() => {
+                  if (onEditAgentsMd) onEditAgentsMd();
+                  else setAgentsMdOpen(true);
+                }}
               >
                 <FileText className="size-3.5 text-muted" />
                 {t('projectSettings.guidance.button')}
@@ -187,8 +222,8 @@ export const ProjectSettingsDialog: React.FC<{
         </DialogContent>
       </Dialog>
 
-      {/* The guidance editor layers on top; the AGENTS.md file lives in the folder. */}
-      {canEditAgentsMd ? (
+      {/* Fallback host only when the caller did not supply a shared AGENTS.md opener. */}
+      {canEditAgentsMd && !onEditAgentsMd && agentsMdMounted ? (
         <ProjectAgentsMdDialog project={project} open={agentsMdOpen} onClose={() => setAgentsMdOpen(false)} />
       ) : null}
     </>

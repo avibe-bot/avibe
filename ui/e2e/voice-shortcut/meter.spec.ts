@@ -28,14 +28,21 @@ test.beforeEach(async ({ page }) => {
       for (const record of records) {
         if (record.type === 'childList') {
           for (const node of record.addedNodes) {
-            if (node instanceof Element && (node.matches('[data-voice-meter="live"]') || node.querySelector('[data-voice-meter="live"]'))) {
+            if (!(node instanceof Element)) continue;
+            // Scope to the preview card's meter inside the overlay dialog: the held composer also
+            // mounts a live VoiceMeter in its own box reading the same VoiceLevelSource.
+            const meter = node.matches('[data-voice-meter="live"]')
+              ? (node.closest('[role="dialog"]') ? node : null)
+              : node.querySelector('[role="dialog"] [data-voice-meter="live"]');
+            if (meter) {
               probe.card.push(now);
             }
           }
           continue;
         }
         const bar = record.target as HTMLElement;
-        if (bar.parentElement?.dataset.voiceMeter !== 'live' || probe.loud.length >= probe.card.length) continue;
+        const meter = bar.parentElement;
+        if (meter?.dataset.voiceMeter !== 'live' || !meter.closest('[role="dialog"]') || probe.loud.length >= probe.card.length) continue;
         const scale = Number(/scaleY\(([\d.]+)\)/.exec(bar.style.transform)?.[1] ?? 0);
         if (scale > loud) probe.loud.push(now);
       }

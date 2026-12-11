@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -21,7 +22,8 @@ from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskE
 from storage import message_deliveries as deliveries
 from storage.models import agent_runs, agent_sessions, messages, run_definitions, session_delegations
 from storage.session_delegations import (
-    candidate_query, dispatched_turn_query, has_dispatch_pair, pending_return_queries, pending_wake_queries,
+    _person_input_query, candidate_query, dispatched_turn_query, has_dispatch_pair, pending_return_queries,
+    pending_wake_queries,
 )
 
 NOW = "2026-11-08T00:00:00+00:00"
@@ -54,9 +56,32 @@ def _send(h, sender="sesA", recipient="sesB", **kwargs):
     )
 
 
-def _accept(h, *requests, finish=True, provenance=None, suffix=""):
+def _start_turn(conn, turn_id, batch):
+    deliveries.claim_start_batch(
+        conn, turn_id=turn_id, session_id=batch[0]["session_id"], backend="vibey", deliveries=batch,
+        dispatch_text="\n".join(row["dispatch_text"] for row in batch), attempt_id="atm_" + turn_id,
+    )
+    turn = deliveries.get_turn(conn, turn_id)
+    deliveries.bind_native_start(conn, turn_id, expected_version=turn["version"],
+                                 runtime_key="test", runtime_turn_id=turn_id, native_turn_id=turn_id)
+    assert deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
+    # Receipt replay cannot arm the same pair a second time.
+    assert deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
+
+
+def _steer_turn(conn, turn_id, batch):
+    attempt_id = "atm_" + batch[0]["id"]
+    deliveries.open_steer_attempt_batch(conn, deliveries=batch, turn_id=turn_id,
+                                        attempt_id=attempt_id, expected_native_turn_id=turn_id)
+    assert deliveries.materialize_steer_acceptance(
+        conn, leader_delivery_id=batch[0]["id"], expected_attempt_id=attempt_id,
+        turn_id=turn_id, evidence={"kind": "accepted"},
+    )
+
+
+def _accept(h, *requests, finish=True, provenance=None, suffix="", into_turn=None):
     """Use the actual shared acceptance boundary, including multi-sender batching."""
-    turn_id = "turn_" + uuid4().hex
+    turn_id = into_turn or "turn_" + uuid4().hex
     with h.engine.begin() as conn:
         batch = []
         for request in requests:
@@ -77,25 +102,19 @@ def _accept(h, *requests, finish=True, provenance=None, suffix=""):
             conn.execute(update(agent_runs).where(agent_runs.c.id == request.id).values(
                 status="running", delivery_id="msg_" + request.id + suffix,
             ))
-        deliveries.claim_start_batch(
-            conn, turn_id=turn_id, session_id=requests[0].session_id, backend="vibey", deliveries=batch,
-            dispatch_text="\n".join(request.prompt for request in requests), attempt_id="atm_" + turn_id,
-        )
-        turn = deliveries.get_turn(conn, turn_id)
-        deliveries.bind_native_start(conn, turn_id, expected_version=turn["version"],
-                                     runtime_key="test", runtime_turn_id=turn_id, native_turn_id=turn_id)
-        assert deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
-        # Receipt replay cannot arm the same pair a second time.
-        assert deliveries.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
+        if into_turn:
+            _steer_turn(conn, turn_id, batch)
+        else:
+            _start_turn(conn, turn_id, batch)
     if finish:
         _finish(h, turn_id, requests)
     return turn_id
 
 
-def _finish(h, turn_id, requests):
+def _finish(h, turn_id, requests, *, evidence=None):
     with h.engine.begin() as conn:
         deliveries.terminalize_turn(conn, turn_id, outcome="completed", settled_by="terminal_result",
-                                    evidence_kind="terminal_result")
+                                    evidence_kind="terminal_result", evidence=evidence)
         conn.execute(update(agent_runs).where(agent_runs.c.id.in_([request.id for request in requests])).values(
             status="succeeded", completed_at=NOW,
         ))
@@ -192,6 +211,103 @@ def test_no_reply_does_not_open_or_rearm_and_answers_reverse_pair(harness, state
     assert not _notices(h)
     if state is None:
         assert h.lane.scan(limit=10, occupied=frozenset(), cursor=None)[0] == []
+
+
+def _person_input(conn, *, platform):
+    return deliveries.insert_delivery(
+        conn, delivery_id="person", session_id="sesB", priority="p1", state="queued",
+        dispatch_text="A typed user message", snapshot=deliveries.message_snapshot(
+            scope_id=None, session_id="sesB", platform=platform,
+            author="user", source="user", text="A typed user message",
+        ),
+    )
+
+
+def _show_input(h, scenario):
+    from core.show_session_events import ShowSessionEventStore
+
+    if scenario == "show-annotation":
+        payload = {"type": "human.annotation.created",
+                   "annotation": {"intent": "comment", "comment": "A person’s comment", "dispatch": True}}
+    else:
+        payload = {"type": "human.intent.submitted",
+                   "payload": {"component": "decision", "intent": "choose", "value": "B", "dispatch": True}}
+    store = ShowSessionEventStore(db_path=h.requests.sqlite_backend.db_path)
+    try:
+        return store.append("sesB", payload, reserve_dispatch=True)["delivery"]["id"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("scenario, reply", [
+    ("person-starts-web", "For the owner only: sample account details"),
+    ("person-steers-im", "For the owner only: sample account details"),
+    ("show-annotation", "For the owner only: the annotation reply"),
+    ("show-intent", "For the owner only: the button reply"),
+    ("two-dispatches", "For the owner only: the later reply"),
+    ("reply-addresses-dispatcher", "To #<sesA>: here is your result"),
+])
+def test_a_mixed_turn_sends_one_receipt_without_reply_or_title(harness, scenario, reply):
+    """A receipt uses all accepted inputs, not only the Run that opened the pair or the reply's addressee."""
+    h = harness
+    person_first = scenario == "person-starts-web"
+    runs = [_send(h) for _ in range(2 if scenario == "two-dispatches" else 1)]
+    turn = "turn_mixed" if person_first else _accept(h, *runs, finish=False)
+    show_delivery = _show_input(h, scenario) if scenario.startswith("show-") else None
+    with h.engine.begin() as conn:
+        # The renderer also carries Session titles on ordinary receipts. A mixed
+        # receipt must not pick one up, even if it contains private reply text.
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == "sesB").values(title=reply))
+        person = (deliveries.get_delivery(conn, show_delivery) if show_delivery
+                  else _person_input(conn, platform="avibe" if person_first else "slack"))
+        if person_first:
+            _start_turn(conn, turn, [person])
+        else:
+            _steer_turn(conn, turn, [person])
+    if person_first:
+        _accept(h, *runs, finish=False, into_turn=turn)
+    if scenario == "two-dispatches":
+        _turn_reply(h, turn, "the earlier reply")
+    _turn_reply(h, turn, reply)
+    _finish(h, turn, runs)
+    pair = _pair(h)
+    assert pair["run_id"] == runs[-1].id
+    assert h.lane._notify(pair)
+    assert not h.lane._notify(pair)
+    [notice] = _notices(h)
+    assert notice["session_id"] == "sesA"
+    assert notice["prompt"] == "Read. The Turn that took your message replied to the user; nothing was written back to you."
+    assert "source_session_title" not in json.loads(notice["metadata_json"])
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.asyncio
+async def test_silent_only_reply_is_not_forwarded(harness, mixed):
+    from core.message_output import terminal_turn_output
+    from modules.im import MessageContext
+    from tests.test_message_dispatcher_turn_end import _Controller
+
+    h = harness
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    if mixed:
+        with h.engine.begin() as conn:
+            _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+    controller = _Controller("avibe")
+    context = MessageContext(user_id="workbench", channel_id="sesB", platform="avibe", platform_specific={
+        "agent_session_id": "sesB", "turn_token": turn, "task_trigger_kind": "agent_run", "task_execution_id": run.id,
+    })
+    await controller.emit_agent_message(context, "result", "<silent>Private note</silent>", output=terminal_turn_output())
+    [terminal] = controller.snapshots
+    assert terminal["terminal_evidence"]["result_text"] == ""
+    _finish(h, turn, [run], evidence=terminal["terminal_evidence"])
+    assert h.lane._notify(_pair(h))
+    [notice] = _notices(h)
+    assert notice["prompt"] == (
+        "Read. The Turn that took your message replied to the user; nothing was written back to you."
+        if mixed else "[The dispatched Turn ended without writing back. Follow up with "
+        "vibe agent run --session-id sesB --message ... only if you were waiting on it.]"
+    )
 
 
 def test_empty_last_reply_keeps_idle_receipt_without_placeholder(harness):
@@ -389,6 +505,201 @@ def test_callback_and_failure_notice_preempt_safety_net_only_until_they_land(har
     assert _pair(h)["state"] == "answered"
     assert not h.lane._notify(pair)
     assert not _notices(h)
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["harness-only", "mixed"])
+@pytest.mark.parametrize(("status", "count", "public_status"), [
+    ("failed", 1, "The run failed."),
+    ("canceled", 1, "The run was canceled."),
+    ("succeeded", 1, "The run ended."),
+    ("succeeded", 2, "The run ended."),
+], ids=["failed", "canceled", "explicit-callback", "two-runs"])
+def test_other_session_callback_only_quotes_harness_only_turns(harness, mixed, status, count, public_status):
+    """Scenario: MESSAGE-DELIVERY-314. One callback per Turn/caller, with no mixed-Turn text."""
+    h = harness
+    runs = [_send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"}
+                  if status != "succeeded" else {}) for _ in range(count)]
+    turn = _accept(h, *runs, finish=False)
+    reply = "A reply that can contain private information"
+    evidence = {"settles_run": True, "result_text": reply,
+                "terminal_error": reply if status == "failed" else None}
+    outcome = "completed" if status == "succeeded" else status
+    with h.engine.begin() as conn:
+        if mixed:
+            _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+        deliveries.terminalize_turn(conn, turn, outcome=outcome, settled_by="terminal_result",
+                                    evidence_kind="terminal_result", evidence=evidence)
+    h.service.settle_agent_runs_from_terminal_turn(
+        [run.id for run in runs], turn_id=turn, outcome=outcome, settled_by="terminal_result",
+        evidence_kind="terminal_result", evidence=evidence,
+    )
+    if status == "failed":
+        with h.engine.begin() as conn:
+            conn.execute(update(agent_runs).where(agent_runs.c.id == runs[0].id).values(
+                stdout="Private stdout", stderr="Private stderr",
+            ))
+    asyncio.run(h.service._drain_callbacks())
+    asyncio.run(h.service._drain_callbacks())
+    rows = [h.requests.get_run(run.id) for run in runs]
+    assert [row["status"] for row in rows] == [status] * count
+    # The owner and synchronous clients still read the durable result as before.
+    assert [row["result_text"] for row in rows] == [reply] * count
+    assert {row["callback_status"] for row in rows} == {"sent"}
+    callbacks = [run for run in h.requests.list_runs() if run["source_kind"] == "callback"]
+    [callback] = callbacks
+    assert callback["session_id"] == "sesA"
+    assert {row["callback_run_id"] for row in rows} == {callback["id"]}
+    if mixed:
+        assert callback["message"] == (
+            f"{public_status} The Turn that took your message replied to the user; nothing was written back to you."
+        )
+    elif status == "failed":
+        assert callback["message"] == (
+            f"The run failed after producing the result below.\n\nError: {reply}\n\nPrivate stderr\n\nPrivate stdout\n\n{reply}"
+        )
+    elif status == "canceled":
+        assert callback["message"] == f"The run was canceled after producing the result below.\n\n{reply}"
+    else:
+        assert callback["message"] == reply
+
+
+@pytest.fixture
+def callback_clock(monkeypatch):
+    import core.scheduled_tasks as scheduler
+
+    clock = SimpleNamespace(now=datetime.fromisoformat(NOW))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.now.astimezone(tz)
+
+    monkeypatch.setattr(scheduler, "datetime", Clock)
+    return clock
+
+
+@pytest.mark.parametrize("person", [False, True], ids=["late-harness", "late-person"])
+def test_callback_waits_for_a_native_steer_to_report_acceptance(harness, person, callback_clock):
+    h = harness
+    run = _send(h, callback_session_id="sesA")
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        if person:
+            steer = _person_input(conn, platform="avibe")
+        else:
+            steer = deliveries.insert_delivery(
+                conn, delivery_id="steered-task", session_id="sesB", priority="p1", state="queued",
+                dispatch_text="Task input", snapshot=deliveries.message_snapshot(
+                    scope_id=None, session_id="sesB", platform="avibe", author="harness", source="harness",
+                    message_type="harness", text="Task input",
+                ),
+            )
+        assert deliveries.open_steer_attempt(
+            conn, steer["id"], expected_version=steer["version"], turn_id=turn,
+            attempt_id="steer-attempt", expected_native_turn_id=turn,
+        )
+    _finish(h, turn, [run])
+    h.requests.sqlite_backend.record_run_message(run.id, text="The completed reply")
+    asyncio.run(h.service._drain_callbacks())
+    assert h.requests.get_run(run.id)["callback_status"] == "pending"
+    with h.engine.begin() as conn:
+        assert deliveries.materialize_steer_acceptance(
+            conn, leader_delivery_id=steer["id"], expected_attempt_id="steer-attempt",
+            turn_id=turn, evidence={"kind": "accepted"},
+        )
+    asyncio.run(h.service._drain_callbacks())
+    original = h.requests.get_run(run.id)
+    assert original["callback_status"] == "sent"
+    assert h.requests.get_run(original["callback_run_id"])["message"] == (
+        "The run ended. The Turn that took your message replied to the user; nothing was written back to you."
+        if person else "The completed reply"
+    )
+
+
+@pytest.mark.parametrize("stuck", ["open-turn", "steer-receipt"])
+def test_callback_deadline_sends_only_the_outcome_when_input_is_unresolved(harness, stuck, callback_clock):
+    h = harness
+    run = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"})
+    turn = _accept(h, run, finish=False)
+    if stuck == "steer-receipt":
+        with h.engine.begin() as conn:
+            person = _person_input(conn, platform="avibe")
+            assert deliveries.open_steer_attempt(
+                conn, person["id"], expected_version=person["version"], turn_id=turn,
+                attempt_id="stuck-receipt", expected_native_turn_id=turn,
+            )
+        _finish(h, turn, [run])
+    h.requests.sqlite_backend.record_run_message(
+        run.id, text="Unclassified reply", terminal_status="canceled", updated_at=NOW,
+    )
+    callback_clock.now += timedelta(seconds=59)
+    asyncio.run(h.service._drain_callbacks())
+    assert h.requests.get_run(run.id)["callback_status"] == "pending"
+    callback_clock.now += timedelta(seconds=1)
+    asyncio.run(h.service._drain_callbacks())
+    original = h.requests.get_run(run.id)
+    assert original["callback_status"] == "sent"
+    assert h.requests.get_run(original["callback_run_id"])["message"] == (
+        "The run was canceled. The Turn that took your message replied to the user; nothing was written back to you."
+    )
+
+
+@pytest.mark.parametrize("status", ["failed", "canceled"])
+def test_callback_reports_original_reason_if_delivery_never_reached_a_turn(harness, status):
+    h = harness
+    run = _send(h, callback_session_id="sesA", metadata={"callback_mode": "failure"})
+    with h.engine.begin() as conn:
+        delivery = deliveries.insert_delivery(
+            conn, delivery_id="queued-run", session_id="sesB", priority="p3", state="queued",
+            dispatch_text=run.prompt, snapshot=deliveries.message_snapshot(
+                scope_id=None, session_id="sesB", platform="avibe", author="harness", source="harness",
+                message_type="harness", text=run.prompt,
+            ),
+        )
+        conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(delivery_id=delivery["id"]))
+    reason = "This run stayed queued too long and was never started."
+    h.requests.sqlite_backend.record_run_message(run.id, text="", error=reason, terminal_status=status)
+    asyncio.run(h.service._drain_callbacks())
+    original = h.requests.get_run(run.id)
+    assert original["callback_status"] == "sent"
+    assert h.requests.get_run(original["callback_run_id"])["message"] == f"Error: {reason}"
+
+
+@pytest.mark.parametrize("binding", ["legacy-no-turn", "missing-turn", "missing-store"])
+def test_callback_without_resolved_turn_preserves_only_unbound_legacy_text(harness, binding, monkeypatch):
+    h = harness
+    run = _send(h, callback_session_id="sesA", metadata={"turn_id": "missing-turn"} if binding != "legacy-no-turn" else {})
+    h.requests.sqlite_backend.record_run_message(run.id, text="Return text", terminal_status="succeeded")
+    stored = h.requests.get_run(run.id)
+    with monkeypatch.context() as patch:
+        if binding == "missing-store":
+            patch.setattr(type(h.requests), "sqlite_backend", property(lambda _store: None))
+        child = h.service._enqueue_callback_run(stored)
+    assert child.prompt == (
+        "Return text" if binding == "legacy-no-turn" else
+        "The run ended. The Turn that took your message replied to the user; nothing was written back to you."
+    )
+
+
+@pytest.mark.parametrize("binding", ["terminal-metadata", "foreign-metadata"])
+def test_callback_resolves_the_turn_that_produced_its_reply(harness, binding):
+    h = harness
+    run = _send(h, callback_session_id="sesA")
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
+    _finish(h, turn, [run])
+    foreign = _accept(h, _send(h, recipient="sesC")) if binding == "foreign-metadata" else None
+    with h.engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(
+            **({} if foreign else {"delivery_id": None}), metadata_json=json.dumps({"turn_id": foreign or turn}),
+        ))
+    h.requests.sqlite_backend.record_run_message(run.id, text="Private result")
+    asyncio.run(h.service._drain_callbacks())
+    original = h.requests.get_run(run.id)
+    assert h.requests.get_run(original["callback_run_id"])["message"] == (
+        "The run ended. The Turn that took your message replied to the user; nothing was written back to you."
+    )
 
 
 @pytest.mark.parametrize("status", ["succeeded", "failed", "canceled"])
@@ -783,7 +1094,7 @@ def test_hot_queries_are_index_keyed_without_history_sort(harness):
     h = harness
     queries = [candidate_query(limit=32, cursor="old"), *pending_wake_queries("sesB"),
                *pending_return_queries("sesA", "sesB"),
-               dispatched_turn_query("run_x")]
+               dispatched_turn_query("run_x"), _person_input_query("turn_x")]
     with h.engine.connect() as conn:
         for query in queries:
             sql = str(query.compile(dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
@@ -828,7 +1139,7 @@ def test_owner_sized_history_does_not_expand_runtime_probe_work(harness):
     h = harness
     queries = [candidate_query(limit=32, cursor="0"),
                *(select(exists(query)) for query in (*pending_wake_queries("sesB"), *pending_return_queries("sesA", "sesB"))),
-               dispatched_turn_query("run_x")]
+               dispatched_turn_query("run_x"), _person_input_query("turn_x")]
     with h.engine.begin() as conn:
         def probe_work():
             steps = 0

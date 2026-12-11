@@ -1,0 +1,409 @@
+{
+  "cases": {
+    "refresh": {
+      "first_event_difference": null,
+      "first_contract_difference": null,
+      "peer_calls": [
+        [],
+        []
+      ],
+      "polls": [
+        143,
+        143
+      ],
+      "terminal": [
+        null,
+        null
+      ],
+      "baseline": [
+        {
+          "event": "refresh_listing",
+          "count": 15,
+          "excluded": true,
+          "target_present": true
+        },
+        {
+          "event": "refresh_listing",
+          "count": 15,
+          "excluded": true,
+          "target_present": true
+        },
+        {
+          "event": "refresh",
+          "result": true,
+          "state": "standby",
+          "models": {
+            "count": 15,
+            "excluded": true,
+            "target_present": true
+          }
+        },
+        {
+          "event": "narrow_poll",
+          "count": 15,
+          "excluded": true,
+          "target_present": true
+        }
+      ],
+      "candidate": null,
+      "outcomes": [
+        {
+          "outcome": "failed",
+          "symptom": "narrowing_timeout",
+          "fixture_lines": [
+            [
+              "test_antigravity_source_refresh_right_after_engine_start",
+              630
+            ],
+            [
+              "_await",
+              62
+            ]
+          ]
+        },
+        {
+          "outcome": "failed",
+          "symptom": "narrowing_timeout",
+          "fixture_lines": [
+            [
+              "test_antigravity_source_refresh_right_after_engine_start",
+              630
+            ],
+            [
+              "_await",
+              62
+            ]
+          ]
+        }
+      ],
+      "repr_digest_equal": false,
+      "display_normalized_digest_equal": true
+    },
+    "MAX_TOKENS": {
+      "first_event_difference": null,
+      "first_contract_difference": null,
+      "peer_calls": [
+        null,
+        null
+      ],
+      "polls": [
+        null,
+        null
+      ],
+      "terminal": [
+        "done",
+        "done"
+      ],
+      "baseline": [
+        {
+          "event": "upstream",
+          "status": 200
+        },
+        {
+          "event": "headers",
+          "status": 200,
+          "content_type_sse": true
+        },
+        {
+          "event": "frame",
+          "choice_indices": [
+            0
+          ],
+          "content": [
+            "value"
+          ],
+          "finish": [
+            {
+              "finish_reason": [
+                "null"
+              ],
+              "native_finish_reason": [
+                "null"
+              ]
+            }
+          ],
+          "usage": "missing",
+          "usage_matches_fixture": false,
+          "content_matches_fixture": [
+            true
+          ]
+        },
+        {
+          "event": "frame",
+          "choice_indices": [
+            0
+          ],
+          "content": [
+            "missing"
+          ],
+          "finish": [
+            {
+              "finish_reason": [
+                "value",
+                "length"
+              ],
+              "native_finish_reason": [
+                "value",
+                "max_tokens"
+              ]
+            }
+          ],
+          "usage": "value",
+          "usage_matches_fixture": true,
+          "content_matches_fixture": [
+            false
+          ]
+        },
+        {
+          "event": "done"
+        }
+      ],
+      "candidate": null,
+      "outcomes": [
+        {
+          "outcome": "failed",
+          "symptom": "missing_terminal_content",
+          "fixture_lines": [
+            [
+              "test_chat_google_text_finish_reason_and_usage",
+              179
+            ]
+          ]
+        },
+        {
+          "outcome": "failed",
+          "symptom": "missing_terminal_content",
+          "fixture_lines": [
+            [
+              "test_chat_google_text_finish_reason_and_usage",
+              179
+            ]
+          ]
+        }
+      ],
+      "repr_digest_equal": false,
+      "display_normalized_digest_equal": true
+    },
+    "SAFETY": {
+      "first_event_difference": null,
+      "first_contract_difference": null,
+      "peer_calls": [
+        null,
+        null
+      ],
+      "polls": [
+        null,
+        null
+      ],
+      "terminal": [
+        "done",
+        "done"
+      ],
+      "baseline": [
+        {
+          "event": "upstream",
+          "status": 200
+        },
+        {
+          "event": "headers",
+          "status": 200,
+          "content_type_sse": true
+        },
+        {
+          "event": "frame",
+          "choice_indices": [
+            0
+          ],
+          "content": [
+            "missing"
+          ],
+          "finish": [
+            {
+              "finish_reason": [
+                "value",
+                "content_filter"
+              ],
+              "native_finish_reason": [
+                "value",
+                "safety"
+              ]
+            }
+          ],
+          "usage": "value",
+          "usage_matches_fixture": true,
+          "content_matches_fixture": [
+            false
+          ]
+        },
+        {
+          "event": "done"
+        }
+      ],
+      "candidate": null,
+      "outcomes": [
+        {
+          "outcome": "failed",
+          "symptom": "missing_terminal_content",
+          "fixture_lines": [
+            [
+              "test_chat_google_text_finish_reason_and_usage",
+              179
+            ]
+          ]
+        },
+        {
+          "outcome": "failed",
+          "symptom": "missing_terminal_content",
+          "fixture_lines": [
+            [
+              "test_chat_google_text_finish_reason_and_usage",
+              179
+            ]
+          ]
+        }
+      ],
+      "repr_digest_equal": false,
+      "display_normalized_digest_equal": true
+    },
+    "STOP": {
+      "first_event_difference": null,
+      "first_contract_difference": null,
+      "peer_calls": [
+        null,
+        null
+      ],
+      "polls": [
+        null,
+        null
+      ],
+      "terminal": [
+        "done",
+        "done"
+      ],
+      "baseline": [
+        {
+          "event": "upstream",
+          "status": 200
+        },
+        {
+          "event": "headers",
+          "status": 200,
+          "content_type_sse": true
+        },
+        {
+          "event": "frame",
+          "choice_indices": [
+            0
+          ],
+          "content": [
+            "value"
+          ],
+          "finish": [
+            {
+              "finish_reason": [
+                "null"
+              ],
+              "native_finish_reason": [
+                "null"
+              ]
+            }
+          ],
+          "usage": "missing",
+          "usage_matches_fixture": false,
+          "content_matches_fixture": [
+            true
+          ]
+        },
+        {
+          "event": "frame",
+          "choice_indices": [
+            0
+          ],
+          "content": [
+            "missing"
+          ],
+          "finish": [
+            {
+              "finish_reason": [
+                "value",
+                "stop"
+              ],
+              "native_finish_reason": [
+                "value",
+                "stop"
+              ]
+            }
+          ],
+          "usage": "value",
+          "usage_matches_fixture": true,
+          "content_matches_fixture": [
+            false
+          ]
+        },
+        {
+          "event": "done"
+        }
+      ],
+      "candidate": null,
+      "outcomes": [
+        {
+          "outcome": "failed",
+          "symptom": "missing_terminal_content",
+          "fixture_lines": [
+            [
+              "test_chat_google_text_finish_reason_and_usage",
+              179
+            ]
+          ]
+        },
+        {
+          "outcome": "failed",
+          "symptom": "missing_terminal_content",
+          "fixture_lines": [
+            [
+              "test_chat_google_text_finish_reason_and_usage",
+              179
+            ]
+          ]
+        }
+      ],
+      "repr_digest_equal": false,
+      "display_normalized_digest_equal": true
+    }
+  },
+  "controls": {
+    "refresh": [
+      {
+        "changed-list": true
+      },
+      {
+        "changed-list": true
+      }
+    ],
+    "MAX_TOKENS": [
+      {
+        "dropped-content": true
+      },
+      {
+        "dropped-content": true
+      }
+    ],
+    "SAFETY": [
+      {},
+      {}
+    ],
+    "STOP": [
+      {
+        "dropped-content": true
+      },
+      {
+        "dropped-content": true
+      }
+    ]
+  },
+  "negatives_rejected": {
+    "changed-list": true,
+    "dropped-content": true,
+    "missing-vs-null": true
+  }
+}

@@ -39,7 +39,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { ResponsiveMenu } from '../ui/responsive-menu';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
-import { BackendAvatar } from '../visual';
+import { BackendAvatar } from '../visual/BackendIcon';
 import { agentDisplayLabel, backendDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
 import { isConversationShortcutBlocked } from './chatShortcuts';
 import { NewModelsLine, NewModelsOpened } from './VibeyNewModelsHint';
@@ -180,6 +180,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const returnFocusToComposerRef = useRef(false);
   const [modelsByBackend, setModelsByBackend] = useState<Record<string, string[]>>({});
   const [modelLabelsByBackend, setModelLabelsByBackend] = useState<Record<string, Record<string, string>>>({});
+  const [modelDisplayIdsByBackend, setModelDisplayIdsByBackend] = useState<Record<string, Record<string, string>>>({});
+  const [modelFamilyIdsByBackend, setModelFamilyIdsByBackend] = useState<Record<string, Record<string, string>>>({});
   const [reasoningByBackend, setReasoningByBackend] = useState<
     Record<string, Record<string, ReasoningOption[]>>
   >({});
@@ -394,7 +396,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       api,
       backend,
       (result) => {
-        const { models, modelLabels, reasoningOptions, effortMenus, catalogRefreshPending, catalogSource } = result;
+        const { models, modelLabels, modelDisplayIds, modelFamilyIds, reasoningOptions, effortMenus, catalogRefreshPending, catalogSource } = result;
         const knownHub = hubBackendsRef.current.has(backend);
         const knownDirectTrial = directTrialBackendsRef.current.has(backend);
         // A Hub or direct trial answer marks its backend; a confirmed non-trial Direct
@@ -420,6 +422,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         setCatalogSourceByBackend((prev) => ({ ...prev, [backend]: catalogSource }));
         setModelsByBackend((prev) => ({ ...prev, [backend]: models }));
         setModelLabelsByBackend((prev) => ({ ...prev, [backend]: modelLabels ?? {} }));
+        setModelDisplayIdsByBackend((prev) => ({ ...prev, [backend]: modelDisplayIds ?? {} }));
+        setModelFamilyIdsByBackend((prev) => ({ ...prev, [backend]: modelFamilyIds ?? {} }));
         // Closed pickers anywhere name their model from this answer.
         rememberModelLabels(backend, modelLabels ?? {});
         // An unread Hub says nothing about which models run fast.
@@ -460,18 +464,46 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
 
   const models = modelsByBackend[backend] ?? [];
   const modelLabels = modelLabelsByBackend[backend] ?? {};
+  const modelDisplayIds = modelDisplayIdsByBackend[backend] ?? {};
+  const modelFamilyIds = modelFamilyIdsByBackend[backend] ?? {};
   const backendReasoning = reasoningByBackend[backend] ?? EMPTY_REASONING_OPTIONS;
   const isDirectTrialCatalog = catalogSourceByBackend[backend] === 'assistant_trial';
   const assistantOwnedModel = !backendOffersModels || (isDirectTrialCatalog && models.length === 0);
+  // Efforts and stale-choice checks are catalog answers too. Until this
+  // backend's read has answered (first open, or the read after a Settings visit
+  // dropped the last one), the fallback ladder could offer an effort the
+  // current model rejects, so the column waits with the model column instead.
+  const catalogAnswered = Object.prototype.hasOwnProperty.call(reasoningByBackend, backend);
+  // A route already pointing at a model the current routeable menu no longer
+  // offers (e.g. a retained Model Hub model with routeable=false) keeps its
+  // current choice visible as the active row to change, never silently replaced
+  // and never re-offered once switched away.
+  const selectedModel = agentLocked ? effectiveModel : currentModel;
+  const staleSelectedModel =
+    catalogAnswered
+    && !assistantOwnedModel
+    && Boolean(selectedModel)
+    && !models.includes(selectedModel!)
+      ? selectedModel!
+      : null;
   // Show the search field only when the list is long enough to warrant it, so
   // claude/codex (a handful of models) stay uncluttered.
   const showModelSearch = models.length > 8;
   const trimmedQuery = modelQuery.trim().toLowerCase();
+  const showStaleSelectedModel = Boolean(
+    staleSelectedModel
+    && (
+      !trimmedQuery
+      || staleSelectedModel.toLowerCase().includes(trimmedQuery)
+      || modelOptionLabel(staleSelectedModel, modelLabels).toLowerCase().includes(trimmedQuery)
+    ),
+  );
   const filteredModels = trimmedQuery
     ? models.filter(
         (m) =>
           m.toLowerCase().includes(trimmedQuery) ||
-          modelOptionLabel(m, modelLabels).toLowerCase().includes(trimmedQuery),
+          modelOptionLabel(m, modelLabels).toLowerCase().includes(trimmedQuery) ||
+          (modelFamilyIds[m]?.toLowerCase().includes(trimmedQuery) ?? false),
       )
     : models;
   const resolvedHighlightedModel = useMemo(() => {
@@ -486,15 +518,11 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const previewModel = compact && open && !agentPage && keyboardNavActive
     ? resolvedHighlightedModel
     : currentModel;
-  // Efforts are a catalog answer too. Until this backend's read has answered
-  // (first open, or the read after a Settings visit dropped the last one), the
-  // fallback ladder could offer an effort the current model rejects, so the
-  // column waits with the model column instead.
-  const catalogAnswered = Object.prototype.hasOwnProperty.call(reasoningByBackend, backend);
-  // For a direct assistant_trial catalog, resolve efforts against the inherited
-  // Agent model when the session has no explicit model override (including locked
-  // Bot routes), while keeping empty options when neither supplies a model.
-  const effortLookupModel = isDirectTrialCatalog ? (previewModel ?? effectiveModel) : previewModel;
+  // Resolve efforts against the inherited Agent model when the session has no
+  // explicit model override (including locked Bot routes) so declared family
+  // efforts and exact-route refusals follow the inherited member without
+  // materializing it into the session override on an effort-only change.
+  const effortLookupModel = previewModel ?? effectiveModel;
   const effortOptions = useMemo(
     () => (
       catalogAnswered
@@ -507,11 +535,11 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     [agentPage, assistantOwnedModel, backend, backendReasoning, catalogAnswered, compact, effortLookupModel, isDirectTrialCatalog, keyboardNavActive, open, resolvedHighlightedModel],
   );
   const effortMenus = effortMenusByBackend[backend];
-  const effortNotOn = (previewModel && effortMenus?.[previewModel]?.not_on) || null;
+  const effortNotOn = (effortLookupModel && effortMenus?.[effortLookupModel]?.not_on) || null;
   // Routing now refuses the saved effort on every hop: it is out of the menu, but
   // the route still sends it, so it shows as itself and says so.
   const refusedEffort = catalogAnswered && previewModel === currentModel && draftEffort === undefined
-    ? refusedSavedEffort(currentEffort, currentModel, effortMenus)
+    ? refusedSavedEffort(currentEffort, effortLookupModel, effortMenus)
     : null;
   const rawPreviewEffort = draftEffort !== undefined ? draftEffort : (currentEffort ?? null);
   const previewEffort = useMemo(() => {
@@ -575,8 +603,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     }
     applyPatch(patch);
   };
-  // Added in place, the new model is the one picked; the next open reads the
-  // list again, as every Hub open does.
+  // Added in place, the new model is the one picked when routeable; the next
+  // open reads the list again, as every Hub open does.
   const addModel = useAddModelDialog(backend, open, (model, catalog) => {
     loadedModelBackendsRef.current.delete(backend);
     // The list the add left is the catalog now: the new model's efforts decide
@@ -584,10 +612,12 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     if (catalog) {
       setModelsByBackend((prev) => ({ ...prev, [backend]: catalog.models }));
       setModelLabelsByBackend((prev) => ({ ...prev, [backend]: catalog.modelLabels ?? {} }));
+      setModelDisplayIdsByBackend((prev) => ({ ...prev, [backend]: catalog.modelDisplayIds ?? {} }));
+      setModelFamilyIdsByBackend((prev) => ({ ...prev, [backend]: catalog.modelFamilyIds ?? {} }));
       setReasoningByBackend((prev) => ({ ...prev, [backend]: catalog.reasoningOptions ?? {} }));
       setEffortMenusByBackend((prev) => ({ ...prev, [backend]: catalog.effortMenus ?? {} }));
     }
-    pickModel(model, catalog?.reasoningOptions ?? backendReasoning);
+    if (model) pickModel(model, catalog?.reasoningOptions ?? backendReasoning);
   });
   const openNewAgent = () => {
     setOpen(false);
@@ -718,6 +748,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         if (catalog) {
           setModelsByBackend((prev) => ({ ...prev, vibey: catalog.models }));
           setModelLabelsByBackend((prev) => ({ ...prev, vibey: catalog.modelLabels ?? {} }));
+          setModelDisplayIdsByBackend((prev) => ({ ...prev, vibey: catalog.modelDisplayIds ?? {} }));
+          setModelFamilyIdsByBackend((prev) => ({ ...prev, vibey: catalog.modelFamilyIds ?? {} }));
           setReasoningByBackend((prev) => ({ ...prev, vibey: catalog.reasoningOptions ?? {} }));
           setEffortMenusByBackend((prev) => ({ ...prev, vibey: catalog.effortMenus ?? {} }));
           rememberModelLabels('vibey', catalog.modelLabels ?? {});
@@ -739,7 +771,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           currentOrigin.backend === 'vibey' &&
           currentOrigin.agent === startOrigin.agent &&
           currentOrigin.model === startOrigin.model;
-        if (routeUnchanged) {
+        const routeableAdded = !catalog || catalog.models.includes(candidate.id);
+        if (routeUnchanged && routeableAdded) {
           pickModelRef.current(candidate.id, catalog?.reasoningOptions ?? backendReasoningRef.current);
         }
       } finally {
@@ -917,7 +950,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
 
   // The model list body — search, loading/empty states, rows — is shared; only
   // how a row presents its name differs.
-  const modelListBody = (renderRow: (model: string) => React.ReactNode) => (
+  const modelListBody = (renderRow: (model: string, staleSelected: boolean) => React.ReactNode) => (
     <>
       {showModelSearch ? (
         <div className="sticky top-0 z-10 -mx-1.5 mb-1 bg-panel px-1.5 pb-1 pt-0.5">
@@ -984,12 +1017,15 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           <Loader2 className="size-3 animate-spin" />
           {t('common.loading')}
         </div>
-      ) : models.length === 0 ? (
+      ) : models.length === 0 && !showStaleSelectedModel ? (
         <div className="px-2 py-3 text-[11px] text-muted">{t('chat.picker.noModels')}</div>
-      ) : filteredModels.length === 0 ? (
+      ) : filteredModels.length === 0 && !showStaleSelectedModel ? (
         <div className="px-2 py-3 text-[11px] text-muted">{t('chat.picker.noModelMatch')}</div>
       ) : (
-        filteredModels.map(renderRow)
+        <>
+          {showStaleSelectedModel && staleSelectedModel && renderRow(staleSelectedModel, true)}
+          {filteredModels.map((model) => renderRow(model, false))}
+        </>
       )}
       {showNewModelsHint && (
         <NewModelsOpened
@@ -1252,7 +1288,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     };
     const pickCompactEffort = (effort: string | null) => {
       const patch: AgentRoutePatch = { reasoning_effort: effort };
-      if (keyboardNavActive && resolvedHighlightedModel && resolvedHighlightedModel !== currentModel) {
+      const modelStaged = draftModel !== undefined || trimmedQuery.length > 0;
+      if (keyboardNavActive && modelStaged && resolvedHighlightedModel && resolvedHighlightedModel !== currentModel) {
         patch.model = resolvedHighlightedModel;
       }
       setDraftModel(undefined);
@@ -1299,31 +1336,32 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           </button>
         )}
         <RouteColumn title={t('chat.picker.model')} className={clsx('max-h-[40vh]', !agentLocked && 'border-t border-border')}>
-          {modelListBody((model) => {
+          {modelListBody((model, staleSelected) => {
             const label = modelOptionLabel(model, modelLabels);
-            const active = model === currentModel;
-            const highlighted = keyboardNavActive && model === resolvedHighlightedModel;
+            const subtitleId = modelDisplayIds[model] ?? model;
+            const active = staleSelected || model === currentModel;
+            const highlighted = !staleSelected && keyboardNavActive && model === resolvedHighlightedModel;
             return (
               <RouteItem
-                key={model}
+                key={staleSelected ? `stale:${model}` : model}
                 active={active}
                 highlighted={highlighted}
-                disabled={loadingModels}
+                disabled={!staleSelected && loadingModels}
                 aria-current={highlighted ? 'true' : undefined}
                 data-model={model}
                 data-highlighted={highlighted ? 'true' : undefined}
-                buttonRef={(node) => {
+                buttonRef={staleSelected ? undefined : (node) => {
                   if (node) modelItemRefs.current.set(model, node);
                   else modelItemRefs.current.delete(model);
                 }}
-                onClick={() => pickCompactModel(model)}
+                onClick={() => (staleSelected ? setOpen(false) : pickCompactModel(model))}
               >
                 <span className="flex min-w-0 flex-1 flex-col">
                   <span className="whitespace-normal break-words font-semibold leading-snug">
                     <ModelName label={label} />
                   </span>
-                  {label !== model && (
-                    <span className="whitespace-normal break-words font-mono text-[10px] leading-snug text-muted">{model}</span>
+                  {subtitleId !== label && (
+                    <span className="whitespace-normal break-words font-mono text-[10px] leading-snug text-muted">{subtitleId}</span>
                   )}
                 </span>
                 {active && <Check className="size-3.5 shrink-0" />}
@@ -1548,21 +1586,37 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
               and Add model rows pin to the nearest scroll box, and a column that
               never scrolls would leave them at the far ends of a long list. */}
           <RouteColumn title={t('chat.picker.model')} className="max-h-[45vh]">
-            {modelListBody((model) => (
-              <RouteItem
-                key={model}
-                active={model === currentModel}
-                disabled={loadingModels}
-                onClick={() => pickModel(model)}
-              >
-                {/* Full id always visible (wraps instead of truncating); the
-                    provider/vendor prefix on OpenCode ids is de-emphasized so the
-                    model name itself stands out. */}
-                <span className="min-w-0 flex-1 whitespace-normal break-words text-left font-mono text-[11px] leading-snug">
-                  <ModelName label={modelOptionLabel(model, modelLabels)} />
-                </span>
-              </RouteItem>
-            ))}
+            {modelListBody((model, staleSelected) => {
+              const label = modelOptionLabel(model, modelLabels);
+              const familyDisplayId = modelDisplayIds[model];
+              return (
+                <RouteItem
+                  key={staleSelected ? `stale:${model}` : model}
+                  active={staleSelected || model === currentModel}
+                  disabled={!staleSelected && loadingModels}
+                  data-model={model}
+                  onClick={() => (staleSelected ? setOpen(false) : pickModel(model))}
+                >
+                  {familyDisplayId ? (
+                    <span className="flex min-w-0 flex-1 flex-col text-left">
+                      <span className="whitespace-normal break-words font-semibold leading-snug">
+                        <ModelName label={label} />
+                      </span>
+                      {familyDisplayId !== label && (
+                        <span className="whitespace-normal break-words font-mono text-[10px] leading-snug text-muted">{familyDisplayId}</span>
+                      )}
+                    </span>
+                  ) : (
+                    /* Full id always visible (wraps instead of truncating); the
+                        provider/vendor prefix on OpenCode ids is de-emphasized so the
+                        model name itself stands out. */
+                    <span className="min-w-0 flex-1 whitespace-normal break-words text-left font-mono text-[11px] leading-snug">
+                      <ModelName label={label} />
+                    </span>
+                  )}
+                </RouteItem>
+              );
+            })}
           </RouteColumn>
 
           {/* Column 3 — Effort (uses per-model catalog entries when available) */}

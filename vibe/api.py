@@ -9666,9 +9666,9 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
         efforts = (
             []
             if row.get("supports_reasoning") is False
-            else [effort for effort in row.get("reasoning_efforts") or [] if effort not in omitted]
+            else [effort for effort in row.get("family_efforts", row.get("reasoning_efforts")) or [] if effort not in omitted]
         )
-        entry: dict = {"value": model_id, "label": row.get("display_name") or model_id, "reasoning_efforts": efforts}
+        entry: dict = {"value": model_id, "label": row.get("display_name") or row.get("family_id") or model_id, "reasoning_efforts": efforts}
         if row.get("fast_mode") is True:
             entry["fast"] = "unconfirmed" if row.get("fast_mode_confirmed") is False else "offered"
         models.append(entry)
@@ -12907,6 +12907,7 @@ _ALLOWED_DEP_INSTALLS = {
     "model-hub-engine",
     "show-runtime",
     "tmux",
+    "voice-hardware",
 }
 _STARTUP_DEPENDENCY_RECONCILE_LOCK = threading.Lock()
 _STARTUP_DEPENDENCY_STATE_LOCK = threading.Lock()
@@ -13575,6 +13576,25 @@ def reconcile_startup_dependencies() -> dict:
         _STARTUP_DEPENDENCY_RECONCILE_LOCK.release()
 
 
+def _prepare_voice_hardware_job(job_id: str) -> dict:
+    """Install voice hardware's codec, publishing each step (download, verify, enable) to the job."""
+    from core import voice_codec_runtime
+
+    def progress(step: str) -> None:
+        with _AGENT_INSTALL_JOB_LOCK:
+            current = _AGENT_INSTALL_JOBS.get(job_id)
+            if current is not None:
+                current["step"] = step
+
+    result = voice_codec_runtime.install(progress)
+    if result.get("ok"):
+        return {"ok": True, "message": "Voice hardware plugin ready.", "output": None, "error": None,
+                "plugin": {key: result.get(key) for key in ("state", "source", "version")}}
+    # Only the classified failure leaves; the Owner sees it as one plain reason.
+    return {"ok": False, "message": result.get("error") or "failed", "error": result.get("error") or "failed",
+            "output": None}
+
+
 def start_dependency_install_job(dep: str) -> dict:
     """Install/repair a required local dependency in a background job.
 
@@ -13598,6 +13618,7 @@ def start_dependency_install_job(dep: str) -> dict:
         "path": None,
         "started_at": now,
         "finished_at": None,
+        **({"step": None, "error": None} if dep == "voice-hardware" else {}),
     }
     with _AGENT_INSTALL_JOB_LOCK:
         _prune_agent_install_jobs(now)
@@ -13620,6 +13641,8 @@ def start_dependency_install_job(dep: str) -> dict:
                 result = _prepare_show_runtime_job()
             elif dep == "tmux":
                 result = _prepare_tmux_job()
+            elif dep == "voice-hardware":
+                result = _prepare_voice_hardware_job(job_id)
             else:
                 result = {"ok": False, "message": f"Unknown dependency: {dep}", "output": None}
             ok = bool(result.get("ok"))

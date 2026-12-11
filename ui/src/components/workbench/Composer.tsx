@@ -2,6 +2,7 @@ import { desktopVoiceLock } from '../../lib/desktopVoiceLock';
 import type { TranslationKey } from '@/i18n/types';
 import {
   forwardRef,
+  memo,
   Suspense,
   useCallback,
   useEffect,
@@ -606,7 +607,7 @@ const isEditableTarget = (target: EventTarget | null): boolean => (
 // Shared by the chat view (ChatPage) and the Workbench home so both use one input
 // component instead of each hand-rolling its own. Owns its draft value; callers
 // react via onSend / onDraftChange. ui/design: chat/composer/draft.
-export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer({
+export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   onSend,
   busy = false,
   onStop,
@@ -2497,16 +2498,71 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     </div>
   );
 
+  const onDraftChangeRef = useLatestRef(onDraftChange);
+  const attachmentsLengthRef = useLatestRef(attachments.length);
+  const uploadFilesRef = useLatestRef(uploadFiles);
+  const submitRef = useLatestRef(submit);
+
+  const handleMentionChange = useCallback(
+    (
+      text: string,
+      references: MentionReference[],
+      isDraftSeed?: boolean,
+      isVoicePreview?: boolean,
+      isProgrammaticClear?: boolean,
+    ) => {
+      // The editor owns the text; keep the live copy in a ref (no
+      // re-render) so a fast IME isn't interrupted mid-insert, and only
+      // re-render when the empty/non-empty state actually flips (React
+      // bails on an unchanged boolean). Send/draft read valueRef/text.
+      valueRef.current = text;
+      referencesRef.current = references;
+      setHasText(text.trim().length > 0);
+      // A mount-time draft RESTORE is not a user edit: re-persisting it
+      // is at best a redundant write, and under a stale-props remount it
+      // would save the previous session's draft under this session id
+      // (mirrors the plain-textarea path, whose seeding never saves).
+      if (!isDraftSeed && !isProgrammaticClear) draftEditedRef.current = true;
+      if (!isDraftSeed && !isProgrammaticClear && !text.trim() && !attachmentsLengthRef.current) {
+        setInputSurface(undefined);
+      }
+      if (!isDraftSeed && !isVoicePreview && !isProgrammaticClear) onDraftChangeRef.current?.(text);
+    },
+    [attachmentsLengthRef, onDraftChangeRef],
+  );
+  const handleMentionSubmit = useCallback(() => {
+    void submitRef.current();
+  }, [submitRef]);
+  const handleMentionPasteFiles = useCallback(
+    (files: File[]) => {
+      void uploadFilesRef.current(files);
+    },
+    [uploadFilesRef],
+  );
+  const canPasteMentionFiles = mediaEnabled && !disabled && !voiceDraftReadOnly;
+  const editorPlaceholder = busyControls ? busyPlaceholder ?? t('chat.compose.placeholderBusy') : idlePlaceholder;
   const inputControl = (
     <>
         {useMentions ? (
-          // Loaded with the chat page, so this does not suspend there; the
-          // boundary only keeps a late editor from blanking the page around it.
-          <Suspense fallback={null}>
+          // Reserve the single-line MentionEditor height (min-h-9, 36 px) while
+          // the lazy editor chunk loads so opening a chat does not shrink the
+          // transcript viewport after its initial pin-to-bottom.
+          <Suspense
+            fallback={(
+              <div
+                aria-hidden="true"
+                className="relative min-h-9 min-w-0 flex-1 py-2 text-[13px] leading-5"
+              >
+                <div className="pointer-events-none absolute inset-x-0 top-2 truncate select-none text-[13px] leading-5 text-muted">
+                  {editorPlaceholder}
+                </div>
+              </div>
+            )}
+          >
           <DeferredMentionEditor
             ref={mentionRef}
             className="flex-1"
-            placeholder={busyControls ? busyPlaceholder ?? t('chat.compose.placeholderBusy') : idlePlaceholder}
+            placeholder={editorPlaceholder}
             disabled={disabled || voiceDraftReadOnly}
             autoFocus={autoFocus}
             initialText={initialDraft}
@@ -2521,28 +2577,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             // editor is also set non-editable while disabled, which should keep
             // the paste event from reaching Lexical at all — this is the
             // explicit gate rather than a reliance on that.
-            onPasteFiles={mediaEnabled && !disabled && !voiceDraftReadOnly
-              ? (files) => void uploadFiles(files)
-              : undefined}
-            onChange={(text, references, isDraftSeed, isVoicePreview, isProgrammaticClear) => {
-              // The editor owns the text; keep the live copy in a ref (no
-              // re-render) so a fast IME isn't interrupted mid-insert, and only
-              // re-render when the empty/non-empty state actually flips (React
-              // bails on an unchanged boolean). Send/draft read valueRef/text.
-              valueRef.current = text;
-              referencesRef.current = references;
-              setHasText(text.trim().length > 0);
-              // A mount-time draft RESTORE is not a user edit: re-persisting it
-              // is at best a redundant write, and under a stale-props remount it
-              // would save the previous session's draft under this session id
-              // (mirrors the plain-textarea path, whose seeding never saves).
-              if (!isDraftSeed && !isProgrammaticClear) draftEditedRef.current = true;
-              if (!isDraftSeed && !isProgrammaticClear && !text.trim() && !attachments.length) {
-                setInputSurface(undefined);
-              }
-              if (!isDraftSeed && !isVoicePreview && !isProgrammaticClear) onDraftChange?.(text);
-            }}
-            onSubmit={submit}
+            onPasteFiles={canPasteMentionFiles ? handleMentionPasteFiles : undefined}
+            onChange={handleMentionChange}
+            onSubmit={handleMentionSubmit}
           />
           </Suspense>
         ) : (
@@ -2579,7 +2616,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             // button was inert). Fixed here so every caller inherits it.
             disabled={disabled}
             readOnly={voiceDraftReadOnly}
-            placeholder={busyControls ? busyPlaceholder ?? t('chat.compose.placeholderBusy') : idlePlaceholder}
+            placeholder={editorPlaceholder}
             className="max-h-40 min-h-9 min-w-0 flex-1 resize-none bg-transparent py-2 text-[13px] leading-5 text-foreground outline-none placeholder:text-muted"
           />
         )}
@@ -2832,4 +2869,4 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
     </div>
   );
-});
+}));

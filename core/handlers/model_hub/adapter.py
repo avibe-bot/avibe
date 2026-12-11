@@ -351,6 +351,8 @@ class RawCallOutcome:
     # Only the exact, typed Responses SSE failure can supply this per-attempt fact.
     responses_transport_failure: bool = False
     probe_text: ProbeText | None = field(default=None, repr=False)
+    # The managed engine's exact pre-egress refusal of the routed model. No upstream code is inferred.
+    local_model_unregistered: bool = False
 
 
 class ObservationOutcome(str, Enum):
@@ -370,10 +372,15 @@ class ObservationDiscovery(str, Enum):
 
 @dataclass(frozen=True)
 class DiscoveredModel:
-    """One model inventory row and the only upstream metadata v1 retains."""
+    """A registered transport identity and its credential-scoped declarations."""
 
     id: str
     supported_parameters: tuple[str, ...] | None = None
+    family_id: str | None = None
+    family_level: str | None = None
+    family_default: bool = False
+    tier_roles: tuple[str, ...] = ()
+    selectable: str = 'unknown'
 
 
 @dataclass(frozen=True)
@@ -391,9 +398,10 @@ class ApiKeyModelsCheck:
 class ModelInventory(tuple):
     """A sequence with the admitted engine identity retained for later writes."""
 
-    def __new__(cls, models, *, engine_release: str | None = None):
+    def __new__(cls, models, *, engine_release: str | None = None, family_status: str | None = None):
         result = super().__new__(cls, models)
         result.engine_release = engine_release
+        result.family_status = family_status or getattr(models, 'family_status', None)
         return result
 
 
@@ -548,7 +556,7 @@ def make_source_observation(
             authenticated=authenticated,
             protocol=protocol,
             discovery=discovery,
-            models=tuple(models),
+            models=models if isinstance(models, ModelInventory) else tuple(models),
         )
     )
 
@@ -673,6 +681,16 @@ class EngineAdapter(Protocol):
     async def stop(self) -> None: ...
 
     async def status(self) -> EngineStatus: ...
+
+    async def registered_source_models(self) -> dict[str, frozenset[str]] | None:
+        """Current engine registrations by bound Hub inference Source; never starts the engine.
+
+        None means no complete, current listing. An empty set means the engine
+        lists no model under that binding; a missing key is not a binding.
+        These are transport names, not upstream entitlements: API-key routes can
+        add passthrough targets and image registration is endpoint-specific.
+        """
+        ...
 
     # --- gateway ---------------------------------------------------------
     async def gateway_token(self) -> str:

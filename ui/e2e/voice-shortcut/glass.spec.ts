@@ -1,4 +1,23 @@
-import { expect, test } from '../support/browserTest';
+import { expect, stubVoiceWorklet, test, type Page } from '../support/browserTest';
+
+/** Jump every finite animation/transition to its end state and flush layout
+ *  synchronously. Headless Linux WPEWebKit reports `visibilityState === 'visible'`
+ *  yet ticks zero `requestAnimationFrame` frames, so awaiting `anim.finished` or
+ *  `requestAnimationFrame` hangs even when `finiteCount === 0` or `playState` has
+ *  already reached `'finished'`. */
+async function settleFiniteAnimations(page: Page) {
+  await page.evaluate(() => {
+    for (const anim of document.getAnimations()) {
+      if (anim.effect?.getTiming().iterations === Infinity) continue;
+      try {
+        anim.finish();
+      } catch {
+        // Animation already cancelled or detached before finish().
+      }
+    }
+    void document.body.offsetHeight;
+  });
+}
 
 // Guards the VoiceArcOverlay frosted-glass contract on both Chromium and WebKit:
 // 1. Structural (Chromium + WebKit):
@@ -25,13 +44,7 @@ test.describe('VoiceArcOverlay frosted glass', () => {
         await page.goto(`/e2e/voice-shortcut/fixture.html?surface=glass&theme=${theme}&phase=${phase}&lang=zh`);
         const cancelTarget = page.locator('[data-voice-target="cancel"]');
         await expect(cancelTarget).toBeVisible();
-        await page.evaluate(async () => {
-          const finite = document.getAnimations().filter(
-            (anim) => anim.effect?.getTiming().iterations !== Infinity,
-          );
-          await Promise.allSettled(finite.map((anim) => anim.finished));
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        });
+        await settleFiniteAnimations(page);
 
         const audit = await page.evaluate(() => {
           const targets = Array.from(document.querySelectorAll<HTMLElement>('[data-voice-target]'));
@@ -111,13 +124,7 @@ test.describe('VoiceArcOverlay frosted glass', () => {
       await page.goto(`/e2e/voice-shortcut/fixture.html?surface=glass&theme=${theme}&phase=locked&lang=zh`);
       const cancelTarget = page.locator('[data-voice-target="cancel"]');
       await expect(cancelTarget).toBeVisible();
-      await page.evaluate(async () => {
-        const finite = document.getAnimations().filter(
-          (anim) => anim.effect?.getTiming().iterations !== Infinity,
-        );
-        await Promise.allSettled(finite.map((anim) => anim.finished));
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      });
+      await settleFiniteAnimations(page);
 
       const box = await cancelTarget.boundingBox();
       expect(box).not.toBeNull();
@@ -155,17 +162,12 @@ test.describe('VoiceArcOverlay frosted glass', () => {
         viewport: { width: 390, height: 844 },
         deviceScaleFactor: dpr,
       });
+      await stubVoiceWorklet(context);
       try {
         const page = await context.newPage();
         await page.goto(`${baseURL}/e2e/voice-shortcut/fixture.html?surface=glass&theme=dark&phase=target&lang=zh`);
         await expect(page.locator('[data-voice-target="cancel"]')).toBeVisible();
-        await page.evaluate(async () => {
-          const finite = document.getAnimations().filter(
-            (anim) => anim.effect?.getTiming().iterations !== Infinity,
-          );
-          await Promise.allSettled(finite.map((anim) => anim.finished));
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        });
+        await settleFiniteAnimations(page);
 
         const geometry = await page.evaluate(() => {
           const targets = Array.from(document.querySelectorAll<HTMLElement>('[data-voice-target]'));

@@ -6,7 +6,7 @@ import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
 import type { VibeAgentFull } from '../../context/ApiContext';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
-import { loadBackendModelsWithRefresh, modelOptionLabel, readHubBackendModels } from '../../lib/backendModels';
+import { backendModelComboboxOptions, loadBackendModelsWithRefresh, readHubBackendModels, supersedesHubAnswer } from '../../lib/backendModels';
 import { resolveEffortOptions } from '../../lib/effortOptions';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
@@ -69,17 +69,18 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
     formRef.current += 1;
     setSubmitting(false);
   }, [backend, open]);
+  const modelRefreshRef = useRef<(() => void) | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
-  // Added in place, the new model is the one the Agent will use.
+  // Added in place, the new model is the one the Agent will use when routeable.
   // The list the add saved is the catalog now, so the effort menu follows the new
   // model's own efforts before Create is pressed.
   const addModel = useAddModelDialog(backend, open, (modelId, catalog) => {
     if (catalog) {
-      setModelOptions(catalog.models.map((m) => ({ value: m, label: modelOptionLabel(m, catalog.modelLabels) })));
+      setModelOptions(backendModelComboboxOptions(catalog));
       setReasoningOptions(catalog.reasoningOptions ?? {});
       setHubAnswered(catalog.effortMenus !== undefined);
     }
-    setModel(modelId);
+    if (modelId) setModel(modelId);
   });
   const surfaceActive = useRouteSurfaceActive();
 
@@ -109,10 +110,10 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
     const cancel = loadBackendModelsWithRefresh(
       api,
       backend,
-      ({ models, modelLabels, reasoningOptions: opts, effortMenus }) => {
-        setModelOptions(models.map((m) => ({ value: m, label: modelOptionLabel(m, modelLabels) })));
-        setReasoningOptions(opts ?? {});
-        setHubAnswered(effortMenus !== undefined);
+      (catalog) => {
+        setModelOptions(backendModelComboboxOptions(catalog));
+        setReasoningOptions(catalog.reasoningOptions ?? {});
+        setHubAnswered(catalog.effortMenus !== undefined);
         setCatalogAnswered(true);
       },
       () => {
@@ -126,11 +127,28 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
     );
     return () => {
       cancel();
+      modelRefreshRef.current?.();
+      modelRefreshRef.current = null;
       setModelOptions([]);
       setHubAnswered(false);
       setCatalogAnswered(false);
     };
   }, [backend, open, api, surfaceActive]);
+
+  const refreshHubModelCatalog = () => {
+    if (!open || !surfaceActive || !hubAnswered) return;
+    modelRefreshRef.current?.();
+    modelRefreshRef.current = loadBackendModelsWithRefresh(
+      api,
+      backend,
+      (result) => {
+        if (!supersedesHubAnswer(result, true)) return;
+        setModelOptions(backendModelComboboxOptions(result));
+        setReasoningOptions(result.reasoningOptions ?? {});
+        setHubAnswered(result.effortMenus !== undefined);
+      },
+    );
+  };
 
   const modelComboboxOptions = useMemo(() => modelOptions, [modelOptions]);
   const effortOptions = useMemo(
@@ -168,6 +186,9 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
         if (fresh === 'unread') {
           setError(t('agents.create.effortUnconfirmed'));
           return;
+        }
+        if (fresh) {
+          setModelOptions(backendModelComboboxOptions(fresh));
         }
         if (fresh && effort !== null && !resolveEffortOptions(backend, model, fresh.reasoningOptions).includes(effort)) {
           // The menu follows the answer, which moves the effort to one it offers.
@@ -305,6 +326,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
               options={modelComboboxOptions}
               value={model}
               onValueChange={setModel}
+              onOpenChange={(next) => { if (next) refreshHubModelCatalog(); }}
               placeholder={t('agents.detail.modelPlaceholder')}
               emptyText={t('agents.detail.modelEmpty')}
               allowCustomValue

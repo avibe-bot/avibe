@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { createInstance } from 'i18next';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -366,5 +366,15 @@ describe('Workbench sidebar projects section', () => {
 
     expect(projectsToggle().getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByText(en.workbench.projectsEmpty)).toBeTruthy();
+  });
+
+  it('isolates Inbox hover popover state from WorkbenchSidebar project tree renders', () => {
+    renderSidebar();
+    const callsBeforeHover = hookCalls.tree.mock.calls.length;
+    const inboxTrigger = screen.getByRole('link', { name: en.workbench.nav.inbox }).parentElement!;
+
+    fireEvent.mouseEnter(inboxTrigger);
+    expect(screen.getByRole('dialog', { name: en.workbench.inbox.title })).toBeTruthy();
+    expect(hookCalls.tree.mock.calls.length).toBe(callsBeforeHover);
   });
 });

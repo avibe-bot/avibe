@@ -66,4 +66,31 @@ describe('addModelsToBackend', () => {
     };
     expect(await addModelsToBackend(lost, 'claude', [chosenCandidate(offered('x'))])).toMatchObject({ ok: true, ids: ['x'] });
   });
+
+  it('preserves a retained non-routeable row in baseline and models when appending a new pick', async () => {
+    const retainedUnrouteable: BackendModel = { ...row('gemini-3.8-flash-high'), routeable: false };
+    const existing = {
+      backend: 'claude',
+      cli_present: true,
+      mode: 'hub',
+      menu_kind: 'fixed',
+      catalog_models: [retainedUnrouteable],
+    } as AgentSupply;
+    const saved = {
+      ...existing,
+      catalog_models: [retainedUnrouteable, row('gemini-3.8-flash-tiered')],
+    } as AgentSupply;
+    const api = {
+      getAgentSources: vi.fn().mockResolvedValue(existing),
+      putAgentModels: vi.fn().mockResolvedValue(saved),
+    };
+
+    const result = await addModelsToBackend(api, 'claude', [chosenCandidate(offered('gemini-3.8-flash-tiered'))]);
+
+    expect(result).toMatchObject({ ok: true, ids: ['gemini-3.8-flash-tiered'] });
+    const [, body] = api.putAgentModels.mock.calls[0];
+    expect(body.baseline).toEqual([retainedUnrouteable]);
+    expect(body.models[0]).toEqual(retainedUnrouteable);
+    expect(body.models[1]).toMatchObject({ id: 'gemini-3.8-flash-tiered' });
+  });
 });

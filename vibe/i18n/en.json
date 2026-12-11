@@ -227,6 +227,11 @@
         "transportUnavailable": "[Avibe Harness] This run stayed queued because its chat platform never reconnected, so it was never delivered. Check the platform connection in Settings, then trigger it again.",
         "queueHoldExpired": "[Avibe Harness] This run stayed queued behind its session's turn queue for too long and was never started. Check whether that session has a stuck turn, then trigger this run again."
       },
+      "privateCallback": {
+        "ended": "The run ended. The Turn that took your message replied to the user; nothing was written back to you.",
+        "failed": "The run failed. The Turn that took your message replied to the user; nothing was written back to you.",
+        "canceled": "The run was canceled. The Turn that took your message replied to the user; nothing was written back to you."
+      },
       "fallbackResult": {
         "canceled": "The run was canceled before producing a result.",
         "failed": "The run failed before producing a result.",
@@ -1287,6 +1292,7 @@
         "catalog_tiers": "Avibe's built-in model catalog",
         "credential_expired": "credential expired",
         "request_refused": "request refused",
+        "model_unavailable": "Model not offered by this provider",
         "credential_revoked": "credential invalid or lacks permission",
         "balance_exhausted": "balance exhausted",
         "account_banned": "account unavailable",
@@ -1297,7 +1303,7 @@
         "no_eligible_source": "no provider is eligible",
         "route_unconfigured": "the route is not configured",
         "source_missing": "the configured provider no longer exists",
-        "model_unsupported": "the configured provider no longer supplies this model",
+        "model_unsupported": "Model not offered by this provider",
         "native_cli_unavailable": "CLI login is not available in this process"
       }
     },
@@ -1317,6 +1323,8 @@
       "last_upstream_failure_without_status": "Last provider error ({source}): {detail}",
       "last_connection_failure": "Last connection error ({source}): {detail}",
       "passthrough_model_unlisted": "The provider doesn't list {model}; try another model.",
+      "model_unavailable": "{source} does not offer {model} right now. Choose another model.",
+      "model_unavailable_no_source": "No source offers {model} right now. Choose another model.",
       "model_unlisted": "Model {model} is not in the {backend} model list. Choose another model to continue.",
       "request_refused": "{source} refused this request. Try again, or choose another model.",
       "request_incompatible": "This request is incompatible; switching providers will not help.",

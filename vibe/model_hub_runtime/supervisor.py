@@ -79,6 +79,33 @@ class _EngineRecord:
     identity: PersistedProcessIdentity | None = None
 
 
+@dataclass(frozen=True)
+class RegistryBindings:
+    """Address book for one applied configuration, not the next one staged on disk."""
+
+    connection: EngineConnection
+    sources: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def from_sources(cls, connection: EngineConnection, sources: list[SourceRecord]) -> RegistryBindings:
+        return cls(connection, tuple((s.source_id, s.prefix) for s in sources if s.protocol != "search"))
+
+    def read(self, timeout: float) -> dict[str, frozenset[str]] | None:
+        by_prefix = {prefix: source_id for source_id, prefix in self.sources}
+        models: dict[str, set[str]] = {source_id: set() for source_id, _ in self.sources}
+        if len(by_prefix) != len(self.sources) or len(models) != len(self.sources) or "" in by_prefix:
+            return None  # No unique attribution.
+        for routed_id in EngineClient(self.connection).list_model_ids(timeout=timeout):
+            prefix, sep, model = routed_id.partition("/")
+            if sep and prefix in by_prefix:
+                # A nested known address is not a usable raw model name. Do
+                # not leak it or silently claim the singly-addressed route.
+                if not model or model.partition("/")[0] in by_prefix:
+                    return None
+                models[by_prefix[prefix]].add(model)
+        return {source_id: frozenset(ids) for source_id, ids in models.items()}
+
+
 class EngineUnavailableError(RuntimeError):
     """The Hub path is unavailable; callers may use explicitly configured Direct mode."""
 
@@ -149,6 +176,7 @@ class EngineSupervisor:
         # The next service start samples the owner marker again; ordinary requests never stat files for it.
         self._native_opt_in = instance_opted_in()
         self._config_generation = 0
+        self._registry_bindings: RegistryBindings | None = None
         self._native_launch = ""
         self._config_loss_reported = False
         # Whether this engine process has answered a health check: before its
@@ -248,6 +276,7 @@ class EngineSupervisor:
         self, endpoint: str, http_status: int | None, os_errno: int | None = None,
     ) -> EngineConfigLostError:
         # Nothing it answered vouches for it any more, so the next call checks it.
+        self._registry_bindings = None
         self._verified_at = None
         if not self._config_loss_reported:
             self._config_loss_reported = True
@@ -357,6 +386,7 @@ class EngineSupervisor:
         expected = expected_model_names(sources, self.state_store, generation)
         stale = self._previous_model_names(previous_sources or (), generation) - set(expected)
         self._await_models_locked(client, expected, stale)
+        self._registry_bindings = RegistryBindings.from_sources(connection, sources)
         self._last_check = _utc_now()
 
     def _previous_model_names(self, previous_sources: Iterable[SourceRecord], generation: str) -> frozenset[str]:
@@ -425,7 +455,19 @@ class EngineSupervisor:
                 raise EngineUnavailableError("models.engine.health_failed", os_errno=os_errno)
             time.sleep(_STARTUP_POLL_INTERVAL_SECONDS)
 
+    def registry_bindings(self) -> RegistryBindings | None:
+        """A busy lifecycle is unknown. Never hold this lock over listing I/O."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self.lifecycle is not None and (not self.lifecycle.recovered or not self.lifecycle._ready):
+                return None
+            return self._registry_bindings if self._is_running_locked() else None
+        finally:
+            self._lock.release()
+
     def _next_generation_locked(self) -> str:
+        self._registry_bindings = None
         self._config_generation += 1
         return str(self._config_generation)
 
@@ -653,9 +695,10 @@ class EngineSupervisor:
                 os_errno=self._record_os_errno,
             )
         try:
+            sources = self.state_store.list_sources()
             write_engine_config(
                 config_path, host="127.0.0.1", port=port, auth_dir=self.state_store.auth_dir,
-                runtime_secrets=runtime_secrets, sources=self.state_store.list_sources(), state_store=self.state_store,
+                runtime_secrets=runtime_secrets, sources=sources, state_store=self.state_store,
                 generation=self._next_generation_locked(), engine_version=managed.get("version"),
                 native_responses=self.native_responses_enabled,
                 antigravity_content_profile=antigravity_content_profile_enabled(),
@@ -729,6 +772,7 @@ class EngineSupervisor:
                     manifest = self.installer._load_manifest(allow_network=False)
                     tag = manifest.payload.get("asset_release_tag") if manifest else None
                     self._published_release = tag if isinstance(tag, str) else None
+                self._registry_bindings = RegistryBindings.from_sources(connection, sources)
                 return connection
             time.sleep(min(_STARTUP_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
         os_errno = self._health_os_errno if exit_code is None else None
@@ -869,6 +913,7 @@ class EngineSupervisor:
 
         process = self._process
         self._process = None
+        self._registry_bindings = None
         self._connection = None
         self._native_launch = ""
         self._generation = None

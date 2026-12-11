@@ -14,7 +14,7 @@ Route still serves are left as they are.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -54,6 +54,7 @@ def retired_route_succession(
     stored_reasoning_effort: Optional[str],
     agent_model: Optional[str],
     agent_reasoning_effort: Optional[str],
+    declared_efforts: Callable[[str], Sequence[str] | None] | None = None,
 ) -> Optional[RouteSuccession]:
     """The successor of a Session's stored model and effort its backend's list no longer holds, else None.
 
@@ -79,6 +80,10 @@ def retired_route_succession(
         target = agent_model
     effort_pair = None
     offered = list(listed[target].reasoning_efforts) if target in listed else []
+    if stored_reasoning_effort and target in listed and declared_efforts is not None:
+        levels = declared_efforts(target)
+        if levels is not None:
+            offered = list(levels)
     if stored_reasoning_effort and offered and stored_reasoning_effort not in offered:
         successor = (
             agent_reasoning_effort

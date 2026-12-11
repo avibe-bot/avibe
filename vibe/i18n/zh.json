@@ -227,6 +227,11 @@
         "transportUnavailable": "[Avibe Harness] 本次 run 一直排队等待，因为它对应的聊天平台始终没有重新连接，消息也就无法送达。请在设置中检查该平台连接，然后重新触发。",
         "queueHoldExpired": "[Avibe Harness] 本次 run 在所属 session 的 turn 队列后面排队过久，始终没有开始执行。请检查该 session 是否有卡住的 turn，然后重新触发这次 run。"
       },
+      "privateCallback": {
+        "ended": "本次运行已结束。接手这条消息的回合回复的是用户，没有给你写回内容。",
+        "failed": "本次运行失败。接手这条消息的回合回复的是用户，没有给你写回内容。",
+        "canceled": "本次运行已取消。接手这条消息的回合回复的是用户，没有给你写回内容。"
+      },
       "fallbackResult": {
         "canceled": "本次 run 在产出结果前被取消，因此没有结果。",
         "failed": "本次 run 在产出结果前失败，因此没有结果。",
@@ -1287,6 +1292,7 @@
         "catalog_tiers": "Avibe 内置模型目录",
         "credential_expired": "凭证已过期",
         "request_refused": "请求被拒绝",
+        "model_unavailable": "该供应商不提供此模型",
         "credential_revoked": "凭据无效或无权限",
         "balance_exhausted": "余额不足",
         "account_banned": "账户不可用",
@@ -1297,7 +1303,7 @@
         "no_eligible_source": "没有适用的供应商",
         "route_unconfigured": "尚未配置路由",
         "source_missing": "已配置的供应商已不存在",
-        "model_unsupported": "已配置的供应商不再提供此模型",
+        "model_unsupported": "该供应商不提供此模型",
         "native_cli_unavailable": "当前进程无法使用 CLI 登录"
       }
     },
@@ -1317,6 +1323,8 @@
       "last_upstream_failure_without_status": "供应商最后一次报错（{source}）：{detail}",
       "last_connection_failure": "最后一次连接错误（{source}）：{detail}",
       "passthrough_model_unlisted": "供应商的模型列表里没有 {model}，换一个模型试试。",
+      "model_unavailable": "{source} 现在不提供 {model}，请换一个模型。",
+      "model_unavailable_no_source": "现在没有来源提供 {model}，请换一个模型。",
       "model_unlisted": "模型 {model} 不在 {backend} 的模型列表中。请选择其他模型后继续。",
       "request_refused": "{source} 拒绝了这次请求。可以重试，或换一个模型。",
       "request_incompatible": "此请求不兼容；切换模型供应商也无法解决。",

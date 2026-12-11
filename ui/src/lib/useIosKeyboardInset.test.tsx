@@ -171,4 +171,63 @@ describe('useIosKeyboardInset on the keyboard as iOS reports it', () => {
     expect(scrollBy).not.toHaveBeenCalled();
     scrollBy.mockRestore();
   });
+
+  it('ignores viewport resize and focusout when the surface ref is unmounted', () => {
+    function UnmountedSurface() {
+      const ref = useRef<HTMLDivElement | null>(null);
+      useIosKeyboardInset(ref);
+      return <textarea data-testid="external-composer" />;
+    }
+    const scrollBy = vi.spyOn(window, 'scrollBy').mockImplementation(() => {});
+    render(<UnmountedSurface />);
+    const composer = document.querySelector<HTMLTextAreaElement>('[data-testid="external-composer"]')!;
+    const scrollIntoView = vi.fn();
+    composer.scrollIntoView = scrollIntoView;
+
+    composer.focus();
+    keyboard(415, 120);
+    vi.advanceTimersByTime(200);
+    composer.blur();
+    vi.advanceTimersByTime(200);
+
+    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(scrollBy).not.toHaveBeenCalled();
+    scrollBy.mockRestore();
+  });
+
+  it('ignores text fields outside the surface while still managing fields inside it', () => {
+    function SurfaceWithSibling() {
+      const ref = useRef<HTMLDivElement | null>(null);
+      useIosKeyboardInset(ref);
+      return (
+        <>
+          <div ref={ref} data-testid="surface">
+            <textarea data-testid="inside-textarea" />
+          </div>
+          <textarea data-testid="outside-textarea" />
+        </>
+      );
+    }
+    render(<SurfaceWithSibling />);
+    const inside = document.querySelector<HTMLTextAreaElement>('[data-testid="inside-textarea"]')!;
+    const outside = document.querySelector<HTMLTextAreaElement>('[data-testid="outside-textarea"]')!;
+    const insideScroll = vi.fn();
+    const outsideScroll = vi.fn();
+    inside.scrollIntoView = insideScroll;
+    outside.scrollIntoView = outsideScroll;
+
+    outside.focus();
+    keyboard(415, 0);
+    vi.advanceTimersByTime(200);
+
+    expect(surface().style.height).toBe('');
+    expect(outsideScroll).not.toHaveBeenCalled();
+
+    inside.focus();
+    keyboard(415, 0);
+    vi.advanceTimersByTime(200);
+
+    expect(surface().style.height).toBe('415px');
+    expect(insideScroll).toHaveBeenCalledWith({ block: 'end', behavior: 'smooth' });
+  });
 });

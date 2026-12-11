@@ -14,20 +14,28 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.background import enqueue_run_in_connection, run_update_event_transaction
 from storage.models import agent_sessions, session_delegations
 from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
-from storage.session_delegations import IDLE_NOTICE_ACTOR_PREFIX, candidate_query, dispatched_turn_reply, eligible_pair
+from storage.session_delegations import (
+    IDLE_NOTICE_ACTOR_PREFIX,
+    candidate_query,
+    dispatched_turn_reply,
+    eligible_pair,
+    turn_took_person_input,
+)
 
 if TYPE_CHECKING:
     from core.scheduled_tasks import ScheduledTaskService
 
 
-def notice_message(session_id: str, reply: str) -> str:
-    """Build the durable receipt using the same 30,000-character Avibe result cap.
+def notice_message(session_id: str, reply: str, *, took_user_input: bool = False) -> str:
+    """Render a receipt without quoting a Turn that also took a user's message.
 
-    ``reply`` is the dispatched Turn's own last reply. Keep its formatting, and give
-    the sender a read-only query escape hatch when it exceeds the inline cap.
+    Otherwise keep the last reply's formatting up to the shared result cap, and
+    give the sender a read-only query escape hatch when it exceeds the inline cap.
     """
     from core.agent_input import _address
 
+    if took_user_input:
+        return "Read. The Turn that took your message replied to the user; nothing was written back to you."
     address = _address(session_id)[1]
     body = str(reply or "")
     if not body:
@@ -97,12 +105,14 @@ class DelegationSafetyNet:
             if target is None:
                 return False
             recipient = str(pair["recipient_session_id"])
-            title = conn.execute(select(agent_sessions.c.title).where(agent_sessions.c.id == recipient)).scalar()
+            took_user_input = turn_took_person_input(conn, pair["turn_id"])
             metadata = {
                 "source_session_id": recipient,
-                "source_session_title": title or recipient,
                 "delivery_intent": delivery_intent_for_trigger("callback"),
             }
+            if not took_user_input:
+                title = conn.execute(select(agent_sessions.c.title).where(agent_sessions.c.id == recipient)).scalar()
+                metadata["source_session_title"] = title or recipient
             authority = pair["metadata"].get(RESOURCE_USER_CONTEXT_METADATA_KEY)
             if isinstance(authority, dict):
                 metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = authority
@@ -115,7 +125,11 @@ class DelegationSafetyNet:
                 "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
                 "agent_id": target.agent_id, "agent_name": target.agent_name, "agent_backend": target.agent_backend,
                 "model": target.model, "reasoning_effort": target.reasoning_effort,
-                "prompt": notice_message(recipient, dispatched_turn_reply(conn, str(pair["run_id"]))),
+                "prompt": notice_message(
+                    recipient,
+                    "" if took_user_input else dispatched_turn_reply(conn, str(pair["run_id"])),
+                    took_user_input=took_user_input,
+                ),
                 "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
             })
             # Once and outbox commit together. The queued notice now wakes A;

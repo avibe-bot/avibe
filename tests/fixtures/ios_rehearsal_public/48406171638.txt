@@ -1,0 +1,16 @@
+[rehearsal] password_preflight=clean
+[rehearsal] password_in_public_output=false
+[rehearsal] cleanup=ok
+[rehearsal] password_preflight_result=clean
+[rehearsal] step=voice_transcribe result=failed http=0 chars=0 words_match=false ms=24255 detail=audio_failed
+[rehearsal] step=signin_password result=passed ms=68170 detail=ok
+[rehearsal] step=list_instance result=passed ms=187 detail=ok
+[rehearsal] step=open_instance result=failed ms=10626 detail=test_issue issue_phase=tap issue_type=unknown_type issue_class=unrecognized issue_line=absent issue_in_test_file=unknown issue_raw_type=other issue_callsite=row_tap ax_issues=0 consent_tapped=false consent_outcome=not_shown landing=unread account_signed_in=unknown observation=valid bar_kinds=none nav_kinds=none composer_exists=false keyboard_up=false listener_failure=false open_timeout=false web_error=false
+[rehearsal] step=open_conversation result=skipped ms=0 detail=after_failure
+[rehearsal] step=send_message result=skipped ms=0 detail=after_failure
+[rehearsal] step=agent_reply result=skipped ms=0 detail=after_failure
+[rehearsal] step=voice_consent result=skipped ms=0 detail=after_failure
+[rehearsal] step=account_and_data result=skipped ms=0 detail=after_failure
+[rehearsal] step=privacy_policy result=skipped ms=0 detail=after_failure
+[rehearsal] step=delete_account_entry result=skipped ms=0 detail=after_failure
+[rehearsal] overall=failed failed_step=voice_transcribe

@@ -345,6 +345,7 @@ jobs:
           python3 scripts/model_hub_engine_qualification.py compare-released \
             --role "$ROLE" --released "$work_record/$ROLE.json" --wheel "$WHEEL" \
             --candidate-manifest "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG/model-hub-engine-manifest.json" \
+            --provenance "$run/provenance.json" \
             --baseline "$baseline/junit/junit.xml" --baseline-exit "$BASE_EXIT" \
             --candidate "$run/junit/junit.xml" --candidate-exit "$HEAD_EXIT" \
             --components "$RUNNER_TEMP/failure-components.json" \
@@ -426,8 +427,9 @@ jobs:
           merge-multiple: true
 
       # The engines the published index lists, read through the shipped keys,
-      # and the engines the qualifying Avibe releases bundle. The signer checks
-      # this list against its own ledger before it promotes anything.
+      # the engines the qualifying Avibe releases bundle, and the packaged
+      # engine manifest pinned on this checkout. The signer checks this list
+      # against its own ledger before it promotes anything.
       - name: List the baseline engines
         shell: bash
         env:
@@ -444,6 +446,7 @@ jobs:
           for manifest in "$RUNNER_TEMP"/released/bundled-manifest-*.json; do
             args+=(--bundled "$manifest")
           done
+          args+=(--bundled vibe/model_hub_runtime/cliproxyapi_manifest.json)
           python scripts/model_hub_engine_channel.py baselines "${args[@]}"
 
       - name: Compare the hosted passthrough with every baseline

@@ -1,0 +1,33 @@
+{
+  "source_sha": "bbed47fdb2c3b86991915f2c3348f8223887ad46",
+  "tests_sha": "643075b3fa441939e4aa476e53cff747703e22a3",
+  "qual_run": "48505141806",
+  "qual_asset": "16385415577",
+  "github_sha": "8d1efc1a02f3594c95358b4dc66d0c989c474183",
+  "github_run_id": "48522354516",
+  "github_run_attempt": "1",
+  "wheel": {
+    "name": "avibe_os-3.2.8-py3-none-any.whl",
+    "bytes": 15131640,
+    "sha256": "71f37919f62ad76d4355ce6f226d288811a278a0b83250a9b7f9e0f3cb199d66",
+    "original_bundled_manifest_sha256": "1c3d8b33c65e99a783a75bdcf88461e87473e3f6f80e4163ad81093da9fab295"
+  },
+  "base": {
+    "manifest_sha256": "a86dbc79f277bd9a8edfe6390f7a4709c7414dea92015f28e287136a5ac31f92",
+    "archive": "CLIProxyAPI_8.1.12_linux_amd64.tar.gz",
+    "size_bytes": 50806176,
+    "sha256": "13f2f5c9042f5b7009e51a681e729fb2756c9cf2e97ea7fb453af240b59f8abf",
+    "binary_sha256": "fb4f22c8354867045a75b5dfa759791b9150ab4c2a0c57e163bd2ce2ffa26198"
+  },
+  "candidate": {
+    "manifest_sha256": "5b388825b55926cc8b6e4f3790d4d8392377f021b58e4643d8fce2a4ed9d2645",
+    "archive": "CLIProxyAPI_8.1.12_linux_amd64.tar.gz",
+    "size_bytes": 50864178,
+    "sha256": "0a4c4477e7b5b6615eb9e62406f37d9999573416b969d2b117071927fe0b4d9a",
+    "binary_sha256": "19680eff9c26fdaf4c65c38baf2f1a971a3b1b81a272a6d6fbd0738abe7aefe4"
+  },
+  "dependencies_sha256": "7c2d1826f6a7f1642aea6b387a18bd0855ec0f1c1ff2491f216ec30093933375",
+  "test_tree_sha256": "125cd1db2448bc7feda5e6950ea09f818aae6ff1ab0c3d51d4ad3d2056571f5b",
+  "python": "Python 3.12.16",
+  "observer_sha256": "32b77abe73fc2dd771bd9edda1d0b31093662242dc8a7a3179b9784d23fd1fd3"
+}

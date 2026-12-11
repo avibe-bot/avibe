@@ -5,7 +5,7 @@ from core.os_errors import format_os_errno
 from vibe.i18n import t
 
 
-def provider_response(outcome: RawCallOutcome, elapsed_ms: int, language: str) -> dict:
+def provider_response(outcome: RawCallOutcome, elapsed_ms: int, language: str, source_label: str) -> dict:
     text = outcome.probe_text
     status = outcome.http_status
     stage = {
@@ -19,6 +19,9 @@ def provider_response(outcome: RawCallOutcome, elapsed_ms: int, language: str) -
     if text and text.credential_error:
         stage, status = "credential", None
         local = text.error_message or text.credential_error
+    elif outcome.local_model_unregistered:
+        stage, status = "engine", None
+        local = t("modelHub.launch.model_unavailable", language, model=outcome.model_id, source=source_label)
     elif outcome.kind is RawOutcomeKind.NETWORK_ERROR:
         if outcome.error_code == "engine_withdrawn" or (outcome.error_code == "engine_down" and status in {None, 400, 401}):
             stage, status = "engine", None

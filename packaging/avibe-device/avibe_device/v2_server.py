@@ -15,15 +15,17 @@ STATUS = {"invalid_request": 400, "unauthorized": 401, "occupied": 409, "busy": 
 _RATE_WINDOW, _RATE_LIMIT, _RATE_PEERS = 10.0, 12, 256
 
 
-def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, threshold=600, settling=0.2):
+def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, threshold=None, settling=0.2):
     from aiohttp import web
     from .host import Host
-    from .server import ConnectionScope, Conversation, ScopeEnded
+    from . import listener_log
+    from .server import TRIGGER_SECONDS, ConnectionScope, Conversation, ScopeEnded
 
     app = web.Application(client_max_size=4096)
     codes: dict[str, str] = {}  # Plaintext codes exist only here, never on disk or in a log.
     peers: dict[str, list[float]] = {}
     connections: dict = {}
+    room: list[int] = []  # Non-speech frame levels carried across this listener's connections.
     selected_host = host or Host()
     stopping = False
 
@@ -81,7 +83,9 @@ def create_v2_app(store: Store, fingerprint: str, host=None, *, inactivity=20, t
         try:
             await scope.prepare(request)
             conversation = Conversation(ws, scope, inactivity=inactivity, threshold=threshold,
-                                        settling=settling, device_id=gate.binding_id)
+                                        settling=settling, device_id=gate.binding_id, trigger_timeout=TRIGGER_SECONDS, room=room,
+                                        diagnostics=lambda action, **fields: listener_log.event(
+                                            store.root, action, "runtime", **fields))
             tasks = [scope.spawn(conversation.receive()), scope.spawn(conversation.run()), scope.spawn(scope.watch())]
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -122,7 +126,7 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
                    ready=None) -> None:
     """Hold the instance listener lease until stopped. One listener per state directory."""
     from aiohttp import web
-    from . import lifecycle
+    from . import lifecycle, listener_log
 
     check_bind(bind, port)
     store = Store(root)
@@ -153,17 +157,22 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
     install_signals = stopped is None
     stopped = stopped or asyncio.Event()
     control_path = root / "control.sock"
+    def on_signal(sig):
+        listener_log.event(root, "stop_received", "signal", reason=sig.name)
+        stopped.set()
+
     try:
         if install_signals:
             for sig in (signal.SIGINT, signal.SIGTERM):
                 with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-                    loop.add_signal_handler(sig, stopped.set)
+                    loop.add_signal_handler(sig, on_signal, sig)
                     signals.append(sig)
 
         async def handle_control(reader, writer):
             try:
                 request = json.loads(await asyncio.wait_for(reader.readline(), 2))
                 if request.get("nonce") == owner["nonce"] and request.get("command") == "stop":
+                    listener_log.event(root, "stop_received", listener_log.source(request.get("source")), reason="control")
                     stop_requested.set()
                     writer.write(b'{"ok": true}\n')
                     await writer.drain()
@@ -179,6 +188,7 @@ async def serve_v2(root, *, bind: str, port: int, stopped: asyncio.Event | None 
         await runner.setup()
         await web.TCPSite(runner, bind, port, ssl_context=identity.ssl_context()).start()
         _write_listener(root, bind, port, owner)  # Only after the socket is bound.
+        listener_log.event(root, "ready", "runtime")
         if ready is not None:
             ready.set()
         while not stopped.is_set() and not stop_requested.is_set():
@@ -258,10 +268,10 @@ def _alive(owner: dict) -> bool:
         return False
 
 
-def stop_v2(root) -> None:
+def stop_v2(root, *, source: str = "cli") -> None:
     """Return only after the listener released its lease."""
     import socket
-    from . import lifecycle
+    from . import lifecycle, listener_log
 
     class _Lease:
         pass
@@ -275,11 +285,12 @@ def stop_v2(root) -> None:
             os.close(lock)
             return
         owner = json.loads((root / "serve.lock").read_text())
+        listener_log.event(root, "stop_requested", source, pid=owner["pid"])
         with contextlib.suppress(OSError, ValueError, KeyError):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(lifecycle.CONTROL_TIMEOUT)
                 client.connect(str(root / "control.sock"))
-                client.sendall(json.dumps({"command": "stop", "nonce": owner["nonce"]}).encode() + b"\n")
+                client.sendall(json.dumps({"command": "stop", "nonce": owner["nonce"], "source": listener_log.source(source)}).encode() + b"\n")
                 client.recv(64)
         deadline = time.monotonic() + 8
         while True:
@@ -288,6 +299,7 @@ def stop_v2(root) -> None:
                 os.close(lock)
                 return
             if time.monotonic() >= deadline:
+                listener_log.event(root, "stop_escalated", source, pid=owner["pid"])
                 lifecycle._terminate(lease, owner)
                 lock = lifecycle.claim(lease)
                 if lock is None:

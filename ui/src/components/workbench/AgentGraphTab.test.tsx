@@ -168,3 +168,74 @@ describe('AgentGraphDetail backend badge deduplication scope', () => {
     expect(configuredView.container.textContent).not.toContain(rawId);
   });
 });
+
+describe('AgentGraphTab SSE refresh coalescing', () => {
+  beforeEach(() => {
+    api.getAgentsGraph.mockResolvedValue({ ok: true, nodes: [], edges: [], triggers: [] });
+    api.getRunningAgents.mockResolvedValue({ ok: true, agents: [] });
+    api.listProjects.mockResolvedValue({ projects: [] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    cleanup();
+    vi.clearAllMocks();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  });
+
+  it('coalesces a burst of SSE events into one background refresh and defers while hidden', async () => {
+    vi.useFakeTimers();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    let handlers: Record<string, (() => void) | undefined> = {};
+    api.connectWorkbenchEvents.mockImplementation((h: Record<string, (() => void) | undefined>) => {
+      handlers = h;
+      return () => {};
+    });
+
+    const view = renderTab();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.getAgentsGraph).toHaveBeenCalledTimes(1);
+    api.getAgentsGraph.mockClear();
+
+    // Burst of 10 events across concurrent agents should collapse into a single trailing fetch.
+    for (let i = 0; i < 2; i += 1) {
+      handlers.onRunsUpdated?.();
+      handlers.onTurnStart?.();
+      handlers.onTurnEnd?.();
+      handlers.onSessionStatus?.();
+      handlers.onSessionActivity?.();
+    }
+    await vi.advanceTimersByTimeAsync(300);
+    expect(api.getAgentsGraph).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(350);
+    expect(api.getAgentsGraph).toHaveBeenCalledTimes(1);
+
+    // Events arriving while hidden must wait until the tab becomes visible again.
+    api.getAgentsGraph.mockClear();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    handlers.onRunsUpdated?.();
+    handlers.onSessionActivity?.();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(api.getAgentsGraph).not.toHaveBeenCalled();
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.getAgentsGraph).toHaveBeenCalledTimes(1);
+
+    // Quick visible -> event -> hide -> event -> visible within 600ms clears the
+    // pending coalesce timer so it fires only one catch-up fetch, not two.
+    api.getAgentsGraph.mockClear();
+    handlers.onTurnStart?.();
+    await vi.advanceTimersByTimeAsync(200);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    handlers.onTurnEnd?.();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.getAgentsGraph).toHaveBeenCalledTimes(1);
+
+    view.unmount();
+  });
+});

@@ -120,10 +120,12 @@ function isQuotaError(error: unknown): boolean {
     && (error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED');
 }
 
+const textEncoder = new TextEncoder();
+
 function serializedBytes(value: unknown): number | null {
   try {
     const json = JSON.stringify(value);
-    return json === undefined ? null : new TextEncoder().encode(json).length;
+    return json === undefined ? null : textEncoder.encode(json).length;
   } catch {
     return null;
   }
@@ -155,10 +157,19 @@ export function subscribeLocalSnapshotPrincipal(listener: (next: string | null) 
 }
 
 async function deleteOtherPrincipals(owner: string): Promise<void> {
+  const prefix = `${owner}\n`;
+  // Fast path on cold boot: scan only keys in a readonly transaction so we
+  // never deserialize multi-MB snapshot blobs or take a readwrite lock unless
+  // another principal's records are actually present.
+  const staleKeys = await withStore('readonly', async (store) => {
+    const keys = await settle(store.getAllKeys());
+    return keys.filter((key) => typeof key !== 'string' || !key.startsWith(prefix));
+  });
+  if (!staleKeys || staleKeys.length === 0) return;
   await withStore('readwrite', async (store) => {
-    const records = await settle(store.getAll() as IDBRequest<StoredRecord[]>);
-    for (const record of records) {
-      if (record.principal !== owner) store.delete(record.id);
+    const keys = await settle(store.getAllKeys());
+    for (const key of keys) {
+      if (typeof key !== 'string' || !key.startsWith(prefix)) store.delete(key);
     }
   });
 }

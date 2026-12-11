@@ -2,21 +2,32 @@
 
 `avibe-device` is an optional process for one CoreS3 named **Vibey**. Its
 conversation uses a configured Bot's identity and model, defaulting to **Vibey**
-(handle `main`), in a host-enforced chat-only path. Installing Avibe does not
-install or launch this plugin. It does not run an Avachan Core service.
+(handle `main`), in a host-enforced chat-only path. This package ships inside
+Avibe (the avibe-os wheel and the Desktop Runtime) but does nothing until the
+Owner turns voice hardware on and installs it in **Settings › Experimental ›
+Voice hardware**. It does not run an Avachan Core service.
 
 The installed host must include the `device.voice` private IPC interface.
 The plugin supports macOS/Linux owner-only Unix IPC; it does not load the
 Windows control descriptor or acquire its broad host bearer credential.
 The plugin only calls the host's named voice operations, never reads host
-configuration, and never receives cloud credentials. A native `libopus` library
-is required. Python dependencies are declared in this package's `pyproject.toml`.
+configuration, and never receives cloud credentials. Voice needs `libopus`,
+loaded only from the copy Avibe verified (`core/voice_codec_runtime.py`): Desktop
+on macOS ships it signed inside its Runtime, and installing only turns it on;
+Linux and CLI installs download it from a pinned release asset (sha256 and size
+checked, placed atomically). It is never searched for on the system.
 
-Build this directory as a normal Python wheel, then install that wheel in the
-same environment as the Avibe wheel. The package has its own
-`avibe-device` entry and the host provides the lazy `vibe device voicebox` entry.
-No package has been published by this change. Do not install into
-a running agent environment merely to test it.
+The host provides the lazy `vibe device voicebox` entry.
+
+## Listener diagnostics (code pairing)
+
+In the instance's voicebox state directory, `plugin.log` records UTC timestamps, listener PIDs,
+start/ready events, stop requests (settings, experiment switch, uninstall or CLI), handled signals,
+and the detached child's exit code. A source names the operation, not a person. Child stderr is
+continuously drained; only known diagnostic labels from the last 2 KiB are retained. Other text is
+redacted, not copied. The owner-only log is bounded to 128 KiB. It contains no listener addresses,
+requests, pairing codes or credentials. Logging does not restart a listener. Exit records require
+its parent to still be running; an abrupt shutdown can leave an incomplete timeline.
 
 ## Local lifecycle
 
@@ -268,7 +279,7 @@ and hosted tools without creating effects or Runs. Duplicate/restart requests,
 old records and unsupported configurations fail closed. Real ASGI tests cover
 cancellation of ASR/TTS and model work when the plugin disconnects.
 
-Run codec tests with the optional Python dependencies and native `libopus`.
-Codec cases skip when `opuslib-next` is absent; host chat/authority tests run in
-the ordinary suite. No live keys, shared endpoint, real Bot conversation,
+Codec tests install this machine's `libopus` through the production installer
+(`tests/fixtures/voice_codec.py`) and skip without one; host chat/authority
+tests run in the ordinary suite. No live keys, shared endpoint, real Bot conversation,
 service restart, device provisioning, flashing or deployment is part of these tests.

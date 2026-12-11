@@ -27,7 +27,7 @@ const AddModelsDialog = lazyPage(() =>
 export function useAddModelDialog(
   backend: string,
   enabled: boolean,
-  onAdded: (modelId: string, catalog: BackendModels | null) => void,
+  onAdded: (modelId: string | null, catalog: BackendModels | null) => void,
 ): { open: (() => void) | null; dialog: ReactNode } {
   const available = useAddModelAvailable(backend, enabled);
   // Fetched as soon as the exit is offered, so a click finds the dialog already here.
@@ -45,7 +45,13 @@ export function useAddModelDialog(
         onClose={() => setAdding(null)}
         onAdded={(ids, agent) => {
           setAdding(null);
-          if (ids[0]) onAdded(ids[0], hubCatalogModels(agent, adding));
+          const catalog = hubCatalogModels(agent, adding);
+          // Only auto-select a model the Hub catalog reports as currently routeable;
+          // a retained unrouteable addition refreshes the catalog without picking it.
+          const picked = catalog
+            ? (ids.find((id) => catalog.models.includes(id)) ?? null)
+            : (ids[0] ?? null);
+          if (picked || catalog) onAdded(picked, catalog);
         }}
       />
       </LazyDialog>

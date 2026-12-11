@@ -41,6 +41,14 @@ import {
 } from './backendCatalog';
 import { BackendModelEditorDialog } from './BackendModelEditorDialog';
 import { BackendModelPickerDialog } from './BackendModelPickerDialog';
+import { FamilyEffortChips } from './FamilyEffortChips';
+import {
+  countByFamilyId,
+  familyRowPresentation,
+  persistedBackendModel,
+  readFamilyEfforts,
+  readFamilyId,
+} from './familyDisplay';
 import { GuardDialog } from './GuardDialog';
 import { GuardImpact, type GuardPicture, type GuardPlan } from './GuardImpact';
 import { agreementCovers } from './guardedWrite';
@@ -90,7 +98,7 @@ type Announcement = {
 } | null;
 
 const matchesQuery = (model: BackendModel, query: string, renderedLabel: string): boolean =>
-  modelSearchMatches(query, [model.id, renderedLabel]);
+  modelSearchMatches(query, [model.id, renderedLabel, readFamilyId(model)]);
 
 /** A focused removal the user is being asked about, with the route preview the
  *  confirmation shows. */
@@ -605,7 +613,10 @@ export const BackendModelCatalogDialog: React.FC<{
    * write — never one this dialog composed.
    */
   const putBody = (baselineModels: BackendModel[], requested: BackendModel[], confirmed?: GuardPlan): BackendModelsPut => {
-    const body: BackendModelsPut = { baseline: baselineModels, models: requested };
+    const body: BackendModelsPut = {
+      baseline: baselineModels.map(persistedBackendModel),
+      models: requested.map(persistedBackendModel),
+    };
     if (confirmed) {
       body.force = true;
       body.would_remove_hops = [...confirmed.hops];
@@ -822,12 +833,18 @@ export const BackendModelCatalogDialog: React.FC<{
     }
   };
 
+  const familyCounts = countByFamilyId(draft);
+  const actionModelLabel = (model: BackendModel): string => {
+    const familyId = readFamilyId(model);
+    if (familyId && (familyCounts.get(familyId) ?? 0) > 1) return model.id;
+    return model.display_name ?? familyId ?? model.id;
+  };
   const rowActions = (model: BackendModel) => (
     <div className="flex shrink-0 items-center gap-1.5">
       <button
         type="button"
         className="model-hub-catalog-action"
-        aria-label={t('settings.models.gateway.catalog.edit', { model: model.display_name ?? model.id }) as string}
+        aria-label={t('settings.models.gateway.catalog.edit', { model: actionModelLabel(model) }) as string}
         disabled={busy}
         onClick={() => setEditing({ model })}
       >
@@ -836,7 +853,7 @@ export const BackendModelCatalogDialog: React.FC<{
       <button
         type="button"
         className="model-hub-catalog-action model-hub-catalog-action--danger"
-        aria-label={t('settings.models.gateway.catalog.remove', { model: model.display_name ?? model.id }) as string}
+        aria-label={t('settings.models.gateway.catalog.remove', { model: actionModelLabel(model) }) as string}
         disabled={busy}
         onClick={() => dropModel(model.id)}
       >
@@ -846,6 +863,24 @@ export const BackendModelCatalogDialog: React.FC<{
   );
 
   const rowBody = (model: BackendModel) => {
+    const familyId = readFamilyId(model);
+    const presentation = familyRowPresentation(model, familyId ? (familyCounts.get(familyId) ?? 1) : 1);
+    const familyEfforts = readFamilyEfforts(model);
+    if (presentation) {
+      return (
+        <span className="flex min-w-0 flex-1 flex-col" data-catalog-model-id={model.id}>
+          {presentation.displayName ? (
+            <>
+              <span className="model-hub-catalog-name truncate">{presentation.displayName}</span>
+              <span className="model-hub-catalog-id truncate font-mono">{presentation.displayId}</span>
+            </>
+          ) : (
+            <span className="model-hub-catalog-name truncate font-mono">{presentation.displayId}</span>
+          )}
+          {familyEfforts.length > 0 && <FamilyEffortChips efforts={familyEfforts} className="mt-1" />}
+        </span>
+      );
+    }
     const renderedLabel = displayLabel(model);
     return (
       <span className="flex min-w-0 flex-1 flex-col">

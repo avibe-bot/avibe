@@ -3,6 +3,7 @@
 // Settings › Experimental › Voice hardware (ui/design settings/cores3/*): Owner-only, opening the
 // page only reads status, every transition is an explicit press, no polling, no device identity
 // from the browser, wrong codes fail in place, Unpair is conditional on the binding shown.
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
@@ -35,7 +36,7 @@ const installed = (overrides: Record<string, unknown> = {}) => ({
 const binding = { binding_id: 'b'.repeat(32), device_id: '02:00:00:00:00:01', bot: 'main', confirmed: false };
 const answer = (body: unknown, code = 200) => new Response(JSON.stringify(body), { status: code });
 
-async function renderPage(role: InstanceAuthorizationValue['instanceRole'], lng = 'en', path = '/settings/experimental/voicebox') {
+async function renderPage(role: InstanceAuthorizationValue['instanceRole'], lng = 'en', path = '/settings/experimental/voicebox', strict = false) {
   const i18n = createInstance();
   await i18n.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } }, interpolation: { escapeValue: false } });
   const auth: InstanceAuthorizationValue = {
@@ -44,7 +45,7 @@ async function renderPage(role: InstanceAuthorizationValue['instanceRole'], lng 
     instanceRole: role,
     capabilities: role ? capabilitiesFor(role) : DENIED_INSTANCE_CAPABILITIES,
   };
-  return render(
+  const page = (
     <I18nextProvider i18n={i18n}>
       <InstanceAuthorizationContext.Provider value={auth}>
         <MemoryRouter initialEntries={[path]}>
@@ -55,14 +56,15 @@ async function renderPage(role: InstanceAuthorizationValue['instanceRole'], lng 
           </Routes>
         </MemoryRouter>
       </InstanceAuthorizationContext.Provider>
-    </I18nextProvider>,
+    </I18nextProvider>
   );
+  return render(strict ? <StrictMode>{page}</StrictMode> : page);
 }
 
 function routeApi(handlers: Record<string, (init?: RequestInit) => Response>) {
   apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
     const key = `${init?.method ?? 'GET'} ${path}`;
-    const handler = handlers[key];
+    const handler = handlers[key] ?? handlers[key.split('?')[0]];  // The model query reads the same status.
     if (handler) return handler(init);
     if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
     if (path === '/api/settings/experimental/bot-replies') return answer({ enabled: false });
@@ -168,15 +170,134 @@ describe('voice hardware settings', () => {
     expect(screen.getByText('Stop it first to change this.')).toBeTruthy();
   });
 
-  it.each([['missing', 'Install voice hardware support on this computer'], ['outdated', 'Update voice hardware support on this computer']])(
-    'treats a %s plugin as a normal state with a guide', async (reason, title) => {
-      routeApi({ [`GET ${BASE}`]: () => answer({ ok: true, installed: false, reason, bots }) });
-      await renderPage('owner');
-      expect(await screen.findByText(title)).toBeTruthy();
-      fireEvent.click(screen.getByRole('button', { name: 'Installed — check again' }));
-      await waitFor(() => expect(calls().filter((call) => call === `GET ${BASE}`)).toHaveLength(2));
-    },
-  );
+  const MODELS = [{ id: 'm5stack-cores3', name: 'M5Stack CoreS3' }];
+  const common = (overrides: Record<string, unknown> = {}) => ({
+    ok: true, enabled: true, model: 'm5stack-cores3', models: MODELS, host_name: 'Studio Mac',
+    plugin: { state: 'missing', source: 'shipped', version: null, download_size: null }, bots, ...overrides,
+  });
+  const notInstalled = (overrides: Record<string, unknown> = {}) => ({ installed: false, reason: null, ...common(overrides) });
+
+  it('turns voice hardware on from the page, then offers the install', async () => {
+    let state = notInstalled({ enabled: false });
+    routeApi({
+      [`GET ${BASE}`]: () => answer(state),
+      [`PUT ${BASE}/enabled`]: (init) => {
+        expect(JSON.parse(String(init?.body))).toEqual({ enabled: true });
+        state = notInstalled();
+        return answer(state);
+      },
+    });
+    await renderPage('owner');
+    expect((await screen.findByLabelText('Hardware model') as HTMLSelectElement).value).toBe('m5stack-cores3');
+    expect(screen.queryByRole('button', { name: 'Install' })).toBeNull();
+    fireEvent.click(screen.getByRole('switch', { name: 'Turn on voice hardware' }));
+    expect(await screen.findByRole('button', { name: 'Install' })).toBeTruthy();
+    expect(screen.getByText(/Studio Mac/)).toBeTruthy();
+  });
+
+  it('installs on this page with steps, then shows pairing', async () => {
+    let state = notInstalled();
+    let polls = 0;
+    routeApi({
+      [`GET ${BASE}`]: () => answer(state),
+      [`POST ${BASE}/plugin`]: (init) => {
+        expect(JSON.parse(String(init?.body))).toEqual({ action: 'install', model: 'm5stack-cores3' });
+        return answer({ ok: true, job: { job_id: 'j1', status: 'running', step: 'verify', error: null } });
+      },
+      [`GET ${BASE}/plugin/j1`]: () => {
+        polls += 1;
+        if (polls < 2) return answer({ ok: true, job: { job_id: 'j1', status: 'running', step: 'enable', error: null } });
+        state = { ...installed(), ...common({ plugin: { state: 'installed', source: 'shipped', version: '1.5.2', download_size: null } }), installed: true };
+        return answer({ ok: true, job: { job_id: 'j1', status: 'succeeded', step: 'enable', error: null } });
+      },
+    });
+    await renderPage('owner');
+    fireEvent.click(await screen.findByRole('button', { name: 'Install' }));
+    expect(await screen.findByRole('progressbar')).toBeTruthy();
+    expect(screen.queryByText('Download the voice codec')).toBeNull();  // Shipped with Desktop: no download step.
+    expect(await screen.findByText('Pair a device', {}, { timeout: 3000 })).toBeTruthy();
+  });
+
+  it('installs under StrictMode, which replays effect cleanup and setup', async () => {
+    let state = notInstalled();
+    routeApi({
+      [`GET ${BASE}`]: () => answer(state),
+      [`POST ${BASE}/plugin`]: () => answer({ ok: true, job: { job_id: 'j1', status: 'running', step: 'verify', error: null } }),
+      [`GET ${BASE}/plugin/j1`]: () => {
+        state = { ...installed(), ...common({ plugin: { state: 'installed', source: 'shipped', version: '1.5.2', download_size: null } }), installed: true };
+        return answer({ ok: true, job: { job_id: 'j1', status: 'succeeded', step: 'enable', error: null } });
+      },
+    });
+    await renderPage('owner', 'en', '/settings/experimental/voicebox', true);
+    fireEvent.click(await screen.findByRole('button', { name: 'Install' }));
+    expect(await screen.findByText('Pair a device', {}, { timeout: 3000 })).toBeTruthy();
+  });
+
+  it('says why an install failed and retries in place', async () => {
+    let attempts = 0;
+    routeApi({
+      [`GET ${BASE}`]: () => answer(notInstalled({ plugin: { state: 'missing', source: 'download', version: null, download_size: 1_200_000 } })),
+      [`POST ${BASE}/plugin`]: () => {
+        attempts += 1;
+        return answer({ ok: true, job: { job_id: `j${attempts}`, status: 'failed', step: 'download', error: 'offline' } });
+      },
+    });
+    await renderPage('owner');
+    expect(await screen.findByText(/About 1 MB from Avibe/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Install' }));
+    expect(await screen.findByText(/can't reach Avibe's release server/)).toBeTruthy();
+    expect(screen.getByText("The voice hardware plugin didn't install")).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(attempts).toBe(2));
+  });
+
+  it('a failed progress check stops the spinner and offers the retry', async () => {
+    let attempts = 0;
+    routeApi({
+      [`GET ${BASE}`]: () => answer(notInstalled()),
+      [`POST ${BASE}/plugin`]: () => {
+        attempts += 1;
+        return answer({ ok: true, job: { job_id: `j${attempts}`, status: 'running', step: 'verify', error: null } });
+      },
+      [`GET ${BASE}/plugin/j1`]: () => answer({ ok: false, error: 'unexpected' }, 500),
+    });
+    await renderPage('owner');
+    fireEvent.click(await screen.findByRole('button', { name: 'Install' }));
+    expect(await screen.findByText("The voice hardware plugin didn't install", {}, { timeout: 3000 })).toBeTruthy();
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(attempts).toBe(2));
+  });
+
+  it('offers no install where voice hardware cannot run', async () => {
+    routeApi({ [`GET ${BASE}`]: () => answer(notInstalled({ plugin: { state: 'unsupported', source: null, version: null, download_size: null } })) });
+    await renderPage('owner');
+    expect(await screen.findByText("Voice hardware isn't available on this computer")).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Install' })).toBeNull();
+  });
+
+  it('switches voice hardware from the Experimental list', async () => {
+    let state = notInstalled({ enabled: false });
+    routeApi({
+      [`GET ${BASE}`]: () => answer(state),
+      [`PUT ${BASE}/enabled`]: () => { state = notInstalled(); return answer(state); },
+    });
+    await renderPage('owner', 'en', '/settings/experimental');
+    const toggle = await screen.findByRole('switch', { name: 'Turn on voice hardware' });
+    await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByRole('link', { name: 'Open voice hardware' })).toBeNull();
+    fireEvent.click(toggle);
+    expect(await screen.findByRole('link', { name: 'Open voice hardware' })).toBeTruthy();
+    expect(calls()).toContain(`PUT ${BASE}/enabled`);
+  });
+
+  it('names each paired device by its model', async () => {
+    routeApi({ [`GET ${BASE}`]: () => answer({
+      ...installed({ paired: true, binding: { ...binding, model: 'm5stack-cores3' } }), ...common(), installed: true,
+    }) });
+    await renderPage('owner');
+    expect(await screen.findByText('M5Stack CoreS3', { selector: 'div' })).toBeTruthy();
+  });
 
   it('offers Reset pairing only for an unavailable state, behind a confirmation', async () => {
     let state = installed({ state_unavailable: true });

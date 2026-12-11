@@ -6,14 +6,16 @@ import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
 import { DesktopWindowChrome } from './DesktopWindowChrome';
 import { desktopDragRegion, isNativeAppWindow } from '../lib/desktopShell';
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
-import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, Settings } from 'lucide-react';
+import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, RotateCcw, RotateCw, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
 import { APP_TAB_PARAM, isStandaloneAppRoutePath, isStandaloneAppTab } from '../apps/appLaunch';
-import type { AppId } from '../apps/registry';
+import { dockIndexFromShortcut } from '../apps/dockShortcuts';
+import { APP_REGISTRY, type AppId } from '../apps/registry';
+import { useAppLaunch } from '../apps/useAppLaunch';
 import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { ShellSidebarContext } from '../context/ShellSidebarContext';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
@@ -23,6 +25,9 @@ import { useWorkbenchInbox } from '../context/WorkbenchInboxContext';
 import { PendingVaultRequestsContext, usePendingVaultRequestsSource } from '../context/PendingVaultRequestsContext';
 import { PendingDeviceRequestsContext, usePendingDeviceRequestsSource } from '../context/PendingDeviceRequestsContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
+import { useOptionalDock } from '../context/DockContext';
+import { dockIdToSession } from '../context/dockDoc';
+import { useHasOpenWindows } from '../context/WindowManagerContext';
 import { VersionBadge } from './VersionBadge';
 import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarStatusRow';
 import { ServiceStartButton } from './ServiceStartButton';
@@ -33,22 +38,24 @@ import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
+import { Button } from './ui/button';
 import { SidebarResizer } from './SidebarResizer';
 import { AppsLauncher } from './AppsLauncher';
 import { ErrorBoundary } from './ui/error-boundary';
+import { isChunkLoadError } from '../lib/chunkLoadError';
+import { reportNativePageReloadReason } from '../lib/native';
 import { WindowManagerProvider } from '../context/WindowManagerProvider';
 import { DockProvider } from '../context/DockProvider';
 import { ShowPageDragProvider } from '../context/ShowPageDragProvider';
-import { WindowLayer } from './apps/WindowLayer';
+import { inTextEntrySurface } from './apps/windowChords';
 import { MobileDockDrawer } from './apps/MobileDockDrawer';
-import { NewSessionSheet } from './workbench/NewSessionSheet';
-import { SearchPalette } from './workbench/search/SearchPalette';
 import { RouteSurfaceActivityBoundary } from './RouteSurfaceActivityBoundary';
 import { MobileBrandHeader, type ShellNavItem } from './MobileChrome';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { useViewportHeightVar } from '../lib/useViewportHeightVar';
 import { APP_SHELL_SCROLL_ID, forgetMobileProjectsListUnlessPreserved } from '../lib/mobileProjectsListMemory';
-import { useIsDesktop } from '../lib/useIsDesktop';
+import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
+import { useLatestRef } from '../lib/useLatestRef';
 import { useNativeOuterScrollLock } from '../lib/useNativeOuterScrollLock';
 import { useNativeAccountActionRegistration } from '../lib/useNativeAccountActionRegistration';
 import { useNativeKeyboardOpen } from '../lib/nativeKeyboard';
@@ -216,6 +223,185 @@ function BotProfileDialogSlot() {
   );
 }
 
+// Isolated leaf subscriber for 30s service status polls so updates never re-render
+// the entire AppShell tree.
+const SidebarStatusFooter: React.FC<{
+  canReadInstance: boolean;
+  canManageInstance: boolean;
+}> = ({ canReadInstance, canManageInstance }) => {
+  const { t } = useTranslation();
+  const { status } = useStatus();
+  const isRunning = status.state === 'running';
+  const startupRefusalNotice = formatStartupRefusalMessage(status, t);
+  return (
+    <SidebarStatusRow
+      status={<RunningStatus running={isRunning} />}
+      version={canReadInstance ? <VersionBadge openUpward /> : null}
+      notice={
+        startupRefusalNotice ? (
+          <SidebarStatusNotice
+            message={startupRefusalNotice}
+            action={canManageInstance ? <ServiceStartButton /> : undefined}
+          />
+        ) : undefined
+      }
+    />
+  );
+};
+
+// Closed-by-default shell overlays load on first open and stay mounted afterward so
+// close animations and sibling-dialog handoffs (e.g. NewSessionSheet -> NewProjectDialog)
+// behave identically without paying their parse/hook cost on the first screen.
+const LazyNewSessionSheet = lazyPage(() => import('./workbench/NewSessionSheet').then((module) => module.NewSessionSheet));
+
+function NewSessionSheetSlot({ open, onClose, onOpen }: { open: boolean; onClose: () => void; onOpen: () => void }) {
+  const [requested, setRequested] = useState(false);
+  if (open && !requested) setRequested(true);
+  if (!requested) return null;
+  return (
+    <LazyDialog onFailed={() => { setRequested(false); onClose(); }}>
+      <LazyNewSessionSheet open={open} onClose={onClose} onOpen={onOpen} />
+    </LazyDialog>
+  );
+}
+
+const LazySearchPalette = lazyPage(() => import('./workbench/search/SearchPalette').then((module) => module.SearchPalette));
+
+function SearchPaletteSlot({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [requested, setRequested] = useState(false);
+  if (open && !requested) setRequested(true);
+  if (!requested) return null;
+  return (
+    <LazyDialog onFailed={() => { setRequested(false); onClose(); }}>
+      <LazySearchPalette open={open} onClose={onClose} />
+    </LazyDialog>
+  );
+}
+
+const LazyWindowLayer = lazyPage(() => import('./apps/WindowLayer').then((module) => module.WindowLayer));
+
+function EmptyWindowLayerShortcuts() {
+  const { t } = useTranslation();
+  const dock = useOptionalDock();
+  const launchApp = useAppLaunch('dock-shortcut');
+  const dockRef = useLatestRef(dock);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !isDesktopViewport()) return;
+      const index = dockIndexFromShortcut(e);
+      const target = e.target instanceof Element ? e.target : document.activeElement;
+      if (index === null || inTextEntrySurface(target)) return;
+      const currentDock = dockRef.current;
+      const dockId = currentDock?.order[index];
+      if (!dockId) return;
+      const sessionId = dockIdToSession(dockId);
+      const appId: AppId = sessionId === null ? (dockId as AppId) : 'showpage';
+      if (sessionId === null && !APP_REGISTRY[appId]) return;
+      e.preventDefault();
+      const snapshot = currentDock.pins.find((pin) => pin.session_id === sessionId)?.title_snapshot?.trim();
+      const title = snapshot || t('chat.untitled');
+      void launchApp({ appId, ...(sessionId ? { sessionId, title } : {}) });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [dockRef, launchApp, t]);
+
+  return null;
+}
+
+function WindowLayerLoadFailed({
+  error,
+  onRetry,
+}: {
+  error: unknown;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  const chunkLoadFailed = isChunkLoadError(error);
+  const handleReload = () => {
+    reportNativePageReloadReason('error_reload');
+    window.location.reload();
+  };
+  return (
+    <div
+      role="alert"
+      className="fixed bottom-4 right-4 z-50 flex w-80 max-w-[calc(100vw-2rem)] items-start gap-2.5 rounded-xl border border-gold/45 bg-popover p-3 shadow-elevation-2"
+    >
+      <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+      <div className="min-w-0 flex-1">
+        <p className="text-[13px] font-semibold text-foreground">
+          {t(chunkLoadFailed ? 'errorBoundary.chunkLoadTitle' : 'errorBoundary.title')}
+        </p>
+        <p className="mt-0.5 text-[12px] text-muted">
+          {t(chunkLoadFailed ? 'errorBoundary.chunkLoadBody' : 'errorBoundary.body')}
+        </p>
+        <div className="mt-2 flex items-center gap-2">
+          <Button type="button" size="sm" variant="brand" className="gap-1.5" onClick={onRetry}>
+            <RotateCcw className="size-3.5" />
+            {t('errorBoundary.retry')}
+          </Button>
+          <Button type="button" size="sm" variant="outline" className="gap-1.5" onClick={handleReload}>
+            <RotateCw className="size-3.5" />
+            {t('errorBoundary.reload')}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function WindowLayerSlot({ active, desktop }: { active: boolean; desktop: boolean }) {
+  const hasWindows = useHasOpenWindows();
+  const [mounted, setMounted] = useState(false);
+  const [failed, setFailed] = useState(false);
+  if (failed && hasWindows === false) {
+    setMounted(false);
+    setFailed(false);
+  } else if (desktop && hasWindows === true && !mounted) {
+    setMounted(true);
+  }
+
+  // Keep Alt/Option+1..9 Dock shortcuts live before the first window opens without
+  // mounting WindowLayer on mobile or empty-window desktop sessions. Once mounted,
+  // WindowLayer owns the shortcut directly.
+  if (!mounted) {
+    return desktop && active ? <EmptyWindowLayerShortcuts /> : null;
+  }
+  return (
+    <div
+      hidden={!active}
+      inert={!active || undefined}
+      aria-hidden={!active || undefined}
+    >
+      <ErrorBoundary
+        variant="inline"
+        onError={() => {
+          LazyWindowLayer.reset();
+          setFailed(true);
+        }}
+        fallback={({ error, reset }) => (
+          <>
+            {desktop && active && <EmptyWindowLayerShortcuts />}
+            <WindowLayerLoadFailed
+              error={error}
+              onRetry={() => {
+                LazyWindowLayer.reset();
+                setFailed(false);
+                reset();
+              }}
+            />
+          </>
+        )}
+      >
+        <Suspense fallback={null}>
+          <LazyWindowLayer active={active} />
+        </Suspense>
+      </ErrorBoundary>
+    </div>
+  );
+}
+
 // The question's code loads when it is first put up; nothing on the first screen draws it.
 const VoiceConsentHost = lazyPage(() => import('./voice/VoiceConsent').then((module) => module.VoiceConsentHost));
 
@@ -228,7 +414,6 @@ function VoiceConsentSlot() {
 export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   useNativeOuterScrollLock();
   const { t, i18n } = useTranslation();
-  const { status } = useStatus();
   // Badge only — the shell is mounted on every route and renders no feed.
   const { totalUnread } = useWorkbenchInbox({ feed: false });
   // The Vault requests waiting on this reader: the Inbox lists them, and its entry counts them with
@@ -442,7 +627,6 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     else navigate('/');
   }, [navigate, settingsOpen, settingsOverlayOrigin]);
 
-  const isRunning = status.state === 'running';
   const canUseDock = capabilities.can_chat;
   const canUseAppsSurface = capabilities.can_chat || capabilities.can_use_show_pages;
   const isLibraryAppPath =
@@ -668,20 +852,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 <Settings className="size-[18px] text-muted group-hover:text-foreground" />
               </Link>
             )}</>;
-          const startupRefusalNotice = formatStartupRefusalMessage(status, t);
           // One bottom row on every surface (ui/design: chrome/bottom-row).
           const defaultView = hasDesktopClient() ? <DesktopAccountRow /> : (
-            <SidebarStatusRow
-              status={<RunningStatus running={isRunning} />}
-              version={capabilities.can_read_instance ? <VersionBadge openUpward /> : null}
-              notice={
-                startupRefusalNotice ? (
-                  <SidebarStatusNotice
-                    message={startupRefusalNotice}
-                    action={capabilities.can_manage_instance ? <ServiceStartButton /> : undefined}
-                  />
-                ) : undefined
-              }
+            <SidebarStatusFooter
+              canReadInstance={capabilities.can_read_instance}
+              canManageInstance={capabilities.can_manage_instance}
             />
           );
           return footer ? footer({ tools, defaultView }) : <AppShellFooter tools={tools} divided={hasDesktopClient()}>{defaultView}</AppShellFooter>;
@@ -790,7 +965,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
 
       {capabilities.can_chat && (
         <RouteSurfaceActivityBoundary active={!settingsCoversSidebar}>
-          <NewSessionSheet
+          <NewSessionSheetSlot
             open={newSessionOpen}
             onClose={() => setNewSessionOpen(false)}
             onOpen={() => setNewSessionOpen(true)}
@@ -813,7 +988,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       {/* ⌘K message-search palette. Mounted shell-wide; the sidebar field is the
           Workbench entry point. */}
       <RouteSurfaceActivityBoundary active={!settingsCoversSidebar}>
-        <SearchPalette open={searchOpen} onClose={() => setSearchOpen(false)} />
+        <SearchPaletteSlot open={searchOpen} onClose={() => setSearchOpen(false)} />
       </RouteSurfaceActivityBoundary>
 
       {/* App windows float over the workbench main area (desktop). The Dock (P2)
@@ -836,13 +1011,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           forward, not just the launcher — the manager announces it, rather than
           each caller checking what happens to be covering the layer. */}
       {canUseAppsSurface && (
-        <div
-          hidden={settingsOpen}
-          inert={settingsOpen || undefined}
-          aria-hidden={settingsOpen || undefined}
-        >
-          <WindowLayer active={!settingsOpen} />
-        </div>
+        <WindowLayerSlot active={!settingsOpen} desktop={isDesktop || standaloneAppTab} />
       )}
     </div>
     </DesktopWindowChrome>

@@ -21,6 +21,10 @@ import {
 export interface ComboboxOption {
   value: string
   label: string
+  /** Optional secondary mono ID line shown beneath `label` when distinct. */
+  description?: string
+  /** Optional extra searchable terms (e.g. declared plain `family_id`). */
+  searchTerms?: string[]
   /** A mark for this option, shown on its row AND on the trigger once it is the
    *  selection — a picker whose closed state drops the mark is showing less than
    *  the choice already contains. Expected to be a small inline glyph that
@@ -61,6 +65,9 @@ interface ComboboxProps {
    *  scrolls, that leads somewhere else rather than choosing a value; the menu
    *  closes before `onSelect` runs. */
   footerAction?: { label: string; onSelect: () => void }
+  /** Notifies callers when the dropdown opens or closes (e.g. to refresh live
+   *  Model Hub availability on open without disabling the field). */
+  onOpenChange?: (open: boolean) => void
 }
 
 // cmdk keys rows by value; a reserved one keeps the action apart from options.
@@ -84,6 +91,7 @@ export function Combobox({
   withFolderIcon = false,
   createButtonLabel,
   footerAction,
+  onOpenChange,
 }: ComboboxProps) {
   const [open, setOpen] = React.useState(false)
   const [inputValue, setInputValue] = React.useState("")
@@ -98,7 +106,9 @@ export function Combobox({
     return options.filter(
       (opt) =>
         opt.label.toLowerCase().includes(lower) ||
-        opt.value.toLowerCase().includes(lower)
+        opt.value.toLowerCase().includes(lower) ||
+        (opt.description?.toLowerCase().includes(lower) ?? false) ||
+        (opt.searchTerms?.some((term) => term.toLowerCase().includes(lower)) ?? false)
     )
   }, [options, inputValue])
 
@@ -148,6 +158,7 @@ export function Combobox({
           setInputValue("")
         }
         setOpen(next)
+        onOpenChange?.(next)
       }}
     >
       <PopoverTrigger asChild>
@@ -230,7 +241,14 @@ export function Combobox({
                           {option.icon && (
                             <span className="mr-2 flex shrink-0 items-center">{option.icon}</span>
                           )}
-                          {option.label}
+                          {option.description && option.description !== option.label ? (
+                            <span className="flex min-w-0 flex-1 flex-col">
+                              <span className="truncate">{option.label}</span>
+                              <span className="truncate font-mono text-[10px] leading-snug text-muted">{option.description}</span>
+                            </span>
+                          ) : (
+                            option.label
+                          )}
                         </>
                       )}
                     </CommandItem>
