@@ -220,6 +220,8 @@ class Controller:
         self._im_thread: Optional[threading.Thread] = None
         self._im_run_exception: Optional[BaseException] = None
         self._shutdown_requested = False
+        self._bot_session_cancel = threading.Event()
+        self._bot_session_maintenance: threading.Thread | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
         self._runtime_work_shutdown_task: asyncio.Task[None] | None = None
         self._shutdown_tainted = False
@@ -1241,14 +1243,14 @@ class Controller:
         return self.im_client.is_transport_ready(platform)
 
     @staticmethod
-    def _repair_existing_bot_sessions() -> None:
+    def _repair_existing_bot_sessions(cancel: threading.Event) -> None:
         # Import and run off-loop: an optional storage pass is never a readiness dependency.
         try:
-            if not current_process_owns_service_instance():
+            if cancel.is_set() or not current_process_owns_service_instance():
                 return
             from storage.bot_session_maintenance import repair_existing_bot_sessions
 
-            repair_existing_bot_sessions()
+            repair_existing_bot_sessions(cancel)
         except Exception as exc:
             logger.warning("Bot Session maintenance unavailable (%s)", type(exc).__name__)
 
@@ -1256,10 +1258,13 @@ class Controller:
         try:
             from vibe.runtime import service_instance_lock_attached_to_process
 
-            if service_instance_lock_attached_to_process() and getattr(self, "_bot_session_maintenance", None) is None:
-                self._bot_session_maintenance = asyncio.get_running_loop().run_in_executor(
-                    None, self._repair_existing_bot_sessions
+            if (service_instance_lock_attached_to_process() and self._bot_session_maintenance is None
+                    and not self._bot_session_cancel.is_set()):
+                self._bot_session_maintenance = threading.Thread(
+                    target=self._repair_existing_bot_sessions, args=(self._bot_session_cancel,),
+                    name="bot-session-maintenance", daemon=True,
                 )
+                self._bot_session_maintenance.start()
         except Exception as exc:
             logger.warning("Bot Session maintenance not scheduled (%s)", type(exc).__name__)
 
@@ -2189,6 +2194,8 @@ class Controller:
     def request_shutdown(self, reason: str = "requested") -> None:
         """Schedule shutdown on the controller loop without blocking its owner."""
 
+        if (cancel := getattr(self, "_bot_session_cancel", None)) is not None:
+            cancel.set()
         if getattr(self, "_shutdown_requested", False):
             return
         self._shutdown_requested = True
@@ -2850,6 +2857,8 @@ class Controller:
 
     def cleanup_sync(self):
         """Best-effort synchronous cleanup without cross-loop awaits"""
+        if (cancel := getattr(self, "_bot_session_cancel", None)) is not None:
+            cancel.set()  # Never join optional Bot maintenance, even when its reader is stalled.
         cleanup_started_at = time.monotonic()
         logger.info("Shutdown phase=controller_cleanup_sync start")
 

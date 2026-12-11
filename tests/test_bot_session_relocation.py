@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,7 @@ def bots(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_HOME", str(home))
     ensure_sqlite_state()
     get_cached_sqlite_engine()  # The service has already admitted the database before readiness.
+    monkeypatch.setattr(maintenance, "current_process_owns_service_instance", lambda: True)
     with BotService() as service:
         service.store.ensure_builtin_default_agents([])
         yield service
@@ -73,7 +75,7 @@ def test_start_repairs_every_bot_and_next_turn_uses_current_home(bots, monkeypat
                      enabled=1, cwd=old_dir(main), metadata_json=json.dumps({"session_workdir": old_dir(main)}),
                      created_at=stamp, updated_at=stamp))
     monkeypatch.setattr(maintenance, "PAGE_SIZE", 2)  # exercise the second catalog page
-    maintenance.repair_existing_bot_sessions()
+    maintenance.repair_existing_bot_sessions(Event())
     controller = SimpleNamespace(sqlite_engine=bots.engine, config=SimpleNamespace(platform="avibe"),
                                  settings_manager=SimpleNamespace(), runtime_activation=RuntimeActivationRegistry(), im_client=None)
     controller.agent_service = AgentService(controller)
@@ -118,18 +120,42 @@ def test_request_repair_matches_fresh_released_shape_and_second_start_never_writ
     with bots.engine.begin() as conn:
         conn.exec_driver_sql("CREATE TABLE test_writes(id TEXT)")
         conn.exec_driver_sql("CREATE TRIGGER count_updates AFTER UPDATE ON agent_sessions BEGIN INSERT INTO test_writes VALUES (new.id); END")
-    maintenance.repair_existing_bot_sessions()
-    maintenance.repair_existing_bot_sessions()
+    maintenance.repair_existing_bot_sessions(Event())
+    maintenance.repair_existing_bot_sessions(Event())
     assert row(bots, main.session_id) == fresh
     with bots.engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT id FROM test_writes").scalars().all() == [main.session_id]
+
+
+def test_genuine_legacy_row_without_dedicated_agent_waits_for_owner(tmp_path, monkeypatch):
+    from storage.agent_session_rows import create_agent_session_row
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "restored"))
+    monkeypatch.setattr(maintenance, "current_process_owns_service_instance", lambda: True)
+    ensure_sqlite_state()
+    get_cached_sqlite_engine()
+    with BotService() as bots:
+        old = bots.store.ensure_builtin_default_agent(backend="vibey")
+        assert bots.store.get_main_bot_agent() is None
+        with bots.engine.begin() as conn:
+            create_agent_session_row(conn, scope_id=None, session_id="ses_main", session_anchor="ses_main",
+                                     agent_id=old.id, agent_name=old.name, agent_backend="vibey", agent_variant="vibey",
+                                     workdir="/former/main/owner", metadata={"kind": "main"})
+        before = row(bots, "ses_main")
+        maintenance.repair_existing_bot_sessions(Event())
+        assert bots.store.get_main_bot_agent() is None and row(bots, "ses_main") == before
+        main = bots.ensure_main_bot()
+        corrected = row(bots, "ses_main")
+        assert main.agent.id != old.id
+        assert (corrected["agent_id"], corrected["agent_name"], corrected["workdir"]) == (
+            main.agent.id, main.agent.name, str(main.directory))
 
 
 def test_oldest_layout_requires_the_actual_builtin_agent(bots):
     main = bots.ensure_main_bot()
     old = bots.store.get_builtin_default_agent_for_backend("vibey")
     change(bots, main, agent_id=old.id, agent_name=old.name, workdir="/former/main/owner")
-    maintenance.repair_existing_bot_sessions()
+    maintenance.repair_existing_bot_sessions(Event())
     result = row(bots, main.session_id)
     assert (result["agent_id"], result["agent_name"], result["workdir"]) == (main.agent.id, main.agent.name, str(main.directory))
     unrelated = bots.store.create(name="unrelated", backend="vibey")
@@ -169,12 +195,109 @@ def test_refused_row_is_untouched_and_does_not_stop_the_next_bot(bots, damage, c
     change(bots, main, **fields)
     before = row(bots, main.session_id)
     change(bots, good, workdir=old_dir(good))
-    maintenance.repair_existing_bot_sessions()
+    maintenance.repair_existing_bot_sessions(Event())
     assert row(bots, good.session_id)["workdir"] == str(good.directory)
     assert any("maintenance skipped a row" in rec.message and str(home) not in rec.message for rec in caplog.records)
     with pytest.raises(expected):
         bots.ensure_home(main)
     assert row(bots, main.session_id) == before
+
+
+def test_healthy_pass_under_writer_lock_never_requests_a_writer(bots, monkeypatch, caplog):
+    main = bots.ensure_main_bot()
+    other = bots.create_bot(display_name="Other")
+    before = [row(bots, bot.session_id) for bot in (main, other)]
+    monkeypatch.setattr(maintenance, "try_admitted_sqlite_writer", lambda: pytest.fail("healthy row requested a writer"))
+    with bots.engine.begin() as writer:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        maintenance.repair_existing_bot_sessions(Event())
+    assert [row(bots, bot.session_id) for bot in (main, other)] == before
+    assert not [r for r in caplog.records if r.name == maintenance.__name__]
+
+
+@pytest.mark.parametrize("when", ["before", "between", "lease_lost"])
+def test_no_new_row_after_cancellation_or_lease_loss(bots, monkeypatch, when):
+    main, other = bots.ensure_main_bot(), bots.create_bot(display_name="Other")
+    for bot in (main, other):
+        change(bots, bot, workdir=old_dir(bot))
+    cancel = Event()
+    if when == "before":
+        cancel.set()
+        monkeypatch.setattr(maintenance, "get_cached_sqlite_engine", lambda **_: pytest.fail("cancelled pass opened DB"))
+    original = maintenance._apply_bot_session_repairs
+    applied = []
+
+    def apply(conn, session_id, repairs):
+        original(conn, session_id, repairs)
+        applied.append(session_id)
+        if when == "between":
+            cancel.set()
+
+    monkeypatch.setattr(maintenance, "_apply_bot_session_repairs", apply)
+    monkeypatch.setattr(maintenance, "current_process_owns_service_instance", lambda: when != "lease_lost" or not applied)
+    maintenance.repair_existing_bot_sessions(cancel)
+    assert applied == ([] if when == "before" else [main.session_id])
+    assert row(bots, main.session_id)["workdir"] == (old_dir(main) if when == "before" else str(main.directory))
+    assert row(bots, other.session_id)["workdir"] == old_dir(other)
+
+
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_shared_reader_progress_handler_is_removed_even_on_failure(bots, monkeypatch, caplog, read_fails):
+    from sqlalchemy import event
+
+    bots.ensure_main_bot()
+    engine = get_cached_sqlite_engine(read_only=True)
+    handles = []
+    cancel = Event()
+    if read_fails:
+        def bad_read(conn, _after):
+            conn.exec_driver_sql("SELECT * FROM no_such_fixture_table")
+        monkeypatch.setattr(maintenance, "_candidates", bad_read)
+
+    def checkout(connection, *_):
+        handles.append(connection)
+
+    event.listen(engine, "checkout", checkout)
+    try:
+        maintenance.repair_existing_bot_sessions(cancel)
+        cancel.set()  # A leaked handler would now interrupt the next borrower's long SELECT.
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<512) "
+                                        "SELECT max(x) FROM n").scalar_one() == 512
+        assert len(handles) == 2 and handles[0] is handles[1]
+    finally:
+        event.remove(engine, "checkout", checkout)
+    assert len([r for r in caplog.records if r.name == maintenance.__name__]) == int(read_fails)
+
+
+def test_writer_rechecks_authority_without_resolving_paths_or_importing(bots, monkeypatch):
+    import ast
+    import inspect
+    from contextlib import contextmanager
+
+    main = bots.ensure_main_bot()
+    change(bots, main, workdir=old_dir(main))
+    writer = maintenance.try_admitted_sqlite_writer
+    entered = []
+
+    @contextmanager
+    def raced_writer():
+        # The owner moved this row elsewhere after screening. The writer must refuse it.
+        change(bots, main, workdir="/another/project")
+        with writer() as conn, monkeypatch.context() as guard:
+            def unexpected(*args, **kwargs):
+                pytest.fail("path or service-lease lookup inside Bot repair transaction")
+            guard.setattr(maintenance, "current_process_owns_service_instance", unexpected)
+            guard.setattr(Path, "lstat", unexpected)
+            guard.setattr("os.path.realpath", unexpected)
+            entered.append(True)
+            yield conn
+
+    monkeypatch.setattr(maintenance, "try_admitted_sqlite_writer", raced_writer)
+    maintenance.repair_existing_bot_sessions(Event())
+    assert entered == [True] and row(bots, main.session_id)["workdir"] == "/another/project"
+    for fn in (maintenance._repair_one, maintenance._repairs, sessions._bot_session_repairs, sessions._apply_bot_session_repairs):
+        assert not any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(ast.parse(inspect.getsource(fn))))
 
 
 def test_no_wait_on_real_writer_and_request_repairs_afterwards(bots):
@@ -185,7 +308,7 @@ def test_no_wait_on_real_writer_and_request_repairs_afterwards(bots):
     with bots.engine.begin() as conn:
         conn.exec_driver_sql("BEGIN IMMEDIATE")
         start = monotonic()
-        maintenance.repair_existing_bot_sessions()
+        maintenance.repair_existing_bot_sessions(Event())
         assert monotonic() - start < maintenance.PASS_SECONDS
     assert row(bots, main.session_id)["workdir"] == old_dir(main)
     bots.ensure_home(main)
@@ -197,14 +320,14 @@ def test_empty_catalog_never_visits_a_row_and_deadline_skips_unstarted_work(bots
         pytest.fail("no row may be visited")
 
     monkeypatch.setattr(maintenance, "_repair_one", unexpected)
-    maintenance.repair_existing_bot_sessions()  # Main Agent exists, but no Session. Never create it.
+    maintenance.repair_existing_bot_sessions(Event())  # Main Agent exists, but no Session. Never create it.
     with bots.engine.connect() as conn:
         assert conn.execute(select(agent_sessions.c.id)).first() is None
     main = bots.ensure_main_bot()
     change(bots, main, workdir=old_dir(main))
     clock = iter((0.0, 0.0))
     monkeypatch.setattr(maintenance, "monotonic", lambda: next(clock, maintenance.PASS_SECONDS))
-    maintenance.repair_existing_bot_sessions()
+    maintenance.repair_existing_bot_sessions(Event())
     assert row(bots, main.session_id)["workdir"] == old_dir(main)
 
 
@@ -217,6 +340,8 @@ def test_empty_catalog_never_visits_a_row_and_deadline_skips_unstarted_work(bots
     ("//new/nested/bots/main", "/new", False), ("/NEW/nested/bots/main", "/new", False),
     ("/old/../foreign/bots/main", "/new", False), (r"C:old\bots\main", "/new", False),
     ("relative/bots/main", "/new", False), (r"\\?\D:\old\bots\main", "/new", False),
+    ("/Users/Jos\u00e9/home/nested/bots/main", "/Users/Jose\u0301/home", False),
+    (r"C:\new\nested\bots\main", r"\\?\C:\new", False),
     ("/old/bots/other", "/new", False), ("/new/bots/main/", "/new", False),
 ])
 def test_parse_the_stored_syntax_without_accessing_the_former_directory(stored, home, repair):
@@ -230,10 +355,13 @@ def test_service_schedules_one_pass_off_loop_and_cannot_fail_start(monkeypatch, 
     from core.controller import Controller
 
     controller = Controller.__new__(Controller)
+    controller._bot_session_maintenance = None
+    controller._bot_session_cancel = Event()
     started, release = threading.Event(), threading.Event()
     calls = []
 
-    def maintenance_fault():
+    def maintenance_fault(cancel):
+        assert cancel is controller._bot_session_cancel
         calls.append(threading.current_thread())
         started.set()
         # Simulate a slow filesystem, then an exception containing a private path.
@@ -251,14 +379,35 @@ def test_service_schedules_one_pass_off_loop_and_cannot_fail_start(monkeypatch, 
         try:
             assert await asyncio.to_thread(started.wait, 1)
             controller._schedule_bot_session_maintenance()
-            assert controller._bot_session_maintenance is first and not first.done()
+            assert controller._bot_session_maintenance is first and first.is_alive() and first.daemon
+            controller.request_shutdown()
+            assert controller._bot_session_cancel.is_set() and first.is_alive()
         finally:
             release.set()
-        await first
+        await asyncio.to_thread(first.join, 1)  # Only the test joins its worker.
+        assert not first.is_alive()
 
     asyncio.run(schedule())
     assert len(calls) == 1 and calls[0] is not threading.current_thread()
     assert "Bot Session maintenance unavailable (OSError)" in caplog.text and "private/path" not in caplog.text
+
+
+def test_sync_cleanup_signals_bot_worker_before_other_cleanup():
+    from core.controller import Controller
+
+    controller = Controller.__new__(Controller)
+    controller._bot_session_cancel = Event()
+
+    class StopAtNextCleanupStep(Exception):
+        pass
+
+    def stop():
+        assert controller._bot_session_cancel.is_set()
+        raise StopAtNextCleanupStep
+
+    controller.mcp_runtime = SimpleNamespace(stop=stop)
+    with pytest.raises(StopAtNextCleanupStep):
+        controller.cleanup_sync()
 
 
 def test_present_home_can_be_a_symlink(bots, tmp_path, monkeypatch):

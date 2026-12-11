@@ -55,6 +55,7 @@ from storage.agent_session_rows import (
     reserve_write_lock,
     snapshot_scope_workdir,
 )
+from storage.bot_session_paths import BotSessionHome, BotSessionLocation, under_former_home
 from storage.db import escape_sql_like
 from storage.session_reclaim import (
     RECLAIM_DELETE,
@@ -901,21 +902,18 @@ def bot_session_workdir(handle: str) -> str:
     return str(paths.get_bot_dir(handle))
 
 
-def _legacy_main_session_workdir() -> str:
-    return str(paths.get_vibe_remote_dir().joinpath(*LEGACY_MAIN_SESSION_WORKDIR_PARTS))
-
-
 def _session_kind(session_id: str) -> str:
     return MAIN_SESSION_METADATA_VALUE if session_id == MAIN_SESSION_ID else BOT_SESSION_METADATA_VALUE
 
 
 def _bot_session_repairs(
-    conn: Connection,
     row: Mapping[str, Any],
     *,
     session_id: str,
     agent: Mapping[str, Any],
     workdir: str,
+    location: BotSessionLocation | None,
+    legacy_builtin: bool,
 ) -> dict[str, Any]:
     """The in-place rewrites a Bot's existing Session row needs, or ``MainSessionInvariantError``.
 
@@ -927,29 +925,12 @@ def _bot_session_repairs(
     repairs: dict[str, Any] = {}
     agent_id, agent_name = row.get("agent_id"), row.get("agent_name")
     row_workdir = row.get("workdir")
-    legacy_agent_id = session_id == MAIN_SESSION_ID and agent_id != agent["id"]
-    old_layout = legacy_agent_id and row_workdir == _legacy_main_session_workdir()
-    if row_workdir != workdir and isinstance(row_workdir, str):
-        from core.bots import bot_handle_for_session_id, is_valid_handle
-        from storage.bot_session_paths import current_home_spellings, is_redirected, under_former_home
-
-        handle = bot_handle_for_session_id(session_id)
-        home = paths.get_vibe_remote_dir()
-        directory = home / "bots" / handle if is_valid_handle(handle) else None
-        if (directory is not None and str(directory) == workdir and not is_redirected(directory.parent)
-                and not is_redirected(directory)):
-            homes = current_home_spellings(home)
-            if agent_id == agent["id"] and under_former_home(row_workdir, ("bots", handle), homes):
-                repairs["workdir"] = row_workdir = workdir
-            elif legacy_agent_id:
-                old_layout = old_layout or under_former_home(row_workdir, LEGACY_MAIN_SESSION_WORKDIR_PARTS, homes)
-    if old_layout:
-        legacy_agent = conn.execute(select(agents).where(agents.c.id == agent_id).limit(1)).mappings().first()
-        from core.vibe_agents import VibeAgentStore, is_builtin_default_agent
-
-        if legacy_agent is not None and legacy_agent["backend"] == "vibey" and is_builtin_default_agent(
-            VibeAgentStore._from_row(legacy_agent)
-        ):
+    if location is not None and location.workdir == workdir and isinstance(row_workdir, str):
+        if agent_id == agent["id"] and under_former_home(row_workdir, ("bots", location.handle), location.homes):
+            repairs["workdir"] = row_workdir = workdir
+        elif (session_id == MAIN_SESSION_ID and agent_id != agent["id"] and legacy_builtin
+              and (row_workdir == location.legacy_main
+                   or under_former_home(row_workdir, LEGACY_MAIN_SESSION_WORKDIR_PARTS, location.homes))):
             repairs.update(agent_id=agent["id"], agent_name=agent["name"], workdir=workdir)
             agent_id, agent_name, row_workdir = agent["id"], agent["name"], workdir
     if agent_id == agent["id"] and agent_name != agent["name"]:
@@ -1007,10 +988,24 @@ def ensure_bot_session(
     context = require_instance_role(authorization_context, "owner")
     if desktop_mini_owner_key(context) is None:
         raise ProjectAccessDeniedError
+    from core.bots import bot_handle_for_session_id, is_valid_handle
+    from core.vibe_agents import VibeAgentStore, is_builtin_default_agent
+
+    location = None
     for attempt in range(2):
         row = conn.execute(select(agent_sessions).where(agent_sessions.c.id == session_id)).mappings().first()
         if row is not None:
-            repairs = _bot_session_repairs(conn, row, session_id=session_id, agent=agent, workdir=workdir)
+            legacy_builtin = False
+            if row["workdir"] != workdir:
+                handle = bot_handle_for_session_id(session_id)
+                if location is None and is_valid_handle(handle):
+                    location = BotSessionHome.capture().location(handle)
+                if session_id == MAIN_SESSION_ID and row["agent_id"] != agent["id"]:
+                    legacy = conn.execute(select(agents).where(agents.c.id == row["agent_id"])).mappings().first()
+                    legacy_builtin = bool(legacy and legacy["backend"] == "vibey"
+                                          and is_builtin_default_agent(VibeAgentStore._from_row(legacy)))
+            repairs = _bot_session_repairs(row, session_id=session_id, agent=agent, workdir=workdir,
+                                           location=location, legacy_builtin=legacy_builtin)
             if repairs:
                 if not attempt:
                     # Re-read and validate under the lock; never repair a newer identity from a stale snapshot.

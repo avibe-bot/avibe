@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import stat
+from dataclasses import dataclass
+from unicodedata import normalize
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 from config import paths
@@ -26,21 +28,20 @@ def _absolute(value: str) -> PurePath | None:
 
 def _inside(path: PurePath, home: PurePath) -> bool:
     # Conservative on case-insensitive volumes (including POSIX mount points).
-    return type(path) is type(home) and tuple(p.casefold() for p in path.parts[:len(home.parts)]) == tuple(
-        p.casefold() for p in home.parts
-    )
+    def key(parts):
+        return tuple(normalize("NFC", p.casefold()) for p in parts)
+
+    return type(path) is type(home) and key(path.parts[:len(home.parts)]) == key(home.parts)
 
 
 def under_former_home(stored: str, tail: tuple[str, str], homes: tuple[str, ...]) -> bool:
     """A foreign root and the exact case-sensitive tail the creator writes."""
     path = _absolute(stored)
-    if path is None or path.parts[-2:] != tail:
+    if not homes or path is None or path.parts[-2:] != tail:
         return False
     for spelling in homes:
         home = _absolute(spelling)
-        if home is None:
-            continue
-        if _inside(path, home):
+        if home is None or _inside(path, home):
             return False
         # A forward-slash UNC can also spell a POSIX path with redundant leading slashes.
         if stored.startswith("//") and _inside(PurePosixPath("/" + stored.lstrip("/")), home):
@@ -65,3 +66,27 @@ def current_home_spellings(home: Path) -> tuple[str, ...]:
     configured = os.environ.get(paths.AVIBE_HOME_ENV)
     return (str(home), str(paths.physical_home(home)),
             os.path.abspath(os.path.expanduser(configured)) if configured else str(home))
+
+
+@dataclass(frozen=True)
+class BotSessionLocation:
+    handle: str
+    workdir: str
+    legacy_main: str
+    homes: tuple[str, ...]  # Empty means relocating this directory is not allowed.
+
+
+@dataclass(frozen=True)
+class BotSessionHome:
+    home: Path
+    spellings: tuple[str, ...]
+
+    @classmethod
+    def capture(cls) -> BotSessionHome:
+        home = paths.get_vibe_remote_dir()
+        return cls(home, () if is_redirected(home / "bots") else current_home_spellings(home))
+
+    def location(self, handle: str) -> BotSessionLocation:
+        directory = self.home / "bots" / handle
+        homes = self.spellings if self.spellings and not is_redirected(directory) else ()
+        return BotSessionLocation(handle, str(directory), str(self.home / "main" / "owner"), homes)
