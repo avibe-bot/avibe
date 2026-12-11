@@ -23,12 +23,12 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      testIgnore: ['**/composer-mention-picker.spec.ts', '**/native-keyboard.spec.ts', '**/dependency-recovery.spec.ts', '**/show-share-loading.spec.ts'],
+      testIgnore: ['**/composer-mention-picker.spec.ts', '**/native-keyboard.spec.ts', '**/composer-keyboard-visibility.spec.ts', '**/dependency-recovery.spec.ts', '**/show-share-loading.spec.ts'],
       use: { ...devices['Desktop Chrome'] },
     },
     {
       name: 'webkit-native-keyboard',
-      testMatch: ['**/native-keyboard.spec.ts'],
+      testMatch: ['**/native-keyboard.spec.ts', '**/composer-keyboard-visibility.spec.ts'],
       use: { ...devices['iPhone 13'], browserName: 'webkit' },
     },
   ],

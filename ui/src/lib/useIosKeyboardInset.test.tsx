@@ -230,4 +230,27 @@ describe('useIosKeyboardInset on the keyboard as iOS reports it', () => {
     expect(surface().style.height).toBe('415px');
     expect(insideScroll).toHaveBeenCalledWith({ block: 'end', behavior: 'smooth' });
   });
+
+  it('sizes the surface when focus arrives after visualViewport already contracted', () => {
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 956 });
+    render(<Surface />);
+
+    // visualViewport shrinks before focusin reaches the editor.
+    keyboard(609, 0);
+    expect(surface().style.height).toBe('');
+
+    editor().focus();
+    expect(surface().style.height).toBe('609px');
+  });
+
+  it('ignores a stale offsetTop on focusin when visualViewport height is uncontracted', () => {
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 956 });
+    render(<Surface />);
+
+    // Stale iOS 26 offsetTop left after a previous keyboard close, with a full-height viewport.
+    vv.height = 956;
+    vv.offsetTop = 120;
+    editor().focus();
+    expect(surface().style.height).toBe('');
+  });
 });
