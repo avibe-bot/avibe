@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+from textwrap import dedent
 
 REQUIRED_CASE_IDS: tuple[str, ...] = (
     "DSMOKE-001-neg",
@@ -255,6 +256,13 @@ def _terminate_proc(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> No
 # 27-53 s (median 37 s) around this step; 120 s provides >2x headroom over the
 # observed tail while still failing closed on a genuine hang.
 SEED_STATE_TIMEOUT_SECONDS: float = 120.0
+# Leave time for the watchdog to write to the captured pipe before the parent kills the child.
+_SEED_DUMP_MARGIN_SECONDS = 15
+
+
+def _seed_output_tail(output: bytes | str | None) -> str:
+    tail = (output or "")[-16384:]
+    return tail.decode("utf-8", errors="replace") if isinstance(tail, bytes) else tail or "<empty>"
 
 
 class IsolatedDesktopRuntime:
@@ -396,6 +404,42 @@ class IsolatedDesktopRuntime:
         self.control_url = f"http://127.0.0.1:{server.server_port}"
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
+    def _run_seed_program(self, program: str, args: list[str], *, limit: float, margin: float) -> subprocess.CompletedProcess[str]:
+        relative_delay = limit - margin
+        watchdog = dedent("""\
+            import faulthandler, sys, time
+            relative = float(sys.argv.pop())
+            remaining = float(sys.argv.pop()) - time.monotonic()
+            # Prefer the launch deadline; fall back if the interpreters' clock origins disagree.
+            delay = remaining if 0.001 <= remaining <= relative else relative
+            faulthandler.dump_traceback_later(delay, exit=False)
+        """)
+        code = watchdog + program + "\nfaulthandler.cancel_dump_traceback_later()"
+        env = self._runtime_env("seed")
+        dump_at = time.monotonic() + relative_delay
+        return subprocess.run(
+            [str(self.runtime_python), "-c", code, *args, str(dump_at), str(relative_delay)],
+            cwd=str(self.repo_root), env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, errors="replace", timeout=limit, check=False,
+        )
+
+    def _check_seed_watchdog(self) -> None:
+        started = time.monotonic()
+        program = "def _dsmoke_seed_sleep():\n    time.sleep(3)\n_dsmoke_seed_sleep()"
+        try:
+            res = self._run_seed_program(program, [], limit=1.5, margin=1.0)
+        except subprocess.TimeoutExpired as exc:
+            stderr = _seed_output_tail(exc.stderr)
+            if 'in _dsmoke_seed_sleep' in stderr:
+                result = "ok"
+            else:
+                result = f"NOT WORKING: stdout={_seed_output_tail(exc.stdout)!r} stderr={stderr!r}"
+        except Exception as exc:
+            result = f"NOT WORKING: {exc!r}"
+        else:
+            result = f"NOT WORKING: rc={res.returncode} stdout={_seed_output_tail(res.stdout)!r} stderr={_seed_output_tail(res.stderr)!r}"
+        print(f"dsmoke seed watchdog self-check: {result} ({(time.monotonic()-started)*1000:.0f} ms)", flush=True)
+
     def _seed_config_and_state(self) -> None:
         ui_dist = self.repo_root / "ui" / "dist"
         if not (ui_dist / "index.html").is_file():
@@ -446,39 +490,46 @@ class IsolatedDesktopRuntime:
         if os.name == "posix":
             os.chmod(config_path, 0o600)
 
-        seed_code = "\n".join(
-            [
-                "from core.vibe_agents import VibeAgentStore",
-                "from storage import projects_service",
-                "from storage.db import get_cached_sqlite_engine",
-                "store = VibeAgentStore(track_changes=False)",
-                "store.ensure_builtin_default_agents(['claude'])",
-                "store.set_default_agent_name('claude')",
-                "store.close()",
-                "engine = get_cached_sqlite_engine()",
-                "with engine.begin() as conn:",
-                f"    projects_service.create_project(conn, {str(self.work_dir)!r}, display_name='Smoke Workspace')",
-            ]
-        )
+        seed_code = dedent("""\
+            started, cpu = time.monotonic(), time.process_time()
+            def stage(name):
+                print(f'dsmoke seed stage: {name} wall_s={time.monotonic()-started:.3f} '
+                      f'cpu_s={time.process_time()-cpu:.3f}', file=sys.stderr, flush=True)
+
+            stage('importing seed modules')
+            from core.vibe_agents import VibeAgentStore
+            from storage import projects_service
+            from storage.db import get_cached_sqlite_engine
+            stage('constructing store')
+            store = VibeAgentStore(track_changes=False)
+            stage('store constructed')
+            store.ensure_builtin_default_agents(['claude'])
+            stage('agents ensured')
+            store.set_default_agent_name('claude')
+            stage('default set')
+            store.close()
+            stage('store closed')
+            engine = get_cached_sqlite_engine()
+            stage('engine obtained')
+            with engine.begin() as conn:
+                projects_service.create_project(conn, sys.argv[1], display_name='Smoke Workspace')
+            stage('project created')
+        """)
+        self._check_seed_watchdog()
         seed_started = time.monotonic()
         try:
-            res = subprocess.run(
-                [str(self.runtime_python), "-c", seed_code],
-                cwd=str(self.repo_root),
-                env=self._runtime_env("seed"),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=SEED_STATE_TIMEOUT_SECONDS,
-                check=False,
+            res = self._run_seed_program(
+                seed_code, [str(self.work_dir)], limit=SEED_STATE_TIMEOUT_SECONDS, margin=_SEED_DUMP_MARGIN_SECONDS,
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             elapsed = time.monotonic() - seed_started
             self.seed_elapsed_seconds = elapsed
             print(
                 f"dsmoke seed: timed out after {elapsed:.2f}s (limit={SEED_STATE_TIMEOUT_SECONDS:.0f}s)",
                 flush=True,
             )
+            print(f"dsmoke seed stdout tail:\n{_seed_output_tail(exc.stdout)}", flush=True)
+            print(f"dsmoke seed stderr tail:\n{_seed_output_tail(exc.stderr)}", flush=True)
             raise
         elapsed = time.monotonic() - seed_started
         self.seed_elapsed_seconds = elapsed
@@ -488,6 +539,9 @@ class IsolatedDesktopRuntime:
         )
         if res.returncode != 0:
             raise RuntimeError(f"failed to seed runtime state: {res.stderr.strip() or res.stdout.strip()}")
+        for line in res.stderr.splitlines():
+            if line.startswith("dsmoke seed stage: "):
+                print(line, flush=True)
 
     def _spawn(self, argv: list[str], role_tag: str) -> subprocess.Popen[bytes]:
         log_path = self.root / f"runtime-{role_tag}.log"
