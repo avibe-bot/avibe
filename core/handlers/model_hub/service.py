@@ -9807,7 +9807,12 @@ class ModelHubService:
         config = await asyncio.to_thread(self.store.load)
         if self._agent(config, backend).mode == "direct":
             return False
-        _, route = self._inspect_terminal_chain(backend=cast(BackendName, backend), model_id=model_id, config=config)
+        resolved_backend = cast(BackendName, backend)
+        unavailable_source_ids = await asyncio.to_thread(self._unavailable_native_sources, config, resolved_backend)
+        route = resolve_model_hub_turn(
+            config, resolved_backend, model_id, now=self.now(), unavailable_source_ids=unavailable_source_ids,
+            live_recovery=self.recovery_annotations(config),
+        )
         return (
             any(hop.temporary_blocker or hop.recovery == "eligible" for hop in route.inspected_hops)
             and not any(hop.runnable and hop.recovery is None for hop in route.inspected_hops)

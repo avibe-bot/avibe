@@ -6554,9 +6554,14 @@ class ScheduledTaskService:
             return False
         try:
             target = await self._run_runtime_sync(resolve_session_id_target, pending.session_id)
+            return await waits_for_recovery(target.agent_backend, target.model) is True
         except UnresolvableSessionTarget:
             return False  # Let ordinary dispatch handle a missing/archived Session.
-        return await waits_for_recovery(target.agent_backend, target.model) is True
+        except Exception:
+            # A readiness read is not authority to block the whole queue. An
+            # unreadable route keeps the existing notice delivery behavior.
+            logger.warning("Could not check model recovery for failure notice Run=%s", pending.id, exc_info=True)
+            return False
 
     async def _process_pending_request(
         self,

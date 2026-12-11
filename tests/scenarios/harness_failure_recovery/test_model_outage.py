@@ -43,7 +43,7 @@ class ModelLine:
 
 @pytest.mark.asyncio
 async def test_model_outage_does_not_turn_notices_into_work_or_lose_an_input(monkeypatch, tmp_path):
-    """Existing carry tests don't drive the two Sessions and the real callback outbox."""
+    """HFR-490: existing carry tests don't drive both Sessions and the real callback outbox."""
     sender, recipient = [
         _make_avibe_session(monkeypatch, tmp_path, scope_native_id=name,
                             agent_backend="codex", agent_name="codex")

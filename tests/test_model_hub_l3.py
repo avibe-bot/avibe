@@ -9769,6 +9769,36 @@ def test_probe_request_matches_live_backend_protocol_matrix(
     assert set(request) == request_keys
 
 
+@pytest.mark.parametrize("mode", ["direct", "healthy_alternative", "unknown_model"])
+def test_failure_notice_route_check_does_not_halt_unaffected_routes(tmp_path: Path, mode: str) -> None:
+    cooling = _source("src_primary01", "Primary", status="cooldown", retry_at=(NOW + timedelta(minutes=5)).isoformat())
+    sources = [cooling]
+    if mode == "healthy_alternative":
+        sources.append(_source("src_backup01", "Backup"))
+    service = _service(tmp_path, sources=sources)
+    if mode == "direct":
+        service.store.load().agents["codex"].mode = "direct"
+    model = "unconfigured-model" if mode == "unknown_model" else "shared-model"
+    assert not asyncio.run(service.route_waits_for_recovery("codex", model))
+    assert not service.adapter.invocations
+
+
+def test_failure_notice_route_check_reads_native_readiness_off_loop(tmp_path: Path) -> None:
+    """A waiting route check must not parse native config on the controller loop."""
+    native = _source("src_nativecli1", "Native CLI", channel="native_cli")
+    cooling = _source("src_primary01", "Primary", status="cooldown", retry_at=(NOW + timedelta(minutes=5)).isoformat())
+    service = _service(tmp_path, sources=[native, cooling])
+    readiness_threads = []
+
+    def unavailable(_backend, _source):
+        readiness_threads.append(threading.get_ident())
+        return False
+
+    service.native_source_ready = unavailable
+    assert asyncio.run(service.route_waits_for_recovery("codex", "shared-model"))
+    assert readiness_threads and threading.get_ident() not in readiness_threads
+
+
 def test_native_chain_visibility_and_probe_readiness(tmp_path: Path) -> None:
     native = _source(
         "src_nativecli1",

@@ -8546,6 +8546,34 @@ def test_claude_terminal_output_records_assistant_text_not_tool_description(
     assert [run["message"] for run in callback_runs] == [assistant_text]
 
 
+@pytest.mark.parametrize("door", ["drain", "runtime_work"])
+def test_failed_route_lookup_does_not_block_other_requests(monkeypatch, tmp_path, door):
+    session_id = _make_avibe_session(monkeypatch, tmp_path)
+    unrelated_id = _make_avibe_session(monkeypatch, tmp_path, scope_native_id="other-scope")
+    requests = TaskExecutionStore()
+    controller = _avibe_controller_double(gate=None, handle_scheduled_message=None)
+    controller.model_hub_service = SimpleNamespace(
+        route_waits_for_recovery=AsyncMock(side_effect=OSError("fixture read failed")),
+    )
+    service = ScheduledTaskService(controller, ScheduledTaskStore(tmp_path / "tasks.json"), requests)
+    spawn = Mock()
+    monkeypatch.setattr(service, "_spawn_execution", spawn)
+    notice = requests.enqueue_agent_run(session_id=session_id, message="internal notice",
+                                        source_kind="callback", source_actor="failed-run:notice:failed")
+    real = requests.enqueue_agent_run(session_id=unrelated_id, message="unrelated input")
+
+    async def process():
+        if door == "drain":
+            await service._drain_requests()
+        else:
+            for pending in requests.list_pending():
+                await service._process_pending_request(pending)
+
+    asyncio.run(process())
+    assert [call.args[0].id for call in spawn.call_args_list] == [notice.id, real.id]
+    controller.model_hub_service.route_waits_for_recovery.assert_awaited_once()
+
+
 def test_failed_run_records_error_and_enqueues_one_terminal_callback(
     tmp_path: Path,
     monkeypatch,

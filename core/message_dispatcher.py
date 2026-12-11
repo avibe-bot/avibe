@@ -3167,7 +3167,7 @@ class ConsolidatedMessageDispatcher:
                 registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
                 unprocessed = getattr(registry, "unprocessed_route_failure", None)
                 target = payload.get("agent_session_target") or {}
-                backend = str(payload.get("vibe_agent_backend") or target.get("agent_backend") or "")
+                backend = str(payload.get("agent_backend") or (target.get("agent_backend") if isinstance(target, dict) else "") or "")
                 if callable(unprocessed) and unprocessed(str(payload.get("turn_token") or ""), backend=backend) is True:
                     output_semantics = replace(output_semantics, metadata={
                         **output_semantics.metadata, "unprocessed_model_route_failure": True,
