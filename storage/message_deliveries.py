@@ -2426,7 +2426,7 @@ def outage_episode_has_live_trial(conn: Connection, episode: str) -> bool:
     rows = conn.execute(select(session_turns.c.id, message_deliveries.c.delivery_history_json).join(
         message_deliveries, message_deliveries.c.id == session_turns.c.initial_delivery_id,
     ).where(
-        session_turns.c.state.in_(("starting", "active")),
+        text(f"session_turns.{_LIVE_TURN_INDEX_PREDICATE}"),
         message_deliveries.c.delivery_history_json.contains(episode),
     )).mappings()
     return any((outage_trial_claim(dict(row), row["id"]) or {}).get("episode") == episode for row in rows)
@@ -2485,12 +2485,30 @@ def outage_holds(conn: Connection, route: tuple[str, str]) -> list[dict[str, Any
     return [dict(row) for row in rows if outage_route(conn, dict(row)) == route]
 
 
+def _session_outage_queue_head(conn: Connection, session_id: str) -> dict[str, Any] | None:
+    row = conn.execute(select(
+        message_deliveries.c.id, message_deliveries.c.session_id, message_deliveries.c.delivery_history_json,
+    ).where(
+        message_deliveries.c.session_id == session_id, message_deliveries.c.state == "queued",
+    ).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id).limit(1)).mappings().first()
+    return dict(row) if row is not None else None
+
+
 def is_session_outage_head(conn: Connection, delivery: dict[str, Any]) -> bool:
     """The delivery scan observes exactly one queued head per idle Session."""
-    head = conn.scalar(select(message_deliveries.c.id).where(
-        message_deliveries.c.session_id == delivery["session_id"], message_deliveries.c.state == "queued",
-    ).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id).limit(1))
-    return head == delivery["id"]
+    head = _session_outage_queue_head(conn, delivery["session_id"])
+    return head is not None and head["id"] == delivery["id"]
+
+
+def outage_hold_needs_external_input(conn: Connection, delivery: dict[str, Any]) -> bool:
+    """An input that cannot advance by outage recovery alone does not pin its episode."""
+    if requires_explicit_start_retry(delivery):
+        return True
+    head = _session_outage_queue_head(conn, delivery["session_id"])
+    return bool(head and head["id"] != delivery["id"] and (
+        requires_explicit_start_retry(head)
+        or (waiting_for_external_input(head) and outage_route(conn, head) is None)
+    ))
 
 
 def _outage_success_key(route: tuple[str, str]) -> str:

@@ -5510,6 +5510,7 @@ class SessionTurnManager:
                 busy[episode] = delivery_store.outage_episode_has_live_trial(conn, episode) or bool(
                     route is not None and any(
                         (delivery_store.current_parked_carry(row) or {}).get("outage_episode", episode) == episode
+                        and not delivery_store.outage_hold_needs_external_input(conn, row)
                         for row in delivery_store.outage_holds(conn, route)
                     )
                 )

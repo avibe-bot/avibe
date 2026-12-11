@@ -613,6 +613,7 @@ class _PendingClaimedTerminal:
 _CALLBACK_INPUT_WAIT = timedelta(minutes=1)
 # Readiness is advisory; recheck held notices without occupying the Session's scan partition.
 _FAILURE_NOTICE_RECHECK_SECONDS = OUTAGE_RECHECK_SECONDS
+_OUTAGE_SUMMARY_FAILURE_BACKOFF_SECONDS = 120
 
 
 class TurnInputsPending(RuntimeError):
@@ -4526,6 +4527,7 @@ class ScheduledTaskService:
         self._request_capacity_reservations: set[str] = set()
         # The loop replaces this snapshot; the off-thread request scanner only reads it.
         self._failure_notice_rechecks: dict[str, float] = {}
+        self._outage_summary_retry_at = 0.0
         # Immutable loop-published view consumed by the off-thread recovery scan.
         # The handler rechecks it on the loop before the recovery CAS.
         self._live_claimed_run_ids: frozenset[str] = frozenset()
@@ -6000,10 +6002,7 @@ class ScheduledTaskService:
                 return
             try:
                 await self._drain_recovered_activity_outputs()
-                try:
-                    await self._drain_outage_action_summaries()
-                except Exception:
-                    logger.exception("Could not drain held outage summaries")
+                await self._drain_outage_action_summaries()
                 self._request_mobile_probe(periodic=True)
                 store_changed = self.store.maybe_reload()
                 request_store_changed = self.request_store.maybe_reload()
@@ -6683,9 +6682,19 @@ class ScheduledTaskService:
             return False
 
     async def _drain_outage_action_summaries(self) -> None:
+        if time.monotonic() < self._outage_summary_retry_at:
+            return
         manager = getattr(self.controller, "session_turns", None)
         flush = getattr(manager, "flush_outage_action_summaries", None)
-        if callable(flush) and await self._run_runtime_sync(flush) is True:
+        if not callable(flush):
+            return
+        try:
+            enqueued = await self._run_runtime_sync(flush)
+        except Exception:
+            self._outage_summary_retry_at = time.monotonic() + _OUTAGE_SUMMARY_FAILURE_BACKOFF_SECONDS
+            logger.exception("Could not drain held outage summaries")
+            return
+        if enqueued is True:
             self._drain_dirty = True
             self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
 

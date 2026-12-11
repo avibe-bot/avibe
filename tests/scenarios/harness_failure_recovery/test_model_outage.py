@@ -155,10 +155,17 @@ async def test_reparked_summary_uses_latest_route(monkeypatch, tmp_path):
         assert deliveries.outage_route(conn, current) == ("codex", "B")
 
 
+@pytest.mark.parametrize("blocked_peer", ["explicit_retry", "parked_ahead"])
+@pytest.mark.asyncio
+async def test_unreleasable_hold_does_not_pin_outage_summary(monkeypatch, tmp_path, blocked_peer):
+    """HFR-504: a hold that needs external input cannot withhold the caller's action summary."""
+    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, peer=True, caller_cooling=False, blocked_peer=blocked_peer)
+
+
 async def _exercise_outage(
     monkeypatch, tmp_path, *, idle_trial, trial_fails=False, peer=False,
     lose_receipt=False, prior_action=False, fresh_while_held=False, live_exit=None, blocked=None, caller_cooling=None,
-    separate_caller=False, before_fence=False, verified_release=False, remote_summary=False,
+    separate_caller=False, before_fence=False, verified_release=False, remote_summary=False, blocked_peer=None,
 ):
     sender, recipient = [
         _make_avibe_session(monkeypatch, tmp_path, scope_native_id=name,
@@ -335,13 +342,22 @@ async def _exercise_outage(
         old_id = requests.get_run(first.id)["delivery_id"]
         check = gate._has_resolvable_delivery_input
         monkeypatch.setattr(gate, "_has_resolvable_delivery_input", lambda conn, row: row["id"] != old_id and check(conn, row))
-    if blocked == "parked_ahead":
+    if blocked == "parked_ahead" or blocked_peer == "parked_ahead":
         with sqlite.engine.begin() as conn:
-            parked = deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="old generic hold",
+            parked = deliveries.enqueue_queued(conn, scope_id=None,
+                                               session_id=peer_recipient if blocked_peer else recipient, text="old generic hold",
                                                now=(line.now - timedelta(hours=1)).isoformat())
             deliveries.cas_delivery(conn, parked["id"], expected_version=parked["version"], expected_states=("queued",),
                                     values={}, history_event={"kind": deliveries.TURN_CARRY_HISTORY_KIND,
                                                              "source_turn_id": "missing", "wait_for_input": True})
+        await line.recover()
+    if blocked_peer == "explicit_retry":
+        with sqlite.engine.begin() as conn:
+            held = deliveries.get_delivery(conn, requests.get_run(peer_run.id)["delivery_id"])
+            deliveries.cas_delivery(
+                conn, held["id"], expected_version=held["version"], expected_states=("queued",), values={},
+                history_event={"kind": "start", "outcome": "not_written", "receipt": {"requires_explicit_retry": True}},
+            )
         await line.recover()
     if verified_release:
         await line.recover()
@@ -444,11 +460,29 @@ async def _exercise_outage(
                     old = deliveries.get_delivery(conn, requests.get_run(first.id)["delivery_id"])
                 assert old["state"] == "retired"
                 return
-            if peer:
+            if peer and not blocked_peer:
                 await asyncio.wait_for(peer_checked.wait(), timeout=1)
             assert [text for _, _, text in started] == [*initial, "original event"]
             if collateral is not None:
                 assert requests.get_run(collateral.id)["status"] in {"queued", "running"}
+            if blocked_peer:
+                for _ in range(100):
+                    if requests.get_run(first.id)["status"] == "failed":
+                        break
+                    await asyncio.sleep(0.01)
+                assert requests.get_run(first.id)["status"] == "failed"
+                assert gate.flush_outage_action_summaries()
+                assert [run.metadata["outage_action_run_ids"] for run in requests.list_pending()] == [[first.id]]
+                with sqlite.engine.connect() as conn:
+                    held = deliveries.get_delivery(conn, requests.get_run(peer_run.id)["delivery_id"])
+                    assert held["state"] == "queued"
+                    assert deliveries.outage_route(conn, held) == ("codex", line.model_id)
+                    if blocked_peer == "explicit_retry":
+                        assert deliveries.requires_explicit_start_retry(held)
+                    else:
+                        assert not deliveries.is_session_outage_head(conn, held)
+                assert not gate.flush_outage_action_summaries()
+                return
             if verified_release:
                 await supervisor.stop()
                 controller.runtime_work_supervisor = None

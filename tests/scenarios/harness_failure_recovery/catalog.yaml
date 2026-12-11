@@ -4537,6 +4537,13 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_reparked_summary_uses_latest_route
+  - id: HFR-504
+    name: a held input needing explicit retry or fresh work cannot withhold the episode summary
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_unreleasable_hold_does_not_pin_outage_summary
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor

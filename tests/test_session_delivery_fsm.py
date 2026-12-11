@@ -9111,6 +9111,25 @@ async def test_unlinked_turn_end_never_enters_successor_write_transaction(manage
     assert await manager._resume_linked_control_successor("ses_fsm", turn_id) is None
 
 
+def test_outage_episode_reads_only_live_turns(managers):
+    """The summary tick and writer recheck must not scan terminal Turn history."""
+    from sqlalchemy import event
+
+    _, _, engine, *_ = managers
+    plans = []
+
+    def explain(_conn, cursor, statement, parameters, *_):
+        plans.extend(r[3] for r in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters))
+
+    with engine.connect() as conn:
+        event.listen(conn, "before_cursor_execute", explain)
+        assert not delivery_store.outage_episode_has_live_trial(conn, "closed-episode")
+
+    assert any("session_turns" in detail and "uq_session_turns_live_session" in detail for detail in plans), plans
+    assert any("SEARCH message_deliveries" in detail for detail in plans), plans
+    assert not any(detail in {"SCAN session_turns", "SCAN message_deliveries"} for detail in plans), plans
+
+
 def test_turn_end_probes_seek_only_live_rows_in_fifo_order(managers):
     """A negative head/owner check must not read a Session's terminal history."""
     from sqlalchemy import event

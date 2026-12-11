@@ -79,9 +79,10 @@ Across the source outage episode, Avibe accumulates Run references by caller
 and creates at most one waking summary per caller. Verification lets held
 inputs run; it does not create a new episode per released Turn. The summary
 waits until no held inputs or live trials from that episode can still add
-an action Run, even across a restart. Archived or removed source Sessions
-no longer count as eligible held work. If the caller's own route is cooling,
-the summary itself waits as a held input; it can supply that route's half-open
+an action Run, even across a restart. Archived or removed source Sessions,
+explicit-retry inputs, and holds behind a head that needs fresh work no longer
+count as eligible held work; the queued inputs are kept. If the caller's route
+is cooling, the summary itself waits as a held input; it can supply that route's half-open
 trial. If the caller switches while it waits, the latest held route controls
 admission. It never quotes another Session's text or wakes a Session about
 its own outage. One existing remote authorization is preserved and checked
