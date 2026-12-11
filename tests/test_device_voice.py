@@ -909,3 +909,44 @@ async def test_real_host_disconnect_cancels_cloud_audio(monkeypatch, action):
         disconnected.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "expected"), [
+    ({"text": "  "}, {"text": ""}),
+    ({"text": ""}, {"text": ""}),
+    ({"text": " 你好 "}, {"text": "你好"}),
+    ({"text": None}, "invalid_transcript"),
+    ({}, "invalid_transcript"),
+])
+async def test_an_empty_transcript_crosses_the_host_as_nothing_heard(monkeypatch, answer, expected):
+    """The device turn needs "nothing was said" to arrive as text, not as a host failure."""
+    from types import SimpleNamespace
+
+    from config.v2_config import V2Config
+    from core.handlers.device_voice import cloud_audio
+
+    async def transcribe(request):
+        await request.read()
+        return web.json_response(answer)
+
+    cloud = web.Application()
+    cloud.router.add_post("/v1/audio/transcriptions", transcribe)
+    runner, port = await site(cloud)
+    try:
+        config = V2Config.default()
+        config.audio_asr.enabled = True
+        monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config",
+                            lambda _: SimpleNamespace(base_url=f"http://127.0.0.1:{port}",
+                                                      instance_id="synthetic-instance", device_secret="synthetic"))
+        monkeypatch.setattr("core.audio_asr.AudioAsrService.is_available", lambda _: True)
+        monkeypatch.setattr("core.audio_asr.AudioAsrService._endpoint_url",
+                            lambda _self, runtime: f"{runtime.base_url}/v1/audio/transcriptions")
+        wav = base64.b64encode(audio(16000, silent=True)).decode()
+        if isinstance(expected, dict):
+            assert await cloud_audio(config, "transcribe", wav) == expected
+        else:
+            with pytest.raises(ValueError, match=expected):
+                await cloud_audio(config, "transcribe", wav)
+    finally:
+        await runner.cleanup()

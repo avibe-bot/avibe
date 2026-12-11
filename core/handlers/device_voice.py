@@ -193,8 +193,10 @@ async def cloud_audio(config, action: str, value: str) -> dict:
 
                 payload = json.loads(data)
                 text = payload.get("text") if isinstance(payload, dict) else None
-                if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+                if not isinstance(text, str) or len(text) > 4000:
                     raise ValueError("invalid_transcript")
+                # An empty transcript is an answer (nothing was said), not a failure: the device
+                # turn treats it as not heard and listens again.
                 return {"text": text.strip()}
     except (aiohttp.ClientError, asyncio.TimeoutError):
         raise ValueError("voice_upstream_unavailable") from None
