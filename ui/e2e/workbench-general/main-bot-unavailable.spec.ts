@@ -75,6 +75,9 @@ async function serveUnavailableMain(
 ) {
   const denied = await serveProduct(page, lang);
   const bots = code === 'main_session_invalid' ? [MAIN, CSO, PM] : [CSO, PM];
+  await page.route('**/api/version**', (route) =>
+    route.fulfill({ json: { current: '3.2.13', latest: '3.2.13', has_update: false, error: null } }),
+  );
   await page.route('**/api/bots', (route) =>
     route.fulfill({
       json: { ok: true, bots, limit: { count: 2, max: 8 }, main_bot_unavailable: code },
@@ -111,16 +114,28 @@ async function serveUnavailableMain(
   return denied;
 }
 
-test('main_session_invalid shows the home line, disables the main strip slot, and keeps other Bots openable', async ({ page }) => {
+test('main_session_invalid shows the home line + feedback button, prefills NewSessionSheet without sending, disables the main strip slot, and keeps other Bots openable', async ({ page }) => {
   await page.setViewportSize(DESKTOP);
   const denied = await serveUnavailableMain(page, 'en', 'main_session_invalid');
   await open(page, '/', { lang: 'en' });
 
   const line = page.locator('main p');
-  await expect(line).toHaveText("The main Bot can't be opened right now. Your other Bots are not affected.");
+  await expect(line).toHaveText("The main Bot's data is damaged.");
   await expect(page.locator('main [role="status"]')).toHaveCount(0);
   await expect(page.locator('main textarea')).toHaveCount(0);
-  await expect(page.locator('main button, main a')).toHaveCount(0);
+  await expect(page.locator('main a')).toHaveCount(0);
+
+  const feedbackButton = page.locator('main').getByRole('button', { name: 'Send feedback' });
+  await expect(feedbackButton).toBeVisible();
+  await feedbackButton.click();
+
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('textarea')).toHaveValue(
+    "Please report this problem to Avibe: the main Bot's data is damaged (code main_session_invalid, version 3.2.13).",
+  );
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
 
   const mainSlot = page.locator('[data-bot-handle="main"] button');
   await expect(mainSlot).toBeDisabled();
@@ -132,16 +147,26 @@ test('main_session_invalid shows the home line, disables the main strip slot, an
   expect(denied).toEqual([]);
 });
 
-test('main_session_archived shows the zh line, omits main from the strip, and drops the phone main-Bot tab center', async ({ page }) => {
+test('main_session_archived shows the zh line + feedback button, prefills zh draft, omits main from the strip, and drops the phone main-Bot tab center', async ({ page }) => {
   await page.setViewportSize(NARROW);
   const denied = await serveUnavailableMain(page, 'zh', 'main_session_archived');
   await open(page, '/', { lang: 'zh' });
 
   const line = page.locator('main p');
-  await expect(line).toHaveText('主伙伴暂时打不开，其他伙伴不受影响。');
+  await expect(line).toHaveText('主伙伴的数据损坏了。');
   await expect(page.locator('main [role="status"]')).toHaveCount(0);
   await expect(page.locator('main textarea')).toHaveCount(0);
   await expect(page.getByTestId('mobile-tab-bar-new-chat')).toBeVisible();
   await expect(page.locator('[data-bot-handle="main"]')).toHaveCount(0);
+
+  const feedbackButton = page.locator('main').getByRole('button', { name: '反馈问题' });
+  await expect(feedbackButton).toBeVisible();
+  await feedbackButton.click();
+
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('textarea')).toHaveValue(
+    '帮我向 Avibe 反馈这个问题：主伙伴的数据损坏了（代码 main_session_archived，版本 3.2.13）。',
+  );
   expect(denied).toEqual([]);
 });

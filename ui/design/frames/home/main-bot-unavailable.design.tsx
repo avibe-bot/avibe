@@ -17,6 +17,7 @@ import { homeFactsApi, phoneShell, workbenchFixtures } from '../workbench/fixtur
 // The shell adopts the instance's saved language, so an `--lang en` capture needs `/api/config` to match.
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
 const langConfig = { ...settingsConfig, platforms: { ...settingsConfig.platforms, enabled: ['slack'] }, language: isEn ? 'en' : 'zh' };
+const versionFixture = { current: '3.2.13', latest: '3.2.13', has_update: false, error: null };
 
 const [, cso, pm] = demoBots;
 const otherBots = [cso, pm];
@@ -52,12 +53,15 @@ const archivedBase: WorkbenchFixtures = {
 };
 
 const homeFixtures = (base: WorkbenchFixtures, desktopShell: boolean): WorkbenchFixtures =>
-  workbenchFixtures({ ...agentsApi, ...homeFactsApi(readyFacts), '/api/config': langConfig }, { ...base, desktopShell });
+  workbenchFixtures(
+    { ...agentsApi, ...homeFactsApi(readyFacts), '/api/config': langConfig, '/api/version': versionFixture },
+    { ...base, desktopShell },
+  );
 
 const switchInvalidFixtures: WorkbenchFixtures = {
   ...invalidBase,
   unreadBySession: { ses_main: 1, ses_pm: 2, ses_demo_cache: 3 },
-  api: { '/api/session': { remote: false }, '/api/config': langConfig, ...agentsApi, ...botConversationApi(cso, demoBots, csoTranscript) },
+  api: { '/api/session': { remote: false }, '/api/config': langConfig, '/api/version': versionFixture, ...agentsApi, ...botConversationApi(cso, demoBots, csoTranscript) },
 };
 
 const home = phoneShell('/', <Workbench />);
@@ -67,6 +71,7 @@ const sidebar = () => (
   </SidebarColumn>
 );
 const openSwitch = ['[data-chat-header] button[aria-haspopup="dialog"]'];
+const openFeedback = ['role=button[name="{t:workbench.home.mainBotUnavailableFeedback}"]'];
 
 const designFrames = frames([
   {
@@ -137,6 +142,17 @@ const designFrames = frames([
     click: openSwitch,
     fixtures: switchInvalidFixtures,
     render: () => <PhoneConversation />,
+  },
+  {
+    name: 'feedback-sheet-phone',
+    title: '首页反馈问题 · 点按钮打开新建会话面板并预填故障代码与版本，未自动发送',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/',
+    click: openFeedback,
+    fixtures: homeFixtures(invalidBase, false),
+    render: home,
   },
 ]);
 

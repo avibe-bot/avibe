@@ -3,8 +3,10 @@ import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ChevronRight } from 'lucide-react';
 
+import { useApi } from '../../context/ApiContext';
 import { useBots } from '../../context/BotsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
+import { useOpenNewSessionSheet } from '../../context/NewSessionSheetContext';
 import { useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
 import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { apiFetch } from '../../lib/apiFetch';
@@ -42,11 +44,13 @@ const MAIN_BOT_PATH = botSessionPath({ session_id: MAIN_BOT_SESSION_ID });
  */
 export function MainBotHome() {
   const { t } = useTranslation();
+  const api = useApi();
   const navigate = useNavigate();
   const location = useLocation();
   const surfaceActive = useRouteSurfaceActive();
   const { capabilities } = useInstanceAuthorization();
   const { mainBot, mainBotUnavailable, displayName } = useBots();
+  const openNewSessionSheet = useOpenNewSessionSheet();
   const unavailable = Boolean(mainBotUnavailable);
   const { projects } = useWorkbenchProjectsTree();
   const composerRef = useRef<ComposerHandle>(null);
@@ -54,6 +58,21 @@ export function MainBotHome() {
   // The main Bot's own Agent decides which backend has to supply its model.
   const backend = route.agent?.backend ?? route.session?.agent_backend ?? null;
   const noModel = useNoModel(backend, capabilities.can_manage_instance && !unavailable);
+  // Shares the shell's cached `/api/version` read (10s TTL in ApiContext) so the feedback
+  // draft names the instance version without adding a new request.
+  const [instanceVersion, setInstanceVersion] = useState<string | null>(null);
+  useEffect(() => {
+    if (!unavailable) return;
+    let active = true;
+    void api.getVersion?.()
+      .then((info) => {
+        if (active && typeof info?.current === 'string' && info.current.trim()) {
+          setInstanceVersion(info.current.trim().replace(/^v/i, ''));
+        }
+      })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, [api, unavailable]);
   const name = mainBot ? displayName(mainBot) : t('bots.mainDefaultName');
   const recentProject = projects ? sortProjectsByRecent(projects)[0]?.display_name ?? null : null;
   const asks = useHomeAsks({ member: false, project: recentProject });
@@ -135,13 +154,25 @@ export function MainBotHome() {
     }
   };
 
-  if (unavailable) {
-    // ui/design: home/main-bot-unavailable/invalid-desktop … archived-phone
+  if (mainBotUnavailable) {
+    const openFeedback = () => {
+      const draft = t('workbench.home.mainBotUnavailableFeedbackDraft', {
+        code: mainBotUnavailable,
+        version: instanceVersion ?? 'unknown',
+      });
+      openNewSessionSheet?.({ draft });
+    };
+    // ui/design: home/main-bot-unavailable/invalid-desktop … feedback-sheet-phone
     return (
       <HomeLayout>
-        <p className="rounded-2xl border border-edge bg-surface px-5 py-4 text-center text-sm text-muted shadow-elevation-0">
-          {t('workbench.home.mainBotUnavailable')}
-        </p>
+        <div className="flex flex-col items-center gap-4 rounded-2xl border border-edge bg-surface px-6 py-6 text-center shadow-elevation-0">
+          <p className="text-sm text-muted">
+            {t('workbench.home.mainBotUnavailable')}
+          </p>
+          <Button type="button" variant="outline" size="sm" onClick={openFeedback}>
+            {t('workbench.home.mainBotUnavailableFeedback')}
+          </Button>
+        </div>
       </HomeLayout>
     );
   }

@@ -4565,7 +4565,9 @@
       "placeholder": "和{{name}}说…",
       "noModelPlaceholder": "接上模型后就能说话",
       "addModel": "去接模型",
-      "mainBotUnavailable": "主伙伴暂时打不开，其他伙伴不受影响。",
+      "mainBotUnavailable": "主伙伴的数据损坏了。",
+      "mainBotUnavailableFeedback": "反馈问题",
+      "mainBotUnavailableFeedbackDraft": "帮我向 Avibe 反馈这个问题：主伙伴的数据损坏了（代码 {{code}}，版本 {{version}}）。",
       "inputPlaceholder": "和 Agent 聊点什么…",
       "noProjectForChat": "还没有项目 — 先添加一个，再开始对话",
       "computerUse": {
