@@ -500,3 +500,56 @@ def test_timed_out_stop_renders_the_streams_a_timeout_leaves_undecoded(monkeypat
     assert stopped is False
     assert "stopping the private runtime" in report
     assert "vibe stop stderr" not in report
+
+
+def test_runtime_bundle_pins_the_voice_codec_source():
+    sources = json.loads((SCRIPT.parents[1] / "runtime-sources.json").read_text(encoding="utf-8"))
+    voice = sources["voice_codec"]
+    assert voice["url"].startswith("https://github.com/xiph/opus/releases/download/v1.5.2/")
+    assert len(voice["sha256"]) == 64 and voice["version"] == "1.5.2"
+    for config in sources["targets"].values():
+        assert ("voice_codec_minimum_macos" in config) == (config["os"] == "macos")
+
+
+def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(monkeypatch, tmp_path):
+    commands = []
+    tree = tmp_path / "opus-1.5.2"
+
+    def fake_run(command, *, cwd=None, env=None):
+        commands.append((command, env))
+        if command[:2] == ["make", "install"]:
+            prefix = Path(next(c for c in commands[0][0] if c.startswith("--prefix=")).split("=", 1)[1])
+            (prefix / "lib").mkdir(parents=True)
+            (prefix / "lib" / "libopus.0.dylib").write_bytes(b"\xcf\xfa\xed\xfe codec")
+
+    monkeypatch.setattr(builder, "run", fake_run)
+    monkeypatch.setattr(builder, "download", lambda source, cache: tmp_path / "opus.tar.gz")
+    monkeypatch.setattr(builder, "extract_source", lambda archive, destination: tree)
+    source = {"url": "https://example.invalid/opus.tar.gz", "sha256": "0" * 64, "version": "1.5.2"}
+    payload = tmp_path / "payload"
+
+    builder.install_voice_codec({"os": "windows", "arch": "x86_64"}, source, tmp_path, payload, tmp_path / "w")
+    builder.install_voice_codec({"os": "linux", "arch": "x86_64"}, source, tmp_path, payload, tmp_path / "w")
+    assert commands == [] and not payload.exists()
+
+    builder.install_voice_codec({"os": "macos", "arch": "aarch64", "voice_codec_minimum_macos": "11.0"},
+                                source, tmp_path, payload, tmp_path / "w")
+    configure, env = commands[0]
+    assert configure[0] == "./configure" and "--host=aarch64-apple-darwin" in configure
+    assert "-arch arm64 -mmacosx-version-min=11.0" in env["CFLAGS"]
+    assert "-install_name,@rpath/libopus.dylib" in env["LDFLAGS"]
+    library = payload / "python" / "lib" / "avibe-voice-codec" / "libopus.dylib"
+    assert library.read_bytes().endswith(b"codec")
+    # Every Runtime Mach-O carries a signature before the tree is signed.
+    assert commands[-1][0] == ["codesign", "--force", "--sign", "-", str(library)]
+
+    builder.record_voice_codec(payload, "1.5.2")
+    assert json.loads((library.parent / "voice-codec.json").read_text()) == {"opus_version": "1.5.2"}
+    builder.record_voice_codec(tmp_path / "no-codec", "1.5.2")
+    assert not (tmp_path / "no-codec").exists()
+
+
+def test_acceptance_signing_layout_admits_the_shipped_voice_codec():
+    layout = json.loads((SCRIPT.parent / "acceptance-runtime-layout.json").read_text(encoding="utf-8"))
+    assert layout["macho_types"][str(builder.VOICE_CODEC_DIR / "libopus.dylib")] == 6  # MH_DYLIB
+    assert str(builder.VOICE_CODEC_DIR) == "python/lib/avibe-voice-codec"
