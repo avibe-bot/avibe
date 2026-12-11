@@ -2024,6 +2024,7 @@ struct RehearsalBilingualPredicatesFixture {
             hittable: RehearsalTriState = .false,
             enabled: RehearsalTriState = .true,
             inWindow: RehearsalTriState = .true,
+            inViewport: RehearsalTriState = .true,
             keyboardUp: RehearsalTriState = .true,
             coveredByKeyboard: RehearsalTriState = .false,
             coveredByTabbar: RehearsalTriState = .false,
@@ -2037,6 +2038,7 @@ struct RehearsalBilingualPredicatesFixture {
                 hittable: hittable,
                 enabled: enabled,
                 inWindow: inWindow,
+                inViewport: inViewport,
                 keyboardUp: keyboardUp,
                 coveredByKeyboard: coveredByKeyboard,
                 coveredByTabbar: coveredByTabbar,
@@ -2058,6 +2060,8 @@ struct RehearsalBilingualPredicatesFixture {
         precondition(!makeSendFallbackDiag(enabled: .unknown).allowsSendCoordinateFallback)
         precondition(!makeSendFallbackDiag(inWindow: .false).allowsSendCoordinateFallback)
         precondition(!makeSendFallbackDiag(inWindow: .unknown).allowsSendCoordinateFallback)
+        precondition(!makeSendFallbackDiag(inViewport: .false).allowsSendCoordinateFallback)
+        precondition(!makeSendFallbackDiag(inViewport: .unknown).allowsSendCoordinateFallback)
         precondition(!makeSendFallbackDiag(keyboardUp: .unknown).allowsSendCoordinateFallback)
         precondition(!makeSendFallbackDiag(coveredByKeyboard: .true).allowsSendCoordinateFallback)
         precondition(!makeSendFallbackDiag(coveredByKeyboard: .unknown).allowsSendCoordinateFallback)
@@ -2078,6 +2082,7 @@ struct RehearsalBilingualPredicatesFixture {
                 hittable: .known,
                 enabled: .known,
                 inWindow: .known,
+                inViewport: .known,
                 keyboardUp: .known,
                 coveredByKeyboard: badReason,
                 coveredByTabbar: .known,
@@ -2087,7 +2092,100 @@ struct RehearsalBilingualPredicatesFixture {
                 scrollNeeded: .known
             )
             precondition(!makeSendFallbackDiag(unknownReasons: poisoned).allowsSendCoordinateFallback)
+            let poisonedViewport = RehearsalSendNotHittableUnknownReasons(
+                exists: .known,
+                hittable: .known,
+                enabled: .known,
+                inWindow: .known,
+                inViewport: badReason,
+                keyboardUp: .known,
+                coveredByKeyboard: .known,
+                coveredByTabbar: .known,
+                coveredByCards: .known,
+                composerCount: .notAttempted,
+                homeCardsPresent: .known,
+                scrollNeeded: .known
+            )
+            precondition(!makeSendFallbackDiag(unknownReasons: poisonedViewport).allowsSendCoordinateFallback)
         }
+
+        // 17b. Real incident regression fixture (run 48834872634 / QuickPath intro panel at y≈609):
+        //      window 440x956, Send button (379, 596, 36, 37) [center (397, 615), maxY=633],
+        //      WebView visible viewport bottom at y=609. Must ALWAYS report `in_viewport=false`,
+        //      `covered_by_keyboard=true`, and REJECT coordinate tap even when `app.keyboards`
+        //      frame misses the intro panel or is unreadable or `keyboardUp == .false`.
+        let incInViewport = RehearsalSendNotHittableDiagnostic.frameContainedInViewport(
+            elementMinX: 379, elementMinY: 596, elementWidth: 36, elementHeight: 37,
+            viewportMinX: 0, viewportMinY: 0, viewportWidth: 440, viewportHeight: 609
+        )
+        precondition(incInViewport == .false)
+        // Case A: keyboard frame directly overlaps (0, 609, 440, 347) + WebView bottom 609
+        let incCoveredDirect = RehearsalSendNotHittableDiagnostic.isCoveredByKeyboard(
+            elementMinX: 379, elementMinY: 596, elementWidth: 36, elementHeight: 37,
+            keyboardUp: .true,
+            keyboardMinX: 0, keyboardMinY: 609, keyboardWidth: 440, keyboardHeight: 347,
+            viewportMinY: 0, viewportHeight: 609,
+            windowMinY: 0, windowHeight: 956
+        )
+        precondition(incCoveredDirect == .true)
+        // Case B: keyboard frame misses QuickPath intro panel (y=660) while WebView bottom is 609
+        let incCoveredByViewport = RehearsalSendNotHittableDiagnostic.isCoveredByKeyboard(
+            elementMinX: 379, elementMinY: 596, elementWidth: 36, elementHeight: 37,
+            keyboardUp: .true,
+            keyboardMinX: 0, keyboardMinY: 660, keyboardWidth: 440, keyboardHeight: 296,
+            viewportMinY: 0, viewportHeight: 609,
+            windowMinY: 0, windowHeight: 956
+        )
+        precondition(incCoveredByViewport == .true)
+        // Case C: keyboard frame unreadable (`nil`) while WebView bottom is 609
+        let incCoveredNilKb = RehearsalSendNotHittableDiagnostic.isCoveredByKeyboard(
+            elementMinX: 379, elementMinY: 596, elementWidth: 36, elementHeight: 37,
+            keyboardUp: .true,
+            keyboardMinX: nil, keyboardMinY: nil, keyboardWidth: nil, keyboardHeight: nil,
+            viewportMinY: 0, viewportHeight: 609,
+            windowMinY: 0, windowHeight: 956
+        )
+        precondition(incCoveredNilKb == .true)
+        // Case D: QuickPath intro panel hides `app.keyboards` (`keyboardUp == .false`), WebView shrunk by 347pt (>= 100pt)
+        let incCoveredHiddenKb = RehearsalSendNotHittableDiagnostic.isCoveredByKeyboard(
+            elementMinX: 379, elementMinY: 596, elementWidth: 36, elementHeight: 37,
+            keyboardUp: .false,
+            keyboardMinX: nil, keyboardMinY: nil, keyboardWidth: nil, keyboardHeight: nil,
+            viewportMinY: 0, viewportHeight: 609,
+            windowMinY: 0, windowHeight: 956
+        )
+        precondition(incCoveredHiddenKb == .true)
+        let incDiag = makeSendFallbackDiag(
+            inWindow: .true,
+            inViewport: incInViewport,
+            keyboardUp: .true,
+            coveredByKeyboard: incCoveredByViewport
+        )
+        precondition(!incDiag.allowsSendCoordinateFallback)
+        // Genuine unobstructed Send button at (379, 540, 36, 37) [maxY=577 <= 609] -> allowed!
+        let clearInViewport = RehearsalSendNotHittableDiagnostic.frameContainedInViewport(
+            elementMinX: 379, elementMinY: 540, elementWidth: 36, elementHeight: 37,
+            viewportMinX: 0, viewportMinY: 0, viewportWidth: 440, viewportHeight: 609
+        )
+        let clearCovered = RehearsalSendNotHittableDiagnostic.isCoveredByKeyboard(
+            elementMinX: 379, elementMinY: 540, elementWidth: 36, elementHeight: 37,
+            keyboardUp: .true,
+            keyboardMinX: 0, keyboardMinY: 609, keyboardWidth: 440, keyboardHeight: 347,
+            viewportMinY: 0, viewportHeight: 609,
+            windowMinY: 0, windowHeight: 956
+        )
+        precondition(clearInViewport == .true && clearCovered == .false)
+        precondition(makeSendFallbackDiag(inViewport: clearInViewport, coveredByKeyboard: clearCovered).allowsSendCoordinateFallback)
+        // Unreadable kbFrame with unobstructed button while keyboard is up -> conservative `.unknown` (rejects fallback).
+        let conservativeUnknown = RehearsalSendNotHittableDiagnostic.isCoveredByKeyboard(
+            elementMinX: 379, elementMinY: 540, elementWidth: 36, elementHeight: 37,
+            keyboardUp: .true,
+            keyboardMinX: nil, keyboardMinY: nil, keyboardWidth: nil, keyboardHeight: nil,
+            viewportMinY: 0, viewportHeight: 609,
+            windowMinY: 0, windowHeight: 956
+        )
+        precondition(conservativeUnknown == .unknown)
+        precondition(!makeSendFallbackDiag(inViewport: .true, coveredByKeyboard: conservativeUnknown).allowsSendCoordinateFallback)
 
         // 18. Send failure screenshot pair publishing (`send_before_tap.png` + `send_after_tap.png`),
         //     stale cross-pair cleanup, rounded frame-equality helper, and `RehearsalSendTapMetric` bounds.

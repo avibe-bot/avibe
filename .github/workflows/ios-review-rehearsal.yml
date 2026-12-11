@@ -156,6 +156,7 @@ jobs:
             bounded_simctl erase "$simulator_id" >/dev/null 2>&1
           fi
           bounded_simctl boot "$simulator_id" >/dev/null 2>&1
+          bounded_simctl spawn "$simulator_id" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true >/dev/null 2>&1 || true
 
       - name: Prepare published iroh App artifact
         run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib

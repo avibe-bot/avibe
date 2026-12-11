@@ -3173,13 +3173,14 @@ enum RehearsalSendComposerCount: String, CaseIterable, Equatable {
     }
 }
 
-/// Ordered 11-field attribution tuple matching the probed fields of `RehearsalSendNotHittableDiagnostic`
+/// Ordered 12-field attribution tuple matching the probed fields of `RehearsalSendNotHittableDiagnostic`
 /// (`exists` through `scroll_needed`). Reuses `RehearsalAccountFieldReason`.
 struct RehearsalSendNotHittableUnknownReasons: Equatable {
     let exists: RehearsalAccountFieldReason
     let hittable: RehearsalAccountFieldReason
     let enabled: RehearsalAccountFieldReason
     let inWindow: RehearsalAccountFieldReason
+    let inViewport: RehearsalAccountFieldReason
     let keyboardUp: RehearsalAccountFieldReason
     let coveredByKeyboard: RehearsalAccountFieldReason
     let coveredByTabbar: RehearsalAccountFieldReason
@@ -3193,6 +3194,7 @@ struct RehearsalSendNotHittableUnknownReasons: Equatable {
         hittable: .notAttempted,
         enabled: .notAttempted,
         inWindow: .notAttempted,
+        inViewport: .notAttempted,
         keyboardUp: .notAttempted,
         coveredByKeyboard: .notAttempted,
         coveredByTabbar: .notAttempted,
@@ -3212,6 +3214,7 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
     let hittable: RehearsalTriState
     let enabled: RehearsalTriState
     let inWindow: RehearsalTriState
+    let inViewport: RehearsalTriState
     let keyboardUp: RehearsalTriState
     let coveredByKeyboard: RehearsalTriState
     let coveredByTabbar: RehearsalTriState
@@ -3229,6 +3232,7 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
         hittable: RehearsalTriState,
         enabled: RehearsalTriState,
         inWindow: RehearsalTriState,
+        inViewport: RehearsalTriState,
         keyboardUp: RehearsalTriState,
         coveredByKeyboard: RehearsalTriState,
         coveredByTabbar: RehearsalTriState,
@@ -3243,6 +3247,7 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
         self.hittable = hittable
         self.enabled = enabled
         self.inWindow = inWindow
+        self.inViewport = inViewport
         self.keyboardUp = keyboardUp
         self.coveredByKeyboard = coveredByKeyboard
         self.coveredByTabbar = coveredByTabbar
@@ -3261,6 +3266,7 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
                 hittable: defaultReason(isKnown: hittable != .unknown),
                 enabled: defaultReason(isKnown: enabled != .unknown),
                 inWindow: defaultReason(isKnown: inWindow != .unknown),
+                inViewport: defaultReason(isKnown: inViewport != .unknown),
                 keyboardUp: defaultReason(isKnown: keyboardUp != .unknown),
                 coveredByKeyboard: defaultReason(isKnown: coveredByKeyboard != .unknown),
                 coveredByTabbar: defaultReason(isKnown: coveredByTabbar != .unknown),
@@ -3279,6 +3285,7 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
             hittable: .unknown,
             enabled: .unknown,
             inWindow: .unknown,
+            inViewport: .unknown,
             keyboardUp: .unknown,
             coveredByKeyboard: .unknown,
             coveredByTabbar: .unknown,
@@ -3327,6 +3334,122 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
         return elemMaxY > winMaxY ? .true : .false
     }
 
+    /// Pure check whether an element's frame lies completely within the WebView visible viewport
+    /// frame (within `tolerancePt` on all four edges). Returns `.unknown` whenever either rect is
+    /// missing, non-finite, or empty (`<= 0`).
+    static func frameContainedInViewport(
+        elementMinX: Double, elementMinY: Double, elementWidth: Double, elementHeight: Double,
+        viewportMinX: Double, viewportMinY: Double, viewportWidth: Double, viewportHeight: Double,
+        tolerancePt: Double = 1.0
+    ) -> RehearsalTriState {
+        let elMaxX = elementMinX + elementWidth
+        let elMaxY = elementMinY + elementHeight
+        let vpMaxX = viewportMinX + viewportWidth
+        let vpMaxY = viewportMinY + viewportHeight
+        guard elementMinX.isFinite, elementMinY.isFinite, elementWidth.isFinite, elementHeight.isFinite,
+              viewportMinX.isFinite, viewportMinY.isFinite, viewportWidth.isFinite, viewportHeight.isFinite,
+              elMaxX.isFinite, elMaxY.isFinite, vpMaxX.isFinite, vpMaxY.isFinite,
+              tolerancePt.isFinite, tolerancePt >= 0,
+              elementWidth > 0, elementHeight > 0, viewportWidth > 0, viewportHeight > 0 else {
+            return .unknown
+        }
+        let contained = elementMinX >= viewportMinX - tolerancePt
+            && elementMinY >= viewportMinY - tolerancePt
+            && elMaxX <= vpMaxX + tolerancePt
+            && elMaxY <= vpMaxY + tolerancePt
+        return contained ? .true : .false
+    }
+
+    /// Multi-source conservative keyboard coverage check combining:
+    /// (a) `app.keyboards` frame intersection when available, and
+    /// (b) the WebView visible bottom edge (`KeyboardViewportLayoutController` shrinks WebView's
+    ///     bottom constraint to the keyboard/QuickPath-intro panel top, so `element.maxY >
+    ///     viewport.maxY + tolerancePt` while the keyboard is up — or while the viewport is shrunk
+    ///     by >= 100pt relative to the window even if a system QuickPath intro sheet hides
+    ///     `app.keyboards` — proves keyboard clipping).
+    /// Returns `.true` if ANY source proves overlap/clipping, `.false` only when sources agree no
+    /// overlap exists, and `.unknown` conservatively when neither proves overlap and a needed
+    /// frame could not be read.
+    static func isCoveredByKeyboard(
+        elementMinX: Double, elementMinY: Double, elementWidth: Double, elementHeight: Double,
+        keyboardUp: RehearsalTriState,
+        keyboardMinX: Double?, keyboardMinY: Double?, keyboardWidth: Double?, keyboardHeight: Double?,
+        viewportMinY: Double?, viewportHeight: Double?,
+        windowMinY: Double?, windowHeight: Double?,
+        tolerancePt: Double = 1.0
+    ) -> RehearsalTriState {
+        let elMaxX = elementMinX + elementWidth
+        let elMaxY = elementMinY + elementHeight
+        let validElement = elementMinX.isFinite && elementMinY.isFinite
+            && elementWidth.isFinite && elementHeight.isFinite
+            && elMaxX.isFinite && elMaxY.isFinite
+            && elementWidth > 0 && elementHeight > 0
+            && tolerancePt.isFinite && tolerancePt >= 0
+
+        let viewportMaxY: Double?
+        if let vpY = viewportMinY, let vpH = viewportHeight,
+           vpY.isFinite, vpH.isFinite, vpH > 0, (vpY + vpH).isFinite
+        {
+            viewportMaxY = vpY + vpH
+        } else {
+            viewportMaxY = nil
+        }
+
+        let windowMaxY: Double?
+        if let winY = windowMinY, let winH = windowHeight,
+           winY.isFinite, winH.isFinite, winH > 0, (winY + winH).isFinite
+        {
+            windowMaxY = winY + winH
+        } else {
+            windowMaxY = nil
+        }
+
+        let clippedBelowViewport: RehearsalTriState
+        if validElement, let vpMaxY = viewportMaxY {
+            clippedBelowViewport = elMaxY > vpMaxY + tolerancePt ? .true : .false
+        } else {
+            clippedBelowViewport = .unknown
+        }
+
+        let viewportHasKeyboardInset: Bool
+        if let vpMaxY = viewportMaxY, let winMaxY = windowMaxY {
+            viewportHasKeyboardInset = (winMaxY - vpMaxY) >= 100.0
+        } else {
+            viewportHasKeyboardInset = false
+        }
+
+        switch keyboardUp {
+        case .false:
+            if clippedBelowViewport == .true && viewportHasKeyboardInset {
+                return .true
+            }
+            return .false
+        case .unknown:
+            if clippedBelowViewport == .true && viewportHasKeyboardInset {
+                return .true
+            }
+            return .unknown
+        case .true:
+            guard validElement else { return .unknown }
+            let kbHit: RehearsalTriState
+            if let kx = keyboardMinX, let ky = keyboardMinY, let kw = keyboardWidth, let kh = keyboardHeight {
+                kbHit = framesIntersect(
+                    ax: elementMinX, ay: elementMinY, aw: elementWidth, ah: elementHeight,
+                    bx: kx, by: ky, bw: kw, bh: kh
+                )
+            } else {
+                kbHit = .unknown
+            }
+            if kbHit == .true || clippedBelowViewport == .true {
+                return .true
+            }
+            if kbHit == .false && clippedBelowViewport == .false {
+                return .false
+            }
+            return .unknown
+        }
+    }
+
     static func deriveDerivedReason(
         value: RehearsalTriState,
         primaryReason: RehearsalAccountFieldReason,
@@ -3341,16 +3464,17 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
 
     /// Pure-Foundation gate for `send_message`'s single center-coordinate tap fallback on the
     /// `home_composer` path: returns `true` ONLY when `send_tap` proves `exists=true`,
-    /// `hittable=false`, `enabled=true`, `in_window=true`, `covered_by_keyboard=false`,
-    /// `covered_by_tabbar=false`, `covered_by_cards=false`, and every underlying reading is
-    /// strictly `.known` (zero `unknown`, `budget_exhausted`, `late_issue`, `query_error`, or
-    /// `not_attempted`).
+    /// `hittable=false`, `enabled=true`, `in_window=true`, `in_viewport=true`,
+    /// `covered_by_keyboard=false`, `covered_by_tabbar=false`, `covered_by_cards=false`, and every
+    /// underlying reading is strictly `.known` (zero `unknown`, `budget_exhausted`, `late_issue`,
+    /// `query_error`, or `not_attempted`).
     var allowsSendCoordinateFallback: Bool {
         stage == .sendTap
             && exists == .true
             && hittable == .false
             && enabled == .true
             && inWindow == .true
+            && inViewport == .true
             && keyboardUp != .unknown
             && coveredByKeyboard == .false
             && coveredByTabbar == .false
@@ -3360,6 +3484,7 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
             && unknownReasons.hittable == .known
             && unknownReasons.enabled == .known
             && unknownReasons.inWindow == .known
+            && unknownReasons.inViewport == .known
             && unknownReasons.keyboardUp == .known
             && unknownReasons.coveredByKeyboard == .known
             && unknownReasons.coveredByTabbar == .known
@@ -3377,6 +3502,7 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
             normalizeReason(hittable == .unknown, unknownReasons.hittable),
             normalizeReason(enabled == .unknown, unknownReasons.enabled),
             normalizeReason(inWindow == .unknown, unknownReasons.inWindow),
+            normalizeReason(inViewport == .unknown, unknownReasons.inViewport),
             normalizeReason(keyboardUp == .unknown, unknownReasons.keyboardUp),
             normalizeReason(coveredByKeyboard == .unknown, unknownReasons.coveredByKeyboard),
             normalizeReason(coveredByTabbar == .unknown, unknownReasons.coveredByTabbar),
@@ -3391,6 +3517,7 @@ struct RehearsalSendNotHittableDiagnostic: Equatable {
             + " hittable=\(hittable.rawValue)"
             + " enabled=\(enabled.rawValue)"
             + " in_window=\(inWindow.rawValue)"
+            + " in_viewport=\(inViewport.rawValue)"
             + " keyboard_up=\(keyboardUp.rawValue)"
             + " covered_by_keyboard=\(coveredByKeyboard.rawValue)"
             + " covered_by_tabbar=\(coveredByTabbar.rawValue)"
@@ -8409,21 +8536,43 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         )
         guard inWindow == .true else { return reject() }
 
+        let rawWebFrame = web.frame
+        guard issueCount == baseline, validFrame(rawWebFrame) else { return reject() }
+        let inViewport = RehearsalSendNotHittableDiagnostic.frameContainedInViewport(
+            elementMinX: Double(buttonFrame.origin.x),
+            elementMinY: Double(buttonFrame.origin.y),
+            elementWidth: Double(buttonFrame.size.width),
+            elementHeight: Double(buttonFrame.size.height),
+            viewportMinX: Double(rawWebFrame.origin.x),
+            viewportMinY: Double(rawWebFrame.origin.y),
+            viewportWidth: Double(rawWebFrame.size.width),
+            viewportHeight: Double(rawWebFrame.size.height)
+        )
+        guard inViewport == .true else { return reject() }
+
         let keyboardUp = app.keyboards.firstMatch.exists
         guard issueCount == baseline else { return reject() }
-        let coveredByKeyboard: RehearsalTriState
+        var validKbFrame: CGRect?
         if keyboardUp {
             let kbFrame = app.keyboards.firstMatch.frame
             guard issueCount == baseline, validFrame(kbFrame) else { return reject() }
-            coveredByKeyboard = RehearsalSendNotHittableDiagnostic.framesIntersect(
-                ax: Double(buttonFrame.origin.x), ay: Double(buttonFrame.origin.y),
-                aw: Double(buttonFrame.size.width), ah: Double(buttonFrame.size.height),
-                bx: Double(kbFrame.origin.x), by: Double(kbFrame.origin.y),
-                bw: Double(kbFrame.size.width), bh: Double(kbFrame.size.height)
-            )
-        } else {
-            coveredByKeyboard = .false
+            validKbFrame = kbFrame
         }
+        let coveredByKeyboard = RehearsalSendNotHittableDiagnostic.isCoveredByKeyboard(
+            elementMinX: Double(buttonFrame.origin.x),
+            elementMinY: Double(buttonFrame.origin.y),
+            elementWidth: Double(buttonFrame.size.width),
+            elementHeight: Double(buttonFrame.size.height),
+            keyboardUp: keyboardUp ? .true : .false,
+            keyboardMinX: validKbFrame.map { Double($0.origin.x) },
+            keyboardMinY: validKbFrame.map { Double($0.origin.y) },
+            keyboardWidth: validKbFrame.map { Double($0.size.width) },
+            keyboardHeight: validKbFrame.map { Double($0.size.height) },
+            viewportMinY: Double(rawWebFrame.origin.y),
+            viewportHeight: Double(rawWebFrame.size.height),
+            windowMinY: Double(ref.origin.y),
+            windowHeight: Double(ref.size.height)
+        )
         guard coveredByKeyboard == .false else { return reject() }
 
         let tabBarCandidates: [XCUIElement] = [
@@ -8510,6 +8659,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             hittable: .false,
             enabled: .true,
             inWindow: inWindow,
+            inViewport: inViewport,
             keyboardUp: keyboardUp ? .true : .false,
             coveredByKeyboard: coveredByKeyboard,
             coveredByTabbar: coveredByTabbar,
@@ -8703,37 +8853,84 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             secondaryReason: refFrameReason
         )
 
+        let webFrameProbe = probeValue(
+            reason: "send_message not_hittable webview frame probe"
+        ) { _, _ -> CGRect? in
+            let rect = web.frame
+            return self.validFrame(rect) ? rect : nil
+        }
+        let webFrame: CGRect? = webFrameProbe.value
+        let webFrameReason: RehearsalAccountFieldReason = webFrame != nil ? .known : webFrameProbe.reason
+
+        let inViewport: RehearsalTriState
+        if let el = targetFrame, let vp = webFrame {
+            inViewport = RehearsalSendNotHittableDiagnostic.frameContainedInViewport(
+                elementMinX: Double(el.origin.x),
+                elementMinY: Double(el.origin.y),
+                elementWidth: Double(el.size.width),
+                elementHeight: Double(el.size.height),
+                viewportMinX: Double(vp.origin.x),
+                viewportMinY: Double(vp.origin.y),
+                viewportWidth: Double(vp.size.width),
+                viewportHeight: Double(vp.size.height)
+            )
+        } else {
+            inViewport = .unknown
+        }
+        let inViewportReason = RehearsalSendNotHittableDiagnostic.deriveDerivedReason(
+            value: inViewport,
+            primaryReason: targetFrameReason,
+            secondaryReason: webFrameReason
+        )
+
         let keyboardUpProbe = guardedTriState(reason: "send_message not_hittable keyboard exists probe") { _, _ -> Bool? in
             app.keyboards.firstMatch.exists
         }
-        let coveredByKeyboard: RehearsalTriState
-        let coveredByKeyboardReason: RehearsalAccountFieldReason
-        switch keyboardUpProbe.value {
-        case .false:
-            coveredByKeyboard = .false
-            coveredByKeyboardReason = .known
-        case .unknown:
-            coveredByKeyboard = .unknown
-            coveredByKeyboardReason = keyboardUpProbe.reason
-        case .true:
-            let kbFrameProbe = probeValue(reason: "send_message not_hittable keyboard frame probe") { _, _ -> CGRect? in
+        let kbFrameProbe: (value: CGRect?, reason: RehearsalAccountFieldReason)
+        if keyboardUpProbe.value == .true {
+            kbFrameProbe = probeValue(reason: "send_message not_hittable keyboard frame probe") { _, _ -> CGRect? in
                 let rect = app.keyboards.firstMatch.frame
                 return self.validFrame(rect) ? rect : nil
             }
-            if let el = targetFrame, let kb = kbFrameProbe.value {
-                coveredByKeyboard = RehearsalSendNotHittableDiagnostic.framesIntersect(
-                    ax: Double(el.origin.x), ay: Double(el.origin.y), aw: Double(el.size.width), ah: Double(el.size.height),
-                    bx: Double(kb.origin.x), by: Double(kb.origin.y), bw: Double(kb.size.width), bh: Double(kb.size.height)
-                )
-                coveredByKeyboardReason = coveredByKeyboard == .unknown ? .queryError : .known
-            } else {
-                coveredByKeyboard = .unknown
-                coveredByKeyboardReason = RehearsalSendNotHittableDiagnostic.deriveDerivedReason(
-                    value: .unknown,
-                    primaryReason: targetFrameReason,
-                    secondaryReason: kbFrameProbe.reason
-                )
-            }
+        } else {
+            kbFrameProbe = (nil, .notAttempted)
+        }
+        let coveredByKeyboard: RehearsalTriState
+        if let el = targetFrame {
+            coveredByKeyboard = RehearsalSendNotHittableDiagnostic.isCoveredByKeyboard(
+                elementMinX: Double(el.origin.x),
+                elementMinY: Double(el.origin.y),
+                elementWidth: Double(el.size.width),
+                elementHeight: Double(el.size.height),
+                keyboardUp: keyboardUpProbe.value,
+                keyboardMinX: kbFrameProbe.value.map { Double($0.origin.x) },
+                keyboardMinY: kbFrameProbe.value.map { Double($0.origin.y) },
+                keyboardWidth: kbFrameProbe.value.map { Double($0.size.width) },
+                keyboardHeight: kbFrameProbe.value.map { Double($0.size.height) },
+                viewportMinY: webFrame.map { Double($0.origin.y) },
+                viewportHeight: webFrame.map { Double($0.size.height) },
+                windowMinY: refFrame.map { Double($0.origin.y) },
+                windowHeight: refFrame.map { Double($0.size.height) }
+            )
+        } else if keyboardUpProbe.value == .false {
+            coveredByKeyboard = .false
+        } else {
+            coveredByKeyboard = .unknown
+        }
+        let coveredByKeyboardReason: RehearsalAccountFieldReason
+        if coveredByKeyboard != .unknown {
+            coveredByKeyboardReason = .known
+        } else if keyboardUpProbe.value == .unknown {
+            coveredByKeyboardReason = keyboardUpProbe.reason
+        } else {
+            let secondaryReason: RehearsalAccountFieldReason = kbFrameProbe.reason != .known
+                ? kbFrameProbe.reason
+                : webFrameReason
+            coveredByKeyboardReason = RehearsalSendNotHittableDiagnostic.deriveDerivedReason(
+                value: .unknown,
+                primaryReason: targetFrameReason,
+                secondaryReason: secondaryReason
+            )
         }
 
         let tabBarProbe = probeValue(
@@ -8888,6 +9085,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             hittable: hittableProbe.value,
             enabled: enabledProbe.value,
             inWindow: inWindow,
+            inViewport: inViewport,
             keyboardUp: keyboardUpProbe.value,
             coveredByKeyboard: coveredByKeyboard,
             coveredByTabbar: coveredByTabbar,
@@ -8900,6 +9098,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 hittable: hittableProbe.reason,
                 enabled: enabledProbe.reason,
                 inWindow: inWindowReason,
+                inViewport: inViewportReason,
                 keyboardUp: keyboardUpProbe.reason,
                 coveredByKeyboard: coveredByKeyboardReason,
                 coveredByTabbar: coveredByTabbarReason,

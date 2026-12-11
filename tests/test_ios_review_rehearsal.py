@@ -88,12 +88,12 @@ LINE = re.compile(
     r"(?: composer_match_kind=(?:text_view|text_field|none|ambiguous))?)?)?"
     r"(?: target=(?:composer|send_button) send_stage=(?:composer_inspect|composer_tap|composer_draft|send_tap)"
     r" exists=(?:true|false|unknown) hittable=(?:true|false|unknown) enabled=(?:true|false|unknown)"
-    r" in_window=(?:true|false|unknown) keyboard_up=(?:true|false|unknown)"
+    r" in_window=(?:true|false|unknown) in_viewport=(?:true|false|unknown) keyboard_up=(?:true|false|unknown)"
     r" covered_by_keyboard=(?:true|false|unknown) covered_by_tabbar=(?:true|false|unknown)"
     r" covered_by_cards=(?:true|false|unknown) composer_count=(?:0|1|ambiguous|unknown)"
     r" home_cards_present=(?:true|false|unknown) scroll_needed=(?:true|false|unknown)"
     r" send_unknowns=(?:known|budget_exhausted|late_issue|query_error|not_attempted)"
-    r"(?:,(?:known|budget_exhausted|late_issue|query_error|not_attempted)){10})?"
+    r"(?:,(?:known|budget_exhausted|late_issue|query_error|not_attempted)){11})?"
     r"(?: composer_empty_by=(?:nil|empty|placeholder|whitespace|not_empty|unknown))?"
     r"(?: send_by=(?:hittable|coordinate))?"
     r"(?: send_tap_x=(?:unknown|0|[1-9][0-9]{0,2}|1[0-9]{3}|2000)"
@@ -160,14 +160,14 @@ COMPOSER_UNREAD = (
     " equals_draft=unknown value_contains_marker=unknown composer_len=unknown value_whitespace_only=unknown value_len_exact=unknown"
 )
 SEND_NOT_HITTABLE_SEND = (
-    " target=send_button send_stage=send_tap exists=true hittable=false enabled=true in_window=true keyboard_up=true"
+    " target=send_button send_stage=send_tap exists=true hittable=false enabled=true in_window=true in_viewport=false keyboard_up=true"
     " covered_by_keyboard=true covered_by_tabbar=false covered_by_cards=false composer_count=1 home_cards_present=true"
-    " scroll_needed=false send_unknowns=" + ",".join(["known"] * 11)
+    " scroll_needed=false send_unknowns=" + ",".join(["known"] * 12)
 )
 SEND_NOT_HITTABLE_COMPOSER = (
-    " target=composer send_stage=composer_tap exists=true hittable=false enabled=true in_window=false keyboard_up=false"
+    " target=composer send_stage=composer_tap exists=true hittable=false enabled=true in_window=false in_viewport=false keyboard_up=false"
     " covered_by_keyboard=false covered_by_tabbar=true covered_by_cards=false composer_count=1 home_cards_present=true"
-    " scroll_needed=true send_unknowns=" + ",".join(["known"] * 11)
+    " scroll_needed=true send_unknowns=" + ",".join(["known"] * 12)
 )
 SEND_TAP_GEOMETRY = (
     " send_tap_x=396 send_tap_y=548 send_frame_x=376 send_frame_y=528 send_frame_w=40 send_frame_h=40"
@@ -1079,10 +1079,12 @@ def test_send_empty_reason_only_reports_a_strict_observation(tmp_path, result, d
     .replace("composer_count=1", "composer_count=ambiguous"),
     SEND_NOT_HITTABLE_COMPOSER.replace("send_stage=composer_tap", "send_stage=composer_draft")
     .replace("home_cards_present=true", "home_cards_present=false"),
-    " target=composer send_stage=composer_inspect exists=false hittable=unknown enabled=unknown in_window=unknown"
+    " target=composer send_stage=composer_inspect exists=false hittable=unknown enabled=unknown in_window=unknown in_viewport=unknown"
     " keyboard_up=true covered_by_keyboard=unknown covered_by_tabbar=false covered_by_cards=false composer_count=0"
     " home_cards_present=false scroll_needed=unknown"
-    " send_unknowns=known,query_error,late_issue,not_attempted,known,not_attempted,known,known,known,known,budget_exhausted",
+    " send_unknowns=known,query_error,late_issue,not_attempted,not_attempted,known,not_attempted,known,known,known,known,budget_exhausted",
+    # QuickPath intro panel case: `keyboard_up=false` while `in_viewport=false` and `covered_by_keyboard=true`
+    SEND_NOT_HITTABLE_SEND.replace("keyboard_up=true", "keyboard_up=false"),
 ])
 def test_send_not_hittable_diagnostics_reconstruct_for_composer_and_send_button(tmp_path, snapshot):
     row = _step_row("send_message", "failed", "not_hittable", snapshot)
@@ -1096,20 +1098,24 @@ def test_send_not_hittable_diagnostics_reconstruct_for_composer_and_send_button(
     ("target=send_button", "target=composer"),
     ("send_stage=send_tap", "send_stage=composer_tap"),
     ("send_stage=send_tap", "send_stage=private"),
-    ("keyboard_up=true", "keyboard_up=false"),
+    ("kb_false_in_viewport_true_covered_true", ""),
+    ("in_viewport=false", "in_viewport=yes"),
+    ("in_viewport=false", "in_viewport=unknown"),
     ("cards_false_with_covered_true", ""),
     ("cards_false_with_covered_unknown", ""),
     ("composer_count=1", "composer_count=2"),
     ("composer_count=1", "composer_count=unknown"),
     ("hittable=false", "hittable=unknown"),
     ("scroll_needed=false", "scroll_needed=yes"),
-    ("send_unknowns=" + ",".join(["known"] * 11), "send_unknowns=" + ",".join(["known"] * 10)),
-    ("send_unknowns=" + ",".join(["known"] * 11), "send_unknowns=query_error," + ",".join(["known"] * 10)),
-    ("send_unknowns=" + ",".join(["known"] * 11), "send_unknowns=" + ",".join(["known"] * 11) + " extra=1"),
+    ("send_unknowns=" + ",".join(["known"] * 12), "send_unknowns=" + ",".join(["known"] * 11)),
+    ("send_unknowns=" + ",".join(["known"] * 12), "send_unknowns=query_error," + ",".join(["known"] * 11)),
+    ("send_unknowns=" + ",".join(["known"] * 12), "send_unknowns=" + ",".join(["known"] * 12) + " extra=1"),
 ])
 def test_send_not_hittable_diagnostics_reject_inconsistent_or_out_of_alphabet_fields(tmp_path, old, new):
     base = SEND_NOT_HITTABLE_SEND
-    if old == "cards_false_with_covered_true":
+    if old == "kb_false_in_viewport_true_covered_true":
+        mutated = base.replace("in_viewport=false", "in_viewport=true").replace("keyboard_up=true", "keyboard_up=false")
+    elif old == "cards_false_with_covered_true":
         mutated = base.replace("covered_by_cards=false", "covered_by_cards=true").replace(
             "home_cards_present=true", "home_cards_present=false"
         )
@@ -1117,8 +1123,8 @@ def test_send_not_hittable_diagnostics_reject_inconsistent_or_out_of_alphabet_fi
         mutated = (
             base.replace("covered_by_cards=false", "covered_by_cards=unknown")
             .replace("home_cards_present=true", "home_cards_present=false")
-            .replace("send_unknowns=" + ",".join(["known"] * 11),
-                     "send_unknowns=" + ",".join(["known"] * 7 + ["query_error"] + ["known"] * 3))
+            .replace("send_unknowns=" + ",".join(["known"] * 12),
+                     "send_unknowns=" + ",".join(["known"] * 8 + ["query_error"] + ["known"] * 3))
         )
     else:
         assert base.count(old) == 1
@@ -2655,7 +2661,7 @@ esac
     if mode == "selected":
         assert (run.returncode, run.stdout, run.stderr) == (0, prefix, b"")
         assert envfile.read_text() == f"SIMULATOR_ID={device_id}\n"
-        assert calls.read_text().splitlines() == ["shutdown", "erase", "shutdown", "erase", "boot"]
+        assert calls.read_text().splitlines() == ["shutdown", "erase", "shutdown", "erase", "boot", "spawn"]
     else:
         assert (run.returncode, run.stdout, run.stderr) == (1, prefix + b"[rehearsal] simulator=unavailable\n", b"")
         assert not calls.exists() and not envfile.exists()
