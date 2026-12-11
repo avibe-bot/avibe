@@ -1858,6 +1858,16 @@ build uses it), the deferred removal of fixture stores (it acts only on WebKit's
   `ui_records_withheld`, `reviewer_step_unproven`, `unallowed_issue`,
   `window_unobserved`, or `xctest_unproven`.
 
+On a failed rehearsal (including a missing `xctest_lifecycle` result), the
+public log shows a bounded `[crash-report]` summary of the newest in-job
+`.ips` for each of the App, UI test runner, `xctest` and `testmanagerd`.
+Unrecognized field values are withheld as `-`; `none` means no matching report
+was found, not that no crash occurred. If observed, the same diagnostic records
+whether the simulator was still booted before cleanup and the `xcodebuild`
+exit status (`wait_signal` is Bash's `128+N` inference, not proof of a signal).
+This does not read or publish private test evidence, upload anything, or change
+the verdict.
+
 On Account failure, `account_unknowns=` lists one provenance token for each
 preceding Account diagnostic field, in order through `first_unmet`. `known`
 means the field has a value. An `unknown` field distinguishes `budget_exhausted`

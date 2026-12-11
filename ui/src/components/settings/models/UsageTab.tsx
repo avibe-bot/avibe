@@ -1,7 +1,5 @@
 import * as React from 'react';
 import {
-  ArrowDown,
-  ArrowDownToLine,
   ChevronDown,
   CircleHelp,
   Cpu,
@@ -21,9 +19,9 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { SearchBox } from '@/components/ui/search-box';
 import { SegmentedRadio } from '@/components/ui/segmented';
 import { cn } from '@/lib/utils';
-import { atLeast, formatCost, formatPercent, formatUsd } from './format';
+import { atLeast, formatUsd } from './format';
 import { foldRegionRead, regionFailed, type RegionRead } from './regionRead';
-import type { UsageCounters, UsageReport, UsageWindowKey } from './types';
+import type { UsageBucket, UsageBucketRow, UsageReport, UsageWindowKey } from './types';
 import {
   aggregateCounters,
   aggregateServiceRows,
@@ -47,16 +45,9 @@ import {
   seriesFor,
   serviceUsageRows,
   unpricedServices,
-  usageCachedInputShare,
   usageIdentities,
   usageIsEmpty,
-  usageIsPriced,
-  usageHasNoPrice,
   usageMetricValue,
-  usageNonCachedInput,
-  usageReportShortfall,
-  usageTokensAreKnown,
-  type ServiceTotals,
   type UsageFilter,
   type UsageGroup,
   type UsageMetric,
@@ -65,6 +56,13 @@ import {
 } from './usageProjection';
 import { USAGE_WINDOW_OPTIONS } from './usageProjection';
 import { buildUsageCsv } from './usageCsv';
+import {
+  UsageModelBreakdownSection,
+  UsageServiceBreakdownSection,
+  UsageStatGrid,
+  type UsageServiceRowData,
+  type UsageTableRowData,
+} from './UsageTabRows';
 import './modelHubSurface.css';
 
 const SERIES_COLORS = [
@@ -84,9 +82,23 @@ const seriesColor = (item: UsageSeries): string => (item.removed
 type FilterOption = { key: string; label: string; detail?: string };
 type UsageTranslate = (key: string, options?: Record<string, unknown>) => string;
 
+const EMPTY_FILTER_OPTIONS: FilterOption[] = [];
+const EMPTY_BUCKETS: UsageBucket[] = [];
+const EMPTY_USAGE_ROWS: ReturnType<typeof filteredRows> = [];
+const EMPTY_TABLE_ROWS: UsageTableRowData[] = [];
+const EMPTY_SERVICE_ROWS: UsageServiceRowData[] = [];
+const EMPTY_UNPRICED: ReadonlySet<string> = new Set();
+const EMPTY_COUNTERS = emptyCounters();
+const EMPTY_SERVICE_TOTALS = aggregateServiceRows([], EMPTY_UNPRICED);
+const EMPTY_FILTER: UsageFilter = { sourceIds: [], modelKeys: [] };
+
+const SOURCE_FILTER_ICON = <Network aria-hidden className="size-3.5" />;
+const MODEL_FILTER_ICON = <Cpu aria-hidden className="size-3.5" />;
+
 const metricKeys: UsageMetric[] = ['tokens', 'input', 'output', 'cache', 'requests'];
+const pricedMetricKeys: UsageMetric[] = [...metricKeys, 'cost'];
 /** 折合 API 价格 is offered only when the server priced the report. */
-const metricKeysFor = (report: UsageReport): UsageMetric[] => (reportIsPriced(report) ? [...metricKeys, 'cost'] : metricKeys);
+const metricKeysFor = (report: UsageReport): UsageMetric[] => (reportIsPriced(report) ? pricedMetricKeys : metricKeys);
 /** Metrics with one series only, where 按类型 has nothing to split. */
 const unsplitMetric = (metric: UsageMetric) => metric === 'requests' || metric === 'cost';
 const groupKeys: UsageGroup[] = ['total', 'type', 'model', 'source'];
@@ -99,16 +111,21 @@ const useUsageTranslation = () => {
   };
 };
 
-const usageText = (t: UsageTranslate): UsageText => ({
-  unknownModel: t('settings.models.usage.unknownModel'),
-  removedSources: t('settings.models.usage.removedSources'),
-  searchServices: t('settings.models.usage.services.title'),
-  webFetch: t('settings.models.tools.tool.web_fetch.name'),
-});
+const useUsageText = (t: UsageTranslate): UsageText => {
+  const unknownModel = t('settings.models.usage.unknownModel');
+  const removedSources = t('settings.models.usage.removedSources');
+  const searchServices = t('settings.models.usage.services.title');
+  const webFetch = t('settings.models.tools.tool.web_fetch.name');
+  return React.useMemo(
+    () => ({ unknownModel, removedSources, searchServices, webFetch }),
+    [unknownModel, removedSources, searchServices, webFetch],
+  );
+};
 
 const useCount = () => {
   const { i18n } = useTranslation();
-  return React.useCallback((value: number) => new Intl.NumberFormat(i18n.language).format(value), [i18n.language]);
+  const formatter = React.useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language]);
+  return React.useCallback((value: number) => formatter.format(value), [formatter]);
 };
 
 /** The formatter for one metric's figures: dollars for 折合 API 价格, a count for the rest. */
@@ -121,16 +138,6 @@ const useMetricFormat = (metric: UsageMetric) => {
   );
 };
 
-const tokenText = (
-  counters: UsageCounters,
-  metric: UsageMetric,
-  count: (value: number) => string,
-  blank: string,
-): string => {
-  const value = usageMetricValue(counters, metric);
-  return value === null ? blank : count(value);
-};
-
 /** What a cost with nothing priced in it reads as: prices on their way while a first fetch runs, else none. */
 const noPriceText = (report: UsageReport, t: UsageTranslate): string => (report.pricing?.pending
   ? t('settings.models.usage.cost.fetching')
@@ -139,7 +146,7 @@ const noPriceText = (report: UsageReport, t: UsageTranslate): string => (report.
 const metricLabel = (metric: UsageMetric, t: UsageTranslate): string =>
   t(`settings.models.usage.metric.${metric}`);
 
-function MultiFilter({
+const MultiFilter = React.memo(function MultiFilter({
   label,
   allLabel,
   searchLabel,
@@ -185,18 +192,29 @@ function MultiFilter({
     };
   }, [open]);
 
-  const visibleOptions = options.filter((option) => (
-    option.label.toLocaleLowerCase().includes(query.toLocaleLowerCase())
-      || option.detail?.toLocaleLowerCase().includes(query.toLocaleLowerCase())
-  ));
+  const selectedSet = React.useMemo(() => new Set(selected), [selected]);
+  const optionLabelByKey = React.useMemo(
+    () => new Map(options.map((option) => [option.key, option.label])),
+    [options],
+  );
+  const visibleOptions = React.useMemo(() => {
+    if (!open) return EMPTY_FILTER_OPTIONS;
+    const normalized = query.toLocaleLowerCase();
+    if (!normalized) return options;
+    return options.filter((option) => (
+      option.label.toLocaleLowerCase().includes(normalized)
+        || option.detail?.toLocaleLowerCase().includes(normalized)
+    ));
+  }, [open, options, query]);
+
   const buttonLabel = selected.length === 0
     ? allLabel
     : selected.length === 1
-      ? options.find((option) => option.key === selected[0])?.label ?? label
+      ? optionLabelByKey.get(selected[0]) ?? label
       : t('settings.models.usage.filters.selected', { label, count: selected.length });
 
   const toggle = (key: string) => {
-    onChange(selected.includes(key) ? selected.filter((item) => item !== key) : [...selected, key]);
+    onChange(selectedSet.has(key) ? selected.filter((item) => item !== key) : [...selected, key]);
   };
 
   return (
@@ -236,36 +254,57 @@ function MultiFilter({
             {allLabel}
           </button>
           <div className="model-hub-usage-filter-divider" />
-          {visibleOptions.map((option) => (
-            <button
-              type="button"
-              role="option"
-              aria-selected={selected.includes(option.key)}
-              className="model-hub-usage-filter-option"
-              key={option.key}
-              onClick={() => toggle(option.key)}
-            >
-              <Checkbox checked={selected.includes(option.key)} presentational />
-              <span className="min-w-0 truncate">
-                <span className="block truncate">{option.label}</span>
-                {option.detail && <span className="block truncate text-[10px] text-muted">{option.detail}</span>}
-              </span>
-            </button>
-          ))}
+          {visibleOptions.map((option) => {
+            const checked = selectedSet.has(option.key);
+            return (
+              <button
+                type="button"
+                role="option"
+                aria-selected={checked}
+                className="model-hub-usage-filter-option"
+                key={option.key}
+                onClick={() => toggle(option.key)}
+              >
+                <Checkbox checked={checked} presentational />
+                <span className="min-w-0 truncate">
+                  <span className="block truncate">{option.label}</span>
+                  {option.detail && <span className="block truncate text-[10px] text-muted">{option.detail}</span>}
+                </span>
+              </button>
+            );
+          })}
           {visibleOptions.length === 0 && <p className="model-hub-usage-filter-empty">{t('settings.models.usage.filters.noMatch')}</p>}
           <p className="model-hub-usage-filter-foot">{t('settings.models.usage.filters.hint')}</p>
         </div>
       )}
     </div>
   );
-}
+});
 
 /** A legend item's border and padding before its swatch. */
 const LEGEND_SWATCH_OFFSET = 7;
 
-const ChartLegend: React.FC<{
+type LegendSummaryItem = {
+  item: UsageSeries;
+  hasValues: boolean;
+  total: number;
+  floor: boolean;
+  unpriced: boolean;
+};
+
+const ChartLegend = React.memo(function ChartLegend({
+  series,
+  hiddenSet,
+  onToggle,
+  labels,
+  count,
+  blank,
+  noPrice,
+  ariaLabel,
+  inset,
+}: {
   series: UsageSeries[];
-  hidden: readonly string[];
+  hiddenSet: ReadonlySet<string>;
   onToggle: (key: string) => void;
   labels: Map<string, string>;
   count: (value: number) => string;
@@ -274,31 +313,44 @@ const ChartLegend: React.FC<{
   ariaLabel: string;
   /** The plot's left edge, which the first swatch lines up with. */
   inset: number;
-}> = ({ series, hidden, onToggle, labels, count, blank, noPrice, ariaLabel, inset }) => (
-  <div className="model-hub-usage-legend" aria-label={ariaLabel} style={{ marginLeft: Math.max(0, inset - LEGEND_SWATCH_OFFSET) }}>
-    {series.map((item) => {
-      const values = item.values.filter((value): value is number => value !== null);
-      const total = values.reduce((sum, value) => sum + value, 0);
-      const floor = item.floors.some(Boolean);
-      // Costs are never negative, so a zero total with an unpriced bucket has nothing priced in it.
-      const unpriced = total === 0 && item.unpriced.some(Boolean);
-      const isHidden = hidden.includes(item.key);
-      return (
-        <button
-          type="button"
-          key={item.key}
-          aria-pressed={!isHidden}
-          className={cn('model-hub-usage-legend-item', isHidden && 'is-hidden')}
-          onClick={() => onToggle(item.key)}
-        >
-          <span className="model-hub-usage-legend-swatch" style={{ background: seriesColor(item) }} />
-          <span>{labels.get(item.key) ?? item.label}</span>
-          <strong>{values.length === 0 ? blank : unpriced ? noPrice : atLeast(count(total), floor)}</strong>
-        </button>
-      );
-    })}
-  </div>
-);
+}) {
+  const summaries = React.useMemo<LegendSummaryItem[]>(() => series.map((item) => {
+    let total = 0;
+    let hasValues = false;
+    for (let i = 0; i < item.values.length; i += 1) {
+      const value = item.values[i];
+      if (value !== null) {
+        hasValues = true;
+        total += value;
+      }
+    }
+    const floor = item.floors.some(Boolean);
+    // Costs are never negative, so a zero total with an unpriced bucket has nothing priced in it.
+    const unpriced = total === 0 && item.unpriced.some(Boolean);
+    return { item, hasValues, total, floor, unpriced };
+  }), [series]);
+
+  return (
+    <div className="model-hub-usage-legend" aria-label={ariaLabel} style={{ marginLeft: Math.max(0, inset - LEGEND_SWATCH_OFFSET) }}>
+      {summaries.map(({ item, hasValues, total, floor, unpriced }) => {
+        const isHidden = hiddenSet.has(item.key);
+        return (
+          <button
+            type="button"
+            key={item.key}
+            aria-pressed={!isHidden}
+            className={cn('model-hub-usage-legend-item', isHidden && 'is-hidden')}
+            onClick={() => onToggle(item.key)}
+          >
+            <span className="model-hub-usage-legend-swatch" style={{ background: seriesColor(item) }} />
+            <span>{labels.get(item.key) ?? item.label}</span>
+            <strong>{!hasValues ? blank : unpriced ? noPrice : atLeast(count(total), floor)}</strong>
+          </button>
+        );
+      })}
+    </div>
+  );
+});
 
 const TOOLTIP_WIDTH = 264;
 const TOOLTIP_INSET = 8;
@@ -320,19 +372,27 @@ function axisTickIndexes(report: UsageReport, bucketSpan: number, narrow: boolea
   const hourly = report.granularity === 'hour';
   const steps = hourly ? HOUR_TICK_STEPS : DAY_TICK_STEPS;
   const step = steps.find((candidate) => candidate * bucketSpan >= minGap) ?? steps[steps.length - 1];
-  const hourOf = (index: number) => Number(report.buckets[index].start_at.slice(11, 13));
-  return report.buckets.map((_, index) => index).filter((index) => (hourly
-    ? Number.isFinite(hourOf(index)) && hourOf(index) % step === 0
-    : (count - 1 - index) % step === 0));
+  const indexes: number[] = [];
+  for (let index = 0; index < count; index += 1) {
+    if (hourly) {
+      const hour = Number(report.buckets[index].start_at.slice(11, 13));
+      if (Number.isFinite(hour) && hour % step === 0) indexes.push(index);
+    } else if ((count - 1 - index) % step === 0) {
+      indexes.push(index);
+    }
+  }
+  return indexes;
 }
 
-function UsageChart({
+const UsageChart = React.memo(function UsageChart({
   report,
   filter,
   metric,
   group,
   pinnedKey,
   scopeKey,
+  unpriced,
+  usageTextValue,
   onPin,
 }: {
   report: UsageReport;
@@ -341,6 +401,8 @@ function UsageChart({
   group: UsageGroup;
   pinnedKey: string | null;
   scopeKey: string;
+  unpriced: ReadonlySet<string>;
+  usageTextValue: UsageText;
   onPin: (key: string | null) => void;
 }) {
   const { t, i18n } = useUsageTranslation();
@@ -362,7 +424,27 @@ function UsageChart({
   const previousUsageInputRef = React.useRef({ report, scopeKey, group, metric });
   const hoverClearTimer = React.useRef<number | null>(null);
   const [escapeDismissed, setEscapeDismissed] = React.useState(false);
-  const pinnedIndex = pinnedKey === null ? -1 : report.buckets.findIndex((bucket) => bucket.key === pinnedKey);
+
+  const interactionRef = React.useRef({
+    escapeDismissed,
+    pinnedKey,
+    inspected,
+    buckets: report.buckets,
+  });
+  React.useLayoutEffect(() => {
+    interactionRef.current = {
+      escapeDismissed,
+      pinnedKey,
+      inspected,
+      buckets: report.buckets,
+    };
+  });
+
+  const bucketIndexByKey = React.useMemo(
+    () => new Map(report.buckets.map((currentBucket, index) => [currentBucket.key, index])),
+    [report.buckets],
+  );
+  const pinnedIndex = pinnedKey === null ? -1 : (bucketIndexByKey.get(pinnedKey) ?? -1);
   const requestedIndex = dismissed || escapeDismissed
     ? null
     : pinnedIndex >= 0 ? pinnedIndex : inspected ?? hovered;
@@ -372,12 +454,15 @@ function UsageChart({
     ? requestedIndex
     : null;
   const bars = report.window_key === '30d' || report.window_key === '60d';
-  const { unknownModel, removedSources, searchServices, webFetch } = usageText(t);
   const series = React.useMemo(
-    () => seriesFor(report, filter, group, metric, { unknownModel, removedSources, searchServices, webFetch }),
-    [filter, group, metric, removedSources, report, searchServices, unknownModel, webFetch],
+    () => seriesFor(report, filter, group, metric, usageTextValue),
+    [filter, group, metric, report, usageTextValue],
   );
-  const unpriced = React.useMemo(() => unpricedServices(report), [report]);
+  const seriesLengthRef = React.useRef(series.length);
+  React.useLayoutEffect(() => {
+    seriesLengthRef.current = series.length;
+  });
+
   const labels = React.useMemo(() => new Map(series.map((item) => [
     item.key,
     item.key === 'total'
@@ -394,7 +479,12 @@ function UsageChart({
                 ? metricLabel('cost', t)
                 : item.label,
   ])), [metric, series, t]);
-  const visibleSeries = React.useMemo(() => series.filter((item) => !hidden.includes(item.key)), [hidden, series]);
+
+  const hiddenSet = React.useMemo(() => new Set(hidden), [hidden]);
+  const visibleSeries = React.useMemo(
+    () => series.filter((item) => !hiddenSet.has(item.key)),
+    [hiddenSet, series],
+  );
   const narrow = width < 560;
   const height = narrow ? 236 : 292;
   const left = narrow ? 40 : 54;
@@ -407,29 +497,115 @@ function UsageChart({
   // One bucket's share of the plot: a bar's column, or the span a line point
   // owns between its neighbours' midpoints.
   const bucketSpan = bars ? plotWidth / Math.max(1, bucketCount) : plotWidth / Math.max(1, bucketCount - 1);
-  const values = report.buckets.map((_, index) => bars
-    ? visibleSeries.reduce((sum, item) => sum + (item.values[index] ?? 0), 0)
-    : Math.max(0, ...visibleSeries.map((item) => item.values[index] ?? 0)));
-  const rawMax = Math.max(1, ...values);
-  const scale = 10 ** Math.floor(Math.log10(rawMax));
-  const max = Math.ceil(rawMax / scale / 0.5) * scale * 0.5;
+
+  const max = React.useMemo(() => {
+    let rawMax = 1;
+    for (let index = 0; index < report.buckets.length; index += 1) {
+      if (bars) {
+        let sum = 0;
+        for (let s = 0; s < visibleSeries.length; s += 1) {
+          sum += visibleSeries[s].values[index] ?? 0;
+        }
+        if (sum > rawMax) rawMax = sum;
+      } else {
+        for (let s = 0; s < visibleSeries.length; s += 1) {
+          const val = visibleSeries[s].values[index] ?? 0;
+          if (val > rawMax) rawMax = val;
+        }
+      }
+    }
+    const scale = 10 ** Math.floor(Math.log10(rawMax));
+    return Math.ceil(rawMax / scale / 0.5) * scale * 0.5;
+  }, [bars, report.buckets, visibleSeries]);
+
   const x = (index: number) => left + (bars
     ? (index + 0.5) / bucketCount
     : index / Math.max(1, bucketCount - 1)) * plotWidth;
   const y = (value: number) => top + plotHeight * (1 - value / max);
-  const bucket = activeIndex === null || activeIndex < 0 ? null : report.buckets[activeIndex];
-  const bucketRows = bucket === null ? [] : metricRows(filterBucketRows(bucket, filter), metric);
-  const bucketTotals = aggregateCounters(bucketRows, unpriced);
-  const activeValue = bucket && !bucket.history_complete && bucketRows.length === 0
-    ? null
-    : usageMetricValue(bucketTotals, metric);
-  const currentPartialHour = bucket !== null
-    && report.window_key === '24h'
-    && activeIndex === report.buckets.length - 1
-    && Date.parse(bucket.end_at) - Date.parse(bucket.start_at) < 60 * 60 * 1000;
-  const tickIndexes = axisTickIndexes(report, bucketSpan, narrow);
-  const heading = bucket === null ? null : formatBucketHeading(bucket, i18n.language);
+
+  const activeDetails = React.useMemo(() => {
+    if (activeIndex === null || activeIndex < 0) return null;
+    const bucket = report.buckets[activeIndex];
+    if (!bucket) return null;
+    const bucketRows = metricRows(filterBucketRows(bucket, filter), metric);
+    const bucketTotals = aggregateCounters(bucketRows, unpriced);
+    const activeValue = !bucket.history_complete && bucketRows.length === 0
+      ? null
+      : usageMetricValue(bucketTotals, metric);
+    const currentPartialHour = report.window_key === '24h'
+      && activeIndex === report.buckets.length - 1
+      && Date.parse(bucket.end_at) - Date.parse(bucket.start_at) < 60 * 60 * 1000;
+    const heading = formatBucketHeading(bucket, i18n.language);
+    const accessibleRange = formatBucketRange(bucket, i18n.language, true);
+    const hasModelRows = bucketRows.some(isModelRow);
+    const unpricedBucket = costIsUnpriced(bucketRows, metric, unpriced);
+    const floorBucket = costIsFloor(bucketRows, metric);
+    return {
+      bucket,
+      bucketTotals,
+      activeValue,
+      currentPartialHour,
+      heading,
+      accessibleRange,
+      hasModelRows,
+      unpricedBucket,
+      floorBucket,
+    };
+  }, [activeIndex, filter, i18n.language, metric, report.buckets, report.window_key, unpriced]);
+
+  const tickIndexes = React.useMemo(
+    () => axisTickIndexes(report, bucketSpan, narrow),
+    [bucketSpan, narrow, report],
+  );
   const gradientId = React.useId().replace(/[^a-zA-Z0-9_-]/g, '');
+
+  const cancelHoverClear = React.useCallback(() => {
+    if (hoverClearTimer.current !== null) {
+      window.clearTimeout(hoverClearTimer.current);
+      hoverClearTimer.current = null;
+    }
+  }, []);
+
+  // Entering a bucket shows it at once; only leaving the plot waits (see
+  // scheduleHoverClear), so the pointer can cross into the detail.
+  const setHover = React.useCallback((index: number, reopenAfterEscape = false) => {
+    const { escapeDismissed: esc, pinnedKey: pinned, inspected: insp, buckets } = interactionRef.current;
+    if ((esc && !reopenAfterEscape) || pinned !== null || insp !== null) return;
+    cancelHoverClear();
+    const next = Math.max(0, Math.min(buckets.length - 1, index));
+    if (reopenAfterEscape) setEscapeDismissed(false);
+    setDismissed(false);
+    setHovered((current) => (current === next ? current : next));
+  }, [cancelHoverClear, setEscapeDismissed]);
+
+  const openDetail = React.useCallback((index: number) => {
+    if (interactionRef.current.pinnedKey !== null) return;
+    invokingBucketKeyRef.current = null;
+    focusPinAfterOpenRef.current = false;
+    setEscapeDismissed(false);
+    setDismissed(false);
+    setInspected(index);
+    setHovered(null);
+  }, [setEscapeDismissed]);
+
+  const openKeyboardDetail = React.useCallback((index: number) => {
+    if (interactionRef.current.pinnedKey !== null) return;
+    invokingBucketKeyRef.current = interactionRef.current.buckets[index]?.key ?? null;
+    focusPinAfterOpenRef.current = true;
+    setKeyboardActivation((value) => value + 1);
+    setEscapeDismissed(false);
+    setDismissed(false);
+    setInspected(index);
+    setHovered(null);
+  }, [setEscapeDismissed]);
+
+  const handleBucketFocus = React.useCallback((index: number) => {
+    if (suppressNextBucketFocusRef.current) {
+      suppressNextBucketFocusRef.current = false;
+      return;
+    }
+    setHover(index, true);
+  }, [setHover]);
 
   // Everything that does not depend on the hovered bucket. A hover change
   // re-renders only the highlight, crosshair, active dots, and tooltip.
@@ -519,6 +695,65 @@ function UsageChart({
     );
   }), [format, left, max, plotHeight, width]);
 
+  const hitAreasLayer = React.useMemo(() => {
+    const xAt = (index: number) => left + (bars
+      ? (index + 0.5) / bucketCount
+      : index / Math.max(1, bucketCount - 1)) * plotWidth;
+    return report.buckets.map((currentBucket, index) => (
+      <rect
+        key={`hit-${currentBucket.key}`}
+        className="model-hub-usage-hit-area"
+        x={xAt(index) - bucketSpan / 2}
+        y={top}
+        width={bucketSpan}
+        height={plotHeight}
+        onClick={() => openDetail(index)}
+      />
+    ));
+  }, [bars, bucketCount, bucketSpan, left, openDetail, plotHeight, plotWidth, report.buckets]);
+
+  const xAxisTicksLayer = React.useMemo(() => {
+    const xAt = (index: number) => left + (bars
+      ? (index + 0.5) / bucketCount
+      : index / Math.max(1, bucketCount - 1)) * plotWidth;
+    return tickIndexes.map((index) => {
+      const tickX = xAt(index);
+      return (
+        <text
+          key={`tick-${report.buckets[index].key}`}
+          x={tickX}
+          y={height - 12}
+          textAnchor={tickX - left < 20 ? 'start' : width - right - tickX < 20 ? 'end' : 'middle'}
+          className="model-hub-usage-tick"
+        >
+          {formatBucketAxisLabel(report.buckets[index], i18n.language)}
+        </text>
+      );
+    });
+  }, [bars, bucketCount, height, i18n.language, left, plotWidth, report.buckets, tickIndexes, width]);
+
+  const accessibleBucketsLayer = React.useMemo(() => report.buckets.map((currentBucket, index) => {
+    const formattedRange = formatBucketRange(currentBucket, i18n.language, true);
+    return (
+      <button
+        type="button"
+        key={`accessible-${currentBucket.key}`}
+        ref={(element) => {
+          if (element) bucketButtonRefs.current.set(currentBucket.key, element);
+          else bucketButtonRefs.current.delete(currentBucket.key);
+        }}
+        aria-label={t('settings.models.usage.chart.bucket', { bucket: formattedRange }) as string}
+        onPointerEnter={() => {
+          setHover(index);
+        }}
+        onFocus={() => handleBucketFocus(index)}
+        onClick={() => openKeyboardDetail(index)}
+      >
+        {formattedRange}
+      </button>
+    );
+  }), [handleBucketFocus, i18n.language, openKeyboardDetail, report.buckets, setHover, t]);
+
   // The hovered bucket's own stack, redrawn over the dimmed columns at full strength.
   const activeColumn = bars && activeIndex !== null
     ? (() => {
@@ -570,12 +805,6 @@ function UsageChart({
     tooltipLeft = Math.max(TOOLTIP_INSET, Math.min(width - TOOLTIP_INSET - tooltipWidth, tooltipLeft));
   }
 
-  const cancelHoverClear = () => {
-    if (hoverClearTimer.current !== null) {
-      window.clearTimeout(hoverClearTimer.current);
-      hoverClearTimer.current = null;
-    }
-  };
   const handleEscape = React.useCallback(() => {
     if (hoverClearTimer.current !== null) {
       window.clearTimeout(hoverClearTimer.current);
@@ -613,16 +842,16 @@ function UsageChart({
     const invokingDetailSurvives = !scopeChanged
       && pinnedKey !== null
       && invokingKey !== null
-      && report.buckets.some((currentBucket) => currentBucket.key === invokingKey);
+      && bucketIndexByKey.has(invokingKey);
     setHovered(null);
     setInspected(null);
     setDismissed(false);
     setEscapeDismissed(false);
-    setHidden([]);
+    setHidden((current) => (current.length === 0 ? current : []));
     if (!invokingDetailSurvives) invokingBucketKeyRef.current = null;
     suppressNextBucketFocusRef.current = false;
     focusPinAfterOpenRef.current = false;
-  }, [group, metric, pinnedKey, report, scopeKey]);
+  }, [bucketIndexByKey, group, metric, pinnedKey, report, scopeKey]);
 
   React.useEffect(() => {
     if (!focusPinAfterOpenRef.current || activeIndex === null) return;
@@ -633,7 +862,8 @@ function UsageChart({
   React.useEffect(() => {
     if (!hostRef.current || typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver((entries) => {
-      setWidth(Math.max(280, entries[0]?.contentRect.width ?? 920));
+      const next = Math.max(280, entries[0]?.contentRect.width ?? 920);
+      setWidth((current) => (current === next ? current : next));
     });
     observer.observe(hostRef.current);
     return () => observer.disconnect();
@@ -664,62 +894,28 @@ function UsageChart({
     if (hoverClearTimer.current !== null) window.clearTimeout(hoverClearTimer.current);
   }, []);
 
-  const scheduleHoverClear = () => {
-    if (pinnedKey !== null || inspected !== null) return;
+  const scheduleHoverClear = React.useCallback(() => {
+    const { pinnedKey: pinned, inspected: insp } = interactionRef.current;
+    if (pinned !== null || insp !== null) return;
     cancelHoverClear();
     hoverClearTimer.current = window.setTimeout(() => {
       hoverClearTimer.current = null;
       setHovered(null);
     }, 100);
-  };
+  }, [cancelHoverClear]);
 
-  // Entering a bucket shows it at once; only leaving the plot waits (see
-  // scheduleHoverClear), so the pointer can cross into the detail.
-  const setHover = (index: number, reopenAfterEscape = false) => {
-    if ((escapeDismissed && !reopenAfterEscape) || pinnedKey !== null || inspected !== null) return;
-    cancelHoverClear();
-    const next = Math.max(0, Math.min(report.buckets.length - 1, index));
-    if (reopenAfterEscape) setEscapeDismissed(false);
-    setDismissed(false);
-    setHovered(next);
-  };
-  const openDetail = (index: number) => {
-    if (pinnedKey !== null) return;
-    invokingBucketKeyRef.current = null;
-    focusPinAfterOpenRef.current = false;
-    setEscapeDismissed(false);
-    setDismissed(false);
-    setInspected(index);
-    setHovered(null);
-  };
-  const openKeyboardDetail = (index: number) => {
-    if (pinnedKey !== null) return;
-    invokingBucketKeyRef.current = report.buckets[index]?.key ?? null;
-    focusPinAfterOpenRef.current = true;
-    setKeyboardActivation((value) => value + 1);
-    setEscapeDismissed(false);
-    setDismissed(false);
-    setInspected(index);
-    setHovered(null);
-  };
-  const handleBucketFocus = (index: number) => {
-    if (suppressNextBucketFocusRef.current) {
-      suppressNextBucketFocusRef.current = false;
-      return;
-    }
-    setHover(index, true);
-  };
-  const toggleHidden = (key: string) => {
+  const toggleHidden = React.useCallback((key: string) => {
     setHidden((current) => {
       if (current.includes(key)) return current.filter((item) => item !== key);
-      if (current.length >= series.length - 1) return current;
+      if (current.length >= seriesLengthRef.current - 1) return current;
       return [...current, key];
     });
-  };
+  }, []);
+
   // One pointer path for the whole chart, the detail included: a sweep that
   // crosses the detail keeps moving the bucket. Only the detail's header,
   // which holds the pin control, holds the bucket still so it can be reached.
-  const trackPointer = (event: React.PointerEvent<HTMLDivElement>) => {
+  const trackPointer = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     const svg = svgRef.current;
     if (event.pointerType === 'touch' || !svg) return;
     if ((event.target as Element).closest('.model-hub-usage-tooltip-head')) {
@@ -732,21 +928,24 @@ function UsageChart({
       ? Math.floor((position - left) / plotWidth * report.buckets.length)
       : Math.round((position - left) / plotWidth * (report.buckets.length - 1));
     setHover(index, true);
-  };
+  }, [bars, cancelHoverClear, left, plotWidth, report.buckets.length, setHover, width]);
+
   const pinLabel = pinnedKey !== null
     ? t('settings.models.usage.chart.unpin')
     : t('settings.models.usage.chart.pin');
+  const noPriceLabel = noPriceText(report, t);
+  const blankLabel = t('settings.models.usage.blank') as string;
 
   return (
     <div className="model-hub-usage-chart-content">
       <ChartLegend
         series={series}
-        hidden={hidden}
+        hiddenSet={hiddenSet}
         onToggle={toggleHidden}
         labels={labels}
         count={format}
-        blank={t('settings.models.usage.blank') as string}
-        noPrice={noPriceText(report, t)}
+        blank={blankLabel}
+        noPrice={noPriceLabel}
         ariaLabel={t('settings.models.usage.chart.legend') as string}
         inset={left}
       />
@@ -798,56 +997,17 @@ function UsageChart({
               />
             );
           })}
-          {report.buckets.map((currentBucket, index) => (
-            <rect
-              key={`hit-${currentBucket.key}`}
-              className="model-hub-usage-hit-area"
-              x={x(index) - bucketSpan / 2}
-              y={top}
-              width={bucketSpan}
-              height={plotHeight}
-              onClick={() => openDetail(index)}
-            />
-          ))}
-          {tickIndexes.map((index) => (
-            <text
-              key={`tick-${report.buckets[index].key}`}
-              x={x(index)}
-              y={height - 12}
-              textAnchor={x(index) - left < 20 ? 'start' : width - right - x(index) < 20 ? 'end' : 'middle'}
-              className="model-hub-usage-tick"
-            >
-              {formatBucketAxisLabel(report.buckets[index], i18n.language)}
-            </text>
-          ))}
+          {hitAreasLayer}
+          {xAxisTicksLayer}
         </svg>
         <div
           className="sr-only"
           role="group"
           aria-label={t('settings.models.usage.chart.detail') as string}
         >
-          {report.buckets.map((currentBucket, index) => (
-            <button
-              type="button"
-              key={`accessible-${currentBucket.key}`}
-              ref={(element) => {
-                if (element) bucketButtonRefs.current.set(currentBucket.key, element);
-                else bucketButtonRefs.current.delete(currentBucket.key);
-              }}
-              aria-label={t('settings.models.usage.chart.bucket', {
-                bucket: formatBucketRange(currentBucket, i18n.language, true),
-              }) as string}
-              onPointerEnter={() => {
-                setHover(index);
-              }}
-              onFocus={() => handleBucketFocus(index)}
-              onClick={() => openKeyboardDetail(index)}
-            >
-              {formatBucketRange(currentBucket, i18n.language, true)}
-            </button>
-          ))}
+          {accessibleBucketsLayer}
         </div>
-        {bucket && (
+        {activeDetails && (
           <div
             className={cn('model-hub-usage-tooltip', pinnedKey !== null && 'is-pinned', docked && 'is-docked')}
             role="dialog"
@@ -863,9 +1023,9 @@ function UsageChart({
           >
             <div className="model-hub-usage-tooltip-head">
               <span className="model-hub-usage-tooltip-range">
-                <span aria-hidden="true">{heading?.range}</span>
-                {heading?.zone && <small aria-hidden="true">{heading.zone}</small>}
-                <span className="sr-only">{formatBucketRange(bucket, i18n.language, true)}</span>
+                <span aria-hidden="true">{activeDetails.heading.range}</span>
+                {activeDetails.heading.zone && <small aria-hidden="true">{activeDetails.heading.zone}</small>}
+                <span className="sr-only">{activeDetails.accessibleRange}</span>
               </span>
               <div className="model-hub-usage-tooltip-actions">
                 {pinnedKey !== null && <span>{t('settings.models.usage.chart.pinned')}</span>}
@@ -876,18 +1036,18 @@ function UsageChart({
                   aria-label={pinLabel as string}
                   aria-pressed={pinnedKey !== null}
                   title={pinLabel as string}
-                  onClick={() => onPin(pinnedKey !== null ? null : bucket.key)}
+                  onClick={() => onPin(pinnedKey !== null ? null : activeDetails.bucket.key)}
                 >
                   {pinnedKey !== null ? <PinOff aria-hidden className="size-3.5" /> : <Pin aria-hidden className="size-3.5" />}
                 </button>
               </div>
             </div>
             <div className="model-hub-usage-tooltip-total">
-              <strong>{activeValue === null
-                ? t('settings.models.usage.blank')
-                : costIsUnpriced(bucketRows, metric, unpriced)
-                  ? noPriceText(report, t)
-                  : atLeast(format(activeValue), costIsFloor(bucketRows, metric))}</strong>
+              <strong>{activeDetails.activeValue === null
+                ? blankLabel
+                : activeDetails.unpricedBucket
+                  ? noPriceLabel
+                  : atLeast(format(activeDetails.activeValue), activeDetails.floorBucket)}</strong>
               <span>{metricLabel(metric, t)}</span>
             </div>
             <div className="model-hub-usage-tooltip-lines">
@@ -895,21 +1055,21 @@ function UsageChart({
                 <div key={item.key}>
                   <span><i style={{ background: seriesColor(item) }} />{labels.get(item.key) ?? item.label}</span>
                   <b>{item.values[activeIndex as number] === null
-                    ? t('settings.models.usage.blank')
+                    ? blankLabel
                     : item.unpriced[activeIndex as number]
-                      ? noPriceText(report, t)
+                      ? noPriceLabel
                       : atLeast(format(item.values[activeIndex as number] ?? 0), item.floors[activeIndex as number])}</b>
                 </div>
               ))}
             </div>
             <div className="model-hub-usage-tooltip-foot">
               <span>
-                {bucket.history_complete || bucketRows.some(isModelRow) ? count(bucketTotals.requests) : t('settings.models.usage.blank')}
+                {activeDetails.bucket.history_complete || activeDetails.hasModelRows ? count(activeDetails.bucketTotals.requests) : blankLabel}
                 {' '}
                 {t('settings.models.usage.requests.unit')}
               </span>
-              {currentPartialHour && <span>{t('settings.models.usage.chart.currentPartial')}</span>}
-              <span>{bucket.history_complete ? t('settings.models.usage.chart.complete') : t('settings.models.usage.chart.partial')}</span>
+              {activeDetails.currentPartialHour && <span>{t('settings.models.usage.chart.currentPartial')}</span>}
+              <span>{activeDetails.bucket.history_complete ? t('settings.models.usage.chart.complete') : t('settings.models.usage.chart.partial')}</span>
             </div>
           </div>
         )}
@@ -921,55 +1081,48 @@ function UsageChart({
       </div>
     </div>
   );
-}
+});
 
-type TableRow = {
-  key: string;
-  label: string;
-  detail: string;
-  removed: boolean;
-  counters: UsageCounters;
-};
-
-function tableRows(
+function buildTableRows(
   report: UsageReport,
-  filter: UsageFilter,
+  modelRows: readonly UsageBucketRow[],
   group: 'model' | 'source',
-  pinnedKey: string | null,
+  text: UsageText,
   t: UsageTranslate,
-): TableRow[] {
-  const buckets = pinnedKey === null ? report.buckets : report.buckets.filter((bucket) => bucket.key === pinnedKey);
-  const rows = buckets.flatMap((bucket) => filterBucketRows(bucket, filter)).filter(isModelRow);
-  const identities = usageIdentities(report, group, usageText(t));
-  return identities.of(rows).map((identity) => ({
+): UsageTableRowData[] {
+  const identities = usageIdentities(report, group, text);
+  const grouped = new Map<string, UsageBucketRow[]>();
+  for (let i = 0; i < modelRows.length; i += 1) {
+    const row = modelRows[i];
+    const key = identities.keyOf(row);
+    const list = grouped.get(key);
+    if (list) list.push(row);
+    else grouped.set(key, [row]);
+  }
+  const removedHint = t('settings.models.usage.removedSourcesHint');
+  const removedModel = t('settings.models.usage.removedModel');
+  return identities.of(modelRows).map((identity) => ({
     key: identity.key,
     label: identity.label,
     detail: identity.removed
-      ? t('settings.models.usage.removedSourcesHint')
+      ? removedHint
       : identity.unlisted
-        ? `${identity.sourceLabel} · ${t('settings.models.usage.removedModel')}`
+        ? `${identity.sourceLabel} · ${removedModel}`
         : identity.sourceLabel,
     removed: identity.removed,
-    counters: aggregateCounters(rows.filter((row) => identities.keyOf(row) === identity.key)),
+    counters: aggregateCounters(grouped.get(identity.key) ?? []),
   }));
 }
-
-const StatCard: React.FC<{ label: string; value: React.ReactNode; note: React.ReactNode }> = ({ label, value, note }) => (
-  <div className="model-hub-usage-stat-card">
-    <span className="model-hub-usage-stat-label">{label}</span>
-    <strong className="model-hub-usage-stat-value">{value}</strong>
-    <span className="model-hub-usage-stat-note">{note}</span>
-  </div>
-);
 
 export const UsageTab: React.FC<{
   usage: RegionRead<UsageReport>;
   windowKey: UsageWindowKey;
   onWindowChange: (window: UsageWindowKey) => void;
   onRetry?: () => void | Promise<void>;
-}> = ({ usage: usageRead, windowKey, onWindowChange, onRetry }) => {
+}> = React.memo(function UsageTab({ usage: usageRead, windowKey, onWindowChange, onRetry }) {
   const { t, i18n } = useUsageTranslation();
   const count = useCount();
+  const usageTextValue = useUsageText(t);
   const report = foldRegionRead<UsageReport, UsageReport | null>(usageRead, {
     loading: () => null,
     ready: (data) => data,
@@ -984,21 +1137,30 @@ export const UsageTab: React.FC<{
   const [tableGroup, setTableGroup] = React.useState<'model' | 'source'>('model');
   const [sortAscending, setSortAscending] = React.useState(false);
   const [pinnedKey, setPinnedKey] = React.useState<string | null>(null);
+
   // What the filters show selected: this report's own options, never a key it no longer offers.
   const selection = React.useMemo(
     () => (report === null ? { sourceIds, modelKeys } : foldUsageSelection(report, { sourceIds, modelKeys })),
     [report, sourceIds, modelKeys],
   );
-  const scopeKey = JSON.stringify([windowKey, selection.sourceIds, selection.modelKeys, metric, group]);
+  const scopeKey = React.useMemo(
+    () => JSON.stringify([windowKey, selection.sourceIds, selection.modelKeys, metric, group]),
+    [windowKey, selection.sourceIds, selection.modelKeys, metric, group],
+  );
+
+  const bucketByKey = React.useMemo(
+    () => new Map((report?.buckets ?? EMPTY_BUCKETS).map((bucket) => [bucket.key, bucket])),
+    [report],
+  );
 
   React.useEffect(() => {
-    setSourceIds([]);
-    setModelKeys([]);
-    setPinnedKey(null);
+    setSourceIds((current) => (current.length === 0 ? current : []));
+    setModelKeys((current) => (current.length === 0 ? current : []));
+    setPinnedKey((current) => (current === null ? current : null));
   }, [windowKey]);
 
   React.useEffect(() => {
-    setPinnedKey(null);
+    setPinnedKey((current) => (current === null ? current : null));
   }, [scopeKey]);
 
   React.useEffect(() => {
@@ -1006,10 +1168,10 @@ export const UsageTab: React.FC<{
   }, [report, metric]);
 
   React.useEffect(() => {
-    if (report !== null && pinnedKey !== null && !report.buckets.some((bucket) => bucket.key === pinnedKey)) {
+    if (report !== null && pinnedKey !== null && !bucketByKey.has(pinnedKey)) {
       setPinnedKey(null);
     }
-  }, [report, pinnedKey]);
+  }, [bucketByKey, pinnedKey, report]);
 
   // The kept selection is the reconciled one, so a key this report dropped
   // cannot come back unseen once a later report offers it again.
@@ -1020,84 +1182,135 @@ export const UsageTab: React.FC<{
     if (!same(selection.modelKeys, modelKeys)) setModelKeys([...selection.modelKeys]);
   }, [selection, sourceIds, modelKeys]);
 
-  if (report === null) {
-    return (
-      <div className="model-hub-usage-analytics">
-        <UsageHeading report={null} windowKey={windowKey} onWindowChange={onWindowChange} />
-        {regionFailed(usageRead) ? (
-          <FailureState onRetry={onRetry} />
-        ) : (
-          <div className="model-hub-usage-loading" role="status">
-            <LoaderCircle className="size-4 animate-spin" />
-            {t('common.loading')}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  const allRows = filteredRows(report, { sourceIds: [], modelKeys: [] });
-  // A Source that metered nothing in this window still offers itself.
-  const sourceOptions: FilterOption[] = usageIdentities(report, 'source', usageText(t))
-    .of([...allRows, ...[...report.sources, ...report.services].map((source) => ({ ...emptyCounters(), source_id: source.source_id, model_id: '' }))])
-    .map((identity) => ({ key: identity.key, label: identity.label }));
-  const modelOptions: FilterOption[] = usageIdentities(report, 'model', usageText(t)).of(allRows.filter(isModelRow)).map((identity) => ({
-    key: identity.key,
-    label: identity.label,
-    detail: identity.unlisted ? t('settings.models.usage.removedModel') : undefined,
-  }));
-  const filter = resolveUsageFilter(report, selection);
-  const scopedRows = filteredRows(report, filter);
-  const unpriced = unpricedServices(report);
-  // Every figure counts model calls; only the cost also counts search requests.
-  const totals = aggregateCounters(scopedRows, unpriced);
-  const partialHistory = reportHasPartialHistory(report, filter);
-  const reportEmpty = usageIsEmpty(report);
-  const filteredEmpty = !reportEmpty && scopedRows.length === 0 && !partialHistory;
-  const historyOnlyUnknown = partialHistory && !scopedRows.some(isModelRow);
-  const costOnlyUnknown = partialHistory && scopedRows.length === 0;
-  const pinnedBucket = pinnedKey === null
-    ? null
-    : report.buckets.find((bucket) => bucket.key === pinnedKey) ?? null;
-  const activePinnedKey = pinnedBucket?.key ?? null;
-  const rows = tableRows(report, filter, tableGroup, activePinnedKey, t);
-  const sortValue = (row: TableRow): number => usageMetricValue(row.counters, metric) ?? -1;
-  // The removed aggregate closes the list whichever way it is sorted.
-  const sortedRows = [...rows].sort((left, right) => (Number(left.removed) - Number(right.removed))
-    || (sortValue(right) - sortValue(left)) * (sortAscending ? -1 : 1));
-  const tableScope = (activePinnedKey === null ? report.buckets : report.buckets.filter((bucket) => bucket.key === activePinnedKey))
-    .flatMap((bucket) => filterBucketRows(bucket, filter));
-  const tableTotal = aggregateCounters(tableScope.filter(isModelRow));
-  const serviceRows = serviceUsageRows(report, filter, activePinnedKey, usageText(t));
-  const serviceTotal = aggregateServiceRows(tableScope.filter(isServiceRow), unpriced);
-  const reportHasServices = allRows.some(isServiceRow);
-  const serviceCost = (totals: ServiceTotals) => (usageHasNoPrice(totals)
-    ? noPriceText(report, t)
-    : formatCost(totals.api_cost_usd ?? 0, totals.api_cost_lower_bound, i18n.language));
-  const serviceReported = (totals: ServiceTotals) => (totals.reported_requests > 0
-    ? formatUsd(totals.reported_usd ?? 0, i18n.language)
-    : t('settings.models.usage.blank'));
-  const serviceBillable = (totals: ServiceTotals) => (
-    <>
-      {count(totals.billable_requests)}
-      {totals.uncertain_requests > 0 && (
-        <span className="model-hub-usage-row-detail">
-          {t('settings.models.usage.services.uncertain', { count: totals.uncertain_requests, requests: count(totals.uncertain_requests) })}
-        </span>
-      )}
-    </>
+  const allRows = React.useMemo(
+    () => (report ? filteredRows(report, EMPTY_FILTER) : EMPTY_USAGE_ROWS),
+    [report],
   );
-  const metricText = (counters: UsageCounters, selectedMetric = metric) => {
-    const text = tokenText(counters, selectedMetric, selectedMetric === metric ? format : count, t('settings.models.usage.blank') as string);
-    // A cost that is only a floor keeps its 「≥」 wherever it is itemized.
-    return selectedMetric === 'cost' ? atLeast(text, counters.api_cost_lower_bound) : text;
-  };
-  const priced = reportIsPriced(report);
-  const partialHistoryNote = String(t('settings.models.usage.partialHistory'));
-  const unknownTokensNote = String(t('settings.models.usage.unknownTokens'));
-  const allReportedNote = String(t('settings.models.usage.stats.allReported'));
 
-  const exportCsv = () => {
+  // A Source that metered nothing in this window still offers itself.
+  const sourceOptions = React.useMemo<FilterOption[]>(() => {
+    if (!report) return EMPTY_FILTER_OPTIONS;
+    return usageIdentities(report, 'source', usageTextValue)
+      .of([...allRows, ...[...report.sources, ...report.services].map((source) => ({ ...EMPTY_COUNTERS, source_id: source.source_id, model_id: '' }))])
+      .map((identity) => ({ key: identity.key, label: identity.label }));
+  }, [allRows, report, usageTextValue]);
+
+  const modelOptions = React.useMemo<FilterOption[]>(() => {
+    if (!report) return EMPTY_FILTER_OPTIONS;
+    const removedModel = t('settings.models.usage.removedModel');
+    return usageIdentities(report, 'model', usageTextValue)
+      .of(allRows.filter(isModelRow))
+      .map((identity) => ({
+        key: identity.key,
+        label: identity.label,
+        detail: identity.unlisted ? removedModel : undefined,
+      }));
+  }, [allRows, report, t, usageTextValue]);
+
+  const filter = React.useMemo<UsageFilter>(
+    () => (report ? resolveUsageFilter(report, selection) : EMPTY_FILTER),
+    [report, selection],
+  );
+  const scopedRows = React.useMemo(
+    () => (report ? filteredRows(report, filter) : EMPTY_USAGE_ROWS),
+    [filter, report],
+  );
+  const unpriced = React.useMemo(
+    () => (report ? unpricedServices(report) : EMPTY_UNPRICED),
+    [report],
+  );
+  // Every figure counts model calls; only the cost also counts search requests.
+  const totals = React.useMemo(
+    () => (report ? aggregateCounters(scopedRows, unpriced) : EMPTY_COUNTERS),
+    [report, scopedRows, unpriced],
+  );
+  const partialHistory = React.useMemo(
+    () => (report ? reportHasPartialHistory(report, filter) : false),
+    [filter, report],
+  );
+  const hasUnknownTokens = React.useMemo(
+    () => (report ? reportHasUnknownTokens(report, filter) : false),
+    [filter, report],
+  );
+  const reportEmpty = React.useMemo(
+    () => (report ? usageIsEmpty(report) : false),
+    [report],
+  );
+  const scopedHasModelRow = React.useMemo(
+    () => scopedRows.some(isModelRow),
+    [scopedRows],
+  );
+  const reportHasServices = React.useMemo(
+    () => allRows.some(isServiceRow),
+    [allRows],
+  );
+
+  const pinnedBucket = pinnedKey === null ? null : (bucketByKey.get(pinnedKey) ?? null);
+  const activePinnedKey = pinnedBucket?.key ?? null;
+
+  const tableScope = React.useMemo(() => {
+    if (!report) return EMPTY_USAGE_ROWS;
+    if (pinnedBucket !== null) return filterBucketRows(pinnedBucket, filter);
+    return scopedRows;
+  }, [filter, pinnedBucket, report, scopedRows]);
+
+  const tableModelRows = React.useMemo(
+    () => tableScope.filter(isModelRow),
+    [tableScope],
+  );
+  const tableServiceRows = React.useMemo(
+    () => tableScope.filter(isServiceRow),
+    [tableScope],
+  );
+  const rows = React.useMemo(
+    () => (report ? buildTableRows(report, tableModelRows, tableGroup, usageTextValue, t) : EMPTY_TABLE_ROWS),
+    [report, t, tableGroup, tableModelRows, usageTextValue],
+  );
+  const sortedRows = React.useMemo(() => {
+    if (rows.length <= 1) return rows;
+    const direction = sortAscending ? -1 : 1;
+    return [...rows].sort((left, right) => {
+      const removedDiff = Number(left.removed) - Number(right.removed);
+      if (removedDiff !== 0) return removedDiff;
+      const leftValue = usageMetricValue(left.counters, metric) ?? -1;
+      const rightValue = usageMetricValue(right.counters, metric) ?? -1;
+      return (rightValue - leftValue) * direction;
+    });
+  }, [metric, rows, sortAscending]);
+
+  const tableTotal = React.useMemo(
+    () => (report ? aggregateCounters(tableModelRows) : EMPTY_COUNTERS),
+    [report, tableModelRows],
+  );
+  const serviceRows = React.useMemo(() => {
+    if (!report || !reportHasServices) return EMPTY_SERVICE_ROWS;
+    const removedHint = t('settings.models.usage.removedSourcesHint');
+    const webFetchName = t('settings.models.tools.tool.web_fetch.name');
+    return serviceUsageRows(report, filter, activePinnedKey, usageTextValue).map((row) => ({
+      ...row,
+      detail: `${row.removed ? removedHint : row.service}${row.tool === 'web_fetch' ? ` · ${webFetchName}` : ''}`,
+    }));
+  }, [activePinnedKey, filter, report, reportHasServices, t, usageTextValue]);
+  const serviceTotal = React.useMemo(
+    () => (report && reportHasServices ? aggregateServiceRows(tableServiceRows, unpriced) : EMPTY_SERVICE_TOTALS),
+    [report, reportHasServices, tableServiceRows, unpriced],
+  );
+
+  const handleClearPin = React.useCallback(() => setPinnedKey(null), []);
+  const handleToggleSort = React.useCallback(() => setSortAscending((value) => !value), []);
+  const handleResetFiltersOnly = React.useCallback(() => {
+    setSourceIds([]);
+    setModelKeys([]);
+  }, []);
+  const handleResetAllFilters = React.useCallback(() => {
+    setSourceIds([]);
+    setModelKeys([]);
+    setMetric('tokens');
+    setGroup('type');
+  }, []);
+
+  const exportCsv = React.useCallback(() => {
+    if (!report) return;
     const csv = buildUsageCsv(report, filter, activePinnedKey, {
       bucketKey: t('settings.models.usage.csv.bucketKey') as string,
       startAt: t('settings.models.usage.csv.startAt') as string,
@@ -1122,7 +1335,33 @@ export const UsageTab: React.FC<{
     anchor.download = `model-usage-${report.window_key}.csv`;
     anchor.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
-  };
+  }, [activePinnedKey, filter, report, t]);
+
+  if (report === null) {
+    return (
+      <div className="model-hub-usage-analytics">
+        <UsageHeading report={null} windowKey={windowKey} onWindowChange={onWindowChange} />
+        {regionFailed(usageRead) ? (
+          <FailureState onRetry={onRetry} />
+        ) : (
+          <div className="model-hub-usage-loading" role="status">
+            <LoaderCircle className="size-4 animate-spin" />
+            {t('common.loading')}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const filteredEmpty = !reportEmpty && scopedRows.length === 0 && !partialHistory;
+  const historyOnlyUnknown = partialHistory && !scopedHasModelRow;
+  const costOnlyUnknown = partialHistory && scopedRows.length === 0;
+  const priced = reportIsPriced(report);
+  const blank = t('settings.models.usage.blank') as string;
+  const noPrice = noPriceText(report, t);
+  const tableSubtitle = activePinnedKey === null
+    ? t('settings.models.usage.table.range')
+    : t('settings.models.usage.table.bucket', { bucket: formatBucketLabel(pinnedBucket!, i18n.language) });
 
   return (
     <div className="model-hub-usage-analytics">
@@ -1134,7 +1373,7 @@ export const UsageTab: React.FC<{
           label={t('settings.models.usage.filters.source') as string}
           allLabel={t('settings.models.usage.filters.allSources') as string}
           searchLabel={t('settings.models.usage.filters.searchSources') as string}
-          icon={<Network aria-hidden className="size-3.5" />}
+          icon={SOURCE_FILTER_ICON}
           options={sourceOptions}
           selected={selection.sourceIds}
           onChange={setSourceIds}
@@ -1143,7 +1382,7 @@ export const UsageTab: React.FC<{
           label={t('settings.models.usage.filters.model') as string}
           allLabel={t('settings.models.usage.filters.allModels') as string}
           searchLabel={t('settings.models.usage.filters.searchModels') as string}
-          icon={<Cpu aria-hidden className="size-3.5" />}
+          icon={MODEL_FILTER_ICON}
           options={modelOptions}
           selected={selection.modelKeys}
           onChange={setModelKeys}
@@ -1169,7 +1408,7 @@ export const UsageTab: React.FC<{
             variant="ghost"
             size="sm"
             className="model-hub-usage-reset"
-            onClick={() => { setSourceIds([]); setModelKeys([]); setMetric('tokens'); setGroup('type'); }}
+            onClick={handleResetAllFilters}
           >
             <X aria-hidden className="size-3" />
             {t('settings.models.usage.filters.reset')}
@@ -1185,72 +1424,30 @@ export const UsageTab: React.FC<{
       {reportEmpty ? (
         <EmptyState kind="report" />
       ) : filteredEmpty ? (
-        <EmptyState kind="filter" onReset={() => { setSourceIds([]); setModelKeys([]); }} />
+        <EmptyState kind="filter" onReset={handleResetFiltersOnly} />
       ) : (
         <>
-          <div className={cn('model-hub-usage-stat-grid', priced && 'model-hub-usage-stat-grid--priced')}>
-            <StatCard
-              label={t('settings.models.usage.stats.tokens')}
-              value={historyOnlyUnknown ? t('settings.models.usage.blank') : metricText(totals, 'tokens')}
-              note={!historyOnlyUnknown && usageTokensAreKnown(totals)
-                ? t('settings.models.usage.stats.tokenSplit', { input: count(totals.input_tokens), output: count(totals.output_tokens) })
-                : historyOnlyUnknown ? partialHistoryNote : unknownTokensNote}
-            />
-            <StatCard
-              label={t('settings.models.usage.stats.requests')}
-              value={historyOnlyUnknown ? t('settings.models.usage.blank') : count(totals.requests)}
-              note={!historyOnlyUnknown && usageReportShortfall(totals) > 0
-                ? t('settings.models.usage.stats.shortfall', { count: usageReportShortfall(totals) })
-                : historyOnlyUnknown ? partialHistoryNote : allReportedNote}
-            />
-            <StatCard
-              label={t('settings.models.usage.stats.cached')}
-              value={historyOnlyUnknown || usageCachedInputShare(totals) === null ? t('settings.models.usage.blank') : formatPercent(usageCachedInputShare(totals) ?? 0, i18n.language, 1)}
-              note={historyOnlyUnknown || usageCachedInputShare(totals) === null
-                ? t('settings.models.usage.stats.cacheUnknown')
-                : t('settings.models.usage.stats.cacheSplit', { cached: count(totals.cached_input_tokens), input: count(totals.input_tokens) })}
-            />
-            {priced && (
-              <StatCard
-                label={t('settings.models.usage.stats.cost')}
-                value={costOnlyUnknown || !usageIsPriced(totals)
-                  ? t('settings.models.usage.blank')
-                  : usageHasNoPrice(totals)
-                    ? noPriceText(report, t)
-                    : formatCost(totals.api_cost_usd ?? 0, totals.api_cost_lower_bound, i18n.language)}
-                note={[
-                  t('settings.models.usage.cost.notBilled'),
-                  // The vendors' own figures sit beside the list valuation, never in it.
-                  (totals.service_reported_usd ?? 0) > 0
-                    ? t('settings.models.usage.cost.reported', { usd: formatUsd(totals.service_reported_usd ?? 0, i18n.language) })
-                    : null,
-                  (totals.excluded_tokens ?? 0) > 0 && !usageHasNoPrice(totals) && !report.pricing?.pending
-                    ? t('settings.models.usage.cost.excluded', { count: totals.excluded_tokens ?? 0, tokens: count(totals.excluded_tokens ?? 0) })
-                    : null,
-                  (totals.excluded_service_requests ?? 0) > 0 && !usageHasNoPrice(totals)
-                    ? t('settings.models.usage.cost.excludedServices', {
-                      count: totals.excluded_service_requests ?? 0,
-                      requests: count(totals.excluded_service_requests ?? 0),
-                    })
-                    : null,
-                  report.pricing?.price_table_date
-                    ? t('settings.models.usage.cost.tableDate', { date: report.pricing.price_table_date })
-                    : report.pricing?.pending
-                      ? t('settings.models.usage.cost.tableFetching')
-                      : t('settings.models.usage.cost.tableDateUnknown'),
-                ].filter(Boolean).join(' · ')}
-              />
-            )}
-          </div>
-          {(partialHistory || reportHasUnknownTokens(report, filter)) && (
+          <UsageStatGrid
+            totals={totals}
+            priced={priced}
+            historyOnlyUnknown={historyOnlyUnknown}
+            costOnlyUnknown={costOnlyUnknown}
+            pricingPending={Boolean(report.pricing?.pending)}
+            priceTableDate={report.pricing?.price_table_date}
+            noPrice={noPrice}
+            blank={blank}
+            language={i18n.language}
+            count={count}
+          />
+          {(partialHistory || hasUnknownTokens) && (
             <div className="model-hub-usage-notice" role="status">
               <CircleHelp aria-hidden className="size-3.5 shrink-0" />
               <span>
                 {partialHistory && t(report.granularity === 'hour'
                   ? 'settings.models.usage.historicalHourly'
                   : 'settings.models.usage.partialHistory')}
-                {partialHistory && reportHasUnknownTokens(report, filter) && ' '}
-                {reportHasUnknownTokens(report, filter) && t('settings.models.usage.unknownTokens')}
+                {partialHistory && hasUnknownTokens && ' '}
+                {hasUnknownTokens && t('settings.models.usage.unknownTokens')}
               </span>
             </div>
           )}
@@ -1285,171 +1482,49 @@ export const UsageTab: React.FC<{
               group={group}
               pinnedKey={activePinnedKey}
               scopeKey={scopeKey}
+              unpriced={unpriced}
+              usageTextValue={usageTextValue}
               onPin={setPinnedKey}
             />
           </section>
-          <section className="model-hub-usage-card model-hub-usage-details" aria-labelledby="model-hub-usage-details-title">
-            <div className="model-hub-usage-card-header model-hub-usage-details-header">
-              <div>
-                <h3 id="model-hub-usage-details-title">{t('settings.models.usage.table.title')} <span>{sortedRows.length}</span></h3>
-                <p>{activePinnedKey === null
-                  ? t('settings.models.usage.table.range')
-                  : t('settings.models.usage.table.bucket', { bucket: formatBucketLabel(pinnedBucket!, i18n.language) })}</p>
-              </div>
-              <div className="model-hub-usage-details-actions">
-                {activePinnedKey !== null && <Button type="button" variant="ghost" size="sm" onClick={() => setPinnedKey(null)}><X aria-hidden className="size-3" />{t('settings.models.usage.table.allBuckets')}</Button>}
-                <div className="model-hub-usage-table-group" role="group" aria-label={t('settings.models.usage.table.group') as string}>
-                  <button type="button" className={tableGroup === 'model' ? 'is-selected' : ''} aria-pressed={tableGroup === 'model'} onClick={() => setTableGroup('model')}>{t('settings.models.usage.table.byModel')}</button>
-                  <button type="button" className={tableGroup === 'source' ? 'is-selected' : ''} aria-pressed={tableGroup === 'source'} onClick={() => setTableGroup('source')}>{t('settings.models.usage.table.bySource')}</button>
-                </div>
-                <Button type="button" variant="outline" size="sm" onClick={exportCsv}><ArrowDownToLine aria-hidden className="size-3.5" />{t('settings.models.usage.table.export')}</Button>
-              </div>
-            </div>
-            <div className="model-hub-usage-table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th scope="col">{t('settings.models.usage.table.identity')}</th>
-                    <th scope="col">{t('settings.models.usage.table.requests')}</th>
-                    <th scope="col">{t('settings.models.usage.table.input')}</th>
-                    <th scope="col">{t('settings.models.usage.table.nonCache')}</th>
-                    <th scope="col">{t('settings.models.usage.table.cache')}</th>
-                    <th scope="col">{t('settings.models.usage.table.output')}</th>
-                    <th scope="col" aria-sort={sortAscending ? 'ascending' : 'descending'}>
-                      <button
-                        type="button"
-                        aria-label={t(`settings.models.usage.table.${sortAscending ? 'sortAscending' : 'sortDescending'}`, { metric: metricLabel(metric, t) })}
-                        onClick={() => setSortAscending((value) => !value)}
-                      >
-                        {metricLabel(metric, t)} <ArrowDown aria-hidden className={cn('size-3', sortAscending && 'rotate-180')} />
-                      </button>
-                    </th>
-                    <th scope="col">{t('settings.models.usage.table.share')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sortedRows.map((row) => {
-                    const value = usageMetricValue(row.counters, metric);
-                    const totalValue = usageMetricValue(tableTotal, metric);
-                    // A share of a floor or of an unpriced part is not a known fraction.
-                    const shareUnknown = metric === 'cost' && (row.counters.api_cost_lower_bound === true
-                      || tableTotal.api_cost_lower_bound === true || usageHasNoPrice(row.counters));
-                    const share = shareUnknown || value === null || totalValue === null || totalValue === 0 ? null : value / totalValue;
-                    return (
-                      <tr key={row.key} className={cn(row.removed && 'is-removed')}>
-                        <th scope="row">
-                          <span className="model-hub-usage-row-name">{row.label}</span>
-                          {row.detail && <span className="model-hub-usage-row-detail">{row.detail}</span>}
-                        </th>
-                        <td>{count(row.counters.requests)}</td>
-                        <td>{tokenText(row.counters, 'input', count, t('settings.models.usage.blank') as string)}</td>
-                        <td>{usageTokensAreKnown(row.counters) ? count(usageNonCachedInput(row.counters)) : t('settings.models.usage.blank')}</td>
-                        <td>{tokenText(row.counters, 'cache', count, t('settings.models.usage.blank') as string)}</td>
-                        <td>{tokenText(row.counters, 'output', count, t('settings.models.usage.blank') as string)}</td>
-                        <td className={cn('model-hub-usage-table-total', metric === 'cost' && usageHasNoPrice(row.counters) && 'is-unpriced')}>{metric === 'cost' && usageHasNoPrice(row.counters)
-                          ? noPriceText(report, t)
-                          : metricText(row.counters)}</td>
-                        <td>{share === null ? t('settings.models.usage.blank') : formatPercent(share, i18n.language, 1)}</td>
-                      </tr>
-                    );
-                  })}
-                  {sortedRows.length === 0 && <tr><td colSpan={8} className="model-hub-usage-table-empty">{t('settings.models.usage.table.empty')}</td></tr>}
-                </tbody>
-                {sortedRows.length > 0 && (
-                  <tfoot>
-                    <tr>
-                      <th scope="row">{t('settings.models.usage.table.total')}</th>
-                      <td>{count(tableTotal.requests)}</td>
-                      <td>{tokenText(tableTotal, 'input', count, t('settings.models.usage.blank') as string)}</td>
-                      <td>{usageTokensAreKnown(tableTotal) ? count(usageNonCachedInput(tableTotal)) : t('settings.models.usage.blank')}</td>
-                      <td>{tokenText(tableTotal, 'cache', count, t('settings.models.usage.blank') as string)}</td>
-                      <td>{tokenText(tableTotal, 'output', count, t('settings.models.usage.blank') as string)}</td>
-                      <td>{metric === 'cost' && usageHasNoPrice(tableTotal)
-                        ? noPriceText(report, t)
-                        : metricText(tableTotal)}</td>
-                      <td>{(() => {
-                        const totalValue = usageMetricValue(tableTotal, metric);
-                        return totalValue === null || totalValue === 0
-                          ? t('settings.models.usage.blank')
-                          : formatPercent(1, i18n.language);
-                      })()}</td>
-                    </tr>
-                  </tfoot>
-                )}
-              </table>
-            </div>
-            <div className="model-hub-usage-table-foot">
-              <CircleHelp aria-hidden className="size-3.5 shrink-0" />
-              {t('settings.models.usage.table.accounting')}
-            </div>
-          </section>
+          <UsageModelBreakdownSection
+            sortedRows={sortedRows}
+            tableTotal={tableTotal}
+            metric={metric}
+            tableGroup={tableGroup}
+            sortAscending={sortAscending}
+            activePinnedKey={activePinnedKey}
+            subtitle={tableSubtitle}
+            noPrice={noPrice}
+            blank={blank}
+            language={i18n.language}
+            count={count}
+            format={format}
+            onClearPin={handleClearPin}
+            onTableGroupChange={setTableGroup}
+            onToggleSort={handleToggleSort}
+            onExportCsv={exportCsv}
+          />
           {reportHasServices && (
-            <section className="model-hub-usage-card model-hub-usage-details" aria-labelledby="model-hub-usage-services-title">
-              <div className="model-hub-usage-card-header model-hub-usage-details-header">
-                <div>
-                  <h3 id="model-hub-usage-services-title">{t(serviceRows.some((row) => row.tool === 'web_fetch') ? 'settings.models.usage.services.hostedTitle' : 'settings.models.usage.services.title')} <span>{serviceRows.length}</span></h3>
-                  <p>{activePinnedKey === null
-                    ? t('settings.models.usage.table.range')
-                    : t('settings.models.usage.table.bucket', { bucket: formatBucketLabel(pinnedBucket!, i18n.language) })}</p>
-                </div>
-              </div>
-              <div className="model-hub-usage-table-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th scope="col">{t('settings.models.usage.services.identity')}</th>
-                      <th scope="col">{t('settings.models.usage.table.requests')}</th>
-                      <th scope="col">{t('settings.models.usage.services.billable')}</th>
-                      {priced && <th scope="col">{t('settings.models.usage.metric.cost')}</th>}
-                      {priced && <th scope="col">{t('settings.models.usage.services.reported')}</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {serviceRows.map((row) => (
-                      <tr key={row.key} className={cn(row.removed && 'is-removed')}>
-                        <th scope="row">
-                          <span className="model-hub-usage-row-name">{row.label}</span>
-                          <span className="model-hub-usage-row-detail">{row.removed ? t('settings.models.usage.removedSourcesHint') : row.service}{row.tool === 'web_fetch' && ` · ${t('settings.models.tools.tool.web_fetch.name')}`}</span>
-                        </th>
-                        <td>{count(row.totals.requests)}</td>
-                        <td>{serviceBillable(row.totals)}</td>
-                        {priced && <td className={cn('model-hub-usage-table-total', usageHasNoPrice(row.totals) && 'is-unpriced')}>{serviceCost(row.totals)}</td>}
-                        {priced && <td>{serviceReported(row.totals)}</td>}
-                      </tr>
-                    ))}
-                    {serviceRows.length === 0 && <tr><td colSpan={priced ? 5 : 3} className="model-hub-usage-table-empty">{t('settings.models.usage.table.empty')}</td></tr>}
-                  </tbody>
-                  {serviceRows.length > 0 && (
-                    <tfoot>
-                      <tr>
-                        <th scope="row">{t('settings.models.usage.table.total')}</th>
-                        <td>{count(serviceTotal.requests)}</td>
-                        <td>{serviceBillable(serviceTotal)}</td>
-                        {priced && <td>{serviceCost(serviceTotal)}</td>}
-                        {priced && <td>{serviceReported(serviceTotal)}</td>}
-                      </tr>
-                    </tfoot>
-                  )}
-                </table>
-              </div>
-              <div className="model-hub-usage-table-foot">
-                <CircleHelp aria-hidden className="size-3.5 shrink-0" />
-                {[
-                  t('settings.models.usage.services.accounting'),
-                  report.pricing?.service_price_date
-                    ? t('settings.models.usage.services.priceDate', { date: report.pricing.service_price_date })
-                    : null,
-                ].filter(Boolean).join(' ')}
-              </div>
-            </section>
+            <UsageServiceBreakdownSection
+              serviceRows={serviceRows}
+              serviceTotal={serviceTotal}
+              priced={priced}
+              subtitle={tableSubtitle}
+              noPrice={noPrice}
+              blank={blank}
+              servicePriceDate={report.pricing?.service_price_date}
+              language={i18n.language}
+              count={count}
+            />
           )}
         </>
       )}
     </div>
   );
-};
+});
 
-function UsageHeading({
+const UsageHeading = React.memo(function UsageHeading({
   report,
   windowKey,
   onWindowChange,
@@ -1459,28 +1534,35 @@ function UsageHeading({
   onWindowChange: (window: UsageWindowKey) => void;
 }) {
   const { t, i18n } = useUsageTranslation();
+  const options = React.useMemo(
+    () => USAGE_WINDOW_OPTIONS.map((key) => ({ id: key, label: t(`settings.models.usage.window.${key}`) as string })),
+    [t],
+  );
+  const rangeSubtitle = React.useMemo(
+    () => (report
+      ? formatBucketRange({ start_at: report.from_at, end_at: report.to_at, key: report.from_at, history_complete: true, rows: [] }, i18n.language, true)
+      : t('settings.models.usage.detail')),
+    [i18n.language, report, t],
+  );
+
   return (
     <div className="model-hub-usage-heading">
       <div>
         <h2>{t('settings.models.usage.title')}</h2>
-        <p>
-          {report
-            ? formatBucketRange({ start_at: report.from_at, end_at: report.to_at, key: report.from_at, history_complete: true, rows: [] }, i18n.language, true)
-            : t('settings.models.usage.detail')}
-        </p>
+        <p>{rangeSubtitle}</p>
       </div>
       <SegmentedRadio
         value={windowKey}
         onChange={onWindowChange}
-        options={USAGE_WINDOW_OPTIONS.map((key) => ({ id: key, label: t(`settings.models.usage.window.${key}`) as string }))}
+        options={options}
         ariaLabel={t('settings.models.usage.window.label') as string}
         className="model-hub-usage-window"
       />
     </div>
   );
-}
+});
 
-function FailureState({ onRetry }: { onRetry?: () => void | Promise<void> }) {
+const FailureState = React.memo(function FailureState({ onRetry }: { onRetry?: () => void | Promise<void> }) {
   const { t } = useUsageTranslation();
   return (
     <div className="model-hub-usage-failure" role="alert">
@@ -1488,9 +1570,9 @@ function FailureState({ onRetry }: { onRetry?: () => void | Promise<void> }) {
       <button type="button" onClick={() => void onRetry?.()}>{t('settings.models.usage.retry')}</button>
     </div>
   );
-}
+});
 
-function EmptyState({ kind, onReset }: { kind: 'report' | 'filter'; onReset?: () => void }) {
+const EmptyState = React.memo(function EmptyState({ kind, onReset }: { kind: 'report' | 'filter'; onReset?: () => void }) {
   const { t } = useUsageTranslation();
   return (
     <div className="model-hub-usage-empty-state">
@@ -1500,4 +1582,4 @@ function EmptyState({ kind, onReset }: { kind: 'report' | 'filter'; onReset?: ()
       {onReset && <Button type="button" variant="outline" onClick={onReset}>{t('settings.models.usage.filters.reset')}</Button>}
     </div>
   );
-}
+});

@@ -365,6 +365,8 @@ def create_app(
         text: str,
         *,
         delivery_intent: str | None = None,
+        outage_hold_route: tuple[str, str] | None = None,
+        outage_action_notice: bool = False,
     ) -> Any:
         """Run a Harness input through the same durable owner as interactive Chat.
 
@@ -644,6 +646,18 @@ def create_app(
                             )
                         raise RuntimeError("Agent Run Delivery binding was refused")
                     delivery_owner_transferred = True
+                if outage_action_notice and existing is None and delivery_owner_transferred:
+                    notice = message_deliveries.get_delivery(conn, delivery_id)
+                    message_deliveries.cas_delivery(
+                        conn, delivery_id, expected_version=int(notice["version"]), expected_states=("reserved",),
+                        values={}, history_event={"kind": "outage_action_notice"},
+                    )
+                if outage_hold_route is not None and existing is None and delivery_owner_transferred:
+                    message_deliveries.park_outage_action_delivery(conn, delivery_id, outage_hold_route)
+                    return TurnSubmissionResult(
+                        route="enqueued", queue_persisted=True, delivery_status="queued",
+                        target_was_busy=target_was_busy, delivery_owner_transferred=True,
+                    )
             return _ADMITTED
 
         admission_step, admission_cancelled = await _off_loop(_admit_delivery)
@@ -654,6 +668,13 @@ def create_app(
         if admission is not _ADMITTED:
             if admission_cancelled and not getattr(admission, "delivery_owner_transferred", False):
                 raise asyncio.CancelledError
+            if outage_hold_route is not None and getattr(admission, "delivery_status", None) == "queued":
+                _publish_scheduled_queue_growth(session_id, "queued")
+                supervisor = getattr(controller, "runtime_work_supervisor", None)
+                if supervisor is not None:
+                    from core.runtime_work import RuntimeWorkLane
+
+                    supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
             return admission
         if admission_cancelled and not delivery_owner_transferred:
             raise asyncio.CancelledError

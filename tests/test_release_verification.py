@@ -1203,9 +1203,17 @@ def test_release_build_jobs_and_write_boundaries(event, sha, reused):
     if not dry:
         expected.add("release")
     assert enabled == expected
-    privileged = {name for name, job in jobs.items() if "secrets." in str(job)
-                  or set(job.get("permissions", workflow["permissions"]).values()) - {"read", "none"}}
-    assert privileged == {"release"} and (not dry or privileged.isdisjoint(enabled))
+    writers = {name for name, job in jobs.items()
+               if set(job.get("permissions", workflow["permissions"]).values()) - {"read", "none"}}
+    assert writers == {"release"} and (not dry or writers.isdisjoint(enabled))
+    probe = _step(jobs["release-backstop"], "Probe release notes provider (no publish)")
+    assert _workflow_value(probe["if"], inputs) == dry
+    assert {name: step for name, step in probe["env"].items() if "secrets." in step} == {
+        "OPENAI_API_KEY": "${{ secrets.OPENAI_API_KEY }}",
+    }
+    assert all("secrets." not in str(step) for name, job in jobs.items() if name != "release"
+               for step in job["steps"] if step is not probe)
+    assert probe["run"] == "python3 -I scripts/release_notes.py probe"
     # Real artifact names remain compatible with Stage 2 and reuse across runs;
     # rehearsals may consume real sets but must never become their producers.
     prefix = _workflow_value(workflow["env"]["ARTIFACT_PREFIX"], inputs)
@@ -1229,8 +1237,10 @@ def test_release_build_jobs_and_write_boundaries(event, sha, reused):
     gate = jobs["release-backstop"]["steps"]
     assert _workflow_value(gate[1]["with"]["ref"], {**inputs, "github.sha": "a" * 40, "github.ref": "master"}) == (
         "a" * 40 if dry else "master")
-    assert gate[-1]["env"]["DRY_RUN_SHA"] == "${{ inputs.dry_run_sha }}"
-    args = subprocess.check_output(["bash", "-ec", 'python() { printf "%s\\n" "$@"; }\n' + gate[-1]["run"]],
+    proof = _step(jobs["release-backstop"], "Require the full master backstop at the tag's exact SHA")
+    assert gate.index(proof) < gate.index(probe)
+    assert proof["env"]["DRY_RUN_SHA"] == "${{ inputs.dry_run_sha }}"
+    args = subprocess.check_output(["bash", "-ec", 'python() { printf "%s\\n" "$@"; }\n' + proof["run"]],
                                    env={"DRY_RUN_SHA": sha, "GITHUB_REPOSITORY": "o/r", "RELEASE_TAG": "gh-v4.2.0rc1"}, text=True)
     assert args.splitlines()[3:] == (["--source-sha", sha, "--unpublished-tag"] if dry else ["--tag"]) + ["gh-v4.2.0rc1"]
 
@@ -1463,378 +1473,59 @@ def test_only_canonical_rc_tags_default_to_silent(tmp_path, tag, silent):
     assert ("<!-- avibe:update-notification=none -->" in text) is silent
 
 
-FALLBACK_NOTES_HEADER = (
-    "Fallback release notes: automated release notes could not be generated this time; "
-    "changes included in this release are listed below."
-)
-
-
-def _run_generate_and_preserve_notes(
-    tmp_path,
-    *,
-    tag="gh-v3.2.12rc3",
-    prev_tag="gh-v3.2.12rc2",
-    annotation="Plain annotation",
-    commits=(
-        "- d2f25ed20 fix(device): report no_linked_device for health status (#4944)",
-        "- 1ffada25a test(ci): exercise every stable migration (#4945)",
-    ),
-    prs=("4944", "4945"),
-    api_key="test-not-a-real-openai-key",
-    curl_http_code="200",
-    curl_body=None,
-    curl_exit_code=0,
-    unverified_line="",
-    expect_generate_ok=True,
-):
-    _remote, workspace, env, tag, source, preserve_cmd = _notes_git_fixture(
-        tmp_path, annotation=annotation, existing_body="", tag=tag,
-    )
-    binaries = tmp_path / "bin"
-    # Allow both PR enrichment (`gh api ...`) and `gh release view ...` in the preserve step.
-    gh = binaries / "gh"
-    gh.write_text(
-        f"#!{sys.executable}\nimport sys\n"
-        f"args = sys.argv[1:]\n"
-        f"if args[:1] == ['release']:\n"
-        f"    assert args == {['release', 'view', tag, '--repo', 'avibe-bot/avibe', '--json', 'body', '--jq', '.body']!r}\n"
-        f"    print('')\n"
-        f"elif args[:1] == ['api']:\n"
-        f"    pr = args[3].rsplit('/', 1)[-1]\n"
-        f"    print(f'- #{{pr}} PR title for {{pr}} (@tester)')\n"
-        f"else:\n"
-        f"    raise AssertionError(f'unexpected gh args: {{args!r}}')\n",
-        encoding="utf-8",
-    )
-    gh.chmod(0o755)
-
-    curl_spec = tmp_path / "curl_spec.json"
-    curl_calls = tmp_path / "curl_calls.json"
-    curl_spec.write_text(
-        json.dumps(
-            {
-                "http_code": curl_http_code,
-                "body": curl_body,
-                "exit_code": curl_exit_code,
-                "calls_path": str(curl_calls),
-            }
-        ),
-        encoding="utf-8",
-    )
-    curl = binaries / "curl"
-    curl.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
-        f"spec = json.loads(pathlib.Path({str(curl_spec)!r}).read_text(encoding='utf-8'))\n"
-        "args = sys.argv[1:]\n"
-        "out_path = args[args.index('-o') + 1] if '-o' in args else None\n"
-        "req_payload = None\n"
-        "if '-d' in args:\n"
-        "    data_arg = args[args.index('-d') + 1]\n"
-        "    if data_arg.startswith('@'):\n"
-        "        req_payload = json.loads(pathlib.Path(data_arg[1:]).read_text(encoding='utf-8'))\n"
-        "calls_file = pathlib.Path(spec['calls_path'])\n"
-        "calls = json.loads(calls_file.read_text(encoding='utf-8')) if calls_file.exists() else []\n"
-        "calls.append({'argv': args, 'request': req_payload})\n"
-        "calls_file.write_text(json.dumps(calls), encoding='utf-8')\n"
-        "if out_path is not None and spec['body'] is not None:\n"
-        "    pathlib.Path(out_path).write_text(spec['body'], encoding='utf-8')\n"
-        "if spec['http_code'] is not None:\n"
-        "    sys.stdout.write(spec['http_code'])\n"
-        "sys.exit(spec['exit_code'])\n",
-        encoding="utf-8",
-    )
-    curl.chmod(0o755)
-
-    (workspace / "commits.txt").write_text("\n".join(commits), encoding="utf-8")
-    (workspace / "prs.txt").write_text("\n".join(prs) + ("\n" if prs else ""), encoding="utf-8")
-
-    notes_range = f"{prev_tag}..{tag}" if prev_tag else tag
-    generate_cmd = _step(_job("release_ai.yml", "release"), "Generate release notes (OpenAI)")["run"]
-    step_env = {
-        **env,
-        "OPENAI_API_KEY": api_key,
-        "OPENAI_MODEL": "gpt-5.6-sol",
-        "TAG": tag,
-        "RANGE": notes_range,
-        "COMMIT_COUNT": str(len(commits)),
-        "PR_COUNT": str(len(prs)),
-        "REPO": "avibe-bot/avibe",
-        "GH_TOKEN": "test-gh-token",
-    }
-    gen = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", generate_cmd],
-        cwd=workspace,
-        env=step_env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    calls = json.loads(curl_calls.read_text(encoding="utf-8")) if curl_calls.exists() else []
-    if not expect_generate_ok:
-        assert gen.returncode != 0, gen.stdout + gen.stderr
-        assert not (workspace / "release.md").exists()
-        return gen, None, None, source, calls
-    assert gen.returncode == 0, gen.stdout + gen.stderr
-    generated_text = (workspace / "release.md").read_text(encoding="utf-8")
-
-    preserve_env = {**env, "UNVERIFIED_LINE": unverified_line} if unverified_line else env
-    pres = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", preserve_cmd],
-        cwd=workspace,
-        env=preserve_env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert pres.returncode == 0, pres.stdout + pres.stderr
-    final_text = (workspace / "release.md").read_text(encoding="utf-8")
-    return gen, generated_text, final_text, source, calls
-
-
-@pytest.mark.parametrize(
-    ("api_key", "http_code", "body", "exit_code", "expect_curl_called", "expected_code"),
-    [
-        ("", "200", None, 0, False, None),
-        (
-            "test-invalid-key",
-            "401",
-            '{"error":{"code":"token_invalidated","message":"Incorrect API key provided: sk-proj-SECRET-TAIL-9999"}}',
-            0,
-            True,
-            "token_invalidated",
-        ),
-        (
-            "test-key",
-            "429",
-            '{"error":{"code":"rate_limit_exceeded","message":"rate limit exceeded sk-proj-SECRET-TAIL-9999"}}',
-            0,
-            True,
-            "rate_limit_exceeded",
-        ),
-        (
-            "test-key",
-            "500",
-            '{"error":{"message":"internal server error sk-proj-SECRET-TAIL-9999"}}',
-            0,
-            True,
-            None,
-        ),
-        ("test-key", "000", "partial-body-sk-proj-SECRET-TAIL-9999", 28, True, None),
-        (
-            "test-key",
-            "200",
-            '{"error":{"code":"token_invalidated","message":"sk-proj-SECRET-TAIL-9999"}}',
-            0,
-            True,
-            "token_invalidated",
-        ),
-        ("test-key", "200", '{"choices":[],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
-        ("test-key", "200", '{"choices":[{"message":{"content":""}}],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
-        ("test-key", "200", '{"choices":[{"message":{"content":"   \\n\\t  "}}],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
-        ("test-key", "200", '{"choices":[{"message":{"content":null}}],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
-        ("test-key", "200", '{"choices":[{"message":{"content":["non-string"]}}],"debug":"sk-proj-SECRET-TAIL-9999"}', 0, True, None),
-        ("test-key", "200", "{truncated-json-sk-proj-SECRET-TAIL-9999", 0, True, None),
-        ("test-key", "200", "<html>502 Bad Gateway sk-proj-SECRET-TAIL-9999</html>", 0, True, None),
-        ("test-key", "200", "", 0, True, None),
-        ("test-key", "200", '["sk-proj-SECRET-TAIL-9999"]', 0, True, None),
-    ],
-    ids=[
-        "missing-key",
-        "http-401-token-invalidated",
-        "http-429-rate-limit",
-        "http-500-server-error",
-        "curl-timeout",
-        "http-200-error-object",
-        "empty-choices",
-        "empty-content-string",
-        "whitespace-only-content",
-        "null-content",
-        "non-string-content",
-        "malformed-json",
-        "html-gateway-body",
-        "empty-response-body",
-        "json-array-not-object",
-    ],
-)
-def test_release_notes_step_falls_back_cleanly_for_rc_without_breaking_release(
-    tmp_path, api_key, http_code, body, exit_code, expect_curl_called, expected_code,
-):
+def test_release_notes_fallback_through_collect_generate_and_stage_1_markers(tmp_path):
     from scripts import ci_release_backstop, github_release, release_mirror
 
-    commits = (
-        "- d2f25ed20 fix(device): report no_linked_device for health status (#4944)",
-        "- 1ffada25a test(ci): exercise <!-- avibe:update-notification=default --> and $(touch pwned) %s safely (#4945)",
-    )
     unverified_line = "not verified in this RC: `web-fetch-macos` \u2014 `no runner` (go: `ok`)"
-    gen, generated_text, final_text, source, calls = _run_generate_and_preserve_notes(
-        tmp_path,
-        tag="gh-v3.2.12rc3",
-        prev_tag="gh-v3.2.12rc2",
-        commits=commits,
-        api_key=api_key,
-        curl_http_code=http_code,
-        curl_body=body,
-        curl_exit_code=exit_code,
-        unverified_line=unverified_line,
+    _, workspace, env, tag, _, preserve_cmd = _notes_git_fixture(
+        tmp_path, annotation="Plain annotation", existing_body="", tag="gh-v3.2.12rc3",
     )
+    prev = "gh-v3.2.12rc2"
+    subject = "test: exercise <!-- avibe:update-notification=default --> safely (#4945)"
 
-    assert bool(calls) is expect_curl_called
-    assert "::warning::" in gen.stdout
-    # Never print OpenAI response bodies or error messages (which may include key tails) to public logs.
-    combined_logs = gen.stdout + "\n" + gen.stderr
-    assert "SECRET-TAIL-9999" not in combined_logs
-    assert "Incorrect API key" not in combined_logs
-    if expect_curl_called and exit_code == 0:
-        assert f"HTTP {http_code}" in combined_logs
-    if expected_code is not None:
-        assert f"code: {expected_code}" in combined_logs
-    assert generated_text.startswith(FALLBACK_NOTES_HEADER + "\n\n")
-    assert "- d2f25ed20 fix(device): report no_linked_device for health status (#4944)" in generated_text
-    assert "&lt;!-- avibe:update-notification=default --> and $(touch pwned) %s safely (#4945)" in generated_text
-    assert "<!-- avibe:update-notification=default -->" not in generated_text
-    assert not (tmp_path / "checkout 中文" / "pwned").exists()
-    compare_url = "https://github.com/avibe-bot/avibe/compare/gh-v3.2.12rc2...gh-v3.2.12rc3"
-    assert f"Full Changelog: {compare_url}" in generated_text
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=workspace, env=env, text=True).strip()
 
-    # Downstream markers and readers on the post-preserve release.md.
-    assert final_text.startswith(SILENT_PAIR)
-    assert FALLBACK_NOTES_HEADER in final_text
-    assert f"Full Changelog: {compare_url}" in final_text
-    assert github_release._ready_run_id(final_text, source) == 42
-    assert release_mirror.silent_release_notes(final_text) is True
+    git("tag", prev, "HEAD")
+    git("switch", "-c", "side")
+    git("-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-m", subject)
+    side = git("rev-parse", "HEAD")
+    git("switch", "--detach", prev)
+    git("-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "merge", "--no-ff", "side", "-m", "merge side")
+    source = git("rev-parse", "HEAD")
+    git("tag", "-f", tag, source)
+    git("push", "--force", "origin", f"refs/tags/{tag}")  # only the fixture's local bare remote
 
-    # Stage 2 unverified-from-notes reader accepts the Stage 1 binding on fallback notes.
-    class _StubApi:
+    step_env = {
+        **env, "TAG": tag, "PREV": prev, "REPO": "avibe-bot/avibe",
+        "OPENAI_API_KEY": "", "NOTES_SCRIPT": str(ROOT / "scripts" / "release_notes.py"),
+        "RELEASE_NOTES_API_BASE_URL": "", "RELEASE_NOTES_MODEL": "", "RELEASE_NOTES_MANUAL_MODEL": "",
+        "MAX_COMMITS": "1", "UNVERIFIED_LINE": unverified_line,
+    }
+    job = _job("release_ai.yml", "release")
+    for command in [_step(job, "Collect commits")["run"], _step(job, "Generate release notes (OpenAI)")["run"], preserve_cmd]:
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command],
+            cwd=workspace, env=step_env, capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    final = (workspace / "release.md").read_text(encoding="utf-8")
+    assert final.startswith(SILENT_PAIR)
+    assert "Fallback release notes:" in final
+    assert f"- {side} {subject.replace('<!--', '&lt;!--')}" in final
+    assert f"- {source} merge side" in final
+    assert f"Full Changelog: https://github.com/avibe-bot/avibe/compare/{prev}...{tag}" in final
+    assert github_release._ready_run_id(final, source) == 42
+    assert release_mirror.silent_release_notes(final)
+
+    class FixtureApi:
         def get(self, path):
-            assert path == "releases/tags/gh-v3.2.12rc3"
-            return {"body": final_text}
+            assert path == f"releases/tags/{tag}"
+            return {"body": final}
 
-    override = ci_release_backstop.unverified_from_notes(_StubApi(), "gh-v3.2.12rc3", source)
+    override = ci_release_backstop.unverified_from_notes(FixtureApi(), tag, source)
     assert override is not None and override.line() == unverified_line
-
-
-@pytest.mark.parametrize(
-    ("api_key", "http_code", "body", "exit_code"),
-    [
-        ("", "200", None, 0),
-        ("test-invalid-key", "401", '{"error":{"code":"token_invalidated"}}', 0),
-        ("test-key", "500", '{"error":{"message":"internal server error"}}', 0),
-        ("test-key", "000", None, 28),
-        ("test-key", "200", '{"choices":[{"message":{"content":""}}]}', 0),
-        ("test-key", "200", "{truncated-json", 0),
-    ],
-    ids=[
-        "missing-key",
-        "http-401-token-invalidated",
-        "http-500-server-error",
-        "curl-timeout",
-        "empty-content-string",
-        "malformed-json",
-    ],
-)
-def test_release_notes_step_fails_closed_for_stable_tags(tmp_path, api_key, http_code, body, exit_code):
-    gen, generated_text, final_text, _source, _calls = _run_generate_and_preserve_notes(
-        tmp_path,
-        tag="v3.2.12",
-        prev_tag="v3.2.11",
-        annotation="Avibe v3.2.12",
-        api_key=api_key,
-        curl_http_code=http_code,
-        curl_body=body,
-        curl_exit_code=exit_code,
-        expect_generate_ok=False,
-    )
-    assert generated_text is None and final_text is None
-    assert "::error::" in gen.stderr
-    assert "v3.2.12" in gen.stderr
-    assert "::warning::" not in gen.stdout
-
-
-@pytest.mark.parametrize(
-    ("prev_tag", "commits", "expected_body", "expected_url"),
-    [
-        (
-            "gh-v3.2.12rc2",
-            (),
-            "No commits found in gh-v3.2.12rc2..gh-v3.2.12rc3.",
-            "https://github.com/avibe-bot/avibe/compare/gh-v3.2.12rc2...gh-v3.2.12rc3",
-        ),
-        (
-            "",
-            ("- d2f25ed20 feat: initial rc commit (#4944)",),
-            "- d2f25ed20 feat: initial rc commit (#4944)",
-            "https://github.com/avibe-bot/avibe/commits/gh-v3.2.12rc3",
-        ),
-    ],
-    ids=["empty-commit-range", "first-tag-no-prev"],
-)
-def test_release_notes_fallback_handles_empty_range_and_first_rc_tag(
-    tmp_path, prev_tag, commits, expected_body, expected_url,
-):
-    _gen, generated_text, final_text, source, _calls = _run_generate_and_preserve_notes(
-        tmp_path,
-        tag="gh-v3.2.12rc3",
-        prev_tag=prev_tag,
-        commits=commits,
-        prs=(),
-        api_key="",
-    )
-    assert generated_text.startswith(FALLBACK_NOTES_HEADER + "\n\n")
-    assert expected_body in generated_text
-    assert f"Full Changelog: {expected_url}" in generated_text
-    assert final_text.startswith(SILENT_PAIR)
-    assert f"<!-- avibe:release-notes=ready source={source} run=42 -->" in final_text
-
-
-@pytest.mark.parametrize(
-    ("tag", "prev_tag", "is_silent"),
-    [("gh-v3.2.12rc3", "gh-v3.2.12rc2", True), ("v3.2.12", "v3.2.11", False)],
-    ids=["rc", "stable"],
-)
-@pytest.mark.parametrize("includes_changelog", [False, True], ids=["append-changelog", "keep-existing-changelog"])
-def test_release_notes_ok_path_matches_previous_request_and_output_byte_for_byte(
-    tmp_path, tag, prev_tag, is_silent, includes_changelog,
-):
-    from scripts import github_release, release_mirror
-
-    compare_url = f"https://github.com/avibe-bot/avibe/compare/{prev_tag}...{tag}"
-    ai_markdown = (
-        "## Highlights\n\n- Fixed device health status before first phone link.\n\n"
-        "---\n\n## 亮点\n\n- 修复首次绑定手机前的设备健康状态显示。"
-    )
-    if includes_changelog:
-        ai_markdown += f"\n\n**Full Changelog**: {compare_url}"
-
-    gen, generated_text, final_text, source, calls = _run_generate_and_preserve_notes(
-        tmp_path,
-        tag=tag,
-        prev_tag=prev_tag,
-        api_key="test-good-key",
-        curl_http_code="200",
-        curl_body=json.dumps({"choices": [{"message": {"content": ai_markdown}}]}),
-        curl_exit_code=0,
-    )
-
-    assert "::warning::" not in gen.stdout
-    assert "::warning::" not in gen.stderr
-    assert len(calls) == 1
-    assert calls[0]["argv"][-1] == "https://api.openai.com/v1/chat/completions"
-    assert "Authorization: Bearer test-good-key" in calls[0]["argv"]
-    req = calls[0]["request"]
-    assert req["model"] == "gpt-5.6-sol"
-    assert [m["role"] for m in req["messages"]] == ["system", "user"]
-    assert "Pull Requests:\n- #4944 PR title for 4944 (@tester)" in req["messages"][1]["content"]
-    assert "Commits (2):\n- d2f25ed20 fix(device):" in req["messages"][1]["content"]
-
-    expected = ai_markdown + "\n"
-    if not includes_changelog:
-        expected += f"\n\nFull Changelog: {compare_url}\n"
-    assert generated_text == expected
-    expected_prefix = (SILENT_PAIR + expected) if is_silent else expected
-    assert final_text.startswith(expected_prefix)
-    assert github_release._ready_run_id(final_text, source) == 42
-    assert release_mirror.silent_release_notes(final_text) is is_silent
 
 
 @pytest.mark.parametrize("workflow_name", ["release_ai.yml", "desktop-release.yml", "publish.yml", "release-mirror.yml"])
@@ -1952,46 +1643,23 @@ def test_release_backstop_refuses_malicious_tag_before_any_build(tmp_path, workf
     assert not output.exists() or not output.read_text(encoding="utf-8").strip()
 
 
-@pytest.mark.parametrize(
-    ("overrides", "step_names"),
-    [
-        ({"OPENAI_MODEL": "gpt-5.6 $(touch pwned)"}, [("release-backstop", "Validate release inputs"), ("release", "Generate release notes (OpenAI)")]),
-        ({"OPENAI_MODEL": "   "}, [("release-backstop", "Validate release inputs"), ("release", "Generate release notes (OpenAI)")]),
-        ({"MAX_COMMITS": "200; touch pwned"}, [("release-backstop", "Validate release inputs"), ("release", "Collect commits")]),
-        ({"MAX_COMMITS": "-5"}, [("release-backstop", "Validate release inputs"), ("release", "Collect commits")]),
-    ],
-    ids=["bad-model-shell", "bad-model-spaces", "bad-max-commits-shell", "bad-max-commits-negative"],
-)
-def test_release_ai_refuses_invalid_model_and_max_commits_inputs(tmp_path, overrides, step_names):
-    for job_name, step_name in step_names:
-        command = _step(_job("release_ai.yml", job_name), step_name)["run"]
-        env = {
-            **os.environ,
-            "GITHUB_OUTPUT": str(tmp_path / "github-output"),
-            "GITHUB_REF_NAME": "master",
-            "EVENT_NAME": "workflow_dispatch",
-            "INPUT_TAG": "gh-v3.2.12rc3",
-            "TAG": "gh-v3.2.12rc3",
-            "PREV": "gh-v3.2.12rc2",
-            "RANGE": "gh-v3.2.12rc2..gh-v3.2.12rc3",
-            "COMMIT_COUNT": "1",
-            "PR_COUNT": "0",
-            "REPO": "avibe-bot/avibe",
-            "OPENAI_MODEL": "gpt-5.6-sol",
-            "MAX_COMMITS": "200",
-            **overrides,
-        }
-        result = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        assert result.returncode != 0, f"{job_name}/{step_name}: {result.stdout + result.stderr}"
-        assert "::error::" in result.stderr
-        assert not (tmp_path / "pwned").exists()
+@pytest.mark.parametrize(("model", "max_commits", "expected"), [
+    ("gpt-5.6 $(touch pwned)", "", "model ID"), (" ", "", "model ID"),
+    ("", "200; touch pwned", "max_commits"), ("", "-5", "max_commits"), ("", "000", "max_commits"),
+    ("", "", ""), ("vendor/model:free", "700", ""),
+])
+def test_release_ai_refuses_invalid_model_and_max_commits_inputs(tmp_path, model, max_commits, expected):
+    gate = _job("release_ai.yml", "release-backstop")
+    step = _step(gate, "Validate release notes inputs")
+    proof = _step(gate, "Require the full master backstop at the tag's exact SHA")
+    assert gate["steps"].index(step) < gate["steps"].index(proof)
+    assert "if" not in step  # Applies to dry runs as well as real releases.
+    assert step["env"] == {"RELEASE_NOTES_MANUAL_MODEL": "${{ inputs.model }}", "MAX_COMMITS": "${{ inputs.max_commits }}"}
+    result = subprocess.run(["bash", "-ec", step["run"]], cwd=ROOT, capture_output=True, text=True,
+                            env={"PATH": os.environ["PATH"], "HOME": str(tmp_path),
+                                 "RELEASE_NOTES_MANUAL_MODEL": model, "MAX_COMMITS": max_commits})
+    assert bool(result.returncode) == bool(expected)
+    assert expected in result.stderr
 
 
 def test_release_resolve_tag_steps_refuse_malicious_inputs(tmp_path):

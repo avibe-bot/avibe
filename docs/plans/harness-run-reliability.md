@@ -46,16 +46,64 @@ decision, and any pre-#1139 single-Activity output assumptions are obsolete. New
 work must use the current durable owners instead of recreating side maps or a
 parallel output ledger.
 
+### Known duplicate-Turn window outside outage trials
+
+The existing ordinary-start recovery can send an input a second time if the
+adapter accepted the first start but the controller stopped before recording
+its receipt. `recover_durable_delivery_state` marks that start `unknown` when
+it cannot restore the native identity, then asks `_terminalize_durable_turn`
+to replay it once. The receipt reconciliation and replay branches are in
+`core/session_turns.py` at 8045–8068, 8137–8155 and 5594–5643 on the #5271
+merge commit. The cap bounds replays; it does not prove the first start never
+ran. The held-input recovery trial opts out of this replay. This change does
+not alter the policy for ordinary starts.
+
 ## 2. Invariants
 
-When Model Hub records a temporary outage and the Turn has not received model
-output, Avibe keeps accepted Harness input in the Session's queue. New work in
-that Session can resume it without a resend. Run failure and carry notices
-stay recorded but do not start a Turn on a route that is cooling or waiting for
-its first retry. A notice that fails during a recorded outage does not generate
-another owed notice; delivery on a usable route is unchanged. Read receipts and
-Vault auto-resume keep their existing paths. This does not start an idle
-recovery trial or combine notices.
+When Model Hub records a temporary outage before a Turn has consumed model
+output or taken action, Avibe keeps accepted Harness input. On a half-open
+route the oldest retained input starts an ordinary Turn. One durable launch
+slot keeps other Sessions from taking concurrent trials on that route. A
+qualifying Hub inference, including one started by other traffic on that route,
+verifies it; elapsed time, a restart, and an ordinary successful Turn do not.
+Queued inputs then start in original order. A definitive pre-write refusal or
+another positively unprocessed outage keeps the input held without a notice.
+Once native acceptance is possible, resumption requires the exact restored
+identity; ambiguity preserves the input and Run references but never resends
+it automatically. A live launch with the same ambiguity settles without a
+service restart. Only a definitive pre-write signal, not an exception class,
+permits the input to stay held for a retry. An archived, missing, switched,
+or otherwise unavailable target cannot block an eligible Session's trial.
+
+Across the source outage episode, Avibe accumulates Run references by caller
+and creates at most one waking summary per caller. Verification lets held
+inputs run; it does not create a new episode per released Turn. The summary
+waits until no held inputs or live trials from that episode can still add
+an action Run, even across a restart. Archived or removed source Sessions,
+explicit-retry inputs, and holds behind a head that needs fresh work no longer
+count as eligible held work; the queued inputs are kept. If the caller's route
+is cooling, the summary itself waits as a held input; it can supply that route's half-open
+trial. If the caller switches while it waits, the latest held route controls
+admission. It never quotes another Session's text or wakes a Session about
+its own outage. One existing remote authorization is preserved and checked
+again at delivery. If contributors have conflicting authorization snapshots,
+Avibe does not wake a Turn under broader privileges; their Run records remain.
+Accepted typed chat stays in its conversation with the existing Retry action;
+it is not part of the trial cohort.
+
+Limits: work can remain held while a route cannot recover. After a model
+switch, ordinary retained input may wait for fresh work in that Session.
+Already-issued summaries are not amended by a late contribution; its Run still
+records the failure. The summary's own uncertain native start is at-most-once:
+the original Run records remain available if that start cannot be confirmed.
+The five-second eligibility wake can pace peer releases, and replay-protection
+markers for issued summaries are not currently pruned.
+
+Run failure and carry notices stay recorded but do not start a Turn on a
+route that is cooling or waiting for its first retry. A notice that fails
+during a recorded outage does not generate another owed notice; delivery on a
+usable route is unchanged. Read receipts and Vault auto-resume keep their
+existing paths.
 
 Every remaining change must preserve these rules:
 

@@ -141,7 +141,9 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "这些输入已转交过一次，接下来那一轮也失败了。它们不会再自动重试；如果仍然需要，请重新发送：{inputs}"
+      "exhausted": "这些输入已转交过一次，接下来那一轮也失败了。它们不会再自动重试；如果仍然需要，请重新发送：{inputs}",
+      "outageAction": "这些运行没有完成，如果还需要结果请重试：{runs}",
+      "outageRetainedWithAction": "你的消息已重新排队。这些运行没有完成，如果还需要结果请重试：{runs}"
     },
     "agentInitiatedContinuation": "Agent 主动发起的续接",
     "promptEcho": {

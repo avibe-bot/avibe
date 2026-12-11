@@ -304,6 +304,53 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
     config = _save_config(tmp_path)
     cookie = remote_session_cookie(config, "owner@example.com", "owner-1")
     streams = []
+    stages = {}
+    stage_names = ("scope", "connect_received", "before_done", "stream_returned", "factory_returned",
+                   "fence_returned", "accept_called", "accept_sent")
+
+    def mark(stage):
+        stages.setdefault(stage, time.monotonic())
+
+    async def observed_app(scope, receive, send):
+        if not tracing or scope["type"] != "websocket":
+            return await ui_server.app(scope, receive, send)
+        mark("scope")
+
+        async def observed_receive():
+            message = await receive()
+            if message["type"] == "websocket.connect":
+                mark("connect_received")
+            return message
+
+        async def observed_send(message):
+            if message["type"] != "websocket.accept":
+                return await send(message)
+            mark("accept_called")
+            await send(message)
+            mark("accept_sent")
+
+        await ui_server.app(scope, observed_receive, observed_send)
+
+    dispatch = ui_server.app.dispatch_native_request
+
+    async def observed_dispatch(request, handler, **kwargs):
+        async def after_admission():
+            mark("before_done")  # dispatch calls the handler only after every before hook passed
+            response = await handler()  # includes the remote session's address receipt
+            mark("stream_returned")
+            return response
+
+        response = await dispatch(request, after_admission, **kwargs)
+        mark("factory_returned")  # includes all after hooks
+        return response
+
+    from vibe.show_live_authority import InstanceStreamFence
+
+    check = InstanceStreamFence.check
+
+    async def observed_check(fence):
+        await check(fence)
+        mark("fence_returned")  # first check is before accept, later checks guard frames
 
     class ObservedStream(AsyncioByteStream):
         last_read = last_write = None
@@ -322,7 +369,8 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
             self.last_write = time.monotonic()
             await super().write(data)
 
-    async with _running(ui_server.app, tmp_path, stream_factory=ObservedStream) as harness:
+    tracing = False
+    async with _running(observed_app, tmp_path, stream_factory=ObservedStream) as harness:
         async def subscribe(cookie_value):
             status = None
             opened = False
@@ -374,10 +422,14 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
                             admission = "accepted" if "[accepted]" in record.getMessage() else "rejected"
                     rx = traffic(stream.bytes_read, stream.last_read) if stream else "0B@never"
                     tx = traffic(stream.bytes_written, stream.last_write) if stream else "0B@never"
+                    server = "".join(
+                        f" {name}=" + (f"+{stages[name] - started:.3f}s" if name in stages else "not_seen")
+                        for name in stage_names if tracing
+                    )
                     print(
                         f"direct-ws handshake attempt={'authenticated' if cookie_value else 'anonymous'} "
                         f"connect={status} transport_rx={rx} transport_tx={tx} admission={admission} "
-                        f"max_loop_gap={max(max_gap, time.monotonic() - last_tick):.3f}s"
+                        f"max_loop_gap={max(max_gap, time.monotonic() - last_tick):.3f}s{server}"
                     )
                 raise
             finally:
@@ -388,6 +440,9 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
         with pytest.raises(InvalidStatus) as error:
             await subscribe("")
         assert error.value.response.status_code == 403
+        tracing = True
+        monkeypatch.setattr(ui_server.app, "dispatch_native_request", observed_dispatch)
+        monkeypatch.setattr(InstanceStreamFence, "check", observed_check)
         frame = await subscribe(cookie)
         assert '"via":"direct"' in frame
 

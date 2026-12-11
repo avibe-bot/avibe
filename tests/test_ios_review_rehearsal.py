@@ -726,7 +726,7 @@ def test_system_python_sources_fit_python_39():
         r'git show "\$GITHUB_SHA:ios/scripts/([a-z_]+\.py)"', workflow_text
     )}
     assert set(sources) == {"review_rehearsal.py", "review_voice_probe.py", "check_rehearsal_instance_copy.py",
-                            "select_simulator.py"}
+                            "select_simulator.py", "helper_crash_report.py"}
     # The same interpreter executes the inline dispatch and simulator checks.
     inline = re.findall(r"/usr/bin/python3 -I - (?:\"\$@\" )?<<'PY'\n(.*?)^          PY$", workflow_text, flags=re.M | re.S)
     inline += re.findall(r"/usr/bin/python3 -I -c '([^']+)'", workflow_text)
@@ -1137,7 +1137,8 @@ def test_workflow_secret_environment_and_bounded_media():
         "PREFLIGHT": "${{ steps.password-preflight.outcome }}",
         "VOICE_STATUS": "${{ steps.voice-transcribe.outcome }}",
     }
-    cleanup, upload, disposition = steps[sign_in + 1:]
+    diagnostics, cleanup, upload, disposition = steps[sign_in + 1:]
+    assert "env" not in diagnostics and "uses" not in diagnostics
     assert cleanup["id"] == "final-cleanup" and cleanup["if"] == "${{ always() }}"
     assert upload["id"] == "upload-failure-screens"
     assert upload["if"] == ("${{ !cancelled() && inputs.credential_run && steps.final-cleanup.outcome == 'success'"
@@ -1213,6 +1214,7 @@ def test_verify_checkout_stages_workflow_revision_tools(tmp_path, wrong_revision
         directory.mkdir()
     staged_names = {
         "review_rehearsal.py": "report.py",
+        "helper_crash_report.py": "helper_crash_report.py",
         "review_voice_probe.py": "voice.py",
         "check_rehearsal_instance_copy.py": "check-copy.py",
         "select_simulator.py": "select-simulator.py",
@@ -1332,6 +1334,12 @@ exit "$XCODE_STATUS"
 """,
         "scan": """#!/bin/bash
 set -eu
+if [[ "$1" == -I && "$3" == simulator-booted ]]; then
+  [[ -z "${TEST_RUNNER_REHEARSAL_PASSWORD+x}" && "$4" == synthetic-simulator ]] || exit 2
+  printf 'list\n' >> "$SIM_CALLS"
+  printf 'true\n'
+  exit 0
+fi
 if [[ "$1" == -I && "$3" == stage-failure-screens ]]; then
   exec "$TEST_PYTHON" "$@"
 fi
@@ -1596,7 +1604,8 @@ def test_credential_step_only_publishes_verified_bytes_after_cleanup(credential_
     run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
     assert run.stderr == b""
     _assert_screens_handoff(env, None if reason else "none unknown")
-    assert Path(env["SIM_CALLS"]).read_text().splitlines() == ["terminate", "uninstall", "shutdown", "erase"]
+    calls = Path(env["SIM_CALLS"]).read_text().splitlines()
+    assert calls[-4:] == ["terminate", "uninstall", "shutdown", "erase"]
     assert run.returncode == int(bool(reason or cleanup != "ok" or env["XCODE_STATUS"] != "0"))
     if reason:
         scan = "true" if reason == "password_found" else "false" if reason == "report_unverified" else "unknown"
@@ -1611,7 +1620,8 @@ def test_credential_step_only_publishes_verified_bytes_after_cleanup(credential_
     if env["REMOVE_FAIL"] == "1":
         assert (private / "Rehearsal.xcresult/private").read_text() == MARKER + "\n"
     else:
-        assert {p.name for p in private.iterdir()} == {"report.py"}
+        expected_files = {"report.py", "xctest-state"} if calls[0] == "list" else {"report.py"}
+        assert {p.name for p in private.iterdir()} == expected_files
 
 
 def test_credential_step_publishes_nonzero_main_ax_count_verbatim(credential_step):
@@ -2031,6 +2041,9 @@ def test_credential_wait_does_not_guess_signal_or_echo_shell_notice(credential_s
                 f"app_launch_returned=unknown xcresult_readable=unknown xcode_wait={expected_wait}\n").encode()
     assert expected in report
     assert MARKER.encode() not in run.stdout
+    assert Path(env["SIM_CALLS"]).read_text().splitlines()[:2] == ["list", "terminate"]
+    status = "143" if xcode_status == "signal" else xcode_status
+    assert (Path(env["PRIVATE_DIR"]) / "xctest-state").read_text() == f"true {status}\n"
 
 
 @pytest.mark.parametrize(("status", "wait"), [("passed", "exited"), ("failed", "exited"), ("voice_gate", "unknown")])
@@ -2094,7 +2107,8 @@ def test_credential_step_cleans_up_when_interrupted(credential_step, signum, pha
                 pass
             raise
     assert (shell.returncode, stdout, stderr) == (1, "", "")
-    assert {p.name for p in Path(env["PRIVATE_DIR"]).iterdir()} == {"report.py"}
+    expected_files = {"report.py", "xctest-state"} if phase != "xcodebuild" else {"report.py"}
+    assert {p.name for p in Path(env["PRIVATE_DIR"]).iterdir()} == expected_files
 
 
 def test_final_cleanup_sweeps_interrupted_run_even_when_simulator_erase_fails(credential_step):
@@ -2134,7 +2148,10 @@ def test_dispatch_gate_executes_before_checkout_and_never_echoes_rejected_input(
     if valid and device is not None:
         assert run.returncode == 0 and run.stderr == ""
         assert output.read_text() == f"source_sha={sha}\n"
-        assert workflow_env.read_text() == f"REHEARSAL_DEVICE={device}\nPRIVATE_DIR={tmp_path}/review-rehearsal\n"
+        device_env, evidence_env, private_env = workflow_env.read_text().splitlines()
+        assert device_env == f"REHEARSAL_DEVICE={device}"
+        assert re.fullmatch(r"REHEARSAL_EVIDENCE_START=[0-9]{10}", evidence_env)
+        assert private_env == f"PRIVATE_DIR={tmp_path}/review-rehearsal"
     else:
         error = "Invalid rehearsal device\n" if valid else "Invalid dispatch SHA\n"
         assert run.returncode != 0 and run.stderr == error

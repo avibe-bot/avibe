@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from core.runtime_work import RuntimeWorkItem
+from core.runtime_work import OUTAGE_RECHECK_SECONDS, RuntimeWorkItem, RuntimeWorkLane
 
 if TYPE_CHECKING:
     from core.session_turns import RuntimeDeliveryObservation, SessionTurnManager
@@ -16,6 +17,11 @@ if TYPE_CHECKING:
 class SessionDeliveryRecoveryHandler:
     def __init__(self, manager: "SessionTurnManager") -> None:
         self.manager = manager
+        self._outage_rechecks: dict[str, float] = {}
+
+    def _now(self) -> float:
+        supervisor = getattr(self.manager.controller, "runtime_work_supervisor", None)
+        return supervisor._monotonic() if supervisor is not None else time.monotonic()
 
     def scan(
         self,
@@ -24,10 +30,13 @@ class SessionDeliveryRecoveryHandler:
         occupied: frozenset[str],
         cursor: str | None = None,
     ) -> tuple[list[RuntimeWorkItem], bool]:
+        now = self._now()
+        deferred = frozenset(delivery for delivery, deadline in self._outage_rechecks.items() if deadline > now)
         observations, has_more = self.manager.scan_runtime_delivery_recovery(
             limit=limit,
             occupied=occupied,
             cursor=cursor,
+            deferred_outage_ids=deferred,
         )
         items = [
             # A head held for its owner's explicit retry only moves the cursor:
@@ -36,7 +45,9 @@ class SessionDeliveryRecoveryHandler:
             RuntimeWorkItem(
                 observation.session_id,
                 observation,
-                cursor_only=observation.awaits_explicit_retry,
+                cursor_only=observation.awaits_explicit_retry or (
+                    observation.outage_route is not None and observation.delivery_id in deferred
+                ),
             )
             for observation in observations
         ]
@@ -49,9 +60,22 @@ class SessionDeliveryRecoveryHandler:
         return items, has_more
 
     async def process(self, item: RuntimeWorkItem) -> bool:
-        return await self.manager.recover_runtime_delivery_observation(
-            item.observation
-        )
+        observation = item.observation
+        if observation.outage_route is not None and observation.delivery_id is not None:
+            if await self.manager.recover_outage_head(observation):
+                return True
+            now = self._now()
+            self._outage_rechecks = {
+                delivery: deadline for delivery, deadline in self._outage_rechecks.items() if deadline > now
+            } | {observation.delivery_id: now + OUTAGE_RECHECK_SECONDS}
+            supervisor = getattr(self.manager.controller, "runtime_work_supervisor", None)
+            if supervisor is not None:
+                supervisor.notify_lane_after(RuntimeWorkLane.SESSION_DELIVERIES, OUTAGE_RECHECK_SECONDS)
+                # Rewind once after recording the hold so this partition can
+                # admit its runnable successor on the same clock tick.
+                supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+            return True
+        return await self.manager.recover_runtime_delivery_observation(observation)
 
 
 class FallbackRequestRecoveryHandler:

@@ -153,6 +153,63 @@ describe('rendered Markdown Find matching parity', () => {
     ]);
     expect(buildLocalFindMatches([harnessMsg], 'scheduled check', false)).toEqual([]);
   });
+
+  it('keeps zero-false-negative prefilter parity on HTML entities, inline markup, image prefix, and contextual Greek sigma', () => {
+    const msgs = [
+      makeMsg('m_entity', 'Check A &amp; B carefully'),
+      makeMsg('m_split', 'Run **de**ploy_script now'),
+      makeMsg('m_img', 'Look: ![diagram](https://cdn.example/pic.png)'),
+      makeMsg('m_sigma', 'Greek Σ**Α** word'),
+      makeMsg('m_codespan_nl', 'Inline code `hello\nworld` and `foo\r\nbar` here'),
+      makeMsg('m_miss', 'Completely unrelated prose without target terms'),
+    ];
+    expect(buildLocalFindMatches(msgs, 'A & B', true)).toEqual([{ message_id: 'm_entity', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, 'deploy', true)).toEqual([{ message_id: 'm_split', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, '🖼 diagram', true)).toEqual([{ message_id: 'm_img', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, 'σα', true)).toEqual([{ message_id: 'm_sigma', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, 'hello world', true)).toEqual([{ message_id: 'm_codespan_nl', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, 'foo bar', true)).toEqual([{ message_id: 'm_codespan_nl', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, 'nonexistent-needle', true)).toEqual([]);
+  });
+
+  it('bails out of prefilter for non-proxy image synthesis, reference-style images, and GFM footnotes', () => {
+    // Use fresh message objects per query so renderedBlocksCache does not bypass canRawTextMatchQuery.
+    // 1. Non-proxy image synthesizes `🖼 ` (space not present before alt in raw Markdown).
+    expect(
+      buildLocalFindMatches([makeMsg('m_img_space', '![diagram](https://cdn.example/pic.png)')], ' diagram', true),
+    ).toEqual([{ message_id: 'm_img_space', count: 1 }]);
+
+    // 2. Angle-bracket URL with space is percent-encoded (`%20`) in rendered fallback label.
+    expect(
+      buildLocalFindMatches([makeMsg('m_img_pct', '![](<https://cdn.example/hello world.png>)')], '%20', true),
+    ).toEqual([{ message_id: 'm_img_pct', count: 1 }]);
+
+    // 3. Reference-style image renders URL label inline before trailing prose.
+    expect(
+      buildLocalFindMatches(
+        [
+          makeMsg(
+            'm_img_ref',
+            'See ![][pic] for details.\n\n[pic]: https://cdn.example/architecture.png',
+          ),
+        ],
+        'architecture.png for',
+        true,
+      ),
+    ).toEqual([{ message_id: 'm_img_ref', count: 1 }]);
+
+    // 4. GFM footnotes synthesize `Footnotes`, `1`, and `↩` that do not appear in raw Markdown.
+    const footnoteText = 'Alpha[^note]\n\n[^note]: Footnote body';
+    expect(buildLocalFindMatches([makeMsg('m_fn_heading', footnoteText)], 'Footnotes', true)).toEqual([
+      { message_id: 'm_fn_heading', count: 1 },
+    ]);
+    expect(buildLocalFindMatches([makeMsg('m_fn_num', footnoteText)], '1', true)).toEqual([
+      { message_id: 'm_fn_num', count: 1 },
+    ]);
+    expect(buildLocalFindMatches([makeMsg('m_fn_backref', footnoteText)], '↩', true)).toEqual([
+      { message_id: 'm_fn_backref', count: 1 },
+    ]);
+  });
 });
 
 describe('mergeFindMatches & navigation indexing', () => {
