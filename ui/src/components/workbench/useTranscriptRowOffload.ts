@@ -89,6 +89,10 @@ function hasActiveMediaElement(el: HTMLElement): boolean {
   return false;
 }
 
+function hasCodeWrapOverride(el: HTMLElement): boolean {
+  return el.querySelector('[data-wrap-override]') !== null;
+}
+
 function isPlaceholderRendered(el: HTMLElement): boolean {
   return Boolean(el.firstElementChild?.hasAttribute('data-offloaded-body'));
 }
@@ -349,6 +353,11 @@ export function useTranscriptRowOffload({
 
         if (!canAddNewOffloads) {
           deferredAny = true;
+          continue;
+        }
+
+        if (hasCodeWrapOverride(el)) {
+          measuredRef.current.byId.delete(id);
           continue;
         }
 

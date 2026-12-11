@@ -573,6 +573,30 @@ describe('Long-chat 300-row DOM offloading & safety invariants', () => {
     expect(row13.querySelector('[data-offloaded-body]')).toBeNull();
     playingAudio.remove();
 
+    // Toggling a code block's Wrap Lines control keeps that row mounted when scrolled
+    // off-screen so the user's wrap override is never discarded; toggling back to default
+    // re-enables offloading cleanly.
+    const row15 = scroller.querySelector<HTMLElement>('[data-message-id="m15"]')!;
+    const wrapBtn15 = row15.querySelector<HTMLButtonElement>('button.vr-code-wrap')!;
+    expect(wrapBtn15).not.toBeNull();
+    expect(wrapBtn15.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(wrapBtn15);
+    expect(wrapBtn15.getAttribute('aria-pressed')).toBe('true');
+    expect(row15.querySelector('[data-wrap-override]')).not.toBeNull();
+    act(() => {
+      observerAfterPrint.trigger([{ target: row15, isIntersecting: false, height: 150 }]);
+    });
+    expect(row15.querySelector('[data-offloaded-body]')).toBeNull();
+    expect(row15.querySelector<HTMLButtonElement>('button.vr-code-wrap')?.getAttribute('aria-pressed')).toBe('true');
+
+    // Toggling Wrap Lines back to default clears data-wrap-override so row 15 can offload again.
+    fireEvent.click(row15.querySelector<HTMLButtonElement>('button.vr-code-wrap')!);
+    expect(row15.querySelector('[data-wrap-override]')).toBeNull();
+    act(() => {
+      observerAfterPrint.trigger([{ target: row15, isIntersecting: false, height: 120 }]);
+    });
+    expect(row15.querySelector<HTMLElement>('[data-offloaded-body]')?.style.height).toBe('120px');
+
     // Active non-collapsed text selection inside the transcript pauses new offloads.
     const row12 = scroller.querySelector<HTMLElement>('[data-message-id="m12"]')!;
     vi.spyOn(window, 'getSelection').mockReturnValue({

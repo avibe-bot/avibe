@@ -445,6 +445,7 @@ const CodeBlock = React.memo<{
   const [copied, setCopied] = React.useState(false);
   const [wrapOverride, setWrapOverride] = React.useState<boolean | null>(null);
   const wrapped = wrapOverride ?? defaultWrapped;
+  const wrapModified = wrapOverride !== null && wrapOverride !== defaultWrapped;
 
   React.useEffect(() => () => {
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
@@ -474,6 +475,7 @@ const CodeBlock = React.memo<{
       className="vr-code-block"
       data-md-start={mdStart}
       data-md-end={mdEnd}
+      data-wrap-override={wrapModified ? '' : undefined}
     >
       <pre
         ref={preRef}
