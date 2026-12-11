@@ -1,15 +1,15 @@
-import { useEffect } from 'react';
-import { CloudOff, Loader2, Mic, MicOff, Paperclip, RotateCcw, Send, Undo2, X } from 'lucide-react';
+import { Suspense, useEffect } from 'react';
+import { CloudOff, Loader2, Mic, MicOff, Undo2 } from 'lucide-react';
 import clsx from 'clsx';
 import { Trans, useTranslation } from 'react-i18next';
 
 import { isDesktopShell } from '@/lib/desktopShell';
 import { isApplePlatform } from '@/lib/platform';
+import { preloadableLazy } from '@/lib/preloadableLazy';
 import type { VoiceLevelSource } from '@/lib/voiceLevel';
 import type { VoiceCaptureState } from '@/lib/voiceRecording';
-import { Button } from '../ui/button';
+import { ErrorBoundary } from '../ui/error-boundary';
 import {
-  LOCKED_WARN_SECONDS,
   UNDO_CANCEL_WINDOW_MS,
   type HoldOutcome,
   type HoldOver,
@@ -17,11 +17,17 @@ import {
   type VoiceArcGeo,
   type useHoldToTalk,
 } from './useHoldToTalk';
-import { fallbackVoiceArc, viewportArcRoot } from './voiceArc';
-import { PendingVoiceTakes } from './PendingVoiceTakes';
-import { VoiceArcOverlay } from './VoiceArcOverlay';
-import { VoiceCard, VoiceHalo, VoiceClose, type VoiceTarget } from './VoiceCard';
-import { VoiceMeter } from './VoiceMeter';
+import { VoiceClose, VoiceHalo, type VoiceTarget } from './VoicePrimitives';
+
+const LazyComposerHoldActiveCard = preloadableLazy(() =>
+  import('./ComposerHoldActiveCard').then((m) => m.ComposerHoldActiveCard),
+);
+const LazyComposerHoldActiveSurface = preloadableLazy(() =>
+  import('./ComposerHoldActiveSurface').then((m) => m.ComposerHoldActiveSurface),
+);
+const LazyPendingVoiceTakes = preloadableLazy(() =>
+  import('./PendingVoiceTakes').then((m) => m.PendingVoiceTakes),
+);
 
 // Holding an empty composer to talk (ui/design: composer/hold-desktop/*, composer/hold-mobile/*):
 // the take's card above the 3-target arc (Lock up-left, Cancel straight up, Edit up-right), the
@@ -60,7 +66,6 @@ export type ComposerHoldView = Pick<
 export type HoldPointer = 'mouse' | 'touch';
 
 const live = (phase: ComposerHoldView['phase']) => phase === 'listening' || phase === 'recording' || phase === 'armed';
-const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 
 // How long a note that needs nothing stays up.
 const NOTE_MS = 3_000;
@@ -90,9 +95,14 @@ export function ComposerHoldCard({
     onSend?: (text: string) => Promise<boolean>;
   };
 }) {
-  const { t, i18n } = useTranslation();
   const { phase, outcome, dismiss, canUndoCancel = false } = hold;
   const quiet = outcome === 'cancelled' || outcome === 'kept' || outcome === 'too-short' || outcome === 'asking';
+  useEffect(() => {
+    if (phase === 'pressing') {
+      void LazyComposerHoldActiveCard.preload().catch(() => undefined);
+      void LazyComposerHoldActiveSurface.preload().catch(() => undefined);
+    }
+  }, [phase]);
   useEffect(() => {
     if (!quiet) return;
     const timer = setTimeout(dismiss, outcome === 'cancelled' && canUndoCancel ? UNDO_CANCEL_WINDOW_MS : NOTE_MS);
@@ -104,69 +114,35 @@ export function ComposerHoldCard({
     if (!pending?.target) return null;
     return (
       <div className="absolute inset-x-0 bottom-full z-40 mb-3 flex flex-col items-center">
-        <PendingVoiceTakes target={pending.target} onInsert={pending.onInsert} onSend={pending.onSend} />
+        <ErrorBoundary variant="inline" onError={LazyPendingVoiceTakes.reset} fallback={() => null}>
+          <Suspense fallback={null}>
+            <LazyPendingVoiceTakes target={pending.target} onInsert={pending.onInsert} onSend={pending.onSend} />
+          </Suspense>
+        </ErrorBoundary>
       </div>
     );
   }
-  const heard = Boolean(`${hold.text}${hold.stash}`.trim());
-  const over: HoldOver = hold.over ?? (phase === 'armed' ? (pointer === 'mouse' ? 'away' : 'cancel') : 'home');
-  const label = to.title ?? t('voice.to', { name: to.name });
 
   if (card) {
-    const geo = hold.geo ?? fallbackVoiceArc('composer', viewportArcRoot());
-    const cardNode = (
-      <VoiceCard
-        to={to}
-        phase={phase as Exclude<ComposerHoldView['phase'], 'idle' | 'pressing' | 'editing'>}
-        text={hold.text}
-        stash={hold.stash}
-        seconds={hold.seconds}
-        reason={hold.interruptReason ?? 'dropped'}
-        level={hold.level}
-        liveUnavailable={hold.liveUnavailable}
-        captureState={hold.captureState}
-        onCancel={hold.cancelSettling}
-        actions={
-          phase === 'interrupted' && hold.canRetry ? (
-            <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={hold.retry}>
-              <RotateCcw className="size-3.5" />
-              {t('voice.retry')}
-            </Button>
-          ) : undefined
-        }
-      />
-    );
-    const attachmentBadge = attachments.length > 0 ? (
-      <VoiceHalo>
-        <span className="flex max-w-full items-center gap-1.5 rounded-full border border-edge bg-popover px-3 py-1 text-xs text-muted shadow-elevation-2">
-          <Paperclip className="size-3.5 shrink-0" />
-          <span className="min-w-0 truncate">
-            <Trans
-              i18nKey="voice.composer.withAttachments"
-              values={{ names: new Intl.ListFormat(i18n.language, { style: 'short', type: 'conjunction' }).format(attachments) }}
-              components={{ names: <span className="font-medium text-foreground" /> }}
-            />
-          </span>
-        </span>
-      </VoiceHalo>
-    ) : undefined;
-
     return (
-      <VoiceArcOverlay
-        geo={geo}
-        phase={phase as Exclude<ComposerHoldView['phase'], 'idle' | 'pressing' | 'editing'>}
-        over={over}
-        pointer={pointer}
-        seconds={hold.seconds}
-        heard={heard}
-        interruptReason={hold.interruptReason}
-        card={cardNode}
-        extraAboveArc={attachmentBadge}
-        onSend={hold.sendLocked ?? hold.sendInterrupted}
-        onCancel={hold.cancelLocked ?? hold.discard}
-        onEdit={hold.editLocked ?? onEditFirst}
-        dialogLabel={label}
-      />
+      <ErrorBoundary
+        variant="inline"
+        onError={() => {
+          LazyComposerHoldActiveCard.reset();
+          hold.discard();
+        }}
+        fallback={() => null}
+      >
+        <Suspense fallback={null}>
+          <ComposerHoldActiveCardSlot
+            hold={hold}
+            pointer={pointer}
+            to={to}
+            attachments={attachments}
+            onEditFirst={onEditFirst}
+          />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -183,6 +159,16 @@ export function ComposerHoldCard({
       )}
     </div>
   );
+}
+
+function ComposerHoldActiveCardSlot(props: {
+  hold: ComposerHoldView;
+  pointer: HoldPointer;
+  to: VoiceTarget;
+  attachments: string[];
+  onEditFirst: () => void;
+}) {
+  return <LazyComposerHoldActiveCard {...props} />;
 }
 
 /** Kept for callers that render a standalone mouse hint outside the arc. */
@@ -296,6 +282,7 @@ export function ComposerHoldSurface({
   level,
   canSend = true,
   onSendLocked,
+  onOverlayError,
 }: {
   phase: ComposerHoldView['phase'];
   pointer: HoldPointer;
@@ -307,6 +294,7 @@ export function ComposerHoldSurface({
   level?: VoiceLevelSource | null;
   canSend?: boolean;
   onSendLocked?: () => void;
+  onOverlayError?: () => void;
 }) {
   const { t } = useTranslation();
   if (phase === 'idle' || phase === 'editing') return null;
@@ -334,87 +322,26 @@ export function ComposerHoldSurface({
       </div>
     );
   }
-  if (phase === 'locked' || phase === 'interrupted') {
-    const cut = phase === 'interrupted';
-    const nearCap = phase === 'locked' && seconds >= LOCKED_WARN_SECONDS;
-    return (
-      <div
-        className={clsx(
-          'pointer-events-auto absolute -inset-px z-10 flex items-center gap-2.5 rounded-2xl border-2 bg-surface-2 pl-3.5 pr-1.5 transition-colors',
-          cut
-            ? 'border-gold text-gold-ink'
-            : nearCap
-              ? 'border-gold text-gold-ink shadow-glow-md-gold'
-              : 'voice-box-breathe border-mint text-mint-ink shadow-glow-md-mint',
-        )}
-      >
-        <span
-          className={clsx(
-            'size-2.5 shrink-0 rounded-full',
-            cut
-              ? 'bg-gold'
-              : nearCap
-                ? 'voice-rec-dot bg-gold shadow-glow-dot-gold'
-                : 'voice-rec-dot bg-mint shadow-glow-xs-mint',
-          )}
-          aria-hidden="true"
-        />
-        <div className="mx-auto min-w-0 max-w-[520px] flex-1">
-          <VoiceMeter level={level} mode={cut ? 'still' : 'live'} fill className="h-5" />
-        </div>
-        <button
-          type="button"
-          aria-label={t('voice.send')}
-          disabled={cut && !canSend}
-          onClick={onSendLocked}
-          className="voice-target-snap pointer-events-auto grid size-11 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground shadow-glow-md-mint transition active:scale-92 disabled:opacity-40 disabled:shadow-none"
-        >
-          <Send className="size-5" />
-        </button>
-      </div>
-    );
-  }
-
-  // Holding: the box itself becomes a live recorder bar (pulsing mic, level, clock).
-  const awayMouse = over === 'away';
-  const offHome = !awayMouse && (over !== 'home' || phase === 'armed');
   return (
-    <div
-      className={clsx(
-        'pointer-events-none absolute -inset-px z-10 flex items-center gap-3 rounded-2xl border-2 px-3.5 text-sm font-semibold transition-colors',
-        awayMouse
-          ? 'border-destructive/70 bg-[color-mix(in_srgb,var(--destructive)_10%,var(--surface-2))] text-destructive-ink shadow-[0_0_0_5px_color-mix(in_srgb,var(--destructive)_16%,transparent)]'
-          : offHome
-            ? 'border-border-strong bg-surface-2 text-muted'
-            : 'border-mint bg-[color-mix(in_srgb,var(--mint)_12%,var(--surface-2))] text-mint-ink shadow-[0_0_0_5px_color-mix(in_srgb,var(--mint)_18%,transparent),var(--shadow-glow-md-mint)]',
-      )}
-      aria-hidden="true"
+    <ErrorBoundary
+      variant="inline"
+      onError={() => {
+        LazyComposerHoldActiveSurface.reset();
+        onOverlayError?.();
+      }}
+      fallback={() => null}
     >
-      <span
-        className={clsx(
-          'relative grid size-[34px] shrink-0 place-items-center rounded-full',
-          awayMouse
-            ? 'bg-destructive text-destructive-foreground'
-            : offHome
-              ? 'bg-field-hover text-muted'
-              : 'bg-mint text-primary-foreground',
-        )}
-      >
-        {!offHome && (
-          <span
-            className={clsx(
-              'voice-ring-ping pointer-events-none absolute inset-0 rounded-full border-2',
-              awayMouse ? 'border-destructive' : 'border-mint',
-            )}
-          />
-        )}
-        {awayMouse ? <X className="size-4" /> : <Mic className="size-4" />}
-      </span>
-      <div className="mx-auto min-w-0 max-w-[520px] flex-1">
-        <VoiceMeter level={level} mode={awayMouse ? 'armed' : offHome ? 'still' : 'live'} fill className="h-5" />
-      </div>
-      <span className="shrink-0 font-mono text-[13px] font-semibold">{clock(seconds)}</span>
-    </div>
+      <Suspense fallback={null}>
+        <LazyComposerHoldActiveSurface
+          phase={phase}
+          over={over}
+          seconds={seconds}
+          level={level}
+          canSend={canSend}
+          onSendLocked={onSendLocked}
+        />
+      </Suspense>
+    </ErrorBoundary>
   );
 }
 

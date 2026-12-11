@@ -773,3 +773,340 @@ def test_stage3_line_is_integers_only_and_the_open_wait_constants_are_pinned():
     # Open budget 180 s (was 90 s), workbench observed continuously for 3 s; public values as literals.
     assert len(re.findall(r"TimeInterval\s*=\s*180\b", text)) == 1
     assert len(re.findall(r"TimeInterval\s*=\s*3\b", text)) == 1
+
+
+VERDICT_SCRIPT = ROOT / "ios/scripts/real_instance_gate_verdict.py"
+VERDICT_STEP_NAME = "Print closed-alphabet gate verdict"
+CLOSED_VERDICT_LINE = re.compile(
+    r"^\[gate\] (?:"
+    r"verdict=all_stages_passed legs=all"
+    r"|verdict=stages_01_03_passed legs=through_open_instance"
+    r"|verdict=failed stage=(01|02|03|04_05|unknown) legs=(all|through_open_instance|unknown)"
+    r"|note=device-channel legs not exercised"
+    r")$"
+)
+
+
+def _load_verdict_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("real_instance_gate_verdict", VERDICT_SCRIPT)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_verify_input_python(tmp_path: Path, legs: str, *, include_gate_legs_in_swift: bool = True):
+    run_script = _step_run("Verify master dispatch")
+    match = re.search(r"<<'PY'\n(.*?)\nPY\n", run_script + "\n", re.S)
+    assert match, "Expected Python validation block in Verify step"
+    swift_file = tmp_path / "ios/AvibeRealGateUITests/RealInstanceGateUITests.swift"
+    swift_file.parent.mkdir(parents=True, exist_ok=True)
+    swift_file.write_text(
+        'let x = env["GATE_LEGS"]\n' if include_gate_legs_in_swift else "// old pre-legs test\n",
+        encoding="utf-8",
+    )
+    github_env = tmp_path / "github_env.txt"
+    github_env.write_text("", encoding="utf-8")
+    env = {
+        "SOURCE_SHA": "a" * 40,
+        "INSTANCE_URL": "https://example.avibe.bot",
+        "TIMEOUT_MINUTES": "20",
+        "RUN_LABEL": "",
+        "LEGS": legs,
+        "GITHUB_ENV": str(github_env),
+    }
+    proc = subprocess.run(
+        [sys.executable, "-"],
+        input=match.group(1),
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return proc, github_env.read_text(encoding="utf-8")
+
+
+def test_legs_input_wiring_and_verify_validation(tmp_path):
+    _, wf = _load_workflow()
+    triggers = wf.get("on", wf.get(True))
+    legs_input = triggers["workflow_dispatch"]["inputs"]["legs"]
+    assert legs_input["required"] is False
+    assert legs_input["default"] == "all"
+    assert legs_input["type"] == "choice"
+    assert legs_input["options"] == ["all", "through_open_instance"]
+
+    steps = wf["jobs"]["gate"]["steps"]
+    verify_step = next(s for s in steps if "Verify master dispatch" in s.get("name", ""))
+    assert verify_step["env"]["LEGS"] == "${{ inputs.legs }}"
+
+    run_step = next(s for s in steps if s.get("name") == "Run RealInstanceGateUITests")
+    assert run_step["env"]["TEST_RUNNER_GATE_LEGS"] == "${{ env.GATE_LEGS }}"
+
+    ok_all, env_all = _run_verify_input_python(tmp_path / "all", "all", include_gate_legs_in_swift=False)
+    assert ok_all.returncode == 0, ok_all.stderr
+    assert "GATE_LEGS=all\n" in env_all
+
+    ok_empty, env_empty = _run_verify_input_python(tmp_path / "empty", "", include_gate_legs_in_swift=False)
+    assert ok_empty.returncode == 0, ok_empty.stderr
+    assert "GATE_LEGS=all\n" in env_empty
+
+    ok_partial, env_partial = _run_verify_input_python(tmp_path / "partial", "through_open_instance")
+    assert ok_partial.returncode == 0, ok_partial.stderr
+    assert "GATE_LEGS=through_open_instance\n" in env_partial
+
+    old_sha, _ = _run_verify_input_python(
+        tmp_path / "old-sha",
+        "through_open_instance",
+        include_gate_legs_in_swift=False,
+    )
+    assert old_sha.returncode != 0
+    assert "GATE_LEGS" in old_sha.stderr
+
+    bad, _ = _run_verify_input_python(tmp_path / "bad", "stage_99")
+    assert bad.returncode != 0
+    assert "legs must be" in bad.stderr
+
+
+def test_verdict_formatting_covers_all_pass_partial_pass_and_stage_failures():
+    verdict = _load_verdict_module()
+
+    # Full pass (default `all`)
+    full_log = (
+        "01-health-seed\n02-sign-in\n03-open-instance\n04-05-foreground-gate-loop\n"
+        "[real-gate] legs=all all_stages_passed=true\n"
+    )
+    lines, rc = verdict.format_verdict("success", "all", full_log)
+    assert rc == 0
+    assert lines == ["[gate] verdict=all_stages_passed legs=all"]
+
+    # Historical source_sha with default `all` (no new pass marker, non-empty log, no partial marker)
+    legacy_log = "01-health-seed\n02-sign-in\n03-open-instance\n04-05-foreground-gate-loop\n** TEST EXECUTE SUCCEEDED **\n"
+    lines, rc = verdict.format_verdict("success", "all", legacy_log)
+    assert rc == 0
+    assert lines == ["[gate] verdict=all_stages_passed legs=all"]
+
+    # Partial pass (`through_open_instance`)
+    partial_log = (
+        "01-health-seed\n02-sign-in\n03-open-instance\n"
+        "[real-gate] legs=through_open_instance stages_01_03_passed=true\n"
+    )
+    lines, rc = verdict.format_verdict("success", "through_open_instance", partial_log)
+    assert rc == 0
+    assert lines == [
+        "[gate] verdict=stages_01_03_passed legs=through_open_instance",
+        "[gate] note=device-channel legs not exercised",
+    ]
+
+    # Fail closed if `through_open_instance` lacks its pass marker or unexpectedly ran 04-05
+    for bad_partial_log in (
+        "01-health-seed\n02-sign-in\n03-open-instance\n",
+        partial_log + "04-05-foreground-gate-loop\n",
+        partial_log + "[real-gate] legs=all all_stages_passed=true\n",
+        "",
+    ):
+        lines, rc = verdict.format_verdict("success", "through_open_instance", bad_partial_log)
+        assert rc == 1
+        assert lines[0].startswith("[gate] verdict=failed stage=")
+        assert lines[0].endswith(" legs=through_open_instance")
+        assert lines[1] == "[gate] note=device-channel legs not exercised"
+
+    # Fail closed if `all` log contradicts full pass or is empty
+    for bad_full_log in (partial_log, ""):
+        lines, rc = verdict.format_verdict("success", "all", bad_full_log)
+        assert rc == 1
+        assert lines == ["[gate] verdict=failed stage=unknown legs=all"]
+
+    # Explicit stage failures and activity/probe fallbacks
+    failure_cases = [
+        ("Stage 1 (health-seed): timed out", "01"),
+        ("01-health-seed\nStage 2 (sign-in): Avibe did not reach runningForeground", "02"),
+        ("01-health-seed\n02-sign-in\nStage 3 (open-instance): consent page not passed", "03"),
+        ("03-open-instance\nStage 4 (alarm-leg): did not dismiss", "04_05"),
+        ("03-open-instance\nStage 5 (health-connect): Health alert", "04_05"),
+        ("03-open-instance\nStage 4/5 (foreground-gate): timed out after 20m", "04_05"),
+        ("01-health-seed\n02-sign-in\n03-open-instance\n[real-gate] linkedBeforeReactivation=false\n", "04_05"),
+        ("01-health-seed\n02-sign-in\nUnexpected crash", "02"),
+        ("Stage 0 (config): GATE_LEGS invalid", "unknown"),
+        ("", "unknown"),
+    ]
+    for log_text, expected_stage in failure_cases:
+        for legs_val in ("all", "through_open_instance"):
+            lines, rc = verdict.format_verdict("failure", legs_val, log_text)
+            assert rc == 0
+            assert lines[0] == f"[gate] verdict=failed stage={expected_stage} legs={legs_val}", (log_text, lines)
+            if legs_val == "through_open_instance":
+                assert lines == [lines[0], "[gate] note=device-channel legs not exercised"]
+            else:
+                assert len(lines) == 1
+            assert all(CLOSED_VERDICT_LINE.match(line) for line in lines), lines
+
+
+def test_verdict_script_never_leaks_poison_inputs_and_writes_step_summary(tmp_path):
+    poison_log = tmp_path / "gate-run.log"
+    poison_log.write_text(
+        "01-health-seed\n"
+        "https://health-demo-app.avibe.bot/chat/ses_123\n"
+        "owner@example.com /Users/runner/secret\n"
+        "Stage 3 (open-instance): could not open 'health-demo-app.avibe.bot'\n",
+        encoding="utf-8",
+    )
+    summary_file = tmp_path / "step-summary.md"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(VERDICT_SCRIPT),
+            "--outcome",
+            "failure",
+            "--legs",
+            "through_open_instance",
+            "--log",
+            str(poison_log),
+            "--summary-file",
+            str(summary_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out_lines = proc.stdout.splitlines()
+    assert out_lines == [
+        "[gate] verdict=failed stage=03 legs=through_open_instance",
+        "[gate] note=device-channel legs not exercised",
+    ]
+    assert all(CLOSED_VERDICT_LINE.match(line) for line in out_lines)
+    assert summary_file.read_text(encoding="utf-8").splitlines() == out_lines
+
+    # Arbitrary untrusted `--legs` / `--outcome` values collapse to closed tokens only.
+    poison_env = subprocess.run(
+        [
+            sys.executable,
+            str(VERDICT_SCRIPT),
+            "--outcome",
+            "failure; owner@example.com",
+            "--legs",
+            "https://health-demo-app.avibe.bot",
+            "--log",
+            str(poison_log),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = poison_env.stdout.splitlines()
+    assert lines == ["[gate] verdict=failed stage=unknown legs=unknown"]
+    for forbidden in ("health-demo", "avibe.bot", "owner@", "example.com", "/Users", "ses_123"):
+        assert forbidden not in proc.stdout and forbidden not in poison_env.stdout
+
+
+def test_verdict_and_timing_workflow_steps_are_secret_free_and_run_workflows_own_revision(tmp_path):
+    _, wf = _load_workflow()
+    steps = wf["jobs"]["gate"]["steps"]
+    names = [step.get("name") for step in steps]
+    verdict_idx = names.index(VERDICT_STEP_NAME)
+    assert names.index("Run RealInstanceGateUITests") < verdict_idx < names.index("Upload non-sensitive gate evidence")
+
+    step = steps[verdict_idx]
+    assert "always()" in step["if"] and "!cancelled()" in step["if"]
+    serialized = yaml.safe_dump(step)
+    assert "secrets." not in serialized
+    assert not any(name in serialized for name in SECRET_NAMES)
+    assert "upload-artifact" not in serialized and "uses" not in step
+    assert 'git show "$GITHUB_SHA:ios/scripts/real_instance_gate_verdict.py"' in step["run"]
+
+    # Execute the verdict step shell with a stubbed `git` returning the repo script and missing script.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    git = bin_dir / "git"
+    git.write_text(
+        "#!/bin/bash\n"
+        'if [ "$GIT_MODE" = "missing" ]; then exit 128; fi\n'
+        'git_path="${2#*:}"; cat "$REPO_ROOT/$git_path"\n',
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    runner_temp = tmp_path / "runner-temp"
+    evidence_dir = runner_temp / "real-instance-gate-evidence"
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "gate-run.log").write_text(
+        "01-health-seed\n02-sign-in\n03-open-instance\n"
+        "[real-gate] legs=through_open_instance stages_01_03_passed=true\n",
+        encoding="utf-8",
+    )
+    shell_body = step["run"].replace("/usr/bin/python3", sys.executable)
+    base_env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "GITHUB_SHA": "a" * 40,
+        "RUNNER_TEMP": str(runner_temp),
+        "REPO_ROOT": str(ROOT),
+        "GATE_OUTCOME": "success",
+        "GATE_LEGS": "through_open_instance",
+    }
+    real_run = subprocess.run(
+        ["bash", "-c", shell_body],
+        env={**base_env, "GIT_MODE": "real"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert real_run.stdout.splitlines() == [
+        "[gate] verdict=stages_01_03_passed legs=through_open_instance",
+        "[gate] note=device-channel legs not exercised",
+    ]
+    missing_run = subprocess.run(
+        ["bash", "-c", shell_body],
+        env={**base_env, "GIT_MODE": "missing"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert missing_run.stdout.splitlines() == [
+        "[gate] verdict=failed stage=unknown legs=unknown",
+        "[gate] note=device-channel legs not exercised",
+    ]
+
+    # Timing summary also notes device-channel legs not exercised for `through_open_instance`.
+    timing_run = _step_run("Record gate timing summary").replace("/usr/bin/python3", sys.executable)
+    for legs_val, expect_note in (("through_open_instance", True), ("all", False)):
+        t_dir = tmp_path / f"timing-{legs_val}"
+        t_dir.mkdir()
+        done = subprocess.run(
+            ["bash", "-c", timing_run],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "JOB_START_EPOCH": "1700000000",
+                "BUILD_SECONDS": "12",
+                "GATE_SECONDS": "34",
+                "GATE_LEGS": legs_val,
+                "RUNNER_TEMP": str(t_dir),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"legs={legs_val}" in done.stdout
+        assert ("note=device-channel legs not exercised" in done.stdout) is expect_note
+
+
+def test_swift_gate_legs_env_keys_and_pass_markers_are_closed_alphabet():
+    """Only the externally visible byte contracts are source-pinned: the env keys, the
+    `through_open_instance` input token, the closed-alphabet pass markers, and the non-exercised
+    summary note. No private Swift identifier is matched, so identifier-only refactors cannot
+    break this test; the Mac gate dispatch is what exercises the UI test runtime control flow.
+    """
+    text = GATE_TEST.read_text(encoding="utf-8")
+    for literal in (
+        "GATE_LEGS",
+        "TEST_RUNNER_GATE_LEGS",
+        "through_open_instance",
+        "device-channel legs not exercised",
+    ):
+        assert f'"{literal}"' in text, literal
+
+    markers = _printed_lines(text, "[real-gate] legs=")
+    assert sorted(markers) == [
+        "[real-gate] legs=all all_stages_passed=true",
+        "[real-gate] legs=through_open_instance stages_01_03_passed=true",
+    ]
+    assert len(re.findall(r"\[real-gate\] legs=", text)) == 2

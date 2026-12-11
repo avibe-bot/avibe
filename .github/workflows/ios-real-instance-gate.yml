@@ -15,6 +15,12 @@ name: ios-real-instance-gate
 #   against the verified master-ancestor build.
 # - Redacts XCTest input activity lines and discards `.xcresult` / raw logs
 #   before uploading only allowlisted post-sign-in evidence attachments.
+# - `legs` defaults to `all` (stages 01-03 plus the 04-05 alarm/Health loop).
+#   Set `legs=through_open_instance` for builds without the device channel
+#   against a device-channel instance: stages 01-03 run, the 04-05 foreground
+#   loop is skipped, and the closed-alphabet verdict records
+#   `stages_01_03_passed` with `device-channel legs not exercised` (never a
+#   full gate pass). Requires a `source_sha` whose UI test reads `GATE_LEGS`.
 on:
   workflow_dispatch:
     inputs:
@@ -36,6 +42,14 @@ on:
         required: false
         default: ""
         type: string
+      legs:
+        description: "Stages to run: all (default, full alarm + Health gate) or through_open_instance (stages 01-03 only, for builds without the device channel)"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - through_open_instance
 
 permissions:
   contents: read
@@ -71,6 +85,7 @@ jobs:
           INSTANCE_URL: ${{ inputs.instance_url }}
           TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
           RUN_LABEL: ${{ inputs.run_label }}
+          LEGS: ${{ inputs.legs }}
         run: |
           set -euo pipefail
           [ "$GITHUB_REF" = "refs/heads/master" ]
@@ -80,6 +95,7 @@ jobs:
 
           /usr/bin/python3 - <<'PY'
           import os
+          from pathlib import Path
           import re
           from urllib.parse import urlparse
 
@@ -112,12 +128,23 @@ jobs:
           if label and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", label):
               raise SystemExit("run_label must match [A-Za-z0-9._-]{1,64}")
 
+          raw_legs = os.environ.get("LEGS", "all").strip() or "all"
+          if raw_legs not in ("all", "through_open_instance"):
+              raise SystemExit("legs must be 'all' or 'through_open_instance'")
+          if raw_legs == "through_open_instance":
+              gate_test = Path("ios/AvibeRealGateUITests/RealInstanceGateUITests.swift")
+              if not gate_test.is_file() or "GATE_LEGS" not in gate_test.read_text(encoding="utf-8"):
+                  raise SystemExit(
+                      "legs=through_open_instance requires a source_sha whose RealInstanceGateUITests supports GATE_LEGS"
+                  )
+
           short_sha = os.environ["SOURCE_SHA"][:12]
           artifact_name = f"ios-real-instance-gate-{short_sha}" + (f"-{label}" if label else "")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
               env_file.write(f"GATE_INSTANCE_URL={normalized}\n")
               env_file.write(f"GATE_TIMEOUT_MINUTES={timeout}\n")
+              env_file.write(f"GATE_LEGS={raw_legs}\n")
               env_file.write(f"GATE_ARTIFACT_NAME={artifact_name}\n")
           PY
 
@@ -264,6 +291,7 @@ jobs:
           TEST_RUNNER_GATE_PASSWORD: ${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}
           TEST_RUNNER_GATE_INSTANCE_URL: ${{ env.GATE_INSTANCE_URL }}
           TEST_RUNNER_GATE_TIMEOUT_MINUTES: ${{ env.GATE_TIMEOUT_MINUTES }}
+          TEST_RUNNER_GATE_LEGS: ${{ env.GATE_LEGS }}
         run: |
           set -euo pipefail
           if [ -z "${TEST_RUNNER_GATE_EMAIL:-}" ] || [ -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]; then
@@ -519,6 +547,25 @@ jobs:
             echo "[networking-crash] script unavailable"
           fi
 
+      - name: Print closed-alphabet gate verdict
+        if: ${{ always() && !cancelled() }}
+        env:
+          GATE_OUTCOME: ${{ steps.run-gate.outcome }}
+        run: |
+          set -euo pipefail
+          # Closed-alphabet verdict line only (ios/scripts/real_instance_gate_verdict.py);
+          # no instance names, ids, emails, urls, or secret values. Taken from the workflow's
+          # own revision so an older source_sha still gets it.
+          script="$RUNNER_TEMP/real_instance_gate_verdict.py"
+          if git show "$GITHUB_SHA:ios/scripts/real_instance_gate_verdict.py" > "$script" 2>/dev/null; then
+            /usr/bin/python3 "$script" --log "$RUNNER_TEMP/real-instance-gate-evidence/gate-run.log"
+          else
+            echo "[gate] verdict=failed stage=unknown legs=unknown"
+            if [ "${GATE_LEGS:-}" = "through_open_instance" ]; then
+              echo "[gate] note=device-channel legs not exercised"
+            fi
+          fi
+
       - name: Record gate timing summary
         if: ${{ always() && !cancelled() }}
         run: |
@@ -526,6 +573,10 @@ jobs:
           now_epoch="$(date +%s)"
           total_seconds=$((now_epoch - JOB_START_EPOCH))
           {
+            echo "legs=${GATE_LEGS:-unknown}"
+            if [ "${GATE_LEGS:-}" = "through_open_instance" ]; then
+              echo "note=device-channel legs not exercised"
+            fi
             echo "build_seconds=${BUILD_SECONDS:-unknown}"
             echo "gate_seconds=${GATE_SECONDS:-unknown}"
             echo "total_seconds=${total_seconds}"

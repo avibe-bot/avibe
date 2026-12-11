@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 import { Inbox } from 'lucide-react';
@@ -238,7 +238,7 @@ describe('WorkbenchMobileTabBar', () => {
     expect(onNewSession).toHaveBeenCalledTimes(1);
   });
 
-  it('turns the avatar into Send while locked, hides the tab bar while editing in place, and offers hands-free start for VoiceOver', () => {
+  it('turns the avatar into Send while locked, hides the tab bar while editing in place, and offers hands-free start for VoiceOver', async () => {
     const { rerender } = renderBar(bots({}), {}, vi.fn());
     fireEvent.click(screen.getByRole('button', { name: 'voice.recordHandsFreeTo:{"name":"Vibey"}' }));
     expect(hold.startLocked).toHaveBeenCalledTimes(1);
@@ -246,8 +246,11 @@ describe('WorkbenchMobileTabBar', () => {
     hold.phase = 'locked';
     rerender(barView(bots({}), {}, vi.fn()));
     // Both the Lock-slot Send button in the arc and the tab-bar avatar send while locked.
-    const arcSend = document.querySelector<HTMLButtonElement>('[data-voice-target="send"]')!;
-    expect(arcSend).toBeTruthy();
+    const arcSend = await waitFor(() => {
+      const button = document.querySelector<HTMLButtonElement>('[data-voice-target="send"]');
+      expect(button).toBeTruthy();
+      return button!;
+    });
     expect(arcSend.getAttribute('aria-label')).toBe('voice.send');
     fireEvent.click(arcSend);
     expect(hold.sendLocked).toHaveBeenCalledTimes(1);

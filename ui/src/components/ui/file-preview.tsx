@@ -60,14 +60,38 @@ const PdfPages = React.lazy(() => import('@/components/ui/pdf-pages'));
 // that invokes it. Only a shell that does NOT already expose its own download affordance should pass
 // it (today: the editor's preview tab); the chat modal, Files Preview window and mobile overlay carry
 // download in their own chrome, so they leave this unset to avoid a duplicate control.
-export const FilePreview: React.FC<{ source: PreviewSource; className?: string; onText?: (text: string) => void; onDownload?: () => void }> = ({
+type FilePreviewProps = {
+  source: PreviewSource;
+  className?: string;
+  onText?: (text: string) => void;
+  onDownload?: () => void;
+};
+
+function areFilePreviewPropsEqual(prev: FilePreviewProps, next: FilePreviewProps): boolean {
+  return (
+    prev.className === next.className &&
+    prev.onText === next.onText &&
+    prev.onDownload === next.onDownload &&
+    prev.source.name === next.source.name &&
+    prev.source.mime === next.source.mime &&
+    prev.source.ext === next.source.ext &&
+    prev.source.url === next.source.url &&
+    prev.source.text === next.source.text &&
+    prev.source.size === next.source.size
+  );
+}
+
+export const FilePreview: React.FC<FilePreviewProps> = React.memo(({
   source,
   className,
   onText,
   onDownload,
 }) => {
   const { t } = useTranslation();
-  const kind = previewRenderKind(source.name, source.mime, source.ext);
+  const kind = React.useMemo(
+    () => previewRenderKind(source.name, source.mime, source.ext),
+    [source.name, source.mime, source.ext],
+  );
 
   if (!kind) return <Centered className={className}>{t('preview.unsupported')}</Centered>;
   if (kind === 'image')
@@ -87,19 +111,33 @@ export const FilePreview: React.FC<{ source: PreviewSource; className?: string; 
     return <PptxView url={source.url} className={className} />;
   }
   // svg / html / markdown / json / csv / code — all derived from the file's text.
-  return <TextPreview source={source} kind={kind} onText={onText} className={className} />;
-};
+  return (
+    <TextPreview
+      name={source.name}
+      ext={source.ext}
+      url={source.url}
+      text={source.text}
+      size={source.size}
+      kind={kind}
+      onText={onText}
+      className={className}
+    />
+  );
+}, areFilePreviewPropsEqual);
+FilePreview.displayName = 'FilePreview';
 
 // Shared loading / message chrome.
-const Centered: React.FC<{ className?: string; children: React.ReactNode }> = ({ className, children }) => (
+const Centered: React.FC<{ className?: string; children: React.ReactNode }> = React.memo(({ className, children }) => (
   <div className={clsx('grid h-full min-h-0 place-items-center bg-surface p-6 text-center text-[12.5px] text-muted', className)}>{children}</div>
-);
+));
+Centered.displayName = 'Centered';
 
-const Spinner: React.FC<{ className?: string }> = ({ className }) => (
+const Spinner: React.FC<{ className?: string }> = React.memo(({ className }) => (
   <Centered className={className}>
     <Loader2 className="size-5 animate-spin" />
   </Centered>
-);
+));
+Spinner.displayName = 'Spinner';
 
 // ── Image / SVG ──────────────────────────────────────────────────────────────
 // Fit-to-container by default, with zoom/pan matching the chat lightbox's feel (image-viewer.tsx):
@@ -117,7 +155,47 @@ const BUTTON_ZOOM_STEP = 1.5; // ×/÷ per zoom-in / zoom-out button press
 // disabled / aria→title behavior. Mirrors image-viewer.tsx's OVERLAY_BTN.
 const ZOOM_BTN = 'h-8 w-8 rounded-full text-white hover:bg-white/15 hover:text-white';
 
-const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDownload?: () => void }> = ({ src, name, className, onDownload }) => {
+// Memoized image zoom toolbar so drag-panning (changing x/y at constant scale)
+// never re-renders the 5 toolbar buttons and icons on every pointer move.
+const ImageZoomToolbar: React.FC<{
+  percent: number;
+  atFit: boolean;
+  atMax: boolean;
+  hasDownload: boolean;
+  onZoomOut: () => void;
+  onZoomIn: () => void;
+  onReset: () => void;
+  onDownload: () => void;
+}> = React.memo(({ percent, atFit, atMax, hasDownload, onZoomOut, onZoomIn, onReset, onDownload }) => {
+  const { t } = useTranslation();
+  return (
+    <div className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center p-3" style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}>
+      <div className="pointer-events-auto flex items-center gap-0.5 rounded-full bg-black/55 px-1 py-1 text-white shadow-elevation-2 backdrop-blur-sm">
+        <Button variant="ghost" size="icon" className={ZOOM_BTN} onClick={onZoomOut} disabled={atFit} aria-label={t('preview.zoomOut')}>
+          <ZoomOut className="size-4" />
+        </Button>
+        <span className="min-w-[3.25rem] text-center text-[11px] font-medium tabular-nums" aria-live="polite">
+          {percent}%
+        </span>
+        <Button variant="ghost" size="icon" className={ZOOM_BTN} onClick={onZoomIn} disabled={atMax} aria-label={t('preview.zoomIn')}>
+          <ZoomIn className="size-4" />
+        </Button>
+        <span className="mx-0.5 h-4 w-px bg-white/20" aria-hidden />
+        <Button variant="ghost" size="icon" className={ZOOM_BTN} onClick={onReset} disabled={atFit} aria-label={t('preview.resetZoom')}>
+          <Maximize2 className="size-4" />
+        </Button>
+        {hasDownload && (
+          <Button variant="ghost" size="icon" className={ZOOM_BTN} onClick={onDownload} aria-label={t('preview.download')}>
+            <Download className="size-4" />
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+});
+ImageZoomToolbar.displayName = 'ImageZoomToolbar';
+
+const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDownload?: () => void }> = React.memo(({ src, name, className, onDownload }) => {
   const { t } = useTranslation();
   const [status, setStatus] = React.useState<'loading' | 'ready' | 'error'>('loading');
   const [view, setView] = React.useState<ImageView>(FIT_VIEW);
@@ -125,6 +203,8 @@ const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDo
   // max zoom. Measured on load and re-measured on resize, because the fit size tracks the container.
   const [oneToOne, setOneToOne] = React.useState(1);
 
+  const statusRef = useLatestRef(status);
+  const onDownloadRef = useLatestRef(onDownload);
   const stageRef = React.useRef<HTMLDivElement>(null);
   const imgRef = React.useRef<HTMLImageElement>(null);
   // Live touch/mouse pointers, tracked across moves so lifting one finger transitions cleanly from a
@@ -186,17 +266,17 @@ const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDo
     return () => ro.disconnect();
   }, [measure]);
 
-  const onPointerDown = (e: React.PointerEvent) => {
-    if (status !== 'ready') return;
+  const onPointerDown = React.useCallback((e: React.PointerEvent) => {
+    if (statusRef.current !== 'ready') return;
     stageRef.current?.setPointerCapture(e.pointerId);
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pointers.current.size === 2) {
       const [a, b] = [...pointers.current.values()];
       pinch.current = { dist: Math.hypot(a.x - b.x, a.y - b.y), midX: (a.x + b.x) / 2, midY: (a.y + b.y) / 2 };
     }
-  };
+  }, [statusRef]);
 
-  const onPointerMove = (e: React.PointerEvent) => {
+  const onPointerMove = React.useCallback((e: React.PointerEvent) => {
     const prev = pointers.current.get(e.pointerId);
     if (!prev) return;
     const cur = { x: e.clientX, y: e.clientY };
@@ -224,31 +304,43 @@ const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDo
       const dy = cur.y - prev.y;
       setView((v) => (v.scale > 1 ? clampPan({ scale: v.scale, x: v.x + dx, y: v.y + dy }, m.fw, m.fh, m.cw, m.ch) : v));
     }
-  };
+  }, [measure]);
 
-  const endPointer = (e: React.PointerEvent) => {
+  const endPointer = React.useCallback((e: React.PointerEvent) => {
     pointers.current.delete(e.pointerId);
     if (pointers.current.size < 2) pinch.current = null;
-  };
+  }, []);
 
-  const onDoubleClick = (e: React.MouseEvent) => {
-    if (status !== 'ready') return;
+  const onDoubleClick = React.useCallback((e: React.MouseEvent) => {
+    if (statusRef.current !== 'ready') return;
     const m = measure();
     if (!m) return;
     setView((v) => clampPan(zoomToPoint(v, toggleScale(v.scale, m.one, m.max), e.clientX - m.cx, e.clientY - m.cy, m.max), m.fw, m.fh, m.cw, m.ch));
-  };
+  }, [measure, statusRef]);
 
   // Buttons zoom about the stage centre (anchor 0,0 in centre-relative coords).
-  const zoomByButton = (dir: 1 | -1) => {
+  const zoomByButton = React.useCallback((dir: 1 | -1) => {
     const m = measure();
     if (!m) return;
     setView((v) => clampPan(zoomToPoint(v, dir > 0 ? v.scale * BUTTON_ZOOM_STEP : v.scale / BUTTON_ZOOM_STEP, 0, 0, m.max), m.fw, m.fh, m.cw, m.ch));
-  };
+  }, [measure]);
+
+  const handleZoomOut = React.useCallback(() => zoomByButton(-1), [zoomByButton]);
+  const handleZoomIn = React.useCallback(() => zoomByButton(1), [zoomByButton]);
+  const handleReset = React.useCallback(() => setView(FIT_VIEW), []);
+  const handleDownload = React.useCallback(() => { onDownloadRef.current?.(); }, [onDownloadRef]);
+  const handleLoad = React.useCallback(() => {
+    setStatus('ready');
+    const m = measure();
+    if (m) setOneToOne(m.one);
+  }, [measure]);
+  const handleError = React.useCallback(() => setStatus('error'), []);
 
   if (status === 'error') return <Centered className={clsx('!bg-[#0c0c0f]', className)}>{t('preview.failed')}</Centered>;
 
   const atFit = view.scale <= 1.001;
   const atMax = view.scale >= maxScale(oneToOne) - 0.001;
+  const percent = zoomPercent(view.scale, oneToOne);
 
   return (
     <div className={clsx('relative h-full min-h-0 overflow-hidden bg-[#0c0c0f]', className)}>
@@ -266,12 +358,8 @@ const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDo
           ref={imgRef}
           src={src}
           alt={name || ''}
-          onLoad={() => {
-            setStatus('ready');
-            const m = measure();
-            if (m) setOneToOne(m.one);
-          }}
-          onError={() => setStatus('error')}
+          onLoad={handleLoad}
+          onError={handleError}
           draggable={false}
           style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
           className={clsx(
@@ -285,39 +373,28 @@ const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDo
         // Control cluster — a sibling of the gesture stage so its own clicks/wheel never feed the
         // pan/zoom handlers. The strip is transparent to pointer events except the pill; the bottom
         // safe-area inset keeps it clear of the mobile home indicator inside the full-screen overlay.
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center p-3" style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}>
-          <div className="pointer-events-auto flex items-center gap-0.5 rounded-full bg-black/55 px-1 py-1 text-white shadow-elevation-2 backdrop-blur-sm">
-            <Button variant="ghost" size="icon" className={ZOOM_BTN} onClick={() => zoomByButton(-1)} disabled={atFit} aria-label={t('preview.zoomOut')}>
-              <ZoomOut className="size-4" />
-            </Button>
-            <span className="min-w-[3.25rem] text-center text-[11px] font-medium tabular-nums" aria-live="polite">
-              {zoomPercent(view.scale, oneToOne)}%
-            </span>
-            <Button variant="ghost" size="icon" className={ZOOM_BTN} onClick={() => zoomByButton(1)} disabled={atMax} aria-label={t('preview.zoomIn')}>
-              <ZoomIn className="size-4" />
-            </Button>
-            <span className="mx-0.5 h-4 w-px bg-white/20" aria-hidden />
-            <Button variant="ghost" size="icon" className={ZOOM_BTN} onClick={() => setView(FIT_VIEW)} disabled={atFit} aria-label={t('preview.resetZoom')}>
-              <Maximize2 className="size-4" />
-            </Button>
-            {onDownload && (
-              <Button variant="ghost" size="icon" className={ZOOM_BTN} onClick={onDownload} aria-label={t('preview.download')}>
-                <Download className="size-4" />
-              </Button>
-            )}
-          </div>
-        </div>
+        <ImageZoomToolbar
+          percent={percent}
+          atFit={atFit}
+          atMax={atMax}
+          hasDownload={Boolean(onDownload)}
+          onZoomOut={handleZoomOut}
+          onZoomIn={handleZoomIn}
+          onReset={handleReset}
+          onDownload={handleDownload}
+        />
       )}
     </div>
   );
-};
+});
+ImageBody.displayName = 'ImageBody';
 
 // ── PDF ───────────────────────────────────────────────────────────────────────
 // The browser's built-in viewer via an <iframe> where it is a real reader (desktop browsers and the
 // desktop shells): the backend serves PDF inline (same-origin), so it frames without CSP trouble and
 // brings search, selection and printing. Phones and tablets get our own page renderer instead
 // (``shouldRenderPdfPages``): iOS paints only a framed PDF's first page and Android frames nothing.
-const PdfView: React.FC<{ url: string; className?: string }> = ({ url, className }) => {
+const PdfView: React.FC<{ url: string; className?: string }> = React.memo(({ url, className }) => {
   const { t } = useTranslation();
   const [renderPages] = React.useState(() => shouldRenderPdfPages());
   if (renderPages) {
@@ -328,29 +405,32 @@ const PdfView: React.FC<{ url: string; className?: string }> = ({ url, className
     );
   }
   return <iframe title={t('preview.title')} src={url} className={clsx('h-full w-full border-0 bg-white', className)} />;
-};
+});
+PdfView.displayName = 'PdfView';
 
 // ── Audio / Video ────────────────────────────────────────────────────────────
 // Native players pointed straight at the same-origin content URL (like <img> and the PDF iframe), so
 // the session cookie authenticates and the browser streams with Range requests instead of buffering
 // the whole file into a blob. A decode/load failure falls back to the shared failure message (keyed by
 // `src` at the call site, so a new file starts unfailed).
-const MediaView: React.FC<{ kind: 'audio' | 'video'; src: string; className?: string }> = ({ kind, src, className }) => {
+const MediaView: React.FC<{ kind: 'audio' | 'video'; src: string; className?: string }> = React.memo(({ kind, src, className }) => {
   const { t } = useTranslation();
   const [failed, setFailed] = React.useState(false);
+  const handleError = React.useCallback(() => setFailed(true), []);
   if (failed) return <Centered className={className}>{t('preview.failed')}</Centered>;
   if (kind === 'audio')
     return (
       <Centered className={className}>
-        <audio controls preload="metadata" src={src} onError={() => setFailed(true)} className="w-full max-w-md" />
+        <audio controls preload="metadata" src={src} onError={handleError} className="w-full max-w-md" />
       </Centered>
     );
   return (
     <div className={clsx('grid h-full min-h-0 place-items-center bg-black', className)}>
-      <video controls playsInline preload="metadata" src={src} onError={() => setFailed(true)} className="max-h-full max-w-full" />
+      <video controls playsInline preload="metadata" src={src} onError={handleError} className="max-h-full max-w-full" />
     </div>
   );
-};
+});
+MediaView.displayName = 'MediaView';
 
 // ── HTML ──────────────────────────────────────────────────────────────────────
 // Render the markup in a fully sandboxed iframe: `sandbox=""` disables scripts, same-origin access,
@@ -379,7 +459,7 @@ function buildHtmlPreviewDoc(html: string): string {
   return `<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">\n${tpl.innerHTML}`;
 }
 
-const HtmlView: React.FC<{ html: string; className?: string }> = ({ html, className }) => {
+const HtmlView: React.FC<{ html: string; className?: string }> = React.memo(({ html, className }) => {
   const { t } = useTranslation();
   const safeHtml = React.useMemo(() => buildHtmlPreviewDoc(html), [html]);
   return (
@@ -391,7 +471,8 @@ const HtmlView: React.FC<{ html: string; className?: string }> = ({ html, classN
       className={clsx('h-full w-full border-0 bg-white', className)}
     />
   );
-};
+});
+HtmlView.displayName = 'HtmlView';
 
 // ── Office (docx / xlsx / pptx) ────────────────────────────────────────────────
 // Neutralize hyperlinks in rendered-into-the-DOM content (docx-preview copies a DOCX relationship
@@ -445,7 +526,7 @@ function useFileBytes(url: string) {
 }
 
 // DOCX → docx-preview renders the document into a scrollable container (white pages on a neutral mat).
-const DocxView: React.FC<{ url: string; className?: string }> = ({ url, className }) => {
+const DocxView: React.FC<{ url: string; className?: string }> = React.memo(({ url, className }) => {
   const { t } = useTranslation();
   const ref = React.useRef<HTMLDivElement>(null);
   const { status, bytes } = useFileBytes(url);
@@ -490,7 +571,8 @@ const DocxView: React.FC<{ url: string; className?: string }> = ({ url, classNam
       <div ref={ref} className="mx-auto" />
     </div>
   );
-};
+});
+DocxView.displayName = 'DocxView';
 
 // XLSX → SheetJS parses to plain values, then each VISIBLE sheet renders as a React <table> — NOT
 // dangerouslySetInnerHTML. sheet_to_html injects a cell's `.h` (rich-text HTML) raw, so a crafted
@@ -499,7 +581,51 @@ const DocxView: React.FC<{ url: string; className?: string }> = ({ url, classNam
 // are dropped (Excel keeps them out of view too). The range is clamped (rows × cols) so a huge sheet
 // can't freeze the tab by mounting hundreds of thousands of cells.
 type XlsxSheet = { name: string; rows: string[][]; cols: number; truncated: boolean };
-const XlsxView: React.FC<{ url: string; className?: string }> = ({ url, className }) => {
+
+const XlsxSheetTable: React.FC<{ sheet: XlsxSheet | undefined }> = React.memo(({ sheet }) => {
+  const colIdx = React.useMemo(
+    () => Array.from({ length: sheet?.cols ?? 0 }, (_, i) => i),
+    [sheet?.cols],
+  );
+  const rows = sheet?.rows;
+  return (
+    <div className="vr-fileview-csv min-h-0 flex-1 overflow-auto p-2">
+      <table className="vr-fileview-table">
+        <tbody>
+          {(rows ?? []).map((r, ri) => (
+            <tr key={ri}>{colIdx.map((ci) => <td key={ci}>{r[ci] ?? ''}</td>)}</tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+XlsxSheetTable.displayName = 'XlsxSheetTable';
+
+const XlsxSheetTabs: React.FC<{
+  sheets: XlsxSheet[];
+  active: number;
+  onSelect: (index: number) => void;
+}> = React.memo(({ sheets, active, onSelect }) => (
+  <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-t border-border bg-surface-2 px-2 py-1">
+    {sheets.map((s, i) => (
+      <button
+        key={s.name + i}
+        type="button"
+        onClick={() => onSelect(i)}
+        className={clsx(
+          'shrink-0 rounded px-2 py-0.5 text-[11.5px] transition',
+          i === active ? 'bg-cyan-soft text-foreground' : 'text-muted hover:bg-wash hover:text-foreground',
+        )}
+      >
+        {s.name}
+      </button>
+    ))}
+  </div>
+));
+XlsxSheetTabs.displayName = 'XlsxSheetTabs';
+
+const XlsxView: React.FC<{ url: string; className?: string }> = React.memo(({ url, className }) => {
   const { t } = useTranslation();
   const { status, bytes } = useFileBytes(url);
   const [sheets, setSheets] = React.useState<XlsxSheet[] | null>(null);
@@ -559,46 +685,42 @@ const XlsxView: React.FC<{ url: string; className?: string }> = ({ url, classNam
   if (!sheets) return <Spinner className={className} />;
   if (sheets.length === 0) return <Centered className={className}>{t('preview.empty')}</Centered>;
   const sheet = sheets[active];
-  const colIdx = Array.from({ length: sheet?.cols ?? 0 }, (_, i) => i);
 
   return (
     <div className={clsx('flex h-full min-h-0 flex-col bg-surface', className)}>
       {sheet?.truncated && (
         <div className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-1 text-[11.5px] text-amber-800">{t('preview.truncated')}</div>
       )}
-      <div className="vr-fileview-csv min-h-0 flex-1 overflow-auto p-2">
-        <table className="vr-fileview-table">
-          <tbody>
-            {(sheet?.rows ?? []).map((r, ri) => (
-              <tr key={ri}>{colIdx.map((ci) => <td key={ci}>{r[ci] ?? ''}</td>)}</tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {sheets.length > 1 && (
-        <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-t border-border bg-surface-2 px-2 py-1">
-          {sheets.map((s, i) => (
-            <button
-              key={s.name + i}
-              type="button"
-              onClick={() => setActive(i)}
-              className={clsx(
-                'shrink-0 rounded px-2 py-0.5 text-[11.5px] transition',
-                i === active ? 'bg-cyan-soft text-foreground' : 'text-muted hover:bg-wash hover:text-foreground',
-              )}
-            >
-              {s.name}
-            </button>
-          ))}
-        </div>
-      )}
+      <XlsxSheetTable sheet={sheet} />
+      {sheets.length > 1 && <XlsxSheetTabs sheets={sheets} active={active} onSelect={setActive} />}
     </div>
   );
-};
+});
+XlsxView.displayName = 'XlsxView';
+
+const PptxSlideControls: React.FC<{
+  index: number;
+  count: number;
+  onPrev: () => void;
+  onNext: () => void;
+}> = React.memo(({ index, count, onPrev, onNext }) => (
+  <div className="flex shrink-0 items-center justify-center gap-3 border-t border-border bg-surface-2 px-2 py-1.5 text-[12px] text-muted">
+    <button type="button" disabled={index <= 0} onClick={onPrev} className="grid size-6 place-items-center rounded transition hover:bg-foreground/10 hover:text-foreground disabled:opacity-30">
+      <ChevronLeft className="size-4" />
+    </button>
+    <span className="tabular-nums">
+      {index + 1} / {count}
+    </span>
+    <button type="button" disabled={index >= count - 1} onClick={onNext} className="grid size-6 place-items-center rounded transition hover:bg-foreground/10 hover:text-foreground disabled:opacity-30">
+      <ChevronRight className="size-4" />
+    </button>
+  </div>
+));
+PptxSlideControls.displayName = 'PptxSlideControls';
 
 // PPTX → PptxViewJS renders one slide to a canvas; a control bar pages through. Canvas (not HTML), so
 // text isn't selectable, but it's read-only browsing.
-const PptxView: React.FC<{ url: string; className?: string }> = ({ url, className }) => {
+const PptxView: React.FC<{ url: string; className?: string }> = React.memo(({ url, className }) => {
   const { t } = useTranslation();
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
   const viewerRef = React.useRef<{ goToSlide: (i: number, c?: HTMLCanvasElement | null) => Promise<unknown>; destroy: () => void } | null>(null);
@@ -637,11 +759,14 @@ const PptxView: React.FC<{ url: string; className?: string }> = ({ url, classNam
     };
   }, [status, bytes]);
 
-  const go = (next: number) => {
+  const go = React.useCallback((next: number) => {
     if (!viewerRef.current || next < 0 || next >= count) return;
     setIndex(next);
     void viewerRef.current.goToSlide(next, canvasRef.current);
-  };
+  }, [count]);
+  const indexRef = useLatestRef(index);
+  const goPrev = React.useCallback(() => go(indexRef.current - 1), [go, indexRef]);
+  const goNext = React.useCallback(() => go(indexRef.current + 1), [go, indexRef]);
 
   if (status === 'toolarge') return <Centered className={className}>{t('preview.tooLarge')}</Centered>;
   if (status === 'error' || failed) return <Centered className={className}>{t('preview.failed')}</Centered>;
@@ -655,27 +780,41 @@ const PptxView: React.FC<{ url: string; className?: string }> = ({ url, classNam
         )}
         <canvas ref={canvasRef} className="col-start-1 row-start-1 max-h-full max-w-full" />
       </div>
-      {count > 1 && (
-        <div className="flex shrink-0 items-center justify-center gap-3 border-t border-border bg-surface-2 px-2 py-1.5 text-[12px] text-muted">
-          <button type="button" disabled={index <= 0} onClick={() => go(index - 1)} className="grid size-6 place-items-center rounded transition hover:bg-foreground/10 hover:text-foreground disabled:opacity-30">
-            <ChevronLeft className="size-4" />
-          </button>
-          <span className="tabular-nums">
-            {index + 1} / {count}
-          </span>
-          <button type="button" disabled={index >= count - 1} onClick={() => go(index + 1)} className="grid size-6 place-items-center rounded transition hover:bg-foreground/10 hover:text-foreground disabled:opacity-30">
-            <ChevronRight className="size-4" />
-          </button>
-        </div>
-      )}
+      {count > 1 && <PptxSlideControls index={index} count={count} onPrev={goPrev} onNext={goNext} />}
     </div>
   );
-};
+});
+PptxView.displayName = 'PptxView';
 
 // ── Text-derived kinds (svg / html / markdown / json / csv / code) ─────────────
 type TextKind = 'svg' | 'html' | 'markdown' | 'json' | 'csv' | 'code';
 
-const TextPreview: React.FC<{ source: PreviewSource; kind: TextKind; onText?: (text: string) => void; className?: string }> = ({ source, kind, onText, className }) => {
+const MarkdownBody: React.FC<{ text: string }> = React.memo(({ text }) => (
+  <div className="h-full min-h-0 overflow-auto bg-surface">
+    <Markdown content={text} interactive={false} className="vr-fileview-md mx-auto max-w-3xl px-6 py-5" />
+  </div>
+));
+MarkdownBody.displayName = 'MarkdownBody';
+
+const SvgImageBody: React.FC<{ text: string; name: string }> = React.memo(({ text, name }) => {
+  const dataUrl = React.useMemo(
+    () => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`,
+    [text],
+  );
+  return <ImageBody src={dataUrl} name={name} />;
+});
+SvgImageBody.displayName = 'SvgImageBody';
+
+const TextPreview: React.FC<{
+  name: string;
+  ext?: string | null;
+  url?: string;
+  text?: string;
+  size?: number | null;
+  kind: TextKind;
+  onText?: (text: string) => void;
+  className?: string;
+}> = React.memo(({ name, ext, url, text: initialText, size, kind, onText, className }) => {
   const { t } = useTranslation();
   const onTextRef = useLatestRef(onText);
   const fontSize = React.useSyncExternalStore(
@@ -684,16 +823,15 @@ const TextPreview: React.FC<{ source: PreviewSource; kind: TextKind; onText?: (t
     () => EDITOR_FONT_DEFAULT,
   );
   const [state, setState] = React.useState<{ phase: 'loading' | 'ready' | 'error' | 'toolarge'; text: string }>(() =>
-    source.text != null ? { phase: 'ready', text: source.text } : { phase: 'loading', text: '' },
+    initialText != null ? { phase: 'ready', text: initialText } : { phase: 'loading', text: '' },
   );
 
   React.useEffect(() => {
-    if (source.text != null) {
-      setState({ phase: 'ready', text: source.text });
-      onTextRef.current?.(source.text);
+    if (initialText != null) {
+      setState({ phase: 'ready', text: initialText });
+      onTextRef.current?.(initialText);
       return;
     }
-    const url = source.url;
     if (!url) {
       setState({ phase: 'error', text: '' });
       return;
@@ -702,7 +840,7 @@ const TextPreview: React.FC<{ source: PreviewSource; kind: TextKind; onText?: (t
     setState({ phase: 'loading', text: '' });
     (async () => {
       try {
-        if (source.size != null && source.size > PREVIEW_MAX_BYTES) {
+        if (size != null && size > PREVIEW_MAX_BYTES) {
           if (alive) setState({ phase: 'toolarge', text: '' });
           return;
         }
@@ -719,14 +857,14 @@ const TextPreview: React.FC<{ source: PreviewSource; kind: TextKind; onText?: (t
           setState({ phase: 'toolarge', text: '' });
           return;
         }
-        const text = await res.text();
+        const fetched = await res.text();
         if (!alive) return;
-        if (text.length > PREVIEW_MAX_BYTES) {
+        if (fetched.length > PREVIEW_MAX_BYTES) {
           setState({ phase: 'toolarge', text: '' });
           return;
         }
-        setState({ phase: 'ready', text });
-        onTextRef.current?.(text);
+        setState({ phase: 'ready', text: fetched });
+        onTextRef.current?.(fetched);
       } catch {
         if (alive) setState({ phase: 'error', text: '' });
       }
@@ -734,7 +872,13 @@ const TextPreview: React.FC<{ source: PreviewSource; kind: TextKind; onText?: (t
     return () => {
       alive = false;
     };
-  }, [source.url, source.text, source.size]);
+  }, [url, initialText, size, onTextRef]);
+
+  const lang = React.useMemo(() => codeLanguage(name, ext), [name, ext]);
+  const textStyle = React.useMemo(
+    () => ({ '--vr-fileview-font-size': `${fontSize}px` }) as React.CSSProperties,
+    [fontSize],
+  );
 
   if (state.phase === 'loading') return <Spinner className={className} />;
   if (state.phase === 'toolarge') return <Centered className={className}>{t('preview.tooLarge')}</Centered>;
@@ -743,13 +887,9 @@ const TextPreview: React.FC<{ source: PreviewSource; kind: TextKind; onText?: (t
   const text = state.text;
   let content: React.ReactNode;
   if (kind === 'markdown') {
-    content = (
-      <div className="h-full min-h-0 overflow-auto bg-surface">
-        <Markdown content={text} interactive={false} className="vr-fileview-md mx-auto max-w-3xl px-6 py-5" />
-      </div>
-    );
+    content = <MarkdownBody text={text} />;
   } else if (kind === 'svg') {
-    content = <ImageBody src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`} name={source.name} />;
+    content = <SvgImageBody text={text} name={name} />;
   } else if (kind === 'html') {
     content = <HtmlView html={text} />;
   } else if (kind === 'json') {
@@ -757,28 +897,30 @@ const TextPreview: React.FC<{ source: PreviewSource; kind: TextKind; onText?: (t
   } else if (kind === 'csv') {
     content = <CsvTable text={text} />;
   } else {
-    content = <CodeBlock code={text} lang={codeLanguage(source.name, source.ext)} />;
+    content = <CodeBlock code={text} lang={lang} />;
   }
 
   return (
     <div
       className={clsx('vr-fileview-text h-full min-h-0', className)}
-      style={{ '--vr-fileview-font-size': `${fontSize}px` } as React.CSSProperties}
+      style={textStyle}
     >
       {content}
     </div>
   );
-};
+});
+TextPreview.displayName = 'TextPreview';
 
 // Scroll container shared by the text renderers (their inner markup owns its own padding via the
 // .vr-fileview-* rules, so this only provides the sized, scrollable box).
-const TextScroll: React.FC<{ className?: string; children: React.ReactNode }> = ({ className, children }) => (
+const TextScroll: React.FC<{ className?: string; children: React.ReactNode }> = React.memo(({ className, children }) => (
   <div className={clsx('vr-fileview-body h-full min-h-0 overflow-auto bg-surface', className)}>{children}</div>
-);
+));
+TextScroll.displayName = 'TextScroll';
 
 // Code / source: highlight asynchronously (Shiki + grammar, both dynamic-imported), falling back to
 // plain escaped text while pending, when the file is too big to tokenize, or if highlighting fails.
-const CodeBlock: React.FC<{ code: string; lang: string; className?: string }> = ({ code, lang, className }) => {
+const CodeBlock: React.FC<{ code: string; lang: string; className?: string }> = React.memo(({ code, lang, className }) => {
   const { resolvedTheme } = useTheme();
   const [html, setHtml] = React.useState<string | null>(null);
   React.useEffect(() => {
@@ -800,9 +942,36 @@ const CodeBlock: React.FC<{ code: string; lang: string; className?: string }> = 
       <pre className="vr-fileview-pre">{code}</pre>
     </TextScroll>
   );
-};
+});
+CodeBlock.displayName = 'CodeBlock';
 
-const CsvTable: React.FC<{ text: string; className?: string }> = ({ text, className }) => {
+const CsvTableGrid: React.FC<{
+  head: string[];
+  bodyRows: string[][];
+  shownCols: number;
+}> = React.memo(({ head, bodyRows, shownCols }) => {
+  const colIdx = React.useMemo(
+    () => Array.from({ length: shownCols }, (_, i) => i),
+    [shownCols],
+  );
+  return (
+    <div className="vr-fileview-csv">
+      <table className="vr-fileview-table">
+        <thead>
+          <tr>{colIdx.map((ci) => <th key={ci}>{head[ci] ?? ''}</th>)}</tr>
+        </thead>
+        <tbody>
+          {bodyRows.map((r, ri) => (
+            <tr key={ri}>{colIdx.map((ci) => <td key={ci}>{r[ci] ?? ''}</td>)}</tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+CsvTableGrid.displayName = 'CsvTableGrid';
+
+const CsvTable: React.FC<{ text: string; className?: string }> = React.memo(({ text, className }) => {
   const { t } = useTranslation();
   const [parsed, setParsed] = React.useState<{ rows: string[][]; more: boolean; cols: number } | null>(null);
   React.useEffect(() => {
@@ -828,32 +997,25 @@ const CsvTable: React.FC<{ text: string; className?: string }> = ({ text, classN
     };
   }, [text]);
 
+  const tableParts = React.useMemo(() => {
+    if (!parsed || parsed.rows.length === 0 || parsed.cols === 0) return null;
+    const [head, ...bodyRows] = parsed.rows;
+    const shownCols = Math.min(parsed.cols, CSV_MAX_COLS);
+    return { head, bodyRows, shownCols, colsTruncated: parsed.cols > shownCols };
+  }, [parsed]);
+
   if (!parsed) return <Spinner className={className} />;
-  const { rows, more, cols } = parsed;
-  if (rows.length === 0 || cols === 0)
+  if (!tableParts)
     return (
       <TextScroll className={className}>
         <pre className="vr-fileview-pre">{text}</pre>
       </TextScroll>
     );
-  const [head, ...bodyRows] = rows;
-  const shownCols = Math.min(cols, CSV_MAX_COLS); // cap a pathologically wide row too
-  const colIdx = Array.from({ length: shownCols }, (_, i) => i);
-  const colsTruncated = cols > shownCols;
+  const { head, bodyRows, shownCols, colsTruncated } = tableParts;
+  const { rows, more, cols } = parsed;
   return (
     <TextScroll className={className}>
-      <div className="vr-fileview-csv">
-        <table className="vr-fileview-table">
-          <thead>
-            <tr>{colIdx.map((ci) => <th key={ci}>{head[ci] ?? ''}</th>)}</tr>
-          </thead>
-          <tbody>
-            {bodyRows.map((r, ri) => (
-              <tr key={ri}>{colIdx.map((ci) => <td key={ci}>{r[ci] ?? ''}</td>)}</tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <CsvTableGrid head={head} bodyRows={bodyRows} shownCols={shownCols} />
       {(more || colsTruncated) && (
         <div className="vr-fileview-note">
           {[more ? t('preview.csvTruncated', { count: rows.length }) : null, colsTruncated ? t('preview.csvColsTruncated', { shown: shownCols, total: cols }) : null]
@@ -863,7 +1025,8 @@ const CsvTable: React.FC<{ text: string; className?: string }> = ({ text, classN
       )}
     </TextScroll>
   );
-};
+});
+CsvTable.displayName = 'CsvTable';
 
 // Count nodes in a parsed JSON value, short-circuiting past the limit. Iterative to avoid deep recursion.
 function jsonNodeCount(root: unknown, limit: number): number {
@@ -881,7 +1044,7 @@ function jsonNodeCount(root: unknown, limit: number): number {
   return count;
 }
 
-const JsonBlock: React.FC<{ text: string; className?: string }> = ({ text, className }) => {
+const JsonBlock: React.FC<{ text: string; className?: string }> = React.memo(({ text, className }) => {
   const parsed = React.useMemo<{ ok: boolean; value: unknown }>(() => {
     try {
       return { ok: true, value: JSON.parse(text) };
@@ -905,4 +1068,5 @@ const JsonBlock: React.FC<{ text: string; className?: string }> = ({ text, class
       </React.Suspense>
     </TextScroll>
   );
-};
+});
+JsonBlock.displayName = 'JsonBlock';

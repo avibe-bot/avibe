@@ -1712,6 +1712,19 @@ for 1 day; phase B's log is never printed or uploaded. The instance must run
 3.2.12rc or later with the device channel on, be owned by the CI account,
 have Health not yet connected, and have a Main Bot with a working model.
 
+`.github/workflows/ios-real-instance-gate.yml` takes an optional `legs` input
+(`all`, default, or `through_open_instance`, forwarded as
+`TEST_RUNNER_GATE_LEGS` / `GATE_LEGS`). Use `legs=through_open_instance` when
+testing a build without the device channel against a device-channel instance
+(whose 426 update response prevents the alarm confirmation and Health consent
+sheets from appearing): the test runs stages 01–03 only (Health seed, password
+sign-in, and opening the target instance), skips the 04–05 foreground loop, and
+requires a `source_sha` whose `RealInstanceGateUITests` reads `GATE_LEGS`. A
+`through_open_instance` run is never reported as a full gate pass; the workflow
+prints the closed-alphabet verdict
+`[gate] verdict=stages_01_03_passed legs=through_open_instance` and notes
+`device-channel legs not exercised` in the log, step summary, and timing summary.
+
 `.github/workflows/ios-first-open-rounds.yml` (same dispatch rules and
 environment; inputs `source_sha`, `instance_url`, `rounds` per arm 1–10, default
 8) is the proof of the one-store sign-in: after a fresh password sign-in, does
@@ -1844,6 +1857,16 @@ build uses it), the deferred removal of fixture stores (it acts only on WebKit's
   `publication_unverified`, `cleanup`, `preflight_not_clean`,
   `ui_records_withheld`, `reviewer_step_unproven`, `unallowed_issue`,
   `window_unobserved`, or `xctest_unproven`.
+
+On a failed rehearsal (including a missing `xctest_lifecycle` result), the
+public log shows a bounded `[crash-report]` summary of the newest in-job
+`.ips` for each of the App, UI test runner, `xctest` and `testmanagerd`.
+Unrecognized field values are withheld as `-`; `none` means no matching report
+was found, not that no crash occurred. If observed, the same diagnostic records
+whether the simulator was still booted before cleanup and the `xcodebuild`
+exit status (`wait_signal` is Bash's `128+N` inference, not proof of a signal).
+This does not read or publish private test evidence, upload anything, or change
+the verdict.
 
 On Account failure, `account_unknowns=` lists one provenance token for each
 preceding Account diagnostic field, in order through `first_unmet`. `known`

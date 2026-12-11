@@ -17,8 +17,22 @@ import {
 } from './voiceEngine';
 import { canRecordWithoutWebAudio, VoiceRecorderSegments } from './voiceRecorderFallback';
 import { VoiceTranscriptionError } from './voiceTranscription';
+import {
+  claimVoiceCapture,
+  deleteMapValueIfCurrent,
+  isVoiceCaptureActive,
+  isVoiceControlDisabled,
+  type VoiceCaptureClaim,
+} from './voiceRuntimeCore';
 
-export { VOICE_LEVEL_INTERVAL_MS };
+export {
+  claimVoiceCapture,
+  deleteMapValueIfCurrent,
+  isVoiceCaptureActive,
+  isVoiceControlDisabled,
+  type VoiceCaptureClaim,
+  VOICE_LEVEL_INTERVAL_MS,
+};
 
 const PCM_SAMPLE_RATE = 16_000;
 const PCM_WORKLET_NAME = 'avibe-voice-pcm-capture';
@@ -981,117 +995,6 @@ const defaultCaptureFactory: VoicePcmCaptureFactory = (
   stopTimeoutMs,
   trace,
 );
-
-export const deleteMapValueIfCurrent = <Key, Value>(
-  map: Map<Key, Value>,
-  key: Key,
-  value: Value,
-): boolean => {
-  if (map.get(key) !== value) return false;
-  return map.delete(key);
-};
-
-export type VoiceCaptureClaim = {
-  isCurrent(): boolean;
-  release(): void;
-  /**
-   * Resolves once the cross-window capture lock is held. Existing callers can
-   * start immediately in a browser without Web Locks; desktop callers await
-   * this before opening the microphone.
-   */
-  ready: Promise<void>;
-};
-
-type ActiveVoiceCapture = {
-  token: symbol;
-  finish: () => void;
-};
-
-let activeVoiceCapture: ActiveVoiceCapture | null = null;
-const VOICE_CAPTURE_LOCK = 'avibe.voice-capture';
-
-/**
- * Give the newest explicit voice action sole ownership of the browser mic.
- * Replacing an owner asks it to finish first, preserving captured speech while
- * preventing hidden Chat and Show Page recorders from running concurrently.
- */
-export const claimVoiceCapture = (finish: () => void): VoiceCaptureClaim => {
-  const token = Symbol('voice-capture');
-  let finished = false;
-  const finishOnce = () => {
-    if (finished) return;
-    finished = true;
-    try {
-      finish();
-    } catch {
-      // Ownership has already moved; a stale recorder cannot block the new one.
-    }
-  };
-  const previous = activeVoiceCapture;
-  activeVoiceCapture = { token, finish: finishOnce };
-  previous?.finish();
-  let released = false;
-  let revoked = false;
-  let releaseLock: (() => void) | null = null;
-  let resolveReady!: () => void;
-  let rejectReady!: (error: unknown) => void;
-  const ready = new Promise<void>((resolve, reject) => {
-    resolveReady = resolve;
-    rejectReady = reject;
-  });
-  // A claim can be replaced before its caller reaches the microphone step.
-  // The caller still observes the rejection when it awaits ready.
-  void ready.catch(() => undefined);
-  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
-  if (!locks) {
-    resolveReady();
-  } else {
-    const lockHold = new Promise<void>((resolve) => {
-      releaseLock = resolve;
-    });
-    void locks.request(
-      VOICE_CAPTURE_LOCK,
-      { steal: true },
-      async () => {
-        if (released || activeVoiceCapture?.token !== token) {
-          rejectReady(new DOMException('Voice capture replaced', 'AbortError'));
-          return;
-        }
-        resolveReady();
-        await lockHold;
-      },
-    ).catch((error: unknown) => {
-      // A newer claim steals this lock. The old surface finishes through its
-      // existing replacement path, preserving the captured speech.
-      if (!released && error instanceof DOMException && error.name === 'AbortError') {
-        revoked = true;
-        finishOnce();
-      }
-      rejectReady(error);
-    });
-  }
-  return {
-    isCurrent: () => !released && !revoked && activeVoiceCapture?.token === token,
-    release: () => {
-      if (released) return;
-      released = true;
-      if (activeVoiceCapture?.token === token) activeVoiceCapture = null;
-      releaseLock?.();
-    },
-    ready,
-  };
-};
-
-/** Whether some voice action holds the microphone now (a tap dictation, a hold, a Show Page). A
- *  press-and-hold does not start over one: replacing it would end a take the user is still giving. */
-export const isVoiceCaptureActive = (): boolean => activeVoiceCapture !== null;
-
-export const isVoiceControlDisabled = (
-  disabled: boolean,
-  recording: boolean,
-  transcribing: boolean,
-  retained = false,
-): boolean => transcribing || (!recording && (disabled || retained));
 
 export type VoiceRecordingStopReason = 'finish' | 'abort' | 'error';
 

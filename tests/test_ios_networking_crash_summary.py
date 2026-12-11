@@ -248,8 +248,10 @@ def test_caps_hold_for_a_huge_thread_count_and_a_long_output(tmp_path):
     assert len([line for line in lines if " frame " in line]) == 12
 
 
-def test_the_process_name_is_an_allowlist_of_exactly_two(tmp_path):
-    assert set(crash.PROCESSES) == {"AvibeHealthSeedHelper", "com.apple.WebKit.Networking"}
+def test_process_names_use_an_exact_allowlist(tmp_path):
+    assert set(crash.PROCESSES) == {
+        "AvibeHealthSeedHelper", "com.apple.WebKit.Networking", "AvibeRealGateUITests-Runner", "Avibe", "xctest", "testmanagerd",
+    }
     assert lines_of(report(proc="SomethingElse")) == ["other process"]
     assert lines_of(report(proc="AvibeHealthSeedHelper")) == ["other process"]
     assert lines_of(report(proc="com.apple.WebKit.Networking.extra")) == ["other process"]
@@ -455,6 +457,8 @@ def test_both_workflow_steps_pass_a_job_window_to_the_script(tmp_path):
 
 
 def test_the_prefix_is_inside_the_public_charsets():
-    for prefix in crash.PROCESSES.values():
-        assert re.fullmatch(r"\[[a-z-]+\] ", prefix)
+    for process, prefix in crash.PROCESSES.items():
+        tag, label = prefix.split(" ", 1)
+        assert re.fullmatch(r"\[[a-z-]+\]", tag)
+        assert not label or label == f"process={process} "
     assert crash.PROCESSES[NETWORKING] == "[networking-crash] "

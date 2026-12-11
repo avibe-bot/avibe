@@ -149,7 +149,9 @@ def test_main_unavailable_keeps_the_visible_roster(client, tmp_path, monkeypatch
     else:
         assert client.get("/api/sessions/main").status_code == 200
         if code == "main_session_archived":
-            _change_bot_session("ses_main", status="archived", session_anchor="archived:ses_main")
+            # A clean archived row of a living Bot is reopened at read; pair archived with a mismatched backend
+            # that the repair rule refuses so main_session_archived still arises.
+            _change_bot_session("ses_main", status="archived", session_anchor="archived:ses_main", agent_backend="codex")
         else:
             _change_bot_session("ses_main", workdir=str(tmp_path.parent / "previous-home" / "bots" / "wrong-handle"))
 
@@ -172,7 +174,7 @@ def test_reconnecting_an_unavailable_bot_is_a_coded_conflict(client, tmp_path, c
     assert client.post("/api/bots", json={"display_name": "Helper"}, headers=headers).status_code == 201
     assert client.delete("/api/bots/helper", headers=headers).status_code == 200
     if code == "main_session_archived":
-        _change_bot_session("ses_helper", status="archived", session_anchor="archived:ses_helper")
+        _change_bot_session("ses_helper", status="archived", session_anchor="archived:ses_helper", agent_backend="codex")
     else:
         _change_bot_session("ses_helper", workdir=str(tmp_path.parent / "previous-home" / "bots" / "wrong-handle"))
     response = client.post("/api/bots/set", json={"agent_name": "helper", "display_name": "Helper"}, headers=headers)

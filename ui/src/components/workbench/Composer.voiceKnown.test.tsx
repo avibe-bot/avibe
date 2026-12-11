@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto';
 
 import { createInstance } from 'i18next';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -25,6 +25,8 @@ import { ToastProvider } from '../../context/ToastProvider';
 import en from '../../i18n/en.json';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
 import { beginVoiceStatusRead } from '../../lib/voiceAvailability';
+import { answerVoiceConsent, closeVoiceConsent, noteVoiceStatus } from '../../lib/voiceConsent';
+import * as voiceRuntimeLoader from '../../lib/voiceRuntimeLoader';
 import { Composer } from './Composer';
 import { DeferredMentionEditor } from './deferredMentionEditor';
 
@@ -128,5 +130,30 @@ describe('Composer voice control from the last known status', () => {
 
     render(composer());
     expect(voiceButton()).not.toBeNull();
+  });
+
+  it('shows a recoverable error toast when the deferred voice runtime chunk fails to load on start', async () => {
+    know(true);
+    noteVoiceStatus({ voice_consent: 'granted' });
+    const loadSpy = vi.spyOn(voiceRuntimeLoader, 'loadVoiceRuntime')
+      .mockRejectedValue(new TypeError('Failed to fetch dynamically imported module: voiceRuntime.js'));
+    try {
+      render(composer());
+      const button = voiceButton();
+      expect(button).not.toBeNull();
+
+      await act(async () => {
+        fireEvent.click(button!);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(await screen.findByText(en.chat.compose.voiceStartFailed)).toBeTruthy();
+      expect(button!.disabled).toBe(false);
+    } finally {
+      loadSpy.mockRestore();
+      answerVoiceConsent('denied');
+      closeVoiceConsent();
+    }
   });
 });

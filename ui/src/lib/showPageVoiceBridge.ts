@@ -1,17 +1,12 @@
 import { desktopVoiceLock } from './desktopVoiceLock';
-import { nativeCaptureAllowed } from './nativeVoiceCapture';
-import {
-  ShowPageVoiceDictation,
-  type ShowPageVoiceDictationInput,
-} from './showPageVoiceDictation';
-import {
-  VoiceTranscriptionError,
-  type VoiceTranscriptionErrorCode,
-} from './voiceTranscription';
+import type { ShowPageVoiceDictationInput } from './showPageVoiceDictation';
 import {
   claimVoiceCapture,
+  VoiceTranscriptionError,
   type VoiceCaptureClaim,
-} from './voiceRecording';
+  type VoiceTranscriptionErrorCode,
+} from './voiceRuntimeCore';
+import { loadVoiceRuntime } from './voiceRuntimeLoader';
 import type { VoiceTakeKeep } from './voiceTakeKeeper';
 
 export const ANNOTATION_VOICE_REQUEST_MESSAGE = 'avibe:annotation:voice:request';
@@ -169,7 +164,8 @@ const voiceErrorCode = (error: unknown, starting = false): ShowPageVoiceErrorCod
 
 /** One voice owner for one mounted Show Page iframe. */
 export class ShowPageVoiceHost {
-  private readonly dependencies: Required<ShowPageVoiceHostDependencies>;
+  private readonly dependencies: Omit<Required<ShowPageVoiceHostDependencies>, 'createSession'>;
+  private readonly customCreateSession?: (input: ShowPageVoiceDictationInput) => ShowPageVoiceSession;
   private active: ActiveVoiceSession | null = null;
   private starting: StartingVoiceSession | null = null;
   private disposed = false;
@@ -191,10 +187,10 @@ export class ShowPageVoiceHost {
       const active = this.active;
       if (active?.settled && !active.retrying) this.postError(active.requestId, active.retryError ?? 'failed', true);
     });
+    this.customCreateSession = dependencies.createSession;
     this.dependencies = {
-      ...dependencies,
-      createSession: dependencies.createSession
-        ?? ((input) => new ShowPageVoiceDictation(input)),
+      post: dependencies.post,
+      availability: dependencies.availability,
       keep: dependencies.keep ?? (() => null),
       allowed: dependencies.allowed ?? (() => true),
     };
@@ -286,17 +282,22 @@ export class ShowPageVoiceHost {
     };
     this.starting = pending;
     try {
-      const availability = await this.dependencies.availability();
+      const [availability, voiceRuntime] = await Promise.all([
+        this.dependencies.availability(),
+        loadVoiceRuntime(),
+      ]);
       if (this.disposed || pending.cancelled || this.starting !== pending) return;
       if (!availability.available || !this.dependencies.allowed()) {
         this.postError(request.requestId, 'unavailable', false);
         return;
       }
       // In the iOS App the App records the take (lib/nativeVoiceCapture), not the page.
-      const nativeCapture = await nativeCaptureAllowed().catch(() => false);
+      const nativeCapture = await voiceRuntime.nativeCaptureAllowed().catch(() => false);
       if (this.disposed || pending.cancelled || this.starting !== pending) return;
       const keep = this.dependencies.keep?.() ?? null;
-      const session = this.dependencies.createSession({
+      const createSession = this.customCreateSession
+        ?? ((input: ShowPageVoiceDictationInput) => new voiceRuntime.ShowPageVoiceDictation(input));
+      const session = createSession({
         before: request.before,
         after: request.after,
         captureClaim,

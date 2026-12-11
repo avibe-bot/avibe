@@ -10,8 +10,10 @@ import XCTest
 ///    `GATE_EMAIL` / `GATE_PASSWORD` (never logged, never screenshotted, never
 ///    forwarded into `Avibe`'s launch environment), and opens the target instance
 ///    matching `GATE_INSTANCE_URL`.
-/// 3. Keeps `Avibe` in the foreground within a bounded window (`GATE_TIMEOUT_MINUTES`,
-///    default 20 min) while the instance-side gate script issues:
+/// 3. Unless `GATE_LEGS=through_open_instance` (which stops after Stage 3 for builds
+///    without the device channel against a device-channel instance), keeps `Avibe` in
+///    the foreground within a bounded window (`GATE_TIMEOUT_MINUTES`, default 20 min)
+///    while the instance-side gate script issues:
 ///    - an alarm create request -> asserts confirmation overlay appears, taps Confirm,
 ///      and waits for overlay dismissal as the App sends its typed `permission_denied`
 ///      result on simulator;
@@ -29,6 +31,8 @@ final class RealInstanceGateUITests: RealGateUITestCase {
             "startedAt": ISO8601DateFormatter().string(from: suiteStart),
             "instanceHost": config.instanceHost,
             "timeoutMinutes": config.timeoutMinutes,
+            "legs": config.legs.rawValue,
+            "deviceChannelLegsExercised": config.legs == .all,
         ]
 
         defer {
@@ -68,6 +72,22 @@ final class RealInstanceGateUITests: RealGateUITestCase {
         }
         summary["openInstance"] = openResult
 
+        if config.legs == .throughOpenInstance {
+            let stagesOK = (seedResult["ok"] as? Bool) == true
+                && (signInResult["ok"] as? Bool) == true
+                && (openResult["ok"] as? Bool) == true
+            summary["verdict"] = stagesOK ? "stages_01_03_passed" : "failed"
+            summary["note"] = "device-channel legs not exercised"
+            summary["foregroundGate"] = [
+                "skipped": true,
+                "reason": "device-channel legs not exercised",
+            ]
+            if stagesOK {
+                print("[real-gate] legs=through_open_instance stages_01_03_passed=true")
+            }
+            return
+        }
+
         // Between Stage 3 and the loop: give the first link a fixed window, then at most one
         // reactivation, as a person returning to the App would do. Closed-alphabet log lines.
         let linkedFirst = reactivateOnceIfNoSign(in: avibe, deadline: globalDeadline)
@@ -79,6 +99,14 @@ final class RealInstanceGateUITests: RealGateUITestCase {
             runForegroundGateLoop(in: avibe, deadline: globalDeadline, timeoutMinutes: config.timeoutMinutes)
         }
         summary["foregroundGate"] = gateResult
+        let allOK = (seedResult["ok"] as? Bool) == true
+            && (signInResult["ok"] as? Bool) == true
+            && (openResult["ok"] as? Bool) == true
+            && (gateResult["ok"] as? Bool) == true
+        summary["verdict"] = allOK ? "all_stages_passed" : "failed"
+        if allOK {
+            print("[real-gate] legs=all all_stages_passed=true")
+        }
     }
 }
 
@@ -170,12 +198,18 @@ class RealGateUITestCase: XCTestCase {
     /// signed-in surfaces out of its result bundle turns it off.
     var capturesScreenshots: Bool { true }
 
+    enum GateLegs: String {
+        case all
+        case throughOpenInstance = "through_open_instance"
+    }
+
     struct GateConfig {
         let email: String
         let password: String
         let instanceURL: String
         let instanceHost: String
         let timeoutMinutes: Int
+        let legs: GateLegs
     }
 
     override func setUp() {
@@ -195,6 +229,9 @@ class RealGateUITestCase: XCTestCase {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let rawTimeout = (env["GATE_TIMEOUT_MINUTES"] ?? env["TEST_RUNNER_GATE_TIMEOUT_MINUTES"] ?? "20")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLegs = (env["GATE_LEGS"] ?? env["TEST_RUNNER_GATE_LEGS"] ?? GateLegs.all.rawValue)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedLegs = rawLegs.isEmpty ? GateLegs.all.rawValue : rawLegs
 
         if requireCredentials && email.isEmpty {
             XCTFail("Stage 0 (config): GATE_EMAIL environment variable is missing or empty")
@@ -202,12 +239,16 @@ class RealGateUITestCase: XCTestCase {
         if requireCredentials && password.isEmpty {
             XCTFail("Stage 0 (config): GATE_PASSWORD environment variable is missing or empty")
         }
+        guard let legs = GateLegs(rawValue: normalizedLegs) else {
+            XCTFail("Stage 0 (config): GATE_LEGS must be 'all' or 'through_open_instance'")
+            return GateConfig(email: "", password: "", instanceURL: "", instanceHost: "", timeoutMinutes: 20, legs: .all)
+        }
         guard let parsed = URL(string: instanceURL),
               parsed.scheme?.lowercased() == "https",
               let host = parsed.host?.lowercased(),
               !host.isEmpty else {
             XCTFail("Stage 0 (config): GATE_INSTANCE_URL must be a valid https:// origin")
-            return GateConfig(email: "", password: "", instanceURL: "", instanceHost: "", timeoutMinutes: 20)
+            return GateConfig(email: "", password: "", instanceURL: "", instanceHost: "", timeoutMinutes: 20, legs: legs)
         }
         let parsedTimeout = Int(rawTimeout) ?? 20
         let timeoutMinutes = max(5, min(30, parsedTimeout))
@@ -216,7 +257,8 @@ class RealGateUITestCase: XCTestCase {
             password: password,
             instanceURL: instanceURL,
             instanceHost: host,
-            timeoutMinutes: timeoutMinutes
+            timeoutMinutes: timeoutMinutes,
+            legs: legs
         )
     }
 

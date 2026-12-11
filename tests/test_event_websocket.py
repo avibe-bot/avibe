@@ -294,6 +294,8 @@ _DIRECT_WS_OPEN_TIMEOUT_SECONDS = 10
 
 
 async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monkeypatch, tmp_path, caplog):
+    from ssl import SSLSocket
+
     from websockets.exceptions import InvalidStatus
     from websockets.sync.client import connect
     from tests.test_direct_ingress import AsyncioByteStream, HOSTNAME, _client_context, _connect, _running
@@ -304,6 +306,112 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
     config = _save_config(tmp_path)
     cookie = remote_session_cookie(config, "owner@example.com", "owner-1")
     streams = []
+    stages = {}
+    stage_names = ("scope", "connect_received", "before_done", "stream_returned", "factory_returned",
+                   "fence_returned", "accept_called", "accept_sent")
+
+    client_stages = ("client_tls_done", "client_send_start", "client_send_done", "client_recv_start",
+                     "client_recv_done", "client_recv_error", "client_shutdown")
+    first_sizes = {}
+    fed = {}
+    listener_reader = None
+    relay_queued = 0
+
+    def mark(stage):
+        stages.setdefault(stage, time.monotonic())
+
+    class ObservedSocket(SSLSocket):
+        def do_handshake(self, *args, **kwargs):
+            result = super().do_handshake(*args, **kwargs)
+            mark("client_tls_done")
+            return result
+
+        def sendall(self, data, *args, **kwargs):
+            mark("client_send_start")
+            first_sizes.setdefault("offered", len(data))
+            result = super().sendall(data, *args, **kwargs)
+            first_sizes.setdefault("accepted", len(data))  # plaintext accepted by SSL, not TCP delivery
+            mark("client_send_done")
+            return result
+
+        def recv(self, *args, **kwargs):
+            mark("client_recv_start")
+            try:
+                data = super().recv(*args, **kwargs)
+            except OSError:
+                mark("client_recv_error")
+                raise
+            first_sizes.setdefault("recv", len(data))  # zero is EOF; never retain the contents
+            mark("client_recv_done")
+            return data
+
+        def shutdown(self, how):
+            mark("client_shutdown")  # recv may finish only because the opening deadline closed the socket
+            return super().shutdown(how)
+
+    feed_data = asyncio.StreamReader.feed_data
+
+    def observed_feed(reader, data):
+        feed_data(reader, data)
+        fed[reader] = fed.get(reader, 0) + len(data)
+
+    open_connection = asyncio.open_connection
+
+    async def observed_connection(host, port, **kwargs):
+        nonlocal listener_reader
+        reader, writer = await open_connection(host, port, **kwargs)
+        if (host, port) == harness.ingress.address:
+            listener_reader = reader
+            write = writer.write
+
+            def observed_write(data):
+                nonlocal relay_queued
+                write(data)
+                relay_queued += len(data)  # queued on the inner connection, not acknowledged
+
+            monkeypatch.setattr(writer, "write", observed_write)
+        return reader, writer
+
+    async def observed_app(scope, receive, send):
+        if not tracing or scope["type"] != "websocket":
+            return await ui_server.app(scope, receive, send)
+        mark("scope")
+
+        async def observed_receive():
+            message = await receive()
+            if message["type"] == "websocket.connect":
+                mark("connect_received")
+            return message
+
+        async def observed_send(message):
+            if message["type"] != "websocket.accept":
+                return await send(message)
+            mark("accept_called")
+            await send(message)
+            mark("accept_sent")
+
+        await ui_server.app(scope, observed_receive, observed_send)
+
+    dispatch = ui_server.app.dispatch_native_request
+
+    async def observed_dispatch(request, handler, **kwargs):
+        async def after_admission():
+            mark("before_done")  # dispatch calls the handler only after every before hook passed
+            response = await handler()  # includes the remote session's address receipt
+            mark("stream_returned")
+            return response
+
+        response = await dispatch(request, after_admission, **kwargs)
+        mark("factory_returned")  # includes all after hooks
+        return response
+
+    from vibe.show_live_authority import InstanceStreamFence
+
+    check = InstanceStreamFence.check
+
+    async def observed_check(fence):
+        await check(fence)
+        mark("fence_returned")  # first check is before accept, later checks guard frames
 
     class ObservedStream(AsyncioByteStream):
         last_read = last_write = None
@@ -322,7 +430,8 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
             self.last_write = time.monotonic()
             await super().write(data)
 
-    async with _running(ui_server.app, tmp_path, stream_factory=ObservedStream) as harness:
+    tracing = False
+    async with _running(observed_app, tmp_path, stream_factory=ObservedStream) as harness:
         async def subscribe(cookie_value):
             status = None
             opened = False
@@ -343,9 +452,12 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
                 status, sock = _connect(harness.transport_port)
                 try:
                     assert status == 200
+                    context = _client_context(harness.certificate.cafile)
+                    if cookie_value:
+                        context.sslsocket_class = ObservedSocket
                     with connect(
                         f"wss://{HOSTNAME}/api/events", sock=sock,
-                        ssl=_client_context(harness.certificate.cafile), server_hostname=HOSTNAME,
+                        ssl=context, server_hostname=HOSTNAME,
                         origin=f"https://{HOSTNAME}", proxy=None, open_timeout=_DIRECT_WS_OPEN_TIMEOUT_SECONDS,
                         additional_headers={"Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie_value}"},
                     ) as socket:
@@ -374,10 +486,21 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
                             admission = "accepted" if "[accepted]" in record.getMessage() else "rejected"
                     rx = traffic(stream.bytes_read, stream.last_read) if stream else "0B@never"
                     tx = traffic(stream.bytes_written, stream.last_write) if stream else "0B@never"
+                    server = "".join(
+                        f" {name}=" + (f"+{stages[name] - started:.3f}s" if name in stages else "not_seen")
+                        for name in (*client_stages, *stage_names) if tracing
+                    )
+                    if tracing:
+                        server += "".join(
+                            f" client_{name}=" + (f"{first_sizes[name]}B" if name in first_sizes else "not_seen")
+                            for name in ("offered", "accepted", "recv")
+                        )
+                        server += (f" outer_fed={fed.get(stream._reader, 0) if stream else 0}B"
+                                   f" relay_queued={relay_queued}B listener_fed={fed.get(listener_reader, 0)}B")
                     print(
                         f"direct-ws handshake attempt={'authenticated' if cookie_value else 'anonymous'} "
                         f"connect={status} transport_rx={rx} transport_tx={tx} admission={admission} "
-                        f"max_loop_gap={max(max_gap, time.monotonic() - last_tick):.3f}s"
+                        f"max_loop_gap={max(max_gap, time.monotonic() - last_tick):.3f}s{server}"
                     )
                 raise
             finally:
@@ -388,6 +511,11 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
         with pytest.raises(InvalidStatus) as error:
             await subscribe("")
         assert error.value.response.status_code == 403
+        tracing = True
+        monkeypatch.setattr(asyncio.StreamReader, "feed_data", observed_feed)
+        monkeypatch.setattr(asyncio, "open_connection", observed_connection)
+        monkeypatch.setattr(ui_server.app, "dispatch_native_request", observed_dispatch)
+        monkeypatch.setattr(InstanceStreamFence, "check", observed_check)
         frame = await subscribe(cookie)
         assert '"via":"direct"' in frame
 

@@ -293,6 +293,10 @@ def main(argv: list[str] | None = None) -> int:
     checks = []
     if not (args.schemas_only or args.workflows_only):
         checks.append(("locks", lambda: check_locks(root, args.timeout)))
+    if not (args.locks_only or args.schemas_only or args.workflows_only):
+        checks.append(("acceptance wheel layout", lambda: command(
+            [sys.executable, "-I", "desktop/scripts/acceptance_wheel_layout.py"], root, args.timeout,
+        )))
     if not (args.locks_only or args.workflows_only):
         checks.append(("JSON/YAML syntax", lambda: check_serialized_files(root)))
         checks.append(("schemas", lambda: check_schemas(root)))

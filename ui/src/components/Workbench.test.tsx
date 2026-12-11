@@ -472,7 +472,7 @@ describe('a member without Bots (ui/design: home/home/d-member-desktop)', () => 
     authorization.capabilities.can_manage_instance = false;
     const user = userEvent.setup();
     renderHome({ bots: memberBots(), projects: [chosen] });
-    expect(screen.getByRole('button', { name: 'avibe' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'avibe' })).toBeTruthy();
     expect(screen.getByTestId('route').textContent).toBe('open:');
     expect(screen.getByRole('button', { name: en.workbench.home.asks.remember })).toBeTruthy();
     await user.type(textbox(), 'Fix the build');

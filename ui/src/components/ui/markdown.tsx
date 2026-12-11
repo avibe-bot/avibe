@@ -297,10 +297,12 @@ function splitAutolinkRun(run: string): AutolinkNode[] | null {
   return nodes;
 }
 
+const NON_ASCII_RE = /\P{ASCII}/u;
+
 function remarkCjkAutolinkBoundary() {
   return (tree: unknown, file: { value?: unknown }) => {
     const source = typeof file.value === 'string' ? file.value : '';
-    if (source && !/https?:\/\/|www\./i.test(source)) return;
+    if (source && (!NON_ASCII_RE.test(source) || !/https?:\/\/|www\./i.test(source))) return;
     const visit = (parent: AutolinkNode) => {
       const children = parent.children;
       if (!children) return;
@@ -343,6 +345,27 @@ function mentionUrlTransform(
   const literalAuthority = node?.properties?.[LITERAL_AUTHORITY] === true;
   return defaultUrlTransform(literalAuthority ? repairIpv6Authority(url) : url);
 }
+
+// Pre-allocated plugin tuples for all 4 `(softBreaks, annotateCitations)` combinations
+// so 300 mounted Markdown bubbles never allocate per-instance plugin arrays.
+const REMARK_PLUGINS_BASE = [
+  remarkGfm,
+  remarkCjkFriendly,
+  remarkCjkAutolinkBoundary,
+  // Unconditional: which destinations were written with a bracketed host is
+  // a fact about this text, not about whether it carries citations.
+  remarkLiteralAuthority,
+  // Unconditional too: a copied reference needs its definition (lib/markdownSource).
+  remarkDefinitionSpans,
+];
+const REMARK_PLUGINS_SOFT_BREAKS = [...REMARK_PLUGINS_BASE, remarkBreaks];
+const REMARK_PLUGINS_CITATIONS = [...REMARK_PLUGINS_BASE, remarkCitationSpans];
+const REMARK_PLUGINS_SOFT_BREAKS_CITATIONS = [...REMARK_PLUGINS_BASE, remarkBreaks, remarkCitationSpans];
+
+const URL_TRANSFORM_DEFAULT = (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
+  mentionUrlTransform(url, false, node);
+const URL_TRANSFORM_LOCAL_FILES = (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
+  mentionUrlTransform(url, true, node);
 
 // Every element is marked with the source range it came from, so a selection
 // can be copied back as the Markdown that was written (lib/markdownSource).
@@ -405,21 +428,24 @@ function shouldWrapCodeBlockByDefault(node: unknown): boolean {
 // scrolls. The code text is read from the rendered <pre> (textContent) rather
 // than re-derived from the markdown AST, so CSS wrapping never alters the
 // copied text.
-const CodeBlock: React.FC<{
+const CodeBlock = React.memo<{
   children?: React.ReactNode;
-  sourceSpan: Record<string, number>;
+  mdStart?: number;
+  mdEnd?: number;
   defaultWrapped: boolean;
-}> = ({
+}>(function CodeBlock({
   children,
-  sourceSpan,
+  mdStart,
+  mdEnd,
   defaultWrapped,
-}) => {
+}) {
   const { t } = useTranslation();
   const preRef = React.useRef<HTMLPreElement>(null);
   const copiedTimerRef = React.useRef<number | null>(null);
   const [copied, setCopied] = React.useState(false);
   const [wrapOverride, setWrapOverride] = React.useState<boolean | null>(null);
   const wrapped = wrapOverride ?? defaultWrapped;
+  const wrapModified = wrapOverride !== null && wrapOverride !== defaultWrapped;
 
   React.useEffect(() => () => {
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
@@ -445,7 +471,12 @@ const CodeBlock: React.FC<{
   const wrapLabel = t('common.wrapLines');
 
   return (
-    <div className="vr-code-block" {...sourceSpan}>
+    <div
+      className="vr-code-block"
+      data-md-start={mdStart}
+      data-md-end={mdEnd}
+      data-wrap-override={wrapModified ? '' : undefined}
+    >
       <pre
         ref={preRef}
         className={cn(wrapped && 'is-wrapped')}
@@ -476,16 +507,16 @@ const CodeBlock: React.FC<{
       </div>
     </div>
   );
-};
+});
 
-const MarkdownImage: React.FC<{
+const MarkdownImage = React.memo<{
   src?: string;
   alt?: string;
   interactive: boolean;
   localFileWorkdir?: string | null;
   onOpenLocalFile?: (target: LocalFileLinkTarget) => void | Promise<void>;
   findRanges?: FindHighlightRange[];
-}> = ({ src, alt, interactive, localFileWorkdir, onOpenLocalFile, findRanges }) => {
+}>(function MarkdownImage({ src, alt, interactive, localFileWorkdir, onOpenLocalFile, findRanges }) {
   if (!src) return null;
 
   const url = String(src);
@@ -544,7 +575,7 @@ const MarkdownImage: React.FC<{
   // The surrounding Markdown link owns the click. Rendering another anchor
   // here would create invalid nested links and invoke both local-file handlers.
   return <LinkedImageContent linked={<span>{labelNode}</span>} unlinked={unlinked} />;
-};
+});
 
 const EMPTY_SESSION_REF_MAP = new Map<string, SessionReference>();
 const EMPTY_AGENT_REF_MAP = new Map<string, AgentReference>();
@@ -697,14 +728,18 @@ const MarkdownTableNode: NonNullable<Components['table']> = ({ children, node })
   </div>
 );
 
-const MarkdownInteractivePreNode: NonNullable<Components['pre']> = ({ children, node }) => (
-  <CodeBlock
-    sourceSpan={sourceSpanProps(node)}
-    defaultWrapped={shouldWrapCodeBlockByDefault(node)}
-  >
-    {children}
-  </CodeBlock>
-);
+const MarkdownInteractivePreNode: NonNullable<Components['pre']> = ({ children, node }) => {
+  const span = sourceSpanProps(node);
+  return (
+    <CodeBlock
+      mdStart={span['data-md-start']}
+      mdEnd={span['data-md-end']}
+      defaultWrapped={shouldWrapCodeBlockByDefault(node)}
+    >
+      {children}
+    </CodeBlock>
+  );
+};
 
 const MarkdownStaticPreNode: NonNullable<Components['pre']> = ({ children, node }) => {
   const wrapped = shouldWrapCodeBlockByDefault(node);
@@ -859,34 +894,31 @@ export const Markdown = React.memo(function Markdown({
   // annotation: it is matched on the link's own spelling, not on where it sits.
   const annotateCitations = interactive && !!prepared.binding?.bound.length;
 
-  const remarkPlugins = React.useMemo(
-    // CJK punctuation can touch emphasis markers without spaces between words.
-    () => [
-      remarkGfm,
-      remarkCjkFriendly,
-      remarkCjkAutolinkBoundary,
-      // Unconditional: which destinations were written with a bracketed host is
-      // a fact about this text, not about whether it carries citations.
-      remarkLiteralAuthority,
-      // Unconditional too: a copied reference needs its definition (lib/markdownSource).
-      remarkDefinitionSpans,
-      ...(softBreaks ? [remarkBreaks] : []),
-      ...(annotateCitations ? [remarkCitationSpans] : []),
-    ],
-    [softBreaks, annotateCitations],
-  );
+  const remarkPlugins = softBreaks
+    ? (annotateCitations ? REMARK_PLUGINS_SOFT_BREAKS_CITATIONS : REMARK_PLUGINS_SOFT_BREAKS)
+    : (annotateCitations ? REMARK_PLUGINS_CITATIONS : REMARK_PLUGINS_BASE);
 
   const renderContextValue = React.useMemo<MarkdownRenderContextValue>(
-    () => ({
-      interactive,
-      secretRequests,
-      binding: prepared.binding,
-      readOnly,
-      localFileWorkdir,
-      onOpenLocalFile,
-      sessionRefMap,
-      agentRefMap,
-    }),
+    () =>
+      interactive &&
+      !secretRequests &&
+      !prepared.binding &&
+      !readOnly &&
+      localFileWorkdir === undefined &&
+      onOpenLocalFile === undefined &&
+      sessionRefMap === EMPTY_SESSION_REF_MAP &&
+      agentRefMap === EMPTY_AGENT_REF_MAP
+        ? DEFAULT_MARKDOWN_RENDER_CONTEXT
+        : {
+            interactive,
+            secretRequests,
+            binding: prepared.binding,
+            readOnly,
+            localFileWorkdir,
+            onOpenLocalFile,
+            sessionRefMap,
+            agentRefMap,
+          },
     [interactive, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap, agentRefMap],
   );
   const components = interactive ? INTERACTIVE_COMPONENTS : STATIC_COMPONENTS;
@@ -904,12 +936,7 @@ export const Markdown = React.memo(function Markdown({
     [trimmedFindQuery, findQuery, interactive, prepared.binding],
   );
 
-  const hasOpenLocalFile = Boolean(onOpenLocalFile);
-  const urlTransform = React.useCallback(
-    (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
-      mentionUrlTransform(url, hasOpenLocalFile, node),
-    [hasOpenLocalFile],
-  );
+  const urlTransform = onOpenLocalFile ? URL_TRANSFORM_LOCAL_FILES : URL_TRANSFORM_DEFAULT;
 
   React.useLayoutEffect(() => {
     for (const prev of activeMarksRef.current) {

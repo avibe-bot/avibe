@@ -8602,6 +8602,35 @@ def test_owed_failure_of_a_notice_is_skipped_only_on_its_outage_route(tmp_path, 
 
 
 @pytest.mark.anyio
+async def test_outage_summary_flush_backs_off_after_failure(monkeypatch, tmp_path, caplog):
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(scheduled_tasks, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    flush = Mock()
+    run_sync = AsyncMock(side_effect=[RuntimeError("flush failed"), True, False])
+    controller = _avibe_controller_double(gate=None, handle_scheduled_message=None)
+    controller.session_turns = SimpleNamespace(flush_outage_action_summaries=flush)
+    service = ScheduledTaskService(controller, ScheduledTaskStore(tmp_path / "tasks.json"), TaskExecutionStore())
+    monkeypatch.setattr(service, "_run_runtime_sync", run_sync)
+    wake = Mock()
+    monkeypatch.setattr(service, "_wake_runtime_work", wake)
+
+    await service._drain_outage_action_summaries()
+    for _ in range(2):
+        clock.now += 2
+        await service._drain_outage_action_summaries()
+    run_sync.assert_awaited_once_with(flush)
+    wake.assert_not_called()
+    assert caplog.text.count("Could not drain held outage summaries") == 1
+
+    clock.now = 220.0
+    await service._drain_outage_action_summaries()
+    wake.assert_called_once_with(RuntimeWorkLane.REQUESTS)
+    clock.now += 2
+    await service._drain_outage_action_summaries()
+    assert run_sync.await_count == 3
+
+
+@pytest.mark.anyio
 async def test_outage_notice_does_not_rewind_over_fresh_work_in_its_session(monkeypatch, tmp_path):
     session_id = _make_avibe_session(monkeypatch, tmp_path)
     requests = TaskExecutionStore()

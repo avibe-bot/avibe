@@ -712,3 +712,281 @@ def test_socket_fingerprint_fails_closed_on_mismatched_or_unavailable_peer_pid(t
     finally:
         stop.set()
         srv.join(2.0)
+
+
+def test_cmdline_matches_avault_agent_socket_enforces_binary_and_exact_socket(tmp_path):
+    from vibe.avault_agent import _cmdline_matches_avault_agent_socket, _exe_matches_avault
+
+    target = tmp_path / "run" / "avault.sock"
+    other = tmp_path / "other" / "avault.sock"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    other.parent.mkdir(parents=True, exist_ok=True)
+
+    # Positive cases: pre-rc11 `--store file` after or before `agent`, `--socket=`, plain form.
+    assert _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", str(target), "--idle-timeout-secs", "3600"],
+        target,
+    )
+    assert _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--store", "file", "--socket", str(target)],
+        target,
+    )
+    assert _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "--store", "file", "agent", f"--socket={target}"],
+        target,
+    )
+    assert _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "--store=file", "agent", "--socket", str(target)],
+        target,
+    )
+
+    # Negative cases: different home socket, relative --socket, non-avault wrapper/python, non-agent, missing --socket.
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", str(other)],
+        target,
+    )
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", "avault.sock"],
+        target,
+    )
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/usr/bin/python3", "helper.py", "agent", "--socket", str(target)],
+        target,
+    )
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "seal", "--name", "FOO", "--socket", str(target)],
+        target,
+    )
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--idle-timeout-secs", "3600"],
+        target,
+    )
+
+    # Symlink at the socket entry aliasing another home must never match.
+    alias = tmp_path / "alias_run" / "avault.sock"
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    alias.symlink_to(other)
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", str(other)],
+        alias,
+    )
+
+    # Symlink at run/ directory aliasing another home's run/ must also never match.
+    alias_run_dir = tmp_path / "home_a" / "run"
+    alias_run_dir.parent.mkdir(parents=True, exist_ok=True)
+    alias_run_dir.symlink_to(other.parent)
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", str(other)],
+        alias_run_dir / "avault.sock",
+    )
+
+    # Parent traversal (`..`) in candidate `--socket` must be rejected before normalization.
+    traversal_arg = str(tmp_path / "other" / ".." / "run" / "avault.sock")
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", traversal_arg],
+        target,
+    )
+
+    # Kernel-reported executable image checks (including upgraded/deleted Linux binaries).
+    assert _exe_matches_avault("/Users/x/.local/bin/avault")
+    assert _exe_matches_avault("/home/u/.local/bin/avault (deleted)")
+    assert not _exe_matches_avault("/usr/bin/python3")
+    assert not _exe_matches_avault("")
+    assert not _exe_matches_avault(None)
+
+
+def test_reap_superseded_agents_preserves_attested_live_owner_and_reaps_orphans(monkeypatch):
+    import os
+    from types import SimpleNamespace
+    import vibe.avault_agent as avault_agent_mod
+
+    base = Path(tempfile.mkdtemp(prefix="avault-reap-", dir="/tmp"))
+    socket_path = base / "avault.sock"
+    other_socket = base / "other.sock"
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _serve():
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(socket_path))
+            listener.listen(4)
+            listener.settimeout(0.1)
+            ready.set()
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                conn.close()
+
+    srv = threading.Thread(target=_serve, daemon=True)
+    srv.start()
+    assert ready.wait(2.0)
+
+    terminated: list[int] = []
+    my_uid = os.getuid()
+
+    def _fake_proc(
+        pid: int,
+        cmdline: list[str],
+        uid: int = my_uid,
+        exe: str | None = "/usr/local/bin/avault",
+        create_time: float | None = None,
+    ):
+        ct = (1000.0 + pid) if create_time is None else create_time
+        return SimpleNamespace(
+            info={"pid": pid, "uids": SimpleNamespace(real=uid), "exe": exe, "cmdline": cmdline, "create_time": ct}
+        )
+
+    fake_procs = [
+        _fake_proc(2001, ["/usr/local/bin/avault", "agent", "--socket", str(socket_path)]),  # live owner
+        _fake_proc(1001, ["/old/avault", "agent", "--store", "file", "--socket", str(socket_path)], exe="/old/avault (deleted)"),  # orphan 1
+        _fake_proc(1002, ["/old/avault", "--store", "file", "agent", "--socket", str(socket_path)]),  # orphan 2
+        _fake_proc(3001, ["/usr/local/bin/avault", "agent", "--socket", str(other_socket)]),  # other home
+        _fake_proc(4001, ["/old/avault", "agent", "--socket", str(socket_path)], uid=my_uid + 1),  # other uid
+        _fake_proc(5001, ["/fake/avault", "agent", "--socket", str(socket_path)], exe="/usr/bin/python3"),  # forged argv0
+        SimpleNamespace(info={"pid": 6001, "uids": SimpleNamespace(real=my_uid), "exe": "/old/avault", "cmdline": ["/old/avault", "agent", "--socket", str(socket_path)], "create_time": None}),  # missing birth time
+    ]
+
+    try:
+        import psutil
+
+        monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(fake_procs))
+        monkeypatch.setattr(
+            avault_agent_mod,
+            "_terminate_verified_agent_pid",
+            lambda pid, *, socket_path, expected_create_time=None: terminated.append(pid) or True,
+        )
+        manager = AvaultAgentManager(socket_path=socket_path)
+
+        # Attested peer PID 2001: keep 2001, reap only verified same-UID/same-socket/avault-exe orphans 1001 & 1002.
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 2001)
+        assert manager.reap_superseded_agents(keep_live_owner=True) == 2
+        assert terminated == [1001, 1002]
+
+        # Unavailable peer PID against a live socket: fail closed for BOTH keep_live_owner=True and reset().
+        terminated.clear()
+        monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(fake_procs))
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
+        assert manager.reap_superseded_agents(keep_live_owner=True) == 0
+        assert terminated == []
+        sidecar = socket_path.with_name(f"{socket_path.name}.binary.json")
+        sidecar.write_text('{"binary":"/old/avault"}', encoding="utf-8")
+        assert manager.reset() is avault_agent_mod.RESET_DEFERRED
+        assert terminated == []
+        assert sidecar.exists(), "deferred reset must not unlink binary identity sidecar"
+
+        # On explicit reset() with attested peer PID 2001, terminate 2001 + verified orphans 1001 & 1002 only.
+        terminated.clear()
+        monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(fake_procs))
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 2001)
+        reaped = manager.reset()
+        assert reaped == 3
+        assert terminated == [2001, 1001, 1002]
+        assert not ({3001, 4001, 5001, 6001} & set(terminated))
+
+        # Missing parent directory skips sweep without enumerating processes, and reset()
+        # returns RESET_DEFERRED (no flock held) instead of authorizing filesystem cleanup.
+        missing_mgr = AvaultAgentManager(socket_path=base / "missing-run" / "avault.sock")
+        monkeypatch.setattr(psutil, "process_iter", lambda _attrs: (_ for _ in ()).throw(AssertionError("should not scan")))
+        assert missing_mgr.reap_superseded_agents(keep_live_owner=True) == 0
+        assert missing_mgr.reset() is avault_agent_mod.RESET_DEFERRED
+
+        # Symlinked run/ directory raises AvaultAgentError on lifecycle_lock instead of yielding unlocked.
+        alias_home = Path(tempfile.mkdtemp(prefix="avault-symlink-lock-", dir="/tmp"))
+        (alias_home / "run").symlink_to(base)
+        symlink_mgr = AvaultAgentManager(socket_path=alias_home / "run" / "avault.sock")
+        with pytest.raises(avault_agent_mod.AvaultAgentError, match="symlinked"):
+            with symlink_mgr.lifecycle_lock():
+                pass
+    finally:
+        stop.set()
+        srv.join(2.0)
+
+
+def test_terminate_verified_agent_pid_rejects_drifted_birth_time_and_non_avault_exe(monkeypatch, tmp_path):
+    import os
+    from types import SimpleNamespace
+    import psutil
+    from vibe.avault_agent import _terminate_verified_agent_pid
+
+    sock = tmp_path / "run" / "avault.sock"
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    my_uid = os.getuid()
+    called: list[str] = []
+
+    class _FakeProc:
+        def __init__(self, *, exe: str, create_time: float):
+            self._exe = exe
+            self._ct = create_time
+
+        def uids(self):
+            return SimpleNamespace(real=my_uid)
+
+        def create_time(self):
+            return self._ct
+
+        def exe(self):
+            return self._exe
+
+        def cmdline(self):
+            return ["/usr/local/bin/avault", "agent", "--socket", str(sock)]
+
+        def terminate(self):
+            called.append("terminate")
+
+        def wait(self, timeout=None):
+            return 0
+
+    # Drifted birth time (even 10ms) must be rejected.
+    monkeypatch.setattr(psutil, "Process", lambda _pid: _FakeProc(exe="/usr/local/bin/avault", create_time=2000.01))
+    assert not _terminate_verified_agent_pid(8888, socket_path=sock, expected_create_time=2000.00)
+    assert called == []
+
+    # Forged argv0 with non-avault kernel executable image must be rejected.
+    monkeypatch.setattr(psutil, "Process", lambda _pid: _FakeProc(exe="/usr/bin/python3", create_time=2000.00))
+    assert not _terminate_verified_agent_pid(8888, socket_path=sock, expected_create_time=2000.00)
+    assert called == []
+
+    # Exact birth time + kernel avault executable + matching absolute socket -> terminated.
+    monkeypatch.setattr(psutil, "Process", lambda _pid: _FakeProc(exe="/usr/local/bin/avault", create_time=2000.00))
+    assert _terminate_verified_agent_pid(8888, socket_path=sock, expected_create_time=2000.00)
+    assert called == ["terminate"]
+
+
+def test_lifecycle_lock_allows_symlinked_avibe_home_but_rejects_symlinks_below_home(monkeypatch, tmp_path):
+    """A symlinked ~/.avibe home (trust anchor) is allowed, while symlinked run/ or avault.sock
+    strictly below the home anchor are still rejected with AvaultAgentError."""
+    from config import paths as config_paths
+    import vibe.avault_agent as avault_agent_mod
+
+    real_home = tmp_path / "volume-avibe-home"
+    (real_home / "run").mkdir(parents=True)
+    symlink_home = tmp_path / "dot-avibe"
+    symlink_home.symlink_to(real_home)
+    monkeypatch.setattr(config_paths, "get_vibe_remote_dir", lambda: symlink_home)
+
+    # Normal run/ and avault.sock inside a symlinked home anchor -> allowed.
+    home_sock = symlink_home / "run" / "avault.sock"
+    mgr = AvaultAgentManager(socket_path=home_sock)
+    with mgr.lifecycle_lock(create_parent=False):
+        assert mgr.lock_path.exists()
+
+    # Symlinked avault.sock below the symlinked home -> rejected.
+    other_sock = tmp_path / "other.sock"
+    other_sock.write_text("", encoding="utf-8")
+    home_sock.symlink_to(other_sock)
+    with pytest.raises(avault_agent_mod.AvaultAgentError, match="symlinked"):
+        with mgr.lifecycle_lock(create_parent=False):
+            pass
+    home_sock.unlink()
+
+    # Symlinked run/ directory below the symlinked home -> rejected.
+    other_run = tmp_path / "other-run"
+    other_run.mkdir()
+    mgr.lock_path.unlink(missing_ok=True)
+    (real_home / "run").rmdir()
+    (real_home / "run").symlink_to(other_run)
+    with pytest.raises(avault_agent_mod.AvaultAgentError, match="symlinked"):
+        with mgr.lifecycle_lock(create_parent=False):
+            pass

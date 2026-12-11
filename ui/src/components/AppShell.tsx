@@ -1,11 +1,10 @@
 import { DesktopCompose } from '../desktop/DesktopCompose';
 import { NativeAppLaunchFallback } from './apps/NativeAppLaunchFallback';
-import { DesktopAccountRow } from '../desktop/DesktopAccountRow';
 import { DesktopClientPresentation } from '../desktop/useDesktopClient';
 import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
 import { DesktopWindowChrome } from './DesktopWindowChrome';
-import { desktopDragRegion, isNativeAppWindow } from '../lib/desktopShell';
+import { canBringDesktopAppForward, desktopDragRegion, isNativeAppWindow } from '../lib/desktopShell';
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, RotateCcw, RotateCw, Settings } from 'lucide-react';
@@ -29,19 +28,15 @@ import { useInstanceAuthorization } from '../context/InstanceAuthorizationContex
 import { useOptionalDock } from '../context/DockContext';
 import { dockIdToSession } from '../context/dockDoc';
 import { useHasOpenWindows } from '../context/WindowManagerContext';
-import { VersionBadge } from './VersionBadge';
 import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarStatusRow';
 import { ServiceStartButton } from './ServiceStartButton';
 import { formatStartupRefusalMessage } from '../lib/startupRefusal';
-import { WorkbenchSidebar } from './workbench/WorkbenchSidebar';
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
 import { Button } from './ui/button';
-import { SidebarResizer } from './SidebarResizer';
-import { AppsLauncher } from './AppsLauncher';
 import { ErrorBoundary } from './ui/error-boundary';
 import { isChunkLoadError } from '../lib/chunkLoadError';
 import { reportNativePageReloadReason } from '../lib/native';
@@ -49,7 +44,6 @@ import { WindowManagerProvider } from '../context/WindowManagerProvider';
 import { DockProvider } from '../context/DockProvider';
 import { ShowPageDragProvider } from '../context/ShowPageDragProvider';
 import { inTextEntrySurface } from './apps/windowChords';
-import { MobileDockDrawer } from './apps/MobileDockDrawer';
 import { RouteSurfaceActivityBoundary } from './RouteSurfaceActivityBoundary';
 import { MobileBrandHeader, type ShellNavItem } from './MobileChrome';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
@@ -76,12 +70,20 @@ import { isStandaloneSettingsMenu, useSettingsMenuPlacement } from '../lib/setti
 import { SettingsOverlayNavigationBoundary } from './settings/SettingsOverlayNavigationBoundary';
 import { DesktopShowChatCommand } from './DesktopShowChatCommand';
 import { DesktopSettingsCommand } from './DesktopSettingsCommand';
-import { VaultHandoffReturn } from './VaultHandoffReturn';
-import { prefetchRoutePages } from '../routePages';
+import {
+  LazyAppsLauncher,
+  LazyDesktopAccountRow,
+  LazyMobileDockDrawer,
+  LazySidebarResizer,
+  LazySystemScheduleForwarder,
+  LazyVaultHandoffReturn,
+  LazyVersionBadge,
+  LazyWorkbenchSidebar,
+  prefetchRoutePages,
+} from '../routePages';
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
-import { SystemScheduleForwarder } from './workbench/SystemScheduleForwarder';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
 const MACOS_SESSION_NOTICE_HEIGHT_VAR = '--macos-stale-login-session-notice-h';
@@ -224,6 +226,30 @@ function BotProfileDialogSlot() {
   );
 }
 
+// Isolates non-critical lazy desktop chrome widgets so a transient chunk failure
+// resets the lazy loader and degrades locally instead of tearing down AppShell.
+function OptionalChromeSlot({
+  onReset,
+  fallback = null,
+  errorFallback = null,
+  children,
+}: {
+  onReset: () => void;
+  fallback?: React.ReactNode;
+  errorFallback?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <ErrorBoundary
+      variant="inline"
+      onError={onReset}
+      fallback={() => errorFallback}
+    >
+      <Suspense fallback={fallback}>{children}</Suspense>
+    </ErrorBoundary>
+  );
+}
+
 // Isolated leaf subscriber for 30s service status polls so updates never re-render
 // the entire AppShell tree.
 const SidebarStatusFooter: React.FC<{
@@ -237,7 +263,11 @@ const SidebarStatusFooter: React.FC<{
   return (
     <SidebarStatusRow
       status={<RunningStatus running={isRunning} />}
-      version={canReadInstance ? <VersionBadge openUpward /> : null}
+      version={canReadInstance ? (
+        <OptionalChromeSlot onReset={LazyVersionBadge.reset}>
+          <LazyVersionBadge openUpward />
+        </OptionalChromeSlot>
+      ) : null}
       notice={
         startupRefusalNotice ? (
           <SidebarStatusNotice
@@ -285,6 +315,17 @@ function SearchPaletteSlot({ open, onClose }: { open: boolean; onClose: () => vo
   return (
     <LazyDialog onFailed={() => { setRequested(false); onClose(); }}>
       <LazySearchPalette open={open} onClose={onClose} />
+    </LazyDialog>
+  );
+}
+
+function MobileDockDrawerSlot({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [requested, setRequested] = useState(false);
+  if (open && !requested) setRequested(true);
+  if (!requested) return null;
+  return (
+    <LazyDialog onFailed={() => { LazyMobileDockDrawer.reset(); setRequested(false); onClose(); }}>
+      <LazyMobileDockDrawer open={open} onClose={onClose} />
     </LazyDialog>
   );
 }
@@ -671,11 +712,17 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     return <Navigate to="/" replace />;
   }
 
+  const systemScheduleActive = capabilities.can_chat && hasNativeCapability('systemSchedule');
+
   if (setupShell) {
     return (
       <ShellSidebarContext.Provider value={shellDrawsSidebar}>
         <WebPushReconciler />
-        <SystemScheduleForwarder />
+        {systemScheduleActive && (
+          <OptionalChromeSlot onReset={LazySystemScheduleForwarder.reset}>
+            <LazySystemScheduleForwarder />
+          </OptionalChromeSlot>
+        )}
         <NativeDeviceReporter />
         <ConfigRecoveryNotice config={config} />
         <SettingsOverlayNavigationBoundary desktop={isDesktop}>
@@ -758,13 +805,21 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     <ShellSidebarContext.Provider value={shellDrawsSidebar}>
     <NewSessionSheetContext.Provider value={capabilities.can_chat ? openNewSessionSheet : null}>
     <WebPushReconciler />
-    <SystemScheduleForwarder />
+    {systemScheduleActive && (
+      <OptionalChromeSlot onReset={LazySystemScheduleForwarder.reset}>
+        <LazySystemScheduleForwarder />
+      </OptionalChromeSlot>
+    )}
     <NativeDeviceReporter />
     <SettingsOverlayNavigationBoundary desktop={isDesktop}>
     <DesktopSettingsCommand />
     <DesktopShowChatCommand />
     <DesktopClientPresentation />
-    <VaultHandoffReturn />
+    {canBringDesktopAppForward() && (
+      <OptionalChromeSlot onReset={LazyVaultHandoffReturn.reset}>
+        <LazyVaultHandoffReturn />
+      </OptionalChromeSlot>
+    )}
     <SettingsFocusHandoffContext.Provider value={settingsFocusHandoffRef}>
     <WindowManagerProvider standalone={standaloneAppTab} onWindowForeground={leaveSettingsForWindow} isAppAllowed={isWindowAppAllowed}>
     <StandaloneAppTabContext.Provider value={standaloneAppTab}>
@@ -818,7 +873,34 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         <div className="flex min-h-0 flex-1 flex-col">
           {isDesktop && (
             <RouteSurfaceActivityBoundary active={!settingsCoversSidebar}>
-              <WorkbenchSidebar onOpenSearch={() => setSearchOpen(true)} />
+              <ErrorBoundary
+                variant="inline"
+                onError={() => LazyWorkbenchSidebar.reset()}
+                fallback={({ error, reset }) => (
+                  <div role="alert" className="flex flex-col items-start gap-2 rounded-lg border border-gold/45 bg-popover p-3 text-[12px] text-muted">
+                    <span className="font-medium text-foreground">
+                      {t(isChunkLoadError(error) ? 'errorBoundary.chunkLoadTitle' : 'errorBoundary.title')}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="gap-1.5"
+                      onClick={() => {
+                        LazyWorkbenchSidebar.reset();
+                        reset();
+                      }}
+                    >
+                      <RotateCcw className="size-3.5" />
+                      {t('errorBoundary.retry')}
+                    </Button>
+                  </div>
+                )}
+              >
+                <Suspense fallback={null}>
+                  <LazyWorkbenchSidebar onOpenSearch={() => setSearchOpen(true)} />
+                </Suspense>
+              </ErrorBoundary>
             </RouteSurfaceActivityBoundary>
           )}
         </div>
@@ -836,9 +918,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 take the control away — `onWindowForeground` below leaves first so
                 the window arrives visible, exactly as clicking Inbox leaves for
                 Inbox. Its Dock goes with it — same component. */}
-            {canUseAppsSurface && (
+            {isDesktop && canUseAppsSurface && (
               <RouteSurfaceActivityBoundary active={!settingsCoversSidebar}>
-                <AppsLauncher />
+                <OptionalChromeSlot
+                  onReset={LazyAppsLauncher.reset}
+                  fallback={<div className="flex-1" aria-hidden />}
+                  errorFallback={<div className="flex-1" aria-hidden />}
+                >
+                  <LazyAppsLauncher />
+                </OptionalChromeSlot>
               </RouteSurfaceActivityBoundary>
             )}
             {settingsOpen ? (
@@ -870,7 +958,19 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
               </Link>
             )}</>;
           // One bottom row on every surface (ui/design: chrome/bottom-row).
-          const defaultView = hasDesktopClient() ? <DesktopAccountRow /> : (
+          // Desktop-only like the sidebar above it: below md the `<aside>` is hidden,
+          // so gating the lazy footer row keeps desktop-only status/version code off phones.
+          // Reserve the exact 32px (`h-8`, matching SidebarStatusRow) slot while the
+          // desktop account row suspends so the sidebar footer never shifts vertically.
+          const defaultView = !isDesktop ? null : hasDesktopClient() ? (
+            <OptionalChromeSlot
+              onReset={LazyDesktopAccountRow.reset}
+              fallback={<div className="h-8" aria-hidden />}
+              errorFallback={<div className="h-8" aria-hidden />}
+            >
+              <LazyDesktopAccountRow />
+            </OptionalChromeSlot>
+          ) : (
             <SidebarStatusFooter
               canReadInstance={capabilities.can_read_instance}
               canManageInstance={capabilities.can_manage_instance}
@@ -883,13 +983,19 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
             Desktop-only like the tree above it: below md the shell has no sidebar
             edge to drag, and unmounting here is what ends a gesture that was live
             when the viewport crossed the breakpoint. */}
-        {isDesktop && desktopDragRegion() === undefined && <SidebarResizer />}
+        {isDesktop && desktopDragRegion() === undefined && (
+          <OptionalChromeSlot onReset={LazySidebarResizer.reset}>
+            <LazySidebarResizer />
+          </OptionalChromeSlot>
+        )}
       </aside>
       )}
       {/* One native resize edge owns both neutral and active paint above chrome.
           Keep it mounted while Settings hides the sidebar to retain its width. */}
       {!chromeless && isDesktop && desktopDragRegion() !== undefined && (
-        <SidebarResizer nativeChrome hidden={settingsCoversSidebar} elevated={settingsOpen} />
+        <OptionalChromeSlot onReset={LazySidebarResizer.reset}>
+          <LazySidebarResizer nativeChrome hidden={settingsCoversSidebar} elevated={settingsOpen} />
+        </OptionalChromeSlot>
       )}
 
       {/* Chat and Search are fixed full-screen surfaces with their own header
@@ -974,10 +1080,10 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       )}
 
       {/* Mobile Dock drawer — the workbench Apps tab summons it (§7.1b). Mobile-only
-          (md:hidden internally); mounted inside DockProvider so it reads the same
-          docked tiles + order as the desktop Dock. */}
+          (md:hidden internally); mounted on first open inside DockProvider so it reads
+          the same docked tiles + order as the desktop Dock without weighing down first load. */}
       {!settingsCoversSidebar && canUseAppsSurface && (
-        <MobileDockDrawer open={appsDrawerOpen} onClose={() => setAppsDrawerOpen(false)} />
+        <MobileDockDrawerSlot open={appsDrawerOpen} onClose={() => setAppsDrawerOpen(false)} />
       )}
 
       {capabilities.can_chat && (

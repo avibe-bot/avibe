@@ -428,7 +428,7 @@ describe('SettingsOverlayRouteSurface', () => {
     );
 
     await user.click(screen.getByRole('link', { name: 'open-model-hub' }));
-    expect(screen.getByText('models-settings')).toBeTruthy();
+    expect(await screen.findByText('models-settings')).toBeTruthy();
     expect(screen.getByRole('dialog')).toBeTruthy();
 
     await user.click(screen.getByRole('button', { name: 'close-settings' }));
