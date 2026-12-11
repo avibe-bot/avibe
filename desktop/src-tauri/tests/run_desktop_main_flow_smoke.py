@@ -404,6 +404,42 @@ class IsolatedDesktopRuntime:
         self.control_url = f"http://127.0.0.1:{server.server_port}"
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
+    def _run_seed_program(self, program: str, args: list[str], *, limit: float, margin: float) -> subprocess.CompletedProcess[str]:
+        relative_delay = limit - margin
+        watchdog = dedent("""\
+            import faulthandler, sys, time
+            relative = float(sys.argv.pop())
+            remaining = float(sys.argv.pop()) - time.monotonic()
+            # Prefer the launch deadline; fall back if the interpreters' clock origins disagree.
+            delay = remaining if 0.001 <= remaining <= relative else relative
+            faulthandler.dump_traceback_later(delay, exit=False)
+        """)
+        code = watchdog + program + "\nfaulthandler.cancel_dump_traceback_later()"
+        env = self._runtime_env("seed")
+        dump_at = time.monotonic() + relative_delay
+        return subprocess.run(
+            [str(self.runtime_python), "-c", code, *args, str(dump_at), str(relative_delay)],
+            cwd=str(self.repo_root), env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, errors="replace", timeout=limit, check=False,
+        )
+
+    def _check_seed_watchdog(self) -> None:
+        started = time.monotonic()
+        program = "def _dsmoke_seed_sleep():\n    time.sleep(3)\n_dsmoke_seed_sleep()"
+        try:
+            res = self._run_seed_program(program, [], limit=1.5, margin=1.0)
+        except subprocess.TimeoutExpired as exc:
+            stderr = _seed_output_tail(exc.stderr)
+            if 'in _dsmoke_seed_sleep' in stderr:
+                result = "ok"
+            else:
+                result = f"NOT WORKING: stdout={_seed_output_tail(exc.stdout)!r} stderr={stderr!r}"
+        except Exception as exc:
+            result = f"NOT WORKING: {exc!r}"
+        else:
+            result = f"NOT WORKING: rc={res.returncode} stdout={_seed_output_tail(res.stdout)!r} stderr={_seed_output_tail(res.stderr)!r}"
+        print(f"dsmoke seed watchdog self-check: {result} ({(time.monotonic()-started)*1000:.0f} ms)", flush=True)
+
     def _seed_config_and_state(self) -> None:
         ui_dist = self.repo_root / "ui" / "dist"
         if not (ui_dist / "index.html").is_file():
@@ -455,14 +491,11 @@ class IsolatedDesktopRuntime:
             os.chmod(config_path, 0o600)
 
         seed_code = dedent("""\
-            import faulthandler, sys, time
             started, cpu = time.monotonic(), time.process_time()
             def stage(name):
                 print(f'dsmoke seed stage: {name} wall_s={time.monotonic()-started:.3f} '
                       f'cpu_s={time.process_time()-cpu:.3f}', file=sys.stderr, flush=True)
 
-            # Use the parent's monotonic deadline so interpreter startup doesn't postpone the dump.
-            faulthandler.dump_traceback_later(max(0.001, float(sys.argv[2]) - started), exit=False)
             stage('importing seed modules')
             from core.vibe_agents import VibeAgentStore
             from storage import projects_service
@@ -481,21 +514,12 @@ class IsolatedDesktopRuntime:
             with engine.begin() as conn:
                 projects_service.create_project(conn, sys.argv[1], display_name='Smoke Workspace')
             stage('project created')
-            faulthandler.cancel_dump_traceback_later()
         """)
+        self._check_seed_watchdog()
         seed_started = time.monotonic()
-        dump_at = seed_started + SEED_STATE_TIMEOUT_SECONDS - _SEED_DUMP_MARGIN_SECONDS
         try:
-            res = subprocess.run(
-                [str(self.runtime_python), "-c", seed_code, str(self.work_dir), str(dump_at)],
-                cwd=str(self.repo_root),
-                env=self._runtime_env("seed"),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=SEED_STATE_TIMEOUT_SECONDS,
-                check=False,
+            res = self._run_seed_program(
+                seed_code, [str(self.work_dir)], limit=SEED_STATE_TIMEOUT_SECONDS, margin=_SEED_DUMP_MARGIN_SECONDS,
             )
         except subprocess.TimeoutExpired as exc:
             elapsed = time.monotonic() - seed_started
