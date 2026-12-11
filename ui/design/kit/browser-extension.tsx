@@ -68,6 +68,7 @@ type T = ReturnType<typeof useDraft>;
 
 const say = (t: T, text: Text) => t(text.zh, text.en);
 const hostOf = (origin: string) => new URL(origin).host;
+const stepsEn = (count: number) => `${count} ${count === 1 ? 'step' : 'steps'}`;
 
 /* ------------------------------------------------------------------ */
 /* Popup building blocks                                               */
@@ -85,6 +86,18 @@ function Popup({ children, signedIn = true, accountMenu = false }: { children: R
       <div className="flex flex-1 flex-col gap-4 px-4 py-4">{children}</div>
       <footer className="flex items-center border-t border-border px-4 py-2.5 text-xs text-muted"><span className="ml-auto">v1.0.0</span></footer>
     </div>
+  );
+}
+
+/** What turning on use without asking means, on one screen: in the popup and in Settings › Devices. */
+function DirectRisks() {
+  const t = useDraft();
+  return (
+    <ul className="flex flex-col gap-2.5 text-xs leading-5">
+      <li className="flex gap-2"><TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-gold-ink" /><span>{t('它会用你在网站上的登录身份；网页内容也可能误导它。', 'It uses your sign-ins on websites, and a web page can mislead it.')}</span></li>
+      <li className="flex gap-2"><Hand className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('付款、改密码、两步验证会停下等你；发送、删除会先问你。', 'It stops and waits for you at a payment, a password change, or two-step verification, and asks before sending or deleting.')}</span></li>
+      <li className="flex gap-2"><Power className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('随时可以在这里或「设置 › 设备」关掉。', 'Turn it off any time, here or in Settings › Devices.')}</span></li>
+    </ul>
   );
 }
 
@@ -339,6 +352,8 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
   // Which instances are connected or failed: the prototype's, or the frame's (`partial`: CoinSummer failed).
   const linked = proto.linked ?? (partial ? [MAX.id] : [MAX.id, ORG.id]);
   const failed = proto.failed ?? (partial ? [ORG.id] : []);
+  const offline = proto.offline ?? (!proto.driven && !partial ? [ORG.id] : []);
+  const avibeOld = proto.avibeOld ?? [];
   // The connected instances while a hand-over is live: the holder is marked, and disconnecting it says
   // first that the browser is taken back too.
   const inUseInstances = (holder: TabRequest) => (
@@ -394,7 +409,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
       const resultLinked = chosen.filter((id) => !resultFailed.includes(id));
       return (
         <Popup>
-          <Title sub={t('每个实例分别连接，一个没连上不影响另一个。', 'Each instance connects on its own; one failing does not affect the other.')}>
+          <Title sub={t('一个没连上不影响另一个。', 'One failing does not affect the other.')}>
             {resultFailed.length > 0
               ? t(`连上 ${resultLinked.length} 个，${resultFailed.length} 个没连上`, `${resultLinked.length} connected, ${resultFailed.length} not connected`)
               : t(`连上 ${resultLinked.length} 个`, `${resultLinked.length} connected`)}
@@ -446,13 +461,16 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
           <DirectUseRow on={directOn} />
           <SectionLabel>{t('实例', 'Instances')}</SectionLabel>
           <List>
-            {[MAX, ORG].map((instance) => {
+            {[MAX, ORG, ...(linked.includes(STUDIO.id) ? [STUDIO] : [])].map((instance) => {
               if (failed.includes(instance.id)) return <InstanceRow key={instance.id} instance={instance} status="failed" action={<Button size="compact" variant="outline" onClick={proto.on('retry', instance.id)}><RefreshCw />{t('重试', 'Retry')}</Button>} />;
               if (!linked.includes(instance.id)) return <InstanceRow key={instance.id} instance={instance} action={<Button size="compact" variant="default" onClick={proto.on('connect-one', instance.id)}>{t('连接', 'Connect')}</Button>} />;
-              // A frame shows CoinSummer offline; in the prototype every connected instance is online.
-              return <ConnectedRow key={instance.id} instance={instance} status={!proto.driven && !partial && instance.id === ORG.id ? 'offline' : 'online'} reveal={reveal === instance.id} />;
+              // An instance whose Avibe is older than the extension cannot be used until it is updated there.
+              if (avibeOld.includes(instance.id)) return <InstanceRow key={instance.id} instance={instance} status="update-instance" />;
+              // A frame shows CoinSummer offline; the prototype says which instances are.
+              return <ConnectedRow key={instance.id} instance={instance} status={offline.includes(instance.id) ? 'offline' : 'online'} reveal={reveal === instance.id} />;
             })}
           </List>
+          {avibeOld.length > 0 && <p className="text-2xs leading-4 text-muted">{t('Max 的 Avibe 版本比扩展旧：在那台电脑上更新 Avibe 后就能用。更新扩展不会改变这一行。', 'Max runs an older Avibe than this extension: update Avibe on that computer and it works again. Updating the extension does not change this row.')}</p>}
         </Popup>
       );
 
@@ -463,11 +481,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
           <Title sub={t('打开后，Agent 需要时自己新开标签页去做，不用每次等你点。', 'When on, an Agent opens its own new tabs when it needs them, without waiting for your click each time.')}>
             {t('免确认使用这个浏览器？', 'Use this browser without asking?')}
           </Title>
-          <ul className="flex flex-col gap-2.5 text-xs leading-5">
-            <li className="flex gap-2"><TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-gold-ink" /><span>{t('它会用你在网站上的登录身份；网页内容也可能误导它。', 'It uses your sign-ins on websites, and a web page can mislead it.')}</span></li>
-            <li className="flex gap-2"><Hand className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('付款、改密码、两步验证会停下等你；发送、删除会先问你。', 'It stops and waits for you at a payment, a password change, or two-step verification, and asks before sending or deleting.')}</span></li>
-            <li className="flex gap-2"><Power className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('随时可以在这里或「设置 › 设备」关掉。', 'Turn it off any time, here or in Settings › Devices.')}</span></li>
-          </ul>
+          <DirectRisks />
           <div className="flex gap-2">
             <Button variant="brand-gold" className="flex-1" onClick={proto.on('direct-confirm')}>{t('打开免确认', 'Turn on')}</Button>
             <Button variant="ghost" onClick={proto.on('back')}>{t('取消', 'Cancel')}</Button>
@@ -481,7 +495,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
         <Popup>
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="warning"><Zap className="size-3" />{t('Agent 正在使用 · 免确认', 'An Agent is using it · without asking')}</Badge>
-            <span className="text-xs text-muted">{t('11:02 起', 'since 11:02')}</span>
+            <span className="text-xs text-muted">{t(`${proto.since} 起`, `since ${proto.since}`)}</span>
           </div>
           <div>
             <div className="text-xs text-muted">{t('来自', 'From')}</div>
@@ -503,7 +517,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
     case 'switch-account':
       return (
         <Popup>
-          <Title sub={t(`现在登录的是 ${ACCOUNT}。切换账号会先退出它：这个浏览器和 2 个已连接实例的连接都删掉，正在进行的交出随即收回。`, `You are signed in as ${ACCOUNT}. Switching signs it out first: this browser’s links to its 2 connected instances are deleted, and a hand-over in progress is taken back.`)}>
+          <Title sub={t(`现在登录的是 ${ACCOUNT}。切换账号会先退出它：这个浏览器和 ${linked.length} 个已连接实例的连接都删掉，正在进行的交出随即收回。`, `You are signed in as ${ACCOUNT}. Switching signs it out first: this browser’s links to its ${linked.length} connected ${linked.length === 1 ? 'instance' : 'instances'} are deleted, and a hand-over in progress is taken back.`)}>
             {t('切换账号？', 'Switch account?')}
           </Title>
           <Note>{t('新账号登录后会列出它的实例，你再逐个确认连接；旧账号的实例不会带过去。', 'After you sign in, the new account’s instances are listed for you to confirm one by one; nothing carries over from the old account.')}</Note>
@@ -585,7 +599,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
         <Popup>
           <div className="flex items-center gap-2">
             <Badge variant="success">{t('已交出', 'Handed over')}</Badge>
-            <span className="text-xs text-muted">{t('11:02 起', 'since 11:02')}</span>
+            <span className="text-xs text-muted">{t(`${proto.since} 起`, `since ${proto.since}`)}</span>
           </div>
           <div>
             <div className="text-sm font-semibold">{say(t, lease.session)}</div>
@@ -638,15 +652,17 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
 
     case 'ended': {
       const reason = endReasonCopy(t)[proto.endReason ?? 4];
+      // Closed tabs (3) or a closed Chrome (7) leave no tabs to keep.
+      const tabsKept = ![3, 7].includes(proto.endReason ?? 4);
       return (
         <Popup>
           <div className="flex flex-col items-center gap-2 py-2 text-center">
             <div className="flex size-10 items-center justify-center rounded-xl bg-mint-soft text-mint-ink"><Check className="size-5" /></div>
             <div className="text-base font-semibold">{t('已收回', 'Taken back')}</div>
-            <p className="text-xs leading-5 text-muted">{reason.popup}{t('标签页都还在你这里。', ' The tabs stay with you.')}</p>
+            <p className="text-xs leading-5 text-muted">{reason.popup}{tabsKept && t('标签页都还在你这里。', ' The tabs stay with you.')}</p>
           </div>
           <div className="rounded-lg bg-field px-3 py-2 text-xs leading-5 text-muted">
-            {t(`${lease.session.zh} · ${lease.agent} · ${lease.instance.name} · ${proto.span.from}–${proto.span.to} · ${proto.span.steps} 步。会话里也记下了这次结束。`, `${lease.session.en} · ${lease.agent} · ${lease.instance.name} · ${proto.span.from}–${proto.span.to} · ${proto.span.steps} ${proto.span.steps === 1 ? 'step' : 'steps'}. The chat records the end too.`)}
+            {t(`${lease.session.zh} · ${lease.agent} · ${lease.instance.name} · ${proto.span.from}–${proto.span.to} · ${proto.span.steps} 步。会话里也记下了这次结束。`, `${lease.session.en} · ${lease.agent} · ${lease.instance.name} · ${proto.span.from}–${proto.span.to} · ${stepsEn(proto.span.steps)}. The chat records the end too.`)}
           </div>
           {waiting.length > 0 && <p className="text-center text-2xs leading-4 text-muted">{t(`还有 ${waiting.length} 个请求在等，再点开扩展就能回应。`, `${waiting.length} more ${waiting.length === 1 ? 'request is' : 'requests are'} waiting; open the extension again to answer.`)}</p>}
           <Button variant="default" className="w-full" onClick={proto.on('done')}>{t('完成', 'Done')}</Button>
@@ -751,7 +767,14 @@ export type TabCardState =
 /** The card the instance writes into the chat when an Agent asks for a tab (like the Health request
  *  card): one per request, it follows the request and then the lease to its end. Its expiry is the
  *  request's own (`TabRequest.expiresAt`), the same time the popup shows. */
-export function TabRequestCard({ state, request = REQUEST_MAX }: { state: TabCardState; request?: TabRequest }) {
+export function TabRequestCard({ state, request = REQUEST_MAX, cause, old = 'extension' }: {
+  state: TabCardState;
+  request?: TabRequest;
+  /** Why a request was cancelled when the chat did not cancel it: the browser was disconnected. */
+  cause?: 'disconnected';
+  /** Which side of a version mismatch is behind. */
+  old?: 'extension' | 'instance';
+}) {
   const t = useDraft();
   const proto = usePrototype();
   const reason = endReasonCopy(t)[proto.endReason ?? 0];
@@ -778,16 +801,20 @@ export function TabRequestCard({ state, request = REQUEST_MAX }: { state: TabCar
   const note: Record<TabCardState, ReactNode> = {
     waiting: t(`在 Chrome 打开要交出的标签页，点 Avibe 扩展图标，选「交出这个标签页」。${request.expiresAt} 前有效。`, `In Chrome, open the tab to hand over, click the Avibe extension icon, and choose “Hand over this tab”. Valid until ${request.expiresAt}.`),
     expiring: <span className="font-medium text-gold-ink">{t(`还剩 ${request.expiringIn ?? 1} 分钟：${request.expiresAt} 前没有交出，请求就过期。`, `${request.expiringIn ?? 1} min left: the request expires at ${request.expiresAt} unless you hand over a tab.`)}</span>,
-    active: t('11:02 交出 · 不限时 · Agent 做完会交还，你随时可以收回', 'Handed over at 11:02 · no time limit · the Agent hands it back when done; take it back any time'),
-    ended: t(`${reason.short} · ${proto.span.from}–${proto.span.to} · ${proto.span.steps} 步`, `${reason.short} · ${proto.span.from}–${proto.span.to} · ${proto.span.steps} ${proto.span.steps === 1 ? 'step' : 'steps'}`),
-    cancelled: t('请求已取消，什么也没交出。之后在 Chrome 里点这个请求不会生效。', 'The request was cancelled and nothing was handed over. Clicking it in Chrome afterwards has no effect.'),
+    active: t(`${proto.since} 交出 · 不限时 · Agent 做完会交还，你随时可以收回`, `Handed over at ${proto.since} · no time limit · the Agent hands it back when done; take it back any time`),
+    ended: t(`${reason.short} · ${proto.span.from}–${proto.span.to} · ${proto.span.steps} 步`, `${reason.short} · ${proto.span.from}–${proto.span.to} · ${stepsEn(proto.span.steps)}`),
+    cancelled: cause === 'disconnected'
+      ? t('浏览器已断开，请求随即取消，什么也没交出。', 'The browser was disconnected, so the request was cancelled; nothing was handed over.')
+      : t('请求已取消，什么也没交出。之后在 Chrome 里点这个请求不会生效。', 'The request was cancelled and nothing was handed over. Clicking it in Chrome afterwards has no effect.'),
     declined: t('你在 Chrome 里拒绝了这次请求。', 'You declined this request in Chrome.'),
     expired: t(`${request.expiresAt} 前没有交出，请求已过期。`, `Nothing was handed over by ${request.expiresAt}; the request expired.`),
     'no-browser': t('在 Chrome 安装 Avibe 扩展，登录并连接后，Agent 接着做。', 'Install the Avibe extension in Chrome, sign in, and connect; the Agent then carries on.'),
     connected: t(`Avibe 扩展已连接到 ${MAX.name}，Agent 接着做。`, `The Avibe extension is connected to ${MAX.name}; the Agent carries on.`),
     offline: t('Chrome 没有打开、扩展没连上，或者那台电脑在睡眠。这次请求没有发出，也不排队等待；浏览器回来后让 Agent 再试。', 'Chrome is not open, the extension is not connected, or that computer is asleep. The request was not sent and is not queued; ask the Agent again once the browser is back.'),
     busy: t('另一个会话正在用这个浏览器。那边收回后，你才能在 Chrome 里交出。', 'Another chat is using this browser. You can hand over a tab once that one is taken back.'),
-    update: t('那台电脑上的 Avibe 扩展版本太旧，在 Chrome 里更新扩展后再试。', 'The Avibe extension on that computer is too old. Update it in Chrome, then try again.'),
+    update: old === 'instance'
+      ? t('这个实例的 Avibe 比扩展旧，更新 Avibe 后再试。', 'This instance runs an older Avibe than the extension. Update Avibe, then try again.')
+      : t('那台电脑上的 Avibe 扩展版本太旧，在 Chrome 里更新扩展后再试。', 'The Avibe extension on that computer is too old. Update it in Chrome, then try again.'),
     blocked: t('那台电脑的 Chrome 由组织管理，策略不允许扩展使用调试权限。', 'Chrome on that computer is managed, and its policy does not allow the debugger permission.'),
   };
   const action: Partial<Record<TabCardState, ReactNode>> = {
@@ -812,7 +839,7 @@ export function TabRequestCard({ state, request = REQUEST_MAX }: { state: TabCar
         {(state === 'waiting' || state === 'expiring') && (
           <span className="text-xs leading-5 text-muted">
             {t('不在电脑前？', 'Away from the computer? ')}
-            <button type="button" className="font-medium text-primary-ink underline-offset-4 hover:underline" onClick={proto.on('open-direct-setting')}>{t('也可以打开免确认', 'You can let it go ahead without asking')}</button>
+            <button type="button" className="font-medium text-primary-ink underline-offset-4 hover:underline" onClick={proto.on('open-direct-setting')}>{t('在「设置 › 设备」里打开免确认', 'Turn on use without asking in Settings › Devices')}</button>
             {t('，Agent 会自己新开标签页。', ', and the Agent opens its own tabs.')}
           </span>
         )}
@@ -837,7 +864,7 @@ type Step = { tool?: string; target?: string; site?: string; marks?: Mark[]; say
  *  every other piece of work in the chat: header with the step count and time, Tools, close and fold;
  *  one row per step with its action, device, site and target. A reply of yours starts a new segment
  *  of the same record, never a second record. */
-export function BrowserStepsRecord({ variant = 'steps', count, direct = false, live = false }: {
+export function BrowserStepsRecord({ variant = 'steps', count, direct = false, live = false, durationMs }: {
   /** `lease`: one hand-over that downloads the invoice and then, after your reply, goes on to pay. */
   variant?: 'steps' | 'payment' | 'lease';
   /** Only the first `count` steps, as they arrive. */
@@ -846,6 +873,8 @@ export function BrowserStepsRecord({ variant = 'steps', count, direct = false, l
   direct?: boolean;
   /** Still going: the live card with its running clock. */
   live?: boolean;
+  /** How long the settled hand-over ran, so the panel matches the end record. */
+  durationMs?: number;
 }) {
   const t = useDraft();
   const proto = usePrototype();
@@ -900,7 +929,7 @@ export function BrowserStepsRecord({ variant = 'steps', count, direct = false, l
   }
   return (
     <ActivityChip
-      group={{ id: 'browser-lease', anchorMessageId: null, anchorPosition: 'after', open: false, status: 'done', steps: counted, durationMs: counted * 6_000, rows }}
+      group={{ id: 'browser-lease', anchorMessageId: null, anchorPosition: 'after', open: false, status: 'done', steps: counted, durationMs: durationMs ?? counted * 6_000, rows }}
       expanded={expanded}
       loading={false}
       onToggleGroup={() => setExpanded((open) => !open)}
@@ -922,7 +951,7 @@ export function LeaseEndRecord({ reason: index, steps = 14, from = '11:02', to =
       <span className="mt-0.5 shrink-0">{reason.icon}</span>
       <div className="min-w-0 flex-1">
         <span className="text-foreground">{reason.chat}</span>
-        <span className="ml-1.5">{t(`${from}–${to} · ${steps} 步`, `${from}–${to} · ${steps} steps`)}</span>
+        <span className="ml-1.5">{t(`${from}–${to} · ${steps} 步`, `${from}–${to} · ${stepsEn(steps)}`)}</span>
       </div>
       <span className="shrink-0 font-mono text-2xs">{to}</span>
     </div>
@@ -1021,6 +1050,9 @@ export function EndReasons() {
  *  (the same one as in the popup). */
 export function BrowserDetailFunctions({ inUse = true, direct = false }: { inUse?: boolean; direct?: boolean }) {
   const t = useDraft();
+  const proto = usePrototype();
+  // Turning it on here explains the same risks first, as the popup does.
+  const [confirming, setConfirming] = useState(false);
   return (
     <>
       <div className="px-6 py-2.5 max-md:px-5">
@@ -1048,8 +1080,17 @@ export function BrowserDetailFunctions({ inUse = true, direct = false }: { inUse
                 : t('关闭：Agent 只能请你交出已打开的标签页。', 'Off: Agents can only ask you to hand over a tab you have open.')}
             </div>
           </div>
-          <ToggleSwitch enabled={direct} onClick={() => undefined} label={t('免确认使用这个浏览器', 'Use this browser without asking')} />
+          <ToggleSwitch enabled={direct || confirming} onClick={direct ? proto.on('direct-off') ?? (() => undefined) : () => setConfirming((open) => !open)} label={t('免确认使用这个浏览器', 'Use this browser without asking')} />
         </div>
+        {confirming && !direct && (
+          <div className="ml-7 mt-3 flex flex-col gap-3 rounded-lg border border-gold/40 bg-gold-soft px-3 py-3">
+            <DirectRisks />
+            <div className="flex gap-2">
+              <Button size="sm" variant="brand-gold" onClick={() => { setConfirming(false); proto.on('direct-confirm')?.(); }}>{t('打开免确认', 'Turn on')}</Button>
+              <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>{t('取消', 'Cancel')}</Button>
+            </div>
+          </div>
+        )}
       </div>
     </>
   );

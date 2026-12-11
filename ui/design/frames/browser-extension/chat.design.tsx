@@ -67,7 +67,7 @@ const designFrames = frames([
       <TabRequestCard state="connected" />
     </>
   )),
-  card('request-card', '请求卡片 · 等你交出（也可以打开免确认）→ 使用中（不限时，带收回）→ 已收回（摘要原因）＋同一事件写的系统结束记录', DESKTOP, 420, () => (
+  card('request-card', '请求卡片 · 等你交出（可到「设置 › 设备」打开免确认）→ 使用中（不限时，带收回）→ 已收回（摘要原因）＋同一事件写的系统结束记录', DESKTOP, 420, () => (
     <>
       <TabRequestCard state="waiting" />
       <TabRequestCard state="active" />

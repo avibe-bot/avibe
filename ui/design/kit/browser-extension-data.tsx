@@ -75,6 +75,11 @@ export type PrototypeDriver = {
   failed?: string[];
   /** The last hand-over's span and step count, as its end record shows them. */
   span?: { from: string; to: string; steps: number };
+  /** When the live hand-over started ("11:02"). */
+  since?: string;
+  /** Connected instances that are offline, and those whose Avibe is older than the extension. */
+  offline?: string[];
+  avibeOld?: string[];
 };
 export const PrototypeContext = createContext<PrototypeDriver | null>(null);
 
@@ -94,6 +99,9 @@ export function usePrototype() {
     linked: driver?.linked,
     failed: driver?.failed,
     span: driver?.span ?? { from: '11:02', to: '11:31', steps: 14 },
+    since: driver?.since ?? '11:02',
+    offline: driver?.offline,
+    avibeOld: driver?.avibeOld,
   };
 }
 
