@@ -709,7 +709,7 @@ struct RehearsalBilingualPredicatesFixture {
             detail: .newConversationUnavailable, openConversationDiagnostic: sampleDiag, issuesBefore: 1
         )
         precondition(failedLine.hasSuffix(
-            " detail=new_conversation_unavailable nav_containers=9 inbox_items=1 workbench_links=1 new_in_bar=1 new_total=9 lookup_path=row_geometry center_tapped=true sheet_title_seen=true sheet_error_seen=false no_project_seen=false last_unmet=send_elsewhere plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=composer window_count=1 window_valid_count=1 window_w=440 window_h=956 web_w=unknown web_h=unknown inbox_frame=11,94,70,56 workbench_frame=31,94,70,56 new1_frame=50,64,64,32 new2_frame=50,94,48,48 issues_before=1"
+            " detail=new_conversation_unavailable entry=plus_sheet nav_containers=9 inbox_items=1 workbench_links=1 new_in_bar=1 new_total=9 lookup_path=row_geometry center_tapped=true sheet_title_seen=true sheet_error_seen=false no_project_seen=false last_unmet=send_elsewhere plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=composer window_count=1 window_valid_count=1 window_w=440 window_h=956 web_w=unknown web_h=unknown inbox_frame=11,94,70,56 workbench_frame=31,94,70,56 new1_frame=50,64,64,32 new2_frame=50,94,48,48 issues_before=1"
         ), failedLine)
         let coordNotOpenedDiag = RehearsalOpenConversationDiagnostic(
             navContainers: nil, inboxItems: nil, workbenchLinks: nil, newInBar: nil, newTotal: nil,
@@ -722,14 +722,38 @@ struct RehearsalBilingualPredicatesFixture {
             detail: .newConversationUnavailable, openConversationDiagnostic: coordNotOpenedDiag, issuesBefore: nil
         )
         precondition(coordNotOpenedLine.hasSuffix(
-            " detail=new_conversation_unavailable nav_containers=unknown inbox_items=unknown workbench_links=unknown new_in_bar=unknown new_total=unknown lookup_path=coordinate center_tapped=true sheet_title_seen=false sheet_error_seen=false no_project_seen=false last_unmet=sheet_not_opened plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=tabbar window_count=unknown window_valid_count=unknown window_w=unknown window_h=unknown web_w=unknown web_h=unknown inbox_frame=unknown workbench_frame=unknown new1_frame=unknown new2_frame=unknown"
+            " detail=new_conversation_unavailable entry=plus_sheet nav_containers=unknown inbox_items=unknown workbench_links=unknown new_in_bar=unknown new_total=unknown lookup_path=coordinate center_tapped=true sheet_title_seen=false sheet_error_seen=false no_project_seen=false last_unmet=sheet_not_opened plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=tabbar window_count=unknown window_valid_count=unknown window_w=unknown window_h=unknown web_w=unknown web_h=unknown inbox_frame=unknown workbench_frame=unknown new1_frame=unknown new2_frame=unknown"
         ), coordNotOpenedLine)
-        for (res, det) in [(RehearsalResult.passed, RehearsalDetail.ok), (.failed, .testIssue), (.skipped, .afterFailure)] {
+        let homePassLine = RehearsalRecordFormatter.formatRecord(
+            step: .openConversation, result: .passed, ms: 120,
+            detail: .ok, openConversationEntry: .homeComposer, openConversationDiagnostic: sampleDiag, issuesBefore: 1
+        )
+        precondition(homePassLine == "[rehearsal] step=open_conversation result=passed ms=120 detail=ok entry=home_composer issues_before=1", homePassLine)
+        let plusPassLine = RehearsalRecordFormatter.formatRecord(
+            step: .openConversation, result: .passed, ms: 900,
+            detail: .ok, openConversationEntry: .plusSheet, openConversationDiagnostic: sampleDiag, issuesBefore: nil
+        )
+        precondition(plusPassLine == "[rehearsal] step=open_conversation result=passed ms=900 detail=ok entry=plus_sheet", plusPassLine)
+        let homeFailDiag = RehearsalOpenConversationDiagnostic(
+            entry: .homeComposer,
+            navContainers: nil, inboxItems: nil, workbenchLinks: nil, newInBar: nil, newTotal: nil,
+            lookupPath: .none, centerTapped: false, sheetTitleSeen: false, sheetErrorSeen: false,
+            noProjectSeen: false, lastUnmet: .composerNotReady, plusTapReturned: .unknown,
+            sheetReady: .unknown, backTappedFirst: false, landingBy: .composer
+        )
+        let homeFailLine = RehearsalRecordFormatter.formatRecord(
+            step: .openConversation, result: .failed, ms: 15_000,
+            detail: .newConversationUnavailable, openConversationDiagnostic: homeFailDiag, issuesBefore: nil
+        )
+        precondition(homeFailLine.hasSuffix(
+            " detail=new_conversation_unavailable entry=home_composer nav_containers=unknown inbox_items=unknown workbench_links=unknown new_in_bar=unknown new_total=unknown lookup_path=none center_tapped=false sheet_title_seen=false sheet_error_seen=false no_project_seen=false last_unmet=composer_not_ready plus_tap_returned=unknown sheet_ready=unknown back_tapped_first=false landing_by=composer window_count=unknown window_valid_count=unknown window_w=unknown window_h=unknown web_w=unknown web_h=unknown inbox_frame=unknown workbench_frame=unknown new1_frame=unknown new2_frame=unknown"
+        ), homeFailLine)
+        for (res, det) in [(RehearsalResult.failed, RehearsalDetail.testIssue), (.skipped, .afterFailure)] {
             let line = RehearsalRecordFormatter.formatRecord(
                 step: .openConversation, result: res, ms: 10,
-                detail: det, openConversationDiagnostic: sampleDiag, issuesBefore: 1
+                detail: det, openConversationEntry: .homeComposer, openConversationDiagnostic: sampleDiag, issuesBefore: 1
             )
-            precondition(!line.contains("nav_containers=") && !line.contains("window_w="), line)
+            precondition(!line.contains("entry=") && !line.contains("nav_containers=") && !line.contains("window_w="), line)
         }
 
         // 12. Closed issue diagnostics: `issue_raw_value` (`0...9999` / `none`), run-wide
@@ -1819,6 +1843,99 @@ struct RehearsalBilingualPredicatesFixture {
         let blockingFile = screensTmpDir.appendingPathComponent("not-a-dir")
         try? Data("x".utf8).write(to: blockingFile)
         precondition(RehearsalFailureScreenshots.publish(plan: bothReadySmall, toDirectory: blockingFile.path) == nil)
+
+        // 15. Primary home-composer predicates (`homeComposer`, `matchesKnownHomeComposerPlaceholder`,
+        //     `isHomeComposerEmpty`) and pure `selectHomeComposer` state machine (ready, absent ->
+        //     fallback allowed, noProject/loadError/ambiguous/notReady/sendNotDisabled -> fail closed
+        //     without fallback, and mid-poll aborts).
+        for ok in [
+            "Tell the agent what you want…",
+            "和 Agent 聊点什么…",
+            "Tell the agent what you want, or hold to talk",
+            "和 Agent 聊点什么，或按住说话",
+        ] {
+            checkLabel(P.homeComposer, label: ok, placeholder: "", expected: true, context: "home-composer-label")
+            checkLabel(P.homeComposer, label: "", placeholder: ok, expected: true, context: "home-composer-placeholder")
+            precondition(P.matchesKnownHomeComposerPlaceholder(ok), "expected known home placeholder: \(ok)")
+            precondition(P.isHomeComposerEmpty(rawValue: ok, readAXPlaceholder: { nil }), "expected empty for known home placeholder: \(ok)")
+        }
+        for bad in [
+            "Message, or hold to talk",
+            "Type a message…",
+            "Type to queue while the agent works…",
+            "Describe what you want the agent to do…",
+            "Message Vibey, or hold to talk",
+            "Tell the agent what you want",
+            "Hello! Please reply with the code rehearsal-12345678.",
+        ] {
+            checkLabel(P.homeComposer, label: bad, placeholder: "", expected: false, context: "home-composer-reject-label")
+            checkLabel(P.homeComposer, label: "", placeholder: bad, expected: false, context: "home-composer-reject-placeholder")
+            precondition(!P.matchesKnownHomeComposerPlaceholder(bad), "unexpected home placeholder match: \(bad)")
+            precondition(!P.isHomeComposerEmpty(rawValue: bad, readAXPlaceholder: { nil }), "unexpected empty for: \(bad)")
+        }
+        precondition(P.isHomeComposerEmpty(rawValue: nil, readAXPlaceholder: { nil }))
+        precondition(P.isHomeComposerEmpty(rawValue: "", readAXPlaceholder: { nil }))
+        precondition(P.isHomeComposerEmpty(rawValue: "\n\u{200B} ", readAXPlaceholder: { nil }))
+        precondition(P.isHomeComposerEmpty(rawValue: "custom-placeholder", readAXPlaceholder: { "custom-placeholder" }))
+        precondition(!P.isHomeComposerEmpty(rawValue: 42, readAXPlaceholder: { "42" }))
+
+        struct StubHomeBox: Equatable {
+            let id: Int
+            let enabled: Bool
+            let empty: Bool
+        }
+        let readyBox = StubHomeBox(id: 1, enabled: true, empty: true)
+        let disabledBox = StubHomeBox(id: 2, enabled: false, empty: true)
+        let dirtyBox = StubHomeBox(id: 3, enabled: true, empty: false)
+
+        func runHomeSelector(
+            shouldContinue: () -> Bool = { true },
+            sheetOpen: Bool = false,
+            composers: [StubHomeBox] = [readyBox],
+            noProject: Bool = false,
+            loadError: Bool = false,
+            sendDisabled: Bool? = true
+        ) -> P.HomeComposerInspectionOutcome<StubHomeBox> {
+            P.selectHomeComposer(
+                shouldContinue: shouldContinue,
+                hasOpenNewSessionSheet: { sheetOpen },
+                loadHomeComposers: { composers },
+                hasNoProjectBanner: { noProject },
+                hasErrorBanner: { loadError },
+                isComposerEnabled: { $0.enabled },
+                isComposerEmpty: { $0.empty },
+                isHomeSendDisabledWhileEmpty: { sendDisabled }
+            )
+        }
+        precondition(runHomeSelector() == .ready(readyBox))
+        // Absent (0 home composers) or existing NewSessionSheet -> `.absent` (permits fallback `+`).
+        precondition(runHomeSelector(composers: []) == .absent)
+        precondition(runHomeSelector(composers: [], noProject: true, loadError: true) == .absent)
+        precondition(runHomeSelector(sheetOpen: true, composers: [readyBox]) == .absent)
+        // Once >= 1 home composer exists, every failure stays on `home_composer` (never `.absent`).
+        precondition(runHomeSelector(composers: [readyBox], noProject: true) == .noProject)
+        precondition(runHomeSelector(composers: [readyBox], loadError: true) == .loadError)
+        precondition(runHomeSelector(composers: [readyBox, disabledBox]) == .ambiguous(matchCount: 2))
+        precondition(runHomeSelector(composers: [disabledBox]) == .notReady)
+        precondition(runHomeSelector(composers: [dirtyBox]) == .notReady)
+        precondition(runHomeSelector(composers: [readyBox], sendDisabled: false) == .sendNotDisabled)
+        precondition(runHomeSelector(composers: [readyBox], sendDisabled: nil) == .aborted)
+        precondition(runHomeSelector(shouldContinue: { false }) == .aborted)
+        do {
+            var keep = true
+            var sendChecks = 0
+            let abortedMid = P.selectHomeComposer(
+                shouldContinue: { keep },
+                hasOpenNewSessionSheet: { false },
+                loadHomeComposers: { [readyBox] },
+                hasNoProjectBanner: { false },
+                hasErrorBanner: { false },
+                isComposerEnabled: { _ in keep = false; return true },
+                isComposerEmpty: { _ in true },
+                isHomeSendDisabledWhileEmpty: { sendChecks += 1; return true }
+            )
+            precondition(abortedMid == .aborted && sendChecks == 0)
+        }
 
         print("bilingual-predicates=ok")
     }

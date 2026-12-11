@@ -62,6 +62,7 @@ LINE = re.compile(
     r"(?: bar_kinds=[a-z,-]+ nav_kinds=[a-z,]+ composer_exists=(?:true|false) keyboard_up=(?:true|false)"
     r" listener_failure=(?:true|false) open_timeout=(?:true|false) web_error=(?:true|false))?)?)?"
     r"(?: agent_bubble=(?:true|false|unknown))?"
+    r"(?: entry=(?:home_composer|plus_sheet))?"
     r"(?: nav_containers=(?:unknown|[0-9]) inbox_items=(?:unknown|[0-9]) workbench_links=(?:unknown|[0-9])"
     r" new_in_bar=(?:unknown|[0-9]) new_total=(?:unknown|[0-9])"
     r" lookup_path=(?:name|semantic_nav|row_geometry|coordinate|none) center_tapped=(?:true|false) sheet_title_seen=(?:true|false)"
@@ -108,6 +109,7 @@ MAX_ISSUE_SOURCE = (
 )
 PASSED_SUFFIX = {
     "open_instance": NO_ISSUE.replace(TAP_RETURNED, TAP_LEFT_LIST) + " landing=workbench",
+    "open_conversation": " entry=home_composer",
     "agent_reply": " agent_bubble=unknown",
     "send_message": " composer_empty_by=empty",
 }
@@ -141,12 +143,20 @@ COMPOSER_UNREAD = (
 )
 CONVERSATION_ROW = b"[rehearsal] step=open_conversation result=failed ms=999999 detail=new_conversation_unavailable"
 CONVERSATION_DIAGNOSTICS = (
-    b" nav_containers=0 inbox_items=1 workbench_links=1 new_in_bar=2 new_total=2 lookup_path=none"
+    b" entry=plus_sheet nav_containers=0 inbox_items=1 workbench_links=1 new_in_bar=2 new_total=2 lookup_path=none"
     b" center_tapped=false sheet_title_seen=false sheet_error_seen=false no_project_seen=false"
     b" last_unmet=ambiguous plus_tap_returned=unknown sheet_ready=unknown back_tapped_first=false landing_by=composer"
     b" window_count=unknown window_valid_count=unknown window_w=unknown window_h=unknown web_w=440 web_h=868"
     b" inbox_frame=10,89,79,48 workbench_frame=30,89,79,48"
     b" new1_frame=48,89,48,48 new2_frame=52,89,48,48"
+)
+HOME_CONVERSATION_DIAGNOSTICS = (
+    b" entry=home_composer nav_containers=unknown inbox_items=unknown workbench_links=unknown new_in_bar=unknown"
+    b" new_total=unknown lookup_path=none center_tapped=false sheet_title_seen=false sheet_error_seen=false"
+    b" no_project_seen=false last_unmet=composer_not_ready plus_tap_returned=unknown sheet_ready=unknown"
+    b" back_tapped_first=false landing_by=composer window_count=unknown window_valid_count=unknown"
+    b" window_w=unknown window_h=unknown web_w=unknown web_h=unknown inbox_frame=unknown workbench_frame=unknown"
+    b" new1_frame=unknown new2_frame=unknown"
 )
 DEFAULT_DEVICE_ROW = b"[rehearsal] device=iphone-18-pro-max screen_w=0 screen_h=0\n"
 COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_STEP_SUMMARY", "GITHUB_PATH", "GITHUB_STATE")
@@ -1765,6 +1775,7 @@ def test_credential_publishes_closed_conversation_failure_and_keeps_run_red(cred
 
 
 @pytest.mark.parametrize(("old", "new"), [
+    (b" entry=plus_sheet", b""), (b"entry=plus_sheet", b"entry=unknown"), (b"entry=plus_sheet", b"entry=home_composer"),
     (b" nav_containers=0", b""), (b"nav_containers=0", b"nav_containers=10"),
     (b"inbox_items=1", b"inbox_items=01"), (b"workbench_links=1", b"workbench_links=-1"),
     (b"new_in_bar=2", b"new_in_bar=100"), (b"new_total=2", b"new_total=private@example.invalid"),
@@ -1810,7 +1821,7 @@ def test_password_scan_covers_conversation_geometry(tmp_path, password):
 @pytest.mark.parametrize("windows,valid", [(0, 0), (3, 0), (3, 2)])
 def test_conversation_invalid_window_retains_sampled_counts(tmp_path, windows, valid):
     diagnostics = (
-        b" nav_containers=0 inbox_items=1 workbench_links=0 new_in_bar=unknown new_total=2 lookup_path=none"
+        b" entry=plus_sheet nav_containers=0 inbox_items=1 workbench_links=0 new_in_bar=unknown new_total=2 lookup_path=none"
         b" center_tapped=false sheet_title_seen=false sheet_error_seen=false no_project_seen=false"
         b" last_unmet=invalid_window plus_tap_returned=unknown sheet_ready=unknown back_tapped_first=false landing_by=composer"
         + f" window_count={windows} window_valid_count={valid}".encode()
@@ -1846,7 +1857,7 @@ def test_conversation_window_reference_can_use_one_valid_window(tmp_path):
 
 def test_conversation_name_lookup_reports_only_sampled_fields(tmp_path):
     diagnostics = (
-        b" nav_containers=unknown inbox_items=unknown workbench_links=unknown new_in_bar=1 new_total=unknown lookup_path=name"
+        b" entry=plus_sheet nav_containers=unknown inbox_items=unknown workbench_links=unknown new_in_bar=1 new_total=unknown lookup_path=name"
         b" center_tapped=true sheet_title_seen=false sheet_error_seen=false no_project_seen=false"
         b" last_unmet=sheet_title plus_tap_returned=true sheet_ready=false back_tapped_first=false landing_by=composer"
         b" window_count=unknown window_valid_count=unknown window_w=unknown window_h=unknown"
@@ -1917,6 +1928,128 @@ def test_conversation_diagnostics_capture_selection_and_sheet_failures(tmp_path)
         rc, lines = _run_report(tmp_path, prefix + row + b"\n")
         assert rc == 1 and lines[OPEN_CONVERSATION].encode() == row
         assert lines[-1] == "[rehearsal] overall=failed failed_step=open_conversation"
+
+
+@pytest.mark.parametrize("entry", ("home_composer", "plus_sheet"))
+@pytest.mark.parametrize("raw_102", (False, True))
+def test_open_conversation_entry_counts_both_home_composer_and_fallback(tmp_path, entry, raw_102):
+    rows = (_raw_102_continued_rows() if raw_102 else CANDIDATES.copy())
+    rows[OPEN_CONVERSATION] = rows[OPEN_CONVERSATION].replace(b"entry=home_composer", f"entry={entry}".encode())
+    receipt = b"[rehearsal-completion] strict_issues=1\n" if raw_102 else b"[rehearsal-completion] strict_issues=0\n"
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(rows) + receipt)
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    verdict, body = _staged_report(rehearsal.render_report(
+        tmp_path, "success", "failed" if raw_102 else "passed", "exited", submission=True,
+    ))
+    expected_limit = b"issue_102_landing_probe" if raw_102 else b"none"
+    assert verdict == b"[rehearsal] verdict=counts limit=" + expected_limit + b"\n"
+    assert f"step=open_conversation result=passed ms=42 detail=ok entry={entry}".encode() in body
+
+
+@pytest.mark.parametrize("replacement", (b"", b" entry=unknown", b" entry=bot_home", b" entry=private@example.invalid"))
+def test_open_conversation_passed_requires_closed_entry(tmp_path, replacement):
+    rows = CANDIDATES.copy()
+    rows[OPEN_CONVERSATION] = rows[OPEN_CONVERSATION].replace(b" entry=home_composer", replacement)
+    rc, lines = _run_report(tmp_path, b"".join(rows))
+    assert rc == 1
+    assert lines[OPEN_CONVERSATION] == "[rehearsal] step=open_conversation result=failed ms=0 detail=missing_evidence"
+    assert lines[-1] == "[rehearsal] overall=failed failed_step=open_conversation"
+
+
+def test_open_conversation_entry_rejected_on_non_domain_outcomes_and_other_steps(tmp_path):
+    # Skipped or strict-issue open_conversation must never emit entry=
+    skipped = CANDIDATES[:OPEN_INSTANCE] + [
+        _step_row("open_instance", "failed", "not_hittable", NO_ISSUE.replace(TAP_RETURNED, " row_tap_returned=false post_tap_nav=unknown")),
+        b"[rehearsal] step=open_conversation result=skipped ms=0 detail=after_failure entry=home_composer\n",
+    ]
+    rc, lines = _run_report(tmp_path, b"".join(skipped), "failed")
+    assert rc == 1 and lines[OPEN_CONVERSATION].endswith("detail=missing_evidence")
+
+    test_issue = CANDIDATES[:OPEN_CONVERSATION] + [
+        b"[rehearsal] step=open_conversation result=failed ms=42 detail=test_issue"
+        b" issue_type=system issue_class=snapshot_timeout issue_raw_type=2 issue_raw_value=2"
+        b" issue_severity=unknown issue_is_failure=unknown issue_first_step=open_conversation"
+        b" issue_first_phase=step_body entry=home_composer\n",
+    ]
+    rc, lines = _run_report(tmp_path, b"".join(test_issue), "failed")
+    assert rc == 1 and lines[OPEN_CONVERSATION].endswith("detail=missing_evidence")
+
+    # Other steps must never emit entry=
+    other = CANDIDATES.copy()
+    other[0] = other[0].rstrip(b"\n") + b" entry=home_composer\n"
+    rc, lines = _run_report(tmp_path, b"".join(other))
+    assert rc == 1 and lines[0].endswith("detail=missing_evidence")
+
+
+@pytest.mark.parametrize(("gate", "no_project", "sheet_error"), [
+    (b"no_project", b"true", b"false"),
+    (b"sheet_error", b"false", b"true"),
+    (b"ambiguous", b"false", b"false"),
+    (b"composer_not_ready", b"false", b"false"),
+    (b"send_not_disabled", b"false", b"false"),
+    (b"none", b"false", b"false"),
+])
+def test_home_composer_failure_diagnostics_accept_closed_unmet_gates(tmp_path, gate, no_project, sheet_error):
+    diag = (
+        HOME_CONVERSATION_DIAGNOSTICS
+        .replace(b"last_unmet=composer_not_ready", b"last_unmet=" + gate)
+        .replace(b"no_project_seen=false", b"no_project_seen=" + no_project)
+        .replace(b"sheet_error_seen=false", b"sheet_error_seen=" + sheet_error)
+    )
+    row = CONVERSATION_ROW + diag
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_CONVERSATION]) + row + b"\n", "failed")
+    assert rc == 1 and lines[OPEN_CONVERSATION].encode() == row
+    assert lines[-1] == "[rehearsal] overall=failed failed_step=open_conversation"
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (b"lookup_path=none", b"lookup_path=name"),
+    (b"center_tapped=false", b"center_tapped=true"),
+    (b"sheet_title_seen=false", b"sheet_title_seen=true"),
+    (b"plus_tap_returned=unknown", b"plus_tap_returned=true"),
+    (b"sheet_ready=unknown", b"sheet_ready=false"),
+    (b"nav_containers=unknown", b"nav_containers=0"),
+    (b"inbox_items=unknown", b"inbox_items=1"),
+    (b"web_w=unknown web_h=unknown", b"web_w=440 web_h=956"),
+    (b"last_unmet=composer_not_ready", b"last_unmet=sheet_title"),
+    (b"last_unmet=composer_not_ready", b"last_unmet=invalid_window"),
+    (b"last_unmet=composer_not_ready", b"last_unmet=no_project"),
+    (b"last_unmet=composer_not_ready", b"last_unmet=sheet_error"),
+    (b"no_project_seen=false", b"no_project_seen=true"),
+    (b"sheet_error_seen=false", b"sheet_error_seen=true"),
+])
+def test_home_composer_failure_diagnostics_reject_inconsistent_fields(tmp_path, old, new):
+    assert old in HOME_CONVERSATION_DIAGNOSTICS
+    row = CONVERSATION_ROW + HOME_CONVERSATION_DIAGNOSTICS.replace(old, new, 1) + b"\n"
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:OPEN_CONVERSATION]) + row, "failed")
+    assert rc == 1 and lines[OPEN_CONVERSATION].endswith("detail=missing_evidence")
+
+
+@pytest.mark.parametrize("password", ("entry=home_composer", "entry=plus_sheet"))
+def test_password_scan_covers_conversation_entry(tmp_path, password):
+    rows = CANDIDATES.copy()
+    rows[OPEN_CONVERSATION] = rows[OPEN_CONVERSATION].replace(b"entry=home_composer", password.encode())
+    (tmp_path / "raw-rehearsal.log").write_bytes(b"".join(rows) + b"[rehearsal-completion] strict_issues=0\n")
+    (tmp_path / "voice.log").write_bytes(VOICE_PASS)
+    scan = _scan_report(tmp_path, sys.executable, status="passed", password=password)
+    assert (scan.returncode, scan.stdout, scan.stderr) == (1, b"true\n", b"")
+    assert not (tmp_path / "public-report.log").exists()
+
+
+@pytest.mark.parametrize(("entry", "status", "expected"), [
+    ("home_composer", "passed", b"counts limit=none"),
+    ("plus_sheet", "passed", b"counts limit=none"),
+    (None, "passed", b"fails reason=reviewer_step_unproven"),
+    ("unknown", "passed", b"fails reason=reviewer_step_unproven"),
+    ("unknown", None, b"fails reason=reviewer_step_unproven"),
+    (None, None, b"counts limit=none"),
+])
+def test_submission_verdict_enforces_entry_on_live_runs_and_preserves_historical(entry, status, expected):
+    steps = {step: ("passed", {}) for step in STEPS}
+    if entry is not None:
+        steps["open_conversation"] = ("passed", {"entry": entry})
+    extra = {"status": status, "xcode_wait": "exited", "final_strict_issues": "0"} if status is not None else {}
+    assert _submission_line(steps, **extra) == b"[rehearsal] verdict=" + expected + b"\n"
 
 
 @pytest.mark.parametrize(("markers", "expected"), [

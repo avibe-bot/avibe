@@ -40,9 +40,12 @@ def verify(executable: Path) -> tuple[int, int]:
     reader = runpy.run_path(str(READER))
     read_steps = reader["read_steps"]
     seen_steps = set()
+    conversation_pass_entries = set()
+    conversation_fail_entries = set()
     conversation_paths = set()
     conversation_contexts = set()
     geometry_cases = set()
+    home_unmet_cases = set()
     longest_conversation = 0
     longest_send_row = b""
     longest_send_prefix = b""
@@ -90,11 +93,18 @@ def verify(executable: Path) -> tuple[int, int]:
                     account_origins.update(fields["account_unknowns"].split(","))
                     if len(raw) > len(longest_account_row):
                         longest_account_row, longest_account_prefix = raw, prefix
+                if (step, result, detail) == ("open_conversation", "passed", "ok"):
+                    fields = dict(token.split("=", 1) for token in suffix.split())
+                    conversation_pass_entries.add(fields["entry"])
                 if (step, result, detail) == ("open_conversation", "failed", "new_conversation_unavailable"):
                     fields = dict(token.split("=", 1) for token in suffix.split())
+                    conversation_fail_entries.add(fields["entry"])
                     conversation_paths.add(fields["lookup_path"])
                     conversation_contexts.add("issues_before" in fields)
-                    geometry_cases.add(fields["last_unmet"])
+                    if fields["entry"] == "home_composer":
+                        home_unmet_cases.add(fields["last_unmet"])
+                    else:
+                        geometry_cases.add(fields["last_unmet"])
                     longest_conversation = max(longest_conversation, len(raw))
                     if len(raw) > CONVERSATION_LINE_BUDGET:
                         raise ValueError("Conversation diagnostics exceeded their closed-field byte budget")
@@ -105,6 +115,10 @@ def verify(executable: Path) -> tuple[int, int]:
             raise ValueError("Swift fixture failed")
     if seen_steps != set(reader["STEPS"]) or count <= 2**15 or set(continued_prefixes) != {b"tabbar", b"composer"}:
         raise ValueError("Swift fixtures did not cover the expected step, fingerprint and continuation matrix")
+    if conversation_pass_entries != {"home_composer", "plus_sheet"} or conversation_fail_entries != {"home_composer", "plus_sheet"}:
+        raise ValueError("Swift fixtures must cover both home_composer and plus_sheet entries on pass and failure")
+    if home_unmet_cases != {"no_project", "sheet_error", "ambiguous", "composer_not_ready", "send_not_disabled", "none"}:
+        raise ValueError("Swift fixtures must cover all closed home_composer unmet gates")
     if conversation_paths != {"name", "semantic_nav", "row_geometry", "coordinate", "none"} or conversation_contexts != {True, False}:
         raise ValueError("Swift fixtures must cover live and reserved conversation lookup paths, with and without a prior issue")
     if not {"invalid_window", "web_frame_invalid", "no_geometry_match", "ambiguous", "not_hittable", "anchor_missing", "sheet_not_opened"} <= geometry_cases:

@@ -290,11 +290,98 @@ enum RehearsalInstancePredicates {
         return str == placeholder ? .placeholder : .notEmpty
     }
 
+    static var homeComposerExactStrings: [String] {
+        unique(RehearsalInstanceCopy.homeInputPlaceholder + RehearsalInstanceCopy.voiceHomePlaceholder)
+    }
+
     static var homeComposer: NSPredicate {
         composer(
-            exact: RehearsalInstanceCopy.homeInputPlaceholder + RehearsalInstanceCopy.voiceHomePlaceholder,
+            exact: homeComposerExactStrings,
             templates: []
         )
+    }
+
+    /// Pure in-memory check whether an already-read composer value matches one of `homeComposer`'s
+    /// known exact placeholders (`workbench.home.inputPlaceholder` / `voice.composer.homePlaceholder`).
+    static func matchesKnownHomeComposerPlaceholder(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return homeComposerExactStrings.contains(where: { text.utf8.elementsEqual($0.utf8) })
+    }
+
+    /// Pure in-memory emptiness check for the home inline composer before typing.
+    /// Accepts `nil`, `""`, whitespace/zero-width-only text, exact AX `placeholderValue`, or exact
+    /// known `homeComposer` placeholder strings (for WKWebView surfaces where placeholder text is
+    /// exposed via `value` while `placeholderValue` is nil/empty).
+    static func isHomeComposerEmpty(
+        rawValue: Any?,
+        readAXPlaceholder: () -> String?
+    ) -> Bool {
+        let base = classifySendComposerEmpty(rawValue: rawValue, readAXPlaceholder: readAXPlaceholder)
+        if base.isEmpty { return true }
+        guard let str = rawValue as? String else { return false }
+        return matchesKnownHomeComposerPlaceholder(str)
+    }
+
+    enum HomeComposerInspectionOutcome<Element> {
+        case ready(Element)
+        case absent
+        case noProject
+        case loadError
+        case ambiguous(matchCount: Int)
+        case notReady
+        case sendNotDisabled
+        case aborted
+    }
+
+    /// Pure-Foundation selector for `open_conversation`'s primary home-composer path (used directly
+    /// by BOTH live `inspectHomeComposer` and offline predicate fixtures):
+    /// - Returns `.absent` when an existing `NewSessionSheet` is open or when zero home composers
+    ///   match (the ONLY case allowed to fall back to the legacy `+` / `NewSessionSheet` path).
+    /// - Once >= 1 home composer matches, fails closed on `noProject`, `loadError`, `ambiguous`,
+    ///   `notReady` (disabled or non-empty), or `sendNotDisabled` without ever falling back to `+`.
+    static func selectHomeComposer<Composer>(
+        shouldContinue: () -> Bool = { true },
+        hasOpenNewSessionSheet: () -> Bool,
+        loadHomeComposers: () -> [Composer],
+        hasNoProjectBanner: () -> Bool,
+        hasErrorBanner: () -> Bool,
+        isComposerEnabled: (Composer) -> Bool,
+        isComposerEmpty: (Composer) -> Bool,
+        isHomeSendDisabledWhileEmpty: () -> Bool?
+    ) -> HomeComposerInspectionOutcome<Composer> {
+        guard shouldContinue() else { return .aborted }
+        let sheetOpen = hasOpenNewSessionSheet()
+        guard shouldContinue() else { return .aborted }
+        if sheetOpen { return .absent }
+
+        let matches = loadHomeComposers()
+        guard shouldContinue() else { return .aborted }
+        if matches.isEmpty { return .absent }
+
+        let noProject = hasNoProjectBanner()
+        guard shouldContinue() else { return .aborted }
+        if noProject { return .noProject }
+
+        let hasError = hasErrorBanner()
+        guard shouldContinue() else { return .aborted }
+        if hasError { return .loadError }
+
+        if matches.count > 1 { return .ambiguous(matchCount: matches.count) }
+        let box = matches[0]
+
+        let enabled = isComposerEnabled(box)
+        guard shouldContinue() else { return .aborted }
+        guard enabled else { return .notReady }
+
+        let empty = isComposerEmpty(box)
+        guard shouldContinue() else { return .aborted }
+        guard empty else { return .notReady }
+
+        guard let sendDisabled = isHomeSendDisabledWhileEmpty(), shouldContinue() else {
+            return .aborted
+        }
+        guard sendDisabled else { return .sendNotDisabled }
+        return .ready(box)
     }
 
     static var accountAvatarLabel: NSPredicate {
@@ -1716,6 +1803,11 @@ struct RehearsalOpenInstanceObservation: Equatable {
     }
 }
 
+enum RehearsalConversationEntry: String, CaseIterable, Equatable {
+    case homeComposer = "home_composer"
+    case plusSheet = "plus_sheet"
+}
+
 enum RehearsalOpenConversationLookupPath: String, CaseIterable, Equatable {
     case name
     case semanticNav = "semantic_nav" // historical contract token only; live lookup never emits it
@@ -1803,6 +1895,7 @@ enum RehearsalDiagFrame: Equatable {
 /// Counts and dimension/frame values come strictly from the deciding lookup poll (never
 /// fabricated by post-failure reads); `unknown` marks any unobserved metric or invalid reference.
 struct RehearsalOpenConversationDiagnostic: Equatable {
+    let entry: RehearsalConversationEntry
     let navContainers: Int?
     let inboxItems: Int?
     let workbenchLinks: Int?
@@ -1830,6 +1923,7 @@ struct RehearsalOpenConversationDiagnostic: Equatable {
     let new2Frame: RehearsalDiagFrame
 
     init(
+        entry: RehearsalConversationEntry = .plusSheet,
         navContainers: Int?,
         inboxItems: Int?,
         workbenchLinks: Int?,
@@ -1856,6 +1950,7 @@ struct RehearsalOpenConversationDiagnostic: Equatable {
         new1Frame: RehearsalDiagFrame = .unknown,
         new2Frame: RehearsalDiagFrame = .unknown
     ) {
+        self.entry = entry
         self.navContainers = navContainers
         self.inboxItems = inboxItems
         self.workbenchLinks = workbenchLinks
@@ -1888,6 +1983,7 @@ struct RehearsalOpenConversationDiagnostic: Equatable {
             value.map { "\(RehearsalRecordFormatter.clampOpenConversationCount($0))" } ?? "unknown"
         }
         let tokens: [String] = [
+            "entry=\(entry.rawValue)",
             "nav_containers=\(countToken(navContainers))",
             "inbox_items=\(countToken(inboxItems))",
             "workbench_links=\(countToken(workbenchLinks))",
@@ -2875,6 +2971,7 @@ enum RehearsalRecordFormatter {
         ms: Int,
         detail: RehearsalDetail,
         observation: RehearsalOpenInstanceObservation? = nil,
+        openConversationEntry: RehearsalConversationEntry? = nil,
         openConversationDiagnostic: RehearsalOpenConversationDiagnostic? = nil,
         sendMessageDiagnostic: RehearsalSendMessageDiagnostic? = nil,
         sendComposerEmptyBy: RehearsalComposerEmptyBy? = nil,
@@ -2887,6 +2984,11 @@ enum RehearsalRecordFormatter {
         let suffix: String
         if step == .openInstance, result != .skipped, let observation {
             suffix = observation.suffix
+        } else if step == .openConversation,
+                  result == .passed,
+                  detail == .ok,
+                  let openConversationEntry {
+            suffix = " entry=\(openConversationEntry.rawValue)"
         } else if step == .openConversation,
                   result == .failed,
                   detail == .newConversationUnavailable,
@@ -3452,6 +3554,8 @@ struct RehearsalOpenInstanceStability {
         hasBudget(at: now)
     }
 }
+extension RehearsalInstancePredicates.HomeComposerInspectionOutcome: Equatable where Element: Equatable {}
+
 // END REHEARSAL INSTANCE PREDICATES
 
 /// Exactly one review run, on a new simulator. XCTest's own output is private to the runner;
@@ -4200,9 +4304,14 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             )
             return hadIssue ? (.failed, .testIssue) : (.failed, .wrongLanding)
         }
+        var openConversationEntry: RehearsalConversationEntry?
         var openConversationDiag: OpenConversationDiagnostic?
         step(
             .openConversation,
+            openConversationEntry: { outcome in
+                guard outcome.0 == .passed, outcome.1 == .ok else { return nil }
+                return openConversationEntry
+            },
             openConversationDiagnostic: { outcome in
                 guard outcome.0 == .failed, outcome.1 == .newConversationUnavailable else { return nil }
                 return openConversationDiag
@@ -4211,6 +4320,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             let baseline = activeStepIssueBaseline ?? issueCount
             let landingBy = RehearsalOpenConversationLandingBy(openLanding: settledOpenLanding)
             let result = openNewConversation(in: app, web: web, baseline: baseline, landingBy: landingBy)
+            openConversationEntry = result.entry
             openConversationDiag = result.diagnostic
             return result.outcome
         }
@@ -4232,22 +4342,42 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
         ) {
             let baseline = activeStepIssueBaseline ?? issueCount
+            guard issueCount == baseline, let entry = openConversationEntry else {
+                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+            }
+            let box: XCUIElement
+            let sendRoot: XCUIElement
+            let scrollTarget: XCUIElement?
+            switch entry {
+            case .homeComposer:
+                let homeOutcome = inspectHomeComposer(in: web, shouldContinue: { issueCount == baseline })
+                guard issueCount == baseline, case .ready(let homeBox) = homeOutcome else {
+                    return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+                }
+                box = homeBox
+                sendRoot = web
+                scrollTarget = web
+            case .plusSheet:
+                guard let sheetState = inspectNewSessionSheet(in: web, shouldContinue: { issueCount == baseline }),
+                      issueCount == baseline,
+                      sheetState.isReady,
+                      let sheetBox = sheetState.uniqueComposer else {
+                    return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+                }
+                box = sheetBox
+                // Freeze the proven unique sheet dialog as the Send root so an underlying `Send`
+                // outside the dialog can never be tapped if the sheet's own `Send` is not yet ready;
+                // only heading-only sheets (no dialog role) keep full-`web` Send lookup.
+                sendRoot = sheetState.sheetDialog ?? web
+                scrollTarget = nil
+            }
             guard issueCount == baseline,
-                  let sheetState = inspectNewSessionSheet(in: web, shouldContinue: { issueCount == baseline }),
-                  issueCount == baseline,
-                  sheetState.isReady,
-                  let box = sheetState.uniqueComposer,
-                  issueCount == baseline,
                   markerCount(marker, in: web) == 0,
                   issueCount == baseline,
-                  tap(box, within: 10, baseline: baseline),
+                  tap(box, within: 10, scroll: scrollTarget, baseline: baseline),
                   issueCount == baseline else {
                 return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
             }
-            // Freeze the proven unique sheet dialog as the Send root so an underlying `Send`
-            // outside the dialog can never be tapped if the sheet's own `Send` is not yet ready;
-            // only heading-only sheets (no dialog role) keep full-`web` Send lookup.
-            let sendRoot = sheetState.sheetDialog ?? web
             let draft = "Hello! Please reply with the code \(marker)."
             box.typeText(draft)
             guard issueCount == baseline else { return (.failed, .testIssue) }
@@ -4589,6 +4719,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     private func step(
         _ step: Step,
         observation: (Outcome) -> OpenInstanceObservation? = { _ in nil },
+        openConversationEntry: (Outcome) -> RehearsalConversationEntry? = { _ in nil },
         openConversationDiagnostic: (Outcome) -> OpenConversationDiagnostic? = { _ in nil },
         sendMessageDiagnostic: (Outcome) -> RehearsalSendMessageDiagnostic? = { _ in nil },
         sendComposerEmptyBy: (Outcome) -> RehearsalComposerEmptyBy? = { _ in nil },
@@ -4659,6 +4790,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             ms: ms,
             detail: outcome.1,
             observation: resolvedObservation,
+            openConversationEntry: openConversationEntry(outcome),
             openConversationDiagnostic: openConversationDiagnostic(outcome),
             sendMessageDiagnostic: sendMessageDiagnostic(outcome),
             sendComposerEmptyBy: sendComposerEmptyBy(outcome),
@@ -6785,6 +6917,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         let snap = lookupSample.geometrySnapshot
 
         return OpenConversationDiagnostic(
+            entry: .plusSheet,
             navContainers: lookupSample.navContainers,
             inboxItems: lookupSample.inboxItems,
             workbenchLinks: lookupSample.workbenchLinks,
@@ -6813,41 +6946,220 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         )
     }
 
+    private func matchingHomeComposers(
+        in scope: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> [XCUIElement]? {
+        guard shouldContinue() else { return nil }
+        let predicate = RehearsalInstancePredicates.homeComposer
+        let textViews = scope.textViews.matching(predicate).allElementsBoundByIndex.filter {
+            shouldContinue() && $0.exists
+        }
+        guard shouldContinue() else { return nil }
+        let textFields = scope.textFields.matching(predicate).allElementsBoundByIndex.filter {
+            shouldContinue() && $0.exists
+        }
+        guard shouldContinue() else { return nil }
+        return textViews + textFields
+    }
+
+    private func checkHomeSendDisabledWhileEmpty(
+        in web: XCUIElement,
+        shouldContinue: () -> Bool = { true }
+    ) -> Bool? {
+        guard shouldContinue() else { return nil }
+        let webSends = web.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).allElementsBoundByIndex
+        guard shouldContinue() else { return nil }
+        guard webSends.count == 1 else { return false }
+        let button = webSends[0]
+        let exists = button.exists
+        guard shouldContinue() else { return nil }
+        guard exists else { return false }
+        let enabled = button.isEnabled
+        guard shouldContinue() else { return nil }
+        return !enabled
+    }
+
+    /// Single-poll inspection of the 3.2.12+ home inline composer (`MemberHome`), delegating to the
+    /// shared pure `selectHomeComposer` state machine. Matches `homeComposer` (`voice.composer.homePlaceholder`
+    /// and `workbench.home.inputPlaceholder`, EN/ZH) across both `textViews` and `textFields`, with
+    /// zero Bot-name recognition and no `+` or sheet interaction.
+    private func inspectHomeComposer(
+        in web: XCUIElement,
+        onComposerObserved: () -> Void = {},
+        shouldContinue: () -> Bool = { true }
+    ) -> RehearsalInstancePredicates.HomeComposerInspectionOutcome<XCUIElement> {
+        var loadedAborted = false
+        let outcome = RehearsalInstancePredicates.selectHomeComposer(
+            shouldContinue: { shouldContinue() && !loadedAborted },
+            hasOpenNewSessionSheet: {
+                self.isNewSessionSheetVisible(in: web, shouldContinue: shouldContinue)
+            },
+            loadHomeComposers: {
+                guard let matches = self.matchingHomeComposers(in: web, shouldContinue: shouldContinue) else {
+                    loadedAborted = true
+                    return []
+                }
+                if !matches.isEmpty {
+                    onComposerObserved()
+                }
+                return matches
+            },
+            hasNoProjectBanner: {
+                self.text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists
+            },
+            hasErrorBanner: {
+                let loadError = self.text(matching: RehearsalInstancePredicates.newSessionLoadErrorLabel, in: web).exists
+                guard shouldContinue() else { return false }
+                if loadError { return true }
+                return self.text(matching: RehearsalInstancePredicates.newSessionCreateFailedLabel, in: web).exists
+            },
+            isComposerEnabled: { box in
+                box.isEnabled
+            },
+            isComposerEmpty: { box in
+                let rawValue = box.value
+                guard shouldContinue() else { return false }
+                return RehearsalInstancePredicates.isHomeComposerEmpty(
+                    rawValue: rawValue,
+                    readAXPlaceholder: {
+                        guard shouldContinue() else { return nil }
+                        return box.placeholderValue
+                    }
+                )
+            },
+            isHomeSendDisabledWhileEmpty: {
+                self.checkHomeSendDisabledWhileEmpty(in: web, shouldContinue: shouldContinue)
+            }
+        )
+        return loadedAborted ? .aborted : outcome
+    }
+
     private func openNewConversation(
         in app: XCUIApplication,
         web: XCUIElement,
         baseline: Int,
         landingBy: RehearsalOpenConversationLandingBy
-    ) -> (outcome: Outcome, diagnostic: OpenConversationDiagnostic?) {
-        // Locate the member account's center `+` button via three paths inside the fixed 15s
-        // lookup deadline (first 12s for element lookup, final <=3s reserved strictly inside the
-        // same 15s deadline for the guarded single `coordinate` fallback):
-        // 0) unique hittable dedicated-name ("New chat" / "新建会话") WebView button (`name`),
-        // 1) `#5146` row-relative geometry anchored to Inbox/Workbench/(optional Capabilities)
-        //    against WebView frame first (`row_geometry`),
-        // 2) guarded single `web.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: ...))` tap
-        //    (`coordinate`), verified solely by the existing `NewSessionSheet` gate.
-        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+    ) -> (outcome: Outcome, entry: RehearsalConversationEntry?, diagnostic: OpenConversationDiagnostic?) {
+        // Primary path (`entry=home_composer`): on 3.2.12+, the member home already exposes the
+        // inline composer above the bottom tab bar (with the first project preselected). Use it
+        // directly without tapping `+`, opening `NewSessionSheet`, or recognizing any Bot name.
+        //
+        // Closed fallback (`entry=plus_sheet`): ONLY when zero home composers are observed across
+        // the presence grace window (legacy instances without a main Bot / home composer), locate
+        // the center `+` button (`name` -> `row_geometry` -> guarded `coordinate`) and wait for
+        // `NewSessionSheet`.
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
         var backTappedFirst = false
         let inboxLinkVisible = hittable(web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch)
-        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
         let inboxVisible = inboxLinkVisible
             || hittable(web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch)
-        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
         if !inboxVisible {
             // Single non-blocking Back probe: avoids 5s text-dependent blocking when Inbox text
             // does not match on the Workbench page while still leaving a pushed chat screen first.
             let backButton = web.buttons.matching(RehearsalInstancePredicates.chatBackLabel).firstMatch
             let backReady = hittable(backButton)
-            guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+            guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
             if backReady {
                 backButton.tap()
-                guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+                guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
                 backTappedFirst = true
             }
         }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
+
+        // Phase 0: primary home inline composer (`entry=home_composer`). Wait up to a short
+        // presence grace window (5s when returning via Back or when `open_instance` landed via
+        // composer; 2s on tabbar-only landings); once any home composer is seen, stay on this
+        // path up to 15s total and fail closed without ever falling back to `+`.
+        let homeStart = ProcessInfo.processInfo.systemUptime
+        let homePresenceDeadline = homeStart + ((backTappedFirst || landingBy == .composer) ? 5 : 2)
+        let homeReadyDeadline = homeStart + 15
+        var homeComposerObserved = false
+        var lastHomeOutcome: RehearsalInstancePredicates.HomeComposerInspectionOutcome<XCUIElement>?
+        while issueCount == baseline {
+            let currentDeadline = { homeComposerObserved ? homeReadyDeadline : homePresenceDeadline }
+            guard ProcessInfo.processInfo.systemUptime < currentDeadline() else { break }
+            let homeActive: () -> Bool = {
+                self.issueCount == baseline && ProcessInfo.processInfo.systemUptime < currentDeadline()
+            }
+            let outcome = inspectHomeComposer(
+                in: web,
+                onComposerObserved: { homeComposerObserved = true },
+                shouldContinue: homeActive
+            )
+            guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
+            switch outcome {
+            case .aborted:
+                break
+            case .ready:
+                return ((.passed, .ok), .homeComposer, nil)
+            case .noProject:
+                homeComposerObserved = true
+                lastHomeOutcome = .noProject
+                // Terminal on MemberHome: no projects exist for starting a chat.
+                break
+            case .loadError, .ambiguous, .notReady, .sendNotDisabled:
+                homeComposerObserved = true
+                lastHomeOutcome = outcome
+                let remaining = homeReadyDeadline - ProcessInfo.processInfo.systemUptime
+                if remaining > 0 && issueCount == baseline {
+                    Thread.sleep(forTimeInterval: min(0.4, remaining))
+                }
+                continue
+            case .absent:
+                let nextDeadline = homeComposerObserved ? homeReadyDeadline : homePresenceDeadline
+                let remaining = nextDeadline - ProcessInfo.processInfo.systemUptime
+                if remaining > 0 && issueCount == baseline {
+                    Thread.sleep(forTimeInterval: min(0.4, remaining))
+                }
+                continue
+            }
+            break
+        }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
+        if homeComposerObserved {
+            let (noProjectSeen, sheetErrorSeen, lastUnmet): (Bool, Bool, RehearsalOpenConversationUnmetGate)
+            switch lastHomeOutcome {
+            case .noProject:
+                (noProjectSeen, sheetErrorSeen, lastUnmet) = (true, false, .noProject)
+            case .loadError:
+                (noProjectSeen, sheetErrorSeen, lastUnmet) = (false, true, .sheetError)
+            case .ambiguous:
+                (noProjectSeen, sheetErrorSeen, lastUnmet) = (false, false, .ambiguous)
+            case .notReady:
+                (noProjectSeen, sheetErrorSeen, lastUnmet) = (false, false, .composerNotReady)
+            case .sendNotDisabled:
+                (noProjectSeen, sheetErrorSeen, lastUnmet) = (false, false, .sendNotDisabled)
+            case .absent, .aborted, .ready, nil:
+                (noProjectSeen, sheetErrorSeen, lastUnmet) = (false, false, .none)
+            }
+            let diag = OpenConversationDiagnostic(
+                entry: .homeComposer,
+                navContainers: nil,
+                inboxItems: nil,
+                workbenchLinks: nil,
+                newInBar: nil,
+                newTotal: nil,
+                lookupPath: .none,
+                centerTapped: false,
+                sheetTitleSeen: false,
+                sheetErrorSeen: sheetErrorSeen,
+                noProjectSeen: noProjectSeen,
+                lastUnmet: lastUnmet,
+                plusTapReturned: .unknown,
+                sheetReady: .unknown,
+                backTappedFirst: backTappedFirst,
+                landingBy: landingBy
+            )
+            return ((.failed, .newConversationUnavailable), .homeComposer, diag)
+        }
+
+        // Closed fallback (`entry=plus_sheet`): home composer was absent.
         if text(matching: RehearsalInstancePredicates.noProjectForChatLabel, in: web).exists {
-            guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+            guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
             let diag = finalizeOpenConversationFailureDiagnostic(
                 lookupSample: OpenConversationLookupSample(
                     navContainers: nil,
@@ -6865,9 +7177,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 backTappedFirst: backTappedFirst,
                 landingBy: landingBy
             )
-            return ((.failed, .newConversationUnavailable), diag)
+            return ((.failed, .newConversationUnavailable), .plusSheet, diag)
         }
-        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
         // Phase 1: lookup bounded by one shared absolute monotonic 15s deadline + fixed
         // strict-issue baseline. First 12s run element paths (`name` + `row_geometry`); the final
         // <=3s (strictly within `lookupDeadline`) are reserved for the guarded single `coordinate`
@@ -6919,7 +7231,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 centerTapped = true
                 plusTapReturned = .false
                 center.tap()
-                guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+                guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
                 plusTapReturned = .true
                 break
             }
@@ -6929,7 +7241,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 Thread.sleep(forTimeInterval: min(0.4, remaining))
             }
         }
-        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
         if !centerTapped && !abortLookupEarly && lookupActive() {
             let guardDecision = evaluateLiveCoordinateTapGuard(
                 in: app,
@@ -6937,7 +7249,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 landingBy: landingBy,
                 shouldContinue: lookupActive
             )
-            guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+            guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
             switch guardDecision {
             case .tap(let normalizedY):
                 if lookupActive() {
@@ -6957,7 +7269,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                     centerTapped = true
                     plusTapReturned = .false
                     targetCoordinate.tap()
-                    guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+                    guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
                     plusTapReturned = .true
                 }
             case .webFrameInvalid:
@@ -6981,7 +7293,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 break
             }
         }
-        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
         guard centerTapped, plusTapReturned == .true else {
             let baseSample = lastCompleteLookupSample ?? OpenConversationLookupSample(
                 navContainers: nil,
@@ -7001,7 +7313,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 backTappedFirst: backTappedFirst,
                 landingBy: landingBy
             )
-            return ((.failed, .newConversationUnavailable), diag)
+            return ((.failed, .newConversationUnavailable), .plusSheet, diag)
         }
         // Phase 2: `NewSessionSheet` readiness bounded by its own independent shared absolute
         // monotonic 15s deadline + fixed strict-issue baseline (`NewSessionSheet` automatically
@@ -7031,9 +7343,9 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 Thread.sleep(forTimeInterval: min(0.4, remaining))
             }
         }
-        guard issueCount == baseline else { return ((.failed, .testIssue), nil) }
+        guard issueCount == baseline else { return ((.failed, .testIssue), nil, nil) }
         if sheetReady {
-            return ((.passed, .ok), nil)
+            return ((.passed, .ok), .plusSheet, nil)
         }
         let baseSample = lastCompleteLookupSample ?? OpenConversationLookupSample(
             navContainers: nil,
@@ -7053,7 +7365,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             backTappedFirst: backTappedFirst,
             landingBy: landingBy
         )
-        return ((.failed, .newConversationUnavailable), diag)
+        return ((.failed, .newConversationUnavailable), .plusSheet, diag)
     }
 
     private func uniqueNewSessionComposer(
