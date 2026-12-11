@@ -15,10 +15,11 @@ import type { VaultRequest } from '@/context/ApiContext';
 import { VaultApprovalDialog } from './vault-approval-dialog';
 
 const api = vi.hoisted(() => ({ getVaultRequest: vi.fn() }));
-const shell = vi.hoisted(() => ({ desktop: false, opened: [] as unknown[] }));
+const shell = vi.hoisted(() => ({ desktop: false, prfFallback: false, opened: [] as unknown[] }));
 vi.mock('@/context/ApiContext', async (original) => ({ ...await original<typeof import('@/context/ApiContext')>(), useApi: () => api }));
 vi.mock('@/lib/vaultBrowserHandoff', () => ({
-  useVaultPasskeyHandoff: () => (shell.desktop ? 'desktop' : null),
+  useVaultPasskeyHandoff: () => shell.prfFallback ? 'fallback' : shell.desktop ? 'desktop' : null,
+  useVaultPasskeyPrfFallback: () => shell.prfFallback,
   openVaultsInBrowser: (step: unknown) => { shell.opened.push(step); },
 }));
 vi.mock('./vault-approval-card', () => ({
@@ -45,7 +46,7 @@ const show = (request: VaultRequest | null) => render(
   { wrapper: MemoryRouter },
 );
 
-beforeEach(() => { shell.desktop = false; shell.opened = []; });
+beforeEach(() => { shell.desktop = false; shell.prfFallback = false; shell.opened = []; });
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 it('reads a summary in full by its id, then mounts the card on the full request', async () => {
@@ -71,6 +72,13 @@ it('decides the browser hand-off from the full request, after the read', async (
   expect(screen.queryByTestId('card')).toBeNull();
   fireEvent.click(button);
   expect(shell.opened).toEqual([{ kind: 'request', requestId: 'vrq_btc' }]);
+});
+
+it('explains a confirmed PRF failure in the browser handoff', async () => {
+  shell.prfFallback = true;
+  show(full());
+  expect(await screen.findByText(en.vaults.protectedUnlock.browserPrfFallbackNote)).toBeTruthy();
+  expect(screen.queryByText(en.vaults.approval.browserFallbackNote)).toBeNull();
 });
 
 // The desktop app sends a Protected approval to the browser; the Session that asked still opens here.
