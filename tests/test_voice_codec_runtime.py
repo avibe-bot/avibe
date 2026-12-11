@@ -85,6 +85,17 @@ def test_a_download_without_the_pinned_team_signature_is_refused(tmp_path, monke
     assert codec.verified_library() is None
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS code signatures")
+def test_the_shipped_pin_never_accepts_a_macos_library_without_its_team(fresh, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("VIBE_VOICE_CODEC_MANIFEST_PATH", raising=False)
+    manager = codec.VoiceCodecRuntimeManager()
+    assert manager.manifest_path is None
+    manifest = SimpleNamespace(payload={"archives": {codec.runtime_platform_tag(): {"sha256": "0" * 64}}})
+    assert manager._check_signature(Path("/nonexistent"), manifest)["ok"] is False
+
+
 @pytest.mark.parametrize(("result", "kind"), [
     ({"reason": "voice_codec_archive_download_failed", "os_errno": errno.ENOSPC}, "disk_full"),
     ({"reason": "voice_codec_install_failed", "os_errno": errno.EACCES}, "no_write_access"),

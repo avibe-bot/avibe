@@ -37,6 +37,7 @@ ERROR_STATUS = {
     "invalid_request": 400,
     "plugin_unsupported": 409,
     "listener_failed": 503,
+    "listener_still_running": 409,
     "state_unavailable": 409,
     "stop_listener_first": 409,
     "unknown_model": 400,
@@ -275,12 +276,13 @@ class VoiceboxSettings:
         return self._project(self._call("unpair", binding_id=binding_id))
 
     def switch_off(self, *, source: str = "experiment_off") -> None:
-        """The Experimental switch going off: the connection point stops; plugin and pairings stay."""
+        """The Experimental switch going off: the connection point stops; plugin and pairings stay.
+
+        A listener that cannot be stopped is an error, never a quiet success: the caller must not
+        record "off" (or remove the codec) while a device could still talk to this computer.
+        """
         if self.service is not None:
-            try:
-                self._call("stop", source=source)
-            except VoiceboxError:
-                pass
+            self._call("stop", source=source)
 
     def uninstall(self) -> dict[str, Any]:
         """Remove (or turn off) the codec; the connection point stops first, pairings stay."""

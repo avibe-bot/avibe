@@ -88,7 +88,11 @@ class VoiceCodecRuntimeManager(ManagedRuntimeManager):
         archive = (manifest.payload.get("archives") or {}).get(runtime_platform_tag()) or {}
         team = archive.get("team_id")
         if not team:
-            return {"ok": True, "skipped": True}  # Test manifests only; the shipped pin names its team.
+            # Only an explicit manifest override (VIBE_VOICE_CODEC_MANIFEST_PATH, which also pins the
+            # sha256) may name no team, for a locally built library; the shipped pin must name one.
+            if self.manifest_path is None:
+                return {"ok": False, "reason": self._reason("signature_rejected")}
+            return {"ok": True, "skipped": True}
         if signing_team(binary) != team:
             return {"ok": False, "reason": self._reason("signature_rejected")}
         return {"ok": True}

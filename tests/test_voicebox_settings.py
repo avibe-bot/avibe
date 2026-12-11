@@ -42,6 +42,7 @@ class FakeService:
         self.binding = None
         self.code = "042137"
         self.unavailable = False
+        self.stuck = False
 
     def _status(self):
         if self.unavailable:
@@ -62,6 +63,10 @@ class FakeService:
 
     def stop(self, root):
         self.calls.append(("stop", root))
+        if self.stuck:
+            from avibe_device.v2 import PairingError
+
+            raise PairingError("listener_still_running")
         self.running = None
         return self._status()
 
@@ -400,6 +405,21 @@ def test_switch_off_stops_the_connection_point_and_keeps_plugin_and_pairing(mana
     on = owner("PUT", BASE + "/enabled", payload={"enabled": True}).get_json()
     assert on["enabled"] and on["paired"]  # The same pairing, untouched.
     assert owner("PUT", BASE + "/enabled", payload={"enabled": "yes"}).status_code == 400
+
+
+def test_a_listener_that_will_not_stop_keeps_the_switch_on_and_the_codec(management_http, plugin, codec):  # noqa: F811
+    """Off must mean no device can talk: a stop that fails is reported, and nothing is recorded."""
+    owner = management_http("owner")
+    owner("POST", BASE + "/listener", payload={"action": "start"})
+    plugin.stuck = True
+    off = owner("PUT", BASE + "/enabled", payload={"enabled": False})
+    assert off.status_code == 409 and off.get_json()["error"] == "listener_still_running"
+    assert owner("GET", BASE).get_json()["enabled"] is True
+    removed = owner("POST", BASE + "/plugin", payload={"action": "uninstall"})
+    assert removed.status_code == 409 and removed.get_json()["error"] == "listener_still_running"
+    assert codec.calls == []  # The codec stays while its listener may still be using it.
+    plugin.stuck = False
+    assert owner("PUT", BASE + "/enabled", payload={"enabled": False}).get_json()["enabled"] is False
 
 
 def test_switch_and_plugin_routes_are_owner_only(management_http, plugin, codec):  # noqa: F811
