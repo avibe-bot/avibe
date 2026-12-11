@@ -1137,7 +1137,8 @@ def test_workflow_secret_environment_and_bounded_media():
         "PREFLIGHT": "${{ steps.password-preflight.outcome }}",
         "VOICE_STATUS": "${{ steps.voice-transcribe.outcome }}",
     }
-    cleanup, upload, disposition = steps[sign_in + 1:]
+    diagnostics, cleanup, upload, disposition = steps[sign_in + 1:]
+    assert "env" not in diagnostics and "uses" not in diagnostics
     assert cleanup["id"] == "final-cleanup" and cleanup["if"] == "${{ always() }}"
     assert upload["id"] == "upload-failure-screens"
     assert upload["if"] == ("${{ !cancelled() && inputs.credential_run && steps.final-cleanup.outcome == 'success'"
@@ -1213,6 +1214,7 @@ def test_verify_checkout_stages_workflow_revision_tools(tmp_path, wrong_revision
         directory.mkdir()
     staged_names = {
         "review_rehearsal.py": "report.py",
+        "helper_crash_report.py": "helper_crash_report.py",
         "review_voice_probe.py": "voice.py",
         "check_rehearsal_instance_copy.py": "check-copy.py",
         "select_simulator.py": "select-simulator.py",
