@@ -218,6 +218,16 @@ describe('anchorForTouched', () => {
 
     expect(anchorForTouched([banner, group, next], button, CONTENT_TOP)).toMatchObject({ el: group, top: -40 - CONTENT_TOP });
     expect(anchorForTouched([banner, group, next], bannerLink, CONTENT_TOP)).toBeNull();
+
+    // Accepts a live HTMLCollection directly without Array.from() allocation.
+    const column = document.createElement('div');
+    column.append(banner, group, next);
+    expect(
+      pickScrollAnchor(column.children as unknown as ArrayLike<HTMLElement>, VIEWPORT, CONTENT_TOP, column),
+    ).toMatchObject({ el: next, rowId: 'm2' });
+    expect(
+      anchorForTouched(column.children as unknown as ArrayLike<HTMLElement>, button, CONTENT_TOP, column),
+    ).toMatchObject({ el: group, top: -40 - CONTENT_TOP });
   });
 });
 

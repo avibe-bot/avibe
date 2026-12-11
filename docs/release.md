@@ -239,10 +239,10 @@ remain mandatory.
     unverified-job override is accepted.
 
   The dry run can only start after `ios-gate` for that commit is green, so run
-  it after the iOS gate, not beside it. A green dry run means the build and
-  verification jobs (`release-backstop`, Show Runtime resolution/build, and
-  `build-assets`) pass, the `release` job shows as skipped, the run summary's
-  first line is `DRY RUN: nothing published.`, and the
+  it after the iOS gate, not beside it. A green dry run means the notes
+  provider probe and the build and verification jobs (`release-backstop`, Show
+  Runtime resolution/build, and `build-assets`) pass, the `release` job shows as
+  skipped, the run summary's first line is `DRY RUN: nothing published.`, and the
   `Reconcile the release mirror` job in `release-mirror.yml` that follows the
   run is skipped.
 
@@ -300,6 +300,37 @@ remain mandatory.
   installed-client compatibility.
 
 ## Completing a stable release
+
+Before pushing a stable tag, check on its RC's exact commit without publishing:
+
+- **Notes:** Require a green `Release (AI Notes)` [dry run](#before-pushing-the-tag)
+  even if the lane did not change. The probe sends one authenticated model
+  lookup (no generation), so it checks the Actions secret `OPENAI_API_KEY`
+  and the model at the configured provider. Repository variables
+  `RELEASE_NOTES_API_BASE_URL` and `RELEASE_NOTES_MODEL` default when unset or
+  empty to `https://api.openai.com/v1` and `gpt-5.6-sol`. Leave the dispatch
+  `model` blank to check the same model the tag push will use. Use only an HTTPS
+  relay you trust with the bearer key and commit data; never put credentials in
+  variables. A relay must support Chat Completions and enforce bearer
+  authentication on its model lookup; a public lookup cannot detect a revoked
+  key. Leave `max_commits` blank for the whole range; a cap that would cut the range is
+  refused for stable, and marks generated RC notes partial.
+- **PyPI:** In GitHub Settings → Environments and the two PyPI projects'
+  publishing settings, verify the `pypi` (`avibe-os`) and `pypi-vibe-remote`
+  (`vibe-remote`) trusted publishers match this repo, `publish.yml`, and their
+  respective environments and tag access. No PyPI API-token secret is used;
+  do not run a publish job to test the binding.
+- **Desktop signing:** Check `DESKTOP_UPDATER_STABLE=true` and
+  `DESKTOP_UPDATER_PUBLIC_KEY` against `desktop/updater/public-key.txt`. In
+  GitHub Settings check that `desktop-updater` has `TAURI_SIGNING_PRIVATE_KEY`,
+  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `APPLE_CERTIFICATE`,
+  `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`,
+  `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, and
+  `APPLE_PROVISIONING_PROFILE`; `windows-signing` has `CERTUM_USERNAME` and
+  `CERTUM_TOTP_SEED`. Confirm environment approvals/tag access, review the RC's
+  signed Desktop evidence, and check Apple certificate/profile expiry in the
+  signing account. Settings confirm presence, not credential validity or the
+  stable-only Intel signing path; the notes dry run does not test signing or PyPI.
 
 A stable `v*` release is done only when every surface has it. The release
 Session reports it complete only after all of these hold:
