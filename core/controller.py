@@ -1311,7 +1311,10 @@ class Controller:
         # embedded and test paths that run a controller are unaffected.
         readiness_started_at = time.monotonic()
         self._publish_readiness_unless_im_runtime_failed()
-        self._schedule_bot_session_maintenance()
+        try:
+            self._schedule_bot_session_maintenance()
+        except Exception as exc:
+            logger.warning("Bot Session maintenance not scheduled (%s)", type(exc).__name__)
         try:
             self._log_startup_phase("ready", readiness_started_at)
         except Exception:

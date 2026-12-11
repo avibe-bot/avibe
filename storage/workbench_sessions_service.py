@@ -979,7 +979,14 @@ def _bot_session_repairs(
 
 def _apply_bot_session_repairs(conn: Connection, session_id: str, repairs: dict[str, Any]) -> None:
     """Apply validated changes while the calling transaction still holds its writer reservation."""
-    conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(**repairs, updated_at=_utc_now_iso()))
+    conn.execute(
+        update(agent_sessions).where(agent_sessions.c.id == session_id).values(
+            agent_id=repairs.get("agent_id", agent_sessions.c.agent_id),
+            agent_name=repairs.get("agent_name", agent_sessions.c.agent_name),
+            workdir=repairs.get("workdir", agent_sessions.c.workdir),
+            updated_at=_utc_now_iso(),
+        )
+    )
 
 
 def ensure_bot_session(
