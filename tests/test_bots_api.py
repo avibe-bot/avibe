@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 
 import pytest
 
@@ -47,17 +48,21 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
     assert listed.status_code == 200, listed.get_json()
     assert listed.headers["Cache-Control"] == "private, no-store"
     (main,) = listed.get_json()["bots"]
-    assert main == {
+    expected_main = {
         "handle": "main",
         "display_name": "",
         "avatar": {"kind": "mascot"},
-        "role": "The user's main Bot and first point of contact.",
-        "agent_name": "main",
         "session_id": "ses_main",
         "builtin": True,
+        "role": "The user's main Bot and first point of contact.",
+        "agent_name": "main",
         "hide_details": True,
         "last_user_message_at": None,
     }
+    assert main == expected_main
+    assert listed.content == json.dumps(
+        {"ok": True, "bots": [expected_main], "limit": {"count": 0, "max": 8}}, separators=(",", ":"),
+    ).encode()
     assert client.get("/api/sessions/ses_main").status_code == 200
 
     created = client.post(
@@ -110,6 +115,86 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
 
     again = client.post("/api/bots/set", json={"agent_name": "cso", "display_name": "CSO"}, headers=csrf_headers(client))
     assert again.get_json()["bot"]["session_id"] == "ses_cso"
+
+
+def _change_bot_session(session_id, **fields):
+    from sqlalchemy import update
+
+    from storage.db import create_sqlite_engine
+    from storage.models import agent_sessions
+
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            changed = conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(**fields))
+            assert changed.rowcount == 1
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(("code", "handles"), [
+    ("main_session_archived", ["helper"]),
+    ("main_session_invalid", ["main", "helper"]),
+    ("builtin_agent_unavailable", ["helper"]),
+])
+def test_main_unavailable_keeps_the_visible_roster(client, tmp_path, monkeypatch, code, handles):
+    from core.vibe_agents import VibeAgentStore
+
+    created = client.post("/api/bots", json={"display_name": "Helper"}, headers=csrf_headers(client))
+    assert created.status_code == 201
+    if code == "builtin_agent_unavailable":
+        # No usable main Agent: let the real ensure detect a catalog result without a Bot role.
+        monkeypatch.setattr(VibeAgentStore, "ensure_main_bot_agent",
+                            lambda store: store.get_builtin_default_agent_for_backend("vibey"))
+    else:
+        assert client.get("/api/sessions/main").status_code == 200
+        if code == "main_session_archived":
+            _change_bot_session("ses_main", status="archived", session_anchor="archived:ses_main")
+        else:
+            _change_bot_session("ses_main", workdir=str(tmp_path.parent / "previous-home" / "bots" / "wrong-handle"))
+
+    main = client.get("/api/sessions/main")
+    assert (main.status_code, main.get_json()["error"]["code"]) == (409, code)
+    roster = client.get("/api/bots")
+    assert roster.status_code == 200
+    data = roster.get_json()
+    assert set(data) == {"ok", "bots", "limit", "main_bot_unavailable"}
+    assert data["ok"] is True and data["main_bot_unavailable"] == code
+    assert [bot["handle"] for bot in data["bots"]] == handles
+    assert data["limit"] == {"count": 1, "max": 8}
+    voicebox = client.get("/api/settings/experimental/voicebox")
+    assert (voicebox.status_code, voicebox.get_json()) == (409, {"ok": False, "error": code})
+
+
+@pytest.mark.parametrize("code", ["main_session_archived", "main_session_invalid"])
+def test_reconnecting_an_unavailable_bot_is_a_coded_conflict(client, tmp_path, code):
+    headers = csrf_headers(client)
+    assert client.post("/api/bots", json={"display_name": "Helper"}, headers=headers).status_code == 201
+    assert client.delete("/api/bots/helper", headers=headers).status_code == 200
+    if code == "main_session_archived":
+        _change_bot_session("ses_helper", status="archived", session_anchor="archived:ses_helper")
+    else:
+        _change_bot_session("ses_helper", workdir=str(tmp_path.parent / "previous-home" / "bots" / "wrong-handle"))
+    response = client.post("/api/bots/set", json={"agent_name": "helper", "display_name": "Helper"}, headers=headers)
+    assert (response.status_code, response.get_json()["error"]["code"]) == (409, code)
+
+
+def test_reader_roster_does_not_report_owner_initialization_errors(client, tmp_path):
+    from tests.ui_server_test_helpers import remote_peer, remote_session_cookie, save_config
+    from vibe.remote_access import SESSION_COOKIE_NAME
+
+    assert client.get("/api/sessions/main").status_code == 200
+    config = save_config(tmp_path)
+    client.set_cookie(SESSION_COOKIE_NAME, remote_session_cookie(
+        config, "reader@example.com", "reader", role="viewer", access_source="email",
+    ), domain="alex.avibe.bot")
+    args = {"base_url": "https://alex.avibe.bot", "environ_base": remote_peer()}
+    before = client.get("/api/bots", **args)
+    assert before.status_code == 200 and set(before.get_json()) == {"ok", "bots"}
+    assert [bot["handle"] for bot in before.get_json()["bots"]] == ["main"]
+    _change_bot_session("ses_main", workdir=str(tmp_path.parent / "previous-home" / "bots" / "wrong-handle"))
+    after = client.get("/api/bots", **args)
+    assert after.status_code == 200 and after.content == before.content
 
 
 def test_deleting_a_removed_bots_agent_archives_its_session_over_http(client, monkeypatch):
