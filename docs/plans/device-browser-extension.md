@@ -87,9 +87,9 @@ The frames are code in `ui/design/frames/browser-extension/` (status `proposed`)
 | `browser-extension/chat/request-card-states` | Expiring (countdown in the last 2 minutes), cancelled, declined, expired, browser offline while the instance is online, browser in use by another chat, extension too old, blocked by the organization. |
 | `browser-extension/chat/install-card` | The first-time entry: when the Agent needs a browser and none is connected, "This needs your Chrome" with "Install the Avibe extension" (Chrome Web Store); once installed, signed in and connected, the same card turns "Connected" and the Agent carries on. |
 | `browser-extension/chat/request-card-phone` | The card and the lease bar at phone width. |
-| `browser-extension/chat/lease-bar` | The bar above the composer while this chat holds the browser, with Take back; and its "without asking" form. |
+| `browser-extension/chat/lease-bar` | The centred pill above the composer (as in round-1 frame `08`) while this chat holds the browser: device, tab count and Take back; and its "without asking" form. |
 | `browser-extension/chat/direct-use` | Use without asking: no card; the step record marked "Without asking", the bar, and the end record "The Agent is done and handed the browser back · 11:02–11:04 · 2 steps". |
-| `browser-extension/chat/steps` | One record per hand-over, in time order: each step and site, marks for pop-up, sign-in page and first visit, your reply as a segment of the same record; the "your turn" record; the download record. |
+| `browser-extension/chat/steps` | One record per hand-over, drawn in the shipped Activity panel (as in round-1 frame `08`: step count, time, Tools, one row per step with device, site and target), in time order: each step and site, marks for pop-up, sign-in page and first visit, your reply as a segment of the same record; the "your turn" record; the download record. |
 | `browser-extension/chat/steps-payment` | Payment needs you present: the Agent opens checkout and stops, the page stays open, "Yours to finish"; you pay and reply; the Agent only reads the result. |
 | `browser-extension/chat/irreversible-ask` | The Agent asks before deleting (shipped chat page). |
 | `browser-extension/chat/end-reasons` | Every way a hand-over ends: the popup's line, the chat record's line and the card's summary; "you turned off use without asking" applies only when used without asking. |
@@ -108,7 +108,7 @@ The frames are code in `ui/design/frames/browser-extension/` (status `proposed`)
 
 ### Round 1 sketches
 
-`docs/images/device-browser-extension/` keeps the round-1 sketches. `00` (install dialog), `06` and `06b` (the tab group and Chrome's debugging bar) still illustrate the browser's own chrome. `01`, `02`, `03`, `04`, `05`, `07`, `08`, `09` and `10` are replaced by the frames above: the connect consent moved from the Avibe page into the extension, the popup answers a request, and the end of a hand-over is an instance record, not the Agent's sentence.
+`docs/images/device-browser-extension/` keeps the round-1 sketches. `00` (install dialog), `06` and `06b` (the tab group and Chrome's debugging bar) still illustrate the browser's own chrome. `04` and `08` remain the visual baseline for the chat (header, bubbles, composer, Activity panel) and `06` for the simulated Chrome, which the frames match one to one (owner, 2026-12-11). Their flows, and those of `01`, `02`, `03`, `05`, `07`, `09` and `10`, are replaced by the frames above: the connect consent moved from the Avibe page into the extension, the popup answers a request, and the end of a hand-over is an instance record, not the Agent's sentence.
 
 ## Rules the frames express
 

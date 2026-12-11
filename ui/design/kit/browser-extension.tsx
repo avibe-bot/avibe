@@ -5,15 +5,13 @@
 // Every request shown names the instance, Session, and Agent it came from (`TabRequest`), so a view
 // never shows one request's identity for another. Contract: docs/plans/device-browser-extension.md.
 // Every name, address, and site here is made up (example.test, sample instances).
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
   AppWindow,
   Ban,
   Building2,
   Check,
-  CreditCard,
   Download,
-  Eye,
   Globe,
   Hand,
   Info,
@@ -26,7 +24,6 @@ import {
   Power,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
   TriangleAlert,
   Undo2,
   ArrowRight,
@@ -42,6 +39,8 @@ import { ToggleSwitch } from '@/components/settings/SettingsPrimitives';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { ActivityCard, ActivityChip } from '@/components/workbench/AgentActivityGroup';
+import type { ActivityRow } from '@/lib/agentActivity';
 import { cn } from '@/lib/utils';
 
 import {
@@ -791,99 +790,83 @@ export function TabRequestCard({ state, request = REQUEST_MAX }: { state: TabCar
 
 type Mark = 'signIn' | 'payment' | 'firstVisit' | 'popup';
 
-function MarkBadge({ mark }: { mark: Mark }) {
-  const t = useDraft();
-  const spec: Record<Mark, { cls: string; icon: ReactNode; text: string }> = {
-    signIn: { cls: 'border-gold/40 bg-gold-soft text-gold-ink', icon: <KeyRound className="size-3" />, text: t('登录页', 'Sign-in page') },
-    payment: { cls: 'border-pink/40 bg-pink-soft text-pink-ink', icon: <CreditCard className="size-3" />, text: t('支付页', 'Payment page') },
-    firstVisit: { cls: 'border-violet/40 bg-violet-soft text-violet-ink', icon: <Sparkles className="size-3" />, text: t('首次访问', 'First visit') },
-    popup: { cls: 'border-edge bg-field text-muted', icon: <AppWindow className="size-3" />, text: t('弹出窗口', 'Pop-up') },
-  };
-  const s = spec[mark];
-  return <span className={cn('inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-2xs font-medium', s.cls)}>{s.icon}{s.text}</span>;
-}
+/** One step of a hand-over: a tool call with its device, site and target, or a narration line (a stop
+ *  for you, your reply). Drawn as rows of the shipped Activity panel (ui/design: chat/agent-activity). */
+type Step = { tool?: string; target?: string; site?: string; marks?: Mark[]; say?: string };
 
-type Step = { at: string; text: string; site?: string; marks?: Mark[]; kind?: 'step' | 'read' | 'turn' | 'download' | 'reply' };
-
-function StepRow({ step }: { step: Step }) {
-  return (
-    <li className="flex items-start gap-3 px-3.5 py-2">
-      <span className="w-10 shrink-0 pt-0.5 font-mono text-2xs text-muted">{step.at}</span>
-      <span className={cn('mt-0.5 shrink-0', step.kind === 'turn' ? 'text-cyan-ink' : 'text-muted')}>
-        {step.kind === 'turn' ? <Hand className="size-3.5" />
-          : step.kind === 'read' ? <Eye className="size-3.5" />
-            : step.kind === 'download' ? <Download className="size-3.5" />
-              : <MousePointerClick className="size-3.5" />}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className={cn('text-xs leading-5 text-foreground', step.kind === 'turn' && 'font-medium')}>{step.text}</div>
-        {step.site && (
-          <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-            <span className="truncate font-mono text-2xs text-muted">{step.site}</span>
-            {step.marks?.map((mark) => <MarkBadge key={mark} mark={mark} />)}
-          </div>
-        )}
-      </div>
-    </li>
-  );
-}
-
-/** The steps of one hand-over, as the instance recorded them (the Agent cannot write these). One
- *  record per lease, in the order things happened: a reply of yours in the chat starts a new segment
- *  of the same record, never a new lease or a second count. */
-export function BrowserStepsRecord({ variant = 'steps', count, direct = false }: {
+/** The steps of one hand-over, as the instance recorded them (the Agent cannot write these), drawn in
+ *  the shipped Activity panel (ActivityChip; ActivityCard while it is still going) so it reads like
+ *  every other piece of work in the chat: header with the step count and time, Tools, close and fold;
+ *  one row per step with its action, device, site and target. A reply of yours starts a new segment
+ *  of the same record, never a second record. */
+export function BrowserStepsRecord({ variant = 'steps', count, direct = false, live = false }: {
   /** `lease`: one hand-over that downloads the invoice and then, after your reply, goes on to pay. */
   variant?: 'steps' | 'payment' | 'lease';
-  /** Only the first `count` rows, as they arrive. */
+  /** Only the first `count` steps, as they arrive. */
   count?: number;
-  /** The Agent opened its own group under "Let Agents use this browser directly". */
+  /** The Agent opened its own new tabs (use without asking). */
   direct?: boolean;
+  /** Still going: the live card with its running clock. */
+  live?: boolean;
 }) {
   const t = useDraft();
-  const payment: Step[] = [
-    { at: '11:12', text: t('打开', 'Opened'), site: 'billing.example.test/plan' },
-    { at: '11:12', text: t('点击「升级到年付」', 'Clicked “Switch to yearly”'), site: 'billing.example.test/plan' },
-    { at: '11:13', text: t('打开结账页，没有提交', 'Opened checkout, nothing submitted'), site: 'pay.example.test/checkout', marks: ['payment', 'firstVisit'] },
-    { at: '11:13', text: t('停下：付款要你来完成，结账页留着', 'Stopped: the payment is yours to finish; checkout is left open'), site: 'pay.example.test/checkout', kind: 'turn' },
-    { at: '11:16', kind: 'reply', text: t('你回复「付好了」', 'You replied “paid”') },
-    { at: '11:16', text: t('读取页面：显示付款成功，订单 A-2291', 'Read the page: payment successful, order A-2291'), site: 'pay.example.test/receipt', kind: 'read' },
-  ];
+  const [expanded, setExpanded] = useState(true);
+  const [tools, setTools] = useState(true);
+  const markText: Record<Mark, string> = {
+    signIn: t('登录页', 'sign-in page'), payment: t('付款页', 'payment page'), firstVisit: t('首次访问', 'first visit'), popup: t('弹出窗口', 'pop-up'),
+  };
   const invoice: Step[] = [
-    { at: '11:02', text: t('读取页面', 'Read the page'), site: 'billing.example.test/invoices', kind: 'read' },
-    { at: '11:03', text: t('点击「11 月」', 'Clicked “November”'), site: 'billing.example.test/invoices' },
-    { at: '11:03', text: t('打开弹出窗口', 'A pop-up opened'), site: 'accounts.example.test/oauth', marks: ['popup', 'signIn', 'firstVisit'] },
-    { at: '11:04', text: t('停下，等你完成两步验证', 'Stopped for your two-step verification'), site: 'accounts.example.test/oauth', kind: 'turn' },
-    { at: '11:06', kind: 'reply', text: t('你回复「好了，继续」', 'You replied “done, go on”') },
-    { at: '11:07', text: t('下载 invoice-2026-11.pdf（284 KB）到这台电脑的「下载」', 'Downloaded invoice-2026-11.pdf (284 KB) to this computer’s Downloads'), site: 'billing.example.test/invoices', kind: 'download' },
+    { tool: 'browser.snapshot', site: 'billing.example.test', target: t('发票列表', 'Invoice list') },
+    { tool: 'browser.click', site: 'billing.example.test', target: t('「11 月」', '“November”') },
+    { tool: 'browser.open', site: 'accounts.example.test', target: t('登录弹出窗口', 'Sign-in pop-up'), marks: ['popup', 'signIn', 'firstVisit'] },
+    { say: t('停下：两步验证要你来完成。', 'Stopped: the two-step verification is yours to finish.') },
+    { say: t('你回复「好了，继续」。', 'You replied “done, go on”.') },
+    { tool: 'browser.download', site: 'billing.example.test', target: 'invoice-2026-11.pdf · 284 KB' },
   ];
-  const yearly: Step = { at: '11:08', kind: 'reply', text: t('你回复「顺便改成年付」', 'You replied “switch to yearly while you are there”') };
+  const yearly: Step = { say: t('你回复「顺便改成年付」。', 'You replied “switch to yearly while you are there”.') };
+  const payment: Step[] = [
+    { tool: 'browser.open', site: 'billing.example.test', target: t('套餐页', 'Plan page') },
+    { tool: 'browser.click', site: 'billing.example.test', target: t('「升级到年付」', '“Switch to yearly”') },
+    { tool: 'browser.open', site: 'pay.example.test', target: t('结账页 · 没有提交', 'Checkout · nothing submitted'), marks: ['payment', 'firstVisit'] },
+    { say: t('停下：付款要你来完成，结账页留着。', 'Stopped: the payment is yours to finish; checkout is left open.') },
+    { say: t('你回复「付好了」。', 'You replied “paid”.') },
+    { tool: 'browser.snapshot', site: 'pay.example.test', target: t('付款结果 · 订单 A-2291', 'Payment result · order A-2291') },
+  ];
   const steps = variant === 'payment' ? payment : variant === 'lease' ? [...invoice, yearly, ...payment] : invoice;
   const shown = steps.slice(0, count ?? steps.length);
-  const isStep = (step: Step) => step.kind !== 'reply';
-  const counted = shown.filter(isStep).length;
-  const total = steps.filter(isStep).length;
+  const opening = direct
+    ? t(`免确认：在 ${BROWSER} 新开标签页，先看发票列表。`, `Without asking: opened a new tab in ${BROWSER}; checking the invoice list first.`)
+    : t(`收到 ${BROWSER} 交出的标签页，先看发票列表。`, `Received the tab handed over in ${BROWSER}; checking the invoice list first.`);
+  const at = (index: number) => new Date(Date.UTC(2026, 11, 11, 3, 2, index * 6)).toISOString();
+  const row = (index: number, kind: ActivityRow['kind'], text: string): ActivityRow => ({ id: `browser-step-${index}`, kind, text, created_at: at(index) });
+  const rows: ActivityRow[] = [
+    row(0, 'assistant', opening),
+    ...shown.map((step, index) => step.tool
+      ? row(index + 1, 'tool_call', `\`${step.tool}\` \`${JSON.stringify({
+        [t('设备', 'device')]: BROWSER,
+        [t('站点', 'site')]: step.site,
+        [t('目标', 'target')]: step.target,
+        ...(step.marks ? { [t('标记', 'marks')]: step.marks.map((mark) => markText[mark]).join(' · ') } : {}),
+      })}\``)
+      : row(index + 1, 'assistant', step.say ?? '')),
+    ...(variant !== 'steps' && shown.length === steps.length
+      ? [row(steps.length + 1, 'assistant', t('付款是你自己完成的，Agent 没有提交。扣款以商家和银行的记录为准。', 'You made the payment yourself; the Agent submitted nothing. The merchant’s and bank’s records decide whether it was charged.'))]
+      : []),
+  ];
+  const counted = shown.filter((step) => step.tool).length;
+  if (live) {
+    return <ActivityCard rows={rows} startedAtMs={null} expanded={expanded} onToggleExpanded={() => setExpanded((open) => !open)} showToolCalls={tools} onToggleTools={() => setTools((on) => !on)} onDisableActivity={() => undefined} />;
+  }
   return (
-    <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
-      <div className="flex items-center gap-2 border-b border-border px-3.5 py-2 text-xs text-muted">
-        <AppWindow className="size-3.5 shrink-0" />
-        <span className="truncate font-medium text-foreground">{BROWSER}</span>
-        <span className="shrink-0">· {t('Avibe 记录', 'Recorded by Avibe')}</span>
-        {direct && <Badge variant="warning"><Zap className="size-3" />{t('免确认', 'Without asking')}</Badge>}
-        <span className="ml-auto shrink-0">{count === undefined ? t(`${total} 步 · 全部`, `${total} steps · All`) : t(`${counted} 步`, `${counted} steps`)}</span>
-      </div>
-      <ol className="divide-y divide-border">
-        {shown.map((step, index) => step.kind === 'reply' ? (
-          <li key={index} className="flex items-center gap-3 bg-field px-3.5 py-1.5">
-            <span className="w-10 shrink-0 font-mono text-2xs text-muted">{step.at}</span>
-            <MessageSquare className="size-3.5 shrink-0 text-muted" />
-            <span className="min-w-0 flex-1 truncate text-2xs text-muted">{step.text}</span>
-          </li>
-        ) : <StepRow key={index} step={step} />)}
-      </ol>
-      {variant !== 'steps' && shown.some((step) => step.kind === 'reply' && step.at === '11:16') && (
-        <div className="border-t border-border px-3.5 py-2 text-2xs leading-4 text-muted">{t('付款是你自己完成的，Agent 没有提交。扣款以商家和银行的记录为准。', 'You made the payment yourself; the Agent submitted nothing. The merchant’s and bank’s records decide whether it was charged.')}</div>
-      )}
-    </div>
+    <ActivityChip
+      group={{ id: 'browser-lease', anchorMessageId: null, anchorPosition: 'after', open: false, status: 'done', steps: counted, durationMs: counted * 6_000, rows }}
+      expanded={expanded}
+      loading={false}
+      onToggle={() => setExpanded((open) => !open)}
+      showToolCalls={tools}
+      onToggleTools={() => setTools((on) => !on)}
+      onDisableActivity={() => undefined}
+    />
   );
 }
 
@@ -949,14 +932,15 @@ export function LeaseBar({ direct = false }: { direct?: boolean }) {
   const proto = usePrototype();
   const count = proto.tabs?.length ?? 2;
   return (
-    <div className={cn('flex items-center gap-3 rounded-xl border px-3.5 py-2', direct ? 'border-gold/40 bg-gold-soft' : 'border-cyan/40 bg-cyan-soft')}>
+    <div className="mx-auto flex w-fit max-w-full items-center gap-2.5 rounded-full border border-edge bg-background py-1.5 pl-3.5 pr-1.5 shadow-elevation-1">
       <StatusDot tone="running" />
-      <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+      {direct ? <Zap className="size-3.5 shrink-0 text-gold-ink" /> : <Globe className="size-3.5 shrink-0 text-mint-ink" />}
+      <span className="min-w-0 truncate text-xs text-foreground">
         {direct
-          ? t(`免确认使用 ${BROWSER} · ${count} 个标签页`, `Using ${BROWSER} without asking · ${count} ${count === 1 ? 'tab' : 'tabs'}`)
-          : t(`正在使用 ${BROWSER} · ${count} 个标签页`, `Using ${BROWSER} · ${count} ${count === 1 ? 'tab' : 'tabs'}`)}
+          ? t(`${BROWSER} · 免确认 · ${count} 个标签页`, `${BROWSER} · without asking · ${count} ${count === 1 ? 'tab' : 'tabs'}`)
+          : t(`${BROWSER} · ${count} 个标签页`, `${BROWSER} · ${count} ${count === 1 ? 'tab' : 'tabs'}`)}
       </span>
-      <Button size="2xs" variant="outline" onClick={proto.on('take-back-chat', proto.active.id)}><Undo2 />{t('收回', 'Take back')}</Button>
+      <Button size="2xs" variant="ghost" className="rounded-full text-muted" onClick={proto.on('take-back-chat', proto.active.id)}>{t('收回', 'Take back')}</Button>
     </div>
   );
 }
