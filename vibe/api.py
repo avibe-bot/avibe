@@ -11470,6 +11470,16 @@ def install_avault(force: bool = False) -> dict:
             "version": existing_version,
         }
 
+    from core.avault_verification import iter_passive_avault_candidates
+
+    # Passively note whether any prior avault executable existed on disk (including
+    # pre-0.1.8 ad-hoc installs treated as unverified) so upgrading to the signed
+    # pinned binary still runs the post-upgrade macOS Keychain authorization check.
+    had_prior_binary = bool(path) or any(
+        Path(candidate).is_file()
+        for candidate in iter_passive_avault_candidates(_configured_avault_cli_path())
+    )
+
     import tempfile
 
     target, platform_label = _avault_target()
@@ -11553,7 +11563,7 @@ def install_avault(force: bool = False) -> dict:
         clear_avault_verification_cache()
         _persist_avault_cli_path(str(install_path))
         _reset_avault_agent_after_binary_change(reason="install_avault")
-        if path:
+        if had_prior_binary:
             _check_avault_keychain_authorization_after_upgrade()
 
         return {
@@ -11968,7 +11978,7 @@ def _prepare_verified_avault_launch(
     except AvaultVersionTooOldError as exc:
         detail = (
             f"{feature or 'avault operation'} requires avault >= {exc.minimum_version}; "
-            f"installed {exc.installed_version or 'unknown'}"
+            f"installed {exc.actual_version or 'unknown'}"
         )
         if not managed_available:
             detail += (
@@ -11982,11 +11992,19 @@ def _prepare_verified_avault_launch(
         raise AvaultPreHandoffError(backend_t("dependencies.avault.missing")) from exc
 
 
-def _avault_subprocess_env(exec_path: str, *, deliver_run: bool = False) -> dict[str, str]:
+def _avault_subprocess_env(
+    exec_path: str,
+    *,
+    deliver_run: bool = False,
+    path_anchor: str | None = None,
+) -> dict[str, str]:
     from core.avault_verification import build_avault_subprocess_env
 
+    # For `deliver run`, preserve child sibling lookup from the configured/resolved source
+    # package directory rather than prepending the private staged generation directory.
+    base_env = _command_env_for(path_anchor or exec_path)
     return build_avault_subprocess_env(
-        base_env=_command_env_for(exec_path),
+        base_env=base_env,
         deliver_run=deliver_run,
     )
 
@@ -12541,7 +12559,11 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
         proc = subprocess.Popen(
             [launch.exec_path, *_avault_args(["deliver", "run"]), "--", *command],
             stdin=subprocess.PIPE,
-            env=_avault_subprocess_env(launch.exec_path, deliver_run=True),
+            env=_avault_subprocess_env(
+                launch.exec_path,
+                deliver_run=True,
+                path_anchor=launch.resolved_source_path,
+            ),
             **isolated_subprocess_kwargs(),
         )
     except FileNotFoundError as exc:
@@ -12884,7 +12906,14 @@ def avault_deliver_fetch(name: str, sealed, request: dict) -> dict:
     body = json.dumps(
         {"name": name, "envelope": _envelope_payload(sealed), "request": request}
     ).encode("utf-8")
-    proc = _run_avault(["deliver", "fetch"], stdin=body, timeout=_AVAULT_FETCH_TIMEOUT_SECONDS)
+    proc = _run_avault(
+        ["deliver", "fetch"],
+        stdin=body,
+        timeout=_AVAULT_FETCH_TIMEOUT_SECONDS,
+        min_version=AVAULT_FETCH_TLS_MIN_VERSION,
+        feature="deliver fetch",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_FETCH_TLS_MIN_VERSION),
+    )
     # avault exits 0 for 2xx and 1 for a non-2xx HTTP status; both still emit the
     # response JSON. Any higher code is an avault-level failure (no response).
     if proc.returncode not in (0, 1):
@@ -12934,7 +12963,14 @@ def avault_totp(name: str, sealed, *, min_ttl_secs: int | None = None) -> dict:
     if min_ttl_secs is not None:
         req["min_ttl_secs"] = min_ttl_secs
     timeout = max(_AVAULT_TIMEOUT_SECONDS, float(min_ttl_secs or 0) + 20.0)
-    proc = _run_avault(["totp"], stdin=json.dumps(req).encode("utf-8"), timeout=timeout)
+    proc = _run_avault(
+        ["totp"],
+        stdin=json.dumps(req).encode("utf-8"),
+        timeout=timeout,
+        min_version=AVAULT_TOTP_MIN_VERSION,
+        feature="TOTP code generation",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_TOTP_MIN_VERSION),
+    )
     if proc.returncode != 0:
         detail = _avault_detail(proc) or "avault totp failed"
         if "unrecognized subcommand 'totp'" in detail.lower() or "unknown subcommand" in detail.lower():
@@ -13042,7 +13078,8 @@ def avault_deliver_inject(path: str, fmt: str, secrets: list[dict]) -> None:
 
     ``secrets`` is ``[{"name": <secret name>, "key": <file key>, "envelope": <Sealed>}]``.
     """
-    if any(s.get("totp") for s in secrets):
+    has_totp = any(s.get("totp") for s in secrets)
+    if has_totp:
         _require_avault_totp_surface("TOTP code delivery (deliver inject)")
     body = json.dumps(
         {
@@ -13060,7 +13097,13 @@ def avault_deliver_inject(path: str, fmt: str, secrets: list[dict]) -> None:
             ],
         }
     ).encode("utf-8")
-    proc = _run_avault(["deliver", "inject"], stdin=body)
+    proc = _run_avault(
+        ["deliver", "inject"],
+        stdin=body,
+        min_version=AVAULT_TOTP_MIN_VERSION if has_totp else None,
+        feature="TOTP code delivery (deliver inject)" if has_totp else None,
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_TOTP_MIN_VERSION),
+    )
     if proc.returncode != 0:
         raise AvaultError(_avault_detail(proc) or "avault inject failed")
 

@@ -419,3 +419,212 @@ def test_engine_channel_verifier_always_verifies_and_producer_uses_verified_laun
     assert sig == "3006020101020101"
     assert seen_calls[0]["argv"][0] == str(staged_bin)
     assert seen_calls[0]["popen_kwargs"]["cwd"] == str(staged_dir)
+
+
+def test_totp_inject_binds_min_version_to_launched_executable_even_if_selection_changes(tmp_path, monkeypatch):
+    from storage.vault_crypto import Sealed
+
+    old_bytes = b"#!/bin/sh\necho 'avault 0.1.15'\n"
+    new_bytes = b"#!/bin/sh\necho 'avault 0.1.16'\n"
+    target, _ = _patch_single_binary_table(
+        monkeypatch,
+        content=old_bytes,
+        version="0.1.15",
+        extra_entries={"0.1.16": (new_bytes, "0.1.16")},
+    )
+    old_bin = tmp_path / "old" / "avault"
+    old_bin.parent.mkdir()
+    old_bin.write_bytes(old_bytes)
+    old_bin.chmod(0o755)
+
+    # Status check sees 0.1.16, but at launch time candidate selection resolves to genuine 0.1.15.
+    monkeypatch.setattr(api, "_require_avault_totp_surface", lambda *_a, **_kw: None)
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(old_bin))
+    monkeypatch.setattr(av, "iter_passive_avault_candidates", lambda _c, path_env=None, target=None: [str(old_bin)])
+    monkeypatch.setattr(
+        api.subprocess,
+        "run",
+        lambda *_a, **_kw: pytest.fail("0.1.15 must never receive a TOTP deliver-inject envelope"),
+    )
+
+    with pytest.raises(api.AvaultPreHandoffError, match="requires avault >= 0.1.16") as exc_info:
+        api.avault_deliver_inject(
+            str(tmp_path / "out.env"),
+            "dotenv",
+            [{"name": "OTP", "key": "OTP", "envelope": Sealed("ct", "n", "wm"), "totp": True}],
+        )
+    assert getattr(exc_info.value, "minimum_version", None) == api.AVAULT_TOTP_MIN_VERSION
+
+
+def test_outdated_genuine_helper_raises_pre_handoff_error_not_attribute_error(tmp_path, monkeypatch):
+    old_bytes = b"#!/bin/sh\necho 'avault 0.1.14'\n"
+    _patch_single_binary_table(monkeypatch, content=old_bytes, version="0.1.14")
+    old_bin = tmp_path / "avault"
+    old_bin.write_bytes(old_bytes)
+    old_bin.chmod(0o755)
+
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(old_bin))
+    monkeypatch.setattr(av, "iter_passive_avault_candidates", lambda _c, path_env=None, target=None: [str(old_bin)])
+
+    with pytest.raises(api.AvaultPreHandoffError, match="requires avault >= 0.1.15") as exc_info:
+        api._prepare_verified_avault_launch(min_version="0.1.15", feature="system credentials")
+    assert "0.1.14" in str(exc_info.value)
+    assert getattr(exc_info.value, "minimum_version", None) == "0.1.15"
+
+
+def test_ld_trace_loaded_objects_stripped_and_relative_avault_home_normalized_and_deliver_run_path_anchor(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(av.os, "name", "posix")
+    monkeypatch.chdir(tmp_path)
+    env = av.build_avault_subprocess_env(
+        base_env={
+            "LD_TRACE_LOADED_OBJECTS": "1",
+            "LD_USE_LOAD_BIAS": "0",
+            "DYLD_FORCE_FLAT_NAMESPACE": "1",
+            "AVAULT_HOME": "./relative-store",
+            "PATH": "/usr/bin",
+        },
+        deliver_run=True,
+    )
+    assert "LD_TRACE_LOADED_OBJECTS" not in env
+    assert "LD_USE_LOAD_BIAS" not in env
+    assert "DYLD_FORCE_FLAT_NAMESPACE" not in env
+    assert env["AVAULT_HOME"] == str((tmp_path / "relative-store").resolve())
+
+    # _avault_subprocess_env(deliver_run=True, path_anchor=source_bin) prepends source dir, NOT staged dir.
+    pkg_dir = tmp_path / "pkg-bin"
+    staged_dir = tmp_path / "staged-gen"
+    seen_anchors: list[str] = []
+    monkeypatch.setattr(
+        api,
+        "_command_env_for",
+        lambda p: (seen_anchors.append(p), {"PATH": f"{Path(p).parent}:/usr/bin"})[1],
+    )
+    deliver_env = api._avault_subprocess_env(
+        str(staged_dir / "avault"),
+        deliver_run=True,
+        path_anchor=str(pkg_dir / "avault"),
+    )
+    assert seen_anchors == [str(pkg_dir / "avault")]
+    assert deliver_env["PATH"].startswith(str(pkg_dir))
+    assert str(staged_dir) not in deliver_env["PATH"]
+
+
+def test_darwin_acl_parser_and_noexec_detection_and_safe_tmp_leaf_ownership(tmp_path, monkeypatch):
+    # Harmless deny-only macOS home ACL is accepted.
+    assert av._darwin_acl_text_has_untrusted_mutation(
+        "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n",
+        my_uid=501,
+    ) is False
+    # Owner allow ACE is accepted.
+    assert av._darwin_acl_text_has_untrusted_mutation(
+        "!#acl 1\nuser:00000000-0000-0000-0000-000000000000:cyh:501:allow:write,delete_child\n",
+        my_uid=501,
+    ) is False
+    # Non-owner allow ACE granting write / delete_child is rejected.
+    assert av._darwin_acl_text_has_untrusted_mutation(
+        "!#acl 1\nuser:11111111-1111-1111-1111-111111111111:other:502:allow:add_file,delete_child\n",
+        my_uid=501,
+    ) is True
+    assert av._darwin_acl_text_has_untrusted_mutation(
+        "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:staff:20:allow:write\n",
+        my_uid=501,
+    ) is True
+
+    if sys.platform == "darwin":
+        # Live Darwin statfs check on tmp_path returns bool False (executable mount) without error.
+        assert av._darwin_path_is_noexec(tmp_path) is False
+
+    # _ensure_owned_private_staging_dir must never chmod a foreign-owned directory or symlink.
+    if os.name != "nt":
+        real_dir = tmp_path / "existing-dir"
+        real_dir.mkdir(mode=0o755)
+        fake_st = os.stat_result((stat.S_IFDIR | 0o755, 1, 1, 1, os.getuid() + 1, 0, 0, 0, 0, 0))
+        monkeypatch.setattr(av.os, "fstat", lambda _fd: fake_st)
+        monkeypatch.setattr(av.os, "fchmod", lambda *_a: pytest.fail("must not fchmod foreign-owned dir"))
+        monkeypatch.setattr(av.os, "chmod", lambda *_a: pytest.fail("must not chmod by pathname"))
+        with pytest.raises(av.PrivatePathError):
+            av._ensure_owned_private_staging_dir(real_dir, allow_repair_owned=True)
+
+
+def test_signing_trust_inputs_covered_by_codeowners_qualification_and_manifest_publish(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parent.parent
+    codeowners = (root / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+    contract_wf = (root / ".github" / "workflows" / "model-hub-engine-channel-contract.yml").read_text(encoding="utf-8")
+
+    import importlib.util
+
+    qual_path = root / "scripts" / "model_hub_engine_qualification.py"
+    qual_spec = importlib.util.spec_from_file_location("qual_harness_check", qual_path)
+    assert qual_spec is not None and qual_spec.loader is not None
+    qual_mod = importlib.util.module_from_spec(qual_spec)
+    sys.modules[qual_spec.name] = qual_mod
+    qual_spec.loader.exec_module(qual_mod)
+
+    for rel in ("core/avault_verification.py", "core/private_fs.py", "core/data/avault_verified_binaries.json"):
+        assert f"/{rel} " in codeowners, f"missing {rel} in CODEOWNERS"
+        assert rel in qual_mod.HARNESS_FILES, f"missing {rel} in HARNESS_FILES"
+        assert f'"{rel}"' in contract_wf, f"missing {rel} in contract workflow"
+
+    # scripts/model_hub_engine_manifest_publish.py:sign_index must stage/verify before key import & sign.
+    pub_path = root / "scripts" / "model_hub_engine_manifest_publish.py"
+    pub_spec = importlib.util.spec_from_file_location("manifest_publish_verify_check", pub_path)
+    assert pub_spec is not None and pub_spec.loader is not None
+    pub_mod = importlib.util.module_from_spec(pub_spec)
+    sys.modules[pub_spec.name] = pub_mod
+    pub_spec.loader.exec_module(pub_mod)
+
+    staged_dir = tmp_path / "pub-staged"
+    staged_dir.mkdir()
+    staged_bin = staged_dir / "avault"
+    staged_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    staged_bin.chmod(0o500)
+
+    monkeypatch.setattr(
+        av,
+        "prepare_verified_avault_launch",
+        lambda **_kw: av.VerifiedAvaultLaunch(
+            exec_path=str(staged_bin),
+            exec_dir=str(staged_dir),
+            source_path="/orig/avault",
+            resolved_source_path="/orig/avault",
+            version="0.1.16",
+            sha256="a" * 64,
+            size=10,
+            target="linux-x64",
+        ),
+    )
+    run_calls: list[dict] = []
+
+    class _Proc:
+        returncode = 0
+        stdout = b'{"signature": "3006020101020101"}'
+
+    def _fake_run(argv, **kwargs):
+        run_calls.append({"argv": list(argv), "cwd": kwargs.get("cwd"), "env": kwargs.get("env")})
+        return _Proc()
+
+    monkeypatch.setattr(pub_mod.subprocess, "run", _fake_run)
+    verifier_paths: list[str] = []
+    monkeypatch.setattr(pub_mod.producer, "avault_verifier", lambda p: (verifier_paths.append(p), object())[1])
+    monkeypatch.setattr(
+        pub_mod.producer,
+        "sign_payload",
+        lambda raw, *, sign, **_kw: (sign(b"{}"), b"signed-envelope")[1],
+    )
+
+    class _Root:
+        key_id = "k1"
+
+    class _Roots:
+        roots = (_Root(),)
+
+    class _Desired:
+        raw = b"{}"
+
+    out = pub_mod.sign_index(_Desired(), _Roots(), "/orig/avault", {"import": {"k": 1}, "envelope": {"e": 2}})
+    assert out == b"signed-envelope"
+    assert [c["argv"][:2] for c in run_calls] == [[str(staged_bin), "key"], [str(staged_bin), "sign"]]
+    assert all(c["cwd"] == str(staged_dir) for c in run_calls)
+    assert verifier_paths == [str(staged_bin)]

@@ -13,8 +13,11 @@ on:
       - "scripts/release_mirror.py"
       - "scripts/release_package_version.py"
       - "scripts/release_asset_download.py"
+      - "core/avault_verification.py"
+      - "core/data/avault_verified_binaries.json"
       - "core/model_hub_engine_manifest.py"
       - "core/model_hub_engine_channel.py"
+      - "core/private_fs.py"
       - "vibe/model_hub_runtime/engine_channel_roots.json"
       - ".github/workflows/model-hub-engine-release-guard.yml"
   schedule:

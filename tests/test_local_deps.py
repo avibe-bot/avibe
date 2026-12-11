@@ -589,12 +589,10 @@ def test_install_avault_checks_keychain_authorization_after_replacing_a_binary(
         installed.parent.mkdir(parents=True, exist_ok=True)
         installed.write_text("#!/bin/sh\necho avault 0.1.7\n")
         installed.chmod(0o755)
-    monkeypatch.setattr(
-        api,
-        "_resolve_avault_uncached",
-        lambda: (str(installed), "0.1.7") if installed.exists() else (None, None),
-    )
-    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: str(installed) if installed.exists() else None)
+    # Keep _resolve_avault_uncached real (returning (None, None) for the unverified pre-0.1.8 stub)
+    # so this test genuinely exercises migrating an unverified ad-hoc binary to the pinned release.
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(installed))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
 
     out = api.install_avault(force=True)
 
@@ -2395,6 +2393,11 @@ def test_reconcile_startup_dependencies_uses_automatic_runtime_admission(monkeyp
         return {"ok": True, "installed": True, "changed": False, "path": "/x/avault"}
 
     monkeypatch.setattr(api, "ensure_avault_installed", fake_ensure_avault)
+    monkeypatch.setattr(
+        api,
+        "_avault_status_uncached",
+        lambda: {"id": "avault", "installed": True, "version": api.AVAULT_VERSION, "status": "ready", "path": "/x/avault"},
+    )
     monkeypatch.setattr(
         api,
         "avault_status",

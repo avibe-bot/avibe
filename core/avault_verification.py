@@ -2,8 +2,10 @@
 
 Verification against the code-owned digest table (``core/data/avault_verified_binaries.json``)
 is the invariant: no ``avault`` candidate is executed before its bytes are verified against
-the shipped digests, and launches run from a private, verified, version-and-digest generation
-directory rather than directly from a mutable external pathname.
+the shipped digests (48 entries across the 8 published signed releases ``0.1.8`` and
+``0.1.10``–``0.1.16`` × 6 targets; ``0.1.9`` has no published release asset), and launches
+run from a private, verified, version-and-digest generation directory rather than directly
+from a mutable external pathname.
 """
 
 from __future__ import annotations
@@ -561,8 +563,144 @@ def _clear_macos_quarantine(path: Path) -> None:
         pass
 
 
+_DARWIN_ACL_TYPE_EXTENDED = 0x00000100
+_DARWIN_MNT_NOEXEC = 0x00000004
+_DARWIN_ACL_MUTATION_PERMS = frozenset({
+    "write",
+    "append",
+    "add_file",
+    "add_subdirectory",
+    "delete",
+    "delete_child",
+    "writeattr",
+    "writeextattr",
+    "writesecurity",
+    "chown",
+})
+_DARWIN_LIBC: Any = None
+
+
+def _get_darwin_libc():
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.acl_get_file.restype = ctypes.c_void_p
+        libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.acl_get_fd_np.restype = ctypes.c_void_p
+        libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+        libc.acl_to_text.restype = ctypes.c_void_p
+        libc.acl_free.argtypes = [ctypes.c_void_p]
+        libc.acl_free.restype = ctypes.c_int
+        statfs_fn = getattr(libc, "statfs$INODE64", libc.statfs)
+        statfs_fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+        statfs_fn.restype = ctypes.c_int
+        _DARWIN_LIBC = (libc, statfs_fn)
+    return _DARWIN_LIBC
+
+
+def _darwin_acl_text_has_untrusted_mutation(acl_text: str, my_uid: int) -> bool:
+    """Return True if macOS ``acl_to_text`` output grants any non-root/non-self principal mutation rights.
+
+    Harmless ``deny`` entries (such as macOS's default ``everyone:12:deny:delete`` on home
+    directories) and ``only_inherit`` entries are ignored. Unexpected/malformed allow entries
+    fail closed (return True).
+    """
+    trusted_uids = {"0", str(my_uid)}
+    for raw_line in acl_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("!#acl"):
+            continue
+        parts = line.split(":", 5)
+        if len(parts) < 6:
+            return True
+        principal_type, _uuid, _name, principal_id, action, perms_raw = parts
+        if action == "deny":
+            continue
+        if action != "allow":
+            return True
+        if principal_type == "user" and principal_id in trusted_uids:
+            continue
+        perms = {p.strip().lower() for p in perms_raw.split(",") if p.strip()}
+        if "only_inherit" in perms:
+            continue
+        if perms & _DARWIN_ACL_MUTATION_PERMS:
+            return True
+    return False
+
+
+def _darwin_acl_handle_is_trusted(acl_ptr: Any, errno_val: int, my_uid: int) -> bool:
+    import ctypes
+    import errno as _errno
+
+    if not acl_ptr:
+        return errno_val in (_errno.ENOENT, _errno.ENOTSUP, _errno.EOPNOTSUPP)
+    libc, _ = _get_darwin_libc()
+    txt_ptr = None
+    try:
+        txt_ptr = libc.acl_to_text(acl_ptr, None)
+        if not txt_ptr:
+            return False
+        acl_text = ctypes.string_at(txt_ptr).decode("utf-8", "replace")
+        return not _darwin_acl_text_has_untrusted_mutation(acl_text, my_uid)
+    finally:
+        if txt_ptr:
+            libc.acl_free(txt_ptr)
+        libc.acl_free(acl_ptr)
+
+
+def _darwin_path_acl_is_trusted(path: Path, my_uid: int) -> bool:
+    if sys.platform != "darwin":
+        return True
+    import ctypes
+
+    try:
+        libc, _ = _get_darwin_libc()
+        ctypes.set_errno(0)
+        acl_ptr = libc.acl_get_file(os.fsencode(os.fspath(path)), _DARWIN_ACL_TYPE_EXTENDED)
+        return _darwin_acl_handle_is_trusted(acl_ptr, ctypes.get_errno(), my_uid)
+    except OSError:
+        return False
+
+
+def _darwin_fd_acl_is_trusted(fd: int, my_uid: int) -> bool:
+    if sys.platform != "darwin":
+        return True
+    import ctypes
+
+    try:
+        libc, _ = _get_darwin_libc()
+        ctypes.set_errno(0)
+        acl_ptr = libc.acl_get_fd_np(fd, _DARWIN_ACL_TYPE_EXTENDED)
+        return _darwin_acl_handle_is_trusted(acl_ptr, ctypes.get_errno(), my_uid)
+    except OSError:
+        return False
+
+
+def _darwin_path_is_noexec(path: Path) -> bool:
+    import ctypes
+    import struct
+
+    try:
+        _libc, statfs_fn = _get_darwin_libc()
+        buf = ctypes.create_string_buffer(2500)
+        if statfs_fn(os.fsencode(os.fspath(path)), buf) != 0:
+            return True
+        # 64-bit Darwin struct statfs: f_flags (uint32) sits at byte offset 64.
+        (f_flags,) = struct.unpack_from("<I", buf.raw, 64)
+        return bool(f_flags & _DARWIN_MNT_NOEXEC)
+    except OSError:
+        return True
+
+
 def _path_is_noexec(path: Path) -> bool:
-    if os.name == "nt" or not hasattr(os, "statvfs"):
+    if os.name == "nt":
+        return False
+    if sys.platform == "darwin":
+        return _darwin_path_is_noexec(path)
+    if not hasattr(os, "statvfs"):
         return False
     st_noexec = getattr(os, "ST_NOEXEC", 0)
     if not st_noexec:
@@ -639,7 +777,10 @@ def _validate_private_dir_strict(path: Path) -> bool:
         if bool(getattr(st, "st_file_attributes", 0) & 0x0400):
             return False
         return is_private(path, st.st_mode)
-    return st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o700
+    my_uid = os.getuid()
+    if st.st_uid != my_uid or stat.S_IMODE(st.st_mode) != 0o700:
+        return False
+    return _darwin_path_acl_is_trusted(path, my_uid)
 
 
 def _validate_trusted_dir_chain(path: Path) -> bool:
@@ -690,6 +831,8 @@ def _validate_trusted_dir_chain(path: Path) -> bool:
             if (mode & 0o022) != 0:
                 if not (st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)):
                     return False
+            if not _darwin_path_acl_is_trusted(ancestor, my_uid):
+                return False
         return True
     except (OSError, ValueError):
         return False
@@ -716,7 +859,10 @@ def _validate_private_executable_file_strict(path: Path, *, expected_sha256: str
             if bool(pre_st.st_mode & stat.S_IWRITE):
                 return False
         else:
-            if pre_st.st_uid != os.getuid() or stat.S_IMODE(pre_st.st_mode) != 0o500:
+            my_uid = os.getuid()
+            if pre_st.st_uid != my_uid or stat.S_IMODE(pre_st.st_mode) != 0o500:
+                return False
+            if not _darwin_fd_acl_is_trusted(fd, my_uid):
                 return False
         if pre_st.st_size != expected_size:
             return False
@@ -780,11 +926,51 @@ def _os_staging_fallback_candidates() -> list[tuple[Path, Path | None]]:
     return fallbacks
 
 
+def _ensure_owned_private_staging_dir(candidate: Path, *, allow_repair_owned: bool = True) -> None:
+    """Create or validate ``candidate`` as an owner-private directory without pathname-following chmod.
+
+    On POSIX, if ``candidate`` already exists, opens it with ``O_NOFOLLOW | O_DIRECTORY`` and
+    checks ``fstat`` ownership BEFORE touching permissions (via ``fchmod`` only), so a
+    pre-existing directory owned by another user in shared ``/tmp`` is never mutated.
+    """
+    if os.name == "nt":
+        ensure_private_directory(candidate, repair=allow_repair_owned)
+        return
+
+    candidate.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(candidate, 0o700)
+        return
+    except FileExistsError:
+        pass
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(candidate, flags)
+    try:
+        st = os.fstat(fd)
+        my_uid = os.getuid()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
+            raise PrivatePathError(f"staging directory is not owned by current user at {candidate}")
+        if not _darwin_fd_acl_is_trusted(fd, my_uid):
+            raise PrivatePathError(f"staging directory has untrusted ACL at {candidate}")
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            if not allow_repair_owned:
+                raise PrivatePathError(f"staging directory permissions are unsafe at {candidate}")
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
 def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
     if explicit_stage_root is not None:
         candidate = explicit_stage_root
         try:
-            ensure_private_directory(candidate, repair=True)
+            _ensure_owned_private_staging_dir(candidate, allow_repair_owned=True)
         except (OSError, PrivatePathError) as exc:
             raise AvaultStagingError(f"staging directory unavailable at {candidate}: {exc}") from exc
         if (
@@ -816,8 +1002,9 @@ def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
         if not _validate_trusted_dir_chain(existing_parent):
             last_error = f"untrusted staging parent chain at {existing_parent}"
             continue
+        is_shared_tmp_leaf = os.name != "nt" and anchor == Path("/tmp")
         try:
-            ensure_private_directory(candidate, repair=True)
+            _ensure_owned_private_staging_dir(candidate, allow_repair_owned=not is_shared_tmp_leaf)
         except (OSError, PrivatePathError) as exc:
             last_error = str(exc)
             continue
@@ -1118,7 +1305,12 @@ def build_avault_subprocess_env(
     cleaned: dict[str, str] = {}
     for key, value in source.items():
         upper = key.upper()
-        if upper in _POSIX_STRIPPED_ENV_EXACT or upper.startswith("DYLD_"):
+        if upper in _POSIX_STRIPPED_ENV_EXACT or upper.startswith(("LD_", "DYLD_")):
+            continue
+        if upper == "AVAULT_HOME" and value and not os.path.isabs(value):
+            # Resolve relative AVAULT_HOME against the caller's cwd BEFORE spawning in launch.exec_dir
+            # so avault never writes machine.key inside the immutable staged generation directory.
+            cleaned[key] = os.path.abspath(value)
             continue
         cleaned[key] = value
 

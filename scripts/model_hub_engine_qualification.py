@@ -74,8 +74,11 @@ EVIDENCE_CLASSES = frozenset({"build", "platform_smoke", "hosted_wire", "release
 HARNESS_FILES = (
     QUALIFICATION_WORKFLOW_PATH,
     RELEASED_E2E_ACTION,
+    "core/avault_verification.py",
+    "core/data/avault_verified_binaries.json",
     "core/model_hub_engine_channel.py",
     "core/model_hub_engine_manifest.py",
+    "core/private_fs.py",
     "scripts/build_model_hub_engine.py",
     "scripts/ci_avault_verifier.py",
     "scripts/ci_loopback_only.sh",
