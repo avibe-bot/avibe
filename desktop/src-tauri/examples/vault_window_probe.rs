@@ -39,6 +39,9 @@ mod main_thread_diag;
 #[cfg(target_os = "macos")]
 #[path = "../src/macos_vault_window.rs"]
 mod macos_vault_window;
+#[cfg(acceptance_web_inspector)]
+#[path = "../src/macos_web_inspector.rs"]
+mod macos_web_inspector;
 
 // This standalone Vault boundary probe has no App Lock owner. Temporary
 // concealment is never authorized here; every hidden view follows retirement.
@@ -65,6 +68,7 @@ mod probe {
         MainThreadMarker,
     };
     use objc2_app_kit::{NSApplication, NSWindow};
+    use objc2_foundation::NSObjectProtocol;
     use objc2_web_kit::WKWebView;
     use serde_json::{json, Value};
     use tauri::{webview::NewWindowResponse, AppHandle, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -258,6 +262,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         scripts: usize,
         own_preferences: bool,
         fullscreen: bool,
+        inspectable: bool,
     }
 
     impl Seen {
@@ -305,6 +310,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                 let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::External("about:blank".parse().unwrap()))
                     .visible(true)
                     .incognito(true)
+                    .devtools(false)
                     .data_directory(root.join("webview"))
                     .initialization_script(SHELL_SCRIPT)
                     // The shell's handler would open the system browser here.
@@ -319,6 +325,8 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                     })
                     .build()
                     .unwrap();
+                #[cfg(acceptance_web_inspector)]
+                crate::macos_web_inspector::enable_workbench(main.as_ref());
                 if shipping {
                     macos_vault_window::install(main.as_ref());
                 } else {
@@ -347,6 +355,11 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                             backlog: Vec::new(),
                             browser: browser_rx,
                         };
+                        assert_eq!(
+                            probe.on_main_window("workbench.inspectable", |_, webview| is_inspectable(webview)),
+                            inspection_expected(),
+                            "Workbench Web Inspector",
+                        );
                         if shipping {
                             probe.run_without_the_signed_association();
                         } else if focus {
@@ -2306,6 +2319,7 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
                                 scripts: controller.userScripts().len(),
                                 own_preferences: !std::ptr::eq(&*preferences, &*main_preferences),
                                 fullscreen: preferences.isElementFullscreenEnabled(),
+                                inspectable: is_inspectable(&webview),
                             })
                         })
                         .collect()
@@ -3456,6 +3470,17 @@ fetch('/report', { method: 'POST', body: JSON.stringify({ case: 'storage', store
         assert!(child.own_controller, "{child:?}");
         assert_eq!(child.scripts, 0, "{child:?}");
         assert!(child.own_preferences && !child.fullscreen, "{child:?}");
+        assert_eq!(child.inspectable, inspection_expected(), "Vault Web Inspector");
+    }
+
+    fn inspection_expected() -> bool {
+        std::env::var("AVIBE_VAULT_WINDOW_PROBE_INSPECTABLE").as_deref() == Ok("1")
+    }
+
+    fn is_inspectable(webview: &WKWebView) -> bool {
+        // SAFETY: The selector checks availability and the probe reads live
+        // WebViews on the main thread.
+        webview.respondsToSelector(objc2::sel!(isInspectable)) && unsafe { webview.isInspectable() }
     }
 
     /// Answers each connection on a thread of its own. WebKit opens

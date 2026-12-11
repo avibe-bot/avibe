@@ -1,5 +1,33 @@
+fn acceptance_web_inspector() -> bool {
+    // The unsigned acceptance job supplies ACCEPTANCE_VERSION and stamps the
+    // same version into Tauri's build overlay. Release and TEST RC builds use
+    // the same Tauri profile, so its optimization level cannot select this.
+    let Ok(version) = std::env::var("ACCEPTANCE_VERSION") else {
+        return false;
+    };
+    let Some(serial) = version
+        .split_once('-')
+        .and_then(|(_, pre)| pre.strip_prefix("acceptance."))
+    else {
+        return false;
+    };
+    if serial.is_empty() || !serial.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    std::env::var("TAURI_CONFIG")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|config| config["version"].as_str() == Some(version.as_str()))
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(acceptance_web_inspector)");
+    println!("cargo:rerun-if-env-changed=ACCEPTANCE_VERSION");
+    // tauri-build registers TAURI_CONFIG as a rebuild input below.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        if acceptance_web_inspector() {
+            println!("cargo:rustc-cfg=acceptance_web_inspector");
+        }
         // main.swift last: it holds the program's top-level code.
         let sources = ["../show-entry/Lifecycle.swift", "../show-entry/main.swift"];
         let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output")).join("show-entry");
