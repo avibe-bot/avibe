@@ -213,10 +213,13 @@ async def _exercise_outage(
     started = []
     claimed = []
     started_turn = asyncio.Event()
+    switched_input_started = asyncio.Event()
 
     async def model_turn(sid, context, text, *, logical_turn_id, **_kwargs):
         started.append((sid, logical_turn_id, text))
         started_turn.set()
+        if sid == recipient and text == "work on switched model":
+            switched_input_started.set()
         if lose_receipt and len(started) == 2:
             raise asyncio.CancelledError  # Process death after the native write.
         if caller_cooling is not None and not verified_release and text in {"original event", "peer event"} and len(started) > 2:
@@ -449,10 +452,9 @@ async def _exercise_outage(
                         assert stale["state"] == "queued" and deliveries.outage_route(conn, stale) is None
                     with sqlite.engine.begin() as conn:
                         deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="work on switched model")
-                    started_turn.clear()
                     supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
-                    await asyncio.wait_for(started_turn.wait(), timeout=1)
-                    assert started[-1][2] == "work on switched model"
+                    # Wait for this input, not whichever Session next enters the model.
+                    await asyncio.wait_for(switched_input_started.wait(), timeout=10)
                     assert [text for sid, _, text in started if sid == recipient] == ["original event", "work on switched model"]
                     return
                 assert started[len(initial)][2] == "steered event"
@@ -460,9 +462,10 @@ async def _exercise_outage(
                     old = deliveries.get_delivery(conn, requests.get_run(first.id)["delivery_id"])
                 assert old["state"] == "retired"
                 return
-            if peer and not blocked_peer:
-                await asyncio.wait_for(peer_checked.wait(), timeout=1)
-            assert [text for _, _, text in started] == [*initial, "original event"]
+            if caller_cooling is None or verified_release or blocked_peer:
+                if peer and not blocked_peer:
+                    await asyncio.wait_for(peer_checked.wait(), timeout=1)
+                assert [text for _, _, text in started] == [*initial, "original event"]
             if collateral is not None:
                 assert requests.get_run(collateral.id)["status"] in {"queued", "running"}
             if blocked_peer:
@@ -511,16 +514,20 @@ async def _exercise_outage(
                 assert [run.metadata["outage_action_run_ids"] for run in requests.list_pending()] == [sorted([first.id, peer_run.id])]
                 return
             if caller_cooling is not None:
-                # The second trial only becomes eligible after the first closes;
-                # its action refs still belong to the same unverified episode.
+                async def wait_for_failure(run_id):
+                    while requests.get_run(run_id)["status"] != "failed":
+                        await asyncio.sleep(0.01)
+
+                # The peer can already be running once the first trial settles.
+                # Wait for settlement before giving a deferred peer another wake.
+                await asyncio.wait_for(wait_for_failure(first.id), timeout=10)
                 line.now += timedelta(seconds=5)
                 supervisor._fire_delayed_wake(token)
                 supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
-                for _ in range(100):
-                    if requests.get_run(peer_run.id)["status"] == "failed":
-                        break
-                    await asyncio.sleep(0.01)
-                assert requests.get_run(peer_run.id)["status"] == "failed"
+                await asyncio.wait_for(wait_for_failure(peer_run.id), timeout=10)
+                assert sorted((sid, text) for sid, _, text in started[len(initial):]) == sorted([
+                    (recipient, "original event"), (peer_recipient, "peer event"),
+                ])
                 drain = getattr(service, "_drain_outage_action_summaries", None)
                 if drain is not None:
                     await drain()
