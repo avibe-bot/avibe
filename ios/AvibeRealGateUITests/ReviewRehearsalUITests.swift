@@ -56,6 +56,9 @@ enum RehearsalInstanceCopy {
     static let accountMenuLabel = ["Account ({{email}})", "账号（{{email}}）"] // i18n: appShell.accountMenuLabel
     static let switchInstanceLabel = ["{{name}}, current instance. Switch instance", "{{name}}，当前实例。切换实例"] // i18n: appShell.switchInstanceLabel
     static let voiceConsentTitle = ["Turn on voice input?", "开启语音输入？"] // i18n: voice.consent.title
+    static let homeSetupTitle = ["Get started", "开始使用"] // i18n: workbench.home.setup.title
+    static let homeTipsLabel = ["Tip of the day", "每日小技巧"] // i18n: workbench.home.tips.label
+    static let homeTipsHide = ["Hide for today", "今天不再显示"] // i18n: workbench.home.tips.hide
     // END REHEARSAL INSTANCE COPY
 }
 
@@ -179,6 +182,9 @@ enum RehearsalInstancePredicates {
     static var sendButtonLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.composeSend) }
     static var chatBackLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.chatBack) }
     static var voiceConsentTitleLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.voiceConsentTitle) }
+    static var homeSetupTitleLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.homeSetupTitle) }
+    static var homeTipsRegionLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.homeTipsLabel) }
+    static var homeTipsHideLabel: NSPredicate { exactLabel(RehearsalInstanceCopy.homeTipsHide) }
 
     /// Closed AX predicate verifying that a composer holds the exact expected draft before Send,
     /// without reading back or logging the element's value.
@@ -443,6 +449,23 @@ enum RehearsalInstancePredicates {
 
         var midX: Double { minX + width / 2.0 }
         var midY: Double { minY + height / 2.0 }
+    }
+
+    /// Pure check whether two AX frames are both valid and match within `tolerancePt` on all four
+    /// components (used to ensure async home cards finish shifting the composer before tapping).
+    static func areFramesStable(
+        _ previous: GeometryRect?,
+        _ current: GeometryRect?,
+        tolerancePt: Double = 1.0
+    ) -> Bool {
+        guard let previous, let current, previous.isValid, current.isValid,
+              tolerancePt.isFinite, tolerancePt >= 0 else {
+            return false
+        }
+        return abs(previous.minX - current.minX) <= tolerancePt
+            && abs(previous.minY - current.minY) <= tolerancePt
+            && abs(previous.width - current.width) <= tolerancePt
+            && abs(previous.height - current.height) <= tolerancePt
     }
 
     /// Pure row-relative geometry matcher for a legacy bilingual `New`/`新建` button in the bottom
@@ -2924,6 +2947,242 @@ struct RehearsalAccountAndDataDiagnostic: Equatable {
     }
 }
 
+enum RehearsalSendNotHittableTarget: String, CaseIterable, Equatable {
+    case composer
+    case sendButton = "send_button"
+}
+
+enum RehearsalSendNotHittableStage: String, CaseIterable, Equatable {
+    case composerInspect = "composer_inspect"
+    case composerTap = "composer_tap"
+    case composerDraft = "composer_draft"
+    case sendTap = "send_tap"
+
+    var target: RehearsalSendNotHittableTarget {
+        switch self {
+        case .composerInspect, .composerTap, .composerDraft:
+            return .composer
+        case .sendTap:
+            return .sendButton
+        }
+    }
+}
+
+enum RehearsalSendComposerCount: String, CaseIterable, Equatable {
+    case zero = "0"
+    case one = "1"
+    case ambiguous
+    case unknown
+
+    static func classify(_ count: Int?) -> RehearsalSendComposerCount {
+        guard let count, count >= 0 else { return .unknown }
+        if count == 0 { return .zero }
+        if count == 1 { return .one }
+        return .ambiguous
+    }
+}
+
+/// Ordered 11-field attribution tuple matching the probed fields of `RehearsalSendNotHittableDiagnostic`
+/// (`exists` through `scroll_needed`). Reuses `RehearsalAccountFieldReason`.
+struct RehearsalSendNotHittableUnknownReasons: Equatable {
+    let exists: RehearsalAccountFieldReason
+    let hittable: RehearsalAccountFieldReason
+    let enabled: RehearsalAccountFieldReason
+    let inWindow: RehearsalAccountFieldReason
+    let keyboardUp: RehearsalAccountFieldReason
+    let coveredByKeyboard: RehearsalAccountFieldReason
+    let coveredByTabbar: RehearsalAccountFieldReason
+    let coveredByCards: RehearsalAccountFieldReason
+    let composerCount: RehearsalAccountFieldReason
+    let homeCardsPresent: RehearsalAccountFieldReason
+    let scrollNeeded: RehearsalAccountFieldReason
+
+    static let allNotAttempted = RehearsalSendNotHittableUnknownReasons(
+        exists: .notAttempted,
+        hittable: .notAttempted,
+        enabled: .notAttempted,
+        inWindow: .notAttempted,
+        keyboardUp: .notAttempted,
+        coveredByKeyboard: .notAttempted,
+        coveredByTabbar: .notAttempted,
+        coveredByCards: .notAttempted,
+        composerCount: .notAttempted,
+        homeCardsPresent: .notAttempted,
+        scrollNeeded: .notAttempted
+    )
+}
+
+/// Closed diagnostic group emitted ONLY on `step=send_message result=failed detail=not_hittable`,
+/// immediately after `detail=not_hittable` and before `composer_empty_by=unknown` and any optional
+/// `issues_before=...`. Never prints coordinates, labels, or raw text.
+struct RehearsalSendNotHittableDiagnostic: Equatable {
+    let stage: RehearsalSendNotHittableStage
+    let exists: RehearsalTriState
+    let hittable: RehearsalTriState
+    let enabled: RehearsalTriState
+    let inWindow: RehearsalTriState
+    let keyboardUp: RehearsalTriState
+    let coveredByKeyboard: RehearsalTriState
+    let coveredByTabbar: RehearsalTriState
+    let coveredByCards: RehearsalTriState
+    let composerCount: RehearsalSendComposerCount
+    let homeCardsPresent: RehearsalTriState
+    let scrollNeeded: RehearsalTriState
+    let unknownReasons: RehearsalSendNotHittableUnknownReasons
+
+    var target: RehearsalSendNotHittableTarget { stage.target }
+
+    init(
+        stage: RehearsalSendNotHittableStage,
+        exists: RehearsalTriState,
+        hittable: RehearsalTriState,
+        enabled: RehearsalTriState,
+        inWindow: RehearsalTriState,
+        keyboardUp: RehearsalTriState,
+        coveredByKeyboard: RehearsalTriState,
+        coveredByTabbar: RehearsalTriState,
+        coveredByCards: RehearsalTriState,
+        composerCount: RehearsalSendComposerCount,
+        homeCardsPresent: RehearsalTriState,
+        scrollNeeded: RehearsalTriState,
+        unknownReasons: RehearsalSendNotHittableUnknownReasons? = nil
+    ) {
+        self.stage = stage
+        self.exists = exists
+        self.hittable = hittable
+        self.enabled = enabled
+        self.inWindow = inWindow
+        self.keyboardUp = keyboardUp
+        self.coveredByKeyboard = coveredByKeyboard
+        self.coveredByTabbar = coveredByTabbar
+        self.coveredByCards = coveredByCards
+        self.composerCount = composerCount
+        self.homeCardsPresent = homeCardsPresent
+        self.scrollNeeded = scrollNeeded
+        if let unknownReasons {
+            self.unknownReasons = unknownReasons
+        } else {
+            func defaultReason(isKnown: Bool) -> RehearsalAccountFieldReason {
+                isKnown ? .known : .notAttempted
+            }
+            self.unknownReasons = RehearsalSendNotHittableUnknownReasons(
+                exists: defaultReason(isKnown: exists != .unknown),
+                hittable: defaultReason(isKnown: hittable != .unknown),
+                enabled: defaultReason(isKnown: enabled != .unknown),
+                inWindow: defaultReason(isKnown: inWindow != .unknown),
+                keyboardUp: defaultReason(isKnown: keyboardUp != .unknown),
+                coveredByKeyboard: defaultReason(isKnown: coveredByKeyboard != .unknown),
+                coveredByTabbar: defaultReason(isKnown: coveredByTabbar != .unknown),
+                coveredByCards: defaultReason(isKnown: coveredByCards != .unknown),
+                composerCount: defaultReason(isKnown: composerCount != .unknown),
+                homeCardsPresent: defaultReason(isKnown: homeCardsPresent != .unknown),
+                scrollNeeded: defaultReason(isKnown: scrollNeeded != .unknown)
+            )
+        }
+    }
+
+    static func allUnknown(stage: RehearsalSendNotHittableStage) -> RehearsalSendNotHittableDiagnostic {
+        RehearsalSendNotHittableDiagnostic(
+            stage: stage,
+            exists: .unknown,
+            hittable: .unknown,
+            enabled: .unknown,
+            inWindow: .unknown,
+            keyboardUp: .unknown,
+            coveredByKeyboard: .unknown,
+            coveredByTabbar: .unknown,
+            coveredByCards: .unknown,
+            composerCount: .unknown,
+            homeCardsPresent: .unknown,
+            scrollNeeded: .unknown,
+            unknownReasons: .allNotAttempted
+        )
+    }
+
+    /// Pure finite positive rect overlap check (open-interval intersection on both X and Y).
+    static func framesIntersect(
+        ax: Double, ay: Double, aw: Double, ah: Double,
+        bx: Double, by: Double, bw: Double, bh: Double
+    ) -> RehearsalTriState {
+        let aMaxX = ax + aw
+        let aMaxY = ay + ah
+        let bMaxX = bx + bw
+        let bMaxY = by + bh
+        guard ax.isFinite, ay.isFinite, aw.isFinite, ah.isFinite,
+              bx.isFinite, by.isFinite, bw.isFinite, bh.isFinite,
+              aMaxX.isFinite, aMaxY.isFinite, bMaxX.isFinite, bMaxY.isFinite,
+              aw > 0, ah > 0, bw > 0, bh > 0 else {
+            return .unknown
+        }
+        let overlapsX = ax < bMaxX && aMaxX > bx
+        let overlapsY = ay < bMaxY && aMaxY > by
+        return (overlapsX && overlapsY) ? .true : .false
+    }
+
+    /// Pure check whether an element's bottom edge (`elementMinY + elementHeight`) extends past
+    /// the window's bottom edge (`windowMinY + windowHeight`).
+    static func frameScrollNeeded(
+        elementMinY: Double, elementHeight: Double,
+        windowMinY: Double, windowHeight: Double
+    ) -> RehearsalTriState {
+        let elemMaxY = elementMinY + elementHeight
+        let winMaxY = windowMinY + windowHeight
+        guard elementMinY.isFinite, elementHeight.isFinite,
+              windowMinY.isFinite, windowHeight.isFinite,
+              elemMaxY.isFinite, winMaxY.isFinite,
+              elementHeight > 0, windowHeight > 0 else {
+            return .unknown
+        }
+        return elemMaxY > winMaxY ? .true : .false
+    }
+
+    static func deriveDerivedReason(
+        value: RehearsalTriState,
+        primaryReason: RehearsalAccountFieldReason,
+        secondaryReason: RehearsalAccountFieldReason
+    ) -> RehearsalAccountFieldReason {
+        RehearsalAccountAndDataDiagnostic.deriveEntryInWindowReason(
+            value: value,
+            elementFrameReason: primaryReason,
+            referenceFrameReason: secondaryReason
+        )
+    }
+
+    var suffix: String {
+        func normalizeReason(_ isUnknown: Bool, _ reason: RehearsalAccountFieldReason) -> RehearsalAccountFieldReason {
+            if !isUnknown { return .known }
+            return reason == .known ? .queryError : reason
+        }
+        let reasonsList = [
+            normalizeReason(exists == .unknown, unknownReasons.exists),
+            normalizeReason(hittable == .unknown, unknownReasons.hittable),
+            normalizeReason(enabled == .unknown, unknownReasons.enabled),
+            normalizeReason(inWindow == .unknown, unknownReasons.inWindow),
+            normalizeReason(keyboardUp == .unknown, unknownReasons.keyboardUp),
+            normalizeReason(coveredByKeyboard == .unknown, unknownReasons.coveredByKeyboard),
+            normalizeReason(coveredByTabbar == .unknown, unknownReasons.coveredByTabbar),
+            normalizeReason(coveredByCards == .unknown, unknownReasons.coveredByCards),
+            normalizeReason(composerCount == .unknown, unknownReasons.composerCount),
+            normalizeReason(homeCardsPresent == .unknown, unknownReasons.homeCardsPresent),
+            normalizeReason(scrollNeeded == .unknown, unknownReasons.scrollNeeded),
+        ].map(\.rawValue).joined(separator: ",")
+        return " target=\(target.rawValue)"
+            + " send_stage=\(stage.rawValue)"
+            + " exists=\(exists.rawValue)"
+            + " hittable=\(hittable.rawValue)"
+            + " enabled=\(enabled.rawValue)"
+            + " in_window=\(inWindow.rawValue)"
+            + " keyboard_up=\(keyboardUp.rawValue)"
+            + " covered_by_keyboard=\(coveredByKeyboard.rawValue)"
+            + " covered_by_tabbar=\(coveredByTabbar.rawValue)"
+            + " covered_by_cards=\(coveredByCards.rawValue)"
+            + " composer_count=\(composerCount.rawValue)"
+            + " home_cards_present=\(homeCardsPresent.rawValue)"
+            + " scroll_needed=\(scrollNeeded.rawValue)"
+            + " send_unknowns=\(reasonsList)"
+    }
+}
+
 enum RehearsalRecordFormatter {
     static let maxMilliseconds = 999_999
     static let maxAXIssues = 99
@@ -2974,6 +3233,7 @@ enum RehearsalRecordFormatter {
         openConversationEntry: RehearsalConversationEntry? = nil,
         openConversationDiagnostic: RehearsalOpenConversationDiagnostic? = nil,
         sendMessageDiagnostic: RehearsalSendMessageDiagnostic? = nil,
+        sendNotHittableDiagnostic: RehearsalSendNotHittableDiagnostic? = nil,
         sendComposerEmptyBy: RehearsalComposerEmptyBy? = nil,
         accountAndDataDiagnostic: RehearsalAccountAndDataDiagnostic? = nil,
         stepIssue: RehearsalStepIssueDiagnostic? = nil,
@@ -2999,6 +3259,11 @@ enum RehearsalRecordFormatter {
                   detail == .noBubble,
                   let sendMessageDiagnostic {
             suffix = sendMessageDiagnostic.suffix
+        } else if step == .sendMessage,
+                  result == .failed,
+                  detail == .notHittable {
+            let effectiveNotHittableDiag = sendNotHittableDiagnostic ?? .allUnknown(stage: .composerInspect)
+            suffix = effectiveNotHittableDiag.suffix
         } else if step == .accountAndData, result == .failed {
             let issueSuffix = (detail == .testIssue ? stepIssue?.suffix : nil) ?? ""
             let effectiveAccountDiag = accountAndDataDiagnostic ?? .allUnknownBetweenSteps
@@ -4325,12 +4590,17 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             return result.outcome
         }
         var sendMessageDiag: RehearsalSendMessageDiagnostic?
+        var sendNotHittableDiag: RehearsalSendNotHittableDiagnostic?
         var sendComposerEmptyBy: RehearsalComposerEmptyBy = .unknown
         step(
             .sendMessage,
             sendMessageDiagnostic: { outcome in
                 guard outcome.0 == .failed, outcome.1 == .noBubble else { return nil }
                 return sendMessageDiag
+            },
+            sendNotHittableDiagnostic: { outcome in
+                guard outcome.0 == .failed, outcome.1 == .notHittable else { return nil }
+                return sendNotHittableDiag
             },
             sendComposerEmptyBy: { outcome in
                 if outcome.0 == .skipped
@@ -4342,41 +4612,78 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             }
         ) {
             let baseline = activeStepIssueBaseline ?? issueCount
+            func failNotHittable(
+                stage: RehearsalSendNotHittableStage,
+                target: XCUIElement?,
+                sendRoot: XCUIElement
+            ) -> Outcome {
+                guard issueCount == baseline else { return (.failed, .testIssue) }
+                sendNotHittableDiag = observeFailedSendNotHittable(
+                    stage: stage,
+                    entry: openConversationEntry,
+                    targetElement: target,
+                    sendRoot: sendRoot,
+                    web: web,
+                    app: app
+                )
+                return (.failed, .notHittable)
+            }
             guard issueCount == baseline, let entry = openConversationEntry else {
-                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+                return failNotHittable(stage: .composerInspect, target: nil, sendRoot: web)
             }
             let box: XCUIElement
             let sendRoot: XCUIElement
-            let scrollTarget: XCUIElement?
             switch entry {
             case .homeComposer:
                 let homeOutcome = inspectHomeComposer(in: web, shouldContinue: { issueCount == baseline })
                 guard issueCount == baseline, case .ready(let homeBox) = homeOutcome else {
-                    return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+                    return failNotHittable(stage: .composerInspect, target: nil, sendRoot: web)
                 }
                 box = homeBox
                 sendRoot = web
-                scrollTarget = web
             case .plusSheet:
                 guard let sheetState = inspectNewSessionSheet(in: web, shouldContinue: { issueCount == baseline }),
                       issueCount == baseline,
                       sheetState.isReady,
                       let sheetBox = sheetState.uniqueComposer else {
-                    return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+                    return failNotHittable(stage: .composerInspect, target: nil, sendRoot: web)
                 }
                 box = sheetBox
                 // Freeze the proven unique sheet dialog as the Send root so an underlying `Send`
                 // outside the dialog can never be tapped if the sheet's own `Send` is not yet ready;
                 // only heading-only sheets (no dialog role) keep full-`web` Send lookup.
                 sendRoot = sheetState.sheetDialog ?? web
-                scrollTarget = nil
             }
             guard issueCount == baseline,
                   markerCount(marker, in: web) == 0,
-                  issueCount == baseline,
-                  tap(box, within: 10, scroll: scrollTarget, baseline: baseline),
                   issueCount == baseline else {
-                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+                return failNotHittable(stage: .composerInspect, target: box, sendRoot: sendRoot)
+            }
+            if entry == .homeComposer {
+                // Wait for async home cards (Get started / Tip of the day) to finish shifting
+                // layout before tapping the composer. If the settled composer extends past the
+                // WebView bottom edge before keyboard open, scroll once to bring it into view
+                // (never coordinate tap; never scroll around Send).
+                let settledFrame = waitForStableComposerFrame(box, within: 2.5, baseline: baseline)
+                guard issueCount == baseline else { return (.failed, .testIssue) }
+                if let settledFrame {
+                    let alreadyHittable = hittable(box)
+                    guard issueCount == baseline else { return (.failed, .testIssue) }
+                    if !alreadyHittable {
+                        let webFrame = web.frame
+                        guard issueCount == baseline else { return (.failed, .testIssue) }
+                        if validFrame(webFrame), settledFrame.maxY > webFrame.maxY {
+                            web.swipeUp(velocity: .slow)
+                            guard issueCount == baseline else { return (.failed, .testIssue) }
+                            _ = waitForStableComposerFrame(box, within: 1.2, baseline: baseline)
+                            guard issueCount == baseline else { return (.failed, .testIssue) }
+                        }
+                    }
+                }
+            }
+            guard tap(box, within: 10, scroll: entry == .plusSheet ? web : nil, baseline: baseline),
+                  issueCount == baseline else {
+                return failNotHittable(stage: .composerTap, target: box, sendRoot: sendRoot)
             }
             let draft = "Hello! Please reply with the code \(marker)."
             box.typeText(draft)
@@ -4386,11 +4693,11 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
                 abort: { issueCount != baseline },
                 { RehearsalInstancePredicates.exactDraftValue(draft).evaluate(with: box) }
             ), issueCount == baseline else {
-                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+                return failNotHittable(stage: .composerDraft, target: box, sendRoot: sendRoot)
             }
-            // Deliberately no coordinates, keyboard Return, retry of Send, or alternative send.
+            // Deliberately no scrolling, coordinates, keyboard Return, retry of Send, or alternative send.
             guard tapSendOnce(in: sendRoot, within: 10, baseline: baseline), issueCount == baseline else {
-                return issueCount == baseline ? (.failed, .notHittable) : (.failed, .testIssue)
+                return failNotHittable(stage: .sendTap, target: nil, sendRoot: sendRoot)
             }
             let sendReturnedAt = ProcessInfo.processInfo.systemUptime
             var trace = RehearsalSendTraceScheduler()
@@ -4722,6 +5029,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
         openConversationEntry: (Outcome) -> RehearsalConversationEntry? = { _ in nil },
         openConversationDiagnostic: (Outcome) -> OpenConversationDiagnostic? = { _ in nil },
         sendMessageDiagnostic: (Outcome) -> RehearsalSendMessageDiagnostic? = { _ in nil },
+        sendNotHittableDiagnostic: (Outcome) -> RehearsalSendNotHittableDiagnostic? = { _ in nil },
         sendComposerEmptyBy: (Outcome) -> RehearsalComposerEmptyBy? = { _ in nil },
         accountAndDataDiagnostic: (Outcome) -> RehearsalAccountAndDataDiagnostic? = { _ in nil },
         agentBubble: (Outcome) -> RehearsalAgentBubble? = { _ in nil },
@@ -4793,6 +5101,7 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
             openConversationEntry: openConversationEntry(outcome),
             openConversationDiagnostic: openConversationDiagnostic(outcome),
             sendMessageDiagnostic: sendMessageDiagnostic(outcome),
+            sendNotHittableDiagnostic: sendNotHittableDiagnostic(outcome),
             sendComposerEmptyBy: sendComposerEmptyBy(outcome),
             accountAndDataDiagnostic: accountAndDataDiagnostic(outcome),
             stepIssue: stepIssue,
@@ -7533,6 +7842,418 @@ final class ReviewRehearsalUITests: RealGateUITestCase {
     /// located element within the same shared 4s deadline (never altering earlier fields, never
     /// interacting, and never logging/storing raw AX strings). Note: sequential AX queries are not
     /// an atomic snapshot.
+    /// Purely read-only layout-stability wait: returns once `box` reports two consecutive valid AX
+    /// frames within `1pt` (0.4s apart) inside `seconds`, so async home cards finish shifting layout
+    /// before tapping the composer.
+    private func waitForStableComposerFrame(
+        _ box: XCUIElement,
+        within seconds: TimeInterval,
+        baseline: Int
+    ) -> CGRect? {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        var previous: RehearsalInstancePredicates.GeometryRect?
+        while ProcessInfo.processInfo.systemUptime < deadline && issueCount == baseline {
+            let exists = box.exists
+            guard issueCount == baseline else { return nil }
+            if exists {
+                let frame = box.frame
+                guard issueCount == baseline else { return nil }
+                if validFrame(frame) {
+                    let current = RehearsalInstancePredicates.GeometryRect(
+                        minX: Double(frame.minX),
+                        minY: Double(frame.minY),
+                        width: Double(frame.width),
+                        height: Double(frame.height)
+                    )
+                    if RehearsalInstancePredicates.areFramesStable(previous, current) {
+                        return frame
+                    }
+                    previous = current
+                } else {
+                    previous = nil
+                }
+            } else {
+                previous = nil
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 && issueCount == baseline {
+                Thread.sleep(forTimeInterval: min(0.4, remaining))
+            }
+        }
+        return nil
+    }
+
+    /// Post-failure isolated read-only diagnostic snapshot for `step=send_message result=failed
+    /// detail=not_hittable`, mirroring `observeFailedAccountAndData`'s bounded 5s provenance model.
+    /// Runs ONLY after `not_hittable` is locked; never alters the step outcome, never interacts,
+    /// and never logs raw text or coordinates.
+    private func observeFailedSendNotHittable(
+        stage: RehearsalSendNotHittableStage,
+        entry: RehearsalConversationEntry?,
+        targetElement: XCUIElement?,
+        sendRoot: XCUIElement,
+        web: XCUIElement,
+        app: XCUIApplication
+    ) -> RehearsalSendNotHittableDiagnostic {
+        let snapshotEntryIssues = issueCount
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+
+        func probeValue<T>(
+            reason: String,
+            _ read: (IssueFlag, () -> Bool) -> T?
+        ) -> (value: T?, reason: RehearsalAccountFieldReason) {
+            let startNow = ProcessInfo.processInfo.systemUptime
+            if let skipReason = RehearsalAccountAndDataDiagnostic.classifyPreProbeSkip(
+                outerIssueCount: issueCount,
+                snapshotEntryIssues: snapshotEntryIssues,
+                now: startNow,
+                deadline: deadline
+            ) {
+                return (nil, skipReason)
+            }
+            var sawBudgetExpiry = false
+            let obs = runDiagnosticObservation(reason: reason, fallback: Optional<T>.none) { (flag: IssueFlag) -> T? in
+                func canContinue() -> Bool {
+                    if flag.raised { return false }
+                    if issueCount != snapshotEntryIssues { return false }
+                    if ProcessInfo.processInfo.systemUptime >= deadline {
+                        sawBudgetExpiry = true
+                        return false
+                    }
+                    return true
+                }
+                guard canContinue() else { return nil }
+                let value = read(flag, canContinue)
+                guard canContinue() else { return nil }
+                return value
+            }
+            let endNow = ProcessInfo.processInfo.systemUptime
+            let timedOut = sawBudgetExpiry || endNow >= deadline
+            let outcomeReason = RehearsalAccountAndDataDiagnostic.classifyPostProbeOutcome(
+                hadDiagnosticIssue: obs.hadIssue,
+                outerIssueCount: issueCount,
+                snapshotEntryIssues: snapshotEntryIssues,
+                timedOut: timedOut
+            )
+            if outcomeReason != .known {
+                return (nil, outcomeReason)
+            }
+            guard let confirmed = obs.value else {
+                return (nil, .queryError)
+            }
+            return (confirmed, .known)
+        }
+
+        func guardedTriState(
+            reason: String,
+            _ read: (IssueFlag, () -> Bool) -> Bool?
+        ) -> (value: RehearsalTriState, reason: RehearsalAccountFieldReason) {
+            let probe = probeValue(reason: reason, read)
+            guard let boolVal = probe.value else {
+                return (.unknown, probe.reason)
+            }
+            return (boolVal ? .true : .false, .known)
+        }
+
+        let composerPredicate = (entry == .plusSheet)
+            ? RehearsalInstancePredicates.newSessionComposer
+            : RehearsalInstancePredicates.homeComposer
+
+        let resolvedTarget: XCUIElement
+        if stage == .sendTap {
+            resolvedTarget = sendRoot.buttons.matching(RehearsalInstancePredicates.sendButtonLabel).firstMatch
+        } else if let targetElement {
+            resolvedTarget = targetElement
+        } else {
+            let tvFirst = web.textViews.matching(composerPredicate).firstMatch
+            let tvExistsProbe = guardedTriState(reason: "send_message not_hittable composer textView lookup") { _, _ -> Bool? in
+                tvFirst.exists
+            }
+            resolvedTarget = tvExistsProbe.value == .true
+                ? tvFirst
+                : web.textFields.matching(composerPredicate).firstMatch
+        }
+
+        let existsProbe = guardedTriState(reason: "send_message not_hittable target exists probe") { _, _ -> Bool? in
+            resolvedTarget.exists
+        }
+        let hittableProbe = guardedTriState(reason: "send_message not_hittable target hittable probe") { _, _ -> Bool? in
+            resolvedTarget.isHittable
+        }
+        let enabledProbe = guardedTriState(reason: "send_message not_hittable target enabled probe") { _, _ -> Bool? in
+            resolvedTarget.isEnabled
+        }
+
+        let targetFrame: CGRect?
+        let targetFrameReason: RehearsalAccountFieldReason
+        if existsProbe.value == .false {
+            targetFrame = nil
+            targetFrameReason = .notAttempted
+        } else {
+            let rawFrameProbe = probeValue(reason: "send_message not_hittable target frame probe") { _, _ -> CGRect? in
+                resolvedTarget.frame
+            }
+            if let rect = rawFrameProbe.value {
+                if validFrame(rect) {
+                    targetFrame = rect
+                    targetFrameReason = .known
+                } else {
+                    targetFrame = nil
+                    targetFrameReason = .queryError
+                }
+            } else {
+                targetFrame = nil
+                targetFrameReason = rawFrameProbe.reason
+            }
+        }
+
+        let winFrameProbe = probeValue(
+            reason: "send_message not_hittable window frame probe"
+        ) { _, canContinue -> CGRect? in
+            let windows = app.windows.allElementsBoundByIndex
+            guard canContinue() else { return nil }
+            for win in windows.prefix(9) {
+                guard canContinue() else { return nil }
+                let rect = win.frame
+                guard canContinue() else { return nil }
+                if self.validFrame(rect) { return rect }
+            }
+            let appRect = app.frame
+            guard canContinue() else { return nil }
+            return self.validFrame(appRect) ? appRect : nil
+        }
+        let refFrame: CGRect? = winFrameProbe.value
+        let refFrameReason: RehearsalAccountFieldReason = refFrame != nil ? .known : winFrameProbe.reason
+
+        let inWindow: RehearsalTriState
+        let scrollNeeded: RehearsalTriState
+        if let el = targetFrame, let ref = refFrame {
+            inWindow = RehearsalAccountAndDataDiagnostic.frameIntersectsWindow(
+                elementMinX: Double(el.origin.x),
+                elementMinY: Double(el.origin.y),
+                elementWidth: Double(el.size.width),
+                elementHeight: Double(el.size.height),
+                windowMinX: Double(ref.origin.x),
+                windowMinY: Double(ref.origin.y),
+                windowWidth: Double(ref.size.width),
+                windowHeight: Double(ref.size.height)
+            )
+            scrollNeeded = RehearsalSendNotHittableDiagnostic.frameScrollNeeded(
+                elementMinY: Double(el.origin.y),
+                elementHeight: Double(el.size.height),
+                windowMinY: Double(ref.origin.y),
+                windowHeight: Double(ref.size.height)
+            )
+        } else {
+            inWindow = .unknown
+            scrollNeeded = .unknown
+        }
+        let inWindowReason = RehearsalSendNotHittableDiagnostic.deriveDerivedReason(
+            value: inWindow,
+            primaryReason: targetFrameReason,
+            secondaryReason: refFrameReason
+        )
+        let scrollNeededReason = RehearsalSendNotHittableDiagnostic.deriveDerivedReason(
+            value: scrollNeeded,
+            primaryReason: targetFrameReason,
+            secondaryReason: refFrameReason
+        )
+
+        let keyboardUpProbe = guardedTriState(reason: "send_message not_hittable keyboard exists probe") { _, _ -> Bool? in
+            app.keyboards.firstMatch.exists
+        }
+        let coveredByKeyboard: RehearsalTriState
+        let coveredByKeyboardReason: RehearsalAccountFieldReason
+        switch keyboardUpProbe.value {
+        case .false:
+            coveredByKeyboard = .false
+            coveredByKeyboardReason = .known
+        case .unknown:
+            coveredByKeyboard = .unknown
+            coveredByKeyboardReason = keyboardUpProbe.reason
+        case .true:
+            let kbFrameProbe = probeValue(reason: "send_message not_hittable keyboard frame probe") { _, _ -> CGRect? in
+                let rect = app.keyboards.firstMatch.frame
+                return self.validFrame(rect) ? rect : nil
+            }
+            if let el = targetFrame, let kb = kbFrameProbe.value {
+                coveredByKeyboard = RehearsalSendNotHittableDiagnostic.framesIntersect(
+                    ax: Double(el.origin.x), ay: Double(el.origin.y), aw: Double(el.size.width), ah: Double(el.size.height),
+                    bx: Double(kb.origin.x), by: Double(kb.origin.y), bw: Double(kb.size.width), bh: Double(kb.size.height)
+                )
+                coveredByKeyboardReason = coveredByKeyboard == .unknown ? .queryError : .known
+            } else {
+                coveredByKeyboard = .unknown
+                coveredByKeyboardReason = RehearsalSendNotHittableDiagnostic.deriveDerivedReason(
+                    value: .unknown,
+                    primaryReason: targetFrameReason,
+                    secondaryReason: kbFrameProbe.reason
+                )
+            }
+        }
+
+        let tabBarProbe = probeValue(
+            reason: "send_message not_hittable tabbar band probe"
+        ) { _, canContinue -> [CGRect]? in
+            let candidates: [XCUIElement] = [
+                web.links.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch,
+                web.buttons.matching(RehearsalInstancePredicates.inboxTabLabel).firstMatch,
+                web.links.matching(RehearsalInstancePredicates.workbenchNavLabel).firstMatch,
+                web.links.matching(RehearsalInstancePredicates.appsNavLabel).firstMatch,
+                web.buttons.matching(RehearsalInstancePredicates.appsNavLabel).firstMatch,
+            ]
+            var frames: [CGRect] = []
+            for item in candidates {
+                guard canContinue() else { return nil }
+                if item.exists {
+                    guard canContinue() else { return nil }
+                    let rect = item.frame
+                    guard canContinue() else { return nil }
+                    if self.validFrame(rect) {
+                        frames.append(rect)
+                    }
+                }
+            }
+            return frames
+        }
+        let coveredByTabbar: RehearsalTriState
+        let coveredByTabbarReason: RehearsalAccountFieldReason
+        if let barFrames = tabBarProbe.value {
+            if barFrames.isEmpty {
+                coveredByTabbar = .false
+                coveredByTabbarReason = .known
+            } else if let el = targetFrame,
+                      let minY = barFrames.map({ Double($0.minY) }).min(),
+                      let maxY = barFrames.map({ Double($0.maxY) }).max() {
+                let bandMinX = refFrame.map { Double($0.minX) } ?? barFrames.map({ Double($0.minX) }).min() ?? 0.0
+                let bandMaxX = refFrame.map { Double($0.maxX) } ?? barFrames.map({ Double($0.maxX) }).max() ?? 0.0
+                coveredByTabbar = RehearsalSendNotHittableDiagnostic.framesIntersect(
+                    ax: Double(el.origin.x), ay: Double(el.origin.y), aw: Double(el.size.width), ah: Double(el.size.height),
+                    bx: bandMinX, by: minY, bw: bandMaxX - bandMinX, bh: maxY - minY
+                )
+                coveredByTabbarReason = coveredByTabbar == .unknown ? .queryError : .known
+            } else {
+                coveredByTabbar = .unknown
+                coveredByTabbarReason = RehearsalSendNotHittableDiagnostic.deriveDerivedReason(
+                    value: .unknown,
+                    primaryReason: targetFrameReason,
+                    secondaryReason: .queryError
+                )
+            }
+        } else {
+            coveredByTabbar = .unknown
+            coveredByTabbarReason = tabBarProbe.reason
+        }
+
+        let cardsProbe = probeValue(
+            reason: "send_message not_hittable home cards probe"
+        ) { _, canContinue -> (present: Bool, frames: [CGRect])? in
+            let cardMarkers: [XCUIElement] = [
+                web.staticTexts.matching(RehearsalInstancePredicates.homeSetupTitleLabel).firstMatch,
+                web.staticTexts.matching(RehearsalInstancePredicates.homeTipsRegionLabel).firstMatch,
+                web.buttons.matching(RehearsalInstancePredicates.homeTipsHideLabel).firstMatch,
+                web.otherElements.matching(RehearsalInstancePredicates.homeTipsRegionLabel).firstMatch,
+            ]
+            var present = false
+            var frames: [CGRect] = []
+            for marker in cardMarkers {
+                guard canContinue() else { return nil }
+                if marker.exists {
+                    present = true
+                    guard canContinue() else { return nil }
+                    let rect = marker.frame
+                    guard canContinue() else { return nil }
+                    if self.validFrame(rect) {
+                        frames.append(rect)
+                    }
+                }
+            }
+            return (present, frames)
+        }
+        let homeCardsPresent: RehearsalTriState
+        let homeCardsPresentReason: RehearsalAccountFieldReason
+        let coveredByCards: RehearsalTriState
+        let coveredByCardsReason: RehearsalAccountFieldReason
+        if let cards = cardsProbe.value {
+            homeCardsPresent = cards.present ? .true : .false
+            homeCardsPresentReason = .known
+            if !cards.present {
+                coveredByCards = .false
+                coveredByCardsReason = .known
+            } else if let el = targetFrame, !cards.frames.isEmpty {
+                let anyHit = cards.frames.contains { (cardRect: CGRect) -> Bool in
+                    RehearsalSendNotHittableDiagnostic.framesIntersect(
+                        ax: Double(el.origin.x), ay: Double(el.origin.y), aw: Double(el.size.width), ah: Double(el.size.height),
+                        bx: Double(cardRect.origin.x), by: Double(cardRect.origin.y), bw: Double(cardRect.size.width), bh: Double(cardRect.size.height)
+                    ) == .true
+                }
+                coveredByCards = anyHit ? .true : .false
+                coveredByCardsReason = .known
+            } else {
+                coveredByCards = .unknown
+                coveredByCardsReason = RehearsalSendNotHittableDiagnostic.deriveDerivedReason(
+                    value: .unknown,
+                    primaryReason: targetFrameReason,
+                    secondaryReason: .queryError
+                )
+            }
+        } else {
+            homeCardsPresent = .unknown
+            homeCardsPresentReason = cardsProbe.reason
+            coveredByCards = .unknown
+            coveredByCardsReason = cardsProbe.reason
+        }
+
+        let composerCountProbe = probeValue(
+            reason: "send_message not_hittable composer count probe"
+        ) { _, canContinue -> Int? in
+            let tvMatches = web.textViews.matching(composerPredicate).allElementsBoundByIndex
+            guard canContinue() else { return nil }
+            var total = 0
+            for item in tvMatches {
+                guard canContinue() else { return nil }
+                if item.exists { total += 1 }
+            }
+            let tfMatches = web.textFields.matching(composerPredicate).allElementsBoundByIndex
+            guard canContinue() else { return nil }
+            for item in tfMatches {
+                guard canContinue() else { return nil }
+                if item.exists { total += 1 }
+            }
+            return total
+        }
+        let composerCount = RehearsalSendComposerCount.classify(composerCountProbe.value)
+        let composerCountReason: RehearsalAccountFieldReason = composerCount == .unknown ? composerCountProbe.reason : .known
+
+        return RehearsalSendNotHittableDiagnostic(
+            stage: stage,
+            exists: existsProbe.value,
+            hittable: hittableProbe.value,
+            enabled: enabledProbe.value,
+            inWindow: inWindow,
+            keyboardUp: keyboardUpProbe.value,
+            coveredByKeyboard: coveredByKeyboard,
+            coveredByTabbar: coveredByTabbar,
+            coveredByCards: coveredByCards,
+            composerCount: composerCount,
+            homeCardsPresent: homeCardsPresent,
+            scrollNeeded: scrollNeeded,
+            unknownReasons: RehearsalSendNotHittableUnknownReasons(
+                exists: existsProbe.reason,
+                hittable: hittableProbe.reason,
+                enabled: enabledProbe.reason,
+                inWindow: inWindowReason,
+                keyboardUp: keyboardUpProbe.reason,
+                coveredByKeyboard: coveredByKeyboardReason,
+                coveredByTabbar: coveredByTabbarReason,
+                coveredByCards: coveredByCardsReason,
+                composerCount: composerCountReason,
+                homeCardsPresent: homeCardsPresentReason,
+                scrollNeeded: scrollNeededReason
+            )
+        )
+    }
+
     private func probeSendMessageSnapshot(
         in web: XCUIElement,
         draft: String,

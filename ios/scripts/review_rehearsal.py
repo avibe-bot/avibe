@@ -78,6 +78,22 @@ SEND_DIAGNOSTICS = (
     + rb" value_whitespace_only=" + SEND_TRI + rb" value_len_exact=(0|1|2|3|4\+|unknown)"
     rb"(?: composer_match_kind=(text_view|text_field|none|ambiguous))?)?"
 )
+SEND_NOT_HITTABLE_FIELDS = (
+    "target", "send_stage", "exists", "hittable", "enabled", "in_window", "keyboard_up",
+    "covered_by_keyboard", "covered_by_tabbar", "covered_by_cards", "composer_count",
+    "home_cards_present", "scroll_needed",
+)
+SEND_NOT_HITTABLE_DIAGNOSTICS = (
+    rb" target=(composer|send_button)"
+    rb" send_stage=(composer_inspect|composer_tap|composer_draft|send_tap)"
+    rb" exists=" + SEND_TRI + rb" hittable=" + SEND_TRI + rb" enabled=" + SEND_TRI
+    + rb" in_window=" + SEND_TRI + rb" keyboard_up=" + SEND_TRI
+    + rb" covered_by_keyboard=" + SEND_TRI + rb" covered_by_tabbar=" + SEND_TRI
+    + rb" covered_by_cards=" + SEND_TRI
+    + rb" composer_count=(0|1|ambiguous|unknown)"
+    + rb" home_cards_present=" + SEND_TRI + rb" scroll_needed=" + SEND_TRI
+    + rb" send_unknowns=(" + rb",".join([rb"(?:known|budget_exhausted|late_issue|query_error|not_attempted)"] * 11) + rb")"
+)
 CONVERSATION_ENTRIES = ("home_composer", "plus_sheet")
 CONVERSATION_COUNTS = ("nav_containers", "inbox_items", "workbench_links", "new_in_bar", "new_total")
 CONVERSATION_WINDOW_COUNTS = ("window_count", "window_valid_count")
@@ -137,6 +153,7 @@ LINE = re.compile(
     + rb"".join(b" " + key.encode("ascii") + b"=" + GEOMETRY_FRAME for key in CONVERSATION_FRAMES)
     + rb")?"
     + rb"(?:" + SEND_DIAGNOSTICS + rb")?"
+    + rb"(?:" + SEND_NOT_HITTABLE_DIAGNOSTICS + rb")?"
     rb"(?: composer_empty_by=(nil|empty|placeholder|whitespace|not_empty|unknown))?"
     rb"(?:" + b"".join(b" " + key.encode("ascii") + b"=" + pattern for key, pattern in zip(ACCOUNT_FIELDS, ACCOUNT_DIAGNOSTICS))
     + ACCOUNT_ORIGINS + rb")?"
@@ -423,6 +440,26 @@ def valid_composer_fields(fields: list[str]) -> bool:
     )
 
 
+def valid_send_not_hittable_fields(fields: list[str], origins_raw: str) -> bool:
+    (target, stage, exists, hittable, enabled, in_window, keyboard_up,
+     covered_kb, covered_tab, covered_cards, composer_count, cards_present, scroll_needed) = fields
+    expected_target = "send_button" if stage == "send_tap" else "composer"
+    if target != expected_target:
+        return False
+    if keyboard_up == "false" and covered_kb != "false":
+        return False
+    if cards_present == "false" and covered_cards != "false":
+        return False
+    probed = (
+        exists, hittable, enabled, in_window, keyboard_up,
+        covered_kb, covered_tab, covered_cards, composer_count, cards_present, scroll_needed,
+    )
+    origins = origins_raw.split(",")
+    return len(origins) == len(probed) and all(
+        (value == "unknown") == (origin != "known") for value, origin in zip(probed, origins)
+    )
+
+
 def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], dict[str, int]]:
     # XCTest chatter is outside the reserved protocol. Only reserved-marker lines are records.
     records = {}
@@ -456,8 +493,11 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
         conversation = diagnostics[:len(CONVERSATION_FIELDS)]
         send_start = len(CONVERSATION_FIELDS)
         composer_start = send_start + len(SEND_FIELDS)
+        not_hittable_start = composer_start + len(COMPOSER_FIELDS)
         send = diagnostics[send_start:composer_start]
-        composer = diagnostics[composer_start:]
+        composer = diagnostics[composer_start:not_hittable_start]
+        send_not_hittable = diagnostics[not_hittable_start:not_hittable_start + len(SEND_NOT_HITTABLE_FIELDS)]
+        send_not_hittable_origins = diagnostics[not_hittable_start + len(SEND_NOT_HITTABLE_FIELDS)]
         index = STEPS.index(step)
         if index <= last_index:
             note_withheld(withheld, "consistency")
@@ -518,6 +558,10 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
             valid = valid and bool(composer[0]) == needs_composer
             if needs_composer:
                 valid = valid and valid_composer_fields(composer)
+        needs_send_not_hittable = (step, result, detail) == ("send_message", "failed", "not_hittable")
+        valid = valid and bool(send_not_hittable[0]) == needs_send_not_hittable
+        if needs_send_not_hittable:
+            valid = valid and valid_send_not_hittable_fields(send_not_hittable, send_not_hittable_origins)
         valid = valid and bool(empty_by) == (step == "send_message")
         if step == "send_message":
             if result == "passed":
@@ -573,6 +617,7 @@ def read_steps(stream: BinaryIO) -> tuple[dict[str, tuple[str, int, str, str]], 
                 *zip(PAGE_FIELDS, page),  # Length checked above; macOS system Python 3.9 has no strict=.
                 ("agent_bubble", agent_bubble), ("entry", entry), *zip(CONVERSATION_FIELDS, conversation),
                 *zip(SEND_FIELDS, send), *zip(COMPOSER_FIELDS, composer),
+                *zip(SEND_NOT_HITTABLE_FIELDS, send_not_hittable), ("send_unknowns", send_not_hittable_origins),
                 ("composer_empty_by", empty_by), *zip(ACCOUNT_FIELDS, account_diag),
                 ("account_unknowns", account_origins), ("issues_before", issues_before),
             ) if value

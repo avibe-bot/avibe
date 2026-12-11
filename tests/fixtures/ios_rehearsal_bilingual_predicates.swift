@@ -1937,6 +1937,61 @@ struct RehearsalBilingualPredicatesFixture {
             precondition(abortedMid == .aborted && sendChecks == 0)
         }
 
+        // 16. Home card predicates (`homeSetupTitleLabel`, `homeTipsRegionLabel`, `homeTipsHideLabel`),
+        //     layout-stability helper (`areFramesStable`), and `send_message not_hittable` diagnostic helpers.
+        for ok in ["Get started", "开始使用"] {
+            checkLabel(P.homeSetupTitleLabel, label: ok, expected: true, context: "home-setup-title")
+        }
+        checkLabel(P.homeSetupTitleLabel, label: "Get started now", expected: false, context: "home-setup-title-reject")
+        for ok in ["Tip of the day", "每日小技巧"] {
+            checkLabel(P.homeTipsRegionLabel, label: ok, expected: true, context: "home-tips-region")
+        }
+        for ok in ["Hide for today", "今天不再显示"] {
+            checkLabel(P.homeTipsHideLabel, label: ok, expected: true, context: "home-tips-hide")
+        }
+        let rectA = P.GeometryRect(minX: 16, minY: 680, width: 408, height: 96)
+        let rectNear = P.GeometryRect(minX: 16.5, minY: 681.0, width: 407.5, height: 95.5)
+        let rectShifted = P.GeometryRect(minX: 16, minY: 720, width: 408, height: 96)
+        let rectInvalid = P.GeometryRect(minX: 0, minY: 0, width: 0, height: 96)
+        precondition(P.areFramesStable(rectA, rectNear))
+        precondition(!P.areFramesStable(rectA, rectShifted))
+        precondition(!P.areFramesStable(nil, rectA))
+        precondition(!P.areFramesStable(rectA, rectInvalid))
+
+        precondition(RehearsalSendComposerCount.classify(nil) == .unknown)
+        precondition(RehearsalSendComposerCount.classify(-1) == .unknown)
+        precondition(RehearsalSendComposerCount.classify(0) == .zero)
+        precondition(RehearsalSendComposerCount.classify(1) == .one)
+        precondition(RehearsalSendComposerCount.classify(2) == .ambiguous)
+        precondition(RehearsalSendComposerCount.classify(9) == .ambiguous)
+
+        precondition(RehearsalSendNotHittableStage.composerInspect.target == .composer)
+        precondition(RehearsalSendNotHittableStage.composerTap.target == .composer)
+        precondition(RehearsalSendNotHittableStage.composerDraft.target == .composer)
+        precondition(RehearsalSendNotHittableStage.sendTap.target == .sendButton)
+
+        precondition(RehearsalSendNotHittableDiagnostic.framesIntersect(
+            ax: 16, ay: 680, aw: 408, ah: 96,
+            bx: 0, by: 620, bw: 440, bh: 336
+        ) == .true)
+        precondition(RehearsalSendNotHittableDiagnostic.framesIntersect(
+            ax: 16, ay: 500, aw: 408, ah: 96,
+            bx: 0, by: 620, bw: 440, bh: 336
+        ) == .false)
+        precondition(RehearsalSendNotHittableDiagnostic.framesIntersect(
+            ax: 16, ay: 500, aw: 0, ah: 96,
+            bx: 0, by: 620, bw: 440, bh: 336
+        ) == .unknown)
+        precondition(RehearsalSendNotHittableDiagnostic.frameScrollNeeded(
+            elementMinY: 880, elementHeight: 96, windowMinY: 0, windowHeight: 956
+        ) == .true)
+        precondition(RehearsalSendNotHittableDiagnostic.frameScrollNeeded(
+            elementMinY: 700, elementHeight: 96, windowMinY: 0, windowHeight: 956
+        ) == .false)
+        precondition(RehearsalSendNotHittableDiagnostic.frameScrollNeeded(
+            elementMinY: 700, elementHeight: 0, windowMinY: 0, windowHeight: 956
+        ) == .unknown)
+
         print("bilingual-predicates=ok")
     }
 }

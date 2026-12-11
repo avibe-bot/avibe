@@ -233,6 +233,21 @@ struct RehearsalStepContractFixture {
         trace15: .chatBack
     )
 
+    private static let defaultSendNotHittableDiag = RehearsalSendNotHittableDiagnostic(
+        stage: .sendTap,
+        exists: .true,
+        hittable: .false,
+        enabled: .true,
+        inWindow: .true,
+        keyboardUp: .true,
+        coveredByKeyboard: .true,
+        coveredByTabbar: .false,
+        coveredByCards: .false,
+        composerCount: .one,
+        homeCardsPresent: .true,
+        scrollNeeded: .false
+    )
+
     private static func emitNonOpenSteps() {
         let msBounds = [0, RehearsalRecordFormatter.maxMilliseconds]
         let cases: [(RehearsalStep, [(RehearsalResult, RehearsalDetail)])] = [
@@ -277,6 +292,10 @@ struct RehearsalStepContractFixture {
                     (step == .sendMessage && result == .failed && detail == .noBubble)
                     ? defaultSendMessageDiag
                     : nil
+                let sendNotHittableDiag: RehearsalSendNotHittableDiagnostic? =
+                    (step == .sendMessage && result == .failed && detail == .notHittable)
+                    ? defaultSendNotHittableDiag
+                    : nil
                 let accountDiag: RehearsalAccountAndDataDiagnostic? =
                     (step == .accountAndData && result == .failed)
                     ? (detail == .notHittable ? defaultPreSheetSwitchAccountDiag : (detail == .notFound ? defaultAccountSheetOpenEntryDiag : .allUnknown))
@@ -305,6 +324,7 @@ struct RehearsalStepContractFixture {
                         openConversationEntry: openConvEntry,
                         openConversationDiagnostic: openConvDiag,
                         sendMessageDiagnostic: sendDiag,
+                        sendNotHittableDiagnostic: sendNotHittableDiag,
                         sendComposerEmptyBy: sendEmptyBy,
                         accountAndDataDiagnostic: accountDiag,
                         stepIssue: stepIssue
@@ -1032,6 +1052,10 @@ struct RehearsalStepContractFixture {
                     (step == .sendMessage && result == .failed && detail == .noBubble)
                     ? defaultSendMessageDiag
                     : nil
+                let sendNotHittableDiag: RehearsalSendNotHittableDiagnostic? =
+                    (step == .sendMessage && result == .failed && detail == .notHittable)
+                    ? defaultSendNotHittableDiag
+                    : nil
                 let accountDiag: RehearsalAccountAndDataDiagnostic? =
                     (step == .accountAndData && result == .failed)
                     ? (detail == .notHittable ? defaultPreSheetAvatarAccountDiag : (detail == .notFound ? defaultAccountSheetClosedDiag : .allUnknown))
@@ -1050,6 +1074,7 @@ struct RehearsalStepContractFixture {
                     openConversationEntry: openConvEntry,
                     openConversationDiagnostic: openConvDiag,
                     sendMessageDiagnostic: sendDiag,
+                    sendNotHittableDiagnostic: sendNotHittableDiag,
                     sendComposerEmptyBy: sendEmptyBy,
                     accountAndDataDiagnostic: accountDiag,
                     stepIssue: stepIssue,
@@ -2000,11 +2025,140 @@ struct RehearsalStepContractFixture {
                 ms: 42,
                 detail: detail,
                 sendMessageDiagnostic: defaultSendMessageDiag,
+                sendNotHittableDiagnostic: defaultSendNotHittableDiag,
                 sendComposerEmptyBy: .whitespace,
                 stepIssue: (result == .failed && detail == .testIssue) ? guardStepIssue : nil,
                 issuesBefore: nil
             ))
         }
+
+        // 7. Closed `send_message result=failed detail=not_hittable` diagnostic rows covering
+        //    all 4 stages (`composer_inspect`, `composer_tap`, `composer_draft`, `send_tap`),
+        //    both targets (`composer`, `send_button`), all `composer_count` values (`0`, `1`,
+        //    `ambiguous`, `unknown`), all 5 provenance tokens, fallback `nil` -> `allUnknown`,
+        //    widest reachable `not_hittable` line (`composer_inspect` + 11x `budget_exhausted`),
+        //    and presence guard proving `passed/ok` and `failed/no_bubble` omit the group.
+        let notHittableSamples: [(Int, RehearsalSendNotHittableDiagnostic?, Int?)] = [
+            // `composer_inspect` with ambiguous composer count and home cards present
+            (1_200, RehearsalSendNotHittableDiagnostic(
+                stage: .composerInspect,
+                exists: .true,
+                hittable: .false,
+                enabled: .true,
+                inWindow: .true,
+                keyboardUp: .false,
+                coveredByKeyboard: .false,
+                coveredByTabbar: .false,
+                coveredByCards: .true,
+                composerCount: .ambiguous,
+                homeCardsPresent: .true,
+                scrollNeeded: .false
+            ), nil),
+            // `composer_tap` pushed below viewport bottom (`scroll_needed=true`) and overlapping tab bar
+            (11_400, RehearsalSendNotHittableDiagnostic(
+                stage: .composerTap,
+                exists: .true,
+                hittable: .false,
+                enabled: .true,
+                inWindow: .false,
+                keyboardUp: .false,
+                coveredByKeyboard: .false,
+                coveredByTabbar: .true,
+                coveredByCards: .false,
+                composerCount: .one,
+                homeCardsPresent: .true,
+                scrollNeeded: .true
+            ), 1),
+            // `composer_draft` with 0 composers and mixed provenance reasons
+            (6_800, RehearsalSendNotHittableDiagnostic(
+                stage: .composerDraft,
+                exists: .false,
+                hittable: .unknown,
+                enabled: .unknown,
+                inWindow: .unknown,
+                keyboardUp: .true,
+                coveredByKeyboard: .unknown,
+                coveredByTabbar: .false,
+                coveredByCards: .false,
+                composerCount: .zero,
+                homeCardsPresent: .false,
+                scrollNeeded: .unknown,
+                unknownReasons: RehearsalSendNotHittableUnknownReasons(
+                    exists: .known,
+                    hittable: .queryError,
+                    enabled: .lateIssue,
+                    inWindow: .notAttempted,
+                    keyboardUp: .known,
+                    coveredByKeyboard: .notAttempted,
+                    coveredByTabbar: .known,
+                    coveredByCards: .known,
+                    composerCount: .known,
+                    homeCardsPresent: .known,
+                    scrollNeeded: .notAttempted
+                )
+            ), nil),
+            // `send_tap` with Send obscured behind raised keyboard
+            (14_927, defaultSendNotHittableDiag, 1),
+            // `nil` diagnostic fallback -> `allUnknown(stage: .composerInspect)`
+            (500, nil, nil),
+            // Widest reachable `send_message failed not_hittable` line
+            (RehearsalRecordFormatter.maxMilliseconds, RehearsalSendNotHittableDiagnostic(
+                stage: .composerInspect,
+                exists: .unknown,
+                hittable: .unknown,
+                enabled: .unknown,
+                inWindow: .unknown,
+                keyboardUp: .unknown,
+                coveredByKeyboard: .unknown,
+                coveredByTabbar: .unknown,
+                coveredByCards: .unknown,
+                composerCount: .unknown,
+                homeCardsPresent: .unknown,
+                scrollNeeded: .unknown,
+                unknownReasons: RehearsalSendNotHittableUnknownReasons(
+                    exists: .budgetExhausted,
+                    hittable: .budgetExhausted,
+                    enabled: .budgetExhausted,
+                    inWindow: .budgetExhausted,
+                    keyboardUp: .budgetExhausted,
+                    coveredByKeyboard: .budgetExhausted,
+                    coveredByTabbar: .budgetExhausted,
+                    coveredByCards: .budgetExhausted,
+                    composerCount: .budgetExhausted,
+                    homeCardsPresent: .budgetExhausted,
+                    scrollNeeded: .budgetExhausted
+                )
+            ), 1),
+        ]
+        for (ms, diag, issuesBefore) in notHittableSamples {
+            print(RehearsalRecordFormatter.formatRecord(
+                step: .sendMessage,
+                result: .failed,
+                ms: ms,
+                detail: .notHittable,
+                sendNotHittableDiagnostic: diag,
+                sendComposerEmptyBy: .whitespace,
+                issuesBefore: issuesBefore
+            ))
+        }
+        // Presence guard: `passed/ok` and `failed/no_bubble` omit `not_hittable` fields even if passed.
+        print(RehearsalRecordFormatter.formatRecord(
+            step: .sendMessage,
+            result: .passed,
+            ms: 42,
+            detail: .ok,
+            sendNotHittableDiagnostic: defaultSendNotHittableDiag,
+            sendComposerEmptyBy: .empty
+        ))
+        print(RehearsalRecordFormatter.formatRecord(
+            step: .sendMessage,
+            result: .failed,
+            ms: 42,
+            detail: .noBubble,
+            sendMessageDiagnostic: defaultSendMessageDiag,
+            sendNotHittableDiagnostic: defaultSendNotHittableDiag,
+            sendComposerEmptyBy: .empty
+        ))
     }
 
     private static let defaultPreSheetSwitchAccountDiag = RehearsalAccountAndDataDiagnostic(
