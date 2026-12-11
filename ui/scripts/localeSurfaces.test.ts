@@ -53,9 +53,10 @@ describe('which copy each module can run with', () => {
 
 describe('the copy each surface holds', () => {
   const copy = {
-    agents: { title: 'A', list: { shared: 'B', unnamed: 'C' }, count_one: 'D', count_other: 'E' },
+    agents: { title: 'A', list: { shared: 'B', unrelated: 'U', unnamed: 'C' }, count_one: 'D', count_other: 'E' },
     harness: { title: 'F' },
     devices: { shared: 'H', settingsOnly: 'I' },
+    projectSettings: { shared: 'P' },
     mobileApp: { welcome: 'J' },
     desktopBootstrap: { title: 'K' },
     chat: { title: 'G' },
@@ -65,17 +66,20 @@ describe('the copy each surface holds', () => {
     const list = deriveList(copy, new Map([
       ['agents.title', new Set(['agents'])],
       ['agents.list.shared', new Set(['agents', 'harness'])],
+      ['agents.list.unrelated', new Set(['agents', 'skills'])],
       ['agents.count', new Set(['agents'])],
       ['harness.title', new Set(['first'])],
       ['devices.shared', new Set(['settings', 'setup'])],
       ['devices.settingsOnly', new Set(['settings'])],
+      ['projectSettings.shared', new Set(['sidebar', 'projects'])],
       ['desktopBootstrap.title', new Set(['first'])],
       ['chat.title', new Set(['agents'])],
     ]));
 
     // `agents.list.unnamed` stays: no module names it, so code may build it at run time.
-    // `agents.list.shared` stays: `agents` and `harness` have no shared surface.
-    // `devices.shared` moves to `settingsSetup`: both `settings` and `setup` load it.
+    // `agents.list.unrelated` stays: `agents` and `skills` have no shared surface.
+    // `agents.list.shared` moves to `agentsHarness`; `devices.shared` to `settingsSetup`;
+    // `projectSettings.shared` to `sidebarProjects`.
     // `mobileApp` moves to `otherApps` (zero Web UI refs); `desktopBootstrap` stays because `first` named it.
     // `chat` is not a routed page's copy.
     expect(list).toEqual({
@@ -88,7 +92,12 @@ describe('the copy each surface holds', () => {
       apps: [],
       update: [],
       pet: [],
+      inbox: [],
+      projects: [],
+      sidebar: [],
       settingsSetup: ['devices.shared'],
+      agentsHarness: ['agents.list.shared'],
+      sidebarProjects: ['projectSettings.shared'],
       otherApps: ['mobileApp'],
     });
   });

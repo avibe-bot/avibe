@@ -172,9 +172,17 @@ vi.mock('./AccountMenu', () => ({
 }));
 vi.mock('./LanguageSwitcher', () => ({ LanguageSwitcher: () => <div data-testid="language-switcher" /> }));
 vi.mock('./ThemeToggle', () => ({ ThemeToggle: () => <div data-testid="theme-toggle" /> }));
-vi.mock('./VersionBadge', () => ({ VersionBadge: () => <div data-testid="version-badge" /> }));
+const versionBadgeMockState = vi.hoisted(() => ({ error: null as Error | null }));
+vi.mock('./VersionBadge', () => ({
+  VersionBadge: () => {
+    if (versionBadgeMockState.error) throw versionBadgeMockState.error;
+    return <div data-testid="version-badge" />;
+  },
+}));
 vi.mock('./apps/MobileDockDrawer', () => ({
-  MobileDockDrawer: () => <div data-testid="mobile-dock-drawer" />,
+  MobileDockDrawer: ({ open }: { open: boolean }) => (
+    <div data-testid="mobile-dock-drawer" data-open={String(open)} />
+  ),
 }));
 // The native launch fallback reads the real window manager, which this suite replaces.
 vi.mock('./apps/NativeAppLaunchFallback', () => ({ NativeAppLaunchFallback: () => null }));
@@ -190,8 +198,12 @@ vi.mock('./apps/WindowLayer', () => ({
 vi.mock('./workbench/NewSessionSheet', () => ({
   NewSessionSheet: () => null,
 }));
+const workbenchSidebarMockState = vi.hoisted(() => ({ error: null as Error | null }));
 vi.mock('./workbench/WorkbenchSidebar', () => ({
-  WorkbenchSidebar: () => <div data-testid="workbench-sidebar" />,
+  WorkbenchSidebar: () => {
+    if (workbenchSidebarMockState.error) throw workbenchSidebarMockState.error;
+    return <div data-testid="workbench-sidebar" />;
+  },
 }));
 vi.mock('./workbench/search/SearchPalette', () => ({
   SearchPalette: ({ open }: { open: boolean }) => <div data-testid="search-palette" data-open={String(open)} />,
@@ -487,7 +499,11 @@ describe('AppShell workbench sidebar', () => {
     );
 
     expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
-    expect(screen.queryAllByTestId('workbench-sidebar')).toHaveLength(expectedMounts);
+    if (expectedMounts > 0) {
+      expect(await screen.findAllByTestId('workbench-sidebar')).toHaveLength(expectedMounts);
+    } else {
+      expect(screen.queryAllByTestId('workbench-sidebar')).toHaveLength(0);
+    }
     // The surrounding chrome is unaffected: only the data-reading member of the
     // desktop-only container is gated, not the container.
     expect(screen.getAllByText('appShell.title').length).toBeGreaterThan(0);
@@ -577,8 +593,13 @@ describe('AppShell sidebar width', () => {
     renderShell();
     await screen.findByTestId('surface');
 
-    expect(screen.queryAllByRole('separator', { name: 'appShell.resizeSidebar' }))
-      .toHaveLength(expected);
+    if (expected > 0) {
+      expect(await screen.findAllByRole('separator', { name: 'appShell.resizeSidebar' }))
+        .toHaveLength(expected);
+    } else {
+      expect(screen.queryAllByRole('separator', { name: 'appShell.resizeSidebar' }))
+        .toHaveLength(0);
+    }
   });
 
   // Standalone Settings stands IN FOR this column, so the two have to agree on
@@ -1303,8 +1324,10 @@ describe('AppShell remote Apps access', () => {
     view.rerender(tree());
 
     expect((await screen.findByRole('button', { name: 'appShell.accountMenuLabel' })).textContent).toBe('M');
-    // Viewer retains the read-only Apps drawer to reach Show Pages without registering a second account avatar.
-    expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
+    // Viewer retains the read-only Apps drawer (loaded on first open) to reach Show Pages without registering a second account avatar.
+    expect(screen.queryByTestId('mobile-dock-drawer')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'nav.apps' }));
+    expect((await screen.findByTestId('mobile-dock-drawer')).getAttribute('data-open')).toBe('true');
     expect(call.mock.calls.filter(([method]) => method === 'app.setAccountActionAvailable')).toEqual([
       ['app.setAccountActionAvailable', { available: true }],
     ]);
@@ -1392,7 +1415,10 @@ describe('AppShell remote Apps access', () => {
     expect(await screen.findByTestId('workbench-surface')).toBeTruthy();
     expect(screen.getByTestId('dock-provider')).toBeTruthy();
     expect(screen.getByTestId('apps-launcher')).toBeTruthy();
-    expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
+    // Closed-by-default mobile drawer stays unmounted until the Apps tab opens it.
+    expect(screen.queryByTestId('mobile-dock-drawer')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'nav.apps' }));
+    expect((await screen.findByTestId('mobile-dock-drawer')).getAttribute('data-open')).toBe('true');
     expect(await screen.findByTestId('window-layer')).toBeTruthy();
   });
 
@@ -1539,7 +1565,7 @@ describe('AppShell remote Apps access', () => {
 
     expect(await screen.findByTestId('library-surface')).toBeTruthy();
     expect(screen.getByTestId('apps-launcher')).toBeTruthy();
-    expect(screen.getByTestId('mobile-dock-drawer')).toBeTruthy();
+    expect(screen.queryByTestId('mobile-dock-drawer')).toBeNull();
     expect(await screen.findByTestId('window-layer')).toBeTruthy();
     expect(screen.getByTestId('dock-provider').getAttribute('data-enabled')).toBe('false');
 
@@ -1910,6 +1936,78 @@ it('shows recoverable retry UI when WindowLayer fails to load and mounts it on r
   } finally {
     windowLayerMockState.shouldThrow = false;
     localStorage.removeItem('avibe.workbench.windows.v1');
+    consoleError.mockRestore();
+  }
+});
+
+it('isolates a failing optional desktop chrome widget without tearing down AppShell or Outlet', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  viewport.isDesktop = true;
+  versionBadgeMockState.error = new TypeError('Failed to fetch dynamically imported module: VersionBadge.js');
+
+  try {
+    const view = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
+    expect(await screen.findByTestId('workbench-sidebar')).toBeTruthy();
+    expect(screen.queryByTestId('version-badge')).toBeNull();
+    view.unmount();
+
+    versionBadgeMockState.error = null;
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('version-badge')).toBeTruthy();
+  } finally {
+    versionBadgeMockState.error = null;
+    consoleError.mockRestore();
+  }
+});
+
+it.each([
+  ['chunk-load', new TypeError('Failed to fetch dynamically imported module: WorkbenchSidebar.js'), 'errorBoundary.chunkLoadTitle'],
+  ['runtime', new Error('sidebar render boom'), 'errorBoundary.title'],
+] as const)('reports %s errors in the WorkbenchSidebar boundary and recovers on retry', async (_kind, error, expectedTitle) => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  viewport.isDesktop = true;
+  workbenchSidebarMockState.error = error;
+
+  try {
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route index element={<div data-testid="shell-route-alive">Route alive</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('shell-route-alive')).toBeTruthy();
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(expectedTitle);
+
+    workbenchSidebarMockState.error = null;
+    await userEvent.click(screen.getByRole('button', { name: 'errorBoundary.retry' }));
+
+    expect(await screen.findByTestId('workbench-sidebar')).toBeTruthy();
+  } finally {
+    workbenchSidebarMockState.error = null;
     consoleError.mockRestore();
   }
 });

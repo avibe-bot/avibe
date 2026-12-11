@@ -7,11 +7,14 @@
 // index.html already preloads it: scripts/firstScreenPreload.ts), and once the
 // shell is up every other page is fetched in idle time, so moving between pages
 // later does not wait on the network.
+import { createElement, lazy, type ComponentType } from 'react';
 import { lazyPage } from './lib/lazyPage';
 import { whenIdle } from './lib/chatPrefetch';
+import { hasDesktopClient } from './desktop/bridge';
 import { isNativeShell } from './lib/native';
 import { isIosDevice, isStandalonePwa } from './lib/platform';
 import { readLastPwaPath } from './lib/pwaRouteMemory';
+import { isDesktopViewport } from './lib/useIsDesktop';
 import { DeferredMentionEditor } from './components/workbench/deferredMentionEditor';
 import { DeferredInboxPreview } from './components/workbench/InboxHoverPopover';
 import { DeferredMarkdown } from './components/ui/deferredMarkdown';
@@ -19,13 +22,61 @@ import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-l
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
 import { withCopy } from './i18n/surfaceCopy';
 
+// Standard React.lazy with preload + reset. Keeps a stable element type across
+// suspense resolution (no post-load remount) and avoids `use(promise)` re-checks
+// on shell-level desktop slots during unrelated route transitions.
+function preloadableLazy<P extends object>(load: () => Promise<ComponentType<P>>) {
+  let pending: Promise<{ default: ComponentType<P> }> | null = null;
+  let resolved = false;
+  const loadOnce = () => {
+    pending ??= load().then(
+      (component) => {
+        resolved = true;
+        return { default: component };
+      },
+      (error) => {
+        pending = null;
+        throw error;
+      },
+    );
+    return pending;
+  };
+  let LazyComponent = lazy(loadOnce);
+  const Component = (props: P) => createElement(LazyComponent, props);
+  return Object.assign(Component, {
+    preload: loadOnce,
+    reset: () => {
+      if (resolved) return;
+      pending = null;
+      LazyComponent = lazy(loadOnce);
+    },
+  });
+}
+
+// Desktop-only sidebar shell components and closed-by-default mobile overlays stay off
+// the phone's first-load entry (docs/plans/web-ui-first-load.md). On desktop viewports,
+// index.html and preloadInitialRoute() start downloading the sidebar alongside the entry.
+export const LazyWorkbenchSidebar = preloadableLazy(() =>
+  withCopy('sidebar', () => import('./components/workbench/WorkbenchSidebar')).then((m) => m.WorkbenchSidebar),
+);
+export const LazySidebarResizer = preloadableLazy(() =>
+  import('./components/SidebarResizer').then((m) => m.SidebarResizer),
+);
+export const LazyVersionBadge = preloadableLazy(() =>
+  import('./components/VersionBadge').then((m) => m.VersionBadge),
+);
+export const LazyDesktopAccountRow = preloadableLazy(() =>
+  import('./desktop/DesktopAccountRow').then((m) => m.DesktopAccountRow),
+);
+export const LazyMobileDockDrawer = lazyPage(() => import('./components/apps/MobileDockDrawer').then((m) => m.MobileDockDrawer));
+
 // The chat composer's editor arrives with the page, so the composer never waits on it.
 export const ChatPage = lazyPage(() => Promise.all([
   import('./components/workbench/ChatPage'),
   DeferredMentionEditor.preload(),
 ]).then(([m]) => m.ChatPage));
-export const InboxPage = lazyPage(() => import('./components/workbench/InboxPage').then((m) => m.InboxPage));
-export const ProjectsPage = lazyPage(() => import('./components/workbench/ProjectsPage').then((m) => m.ProjectsPage));
+export const InboxPage = lazyPage(() => withCopy('inbox', () => import('./components/workbench/InboxPage')).then((m) => m.InboxPage));
+export const ProjectsPage = lazyPage(() => withCopy('projects', () => import('./components/workbench/ProjectsPage')).then((m) => m.ProjectsPage));
 // A page whose copy is its own surface's loads with it (src/i18n/surfaceCopy.ts),
 // and draws once both are here.
 export const AgentsPage = lazyPage(() => withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.AgentsPage));
@@ -99,6 +150,11 @@ export function preloadInitialRoute(): void {
     pathname = readLastPwaPath() ?? pathname;
   }
   pageForPath(pathname)?.preload().catch(ignore);
+  if (isDesktopViewport()) {
+    LazyWorkbenchSidebar.preload().catch(ignore);
+    LazySidebarResizer.preload().catch(ignore);
+    (hasDesktopClient() ? LazyDesktopAccountRow : LazyVersionBadge).preload().catch(ignore);
+  }
 }
 
 // The order a reader is likely to need them: a conversation from the home or
@@ -122,6 +178,7 @@ const PREFETCH_ORDER = [
   VaultsPage,
   SettingsLayout,
   StandaloneAppRoute,
+  LazyMobileDockDrawer,
 ];
 
 // What is left to fetch, kept across starts: a shell that mounts again (React's
