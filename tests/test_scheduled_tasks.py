@@ -8648,7 +8648,7 @@ async def test_outage_notice_does_not_rewind_over_fresh_work_in_its_session(monk
 
     ready = False
     checks = []
-    wakes = []
+    wakes = set()
     dispatched = []
     fresh_dispatched = asyncio.Event()
     notice_dispatched = asyncio.Event()
@@ -8663,7 +8663,7 @@ async def test_outage_notice_does_not_rewind_over_fresh_work_in_its_session(monk
 
     monkeypatch.setattr(service, "_failure_notice_waits_for_model", waits)
     monkeypatch.setattr(service, "_spawn_execution", spawn)
-    monkeypatch.setattr(supervisor, "notify_after", lambda token, delay: wakes.append((token, clock.now + delay)))
+    monkeypatch.setattr(supervisor, "notify_after", lambda token, delay: wakes.add((token, clock.now + delay)))
     handler = scheduled_tasks._ScheduledRuntimeWorkHandler(service, RuntimeWorkLane.REQUESTS)
     token = supervisor.register(RuntimeWorkLane.REQUESTS, handler)
     service._runtime_work_tokens[RuntimeWorkLane.REQUESTS] = token
@@ -8674,10 +8674,10 @@ async def test_outage_notice_does_not_rewind_over_fresh_work_in_its_session(monk
         assert dispatched == [fresh.id]
         assert requests.get_run(notice.id)["status"] == "queued"
         assert checks == [100.0]
-        assert len(wakes) in (1, 2)
-        assert {wake_token for wake_token, _ in wakes} == {token}
-        deadline = min(deadline for _, deadline in wakes)
-        assert deadline > clock.now
+        # The defer and subsequent scans may all request the same wake;
+        # notify_after coalesces those requests into one timer in production.
+        deadline = clock.now + scheduled_tasks.OUTAGE_RECHECK_SECONDS
+        assert wakes == {(token, deadline)}
         clock.now = deadline
         ready = True
         supervisor._fire_delayed_wake(token)
