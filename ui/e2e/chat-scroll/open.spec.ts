@@ -1,3 +1,4 @@
+// Proof-only edit: selects this spec in the targeted browser job. Never merged.
 import { expect, test, type Page } from '../support/browserTest';
 
 const transcript = (page: Page) => page.locator('[data-testid="chat-transcript"]');
