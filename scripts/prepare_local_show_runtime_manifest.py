@@ -5,7 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
-from show_runtime_manifest_asset import prepare_manifest
+from show_runtime_manifest_asset import GitHubApiRateLimit, prepare_manifest
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +27,10 @@ def main() -> int:
         help="Manifest destination used by the Avibe wheel build.",
     )
     args = parser.parse_args()
-    manifest = prepare_manifest(args.output, release_tag=args.release_tag)
+    try:
+        manifest = prepare_manifest(args.output, release_tag=args.release_tag)
+    except GitHubApiRateLimit as exc:
+        raise SystemExit(str(exc)) from None
     print(
         json.dumps(
             {

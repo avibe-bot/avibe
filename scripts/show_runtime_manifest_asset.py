@@ -25,7 +25,9 @@ _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _NODE_REQUIREMENT_CLAUSE_RE = re.compile(r"(?:\^|>=)?\d+\.\d+\.\d+")
 UrlOpener = Callable[..., Any]
-read_bytes = run_path(str(Path(__file__).with_name("release_asset_download.py")))["read_bytes"]
+_downloads = run_path(str(Path(__file__).with_name("release_asset_download.py")))
+read_bytes = _downloads["read_bytes"]
+GitHubApiRateLimit = _downloads["GitHubApiRateLimit"]
 latest_official_release = run_path(
     str(Path(__file__).with_name("release_package_version.py"))
 )["latest_official_release"]

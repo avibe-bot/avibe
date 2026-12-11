@@ -34,16 +34,26 @@ class _GhReadError(RuntimeError):
         self.retry_after = retry_after
 
 
-def _secondary_limit(exc: urllib.error.HTTPError) -> bool:
-    # Classification is used by both API fallback and retry; consume a 403's
-    # error body at most once, before closing it. Never classify release data.
-    if not hasattr(exc, "_secondary_limit"):
+class GitHubApiRateLimit(RuntimeError):
+    """A direct GitHub API request exhausted its primary rate limit."""
+
+
+def _rate_limit_kind(exc: urllib.error.HTTPError) -> str | None:
+    # Read the bounded error body once, even if fallback and retry both inspect it.
+    if not hasattr(exc, "_rate_limit_kind"):
         try:
             body = exc.read(8192).decode("utf-8", errors="replace").lower()
         except (OSError, http.client.HTTPException):
             body = ""
-        exc._secondary_limit = "secondary rate limit" in body or "abuse detection mechanism" in body
-    return exc._secondary_limit
+        headers = exc.headers or {}
+        if "secondary rate limit" in body or "abuse detection mechanism" in body:
+            exc._rate_limit_kind = "secondary"
+        elif (exc.code == 429 or headers.get("X-RateLimit-Remaining") == "0" or headers.get("Retry-After")
+              or "rate limit" in str(exc.reason).lower() or "rate limit" in body):
+            exc._rate_limit_kind = "primary"
+        else:
+            exc._rate_limit_kind = None
+    return exc._rate_limit_kind
 
 
 def _retry_after(value: str | None) -> float | None:
@@ -68,7 +78,7 @@ def _server_delay(exc: Exception) -> float:
             return hint
         # GitHub asks for at least a minute without an explicit server delay.
         # Fail clearly when that cannot fit, rather than hammering a rate limit.
-        if exc.code == 403 and _secondary_limit(exc):
+        if exc.code == 403 and _rate_limit_kind(exc) == "secondary":
             return 60.0
         if exc.code == 429 and urllib.parse.urlparse(exc.url).hostname == "api.github.com":
             return 60.0
@@ -88,7 +98,7 @@ def _retryable(exc: Exception) -> bool:
         return exc.transient
     if isinstance(exc, urllib.error.HTTPError):
         # 5xx and GitHub release CDN 618 (jwt:expired) are transient.
-        return exc.code == 429 or exc.code >= 500 or (exc.code == 403 and _secondary_limit(exc))
+        return exc.code == 429 or exc.code >= 500 or (exc.code == 403 and _rate_limit_kind(exc) == "secondary")
     return _is_transient_transport_error(exc)
 
 
@@ -318,7 +328,20 @@ def _with_response(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("release download retry window exhausted")
-        return resolved_opener(candidate, timeout=min(_REQUEST_TIMEOUT, remaining))
+        try:
+            return resolved_opener(candidate, timeout=min(_REQUEST_TIMEOUT, remaining))
+        except urllib.error.HTTPError as exc:
+            # Preserve the browser fallback for opportunistic asset API requests.
+            if (candidate is request and exc.code in (403, 429)
+                    and urllib.parse.urlsplit(exc.url).netloc == "api.github.com" and _rate_limit_kind(exc) == "primary"):
+                # An unredirected header is absent on the redirected request.
+                token_sent = candidate.full_url == exc.url and candidate.has_header("Authorization")
+                exc.close()
+                raise GitHubApiRateLimit(
+                    f"GitHub's API rate limit was reached (token sent: {token_sent}); "
+                    "set GITHUB_TOKEN for this step or rerun it later."
+                ) from None
+            raise
 
     def transfer() -> _T:
         nonlocal api_allowed, api_request

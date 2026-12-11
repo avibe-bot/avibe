@@ -519,6 +519,17 @@ def test_shared_predecessor_action_propagates_contract_failure(tmp_path, outcome
     assert missing.returncode != 0
 
 
+def test_manifest_lookup_steps_supply_their_own_job_token():
+    for path in (ROOT / '.github/workflows').glob('*'):
+        if path.suffix not in {'.yml', '.yaml'}:
+            continue
+        workflow = yaml.safe_load(path.read_text(encoding='utf-8'))
+        for job in workflow['jobs'].values():
+            for step in job.get('steps', []):
+                if 'scripts/prepare_local_show_runtime_manifest.py' in step.get('run', ''):
+                    assert step.get('env', {}).get('GITHUB_TOKEN') == '${{ github.token }}', (path, step['name'])
+
+
 def test_predecessor_rehearsal_has_no_publish_authority():
     path = ROOT / '.github/workflows/sqlite-predecessor-rehearsal.yml'
     text = path.read_text(encoding='utf-8')
@@ -534,6 +545,11 @@ def test_predecessor_rehearsal_has_no_publish_authority():
     checkout = job['steps'][0]
     assert checkout['uses'] == _step(_job('publish.yml', 'build'), 'Checkout')['uses'].split()[0]
     assert checkout['with'] == {'ref': '${{ github.event.pull_request.head.sha || github.sha }}', 'persist-credentials': False}
+    prepare = _step(job, 'Prepare verified Show Runtime manifest')
+    assert 'scripts/prepare_local_show_runtime_manifest.py' in prepare['run']
+    assert 'GH_TOKEN' not in prepare['env']
+    for scope in (workflow, job, *(step for step in job['steps'] if step is not prepare)):
+        assert {'GH_TOKEN', 'GITHUB_TOKEN'}.isdisjoint(scope.get('env', {}))
     gate, report, artifact = job['steps'][-3:]
     assert report['name'] == 'Compact forms fall-back on the last published epoch-4 build'
     assert report['if'] == '${{ !cancelled() }}' and not report.get('continue-on-error')

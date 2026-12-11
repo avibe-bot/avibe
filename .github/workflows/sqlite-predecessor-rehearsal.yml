@@ -57,6 +57,8 @@ jobs:
           npm ci
           npm run build
       - name: Prepare verified Show Runtime manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/prepare_local_show_runtime_manifest.py
       - name: Pin package version to rehearsal tag
         env:
