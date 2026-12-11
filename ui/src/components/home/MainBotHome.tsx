@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ChevronRight } from 'lucide-react';
@@ -51,6 +51,7 @@ export function MainBotHome() {
   const { capabilities } = useInstanceAuthorization();
   const { mainBot, mainBotUnavailable, displayName } = useBots();
   const openNewSessionSheet = useOpenNewSessionSheet();
+  const unavailableMessageId = useId();
   const unavailable = Boolean(mainBotUnavailable);
   const { projects } = useWorkbenchProjectsTree();
   const composerRef = useRef<ComposerHandle>(null);
@@ -156,22 +157,35 @@ export function MainBotHome() {
 
   if (mainBotUnavailable) {
     const openFeedback = () => {
-      const draft = t('workbench.home.mainBotUnavailableFeedbackDraft', {
-        code: mainBotUnavailable,
-        version: instanceVersion ?? 'unknown',
-      });
-      openNewSessionSheet?.({ draft });
+      if (!openNewSessionSheet) return;
+      const draft = instanceVersion
+        ? t('workbench.home.mainBotUnavailableFeedbackDraft', {
+            code: mainBotUnavailable,
+            version: instanceVersion,
+          })
+        : t('workbench.home.mainBotUnavailableFeedbackDraftNoVersion', {
+            code: mainBotUnavailable,
+          });
+      openNewSessionSheet({ draft });
     };
-    // ui/design: home/main-bot-unavailable/invalid-desktop … feedback-sheet-phone
+    // ui/design: home/main-bot-unavailable/invalid-desktop … feedback-sheet-no-version-phone
     return (
       <HomeLayout>
         <div className="flex flex-col items-center gap-4 rounded-2xl border border-edge bg-surface px-6 py-6 text-center shadow-elevation-0">
-          <p className="text-sm text-muted">
+          <p id={unavailableMessageId} className="text-sm text-muted">
             {t('workbench.home.mainBotUnavailable')}
           </p>
-          <Button type="button" variant="outline" size="sm" onClick={openFeedback}>
-            {t('workbench.home.mainBotUnavailableFeedback')}
-          </Button>
+          {openNewSessionSheet && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-describedby={unavailableMessageId}
+              onClick={openFeedback}
+            >
+              {t('workbench.home.mainBotUnavailableFeedback')}
+            </Button>
+          )}
         </div>
       </HomeLayout>
     );

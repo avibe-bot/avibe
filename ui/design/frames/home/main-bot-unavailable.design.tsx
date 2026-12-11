@@ -8,6 +8,7 @@ import { WorkbenchSidebar } from '@/components/workbench/WorkbenchSidebar';
 
 import { frames } from '../../frame';
 import { botConversationApi, demoBots, demoProjects, demoSessions, inboxRow, type WorkbenchFixtures } from '../../shell/fixtures';
+import { UNANSWERED } from '../../shell/network';
 import { PhoneConversation } from '../../shell/PhoneScreen';
 import { SidebarColumn } from '../../shell/SidebarColumn';
 import { agentsApi, csoTranscript } from '../../shell/teamFixtures';
@@ -152,6 +153,20 @@ const designFrames = frames([
     route: '/',
     click: openFeedback,
     fixtures: homeFixtures(invalidBase, false),
+    render: home,
+  },
+  {
+    name: 'feedback-sheet-no-version-phone',
+    title: '首页反馈问题 · 版本未知时省略版本字段，仅预填故障代码',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/',
+    click: openFeedback,
+    fixtures: workbenchFixtures(
+      { ...agentsApi, ...homeFactsApi(readyFacts), '/api/config': langConfig, '/api/version': UNANSWERED },
+      { ...invalidBase, desktopShell: false },
+    ),
     render: home,
   },
 ]);

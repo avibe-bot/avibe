@@ -133,7 +133,7 @@ const Where = () => <div data-testid="where">{useLocation().pathname}</div>;
 function renderHome({
   bots = botsState(),
   projects = [] as unknown[],
-  openNewSession = vi.fn() as OpenNewSessionSheet,
+  openNewSession = vi.fn() as OpenNewSessionSheet | null,
 } = {}) {
   return render(
     <I18nextProvider i18n={i18n}>
@@ -285,10 +285,14 @@ describe('the Owner home when the main Bot cannot be opened (ui/design: home/mai
     en: 'Send feedback',
     zh: '反馈问题',
   } as const;
-  const expectedDraft = (lng: 'en' | 'zh', code: MainBotUnavailableCode, version: string) =>
+  const expectedDraft = (lng: 'en' | 'zh', code: MainBotUnavailableCode, version?: string) =>
     lng === 'en'
-      ? `Please report this problem to Avibe: the main Bot's data is damaged (code ${code}, version ${version}).`
-      : `帮我向 Avibe 反馈这个问题：主伙伴的数据损坏了（代码 ${code}，版本 ${version}）。`;
+      ? version
+        ? `Please report this problem to Avibe: the main Bot's data is damaged (code ${code}, version ${version}).`
+        : `Please report this problem to Avibe: the main Bot's data is damaged (code ${code}).`
+      : version
+        ? `帮我向 Avibe 反馈这个问题：主伙伴的数据损坏了（代码 ${code}，版本 ${version}）。`
+        : `帮我向 Avibe 反馈这个问题：主伙伴的数据损坏了（代码 ${code}）。`;
 
   it.each(
     MAIN_BOT_UNAVAILABLE_CODES.flatMap((code) => (['en', 'zh'] as const).map((lng) => [code, lng] as [MainBotUnavailableCode, 'en' | 'zh'])),
@@ -310,6 +314,9 @@ describe('the Owner home when the main Bot cannot be opened (ui/design: home/mai
     const buttons = screen.getAllByRole('button');
     expect(buttons).toHaveLength(1);
     expect(buttons[0].textContent).toBe(expectedButton[lng]);
+    const describedBy = buttons[0].getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)).toBe(line);
     await waitFor(() => expect(api.getVersion).toHaveBeenCalledTimes(1));
 
     await user.click(buttons[0]);
@@ -319,6 +326,36 @@ describe('the Owner home when the main Bot cannot be opened (ui/design: home/mai
     expect(api.getBackendConnection).not.toHaveBeenCalled();
     expect(newSession.send).not.toHaveBeenCalled();
     expect(posts.calls).toEqual([]);
+  });
+
+  it.each(
+    (['en', 'zh'] as const).flatMap((lng) => (['failed', 'pending'] as const).map((mode) => [lng, mode] as const)),
+  )('omits the version clause in %s when /api/version is %s', async (lng, mode) => {
+    await i18n.changeLanguage(lng);
+    if (mode === 'failed') api.getVersion.mockRejectedValue(new Error('version unavailable'));
+    else api.getVersion.mockReturnValue(new Promise(() => {}));
+    const openNewSession = vi.fn();
+    const user = userEvent.setup();
+    renderHome({
+      bots: botsState({ mainBotUnavailable: 'main_session_invalid', bots: [main, pm], mainBot: main }),
+      openNewSession,
+    });
+    if (mode === 'failed') await waitFor(() => expect(api.getVersion).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole('button', { name: expectedButton[lng] }));
+    expect(openNewSession).toHaveBeenCalledTimes(1);
+    const draft = openNewSession.mock.calls[0][0].draft as string;
+    expect(draft).toBe(expectedDraft(lng, 'main_session_invalid'));
+    expect(draft).not.toContain('unknown');
+  });
+
+  it('omits the feedback button when no sheet opener is provided', () => {
+    renderHome({
+      bots: botsState({ mainBotUnavailable: 'main_session_invalid', bots: [main, pm], mainBot: main }),
+      openNewSession: null,
+    });
+    expect(screen.getByText(expectedCopy.en)).toBeTruthy();
+    expect(screen.queryAllByRole('button')).toHaveLength(0);
   });
 
   it('opens NewSessionSheet with the prefilled draft and sends nothing until submitted', async () => {
