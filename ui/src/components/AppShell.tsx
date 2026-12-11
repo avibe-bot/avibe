@@ -4,7 +4,7 @@ import { DesktopClientPresentation } from '../desktop/useDesktopClient';
 import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
 import { DesktopWindowChrome } from './DesktopWindowChrome';
-import { desktopDragRegion, isNativeAppWindow } from '../lib/desktopShell';
+import { canBringDesktopAppForward, desktopDragRegion, isNativeAppWindow } from '../lib/desktopShell';
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, RotateCcw, RotateCw, Settings } from 'lucide-react';
@@ -36,7 +36,6 @@ import { useBots } from '../context/BotsContext';
 import { closeVoiceConsent, useVoiceConsentAsking } from '../lib/voiceConsent';
 import { LazyDialog } from './ui/lazy-dialog';
 import { Button } from './ui/button';
-import { AppsLauncher } from './AppsLauncher';
 import { ErrorBoundary } from './ui/error-boundary';
 import { isChunkLoadError } from '../lib/chunkLoadError';
 import { reportNativePageReloadReason } from '../lib/native';
@@ -70,11 +69,13 @@ import { isStandaloneSettingsMenu, useSettingsMenuPlacement } from '../lib/setti
 import { SettingsOverlayNavigationBoundary } from './settings/SettingsOverlayNavigationBoundary';
 import { DesktopShowChatCommand } from './DesktopShowChatCommand';
 import { DesktopSettingsCommand } from './DesktopSettingsCommand';
-import { VaultHandoffReturn } from './VaultHandoffReturn';
 import {
+  LazyAppsLauncher,
   LazyDesktopAccountRow,
   LazyMobileDockDrawer,
   LazySidebarResizer,
+  LazySystemScheduleForwarder,
+  LazyVaultHandoffReturn,
   LazyVersionBadge,
   LazyWorkbenchSidebar,
   prefetchRoutePages,
@@ -82,7 +83,6 @@ import {
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
-import { SystemScheduleForwarder } from './workbench/SystemScheduleForwarder';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
 const MACOS_SESSION_NOTICE_HEIGHT_VAR = '--macos-stale-login-session-notice-h';
@@ -313,7 +313,7 @@ function MobileDockDrawerSlot({ open, onClose }: { open: boolean; onClose: () =>
   if (open && !requested) setRequested(true);
   if (!requested) return null;
   return (
-    <LazyDialog onFailed={() => { setRequested(false); onClose(); }}>
+    <LazyDialog onFailed={() => { LazyMobileDockDrawer.reset(); setRequested(false); onClose(); }}>
       <LazyMobileDockDrawer open={open} onClose={onClose} />
     </LazyDialog>
   );
@@ -696,11 +696,17 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     return <Navigate to="/" replace />;
   }
 
+  const systemScheduleActive = capabilities.can_chat && hasNativeCapability('systemSchedule');
+
   if (setupShell) {
     return (
       <ShellSidebarContext.Provider value={shellDrawsSidebar}>
         <WebPushReconciler />
-        <SystemScheduleForwarder />
+        {systemScheduleActive && (
+          <OptionalChromeSlot onReset={LazySystemScheduleForwarder.reset}>
+            <LazySystemScheduleForwarder />
+          </OptionalChromeSlot>
+        )}
         <NativeDeviceReporter />
         <ConfigRecoveryNotice config={config} />
         <SettingsOverlayNavigationBoundary desktop={isDesktop}>
@@ -782,13 +788,21 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
     <ShellSidebarContext.Provider value={shellDrawsSidebar}>
     <WebPushReconciler />
-    <SystemScheduleForwarder />
+    {systemScheduleActive && (
+      <OptionalChromeSlot onReset={LazySystemScheduleForwarder.reset}>
+        <LazySystemScheduleForwarder />
+      </OptionalChromeSlot>
+    )}
     <NativeDeviceReporter />
     <SettingsOverlayNavigationBoundary desktop={isDesktop}>
     <DesktopSettingsCommand />
     <DesktopShowChatCommand />
     <DesktopClientPresentation />
-    <VaultHandoffReturn />
+    {canBringDesktopAppForward() && (
+      <OptionalChromeSlot onReset={LazyVaultHandoffReturn.reset}>
+        <LazyVaultHandoffReturn />
+      </OptionalChromeSlot>
+    )}
     <SettingsFocusHandoffContext.Provider value={settingsFocusHandoffRef}>
     <WindowManagerProvider standalone={standaloneAppTab} onWindowForeground={leaveSettingsForWindow} isAppAllowed={isWindowAppAllowed}>
     <StandaloneAppTabContext.Provider value={standaloneAppTab}>
@@ -887,9 +901,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 take the control away — `onWindowForeground` below leaves first so
                 the window arrives visible, exactly as clicking Inbox leaves for
                 Inbox. Its Dock goes with it — same component. */}
-            {canUseAppsSurface && (
+            {isDesktop && canUseAppsSurface && (
               <RouteSurfaceActivityBoundary active={!settingsCoversSidebar}>
-                <AppsLauncher />
+                <OptionalChromeSlot
+                  onReset={LazyAppsLauncher.reset}
+                  fallback={<div className="flex-1" aria-hidden />}
+                  errorFallback={<div className="flex-1" aria-hidden />}
+                >
+                  <LazyAppsLauncher />
+                </OptionalChromeSlot>
               </RouteSurfaceActivityBoundary>
             )}
             {settingsOpen ? (

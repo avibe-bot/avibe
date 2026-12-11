@@ -26,11 +26,9 @@ import { chatHref, useCardOpen } from './useCardOpen';
 import { InboxPopoverRowsSkeleton } from './listSkeletons';
 import { FlipList } from '../ui/flip-list';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
-import { lazyPage } from '../../lib/lazyPage';
+import { DeferredInboxPreview } from './deferredInboxPreview';
 
-/** A reply's Markdown preview: the Markdown renderer loads with the chat page, not
- *  the entry, and the first-screen prefetch (routePages.ts) has it ready before a hover. */
-export const DeferredInboxPreview = lazyPage(() => import('./InboxPreview').then((m) => m.InboxPreview));
+export { DeferredInboxPreview };
 
 // How many rows the peek holds: five in one list, or three per section once the
 // caller has Bots. Named because two things depend on it: which rows are picked,

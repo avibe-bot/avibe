@@ -5,6 +5,28 @@ import { isStandalonePwa } from './platform';
 import { createVoiceActivity } from './voiceActivity';
 import { preferredVoiceSampleRate } from './voiceEngine';
 import { emitVoiceTelemetry, type VoiceTelemetryOutcome } from './voiceTelemetry';
+import {
+  micErrorName,
+  NAMED_HOLD_SURFACES,
+  notePageHoldTap,
+  pageHoldTapBuckets,
+  summarizeHoldTaps,
+  type HoldStartApplied,
+  type HoldStartSource,
+  type VoiceCaptureClass,
+  type VoiceHoldSurface,
+  type VoiceHoldTapSummary,
+} from './voiceRuntimeCore';
+
+export {
+  micErrorName,
+  notePageHoldTap,
+  type HoldStartApplied,
+  type HoldStartSource,
+  type VoiceCaptureClass,
+  type VoiceHoldSurface,
+  type VoiceHoldTapSummary,
+};
 
 // One take's capture, from the press to the end of the microphone, for the reliability log
 // (`capture_trace`): what the page, the microphone and each audio graph did, so a take that
@@ -16,15 +38,6 @@ export type VoiceCaptureEntry = 'tap' | 'hold' | 'show_page';
 
 /** What the page runs in: the native app, an installed (Home Screen) web app, a browser. */
 export type VoiceCaptureSurface = 'app_shell' | 'standalone' | 'mobile_browser' | 'desktop_browser';
-
-/**
- * What the microphone delivered. `no_frames`: the audio graph never rendered, so the take holds
- * no sound at all. `muted`: the system held the microphone back (a call, another app, Siri).
- * `silence`: sound arrived and none of it was speech. `sound`: it may hold speech.
- * `recorded`: recorded without Web Audio in a form this browser could not decode, so not judged.
- * `no_microphone`: the microphone was never opened.
- */
-export type VoiceCaptureClass = 'no_microphone' | 'no_frames' | 'muted' | 'silence' | 'sound' | 'recorded';
 
 /** How the take was recorded: the take's own audio graph, its rebuild when it did not start, a
  *  fresh context (when a graph rendered nothing, or a prewarmed one stalled), or a MediaRecorder
@@ -38,42 +51,6 @@ export type VoiceTrackState = 'none' | 'ended' | 'live' | 'live_muted' | 'live_d
 /** Why a prewarmed audio context was not used for this take. */
 export type VoicePrewarmDrop = 'hidden' | 'state' | 'constructor' | 'module_failed' | 'stalled' | 'rate';
 
-/** Where the page's hold-start threshold came from: `/api/asr/status` (`mouse_status` for the
- *  mouse-specific override, `status` for `app_hold_start_ms`) or the page's default (`default`). */
-export type HoldStartSource = 'mouse_status' | 'status' | 'default';
-
-/** The page's hold-start threshold actually applied to a press, and where it came from. */
-export type HoldStartApplied = {
-  ms: number;
-  source: HoldStartSource;
-};
-
-/** Which page press-and-hold surface produced the press or click counts, so sidebar Bot avatar
- *  clicks are separable from composer clicks. */
-export type VoiceHoldSurface = 'composer' | 'bot_avatar' | 'main_bot_tab';
-
-export type VoiceHoldTapSummary = {
-  holdTaps: number;
-  holdTapsOpen: number;
-  holdTapsW50: number;
-  holdTapsW80: number;
-  holdTapsW100: number;
-  holdTapsW120: number;
-  holdTapsMedianMs: number;
-  holdStartThresholdMs?: number;
-  holdStartSource?: HoldStartSource;
-};
-
-const MIC_ERRORS = new Set([
-  'NotAllowedError',
-  'NotFoundError',
-  'NotReadableError',
-  'OverconstrainedError',
-  'SecurityError',
-  'AbortError',
-  'InvalidStateError',
-  'TypeError',
-]);
 const CONTEXT_STATES = new Set(['running', 'suspended', 'interrupted', 'closed']);
 const AUDIO_SESSION_TYPES = new Set(['auto', 'playback', 'transient', 'transient-solo', 'ambient', 'play-and-record']);
 const AUDIO_SESSION_STATES = new Set(['active', 'interrupted', 'inactive']);
@@ -97,89 +74,6 @@ const MAX_TRACK_EVENTS = 24;
 
 const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 const ms = (value: number): number => Math.max(0, Math.round(value));
-const safeMs = (value: number): number => (Number.isFinite(value) ? ms(value) : 0);
-
-// Page hold-to-talk presses lifted before the hold was recognised (plain clicks/taps), aggregated
-// per hold surface in memory and flushed on the next capture trace (no per-click flood, no content).
-const MAX_HOLD_TAP_SAMPLES = 512;
-const NAMED_HOLD_SURFACES: readonly VoiceHoldSurface[] = ['composer', 'bot_avatar', 'main_bot_tab'];
-
-type PageHoldTapStats = {
-  count: number;
-  opened: number;
-  w50: number;
-  w80: number;
-  w100: number;
-  w120: number;
-  samples: number[];
-  sampleCursor: number;
-  lastHoldStart: HoldStartApplied | undefined;
-};
-
-const emptyPageHoldTaps = (): PageHoldTapStats => ({
-  count: 0,
-  opened: 0,
-  w50: 0,
-  w80: 0,
-  w100: 0,
-  w120: 0,
-  samples: [],
-  sampleCursor: 0,
-  lastHoldStart: undefined,
-});
-
-const pageHoldTapBuckets = new Map<VoiceHoldSurface, PageHoldTapStats>();
-
-const medianMs = (samples: readonly number[]): number => {
-  const sorted = [...samples].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  if (sorted.length % 2 === 1) return sorted[mid]!;
-  return Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
-};
-
-const summarizeHoldTaps = (stats: PageHoldTapStats): VoiceHoldTapSummary => ({
-  holdTaps: stats.count,
-  holdTapsOpen: stats.opened,
-  holdTapsW50: stats.w50,
-  holdTapsW80: stats.w80,
-  holdTapsW100: stats.w100,
-  holdTapsW120: stats.w120,
-  holdTapsMedianMs: medianMs(stats.samples),
-  ...(stats.lastHoldStart
-    ? { holdStartThresholdMs: stats.lastHoldStart.ms, holdStartSource: stats.lastHoldStart.source }
-    : {}),
-});
-
-/** Records a page hold-to-talk press lifted before the hold was recognised (a plain click/tap),
- *  to be flushed in aggregate under `holdTapsBySurface` on the next capture trace. */
-export const notePageHoldTap = (tap: {
-  durationMs: number;
-  opened: boolean;
-  holdSurface: VoiceHoldSurface;
-  holdStart?: HoldStartApplied | null;
-}): void => {
-  let bucket = pageHoldTapBuckets.get(tap.holdSurface);
-  if (!bucket) {
-    bucket = emptyPageHoldTaps();
-    pageHoldTapBuckets.set(tap.holdSurface, bucket);
-  }
-  const duration = safeMs(tap.durationMs);
-  bucket.count += 1;
-  if (tap.opened) bucket.opened += 1;
-  if (duration >= 50) bucket.w50 += 1;
-  if (duration >= 80) bucket.w80 += 1;
-  if (duration >= 100) bucket.w100 += 1;
-  if (duration >= 120) bucket.w120 += 1;
-  if (bucket.samples.length < MAX_HOLD_TAP_SAMPLES) {
-    bucket.samples.push(duration);
-  } else {
-    bucket.samples[bucket.sampleCursor] = duration;
-    bucket.sampleCursor = (bucket.sampleCursor + 1) % MAX_HOLD_TAP_SAMPLES;
-  }
-  if (tap.holdStart && Number.isFinite(tap.holdStart.ms)) {
-    bucket.lastHoldStart = { ms: ms(tap.holdStart.ms), source: tap.holdStart.source };
-  }
-};
 
 // Page history since voice capture loaded: how often the page has been hidden (another app, a
 // locked screen) and when it last was. On iOS the page's audio stops in the background.
@@ -192,12 +86,6 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
     lastHiddenAt = now();
   });
 }
-
-/** The error's name if it is one a microphone request can fail with, else `other`. */
-export const micErrorName = (error: unknown): string => {
-  const name = error instanceof Error || error instanceof DOMException ? error.name : '';
-  return MIC_ERRORS.has(name) ? name : 'other';
-};
 
 export const contextStateName = (context: { state: string }): string => (
   CONTEXT_STATES.has(context.state) ? context.state : 'other'

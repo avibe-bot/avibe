@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 
 import { useApi, type ApiContextType } from '../context/ApiContext';
-import { fetchBackendFastModels, fetchBackendModelLabels, type FastModels } from './backendModels';
+import type { FastModels } from './backendModels';
 
 // Friendly model names ("Opus 5.5") for closed pickers, which otherwise only
 // know the raw id the route stores. Every catalog answer a picker already reads
@@ -74,11 +74,13 @@ export function useRememberedModelLabel(backend: string, model: string | null | 
   useEffect(() => {
     if (!backend || !model || label !== null || readThisLoad.has(backend)) return;
     readThisLoad.add(backend);
-    fetchBackendModelLabels(api, backend).then(
-      (labels) => rememberModelLabels(backend, labels),
-      // No answer this load; the open menu still reads the full list.
-      () => undefined,
-    );
+    void import('./backendModels')
+      .then(({ fetchBackendModelLabels }) => fetchBackendModelLabels(api, backend))
+      .then(
+        (labels) => rememberModelLabels(backend, labels),
+        // No answer this load; the open menu still reads the full list.
+        () => undefined,
+      );
   }, [api, backend, model, label]);
   return label;
 }
@@ -146,10 +148,12 @@ export function rememberFastModels(backend: string, models: FastModels): void {
 export function refreshFastModels(api: ApiContextType, backend: string): void {
   if (!backend) return;
   fastReadThisLoad.add(backend);
-  fetchBackendFastModels(api, backend).then(
-    (models) => rememberFastModels(backend, models),
-    () => undefined,
-  );
+  void import('./backendModels')
+    .then(({ fetchBackendFastModels }) => fetchBackendFastModels(api, backend))
+    .then(
+      (models) => rememberFastModels(backend, models),
+      () => undefined,
+    );
 }
 
 const subscribeFast = (listener: () => void) => {

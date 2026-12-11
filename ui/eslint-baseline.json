@@ -365,10 +365,6 @@
       "react-hooks/refs": 2,
       "react-hooks/set-state-in-effect": 1
     },
-    "src/components/workbench/AgentRoutePicker.tsx": {
-      "avibe/localized-user-text": 2,
-      "react-hooks/set-state-in-effect": 2
-    },
     "src/components/workbench/AgentsPage.tsx": {
       "avibe/localized-user-text": 1,
       "no-useless-assignment": 1,
