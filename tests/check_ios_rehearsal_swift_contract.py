@@ -32,6 +32,7 @@ SIGNIN_PREFIX = (
 # The widest Swift Send row includes a continued issue, longest trace, a
 # non-text value, unread placeholder and comparisons, and a known text-field match.
 SEND_LINE_BUDGET = 598
+SEND_NOT_HITTABLE_LINE_BUDGET = 598
 CONVERSATION_LINE_BUDGET = 672
 ACCOUNT_LINE_BUDGET = 940
 
@@ -49,6 +50,12 @@ def verify(executable: Path) -> tuple[int, int]:
     longest_conversation = 0
     longest_send_row = b""
     longest_send_prefix = b""
+    longest_send_not_hittable_row = b""
+    longest_send_not_hittable_prefix = b""
+    send_not_hittable_targets = set()
+    send_not_hittable_stages = set()
+    send_not_hittable_counts = set()
+    send_not_hittable_origins = set()
     longest_account_row = b""
     longest_account_prefix = b""
     account_origins = set()
@@ -88,6 +95,14 @@ def verify(executable: Path) -> tuple[int, int]:
                     known_issue_metadata.add(step == "open_instance")
                 if (step, result, detail) == ("send_message", "failed", "no_bubble") and len(raw) > len(longest_send_row):
                     longest_send_row, longest_send_prefix = raw, prefix
+                if (step, result, detail) == ("send_message", "failed", "not_hittable"):
+                    fields = dict(token.split("=", 1) for token in suffix.split())
+                    send_not_hittable_targets.add(fields["target"])
+                    send_not_hittable_stages.add(fields["send_stage"])
+                    send_not_hittable_counts.add(fields["composer_count"])
+                    send_not_hittable_origins.update(fields["send_unknowns"].split(","))
+                    if len(raw) > len(longest_send_not_hittable_row):
+                        longest_send_not_hittable_row, longest_send_not_hittable_prefix = raw, prefix
                 if (step, result) == ("account_and_data", "failed"):
                     fields = dict(token.split("=", 1) for token in suffix.split())
                     account_origins.update(fields["account_unknowns"].split(","))
@@ -140,6 +155,24 @@ def verify(executable: Path) -> tuple[int, int]:
         raise ValueError(f"The widest Swift Send diagnostic must exercise {SEND_LINE_BUDGET} bytes, got {len(longest_send_row)}")
     verify_publication(reader, longest_send_prefix, longest_send_row, "matches_known_chat_placeholder=unknown")
     print(f"Send diagnostics: longest fixture {len(longest_send_row)} bytes (global budget {reader['STEP_LINE_LIMIT']})")
+    if send_not_hittable_targets != {"composer", "send_button"}:
+        raise ValueError("Swift Send not_hittable fixtures must cover both composer and send_button targets")
+    if send_not_hittable_stages != {"composer_inspect", "composer_tap", "composer_draft", "send_tap"}:
+        raise ValueError("Swift Send not_hittable fixtures must cover all four failure stages")
+    if send_not_hittable_counts != {"0", "1", "ambiguous", "unknown"}:
+        raise ValueError("Swift Send not_hittable fixtures must cover all composer_count tokens")
+    if send_not_hittable_origins != {"known", "budget_exhausted", "query_error", "late_issue", "not_attempted"}:
+        raise ValueError("Swift Send not_hittable fixtures must cover all provenance tokens")
+    if len(longest_send_not_hittable_row) != SEND_NOT_HITTABLE_LINE_BUDGET:
+        raise ValueError(
+            f"The widest Swift Send not_hittable row must exercise {SEND_NOT_HITTABLE_LINE_BUDGET} bytes, "
+            f"got {len(longest_send_not_hittable_row)}"
+        )
+    verify_publication(reader, longest_send_not_hittable_prefix, longest_send_not_hittable_row, "covered_by_keyboard=unknown")
+    print(
+        f"Send not_hittable diagnostics: longest fixture {len(longest_send_not_hittable_row)} bytes "
+        f"(budget {SEND_NOT_HITTABLE_LINE_BUDGET}, global {reader['STEP_LINE_LIMIT']})"
+    )
     return count, longest
 
 

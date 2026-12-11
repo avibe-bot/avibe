@@ -86,6 +86,14 @@ LINE = re.compile(
     r" composer_len=(?:0|1-9|10-39|40\+|unknown)"
     r" value_whitespace_only=(?:true|false|unknown) value_len_exact=(?:0|1|2|3|4\+|unknown)"
     r"(?: composer_match_kind=(?:text_view|text_field|none|ambiguous))?)?)?"
+    r"(?: target=(?:composer|send_button) send_stage=(?:composer_inspect|composer_tap|composer_draft|send_tap)"
+    r" exists=(?:true|false|unknown) hittable=(?:true|false|unknown) enabled=(?:true|false|unknown)"
+    r" in_window=(?:true|false|unknown) keyboard_up=(?:true|false|unknown)"
+    r" covered_by_keyboard=(?:true|false|unknown) covered_by_tabbar=(?:true|false|unknown)"
+    r" covered_by_cards=(?:true|false|unknown) composer_count=(?:0|1|ambiguous|unknown)"
+    r" home_cards_present=(?:true|false|unknown) scroll_needed=(?:true|false|unknown)"
+    r" send_unknowns=(?:known|budget_exhausted|late_issue|query_error|not_attempted)"
+    r"(?:,(?:known|budget_exhausted|late_issue|query_error|not_attempted)){10})?"
     r"(?: composer_empty_by=(?:nil|empty|placeholder|whitespace|not_empty|unknown))?"
     r"(?: issues_before=[1-9][0-9]?)?"
 )
@@ -140,6 +148,16 @@ COMPOSER_TEXT = (
 COMPOSER_UNREAD = (
     " value_state=unknown placeholder_state=unknown equals_ax_placeholder=unknown matches_known_chat_placeholder=unknown"
     " equals_draft=unknown value_contains_marker=unknown composer_len=unknown value_whitespace_only=unknown value_len_exact=unknown"
+)
+SEND_NOT_HITTABLE_SEND = (
+    " target=send_button send_stage=send_tap exists=true hittable=false enabled=true in_window=true keyboard_up=true"
+    " covered_by_keyboard=true covered_by_tabbar=false covered_by_cards=false composer_count=1 home_cards_present=true"
+    " scroll_needed=false send_unknowns=" + ",".join(["known"] * 11)
+)
+SEND_NOT_HITTABLE_COMPOSER = (
+    " target=composer send_stage=composer_tap exists=true hittable=false enabled=true in_window=false keyboard_up=false"
+    " covered_by_keyboard=false covered_by_tabbar=true covered_by_cards=false composer_count=1 home_cards_present=true"
+    " scroll_needed=true send_unknowns=" + ",".join(["known"] * 11)
 )
 CONVERSATION_ROW = b"[rehearsal] step=open_conversation result=failed ms=999999 detail=new_conversation_unavailable"
 CONVERSATION_DIAGNOSTICS = (
@@ -995,11 +1013,106 @@ def test_send_empty_reason_only_reports_a_strict_observation(tmp_path, result, d
     prefix = CANDIDATES[:SEND_MESSAGE]
     if result == "skipped":
         prefix = [CANDIDATES[0], _step_row("list_instance", "failed", "not_found")]
-    row = _step_row("send_message", result, detail, SEND_PROBE if detail == "no_bubble" else "", empty_by=empty_by)
+    extra = SEND_PROBE if detail == "no_bubble" else (SEND_NOT_HITTABLE_SEND if detail == "not_hittable" else "")
+    row = _step_row("send_message", result, detail, extra, empty_by=empty_by)
     _, lines = _run_report(tmp_path, b"".join([*prefix, row]), "failed")
     assert (lines[SEND_MESSAGE].encode() + b"\n" == row) is accepted
     if not accepted:
         assert lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
+
+
+@pytest.mark.parametrize("snapshot", [
+    SEND_NOT_HITTABLE_SEND,
+    SEND_NOT_HITTABLE_COMPOSER,
+    SEND_NOT_HITTABLE_COMPOSER.replace("send_stage=composer_tap", "send_stage=composer_inspect")
+    .replace("composer_count=1", "composer_count=ambiguous"),
+    SEND_NOT_HITTABLE_COMPOSER.replace("send_stage=composer_tap", "send_stage=composer_draft")
+    .replace("home_cards_present=true", "home_cards_present=false"),
+    " target=composer send_stage=composer_inspect exists=false hittable=unknown enabled=unknown in_window=unknown"
+    " keyboard_up=true covered_by_keyboard=unknown covered_by_tabbar=false covered_by_cards=false composer_count=0"
+    " home_cards_present=false scroll_needed=unknown"
+    " send_unknowns=known,query_error,late_issue,not_attempted,known,not_attempted,known,known,known,known,budget_exhausted",
+])
+def test_send_not_hittable_diagnostics_reconstruct_for_composer_and_send_button(tmp_path, snapshot):
+    row = _step_row("send_message", "failed", "not_hittable", snapshot)
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
+    assert rc == 1 and lines[SEND_MESSAGE].encode() + b"\n" == row
+    assert lines[-1] == "[rehearsal] overall=failed failed_step=send_message"
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    (SEND_NOT_HITTABLE_SEND, ""),
+    ("target=send_button", "target=composer"),
+    ("send_stage=send_tap", "send_stage=composer_tap"),
+    ("send_stage=send_tap", "send_stage=private"),
+    ("keyboard_up=true", "keyboard_up=false"),
+    ("cards_false_with_covered_true", ""),
+    ("cards_false_with_covered_unknown", ""),
+    ("composer_count=1", "composer_count=2"),
+    ("composer_count=1", "composer_count=unknown"),
+    ("hittable=false", "hittable=unknown"),
+    ("scroll_needed=false", "scroll_needed=yes"),
+    ("send_unknowns=" + ",".join(["known"] * 11), "send_unknowns=" + ",".join(["known"] * 10)),
+    ("send_unknowns=" + ",".join(["known"] * 11), "send_unknowns=query_error," + ",".join(["known"] * 10)),
+    ("send_unknowns=" + ",".join(["known"] * 11), "send_unknowns=" + ",".join(["known"] * 11) + " extra=1"),
+])
+def test_send_not_hittable_diagnostics_reject_inconsistent_or_out_of_alphabet_fields(tmp_path, old, new):
+    base = SEND_NOT_HITTABLE_SEND
+    if old == "cards_false_with_covered_true":
+        mutated = base.replace("covered_by_cards=false", "covered_by_cards=true").replace(
+            "home_cards_present=true", "home_cards_present=false"
+        )
+    elif old == "cards_false_with_covered_unknown":
+        mutated = (
+            base.replace("covered_by_cards=false", "covered_by_cards=unknown")
+            .replace("home_cards_present=true", "home_cards_present=false")
+            .replace("send_unknowns=" + ",".join(["known"] * 11),
+                     "send_unknowns=" + ",".join(["known"] * 7 + ["query_error"] + ["known"] * 3))
+        )
+    else:
+        assert base.count(old) == 1
+        mutated = base.replace(old, new, 1)
+    row = _step_row("send_message", "failed", "not_hittable", mutated)
+    rc, lines = _run_report(tmp_path, b"".join(CANDIDATES[:SEND_MESSAGE]) + row, "failed")
+    assert rc == 1 and lines[SEND_MESSAGE].endswith("detail=missing_evidence composer_empty_by=unknown")
+
+
+@pytest.mark.parametrize(("step", "result", "detail"), [
+    ("send_message", "passed", "ok"),
+    ("send_message", "failed", "no_bubble"),
+    ("send_message", "skipped", "after_failure"),
+    ("open_conversation", "failed", "new_conversation_unavailable"),
+])
+def test_send_not_hittable_diagnostics_only_publish_on_send_not_hittable(tmp_path, step, result, detail):
+    index = STEPS.index(step)
+    prefix = [CANDIDATES[0], _step_row("list_instance", "failed", "not_found")] if result == "skipped" else CANDIDATES[:index]
+    row = _step_row(step, result, detail, SEND_NOT_HITTABLE_SEND)
+    rc, lines = _run_report(tmp_path, b"".join([*prefix, row]), "failed")
+    assert rc == 1 and "detail=missing_evidence" in lines[index]
+
+
+@pytest.mark.parametrize("password", (MARKER, "covered_by_keyboard=true", "target=send_button", "send_stage=send_tap"))
+def test_send_not_hittable_diagnostics_are_covered_by_credential_scan(credential_step, password):
+    env, sign_in, _ = credential_step
+    env["TEST_RUNNER_REHEARSAL_PASSWORD"] = password
+    env["XCODE_STATUS"] = "65"
+    row = _step_row("send_message", "failed", "not_hittable", SEND_NOT_HITTABLE_SEND + " issues_before=1")
+    skipped = [_step_row(step, "skipped", "after_failure", " issues_before=1") for step in STEPS[SEND_MESSAGE + 1:]]
+    rows = [*_continued_rows()[:SEND_MESSAGE], row, *skipped]
+    Path(env["UI_ROWS"]).write_bytes(b"".join(rows))
+    run = subprocess.run(["/bin/bash", "-c", sign_in], env=env, capture_output=True, timeout=8)
+    assert (run.returncode, run.stderr) == (1, b"")
+    if password == MARKER:
+        frame = Path(env["SCANNED"]).read_bytes()
+        report = _staged_report(frame)[1]
+        assert run.stdout == _published_report(frame)
+        assert report.splitlines(keepends=True)[1:] == [
+            VOICE_PASS, DEFAULT_DEVICE_ROW, *rows, b"[rehearsal] overall=failed failed_step=open_instance\n"
+        ]
+    else:
+        assert run.stdout == b"[rehearsal] password_in_public_output=true reason=password_found\n[rehearsal] cleanup=ok\n" + UNVERIFIED_VERDICT
+        assert not Path(env["SCANNED"]).exists()
+    _assert_screens_handoff(env, "none unknown" if password == MARKER else None)
 
 
 @pytest.mark.parametrize(("result", "detail", "bubble", "accepted"), [
