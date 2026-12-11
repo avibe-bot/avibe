@@ -80,7 +80,13 @@ export type PrototypeDriver = {
   /** Connected instances that are offline, and those whose Avibe is older than the extension. */
   offline?: string[];
   avibeOld?: string[];
+  /** Connected instances that need a newer extension than this one. */
+  extOld?: string[];
 };
+/** Why a waiting request was cancelled when the chat did not cancel it: the instance stopped being able
+ *  to use this browser (disconnected or signed out, the browser or instance went offline, a version
+ *  needs updating). */
+export type RequestCause = 'disconnected' | 'offline' | 'update';
 export const PrototypeContext = createContext<PrototypeDriver | null>(null);
 
 export function usePrototype() {
@@ -102,6 +108,7 @@ export function usePrototype() {
     since: driver?.since ?? '11:02',
     offline: driver?.offline,
     avibeOld: driver?.avibeOld,
+    extOld: driver?.extOld,
   };
 }
 

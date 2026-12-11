@@ -59,6 +59,7 @@ import {
   usePrototype,
   type Instance,
   type InstanceKind,
+  type RequestCause,
   type TabRequest,
   type Text,
 } from './browser-extension-data';
@@ -354,6 +355,9 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
   const failed = proto.failed ?? (partial ? [ORG.id] : []);
   const offline = proto.offline ?? (!proto.driven && !partial ? [ORG.id] : []);
   const avibeOld = proto.avibeOld ?? [];
+  // The frame's sample: CoinSummer needs a newer extension, Max an Avibe update.
+  const extOld = proto.extOld ?? [ORG.id];
+  const updateAvibe = proto.avibeOld ?? [MAX.id];
   // The connected instances while a hand-over is live: the holder is marked, and disconnecting it says
   // first that the browser is taken back too.
   const inUseInstances = (holder: TabRequest) => (
@@ -701,15 +705,19 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
         <Popup>
           <Note tone="warning" icon={<TriangleAlert className="size-3.5" />}>
             <div className="font-medium">{t('扩展需要更新', 'The extension needs an update')}</div>
-            <div className="mt-0.5 text-muted">{t('CoinSummer 用的版本比这个扩展新。更新前，这个实例的 Agent 请求不到标签页。', 'CoinSummer runs a newer version than this extension. Until you update, its Agents cannot ask for a tab.')}</div>
+            <div className="mt-0.5 text-muted">{(() => {
+              const names = [MAX, ORG].filter((each) => extOld.includes(each.id)).map((each) => each.name).join(t('、', ' and '));
+              return t(`${names} 用的版本比这个扩展新。更新前，这个实例的 Agent 请求不到标签页。`, `${names} runs a newer version than this extension. Until you update, its Agents cannot ask for a tab.`);
+            })()}</div>
           </Note>
           <Button variant="default" className="w-full" onClick={proto.on('update')}><RefreshCw className="size-4" />{t('更新扩展', 'Update the extension')}</Button>
           <SectionLabel>{t('已连接的实例', 'Connected instances')}</SectionLabel>
           <List>
-            <InstanceRow instance={MAX} status="update-instance" />
-            <InstanceRow instance={ORG} status="online" />
+            {[MAX, ORG].filter((each) => linked.includes(each.id)).map((each) => (
+              <InstanceRow key={each.id} instance={each} status={updateAvibe.includes(each.id) ? 'update-instance' : 'online'} />
+            ))}
           </List>
-          <p className="text-2xs leading-4 text-muted">{t('Max 的 Avibe 版本比扩展旧：在那台电脑上更新 Avibe 后就能用。', 'Max runs an older Avibe than this extension: update Avibe on that computer and it works again.')}</p>
+          {updateAvibe.length > 0 && <p className="text-2xs leading-4 text-muted">{t('Max 的 Avibe 版本比扩展旧：在那台电脑上更新 Avibe 后就能用。', 'Max runs an older Avibe than this extension: update Avibe on that computer and it works again.')}</p>}
         </Popup>
       );
 
@@ -770,8 +778,8 @@ export type TabCardState =
 export function TabRequestCard({ state, request = REQUEST_MAX, cause, old = 'extension' }: {
   state: TabCardState;
   request?: TabRequest;
-  /** Why a request was cancelled when the chat did not cancel it: the browser was disconnected. */
-  cause?: 'disconnected';
+  /** Why a request was cancelled when the chat did not cancel it. */
+  cause?: RequestCause;
   /** Which side of a version mismatch is behind. */
   old?: 'extension' | 'instance';
 }) {
@@ -805,7 +813,11 @@ export function TabRequestCard({ state, request = REQUEST_MAX, cause, old = 'ext
     ended: t(`${reason.short} · ${proto.span.from}–${proto.span.to} · ${proto.span.steps} 步`, `${reason.short} · ${proto.span.from}–${proto.span.to} · ${stepsEn(proto.span.steps)}`),
     cancelled: cause === 'disconnected'
       ? t('浏览器已断开，请求随即取消，什么也没交出。', 'The browser was disconnected, so the request was cancelled; nothing was handed over.')
-      : t('请求已取消，什么也没交出。之后在 Chrome 里点这个请求不会生效。', 'The request was cancelled and nothing was handed over. Clicking it in Chrome afterwards has no effect.'),
+      : cause === 'offline'
+        ? t('浏览器或实例不在线了，请求随即取消，什么也没交出；不会排队等它回来。', 'The browser or the instance went offline, so the request was cancelled; nothing was handed over and nothing waits for it to return.')
+        : cause === 'update'
+          ? t('版本需要更新，请求随即取消，什么也没交出。更新后再让 Agent 试一次。', 'A version needs updating, so the request was cancelled; nothing was handed over. Ask the Agent again after the update.')
+          : t('请求已取消，什么也没交出。之后在 Chrome 里点这个请求不会生效。', 'The request was cancelled and nothing was handed over. Clicking it in Chrome afterwards has no effect.'),
     declined: t('你在 Chrome 里拒绝了这次请求。', 'You declined this request in Chrome.'),
     expired: t(`${request.expiresAt} 前没有交出，请求已过期。`, `Nothing was handed over by ${request.expiresAt}; the request expired.`),
     'no-browser': t('在 Chrome 安装 Avibe 扩展，登录并连接后，Agent 接着做。', 'Install the Avibe extension in Chrome, sign in, and connect; the Agent then carries on.'),
