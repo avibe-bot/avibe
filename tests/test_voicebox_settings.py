@@ -58,6 +58,9 @@ class FakeService:
 
     def start(self, root, *, bind, port):
         self.calls.append(("start", root, bind, port))
+        if getattr(self, "hold", None) is not None:
+            self.entered.set()
+            self.hold.wait(5)
         self.running = {"host": bind, "port": port}
         return self._status()
 
@@ -420,6 +423,41 @@ def test_a_listener_that_will_not_stop_keeps_the_switch_on_and_the_codec(managem
     assert codec.calls == []  # The codec stays while its listener may still be using it.
     plugin.stuck = False
     assert owner("PUT", BASE + "/enabled", payload={"enabled": False}).get_json()["enabled"] is False
+
+
+def test_switching_off_waits_for_a_start_in_progress_and_then_stops_it(monkeypatch, plugin, codec):  # noqa: F811
+    """A start that read the switch as on cannot leave a listener running after "off" succeeded.
+
+    Requests run concurrently in the server (each in its own worker thread); this drives the two
+    critical sections from two threads directly, since the test client serializes requests."""
+    import contextlib
+    import threading
+    from types import SimpleNamespace
+
+    from vibe import ui_server
+    from vibe.voicebox_settings import VoiceboxSettings
+
+    switch = {"on": True}
+    monkeypatch.setattr(ui_server, "_voicebox_settings",
+                        lambda model=None: VoiceboxSettings([], model=model, enabled=switch["on"]))
+    monkeypatch.setattr(ui_server, "_projects_engine",
+                        lambda: SimpleNamespace(begin=lambda: contextlib.nullcontext(None)))
+    monkeypatch.setattr("storage.voice_hardware_setting.set_enabled",
+                        lambda conn, value: switch.__setitem__("on", value))
+    monkeypatch.setattr("vibe.voicebox_settings.lan_address", lambda: "192.168.50.7")
+    plugin.hold, plugin.entered = threading.Event(), threading.Event()
+    starting = threading.Thread(target=lambda: ui_server._voicebox_change("start"))
+    starting.start()
+    assert plugin.entered.wait(5)  # The start read the switch as on and is now starting.
+    switching = threading.Thread(target=lambda: ui_server._voicebox_switch(False))
+    switching.start()
+    switching.join(0.5)
+    assert switching.is_alive()  # Off waits for the start already under way.
+    plugin.hold.set()
+    starting.join(5)
+    switching.join(5)
+    assert not switching.is_alive() and switch["on"] is False
+    assert plugin.running is None  # Off ran after the start, so it stopped that listener.
 
 
 def test_switch_and_plugin_routes_are_owner_only(management_http, plugin, codec):  # noqa: F811

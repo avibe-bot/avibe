@@ -6178,8 +6178,35 @@ def _voicebox_settings(model=None):
     return VoiceboxSettings(bots, model=model, enabled=enabled)
 
 
+# One voice hardware change at a time in this process: reading the switch, starting or stopping the
+# listener and recording the switch happen together, so a successful "off" can never be followed by a
+# listener that a concurrent start began against the old switch value. Reads (status) do not wait.
+_VOICEBOX_CHANGE_LOCK = threading.Lock()
+
+
+def _voicebox_change(operation, *args, model=None):
+    """Read the switch and act on it as one step (see _VOICEBOX_CHANGE_LOCK)."""
+    if operation == "status":
+        return _voicebox_settings(model).status()
+    with _VOICEBOX_CHANGE_LOCK:
+        return getattr(_voicebox_settings(model), operation)(*args)
+
+
+def _voicebox_switch(enabled: bool) -> None:
+    """Off stops every model's connection point first; a stop that fails records nothing."""
+    from storage import voice_hardware_setting
+    from vibe.voicebox_settings import MODELS
+
+    with _VOICEBOX_CHANGE_LOCK:
+        if not enabled:
+            for model in MODELS:
+                _voicebox_settings(model).switch_off()
+        with _projects_engine().begin() as conn:
+            voice_hardware_setting.set_enabled(conn, enabled)
+
+
 async def _voicebox_call(operation, *args, model=None):
-    return await _voicebox_run(lambda: getattr(_voicebox_settings(model), operation)(*args))
+    return await _voicebox_run(lambda: _voicebox_change(operation, *args, model=model))
 
 
 async def _voicebox_run(run):
@@ -6216,20 +6243,13 @@ async def voicebox_settings_get(starlette_request: FastAPIRequest):
 async def voicebox_settings_enabled(starlette_request: FastAPIRequest):
     """The Experimental switch. Off stops every model's connection point; plugin and pairings stay."""
     async def handler():
-        from storage import voice_hardware_setting
-        from vibe.voicebox_settings import MODELS
-
         body = request.json
         if not isinstance(body, dict) or set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
             return jsonify({"ok": False, "error": "invalid_request"}), 400
 
         def run():
             _bot_owner_context()  # Owner-only, before anything changes.
-            if not body["enabled"]:
-                for model in MODELS:
-                    _voicebox_settings(model).switch_off()
-            with _projects_engine().begin() as conn:
-                voice_hardware_setting.set_enabled(conn, body["enabled"])
+            _voicebox_switch(body["enabled"])
             return _voicebox_settings().status()
 
         return await _voicebox_run(run)

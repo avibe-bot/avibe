@@ -471,7 +471,10 @@ function InstallPanel({ status, onInstalled }: { status: VoiceboxStatus; onInsta
       if (next.status === 'succeeded') onInstalled();
       else setError(next.error ?? 'failed');
     } catch (failure) {
-      if (live.current) setError(failure instanceof VoiceboxApiError ? failure.code : 'failed');
+      if (!live.current) return;
+      // Polling stopped: nothing is running here any more, so the retry must be available.
+      setJob(null);
+      setError(failure instanceof VoiceboxApiError ? failure.code : 'failed');
     }
   };
 

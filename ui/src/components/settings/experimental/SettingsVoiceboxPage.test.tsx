@@ -234,6 +234,24 @@ describe('voice hardware settings', () => {
     await waitFor(() => expect(attempts).toBe(2));
   });
 
+  it('a failed progress check stops the spinner and offers the retry', async () => {
+    let attempts = 0;
+    routeApi({
+      [`GET ${BASE}`]: () => answer(notInstalled()),
+      [`POST ${BASE}/plugin`]: () => {
+        attempts += 1;
+        return answer({ ok: true, job: { job_id: `j${attempts}`, status: 'running', step: 'verify', error: null } });
+      },
+      [`GET ${BASE}/plugin/j1`]: () => answer({ ok: false, error: 'unexpected' }, 500),
+    });
+    await renderPage('owner');
+    fireEvent.click(await screen.findByRole('button', { name: 'Install' }));
+    expect(await screen.findByText("The voice hardware plugin didn't install", {}, { timeout: 3000 })).toBeTruthy();
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(attempts).toBe(2));
+  });
+
   it('offers no install where voice hardware cannot run', async () => {
     routeApi({ [`GET ${BASE}`]: () => answer(notInstalled({ plugin: { state: 'unsupported', source: null, version: null, download_size: null } })) });
     await renderPage('owner');
