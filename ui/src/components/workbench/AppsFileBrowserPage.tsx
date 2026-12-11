@@ -1,10 +1,9 @@
 import { isNativeAppWindow } from '../../lib/desktopShell';
 import { useAppLaunch } from '../../apps/useAppLaunch';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
-  Braces,
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
@@ -18,8 +17,6 @@ import {
   FolderInput,
   FolderPlus,
   FilePlus,
-  Hash,
-  Image as ImageIcon,
   Loader2,
   Pencil,
   SquareTerminal,
@@ -27,7 +24,6 @@ import {
   Undo2,
   Upload,
   X,
-  type LucideIcon,
 } from 'lucide-react';
 import { isDesktopViewport, useIsDesktop } from '../../lib/useIsDesktop';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
@@ -68,66 +64,25 @@ import {
   type SearchFileResult,
 } from '../../lib/filesApi';
 import { Button } from '../ui/button';
-import { Checkbox } from '../ui/checkbox';
 import { ConfirmDialog } from '../ui/confirm-dialog';
 import { ContextMenu, ContextMenuItem } from '../ui/context-menu';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../ui/dialog';
 import { FileBrowser } from '../ui/file-browser';
 import { FilePreview } from '../ui/file-preview';
 import { InlineNameInput } from '../ui/inline-name-input';
+import { AppsFileBrowserRow } from './AppsFileBrowserRow';
+import {
+  formatSize,
+  prepareRowItem,
+  type PreparedRowItem,
+  type RowItem,
+} from './appsFileBrowserHelpers';
 import { FilePicker } from './FilePicker';
 
-// A code-file extension → its accent + glyph (the colored type icons; ui/design: apps/file-browser/window).
-const EXT_ICON: Record<string, { Icon: LucideIcon; color: string }> = {
-  ts: { Icon: FileCode2, color: 'var(--cyan)' },
-  tsx: { Icon: FileCode2, color: 'var(--cyan)' },
-  js: { Icon: FileCode2, color: 'var(--gold)' },
-  jsx: { Icon: FileCode2, color: 'var(--gold)' },
-  json: { Icon: Braces, color: 'var(--gold)' },
-  css: { Icon: Hash, color: 'var(--violet)' },
-  scss: { Icon: Hash, color: 'var(--violet)' },
-  md: { Icon: FileText, color: 'var(--mint)' },
-  markdown: { Icon: FileText, color: 'var(--mint)' },
-  png: { Icon: ImageIcon, color: 'var(--muted)' },
-  jpg: { Icon: ImageIcon, color: 'var(--muted)' },
-  jpeg: { Icon: ImageIcon, color: 'var(--muted)' },
-  svg: { Icon: ImageIcon, color: 'var(--muted)' },
-};
-
-function entryIcon(e: FsEntry): { Icon: LucideIcon; color: string } {
-  if (e.kind === 'dir') return { Icon: Folder, color: 'var(--cyan)' };
-  return EXT_ICON[e.ext?.toLowerCase()] ?? { Icon: FileIcon, color: 'var(--muted)' };
-}
-
-// One row in the listing OR the recursive-search results. `full` is the absolute path; `dir` is its
-// parent (where rename/delete/move resolve); `rel` (search hits only) is the path relative to the
-// search root, so a nested hit can show the folder it lives in; `matchCount` (content-search hits
-// only) is how many matches the file had, shown as a small chip on the row.
-type RowItem = { entry: FsEntry; full: string; dir: string; rel?: string; matchCount?: number };
-
-function formatSize(n: number | null): string {
-  if (n == null) return '—';
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function formatMtime(seconds: number | null): string {
-  if (seconds == null) return '—';
-  // The backend returns mtime in SECONDS (st_mtime_ns / 1e9); Date expects milliseconds.
-  const d = new Date(seconds * 1000);
-  const now = Date.now();
-  const sameYear = d.getFullYear() === new Date(now).getFullYear();
-  const date = d.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' });
-  const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-  return `${date} ${time}`;
-}
-
-// The folder an entry lives in, relative to the search root (for search-result rows). Empty for a
-// direct child of the search root (rel is just the name).
-function relFolder(rel: string | undefined): string {
-  if (!rel || !rel.includes('/')) return '';
-  return rel.slice(0, rel.lastIndexOf('/'));
+function useMountOnOpen(open: boolean): boolean {
+  const [mounted, setMounted] = useState(open);
+  if (open && !mounted) setMounted(true);
+  return mounted || open;
 }
 
 // A recursive NAME-search hit → a RowItem. `dir` (the parent, where open/rename/move resolve) is
@@ -425,7 +380,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
   // Open: dir → navigate (and leave search); image / PDF / Office / Markdown → the standalone Preview
   // window (desktop) or the in-page overlay (mobile, which has no window layer); editable text/code
   // file (within the size cap) → Editor (desktop window / mobile route); anything else → download.
-  const openItem = async (item: RowItem) => {
+  const openItem = useCallback(async (item: RowItem) => {
     if (item.entry.kind === 'dir') {
       setQuery('');
       navigate(item.full);
@@ -477,7 +432,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
         downloadFile(item.full);
       }
     }
-  };
+  }, [navigate, openInEditor, openPreview]);
 
   // New File / New Folder: an inline editable row in the listing (mirrors FilePicker). Starting one
   // clears any active search so the create row is visible in the current folder.
@@ -892,7 +847,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
   const [movePickerItems, setMovePickerItems] = useState<RowItem[] | null>(null);
   // Drop-target props for any folder (row / rail / breadcrumb). Only active while a drag is in flight
   // and never onto the dragged item itself.
-  const dropProps = (destDir: string) => ({
+  const dropProps = useCallback((destDir: string) => ({
     onDragOver: (e: React.DragEvent) => {
       if (!dragRef.current || dragRef.current.some((item) => item.full === destDir)) return;
       e.preventDefault();
@@ -903,7 +858,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
       e.preventDefault();
       void moveInto(destDir);
     },
-  });
+  }), [moveInto]);
 
   // Promise-bridged replace prompt: the upload workers are async, so the dialog answer comes back
   // as a promise. Prompts are CHAINED — with parallel workers, two simultaneous name clashes must
@@ -1078,31 +1033,56 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
     () => (projects || []).filter((p) => !!p.folder_path).map((p) => ({ label: p.display_name, path: p.folder_path as string })),
     [projects],
   );
-  const crumbs = cwd ? pathCrumbs(cwd) : [];
+  const crumbs = useMemo(() => (cwd ? pathCrumbs(cwd) : []), [cwd]);
 
   // Rows come from the recursive search when a query is active (backend walk order: shallow first),
   // otherwise from the current-folder listing (dirs-first, then the active column sort).
-  const rows = useMemo<RowItem[]>(() => {
-    if (query.trim()) return searchRows ?? [];
-    const all = [...(listing?.entries ?? [])].sort((a, b) => {
-      // Folders always group before files, regardless of column/direction (Finder-like).
-      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-      if (!sort) return a.name.localeCompare(b.name);
-      let r = 0;
-      if (sort.col === 'size') r = (a.size ?? 0) - (b.size ?? 0);
-      else if (sort.col === 'modified') r = (a.mtime ?? 0) - (b.mtime ?? 0);
-      else r = a.name.localeCompare(b.name);
-      if (r === 0) r = a.name.localeCompare(b.name);
-      return sort.dir === 'asc' ? r : -r;
-    });
-    return all.map((e) => ({ entry: e, full: joinPath(cwd, e.name), dir: cwd }));
+  // Size and mtime labels are precomputed once per listing/sort/search change so clicking or
+  // hovering rows never re-runs Date/Intl formatting across hundreds of entries.
+  const { rows, rowByFull, rowIndexByFull } = useMemo<{
+    rows: PreparedRowItem[];
+    rowByFull: Map<string, PreparedRowItem>;
+    rowIndexByFull: Map<string, number>;
+  }>(() => {
+    const currentYear = new Date().getFullYear();
+    let prepared: PreparedRowItem[];
+    if (query.trim()) {
+      prepared = (searchRows ?? []).map((item) => prepareRowItem(item, currentYear));
+    } else {
+      const all = [...(listing?.entries ?? [])].sort((a, b) => {
+        // Folders always group before files, regardless of column/direction (Finder-like).
+        if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+        if (!sort) return a.name.localeCompare(b.name);
+        let r = 0;
+        if (sort.col === 'size') r = (a.size ?? 0) - (b.size ?? 0);
+        else if (sort.col === 'modified') r = (a.mtime ?? 0) - (b.mtime ?? 0);
+        else r = a.name.localeCompare(b.name);
+        if (r === 0) r = a.name.localeCompare(b.name);
+        return sort.dir === 'asc' ? r : -r;
+      });
+      prepared = all.map((e) => prepareRowItem({ entry: e, full: joinPath(cwd, e.name), dir: cwd }, currentYear));
+    }
+    const byFull = new Map<string, PreparedRowItem>();
+    const indexByFull = new Map<string, number>();
+    for (let i = 0; i < prepared.length; i += 1) {
+      const item = prepared[i];
+      byFull.set(item.full, item);
+      indexByFull.set(item.full, i);
+    }
+    return { rows: prepared, rowByFull: byFull, rowIndexByFull: indexByFull };
   }, [query, searchRows, listing, sort, cwd]);
 
-  const selectedItems = useMemo(() => rows.filter((row) => selected.has(row.full)), [rows, selected]);
+  const selectedItems = useMemo(() => {
+    if (selected.size === 0) return [];
+    return rows.filter((row) => selected.has(row.full));
+  }, [rows, selected]);
   const selectedEntry = selectedItems.length === 1 ? selectedItems[0].entry : null;
-  const selectedSize = selectedItems.reduce((total, item) => total + (item.entry.size ?? 0), 0);
+  const selectedSize = useMemo(
+    () => selectedItems.reduce((total, item) => total + (item.entry.size ?? 0), 0),
+    [selectedItems],
+  );
 
-  const selectRow = (event: React.MouseEvent, item: RowItem) => {
+  const selectRow = useCallback((event: React.MouseEvent, item: RowItem) => {
     const coarse = window.matchMedia('(pointer: coarse)').matches;
     if (coarse) {
       if (suppressTouchClickRef.current === item.full) {
@@ -1124,8 +1104,8 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
     }
 
     if (event.shiftKey && selectionAnchorRef.current) {
-      const anchor = rows.findIndex((row) => row.full === selectionAnchorRef.current);
-      const target = rows.findIndex((row) => row.full === item.full);
+      const anchor = rowIndexByFull.get(selectionAnchorRef.current) ?? -1;
+      const target = rowIndexByFull.get(item.full) ?? -1;
       if (anchor >= 0 && target >= 0) {
         const [start, end] = anchor < target ? [anchor, target] : [target, anchor];
         setSelected(new Set(rows.slice(start, end + 1).map((row) => row.full)));
@@ -1143,9 +1123,9 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
       setSelected(new Set([item.full]));
     }
     selectionAnchorRef.current = item.full;
-  };
+  }, [openItem, rowIndexByFull, rows, touchSelectionMode]);
 
-  const startLongPress = (event: React.PointerEvent, item: RowItem) => {
+  const startLongPress = useCallback((event: React.PointerEvent, item: RowItem) => {
     if (event.pointerType !== 'touch' && !window.matchMedia('(pointer: coarse)').matches) return;
     cancelLongPress();
     const timer = window.setTimeout(() => {
@@ -1156,15 +1136,125 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
       longPressRef.current = null;
     }, LONG_PRESS_MS);
     longPressRef.current = { path: item.full, x: event.clientX, y: event.clientY, timer };
-  };
+  }, [cancelLongPress]);
 
-  const moveLongPress = (event: React.PointerEvent) => {
+  const moveLongPress = useCallback((event: React.PointerEvent) => {
     const press = longPressRef.current;
     if (!press) return;
     if (Math.abs(event.clientX - press.x) > LONG_PRESS_MOVE_PX || Math.abs(event.clientY - press.y) > LONG_PRESS_MOVE_PX) {
       cancelLongPress();
     }
-  };
+  }, [cancelLongPress]);
+
+  // Ref-backed stable row callbacks so memoized AppsFileBrowserRow instances never re-render when
+  // another row's selection/hover/rename/preview/menu state changes.
+  const rowHandlersRef = useRef({
+    rowByFull,
+    selected,
+    selectedItems,
+    touchSelectionMode,
+    openItem,
+    moveInto,
+    openMenu,
+    commitRename,
+    selectRow,
+    startLongPress,
+  });
+  useLayoutEffect(() => {
+    rowHandlersRef.current = {
+      rowByFull,
+      selected,
+      selectedItems,
+      touchSelectionMode,
+      openItem,
+      moveInto,
+      openMenu,
+      commitRename,
+      selectRow,
+      startLongPress,
+    };
+  });
+
+  const handleRowDragStart = useCallback((e: React.DragEvent, full: string) => {
+    const { rowByFull: map, selected: sel, selectedItems: selItems } = rowHandlersRef.current;
+    const item = map.get(full);
+    if (!item) return;
+    const dragged = sel.has(full) && selItems.length > 1 ? selItems : [item];
+    dragRef.current = dragged;
+    e.dataTransfer.effectAllowed = 'move';
+    try {
+      e.dataTransfer.setData('text/plain', dragged.map((entry) => entry.full).join('\n'));
+    } catch {
+      // Some browsers throw if setData is called outside a real drag; harmless.
+    }
+  }, []);
+  const handleRowDragEnd = useCallback(() => {
+    dragRef.current = null;
+    setDropTarget(null);
+  }, []);
+  const handleRowDragOver = useCallback((e: React.DragEvent, full: string, isDir: boolean) => {
+    if (!isDir || !dragRef.current || dragRef.current.some((entry) => entry.full === full)) return;
+    e.preventDefault();
+    setDropTarget((d) => (d === full ? d : full));
+  }, []);
+  const handleRowDragLeave = useCallback((full: string, isDir: boolean) => {
+    if (isDir) setDropTarget((d) => (d === full ? null : d));
+  }, []);
+  const handleRowDrop = useCallback((e: React.DragEvent, full: string, isDir: boolean) => {
+    if (!isDir) return;
+    e.preventDefault();
+    void rowHandlersRef.current.moveInto(full);
+  }, []);
+  const handleRowPointerDown = useCallback((event: React.PointerEvent, full: string) => {
+    const item = rowHandlersRef.current.rowByFull.get(full);
+    if (item) rowHandlersRef.current.startLongPress(event, item);
+  }, []);
+  const handleRowSelect = useCallback((event: React.MouseEvent, full: string) => {
+    const item = rowHandlersRef.current.rowByFull.get(full);
+    if (item) rowHandlersRef.current.selectRow(event, item);
+  }, []);
+  const handleRowOpen = useCallback((full: string) => {
+    const item = rowHandlersRef.current.rowByFull.get(full);
+    if (item) void rowHandlersRef.current.openItem(item);
+  }, []);
+  const handleRowKeyDown = useCallback((ev: React.KeyboardEvent, full: string) => {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    ev.preventDefault();
+    const { rowByFull: map, touchSelectionMode: touchMode, openItem: open } = rowHandlersRef.current;
+    if (touchMode) {
+      setSelected((current) => {
+        const next = new Set(current);
+        if (next.has(full)) next.delete(full);
+        else next.add(full);
+        return next;
+      });
+    } else {
+      const item = map.get(full);
+      if (item) void open(item);
+    }
+  }, []);
+  const handleRowContextMenu = useCallback((e: React.MouseEvent, full: string) => {
+    if (window.matchMedia('(pointer: coarse)').matches) {
+      e.preventDefault();
+      return;
+    }
+    const { rowByFull: map, selected: sel, selectedItems: selItems, openMenu: openCtx } = rowHandlersRef.current;
+    const item = map.get(full);
+    if (!item) return;
+    const items = sel.has(full) ? selItems : [item];
+    if (!sel.has(full)) {
+      setSelected(new Set([full]));
+      selectionAnchorRef.current = full;
+    }
+    openCtx(e, item, items);
+  }, []);
+  const handleRowCommitRename = useCallback((full: string, value: string) => {
+    const item = rowHandlersRef.current.rowByFull.get(full);
+    if (item) void rowHandlersRef.current.commitRename(item, value);
+  }, []);
+  const handleRowCancelRename = useCallback(() => {
+    setRename(null);
+  }, []);
 
   // The in-app clipboard intentionally never touches the OS clipboard and is not persisted. Paths
   // remain usable while navigating between folders in this Files app instance.
@@ -1316,6 +1406,23 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
       : (cwd ? 3 : 2) + (clipboard.length > 0 && cwd ? 1 : 0)
     : 0;
 
+  const handleRefresh = useCallback(() => {
+    if (cwd) refreshAll();
+  }, [cwd, refreshAll]);
+  const handleClearQuery = useCallback(() => setQuery(''), []);
+  const paneProps = useMemo(() => ({
+    onDragOver: onListingDragOver,
+    onDragLeave: onListingDragLeave,
+    onDrop: onListingDrop,
+  }), [onListingDragLeave, onListingDragOver, onListingDrop]);
+  const listProps = useMemo(() => ({
+    onContextMenu: (event: React.MouseEvent) => openMenu(event, null),
+  }), [openMenu]);
+
+  const mountDeleteConfirm = useMountOnOpen(pendingDelete !== null);
+  const mountReplaceConfirm = useMountOnOpen(replaceAsk !== null);
+  const mountNameClashDialog = useMountOnOpen(nameClash !== null);
+
   return (
     <>
       <div className={clsx('relative', fullBleed && 'h-full w-full')}>
@@ -1335,9 +1442,9 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
         onQueryChange={setQuery}
         searchMode={searchMode}
         onSearchModeChange={setSearchMode}
-        onRefresh={() => cwd && refreshAll()}
+        onRefresh={handleRefresh}
         onNavigate={navigate}
-        onClearQuery={() => setQuery('')}
+        onClearQuery={handleClearQuery}
         showHidden={showHidden}
         onShowHiddenChange={setShowHidden}
         error={error}
@@ -1415,12 +1522,8 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
               </button>
           </div>
         }
-        paneProps={{
-          onDragOver: onListingDragOver,
-          onDragLeave: onListingDragLeave,
-          onDrop: onListingDrop,
-        }}
-        listProps={{ onContextMenu: (event) => openMenu(event, null) }}
+        paneProps={paneProps}
+        listProps={listProps}
         listContent={
           <>
               {showInitialSpinner && (
@@ -1445,122 +1548,37 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
               {showEmpty && (
                 <div className="px-3 py-8 text-center text-[12px] text-muted">{inSearch ? t('apps.fileBrowser.noMatches') : t('apps.fileBrowser.empty')}</div>
               )}
-              {rows.map((item) => {
-                const { Icon, color } = entryIcon(item.entry);
-                const isDir = item.entry.kind === 'dir';
-                const folder = relFolder(item.rel);
-                if (rename?.full === item.full) {
-                  return (
-                    <div key={item.full} className="flex items-center px-3 py-1.5" onContextMenu={(e) => e.stopPropagation()}>
-                      <span className="flex min-w-0 flex-1 items-center gap-2">
-                        <Icon className="size-4 shrink-0" style={{ color }} />
-                        <InlineNameInput
-                          initial={item.entry.name}
-                          onCommit={(v) => void commitRename(item, v)}
-                          onCancel={() => setRename(null)}
-                          className="min-w-0 flex-1 rounded border border-cyan bg-surface px-1.5 py-0.5 text-[12.5px] text-foreground placeholder:text-muted focus:outline-none"
-                        />
-                      </span>
-                    </div>
-                  );
-                }
-                return (
-                  <button
-                    key={item.full}
-                    type="button"
-                    draggable={!touchSelectionMode}
-                    role={touchSelectionMode ? 'checkbox' : undefined}
-                    aria-checked={touchSelectionMode ? selected.has(item.full) : undefined}
-                    onDragStart={(e) => {
-                      const dragged = selected.has(item.full) && selectedItems.length > 1 ? selectedItems : [item];
-                      dragRef.current = dragged;
-                      e.dataTransfer.effectAllowed = 'move';
-                      try {
-                        e.dataTransfer.setData('text/plain', dragged.map((entry) => entry.full).join('\n'));
-                      } catch {
-                        // Some browsers throw if setData is called outside a real drag; harmless.
-                      }
-                    }}
-                    onDragEnd={() => {
-                      dragRef.current = null;
-                      setDropTarget(null);
-                    }}
-                    onDragOver={(e) => {
-                      if (!isDir || !dragRef.current || dragRef.current.some((entry) => entry.full === item.full)) return;
-                      e.preventDefault();
-                      setDropTarget((d) => (d === item.full ? d : item.full));
-                    }}
-                    onDragLeave={() => {
-                      if (isDir) setDropTarget((d) => (d === item.full ? null : d));
-                    }}
-                    onDrop={(e) => {
-                      if (!isDir) return;
-                      e.preventDefault();
-                      void moveInto(item.full);
-                    }}
-                    onPointerDown={(event) => startLongPress(event, item)}
-                    onPointerMove={moveLongPress}
-                    onPointerUp={cancelLongPress}
-                    onPointerCancel={cancelLongPress}
-                    // Mouse: plain single-click selects, modifiers extend/toggle, double-click opens.
-                    // Touch: tap opens until long-press enters checkbox selection mode, then toggles.
-                    onClick={(event) => selectRow(event, item)}
-                    onDoubleClick={() => void openItem(item)}
-                    onKeyDown={(ev) => {
-                      if (ev.key === 'Enter' || ev.key === ' ') {
-                        ev.preventDefault();
-                        if (touchSelectionMode) {
-                          setSelected((current) => {
-                            const next = new Set(current);
-                            if (next.has(item.full)) next.delete(item.full);
-                            else next.add(item.full);
-                            return next;
-                          });
-                        } else {
-                          void openItem(item);
-                        }
-                      }
-                    }}
-                    onContextMenu={(e) => {
-                      if (window.matchMedia('(pointer: coarse)').matches) {
-                        e.preventDefault();
-                        return;
-                      }
-                      const items = selected.has(item.full) ? selectedItems : [item];
-                      if (!selected.has(item.full)) {
-                        setSelected(new Set([item.full]));
-                        selectionAnchorRef.current = item.full;
-                      }
-                      openMenu(e, item, items);
-                    }}
-                    className={clsx(
-                      'flex w-full items-center px-3 py-1.5 text-left text-[12.5px] transition',
-                      dropTarget === item.full
-                        ? 'bg-cyan-soft text-foreground ring-1 ring-inset ring-cyan'
-                        : selected.has(item.full)
-                          ? 'bg-cyan-soft text-foreground'
-                          : 'text-foreground hover:bg-wash',
-                    )}
-                  >
-                    {touchSelectionMode && <Checkbox checked={selected.has(item.full)} presentational className="mr-2" />}
-                    <span className="flex min-w-0 flex-1 items-center gap-2">
-                      <Icon className="size-4 shrink-0" style={{ color }} />
-                      <span className="truncate">{item.entry.name}</span>
-                      {folder && <span className="min-w-0 shrink truncate text-[11px] text-muted">{folder}</span>}
-                      {item.matchCount != null && (
-                        <span
-                          className="ml-auto shrink-0 rounded-full bg-surface-3 px-1.5 font-mono text-[10px] text-muted"
-                          title={t('apps.fileBrowser.matchCount', { count: item.matchCount })}
-                        >
-                          {item.matchCount}
-                        </span>
-                      )}
-                    </span>
-                    <span className="hidden w-20 shrink-0 text-right font-mono text-[11px] text-muted sm:block">{isDir ? '—' : formatSize(item.entry.size)}</span>
-                    <span className="hidden w-36 shrink-0 pl-4 font-mono text-[11px] text-muted sm:block">{formatMtime(item.entry.mtime)}</span>
-                  </button>
-                );
-              })}
+              {rows.map((item) => (
+                <AppsFileBrowserRow
+                  key={item.full}
+                  full={item.full}
+                  name={item.entry.name}
+                  isDir={item.isDir}
+                  ext={item.entry.ext}
+                  folder={item.folder}
+                  matchCount={item.matchCount}
+                  sizeLabel={item.sizeLabel}
+                  mtimeLabel={item.mtimeLabel}
+                  isSelected={selected.has(item.full)}
+                  isDropTarget={dropTarget === item.full}
+                  isRenaming={rename?.full === item.full}
+                  touchSelectionMode={touchSelectionMode}
+                  onDragStart={handleRowDragStart}
+                  onDragEnd={handleRowDragEnd}
+                  onDragOver={handleRowDragOver}
+                  onDragLeave={handleRowDragLeave}
+                  onDrop={handleRowDrop}
+                  onPointerDown={handleRowPointerDown}
+                  onPointerMove={moveLongPress}
+                  onPointerEnd={cancelLongPress}
+                  onSelect={handleRowSelect}
+                  onOpen={handleRowOpen}
+                  onKeyDown={handleRowKeyDown}
+                  onContextMenu={handleRowContextMenu}
+                  onCommitRename={handleRowCommitRename}
+                  onCancelRename={handleRowCancelRename}
+                />
+              ))}
           </>
         }
         dropOverlay={fileDragOver && (
@@ -1691,6 +1709,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
       {/* Destructive delete confirmation (product dialog; replaces window.confirm). The wording
           stays neutral about undoability — whether the backend could stage the entry is only known
           after the call, and the undo bar communicates it. */}
+      {mountDeleteConfirm && (
       <ConfirmDialog
         open={pendingDelete !== null}
         onOpenChange={(open) => {
@@ -1712,8 +1731,10 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
         destructive
         onConfirm={performDelete}
       />
+      )}
 
       {/* Upload name-clash replace prompt (promise-bridged from the async upload workers). */}
+      {mountReplaceConfirm && (
       <ConfirmDialog
         open={replaceAsk !== null}
         onOpenChange={(open) => {
@@ -1723,10 +1744,12 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
         confirmLabel={t('apps.fileBrowser.replace')}
         onConfirm={() => answerReplace(true)}
       />
+      )}
 
       {/* Move/copy name-clash: Replace / Keep both / Cancel. Purpose-built on the Dialog primitive
           because ConfirmDialog's footer is fixed to two actions — but it reuses the same primitives,
           so the look matches. Dismissal is blocked while a retry is in flight. */}
+      {mountNameClashDialog && (
       <Dialog
         open={nameClash !== null}
         onOpenChange={(open) => {
@@ -1753,6 +1776,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      )}
 
       {menu && (
         <ContextMenu x={menu.x} y={menu.y} onClose={closeMenu} itemCount={menuItemCount}>
