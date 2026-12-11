@@ -862,7 +862,7 @@ export function BrowserStepsRecord({ variant = 'steps', count, direct = false, l
       group={{ id: 'browser-lease', anchorMessageId: null, anchorPosition: 'after', open: false, status: 'done', steps: counted, durationMs: counted * 6_000, rows }}
       expanded={expanded}
       loading={false}
-      onToggle={() => setExpanded((open) => !open)}
+      onToggleGroup={() => setExpanded((open) => !open)}
       showToolCalls={tools}
       onToggleTools={() => setTools((on) => !on)}
       onDisableActivity={() => undefined}
