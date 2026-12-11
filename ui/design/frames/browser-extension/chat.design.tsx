@@ -121,7 +121,7 @@ const designFrames = frames([
     fixtures: chatFixtures({ messages: irreversibleConversation, session: { title: tx('整理 11 月报销', 'November expenses') } }),
     render: chatDesktop,
   },
-  card('end-reasons', '结束原因 · 每种原因在扩展里、会话记录里和卡片摘要里各怎么说（不限时；已知关闭或睡眠立即结束，原因不明的失联才等 30 秒；关掉免确认只在免确认时）', DESKTOP, 820, () => <EndReasons />),
+  card('end-reasons', '结束原因 · 每种原因在扩展里、会话记录里和卡片摘要里各怎么说（不限时；已知关闭或睡眠立即结束，原因不明的失联才等 30 秒；关掉免确认只在免确认时；等你回复超过 30 分钟才收回）', DESKTOP, 900, () => <EndReasons />),
 ]);
 
 export default designFrames;

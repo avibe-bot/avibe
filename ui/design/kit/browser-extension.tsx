@@ -90,13 +90,14 @@ function Popup({ children, signedIn = true, accountMenu = false }: { children: R
   );
 }
 
-/** What turning on use without asking means, on one screen: in the popup and in Settings › Devices. */
+/** What turning on use without asking means, on one screen. Every place that can turn it on shows it first: the
+ *  popup, and Settings › Devices on the Web, Avibe Desktop and the iPhone App (owner, 2026-12-11 17:15). */
 function DirectRisks() {
   const t = useDraft();
   return (
     <ul className="flex flex-col gap-2.5 text-xs leading-5">
       <li className="flex gap-2"><TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-gold-ink" /><span>{t('它会用你在网站上的登录身份；网页内容也可能误导它。', 'It uses your sign-ins on websites, and a web page can mislead it.')}</span></li>
-      <li className="flex gap-2"><Hand className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('付款、改密码、两步验证会停下等你；发送、删除会先问你。', 'It stops and waits for you at a payment, a password change, or two-step verification, and asks before sending or deleting.')}</span></li>
+      <li className="flex gap-2"><Hand className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('付款、改密码、两步验证会停下等你；发送、删除会先问你；密码和卡号不会被截图或读取。', 'It stops and waits for you at a payment, a password change, or two-step verification, and asks before sending or deleting. Passwords and card numbers are never captured or read.')}</span></li>
       <li className="flex gap-2"><Power className="mt-0.5 size-3.5 shrink-0 text-muted" /><span className="text-muted">{t('随时可以在这里或「设置 › 设备」关掉。', 'Turn it off any time, here or in Settings › Devices.')}</span></li>
     </ul>
   );
@@ -305,8 +306,8 @@ function DirectUseRow({ on, compact = false }: { on: boolean; compact?: boolean 
 /** What an Agent may do with a handed-over tab, said the same way wherever it is promised. */
 function scopeCopy(t: T) {
   return t(
-    '交出后：这个标签页归 Agent 用，Chrome 顶部会提示正在调试（点那里的「取消」也会收回）。Agent 可以在交出的页面上读取、截图、点击、输入和滚动，从这里打开新页面，把文件下载到这台电脑，包括已登录的网站；不能上传文件，也不能执行脚本。发送或删除前先在会话里问你；付款、改密码、两步验证，Agent 做到那一步就停下，页面留给你来完成。Agent 做完会交还，你随时可以收回。',
-    'After you hand it over: the Agent uses this tab, and Chrome shows a debugging bar at the top (its Cancel also takes the tab back). On the pages you handed over the Agent can read, take screenshots, click, type, and scroll, open new pages from there, and download files to this computer, including on signed-in sites; it cannot upload files or run scripts. It asks in the chat before sending or deleting; at a payment, a password change, or two-step verification it stops and leaves the page for you to finish. The Agent hands it back when done, and you can take it back any time.',
+    '交出后：这个标签页归 Agent 用，Chrome 顶部会提示正在调试（点那里的「取消」也会收回）。Agent 可以在交出的页面上读取、截图、点击、输入和滚动，从这里打开新页面，把文件下载到这台电脑，包括已登录的网站；不能上传文件，也不能执行脚本。密码和卡号不会被截图或读取，遮不住时 Agent 停下来交给你。发送或删除前先在会话里问你；付款、改密码、两步验证，Agent 做到那一步就停下，页面留给你来完成。Agent 做完会交还，你随时可以收回。',
+    'After you hand it over: the Agent uses this tab, and Chrome shows a debugging bar at the top (its Cancel also takes the tab back). On the pages you handed over the Agent can read, take screenshots, click, type, and scroll, open new pages from there, and download files to this computer, including on signed-in sites; it cannot upload files or run scripts. Passwords and card numbers are never captured or read; if one cannot be hidden, the Agent stops and leaves it to you. It asks in the chat before sending or deleting; at a payment, a password change, or two-step verification it stops and leaves the page for you to finish. The Agent hands it back when done, and you can take it back any time.',
   );
 }
 
@@ -630,7 +631,7 @@ export function ExtensionPopup({ state, active, pending, gone, direct, partial =
           {state === 'your-turn' && (
             <Note tone="turn" icon={<KeyRound className="size-3.5" />}>
               <div className="font-medium">{t('轮到你：accounts.example.test 要两步验证', 'Your turn: accounts.example.test asks for two-step verification')}</div>
-              <div className="mt-0.5 text-muted">{t('在那个窗口里自己完成，再回会话让 Agent 继续。Agent 不会输入验证码、密码或人机验证。', 'Finish it yourself in that window, then tell the Agent in the chat to go on. The Agent never enters codes, passwords, or CAPTCHAs.')}</div>
+              <div className="mt-0.5 text-muted">{t('在那个窗口里自己完成，再回会话让 Agent 继续。Agent 不会输入验证码、密码或人机验证。你回复之前，浏览器一直留给 Agent；30 分钟没有回复会自动收回。', 'Finish it yourself in that window, then tell the Agent in the chat to go on. The Agent never enters codes, passwords, or CAPTCHAs. The browser stays with the Agent until you reply; after 30 minutes with no reply it is taken back.')}</div>
               <Button size="compact" variant="ghost" className="-ml-2 mt-1 text-cyan-ink" onClick={proto.on('open-chat')}><MessageSquare />{t('回到会话', 'Back to the chat')}</Button>
             </Note>
           )}
@@ -986,12 +987,12 @@ export function YourTurnRecord({ kind = 'verify' }: { kind?: 'verify' | 'payment
         {kind === 'payment' ? (
           <>
             <div className="font-medium text-foreground">{t('需要你来完成：pay.example.test 的付款（¥12,960）', 'Yours to finish: the payment on pay.example.test (¥12,960)')}</div>
-            <div className="text-muted">{t('结账页在 Chrome 里开着。付款、改密码和两步验证必须你在场，Agent 不会提交。付好后在这里回复，Agent 再继续。', 'Checkout is left open in Chrome. Payments, password changes, and two-step verification need you there; the Agent never submits them. Reply here when done and the Agent goes on.')}</div>
+            <div className="text-muted">{t('结账页在 Chrome 里开着。付款、改密码和两步验证必须你在场，Agent 不会提交。付好后在这里回复，Agent 再继续；30 分钟没有回复，浏览器会自动收回。', 'Checkout is left open in Chrome. Payments, password changes, and two-step verification need you there; the Agent never submits them. Reply here when done and the Agent goes on; with no reply for 30 minutes, the browser is taken back.')}</div>
           </>
         ) : (
           <>
             <div className="font-medium text-foreground">{t('轮到你：accounts.example.test 要两步验证', 'Your turn: accounts.example.test asks for two-step verification')}</div>
-            <div className="text-muted">{t('在 Chrome 的弹出窗口里自己完成，然后在这里回复，Agent 再继续。Agent 不输入密码、验证码或人机验证。', 'Finish it yourself in the pop-up in Chrome, then reply here and the Agent goes on. Agents never enter passwords, codes, or CAPTCHAs.')}</div>
+            <div className="text-muted">{t('在 Chrome 的弹出窗口里自己完成，然后在这里回复，Agent 再继续；30 分钟没有回复，浏览器会自动收回。Agent 不输入密码、验证码或人机验证。', 'Finish it yourself in the pop-up in Chrome, then reply here and the Agent goes on; with no reply for 30 minutes, the browser is taken back. Agents never enter passwords, codes, or CAPTCHAs.')}</div>
           </>
         )}
       </div>
@@ -1066,11 +1067,11 @@ export function EndReasons() {
  *  `DevicesPageView`'s `proposal.detailFunctions`, with the detail's own row spacing: the "Browser tabs"
  *  capability with the hand-over in progress and Take back, and the "use without asking" switch
  *  (the same one as in the popup). */
-export function BrowserDetailFunctions({ inUse = true, direct = false }: { inUse?: boolean; direct?: boolean }) {
+export function BrowserDetailFunctions({ inUse = true, direct = false, confirm = false }: { inUse?: boolean; direct?: boolean; /** A frame draws the risk confirmation open. */ confirm?: boolean }) {
   const t = useDraft();
   const proto = usePrototype();
   // Turning it on here explains the same risks first, as the popup does.
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState(confirm);
   return (
     <>
       <div className="px-6 py-2.5 max-md:px-5">
@@ -1102,6 +1103,7 @@ export function BrowserDetailFunctions({ inUse = true, direct = false }: { inUse
         </div>
         {confirming && !direct && (
           <div className="ml-7 mt-3 flex flex-col gap-3 rounded-lg border border-gold/40 bg-gold-soft px-3 py-3">
+            <div className="text-xs font-medium text-foreground">{t('免确认使用这个浏览器？', 'Use this browser without asking?')}</div>
             <DirectRisks />
             <div className="flex gap-2">
               <Button size="sm" variant="brand-gold" onClick={() => { setConfirming(false); proto.on('direct-confirm')?.(); }}>{t('打开免确认', 'Turn on')}</Button>

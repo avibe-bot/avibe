@@ -1,7 +1,7 @@
 // Sample data and the prototype driver for the browser extension drafts (kit/browser-extension.tsx),
 // kept apart so the component file exports components only. Every name, address, and site is made up.
 import { createContext, useContext, type ReactNode } from 'react';
-import { AppWindow, Ban, Hand, Link2, Power, RefreshCw, Undo2, WifiOff } from 'lucide-react';
+import { AppWindow, Ban, Hand, Hourglass, Link2, Power, RefreshCw, Undo2, WifiOff } from 'lucide-react';
 
 import type { useDraft } from './draft';
 
@@ -120,7 +120,7 @@ export type EndReason = {
 
 /** Every way a hand-over ends, in the order `chat/end-reasons` lists them (owner, 2026-12-10 15:12:
  *  no time limits). A known close or sleep (7) ends at once; only an unexplained loss of contact (9)
- *  waits 30 seconds. `chat` is the system end
+ *  waits 30 seconds; waiting for the user's reply ends only after 30 minutes without one (11). `chat` is the system end
  *  record, `short` the request card's summary of the same event. */
 export function endReasonCopy(t: T): EndReason[] {
   return [
@@ -135,5 +135,7 @@ export function endReasonCopy(t: T): EndReason[] {
     { icon: <RefreshCw className="size-4" />, popup: t('实例重启了。', 'The instance restarted.'), chat: t('实例重启，浏览器已收回。', 'The instance restarted; the browser was taken back.'), short: t('实例重启', 'The instance restarted') },
     { icon: <WifiOff className="size-4" />, popup: t('和实例断了联系超过 30 秒，实例那边已收回。', 'Out of touch with the instance for over 30 seconds; the instance ended it.'), chat: t('和 Chrome · MacBook Pro 断了联系超过 30 秒，原因不明，浏览器已收回。重新连上不会自动接着用。', 'Lost touch with Chrome · MacBook Pro for over 30 seconds, for no known reason; the browser was taken back. Reconnecting does not resume it.'), short: t('断了联系超过 30 秒', 'Out of touch for over 30 seconds') },
     { only: 'direct', icon: <Power className="size-4" />, popup: t('你关掉了免确认使用。', 'You turned off “Use this browser without asking”.'), chat: t('你关掉了这个浏览器的免确认使用，浏览器已收回。', 'You turned off “Use this browser without asking”; the browser was taken back.'), short: t('你关掉了免确认使用', 'You turned off use without asking') },
+    // Index 11. Waiting for the user is not an end (owner, 2026-12-11 17:15); only 30 minutes with no reply is.
+    { icon: <Hourglass className="size-4" />, popup: t('等你回复超过 30 分钟，已收回。', 'No reply for over 30 minutes, so it was taken back.'), chat: t('等你回复超过 30 分钟，浏览器已收回。', 'No reply for over 30 minutes; the browser was taken back.'), short: t('等你回复超过 30 分钟', 'No reply for 30 minutes') },
   ];
 }
