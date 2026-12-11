@@ -148,6 +148,7 @@ from storage.background import (
 from storage.models import agent_sessions, scope_settings, scopes
 from storage.pagination import PageRequest, PageResult, page_sequence
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
+from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, is_failure_notice_run
 from storage.session_delegations import has_dispatch_pair
 from vibe import runtime
 from vibe.i18n import t as i18n_t
@@ -180,7 +181,6 @@ AGENT_RUN_CALLBACK_FAILURE_ONLY = "failure"
 #: A new Agent Run may suppress the accepted delegation projection and its read receipt.
 AGENT_RUN_NO_REPLY_METADATA_KEY = "no_reply"
 #: ``source_actor`` of the notice a failure-only route sends: ``<run>:notice:<status>``.
-AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER = ":notice:"
 FAILURE_CODE_SESSION_TURN_GATE_UNAVAILABLE = "session_turn_gate_unavailable"
 SESSION_TURN_GATE_UNAVAILABLE_I18N_KEY = "harness.run.sessionTurnGateUnavailable"
 
@@ -6545,6 +6545,19 @@ class ScheduledTaskService:
     def _fallback_request_partition_key(self, row: dict[str, Any]) -> str:
         return self._request_partition_key(TaskExecutionRequest.from_dict(row))
 
+    async def _failure_notice_waits_for_model(self, pending: TaskExecutionRequest) -> bool:
+        if not pending.session_id or not is_failure_notice_run(pending.source_kind, pending.source_actor):
+            return False
+        hub = getattr(self.controller, "model_hub_service", None)
+        waits_for_recovery = getattr(hub, "route_waits_for_recovery", None)
+        if not callable(waits_for_recovery):
+            return False
+        try:
+            target = await self._run_runtime_sync(resolve_session_id_target, pending.session_id)
+        except UnresolvableSessionTarget:
+            return False  # Let ordinary dispatch handle a missing/archived Session.
+        return await waits_for_recovery(target.agent_backend, target.model) is True
+
     async def _process_pending_request(
         self,
         pending: TaskExecutionRequest,
@@ -6589,6 +6602,10 @@ class ScheduledTaskService:
                     reason=SKIP_REASON_SESSION_BUSY,
                 )
                 return False
+            if await self._failure_notice_waits_for_model(pending):
+                # Leave the durable notice queued. This isn't transport failure
+                # (which would age it out), nor a Run that can itself fail.
+                return True
             claimable, identity = self._claim_activation(pending)
             if not claimable:
                 return True
@@ -6687,6 +6704,8 @@ class ScheduledTaskService:
                 # is busy -- here with a worker this process did not start -- so the row
                 # keeps waiting and must not look sweepable while it does.
                 self.request_store.record_skip_reason(pending.id, reason=SKIP_REASON_SESSION_BUSY)
+                continue
+            if await self._failure_notice_waits_for_model(pending):
                 continue
             request = self._claim_pending_request(pending)
             if request is None:
@@ -6827,6 +6846,10 @@ class ScheduledTaskService:
         # service-lock handoff can leave this coroutine writing behind the new owner's
         # completed delivery. The expectation makes the loser a no-op instead.
         expect = notice_write_expectation(notice)
+        if is_failure_notice_run(run.get("source_kind"), run.get("source_actor")):
+            await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
+                                         state=NOTICE_SKIPPED, skip_reason="internal_failure_notice")
+            return
 
         origin_id = notice.get("harness_failure_origin_run_id")
         origin = None
@@ -8570,7 +8593,7 @@ class ScheduledTaskService:
 
     def _enqueue_callback_run(self, run: dict[str, Any]) -> Optional[TaskExecutionRequest]:
         callback_session_id = str(run.get("callback_session_id") or "").strip()
-        if not callback_session_id:
+        if not callback_session_id or is_failure_notice_run(run.get("source_kind"), run.get("source_actor")):
             return None
         run_id = str(run.get("id") or "")
         status = _normalize_requested_run_status(run.get("status")) or str(

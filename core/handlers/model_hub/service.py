@@ -9796,6 +9796,23 @@ class ModelHubService:
             for record in sorted(refused, key=lambda item: (item.observed_at, item.feature.name))
         ]
 
+    async def route_waits_for_recovery(self, backend: str, model_id: str | None) -> bool:
+        """Whether a managed route has outage evidence and no unblocked hop.
+
+        Half-open eligibility is a chance for a real request to prove recovery,
+        not permission for an internal failure notice to create that request.
+        """
+        if backend not in MODEL_HUB_BACKENDS or not model_id:
+            return False
+        config = await asyncio.to_thread(self.store.load)
+        if self._agent(config, backend).mode == "direct":
+            return False
+        _, route = self._inspect_terminal_chain(backend=cast(BackendName, backend), model_id=model_id, config=config)
+        return (
+            any(hop.temporary_blocker or hop.recovery == "eligible" for hop in route.inspected_hops)
+            and not any(hop.runnable and hop.recovery is None for hop in route.inspected_hops)
+        )
+
     def agent_chain(self, backend: str, model_id: object) -> dict:
         if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or not model_id:
             raise ModelHubError("mapping_target_unavailable", status=409)

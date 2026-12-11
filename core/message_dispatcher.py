@@ -3162,6 +3162,16 @@ class ConsolidatedMessageDispatcher:
         else:
             text = strip_silent_blocks(raw_text)
         if canonical_type == "result" and output_semantics.completes_turn:
+            if is_error and mutates_turn_lifecycle and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
+                payload = context.platform_specific or {}
+                registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
+                unprocessed = getattr(registry, "unprocessed_route_failure", None)
+                target = payload.get("agent_session_target") or {}
+                backend = str(payload.get("vibe_agent_backend") or target.get("agent_backend") or "")
+                if callable(unprocessed) and unprocessed(str(payload.get("turn_token") or ""), backend=backend) is True:
+                    output_semantics = replace(output_semantics, metadata={
+                        **output_semantics.metadata, "unprocessed_model_route_failure": True,
+                    })
             output_semantics = self._output_with_implicit_turn_failure_notification(
                 context,
                 output_semantics,
