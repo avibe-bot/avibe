@@ -84,7 +84,7 @@ import { useImageViewer } from '../ui/image-viewer-context';
 import { inForegroundSurface } from './chatShortcuts';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useLatestRef } from '../../lib/useLatestRef';
-import { revealComposerAfterNativeKeyboardResize } from '../../lib/nativeKeyboard';
+import { useKeepComposerAboveKeyboard } from '../../lib/nativeKeyboard';
 import {
   sessionDraftAttachmentsCache,
   type SessionDraftAttachment,
@@ -682,7 +682,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // Set by setDraft; consumed by the layout effect that focuses after the seeded
   // text has rendered.
   const seedFocusRef = useRef(false);
-  const cancelSeedRevealRef = useRef<() => void>(() => undefined);
+  const revealComposerAboveKeyboard = useKeepComposerAboveKeyboard(composerRootRef);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const attachmentFilesRef = useRef(new Map<string, File>());
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(() => (
@@ -2263,11 +2263,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       el.focus();
       el.setSelectionRange(el.value.length, el.value.length);
     }
-    cancelSeedRevealRef.current();
-    cancelSeedRevealRef.current = revealComposerAfterNativeKeyboardResize(composerRootRef.current);
-  }, [value, useMentions]);
-
-  useEffect(() => () => cancelSeedRevealRef.current(), []);
+    revealComposerAboveKeyboard();
+  }, [value, useMentions, revealComposerAboveKeyboard]);
 
   useEffect(() => {
     if (!busyControls) {

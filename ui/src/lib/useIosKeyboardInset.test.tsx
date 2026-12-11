@@ -230,4 +230,16 @@ describe('useIosKeyboardInset on the keyboard as iOS reports it', () => {
     expect(surface().style.height).toBe('415px');
     expect(insideScroll).toHaveBeenCalledWith({ block: 'end', behavior: 'smooth' });
   });
+
+  it('sizes the surface when focus arrives after visualViewport already contracted', () => {
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 956 });
+    render(<Surface />);
+
+    // visualViewport shrinks before focusin reaches the editor.
+    keyboard(609, 0);
+    expect(surface().style.height).toBe('');
+
+    editor().focus();
+    expect(surface().style.height).toBe('609px');
+  });
 });
