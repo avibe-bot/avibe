@@ -34,7 +34,6 @@ import posixpath
 import re
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import time
 from typing import TYPE_CHECKING
 
@@ -1180,36 +1179,6 @@ def select_ui_browser_tests(
     )
 
 
-# Temporary: the selectable suites have no green WebKit baseline. Remove this
-# exclusion after a green WebKit run of those suites on the default branch in
-# the nightly browser workflow.
-TARGETED_EXCLUDED_BROWSERS = frozenset({"webkit"})
-
-# Playwright's JSON reporter omits project.use. Ask a list-mode reporter for
-# just the resolved options we need, without mixing config/test logs into JSON.
-_PROJECT_REPORTER = """\
-module.exports = class {
-  onBegin(config, suite) {
-    const matched = new Set(suite.suites.filter(s => s.allTests().length).map(s => s.project()));
-    const projects = config.projects.map(p => ({
-      name: p.name, browserName: p.use.browserName, defaultBrowserType: p.use.defaultBrowserType,
-      matched: matched.has(p),
-    }));
-    require('node:fs').writeFileSync(__filename + '.json', JSON.stringify(projects));
-  }
-  onError(error) { console.error(error.stack || error.message); }
-};
-"""
-
-
-def _list_projects(cmd: list[str], ui_root: Path) -> list[dict]:
-    with TemporaryDirectory() as directory:
-        reporter = Path(directory) / "projects.cjs"
-        reporter.write_text(_PROJECT_REPORTER, encoding="utf-8")
-        subprocess.run([*cmd, "--list", f"--reporter={reporter}"], cwd=str(ui_root), check=True)
-        return json.loads(Path(f"{reporter}.json").read_text(encoding="utf-8"))
-
-
 def run_selected_specs(
     raw_selection: str,
     *,
@@ -1256,29 +1225,6 @@ def run_selected_specs(
         if dry_run:
             print("DRY_RUN:", " ".join(cmd), flush=True)
             continue
-        if TARGETED_EXCLUDED_BROWSERS:
-            try:
-                projects = _list_projects(cmd, ui_root)
-            except subprocess.CalledProcessError as exc:
-                return exc.returncode
-            included, excluded = [], []
-            for project in projects:
-                # An explicit browserName overrides a device's defaultBrowserType.
-                browser = project.get("browserName", project.get("defaultBrowserType", "chromium"))
-                (excluded if browser in TARGETED_EXCLUDED_BROWSERS else included).append(project)
-            print(
-                f"{suite}: excluded projects: {', '.join(p['name'] for p in excluded) or 'none'} "
-                "(until the selectable suites pass WebKit on the default branch in the nightly browser workflow)",
-                flush=True,
-            )
-            if excluded and any(p["matched"] for p in excluded) and not any(p["matched"] for p in included):
-                print(f"{suite}: not run here (WebKit only)", flush=True)
-                continue
-            if excluded:
-                if not included:
-                    print(f"::error::No matching tests in {suite}", file=sys.stderr)
-                    return 1
-                cmd.extend(f"--project={p['name']}" for p in included)
         started = time.monotonic()
         res = subprocess.run(cmd, cwd=str(ui_root), check=False)
         elapsed = int(round(time.monotonic() - started))
