@@ -148,7 +148,7 @@ from storage.background import (
 from storage.models import agent_sessions, scope_settings, scopes
 from storage.pagination import PageRequest, PageResult, page_sequence
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
-from storage.session_delegations import has_dispatch_pair
+from storage.session_delegations import has_dispatch_pair, turn_took_person_input
 from vibe import runtime
 from vibe.i18n import t as i18n_t
 
@@ -605,6 +605,14 @@ class _PendingClaimedTerminal:
     definition_stamp: Optional[dict[str, Any]] = None
     reconcile_delivery: bool = False
     recover_queue: bool = False
+
+
+#: Allow late native acceptance to settle without holding a terminal callback forever.
+_CALLBACK_INPUT_WAIT = timedelta(minutes=1)
+
+
+class _CallbackTurnInputsPending(RuntimeError):
+    """The callback must wait until it can classify the Turn's accepted inputs."""
 
 
 class _TerminalDefinitionProjectionError(RuntimeError):
@@ -6620,6 +6628,9 @@ class ScheduledTaskService:
                 self._enqueue_callback_run,
                 run,
             )
+        except _CallbackTurnInputsPending:
+            # Keep the callback pending; the lane backs off and retries this Session.
+            return False
         except Exception as exc:
             logger.error("Agent run callback failed for %s: %s", run_id, exc, exc_info=True)
             await self._run_runtime_sync(
@@ -8606,25 +8617,13 @@ class ScheduledTaskService:
             isinstance(run_metadata, Mapping)
             and run_metadata.get(AGENT_RUN_CALLBACK_MODE_METADATA_KEY) == AGENT_RUN_CALLBACK_FAILURE_ONLY
         )
-        if failure_only:
-            # No callback was asked for: a completed run sends nothing, and one that did not complete
-            # (failed, interrupted, or cancelled) tells its sender why (``docs/plans/bots.md`` D4).
-            if status not in {"failed", "canceled"}:
-                return None
-            return enqueue_session_callback(
-                self.request_store,
-                session_id=callback_session_id,
-                message=self._did_not_complete_text(run, status=status),
-                source_actor=f"{run_id}{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}{status}",
-                source_session_id=str(run.get("session_id") or "").strip() or None,
-                parent_run_id=run_id or None,
-                metadata=callback_metadata,
-            )
+        if failure_only and status not in {"failed", "canceled"}:
+            return None
+        private_message = self._private_callback_message(run, callback_session_id, terminal_turn_id, status)
         if status in {"failed", "canceled"}:
-            terminal_message = self._did_not_complete_text(run, status=status)
-            # A callback failure is the same notice as the failure-only route. It
-            # names the run as incomplete rather than presenting the failure as a
-            # normal result callback.
+            terminal_message = private_message or self._did_not_complete_text(run, status=status)
+            # No callback was asked for on a failure-only Run. An explicit
+            # callback failure uses the very same incomplete-run notice.
             terminal_callback = enqueue_session_callback(
                 self.request_store,
                 session_id=callback_session_id,
@@ -8634,17 +8633,69 @@ class ScheduledTaskService:
                 parent_run_id=run_id or None,
                 metadata=callback_metadata,
             )
-            if terminal_callback is not None:
+            if terminal_callback is not None or failure_only:
                 return terminal_callback
         return enqueue_session_callback(
             self.request_store,
             session_id=callback_session_id,
-            message=self._build_callback_message(run),
+            message=private_message or self._build_callback_message(run),
             source_actor=run_id,
             source_session_id=str(run.get("session_id") or "").strip() or None,
             parent_run_id=run_id or None,
             metadata=callback_metadata,
         )
+
+    def _private_callback_message(
+        self, run: dict[str, Any], callback_session_id: str, terminal_turn_id: str, status: str,
+    ) -> str | None:
+        """Keep reply and free-form error text out of a mixed Turn's cross-Session return."""
+        if not self._callback_reply_is_private(run, callback_session_id, terminal_turn_id):
+            return None
+        outcome = status if status in {"failed", "canceled"} else "ended"
+        return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
+
+    def _callback_reply_is_private(
+        self, run: dict[str, Any], callback_session_id: str, terminal_turn_id: str,
+    ) -> bool:
+        run_session_id = str(run.get("session_id") or "").strip()
+        if callback_session_id == run_session_id:
+            return False
+        delivery_id = str(run.get("delivery_id") or "").strip()
+        store = self.request_store.sqlite_backend
+        if store is None:
+            # Without the store, a referenced Delivery cannot be classified as queued or accepted.
+            return bool(terminal_turn_id or delivery_id)
+        from storage.message_deliveries import get_delivery, get_turn, turn_has_unresolved_steer
+
+        with store.engine.connect() as conn:
+            # Terminal output records its Turn explicitly. Older or resultless
+            # Runs can instead be attributed by the Delivery that took them.
+            turn = get_turn(conn, terminal_turn_id) if terminal_turn_id else None
+            if turn is None or turn["session_id"] != run_session_id:
+                delivery = get_delivery(conn, delivery_id) if delivery_id else None
+                delivery_turn_id = delivery.get("turn_id") if delivery else None
+                turn = get_turn(conn, delivery_turn_id) if delivery_turn_id else None
+                if turn is None or turn["session_id"] != run_session_id:
+                    # Admission assigns a Delivery ID before any Turn takes it.
+                    # A queued failure still owes its original reason, not a claim that it replied.
+                    return bool(terminal_turn_id or delivery_turn_id or (delivery and delivery["state"] == "accepted"))
+            turn_id = str(turn["id"])
+            # Check unresolved steers before reading accepted inputs, so a late
+            # acceptance cannot slip between those reads and disclose the result.
+            if turn["state"] == "terminal" and not turn_has_unresolved_steer(conn, turn_id):
+                return turn_took_person_input(conn, turn_id)
+        # The durable completion time keeps the deadline across restarts. A legacy
+        # or damaged timestamp cannot establish a wait: send the safe copy now.
+        try:
+            completed = datetime.fromisoformat(str(run.get("completed_at") or ""))
+        except ValueError:
+            return True
+        if completed.tzinfo is None:
+            completed = completed.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - completed
+        if timedelta(0) <= age < _CALLBACK_INPUT_WAIT:
+            raise _CallbackTurnInputsPending(turn_id)
+        return True
 
     def _build_callback_message(self, run: dict[str, Any]) -> str:
         status = _normalize_requested_run_status(run.get("status")) or str(run.get("status") or "")
