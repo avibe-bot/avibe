@@ -53,6 +53,7 @@
     "python/lib/python3.12/site-packages/Crypto/Hash/_keccak.abi3.so": 8,
     "python/lib/python3.12/site-packages/Crypto/Hash/_poly1305.abi3.so": 8,
     "python/lib/python3.12/site-packages/Crypto/Math/_nat.abi3.so": 8,
+    "python/lib/python3.12/site-packages/Crypto/Protocol/_argon2_core.abi3.so": 8,
     "python/lib/python3.12/site-packages/Crypto/Protocol/_scrypt.abi3.so": 8,
     "python/lib/python3.12/site-packages/Crypto/PublicKey/_curve25519.abi3.so": 8,
     "python/lib/python3.12/site-packages/Crypto/PublicKey/_ec_nat.abi3.so": 8,

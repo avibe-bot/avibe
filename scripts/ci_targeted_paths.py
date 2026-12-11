@@ -31,9 +31,13 @@ BOUNDARIES = {
         'config/v2_config.py', 'storage/lock.py', 'vibe/runtime.py', 'config/atomic_io.py',
         'core/agent_core/tools/windows_files.py', 'storage/models.py', 'storage/db.py',
     }),
-    # The manifest guard parses every tracked JSON/YAML file, validates
-    # CI/release workflows with actionlint, and runs CI contract tests.
+    # The manifest guard parses tracked JSON/YAML, validates CI/release
+    # workflows, and checks the locked Apple silicon acceptance wheel layout.
     'manifest-guard': frozenset({
+        'uv.lock', 'pyproject.toml',
+        'desktop/runtime-sources.json', 'desktop/scripts/build-runtime-bundle.py',
+        'desktop/scripts/acceptance-runtime-layout.json', 'desktop/scripts/acceptance_wheel_layout.py',
+        'desktop/scripts/macos_acceptance_signing.py', 'desktop/scripts/macos_signing.py',
         'scripts/ci_manifest_guard.py',
         'scripts/ios_candidate_proof.py',
         'scripts/testflight_source_gate.py',
