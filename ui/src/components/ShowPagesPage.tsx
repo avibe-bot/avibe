@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Check,
@@ -23,6 +23,7 @@ import { useDock } from '../context/DockContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useWindowManager } from '../context/WindowManagerContext';
 import { copyTextToClipboard } from '../lib/utils';
+import { useLatestRef } from '../lib/useLatestRef';
 import { startVisibleTicker } from '../lib/useVisibleNow';
 import { isConfiguredAssistantId } from '../lib/agentBackends';
 import { internalPwaLinkTarget, openLinkInNewContext } from '../lib/pwaNavigation';
@@ -33,6 +34,7 @@ import { filterShowPages, type ShowPageFilter } from '../apps/appLibrary';
 import { SHARED_ACTION_ZONE } from '../apps/rowLayout';
 import { ShowPageAvatarTile } from '../apps/showPageAvatarTile';
 import { ShowPageSharingSettings } from './workbench/ShowPageSharingSettings';
+import { useIncrementalList } from './workbench/useIncrementalList';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Input } from './ui/input';
@@ -52,6 +54,16 @@ const STATUS: Record<Visibility, { badge: 'warning' | 'info' | 'secondary'; dot:
   offline: { badge: 'secondary', dot: 'bg-muted' },
 };
 
+const rtfCache = new Map<string, Intl.RelativeTimeFormat>();
+function getRelativeTimeFormatter(language: string): Intl.RelativeTimeFormat {
+  let formatter = rtfCache.get(language);
+  if (!formatter) {
+    formatter = new Intl.RelativeTimeFormat(language, { numeric: 'auto' });
+    rtfCache.set(language, formatter);
+  }
+  return formatter;
+}
+
 interface RowProps {
   page: ShowPage;
   now: number;
@@ -62,17 +74,17 @@ interface RowProps {
   canPinToDock: boolean;
   canConnectCloud: boolean;
   /** Receives the opening event so a ⌘/Ctrl-click can open a browser tab (§7.1m). */
-  onOpen: (launch?: LaunchModifiers) => void;
-  onToggleExpand: () => void;
-  onToggleInstall: (next: boolean) => void;
-  onRename: (title: string | null) => Promise<void>;
-  onUploadIcon: (file: File) => Promise<void>;
-  onSetOffline: (offline: boolean) => void;
-  onCopy: () => void;
+  onOpen: (sessionId: string, title?: string, launch?: LaunchModifiers) => void;
+  onToggleExpand: (sessionId: string) => void;
+  onToggleInstall: (sessionId: string, next: boolean) => void;
+  onRename: (page: ShowPage, title: string | null) => Promise<void>;
+  onUploadIcon: (page: ShowPage, file: File) => Promise<void>;
+  onSetOffline: (page: ShowPage, offline: boolean) => void;
+  onCopy: (page: ShowPage) => void;
   onReload: () => void;
 }
 
-function ShowPageRow({
+const ShowPageRow = memo(function ShowPageRow({
   page,
   now,
   expanded,
@@ -91,6 +103,9 @@ function ShowPageRow({
   onReload,
 }: RowProps) {
   const { t, i18n } = useTranslation();
+  const handleRename = useCallback((title: string | null) => onRename(page, title), [onRename, page]);
+  const handleUploadIcon = useCallback((file: File) => onUploadIcon(page, file), [onUploadIcon, page]);
+  const handleCopy = useCallback(() => onCopy(page), [onCopy, page]);
   const status = STATUS[page.visibility];
   const label = page.title || page.session_id;
   const agentLabel =
@@ -107,7 +122,7 @@ function ShowPageRow({
     const then = new Date(iso).getTime();
     if (Number.isNaN(then)) return '';
     const seconds = Math.round((then - now) / 1000);
-    const rtf = new Intl.RelativeTimeFormat(i18n.language, { numeric: 'auto' });
+    const rtf = getRelativeTimeFormatter(i18n.language);
     const abs = Math.abs(seconds);
     if (abs < 60) return rtf.format(Math.round(seconds), 'second');
     if (abs < 3600) return rtf.format(Math.round(seconds / 60), 'minute');
@@ -144,7 +159,7 @@ function ShowPageRow({
           <button
             type="button"
             // A macOS Ctrl-click is the right-click gesture: leave it to the context menu.
-            onClick={(e) => !isAppleContextClick(e) && onOpen(e)}
+            onClick={(e) => !isAppleContextClick(e) && onOpen(page.session_id, page.title ?? undefined, e)}
             // …plus the modifier gesture, which has no other tell here — appended only
             // when this page really resolves to a tab surface (§7.1m).
             title={[
@@ -197,7 +212,7 @@ function ShowPageRow({
               type="button"
               variant={installed ? 'secondary' : 'accent'}
               size="xs"
-              onClick={() => onToggleInstall(!installed)}
+              onClick={() => onToggleInstall(page.session_id, !installed)}
             >
               {installed ? <Minus /> : <Plus />}
               <span className="hidden sm:inline">{installed ? t('library.apps.remove') : t('library.ai.add')}</span>
@@ -209,7 +224,7 @@ function ShowPageRow({
             type="button"
             aria-label={t('showPages.details')}
             aria-expanded={expanded}
-            onClick={() => onToggleExpand()}
+            onClick={() => onToggleExpand(page.session_id)}
             className="grid size-8 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-wash hover:text-foreground"
           >
             {expanded ? <ChevronUp size={18} className="text-foreground" /> : <ChevronDown size={18} />}
@@ -226,8 +241,8 @@ function ShowPageRow({
                   {/* Name + app-icon editor side by side (§7.1j): the name field is
                       intentionally narrow now, leaving room for the icon preview + upload. */}
                   <div className="flex flex-wrap items-start gap-x-6 gap-y-4">
-                    <InlineTitleRename page={page} disabled={busy} onRename={onRename} />
-                    <IconEditor page={page} disabled={busy} onUploadIcon={onUploadIcon} />
+                    <InlineTitleRename page={page} disabled={busy} onRename={handleRename} />
+                    <IconEditor page={page} disabled={busy} onUploadIcon={handleUploadIcon} />
                   </div>
 
                   <div className="flex max-w-[420px] items-center justify-between gap-3">
@@ -240,7 +255,7 @@ function ShowPageRow({
                     <Switch
                       checked={!page.offline}
                       disabled={busy || (page.offline ? !page.can_publish_public : !page.can_manage)}
-                      onCheckedChange={(online) => onSetOffline(!online)}
+                      onCheckedChange={(online) => onSetOffline(page, !online)}
                       label={t('chat.showPage.availability')}
                     />
                   </div>
@@ -268,7 +283,7 @@ function ShowPageRow({
                       <Link2 size={14} className={page.visibility === 'public' ? 'text-gold-ink' : 'text-cyan-ink'} />
                       <span className="truncate font-mono text-[12px] text-foreground">{shown}</span>
                     </div>
-                    <Button type="button" variant="secondary" size="sm" onClick={onCopy} disabled={!href}>
+                    <Button type="button" variant="secondary" size="sm" onClick={handleCopy} disabled={!href}>
                       {copied ? <Check size={14} /> : <Copy size={14} />}
                       {copied ? t('showPages.copied') : t('showPages.copy')}
                     </Button>
@@ -283,7 +298,7 @@ function ShowPageRow({
                         if (tabHref || !internalTarget) {
                           openLinkInNewContext(href, 'noopener');
                         } else if (internalTarget.navigation === 'spa') {
-                          onOpen();
+                          onOpen(page.session_id, page.title ?? undefined);
                         } else {
                           window.location.assign(internalTarget.path);
                         }
@@ -337,13 +352,13 @@ function ShowPageRow({
       ) : null}
     </div>
   );
-}
+});
 
 const InlineTitleRename: React.FC<{
   page: ShowPage;
   disabled: boolean;
   onRename: (title: string | null) => Promise<void>;
-}> = ({ page, disabled, onRename }) => {
+}> = memo(function InlineTitleRename({ page, disabled, onRename }) {
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(page.title ?? '');
@@ -424,7 +439,7 @@ const InlineTitleRename: React.FC<{
       )}
     </div>
   );
-};
+});
 
 // Image types the picker accepts, aligned with the server's upload whitelist (§7.1j).
 // The server derives the on-disk name from the type/extension; the client only sends
@@ -439,7 +454,7 @@ const IconEditor: React.FC<{
   page: ShowPage;
   disabled: boolean;
   onUploadIcon: (file: File) => Promise<void>;
-}> = ({ page, disabled, onUploadIcon }) => {
+}> = memo(function IconEditor({ page, disabled, onUploadIcon }) {
   const { t } = useTranslation();
   const [uploading, setUploading] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -481,7 +496,7 @@ const IconEditor: React.FC<{
       <span className="max-w-[240px] text-[11px] text-muted">{t('showPages.icon.hint')}</span>
     </div>
   );
-};
+});
 
 // The full Show Pages inventory view (the "AI" tab): search + visibility filter +
 // rows that OPEN the page as an app window on click, each with a state-aware
@@ -507,12 +522,19 @@ export function ShowPagesView({
   const canConnectCloud = capabilities.is_instance_owner;
   const { windows, setParams, setTitle } = useWindowManager();
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [filter, setFilter] = useState<ShowPageFilter>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | undefined>(undefined);
 
+  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
+
+  // Only tick relative timestamps while a details panel is expanded and the tab is visible.
   useEffect(() => {
+    if (!expandedId) return;
     let skipInitial = true;
     const stop = startVisibleTicker(() => {
       if (skipInitial) return;
@@ -520,32 +542,106 @@ export function ShowPagesView({
     }, 60_000);
     skipInitial = false;
     return stop;
+  }, [expandedId]);
+
+  const callbacksRef = useLatestRef({ onOpenApp, rename, uploadIcon, setOffline, reload });
+
+  const handleOpen = useCallback(
+    (sessionId: string, title?: string, launch?: LaunchModifiers) => {
+      callbacksRef.current.onOpenApp?.(sessionId, title, launch);
+    },
+    [callbacksRef],
+  );
+
+  const handleRename = useCallback(
+    (page: ShowPage, title: string | null) => callbacksRef.current.rename(page, title),
+    [callbacksRef],
+  );
+
+  const handleUploadIcon = useCallback(
+    (page: ShowPage, file: File) => callbacksRef.current.uploadIcon(page, file),
+    [callbacksRef],
+  );
+
+  const handleSetOffline = useCallback(
+    (page: ShowPage, offline: boolean) => callbacksRef.current.setOffline(page, offline),
+    [callbacksRef],
+  );
+
+  const handleReload = useCallback(() => callbacksRef.current.reload(), [callbacksRef]);
+
+  const handleToggleExpand = useCallback((sessionId: string) => {
+    setNow(Date.now());
+    setExpandedId((id) => (id === sessionId ? null : sessionId));
   }, []);
 
-  const copy = async (page: ShowPage) => {
+  const handleToggleInstall = useCallback(
+    (sessionId: string, next: boolean) => {
+      if (next) pin(sessionId);
+      else unpin(sessionId);
+    },
+    [pin, unpin],
+  );
+
+  const copy = useCallback(async (page: ShowPage) => {
     const href = copyHref(page);
     if (!href) return;
     await copyTextToClipboard(href);
     setCopiedId(page.session_id);
-    window.setTimeout(() => setCopiedId((id) => (id === page.session_id ? null : id)), 1600);
-  };
+    window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(
+      () => setCopiedId((id) => (id === page.session_id ? null : id)),
+      1600,
+    );
+  }, []);
 
-  const visible = useMemo(() => filterShowPages(pages, filter, search), [pages, filter, search]);
+  const visible = useMemo(() => filterShowPages(pages, filter, deferredSearch), [pages, filter, deferredSearch]);
+  const expandedIndex = useMemo(
+    () => (expandedId ? visible.findIndex((page) => page.session_id === expandedId) : -1),
+    [expandedId, visible],
+  );
+  const { visibleCount, hasMore, loadMore, sentinelRef } = useIncrementalList(
+    visible.length,
+    `${filter}\0${deferredSearch}`,
+    {
+      rootRef: scrollContainerRef,
+      minVisibleCount: expandedIndex >= 0 ? expandedIndex + 1 : 0,
+    },
+  );
+  const renderedPages = useMemo(() => visible.slice(0, visibleCount), [visible, visibleCount]);
+
+  const pagesById = useMemo(() => {
+    const map = new Map<string, ShowPage>();
+    for (const page of pages) map.set(page.session_id, page);
+    return map;
+  }, [pages]);
 
   // The inventory is the title source for this view. Project it into matching
   // windows so optimistic edits, rollbacks, and newer session.activity events
   // all take the same ordered path instead of racing independent callbacks.
   useEffect(() => {
-    pages.forEach((page) => {
+    for (const win of windows) {
+      if (win.appId !== 'showpage') continue;
+      const sessionId = typeof win.params?.sessionId === 'string' ? win.params.sessionId : null;
+      if (!sessionId) continue;
+      const page = pagesById.get(sessionId);
+      if (!page) continue;
       const title = page.title?.trim() || t('chat.untitled');
-      windows
-        .filter((win) => win.appId === 'showpage' && win.params?.sessionId === page.session_id)
-        .forEach((win) => {
-          if (win.title !== title) setTitle(win.id, title);
-          if (win.params?.title !== title) setParams(win.id, { title });
-        });
-    });
-  }, [pages, setParams, setTitle, t, windows]);
+      if (win.title !== title) setTitle(win.id, title);
+      if (win.params?.title !== title) setParams(win.id, { title });
+    }
+  }, [pagesById, setParams, setTitle, t, windows]);
+
+  const filterOptions = useMemo(
+    () => [
+      { id: 'all' as const, label: t('showPages.filter.all') },
+      { id: 'public' as const, label: t('showPages.filter.public') },
+      { id: 'limited' as const, label: t('showPages.filter.limited') },
+      { id: 'private' as const, label: t('showPages.filter.private') },
+      { id: 'offline' as const, label: t('showPages.filter.offline') },
+    ],
+    [t],
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -561,7 +657,7 @@ export function ShowPagesView({
             type="button"
             variant="secondary"
             size="sm"
-            onClick={reload}
+            onClick={handleReload}
             title={t('common.refresh')}
             className="shrink-0 px-2.5"
           >
@@ -572,43 +668,49 @@ export function ShowPagesView({
           value={filter}
           onChange={setFilter}
           ariaLabel={t('showPages.filterAria')}
-          options={[
-            { id: 'all', label: t('showPages.filter.all') },
-            { id: 'public', label: t('showPages.filter.public') },
-            { id: 'limited', label: t('showPages.filter.limited') },
-            { id: 'private', label: t('showPages.filter.private') },
-            { id: 'offline', label: t('showPages.filter.offline') },
-          ]}
+          options={filterOptions}
         />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto">
         {visible.length === 0 ? (
           <div className="m-4 rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
             {pages.length === 0 ? t('showPages.empty') : t('showPages.emptyFiltered')}
           </div>
         ) : (
-          visible.map((page) => (
-            <ShowPageRow
-              key={page.session_id}
-              page={page}
-              now={now}
-              expanded={expandedId === page.session_id}
-              busy={busyId === page.session_id}
-              copied={copiedId === page.session_id}
-              installed={isPinned(page.session_id)}
-              canPinToDock={canPinToDock}
-              canConnectCloud={canConnectCloud}
-              onOpen={(launch) => onOpenApp?.(page.session_id, page.title ?? undefined, launch)}
-              onToggleExpand={() => setExpandedId((id) => (id === page.session_id ? null : page.session_id))}
-              onToggleInstall={(next) => (next ? pin(page.session_id) : unpin(page.session_id))}
-              onRename={(title) => rename(page, title)}
-              onUploadIcon={(file) => uploadIcon(page, file)}
-              onSetOffline={(offline) => setOffline(page, offline)}
-              onCopy={() => copy(page)}
-              onReload={reload}
-            />
-          ))
+          <>
+            {renderedPages.map((page) => {
+              const isExpanded = expandedId === page.session_id;
+              return (
+                <ShowPageRow
+                  key={page.session_id}
+                  page={page}
+                  now={isExpanded ? now : 0}
+                  expanded={isExpanded}
+                  busy={busyId === page.session_id}
+                  copied={copiedId === page.session_id}
+                  installed={isPinned(page.session_id)}
+                  canPinToDock={canPinToDock}
+                  canConnectCloud={canConnectCloud}
+                  onOpen={handleOpen}
+                  onToggleExpand={handleToggleExpand}
+                  onToggleInstall={handleToggleInstall}
+                  onRename={handleRename}
+                  onUploadIcon={handleUploadIcon}
+                  onSetOffline={handleSetOffline}
+                  onCopy={copy}
+                  onReload={handleReload}
+                />
+              );
+            })}
+            {hasMore ? (
+              <div ref={sentinelRef} className="flex justify-center py-3">
+                <Button type="button" variant="outline" size="xs" onClick={loadMore}>
+                  {t('workbench.inbox.loadMore')}
+                </Button>
+              </div>
+            ) : null}
+          </>
         )}
       </div>
     </div>
