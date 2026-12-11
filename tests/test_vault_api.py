@@ -5843,26 +5843,40 @@ def test_reap_superseded_avault_agents_defers_on_ambiguous_owner_probe_and_avoid
             row_p = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_p["id"])).mappings().one()
             assert row_p["status"] == "active"
 
-        # Case 3: direct rotation/fail-closed reset with inconclusive owner probe raises
-        # AvaultAgentError and does not unlink the socket/sidecar or expire grants.
-        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
-        with pytest.raises(avault_agent_mod.AvaultAgentError, match="could not be attested"):
-            api._fail_closed_resident_agent_after_release_failure()
-        assert socket_path.exists()
-        assert socket_path.with_name(f"{socket_path.name}.binary.json").exists()
-        with api._vault_engine().connect() as conn:
-            row_p = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_p["id"])).mappings().one()
-            assert row_p["status"] == "active"
-
-        # Case 4: symlinked run/ directory aliasing another home is rejected before locking/reaping.
+        # Case 3: symlinked run/ directory aliasing another home is rejected before locking/reaping,
+        # and direct lifecycle_lock() raises AvaultAgentError instead of yielding unlocked.
         alias_home = Path(tempfile.mkdtemp(prefix="avault-alias-", dir="/tmp"))
         (alias_home / "run").symlink_to(run_dir)
         alias_sock = alias_home / "run" / "avault.sock"
+        with pytest.raises(avault_agent_mod.AvaultAgentError, match="symlinked"):
+            with avault_agent_mod.AvaultAgentManager(socket_path=alias_sock).lifecycle_lock():
+                pass
         monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
         monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: alias_sock)
         monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: 7777)
         assert api.reap_superseded_avault_agents(reason="service_startup") == 0
         assert socket_path.exists()
+        assert socket_path.with_name(f"{socket_path.name}.binary.json").exists()
+
+        # Case 4: failed grant release with inconclusive owner probe still quarantines the trusted
+        # locked socket, removes the stale sidecar, and expires resident grants in SQLite, while
+        # never signaling any unattested PID.
+        signaled: list[int] = []
+        monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
+        monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: socket_path)
+        monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
+        monkeypatch.setattr(
+            avault_agent_mod,
+            "_terminate_verified_agent_pid",
+            lambda pid, **_kw: signaled.append(pid) or True,
+        )
+        api._fail_closed_resident_agent_after_release_failure()
+        assert signaled == []
+        assert not socket_path.exists()
+        assert not socket_path.with_name(f"{socket_path.name}.binary.json").exists()
+        with api._vault_engine().connect() as conn:
+            row_p = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_p["id"])).mappings().one()
+            assert row_p["status"] == "expired"
     finally:
         stop.set()
         srv.join(2.0)

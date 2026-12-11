@@ -309,8 +309,7 @@ class AvaultAgentManager:
                 return
             parent = self.socket_path.parent
             if _socket_path_has_untrusted_symlink(self.socket_path):
-                yield
-                return
+                raise AvaultAgentError("refusing to operate on symlinked resident avault agent path")
             if create_parent:
                 parent.mkdir(parents=True, exist_ok=True)
             elif not parent.is_dir():
@@ -395,10 +394,11 @@ class AvaultAgentManager:
         # (such as `.avibe`, `.avibe/run`, or `avault.sock` aliasing another home).
         if _socket_path_has_untrusted_symlink(self.socket_path):
             return RESET_DEFERRED
-        # Require an actually held interprocess flock before scanning or signaling processes
-        # so an initially absent run/ directory cannot race with a concurrent first spawn.
+        # Require an actually held interprocess flock before scanning, signaling, or
+        # authorizing filesystem cleanup so an initially absent run/ directory cannot race
+        # a concurrent first spawn.
         if fcntl is not None and self._file_lock_fd is None:
-            return 0
+            return RESET_DEFERRED
         keep_pids: set[int] = set()
         reaped = 0
         socket_exists = False

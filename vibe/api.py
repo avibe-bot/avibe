@@ -10979,8 +10979,17 @@ def _reset_avault_agent_after_binary_change(*, reason: str, lock_manager: Any | 
             try:
                 reset_reaped = owner_manager.reset()
                 if reset_reaped is RESET_DEFERRED:
-                    # Inconclusive owner probe or untrusted symlink: abort before removing
-                    # the socket or expiring resident grants.
+                    if test_double_manager is not None:
+                        try:
+                            test_double_manager.reset()
+                        except Exception:  # noqa: BLE001
+                            logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
+                        try:
+                            _quarantine_resident_agent_socket(socket_path)
+                        except Exception:  # noqa: BLE001
+                            logger.warning("%s: failed to quarantine resident avault agent socket after binary change", reason, exc_info=True)
+                    # No flock held, inconclusive owner probe, or untrusted symlink: abort
+                    # before removing real sidecar/socket files or expiring resident grants.
                     return 0
                 if isinstance(reset_reaped, int):
                     reaped += reset_reaped
@@ -12477,18 +12486,26 @@ _UNCONDITIONAL_RESET = object()
 
 def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any = _UNCONDITIONAL_RESET) -> None:
     from storage import vault_service
-    from vibe.avault_agent import RESET_DEFERRED, AvaultAgentError
+    from vibe.avault_agent import RESET_DEFERRED, AvaultAgentManager, fcntl as _fcntl
 
     manager = _avault_agent_manager()
     with _avault_agent_lock(manager, create_parent=False):
         if expected_identity is not _UNCONDITIONAL_RESET and hasattr(manager, "recorded_identity"):
             if manager.recorded_identity() != expected_identity:
                 return
-        if manager.reset() is RESET_DEFERRED:
-            raise AvaultAgentError(
-                "resident avault agent owner could not be attested; refusing destructive reset"
-            )
-        _quarantine_resident_agent_socket(manager.socket_path)
+        reset_result = manager.reset()
+        # Revocation fail-closed path: never signal an unattested PID (reset() already skipped
+        # signaling when returning RESET_DEFERRED), but still quarantine a trusted locked socket
+        # and expire resident grants in SQLite so a revoked grant can never keep authorizing.
+        flock_held = (
+            not isinstance(manager, AvaultAgentManager)
+            or _fcntl is None
+            or manager._file_lock_fd is not None
+        )
+        if reset_result is RESET_DEFERRED and flock_held and isinstance(manager, AvaultAgentManager):
+            manager.binary_identity_path.unlink(missing_ok=True)
+        if flock_held:
+            _quarantine_resident_agent_socket(manager.socket_path)
         engine = _vault_engine()
         with engine.begin() as conn:
             vault_service.expire_active_grants(

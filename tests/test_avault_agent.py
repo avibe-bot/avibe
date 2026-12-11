@@ -885,10 +885,20 @@ def test_reap_superseded_agents_preserves_attested_live_owner_and_reaps_orphans(
         assert terminated == [2001, 1001, 1002]
         assert not ({3001, 4001, 5001, 6001} & set(terminated))
 
-        # Missing parent directory skips sweep without enumerating processes.
+        # Missing parent directory skips sweep without enumerating processes, and reset()
+        # returns RESET_DEFERRED (no flock held) instead of authorizing filesystem cleanup.
         missing_mgr = AvaultAgentManager(socket_path=base / "missing-run" / "avault.sock")
         monkeypatch.setattr(psutil, "process_iter", lambda _attrs: (_ for _ in ()).throw(AssertionError("should not scan")))
         assert missing_mgr.reap_superseded_agents(keep_live_owner=True) == 0
+        assert missing_mgr.reset() is avault_agent_mod.RESET_DEFERRED
+
+        # Symlinked run/ directory raises AvaultAgentError on lifecycle_lock instead of yielding unlocked.
+        alias_home = Path(tempfile.mkdtemp(prefix="avault-symlink-lock-", dir="/tmp"))
+        (alias_home / "run").symlink_to(base)
+        symlink_mgr = AvaultAgentManager(socket_path=alias_home / "run" / "avault.sock")
+        with pytest.raises(avault_agent_mod.AvaultAgentError, match="symlinked"):
+            with symlink_mgr.lifecycle_lock():
+                pass
     finally:
         stop.set()
         srv.join(2.0)
