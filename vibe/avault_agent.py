@@ -475,12 +475,16 @@ class AvaultAgentManager:
         except AvaultReceiptStorageUnavailableError as exc:
             raise AvaultAgentReceiptStorageError(str(exc)) from exc
 
-    def recorded_identity(self) -> dict[str, Any] | None:
+    def recorded_identity_strict(self) -> dict[str, Any] | None:
+        """Read authoritative OS-runtime receipt; raise on inaccessible/untrusted storage."""
         with self.lifecycle_lock(create_parent=False):
-            try:
-                return self._read_receipt_or_raise()
-            except AvaultAgentReceiptStorageError:
-                return None
+            return self._read_receipt_or_raise()
+
+    def recorded_identity(self) -> dict[str, Any] | None:
+        try:
+            return self.recorded_identity_strict()
+        except AvaultAgentReceiptStorageError:
+            return None
 
     def _validate_receipt_binding(
         self,
@@ -573,6 +577,7 @@ class AvaultAgentManager:
         - ``"absent"``: no live socket and no stale receipt/sidecar
         - ``"mismatch"``: confirmed absent/mismatched receipt or binary/store mismatch
         - ``"storage_unavailable"``: receipt store could not be validated (do NOT detach or expire grants)
+        - ``"indeterminate"``: transient socket probe/stat error (do NOT detach or expire grants)
         """
         with self.lifecycle_lock(create_parent=False):
             try:
@@ -586,7 +591,7 @@ class AvaultAgentManager:
             except FileNotFoundError:
                 socket_is_sock = False
             except OSError:
-                return "mismatch"
+                return "indeterminate"
 
             if not socket_is_sock:
                 return "mismatch" if receipt is not None else "absent"
@@ -599,7 +604,7 @@ class AvaultAgentManager:
             except (FileNotFoundError, ConnectionRefusedError):
                 return "mismatch" if receipt is not None else "absent"
             except OSError:
-                return "mismatch"
+                return "indeterminate"
 
             if receipt is None:
                 return "mismatch"
@@ -661,6 +666,10 @@ class AvaultAgentManager:
                 raise AvaultAgentReceiptStorageError(
                     "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
                 )
+            if state == "indeterminate":
+                raise AvaultAgentError(
+                    "resident avault agent socket probe was inconclusive; refusing to rotate live agent"
+                )
             if state == "current":
                 live_fp = self._socket_fingerprint()
                 if live_fp is not None and self.serves_current_binary(fingerprint=live_fp, min_version=min_version):
@@ -670,6 +679,10 @@ class AvaultAgentManager:
                 if state == "storage_unavailable":
                     raise AvaultAgentReceiptStorageError(
                         "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
+                    )
+                if state == "indeterminate":
+                    raise AvaultAgentError(
+                        "resident avault agent socket probe was inconclusive; refusing to rotate live agent"
                     )
                 if self._has_existing_agent_locked() or state == "mismatch":
                     on_mismatch()
@@ -693,6 +706,17 @@ class AvaultAgentManager:
 
     def reset(self) -> Any:
         with self.lifecycle_lock(create_parent=False):
+            # Validate receipt storage and lock state BEFORE mutating or terminating any process
+            # so unavailable receipt storage fails closed without destroying a live owned agent.
+            if os.name != "nt":
+                if _socket_path_has_untrusted_symlink(self.socket_path):
+                    return RESET_DEFERRED
+                if fcntl is not None and self._file_lock_fd is None:
+                    return RESET_DEFERRED
+                try:
+                    self._read_receipt_or_raise()
+                except AvaultAgentReceiptStorageError:
+                    return RESET_DEFERRED
             self._terminate_process_locked()
             reaped = self._reap_superseded_agents_locked(keep_live_owner=False)
             if reaped is RESET_DEFERRED:

@@ -6002,8 +6002,9 @@ def test_reap_superseded_avault_agents_defers_on_ambiguous_owner_probe_and_avoid
         assert api.reap_superseded_avault_agents(reason="service_startup") == 0
         assert socket_path.exists()
 
-        # Case 3: failed grant release with unavailable receipt still quarantines the trusted
-        # locked socket and expires resident grants in SQLite, while never signaling any PID.
+        # Case 3: when receipt storage is unavailable during release failure, reset() defers
+        # without terminating any process, without unlinking the live socket, and without wiping
+        # unrelated active grants in SQLite.
         signaled: list[int] = []
         monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
         monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: socket_path)
@@ -6014,10 +6015,10 @@ def test_reap_superseded_avault_agents_defers_on_ambiguous_owner_probe_and_avoid
         )
         api._fail_closed_resident_agent_after_release_failure()
         assert signaled == []
-        assert not socket_path.exists()
+        assert socket_path.exists()
         with api._vault_engine().connect() as conn:
-            row_p = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_p["id"])).mappings().one()
-            assert row_p["status"] == "expired"
+            row_p = conn.execute(select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == grant_p["id"])).scalar_one()
+            assert row_p == "active"
     finally:
         stop.set()
         srv.join(2.0)

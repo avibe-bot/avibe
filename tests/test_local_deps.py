@@ -128,6 +128,8 @@ def _installable_avault_release(
     from core import avault_verification
 
     release_version = version or api.AVAULT_VERSION
+    if version is not None:
+        monkeypatch.setattr(api, "AVAULT_VERSION", release_version)
     if content is None:
         content = f"#!/bin/sh\necho avault {release_version}\n".encode()
     member_name = api._avault_binary_name_for_target(target)
@@ -1068,8 +1070,7 @@ def test_refresh_askill_if_stale_ignores_the_auto_update_gate(monkeypatch):
 
 
 def test_refresh_avault_if_stale_does_not_force_when_the_pin_is_satisfied(monkeypatch):
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda _b: "/usr/local/bin/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api.AVAULT_VERSION)
     monkeypatch.setattr(api, "install_avault", lambda force=False: pytest.fail("should not reinstall the pinned release"))
 
@@ -1086,8 +1087,7 @@ def test_refresh_avault_if_stale_upgrades_a_binary_below_the_pin(monkeypatch):
     stale = api.AVAULT_P2_MIN_VERSION
     assert api._version_at_least(api.AVAULT_VERSION, stale)
     state = {"version": stale}
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda _b: "/usr/local/bin/avault")
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/usr/local/bin/avault")
     monkeypatch.setattr(api, "_probe_avault_version", lambda _path: state["version"])
     calls = []
 

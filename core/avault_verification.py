@@ -262,23 +262,30 @@ def _is_bare_command_name(value: str) -> bool:
     return not any(sep in value for sep in seps)
 
 
-def _passive_search_dirs(path_env: str | None = None) -> list[Path]:
+def _passive_search_dirs(path_env: str | None = None, *, managed_first: bool = False) -> list[Path]:
     raw_path = os.environ.get("PATH", "") if path_env is None else path_env
     dirs: list[Path] = []
     seen: set[str] = set()
 
     def _add(candidate: Path) -> None:
-        key = os.path.normcase(os.path.abspath(str(candidate)))
+        try:
+            expanded = candidate.expanduser()
+            key = os.path.normcase(os.path.abspath(os.fspath(expanded)))
+        except (OSError, ValueError, RuntimeError):
+            return
         if key not in seen:
             seen.add(key)
-            dirs.append(candidate)
+            dirs.append(expanded)
 
+    home = Path.home()
+    if managed_first:
+        _add(home / ".local" / "bin")
     for entry in raw_path.split(os.pathsep):
         cleaned = entry.strip().strip('"')
         if cleaned:
-            _add(Path(cleaned).expanduser())
-    home = Path.home()
-    _add(home / ".local" / "bin")
+            _add(Path(cleaned))
+    if not managed_first:
+        _add(home / ".local" / "bin")
     if sys.platform != "win32":
         for extra in (Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
             _add(extra)
@@ -296,6 +303,10 @@ def iter_passive_avault_candidates(
     Unlike ``shutil.which``, enumerates EVERY matching file across ``PATH`` and
     standard user bin directories so an unverified look-alike earlier in ``PATH``
     cannot shadow a genuine binary later in ``PATH`` or in ``~/.local/bin``.
+    Malformed configured/PATH entries (e.g. unknown ``~user`` or NUL bytes) are
+    isolated per entry and skipped cleanly. When an explicit configured path
+    fails verification, Avibe's managed ``~/.local/bin`` directory is checked
+    before ambient ``PATH``.
     """
     resolved_target = target or avault_platform_target()[0] or ""
     binary_name = avault_binary_name_for_target(resolved_target)
@@ -305,9 +316,10 @@ def iter_passive_avault_candidates(
 
     def _push(path_obj: Path) -> None:
         try:
-            abs_str = os.path.abspath(os.fspath(path_obj.expanduser()))
+            expanded = path_obj.expanduser()
+            abs_str = os.path.abspath(os.fspath(expanded))
             real_str = os.path.realpath(abs_str)
-        except OSError:
+        except (OSError, ValueError, RuntimeError):
             return
         dedupe_key = os.path.normcase(real_str)
         if dedupe_key in seen:
@@ -315,26 +327,30 @@ def iter_passive_avault_candidates(
         seen.add(dedupe_key)
         candidates.append(abs_str)
 
-    if raw and not _is_bare_command_name(raw):
-        explicit = Path(raw).expanduser()
-        _push(explicit)
-        if resolved_target.startswith("windows-") and explicit.suffix.lower() != ".exe":
-            _push(explicit.with_suffix(".exe"))
+    explicit_configured = bool(raw) and not _is_bare_command_name(raw)
+    if explicit_configured:
+        try:
+            explicit = Path(raw)
+            _push(explicit)
+            if resolved_target.startswith("windows-") and explicit.suffix.lower() != ".exe":
+                _push(explicit.with_suffix(".exe"))
+        except (OSError, ValueError, RuntimeError):
+            pass
 
     bare_names: list[str] = []
-    if raw and _is_bare_command_name(raw):
+    if raw and _is_bare_command_name(raw) and "\x00" not in raw:
         bare_names.append(raw)
         if resolved_target.startswith("windows-") and not raw.lower().endswith(".exe"):
             bare_names.append(f"{raw}.exe")
     if binary_name not in bare_names:
         bare_names.append(binary_name)
 
-    for directory in _passive_search_dirs(path_env):
+    for directory in _passive_search_dirs(path_env, managed_first=explicit_configured):
         for name in bare_names:
-            candidate = directory / name
             try:
+                candidate = directory / name
                 candidate.lstat()
-            except OSError:
+            except (OSError, ValueError, RuntimeError):
                 continue
             _push(candidate)
     return candidates
@@ -403,7 +419,7 @@ def _verify_single_path_uncached(
     try:
         abs_source = os.path.abspath(os.fspath(Path(candidate_path).expanduser()))
         resolved_path = os.path.realpath(abs_source)
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return None
     if not _candidate_is_executable(resolved_path, resolved_target):
         return None
@@ -458,7 +474,7 @@ def verify_avault_binary_for_status(
         abs_source = os.path.abspath(os.fspath(Path(candidate_path).expanduser()))
         resolved_path = os.path.realpath(abs_source)
         st = os.lstat(resolved_path)
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return None
     if not stat.S_ISREG(st.st_mode) or not _candidate_is_executable(resolved_path, resolved_target):
         return None
@@ -504,6 +520,31 @@ def resolve_verified_avault_for_status(
     """Resolve and verify the first genuine ``avault`` candidate for read-only status."""
     for candidate in iter_passive_avault_candidates(configured_path, path_env=path_env, target=target):
         verified = verify_avault_binary_for_status(candidate, target=target)
+        if verified is not None:
+            return verified
+    return None
+
+
+def verify_avault_binary_uncached(
+    candidate_path: str,
+    *,
+    target: str | None = None,
+) -> VerifiedAvaultBinary | None:
+    """Verify ``candidate_path`` directly from disk without consulting the status cache."""
+    if not candidate_path:
+        return None
+    return _verify_single_path_uncached(candidate_path, target=target)
+
+
+def resolve_verified_avault_uncached(
+    configured_path: str | None = None,
+    *,
+    path_env: str | None = None,
+    target: str | None = None,
+) -> VerifiedAvaultBinary | None:
+    """Resolve and freshly verify the first genuine ``avault`` candidate (never uses status cache)."""
+    for candidate in iter_passive_avault_candidates(configured_path, path_env=path_env, target=target):
+        verified = _verify_single_path_uncached(candidate, target=target)
         if verified is not None:
             return verified
     return None
@@ -593,8 +634,58 @@ def _validate_private_dir_strict(path: Path) -> bool:
     if not stat.S_ISDIR(st.st_mode) or path.is_symlink():
         return False
     if os.name == "nt":
+        if bool(getattr(st, "st_file_attributes", 0) & 0x0400):
+            return False
         return is_private(path, st.st_mode)
     return st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o700
+
+
+def _validate_trusted_dir_chain(path: Path) -> bool:
+    """Verify every directory along ``path``'s canonical chain cannot be rewritten by untrusted accounts.
+
+    On POSIX, every ancestor from ``/`` to ``path`` must be owned by root or the
+    current UID and must not be group/world-writable (except a root-owned sticky
+    OS temp directory such as ``/tmp``). On Windows, rejects symlink or reparse
+    point redirections along the chain.
+    """
+    try:
+        if ".." in path.parts:
+            return False
+        if os.name == "nt":
+            cur = Path(os.path.abspath(os.fspath(path)))
+            chain = [cur, *cur.parents]
+            for ancestor in reversed(chain):
+                try:
+                    st = ancestor.lstat()
+                except OSError:
+                    return False
+                if not stat.S_ISDIR(st.st_mode) or ancestor.is_symlink():
+                    return False
+                if bool(getattr(st, "st_file_attributes", 0) & 0x0400):
+                    return False
+            return True
+
+        # Reject symlink on the target itself; walk the canonical ancestor chain for
+        # ownership and write-bit safety (accommodating macOS system links like /var -> /private/var).
+        target_st = path.lstat()
+        if not stat.S_ISDIR(target_st.st_mode) or path.is_symlink():
+            return False
+        canonical = Path(os.path.realpath(os.fspath(path)))
+        my_uid = os.getuid()
+        chain = [canonical, *canonical.parents]
+        for ancestor in reversed(chain):
+            st = ancestor.lstat()
+            if not stat.S_ISDIR(st.st_mode) or ancestor.is_symlink():
+                return False
+            if st.st_uid not in (0, my_uid):
+                return False
+            mode = stat.S_IMODE(st.st_mode)
+            if (mode & 0o022) != 0:
+                if not (st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)):
+                    return False
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def _validate_private_executable_file_strict(path: Path, *, expected_sha256: str, expected_size: int) -> bool:
@@ -640,12 +731,12 @@ def verify_staged_avault_path(
     expected_size: int,
     expected_binary_name: str,
 ) -> bool:
-    """Verify an already-staged generation directory and its sole binary file."""
+    """Verify an already-staged generation directory, its full ancestor chain, and its sole binary file."""
     bin_path = Path(exec_path)
     gen_dir = bin_path.parent
     if bin_path.name != expected_binary_name:
         return False
-    if not _validate_private_dir_strict(gen_dir):
+    if not _validate_private_dir_strict(gen_dir) or not _validate_trusted_dir_chain(gen_dir):
         return False
     try:
         entries = os.listdir(gen_dir)
@@ -667,8 +758,12 @@ def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
             ensure_private_directory(candidate, repair=True)
         except (OSError, PrivatePathError) as exc:
             raise AvaultStagingError(f"staging directory unavailable at {candidate}: {exc}") from exc
-        if _path_is_noexec(candidate) or not _validate_private_dir_strict(candidate):
-            raise AvaultStagingError(f"staging directory is not executable or private: {candidate}")
+        if (
+            _path_is_noexec(candidate)
+            or not _validate_private_dir_strict(candidate)
+            or not _validate_trusted_dir_chain(candidate)
+        ):
+            raise AvaultStagingError(f"staging directory is not executable, private, or safely anchored: {candidate}")
         return candidate
 
     candidates: list[tuple[Path, Path | None]] = []
@@ -687,7 +782,6 @@ def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
         run_user = Path(f"/run/user/{uid}")
         if _is_trusted_linux_run_user_dir(run_user, uid):
             candidates.append((run_user / "avibe-avault-verified", run_user))
-        candidates.append((Path.home() / ".cache" / "avibe" / "verified-avault", None))
         tmp_root = Path("/tmp")
         if _is_trusted_sticky_tmp(tmp_root):
             candidates.append((tmp_root / f"avibe-avault-verified-{uid}", tmp_root))
@@ -701,6 +795,13 @@ def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
         if anchor is not None and _has_symlink_component_below(anchor, candidate):
             last_error = f"untrusted symlink along staging path {candidate}"
             continue
+        # Never assume repairing the leaf fixes an unsafe existing parent chain.
+        existing_parent = candidate.parent
+        while not existing_parent.exists() and existing_parent != existing_parent.parent:
+            existing_parent = existing_parent.parent
+        if not _validate_trusted_dir_chain(existing_parent):
+            last_error = f"untrusted staging parent chain at {existing_parent}"
+            continue
         try:
             ensure_private_directory(candidate, repair=True)
         except (OSError, PrivatePathError) as exc:
@@ -712,8 +813,8 @@ def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
         if _path_is_noexec(candidate):
             last_error = f"staging filesystem is mounted noexec at {candidate}"
             continue
-        if not _validate_private_dir_strict(candidate):
-            last_error = f"staging directory permissions invalid at {candidate}"
+        if not _validate_private_dir_strict(candidate) or not _validate_trusted_dir_chain(candidate):
+            last_error = f"staging directory permissions or ancestor chain invalid at {candidate}"
             continue
         return candidate
     raise AvaultStagingError(last_error)
@@ -1043,42 +1144,67 @@ def _is_trusted_sticky_tmp(path: Path) -> bool:
     return st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
 
 
-def _receipt_root_candidates(physical_home: Path) -> list[tuple[Path, Path]]:
-    """Return ordered ``(receipt_root, trusted_parent)`` candidates outside ``physical_home``.
+def _inspect_receipt_root_candidates(physical_home: Path) -> tuple[list[tuple[Path, Path]], list[str]]:
+    """Return ``(valid_candidates, storage_errors)`` for OS-owned receipt roots outside ``physical_home``.
 
     Completely ignores ``TMPDIR`` and ``XDG_RUNTIME_DIR`` so controller, Web,
     and CLI processes with different environments always agree on the same
-    independent OS-owned receipt namespace.
+    independent OS-owned receipt namespace. Preserves errors for inaccessible,
+    symlinked, or untrusted OS roots rather than silently dropping them into a
+    false confirmed-absent outcome.
     """
     if os.name == "nt":
-        return []
-    candidates: list[tuple[Path, Path]] = []
+        return [], []
+    raw_candidates: list[tuple[Path, Path]] = []
+    errors: list[str] = []
     if sys.platform == "darwin":
         darwin_tmp = _darwin_user_temp_dir()
-        if darwin_tmp is not None:
-            candidates.append((darwin_tmp / "avibe-avault-receipts", darwin_tmp))
+        if darwin_tmp is None:
+            errors.append("macOS user temp directory unavailable")
+        else:
+            raw_candidates.append((darwin_tmp / "avibe-avault-receipts", darwin_tmp))
     elif sys.platform.startswith("linux"):
         uid = os.getuid()
         run_user = Path(f"/run/user/{uid}")
-        if _is_trusted_linux_run_user_dir(run_user, uid):
-            candidates.append((run_user / "avibe-avault-receipts", run_user))
+        try:
+            run_user.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            errors.append(f"could not inspect {run_user}: {exc}")
+        else:
+            if _is_trusted_linux_run_user_dir(run_user, uid) and _validate_trusted_dir_chain(run_user):
+                raw_candidates.append((run_user / "avibe-avault-receipts", run_user))
+            else:
+                errors.append(f"untrusted Linux runtime directory {run_user}")
         tmp_root = Path("/tmp")
-        if _is_trusted_sticky_tmp(tmp_root):
-            candidates.append((tmp_root / f"avibe-avault-receipts-{uid}", tmp_root))
+        if _is_trusted_sticky_tmp(tmp_root) and _validate_trusted_dir_chain(tmp_root):
+            raw_candidates.append((tmp_root / f"avibe-avault-receipts-{uid}", tmp_root))
+        else:
+            errors.append("untrusted /tmp receipt root")
     else:
         uid = os.getuid()
         tmp_root = Path("/tmp")
-        if _is_trusted_sticky_tmp(tmp_root):
-            candidates.append((tmp_root / f"avibe-avault-receipts-{uid}", tmp_root))
+        if _is_trusted_sticky_tmp(tmp_root) and _validate_trusted_dir_chain(tmp_root):
+            raw_candidates.append((tmp_root / f"avibe-avault-receipts-{uid}", tmp_root))
+        else:
+            errors.append("untrusted /tmp receipt root")
 
-    disjoint: list[tuple[Path, Path]] = []
-    for root, parent in candidates:
+    valid: list[tuple[Path, Path]] = []
+    for root, parent in raw_candidates:
         if _is_same_or_descendant(root, physical_home) or _is_same_or_descendant(physical_home, root):
+            errors.append(f"receipt root {root} overlaps Avibe home {physical_home}")
             continue
         if _has_symlink_component_below(parent, root):
+            errors.append(f"untrusted symlink at receipt root {root}")
             continue
-        disjoint.append((root, parent))
-    return disjoint
+        valid.append((root, parent))
+    return valid, errors
+
+
+def _receipt_root_candidates(physical_home: Path) -> list[tuple[Path, Path]]:
+    valid, _errors = _inspect_receipt_root_candidates(physical_home)
+    return valid
 
 
 def _ensure_receipt_dir(root: Path, parent: Path, *, create: bool) -> Path | None:
@@ -1195,19 +1321,22 @@ def read_agent_launch_receipt(
     Checks all independently validated OS-runtime roots (e.g. both
     ``/run/user/<uid>`` and ``/tmp`` on Linux so a live daemon started before
     ``/run/user/<uid>`` appeared keeps its receipt). Raises
-    :class:`AvaultReceiptStorageUnavailableError` if no receipt root can be
-    safely validated, distinguishing storage errors from a confirmed-absent
-    receipt (``None``).
+    :class:`AvaultReceiptStorageUnavailableError` if any designated receipt root
+    was inaccessible/untrusted and no valid receipt was found, preserving
+    uncertainty rather than falsely claiming confirmed absence.
     """
     physical_home = Path(os.path.realpath(str(home_dir)))
     canonical_socket = _canonical_socket_path_str(socket_path)
-    candidates = _receipt_root_candidates(physical_home)
+    candidates, root_errors = _inspect_receipt_root_candidates(physical_home)
     if not candidates:
-        raise AvaultReceiptStorageUnavailableError("no valid OS-runtime receipt store available")
+        detail = "; ".join(root_errors) if root_errors else "no valid OS-runtime receipt store available"
+        raise AvaultReceiptStorageUnavailableError(detail)
 
     filename = _receipt_filename(canonical_socket)
     validated_any = False
-    last_storage_error: AvaultReceiptStorageUnavailableError | None = None
+    last_storage_error: AvaultReceiptStorageUnavailableError | None = (
+        AvaultReceiptStorageUnavailableError("; ".join(root_errors)) if root_errors else None
+    )
     for root, parent in candidates:
         try:
             receipt_dir = _ensure_receipt_dir(root, parent, create=False)

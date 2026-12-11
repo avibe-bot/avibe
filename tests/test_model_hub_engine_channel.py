@@ -913,14 +913,31 @@ exit 70
     return script
 
 
-def _verifier(script: Path | None, **options) -> channel.AvaultVerifier:
-    options.setdefault("verify_binary", None)
+def _verifier(script: Path | None, *, version: str = "0.1.10", **options) -> channel.AvaultVerifier:
+    from core.avault_verification import AvaultVerificationError, VerifiedAvaultLaunch
+
+    def _fake_verify(binary: str) -> VerifiedAvaultLaunch:
+        path = Path(binary)
+        if not path.is_file():
+            raise AvaultVerificationError("missing synthetic test script")
+        return VerifiedAvaultLaunch(
+            exec_path=str(path),
+            exec_dir=str(path.parent),
+            source_path=str(path),
+            resolved_source_path=str(path),
+            version=version,
+            sha256="0" * 64,
+            size=path.stat().st_size,
+            target="linux-x64",
+        )
+
+    options.setdefault("verify_binary", _fake_verify)
     return channel.AvaultVerifier(lambda: str(script) if script else None, **options)
 
 
 @posix_only
 def test_only_exit_zero_with_a_true_boolean_verifies(tmp_path) -> None:
-    """MH-ENGINE-CHANNEL-007: verification runs avault's two keyless verbs and nothing else."""
+    """MH-ENGINE-CHANNEL-007: verification runs avault's keyless verify verb and nothing else."""
 
     script = _fake_avault(tmp_path)
 
@@ -929,8 +946,8 @@ def test_only_exit_zero_with_a_true_boolean_verifies(tmp_path) -> None:
     )
 
     state = tmp_path / "state"
-    # Exactly the two keyless verbs: no store option, no install, no key verb.
-    assert (state / "calls").read_text().splitlines() == ["version", "verify"]
+    # Keyless verify only (version is authenticated before launch): no store option, no install, no key verb.
+    assert (state / "calls").read_text().splitlines() == ["verify"]
     assert (state / "environment").read_text() == ""
     assert json.loads((state / "request").read_text()) == {"scheme": "ecdsa-secp256k1-der", **REQUEST}
 
@@ -995,14 +1012,14 @@ def test_an_avault_that_does_not_finish_in_time_is_stopped_and_fails_closed(tmp_
 def test_an_avault_without_the_verify_verb_is_never_asked_to_verify(tmp_path, version, reason) -> None:
     script = _fake_avault(tmp_path, version=version)
 
-    assert _reason(lambda: _verifier(script).verify(**REQUEST)) == reason
-    assert (tmp_path / "state" / "calls").read_text().splitlines() == ["version"]
+    assert _reason(lambda: _verifier(script, version=version).verify(**REQUEST)) == reason
+    assert not (tmp_path / "state" / "calls").exists()
 
 
 @posix_only
 @pytest.mark.parametrize("version", ["0.1.10", "0.1.11", "0.2.0", "1.0.0", "0.2.0-rc.1"])
 def test_the_first_release_with_verify_and_every_later_one_is_accepted(tmp_path, version) -> None:
-    _verifier(_fake_avault(tmp_path, version=version)).verify(**REQUEST)
+    _verifier(_fake_avault(tmp_path, version=version), version=version).verify(**REQUEST)
 
 
 def test_a_missing_avault_is_a_failed_verification(tmp_path) -> None:

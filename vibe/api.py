@@ -10939,10 +10939,10 @@ def _reset_avault_agent_after_binary_change(*, reason: str, lock_manager: Any | 
     reaped = 0
     try:
         with owner_manager.lifecycle_lock(create_parent=False):
-            # If receipt storage itself cannot be validated, fail closed without detaching
-            # a potentially healthy live listener or expiring its grants.
+            # If receipt storage cannot be validated or socket inspection is transient/indeterminate,
+            # fail closed without detaching a potentially healthy live listener or expiring its grants.
             live_state = owner_manager.inspect_live_agent()
-            if live_state == "storage_unavailable":
+            if live_state in {"storage_unavailable", "indeterminate"}:
                 return 0
             # If another process or concurrent pubkey call already rotated the resident
             # agent onto the newly installed binary, do not wipe that fresh generation.
@@ -11031,7 +11031,7 @@ def reap_superseded_avault_agents(*, reason: str = "service_startup") -> int:
     try:
         with owner_manager.lifecycle_lock(create_parent=False):
             live_state = owner_manager.inspect_live_agent()
-            if live_state == "storage_unavailable":
+            if live_state in {"storage_unavailable", "indeterminate"}:
                 return 0
             has_socket_or_sidecar = live_state == "mismatch"
             for candidate in (socket_path, owner_manager.binary_identity_path):
@@ -11322,6 +11322,9 @@ def install_avault(force: bool = False) -> dict:
     sha256, safely extracts the single ``avault`` member, and atomically
     installs it into Avibe's managed CLI location.
     """
+    from core.avault_verification import clear_avault_verification_cache
+
+    clear_avault_verification_cache()
     path = _resolve_avault_cli_path()
     if path and not force:
         existing_version = _probe_avault_version(path)
@@ -11385,22 +11388,31 @@ def install_avault(force: bool = False) -> dict:
             )
 
             expected_bin = expected_avault_binary_digest(AVAULT_VERSION, target)
-            if expected_bin is not None:
-                expected_bin_sha256, expected_bin_size = expected_bin
-                extracted_bytes = tmp_path.read_bytes()
-                actual_bin_sha256 = hashlib.sha256(extracted_bytes).hexdigest()
-                if len(extracted_bytes) != expected_bin_size or actual_bin_sha256 != expected_bin_sha256:
-                    return {
-                        "ok": False,
-                        "message": backend_t("dependencies.avault.checksumMismatch"),
-                        "reason": "avault_checksum_mismatch",
-                        "expected_sha256": expected_bin_sha256,
-                        "actual_sha256": actual_bin_sha256,
-                        "platform": target,
-                        "url": archive_url,
-                        "output": f"expected binary {expected_bin_sha256}, got {actual_bin_sha256}",
-                        "path": None,
-                    }
+            if expected_bin is None:
+                return {
+                    "ok": False,
+                    "message": backend_t("dependencies.avault.checksumMismatch"),
+                    "reason": "avault_checksum_mismatch",
+                    "platform": target,
+                    "url": archive_url,
+                    "output": f"missing verified binary digest pin for avault {AVAULT_VERSION}/{target}",
+                    "path": None,
+                }
+            expected_bin_sha256, expected_bin_size = expected_bin
+            extracted_bytes = tmp_path.read_bytes()
+            actual_bin_sha256 = hashlib.sha256(extracted_bytes).hexdigest()
+            if len(extracted_bytes) != expected_bin_size or actual_bin_sha256 != expected_bin_sha256:
+                return {
+                    "ok": False,
+                    "message": backend_t("dependencies.avault.checksumMismatch"),
+                    "reason": "avault_checksum_mismatch",
+                    "expected_sha256": expected_bin_sha256,
+                    "actual_sha256": actual_bin_sha256,
+                    "platform": target,
+                    "url": archive_url,
+                    "output": f"expected binary {expected_bin_sha256}, got {actual_bin_sha256}",
+                    "path": None,
+                }
             if not target.startswith("windows-"):
                 tmp_path.chmod(0o755)
                 _clear_macos_quarantine(tmp_path)
@@ -11452,6 +11464,9 @@ def ensure_avault_installed(force: bool = False) -> dict:
             "message": backend_t("dependencies.avault.alreadyRunning"),
         }
     try:
+        from core.avault_verification import clear_avault_verification_cache
+
+        clear_avault_verification_cache()
         existing = _resolve_avault_cli_path()
         existing_version = _probe_avault_version(existing) if existing else None
         ready_minimum = _avault_ready_min_version()
@@ -11546,6 +11561,9 @@ def refresh_avault_if_stale() -> dict:
     surfaces that release gap. So the question is asked of the status as a
     whole, not of the version alone.
     """
+    from core.avault_verification import clear_avault_verification_cache
+
+    clear_avault_verification_cache()
     status = avault_status()
     current = (
         bool(status.get("installed"))
@@ -12064,9 +12082,18 @@ def _manager_serves_current_binary(
             return bool(manager.serves_current_binary())
 
 
-def _manager_client_for_min_version(manager, *, direct: bool, timeout: float | None = None, min_version: str | None = None):
+_TIMEOUT_OMITTED = object()
+
+
+def _manager_client_for_min_version(
+    manager,
+    *,
+    direct: bool,
+    timeout: Any = _TIMEOUT_OMITTED,
+    min_version: str | None = None,
+):
     kwargs: dict[str, Any] = {}
-    if timeout is not None:
+    if timeout is not _TIMEOUT_OMITTED:
         kwargs["timeout"] = timeout
     if min_version is not None:
         kwargs["min_version"] = min_version
@@ -12440,6 +12467,8 @@ def avault_deliver_run(secrets: list[dict], command: list[str]) -> dict:
     from core.avault_verification import AvaultVerificationError, build_avault_subprocess_env
 
     has_totp = any(s.get("totp") for s in secrets)
+    if has_totp:
+        _require_avault_totp_surface("TOTP code delivery (deliver run)")
     launch = _prepare_verified_avault_launch(
         min_version=AVAULT_TOTP_MIN_VERSION if has_totp else None,
         feature="TOTP code delivery (deliver run)" if has_totp else None,
@@ -12526,9 +12555,9 @@ def _require_current_resident_agent_binary(
     with _avault_agent_lock(manager, create_parent=False):
         if hasattr(manager, "inspect_live_agent"):
             state = manager.inspect_live_agent(fingerprint=fingerprint, min_version=min_version)
-            if state == "storage_unavailable":
+            if state in {"storage_unavailable", "indeterminate"}:
                 raise AvaultPreHandoffError(
-                    "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
+                    "resident avault agent state could not be verified; refusing to rotate live agent"
                 )
             if state == "current":
                 return
@@ -12658,28 +12687,43 @@ def _quarantine_resident_agent_socket(path: Path) -> None:
 
 
 _UNCONDITIONAL_RESET = object()
+_RECEIPT_STORAGE_UNAVAILABLE = object()
 
 
 def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any = _UNCONDITIONAL_RESET) -> None:
     from storage import vault_service
-    from vibe.avault_agent import RESET_DEFERRED, AvaultAgentManager, fcntl as _fcntl
+    from vibe.avault_agent import (
+        RESET_DEFERRED,
+        AvaultAgentManager,
+        AvaultAgentReceiptStorageError,
+        fcntl as _fcntl,
+    )
 
+    if expected_identity is _RECEIPT_STORAGE_UNAVAILABLE:
+        return
     manager = _avault_agent_manager()
     with _avault_agent_lock(manager, create_parent=False):
-        if expected_identity is not _UNCONDITIONAL_RESET and hasattr(manager, "recorded_identity"):
-            if manager.recorded_identity() != expected_identity:
-                return
+        if expected_identity is not _UNCONDITIONAL_RESET:
+            if hasattr(manager, "recorded_identity_strict"):
+                try:
+                    current_identity = manager.recorded_identity_strict()
+                except AvaultAgentReceiptStorageError:
+                    return
+                if current_identity != expected_identity:
+                    return
+            elif hasattr(manager, "recorded_identity"):
+                if manager.recorded_identity() != expected_identity:
+                    return
         reset_result = manager.reset()
-        # Revocation fail-closed path: never signal an unattested PID (reset() already skipped
-        # signaling when returning RESET_DEFERRED), but still quarantine a trusted locked socket
-        # and expire resident grants in SQLite so a revoked grant can never keep authorizing.
+        # If reset() deferred because receipt storage was unavailable, symlinked, or unlocked,
+        # never unlink the live socket or wipe unrelated active grants.
+        if reset_result is RESET_DEFERRED:
+            return
         flock_held = (
             not isinstance(manager, AvaultAgentManager)
             or _fcntl is None
             or manager._file_lock_fd is not None
         )
-        if reset_result is RESET_DEFERRED and flock_held and isinstance(manager, AvaultAgentManager):
-            manager.binary_identity_path.unlink(missing_ok=True)
         if flock_held:
             _quarantine_resident_agent_socket(manager.socket_path)
         engine = _vault_engine()
@@ -12703,6 +12747,8 @@ def _release_failed_grant_scope(grant_id: str, *, reason: str) -> None:
 
 
 def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> None:
+    from vibe.avault_agent import AvaultAgentReceiptStorageError
+
     seen: set[str] = set()
     for scope in scopes:
         grant_id = str(scope.get("grant_id") or "")
@@ -12712,13 +12758,33 @@ def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> 
             continue
         seen.add(grant_id)
         manager = _avault_agent_manager()
-        observed_identity = manager.recorded_identity() if hasattr(manager, "recorded_identity") else None
+        if hasattr(manager, "recorded_identity_strict"):
+            try:
+                observed_identity: Any = manager.recorded_identity_strict()
+            except AvaultAgentReceiptStorageError:
+                observed_identity = _RECEIPT_STORAGE_UNAVAILABLE
+        elif hasattr(manager, "recorded_identity"):
+            observed_identity = manager.recorded_identity()
+        else:
+            observed_identity = None
         try:
             avault_agent_release(grant_id=grant_id)
         except AvaultError as exc:
             if _agent_release_failure_is_absent(exc):
                 logger.debug("%s: resident agent absent while releasing grant %s", reason, grant_id)
                 continue
+            if observed_identity is _RECEIPT_STORAGE_UNAVAILABLE or isinstance(
+                exc.__cause__, AvaultAgentReceiptStorageError
+            ):
+                logger.warning(
+                    "%s: receipt storage unavailable while releasing grant %s; keeping live agent intact",
+                    reason,
+                    grant_id,
+                    exc_info=True,
+                )
+                raise AvaultError(
+                    "resident avault agent receipt storage unavailable during grant release"
+                ) from exc
             try:
                 _fail_closed_resident_agent_after_release_failure(expected_identity=observed_identity)
             except OSError as reset_exc:

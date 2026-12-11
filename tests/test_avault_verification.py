@@ -194,10 +194,15 @@ def test_staging_no_replace_contamination_and_noexec_fallback(tmp_path, monkeypa
         av.prepare_verified_avault_launch(candidate_path=str(src), stage_root=stage_root_empty, target=target)
     assert os.listdir(pre_existing_empty) == []
 
-    # When primary home staging root is mounted noexec, fallback selects another executable private root.
+    # When primary home staging root is mounted noexec, fallback selects another executable private root
+    # (redirected inside tmp_path so tests never write into the real per-UID runtime namespace).
     fake_home = tmp_path / "home-noexec"
     (fake_home / "run").mkdir(parents=True)
+    fake_os_tmp = tmp_path / "fake-os-tmp"
+    fake_os_tmp.mkdir(mode=0o700)
     monkeypatch.setattr(av, "_physical_avibe_home", lambda: fake_home)
+    monkeypatch.setattr(av, "_darwin_user_temp_dir", lambda: fake_os_tmp)
+    monkeypatch.setattr(av.sys, "platform", "darwin")
     real_noexec = av._path_is_noexec
     monkeypatch.setattr(
         av,
@@ -205,8 +210,21 @@ def test_staging_no_replace_contamination_and_noexec_fallback(tmp_path, monkeypa
         lambda p: True if str(p).startswith(str(fake_home)) else real_noexec(p),
     )
     fallback_launch = av.prepare_verified_avault_launch(candidate_path=str(src), target=target)
+    assert str(fallback_launch.exec_path).startswith(str(fake_os_tmp))
     assert not str(fallback_launch.exec_path).startswith(str(fake_home))
     assert Path(fallback_launch.exec_path).read_bytes() == content
+
+    # Group/world-writable ancestor directory (e.g. home/run 0o777) must NOT be accepted for staging.
+    unsafe_home = tmp_path / "unsafe-home"
+    unsafe_run = unsafe_home / "run"
+    unsafe_run.mkdir(parents=True)
+    os.chmod(unsafe_run, 0o777)
+    monkeypatch.setattr(av, "_physical_avibe_home", lambda: unsafe_home)
+    monkeypatch.setattr(av, "_path_is_noexec", real_noexec)
+    safe_fallback = av.prepare_verified_avault_launch(candidate_path=str(src), target=target)
+    assert str(safe_fallback.exec_path).startswith(str(fake_os_tmp))
+    assert not str(safe_fallback.exec_path).startswith(str(unsafe_home))
+    os.chmod(unsafe_run, 0o700)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission test")
@@ -284,10 +302,17 @@ def test_loader_isolation_strips_override_vars_on_all_launches_and_restricts_win
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Darwin _CS_DARWIN_USER_TEMP_DIR lookup test")
-def test_darwin_receipt_store_uses_real_confstr_outside_home(tmp_path):
+def test_darwin_receipt_store_uses_real_confstr_outside_home(tmp_path, monkeypatch):
+    # Read-only verification of real Darwin _CS_DARWIN_USER_TEMP_DIR (65537).
     darwin_tmp = av._darwin_user_temp_dir()
     assert darwin_tmp is not None
     assert darwin_tmp.is_dir()
+    assert stat.S_IMODE(darwin_tmp.stat().st_mode) & 0o077 == 0
+
+    # Keep all receipt mutations inside a test-owned directory, never the real per-user runtime store.
+    test_runtime_root = tmp_path / "darwin-runtime-root"
+    test_runtime_root.mkdir(mode=0o700)
+    monkeypatch.setattr(av, "_darwin_user_temp_dir", lambda: test_runtime_root)
     home = tmp_path / "avibe-home"
     home.mkdir()
     sock = home / "run" / "avault.sock"
@@ -303,14 +328,12 @@ def test_darwin_receipt_store_uses_real_confstr_outside_home(tmp_path):
         store_args=[],
         fingerprint="fp-darwin",
     )
-    try:
-        assert str(receipt_path).startswith(str(darwin_tmp))
-        assert not str(receipt_path).startswith(str(home))
-        assert stat.S_IMODE(receipt_path.stat().st_mode) == 0o600
-        loaded = av.read_agent_launch_receipt(home_dir=home, socket_path=sock)
-        assert loaded is not None and loaded["fingerprint"] == "fp-darwin"
-    finally:
-        av.clear_agent_launch_receipt(home_dir=home, socket_path=sock)
+    assert str(receipt_path).startswith(str(test_runtime_root))
+    assert not str(receipt_path).startswith(str(home))
+    assert stat.S_IMODE(receipt_path.stat().st_mode) == 0o600
+    loaded = av.read_agent_launch_receipt(home_dir=home, socket_path=sock)
+    assert loaded is not None and loaded["fingerprint"] == "fp-darwin"
+    av.clear_agent_launch_receipt(home_dir=home, socket_path=sock)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX receipt namespace test")
@@ -326,7 +349,11 @@ def test_linux_receipt_store_ignores_env_and_preserves_tmp_fallback_when_run_use
     # Simulate Linux consumer #1 starting BEFORE /run/user/<uid> exists, with poisoned TMPDIR/XDG_RUNTIME_DIR inside AVIBE_HOME.
     monkeypatch.setenv("TMPDIR", str(home / "poison-tmp"))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(home / "poison-xdg"))
-    monkeypatch.setattr(av, "_receipt_root_candidates", lambda _home: [(fake_tmp / "avibe-avault-receipts-test", fake_tmp)])
+    monkeypatch.setattr(
+        av,
+        "_inspect_receipt_root_candidates",
+        lambda _home: ([(fake_tmp / "avibe-avault-receipts-test", fake_tmp)], []),
+    )
 
     receipt_path = av.write_agent_launch_receipt(
         home_dir=home,
@@ -349,11 +376,14 @@ def test_linux_receipt_store_ignores_env_and_preserves_tmp_fallback_when_run_use
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/var/other-xdg")
     monkeypatch.setattr(
         av,
-        "_receipt_root_candidates",
-        lambda _home: [
-            (fake_run_user / "avibe-avault-receipts", fake_run_user),
-            (fake_tmp / "avibe-avault-receipts-test", fake_tmp),
-        ],
+        "_inspect_receipt_root_candidates",
+        lambda _home: (
+            [
+                (fake_run_user / "avibe-avault-receipts", fake_run_user),
+                (fake_tmp / "avibe-avault-receipts-test", fake_tmp),
+            ],
+            [],
+        ),
     )
     loaded = av.read_agent_launch_receipt(home_dir=home, socket_path=sock)
     assert loaded is not None and loaded["start_token"] == "boot-linux:10"
@@ -363,6 +393,18 @@ def test_linux_receipt_store_ignores_env_and_preserves_tmp_fallback_when_run_use
     bad_dir.mkdir(mode=0o755)
     os.chmod(bad_dir, 0o755)
     av.clear_agent_launch_receipt(home_dir=home, socket_path=sock)
+    with pytest.raises(av.AvaultReceiptStorageUnavailableError):
+        av.read_agent_launch_receipt(home_dir=home, socket_path=sock)
+
+    # Dropped/untrusted preferred OS root (root_errors non-empty) + empty secondary root must ALSO preserve uncertainty!
+    monkeypatch.setattr(
+        av,
+        "_inspect_receipt_root_candidates",
+        lambda _home: (
+            [(fake_tmp / "avibe-avault-receipts-test", fake_tmp)],
+            ["untrusted Linux runtime directory /run/user/1000"],
+        ),
+    )
     with pytest.raises(av.AvaultReceiptStorageUnavailableError):
         av.read_agent_launch_receipt(home_dir=home, socket_path=sock)
 
@@ -408,3 +450,194 @@ def test_channel_preserves_withdrawals_when_avault_binary_is_unverified(tmp_path
     res = ch_unverified.resolve(current=older)
     assert res.action is channel.ResolutionAction.BLOCKED
     assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH and tilde test")
+def test_malformed_candidates_isolated_and_managed_fallback_precedes_ambient_path(tmp_path, monkeypatch):
+    fake_home = tmp_path / "user-home"
+    managed_dir = fake_home / ".local" / "bin"
+    ambient_dir = tmp_path / "ambient-bin"
+    managed_dir.mkdir(parents=True)
+    ambient_dir.mkdir(parents=True)
+
+    managed_bytes = b"#!/bin/sh\necho managed-0.1.16\n"
+    ambient_bytes = b"#!/bin/sh\necho ambient-0.1.15\n"
+    managed_bin = managed_dir / "avault"
+    ambient_bin = ambient_dir / "avault"
+    managed_bin.write_bytes(managed_bytes)
+    managed_bin.chmod(0o755)
+    ambient_bin.write_bytes(ambient_bytes)
+    ambient_bin.chmod(0o755)
+
+    target, _digest = _patch_single_binary_table(
+        monkeypatch,
+        content=managed_bytes,
+        version="0.1.16",
+        extra_entries={"0.1.15": (ambient_bytes, "0.1.15")},
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # Unknown ~user and embedded NUL in configured_path or PATH must never raise and must reach managed 0.1.16.
+    for bad_configured in ("~nonexistent_user_xyz_999/avault", "/tmp/bad\x00avault", "/missing/explicit/avault"):
+        resolved = av.resolve_verified_avault_for_status(
+            bad_configured,
+            path_env=f"~bad_path_user_xyz{os.pathsep}{ambient_dir}{os.pathsep}/bad\x00dir",
+            target=target,
+        )
+        assert resolved is not None
+        assert resolved.resolved_path == str(managed_bin.resolve())
+        assert resolved.version == "0.1.16"
+
+
+def test_avault_agent_deliver_run_forwards_unbounded_timeout_none(monkeypatch):
+    from storage.vault_crypto import Sealed
+
+    seen_timeouts: list[object] = []
+
+    class _RecordingClient:
+        def deliver_run(self, **_kw):
+            return {"exit_code": 0}
+
+    class _RecordingManager:
+        def client(self, *, timeout=20.0, min_version=None):
+            seen_timeouts.append(timeout)
+            return _RecordingClient()
+
+    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _f: None)
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: _RecordingManager())
+
+    res = api.avault_agent_deliver_run(
+        grant_id="vgr_unbounded",
+        secrets=[{"name": "TOKEN", "env": "TOKEN", "envelope": Sealed("ct", "n", "wm")}],
+        command=["true"],
+    )
+    assert res == {"exit_code": 0}
+    assert seen_timeouts == [None], f"expected explicit timeout=None, got {seen_timeouts}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX socket probe test")
+def test_transient_socket_timeout_is_indeterminate_and_defers_rotation(tmp_path, monkeypatch):
+    import shutil
+    import socket as socket_mod
+    import tempfile
+    from vibe.avault_agent import AvaultAgentError, AvaultAgentManager
+
+    home = tmp_path / "avibe-home"
+    (home / "run").mkdir(parents=True)
+    sock_dir = Path(tempfile.mkdtemp(prefix="avault-to-", dir="/tmp"))
+    sock_path = sock_dir / "s"
+    try:
+        with socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM) as listener:
+            listener.bind(str(sock_path))
+            listener.listen(1)
+
+            mgr = AvaultAgentManager(socket_path=sock_path, home_dir=lambda: home)
+            monkeypatch.setattr("vibe.avault_agent.read_agent_launch_receipt", lambda **_kw: {"schema": 2})
+
+            class _TimeoutSocket:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def settimeout(self, _t):
+                    pass
+
+                def connect(self, _addr):
+                    raise TimeoutError("transient connect timeout")
+
+            monkeypatch.setattr(socket_mod, "socket", lambda *_a, **_kw: _TimeoutSocket())
+            assert mgr.inspect_live_agent() == "indeterminate"
+            mismatches: list[bool] = []
+            with pytest.raises(AvaultAgentError, match="inconclusive"):
+                mgr.ensure_current_binary(on_mismatch=lambda: mismatches.append(True))
+            assert mismatches == []
+    finally:
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt storage test")
+def test_receipt_storage_unavailable_preserves_owned_child_and_unrelated_grants_on_release_failure(tmp_path, monkeypatch):
+    from vibe.avault_agent import RESET_DEFERRED, AvaultAgentManager, AvaultAgentReceiptStorageError
+
+    home = tmp_path / "avibe-home"
+    (home / "run").mkdir(parents=True)
+    sock_path = home / "run" / "avault.sock"
+
+    class _OwnedChild:
+        terminated = False
+
+        def poll(self):
+            return None
+
+    mgr = AvaultAgentManager(socket_path=sock_path, home_dir=lambda: home)
+    mgr._process = _OwnedChild()
+    monkeypatch.setattr(
+        mgr,
+        "_read_receipt_or_raise",
+        lambda: (_ for _ in ()).throw(AvaultAgentReceiptStorageError("receipt store unavailable")),
+    )
+    monkeypatch.setattr(
+        mgr,
+        "_terminate_process_locked",
+        lambda: pytest.fail("reset() must not terminate owned child when receipt storage is unavailable"),
+    )
+
+    assert mgr.reset() is RESET_DEFERRED
+    assert mgr._process is not None
+
+    # release_vault_agent_scopes must NOT treat unavailable receipt storage as None==None reset permission.
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: mgr)
+    monkeypatch.setattr(api, "_require_avault_grant_protocol_surface", lambda _f: None)
+    monkeypatch.setattr(
+        api,
+        "avault_agent_release",
+        lambda **_kw: (_ for _ in ()).throw(api.AvaultError("receipt store unavailable")),
+    )
+    reset_called: list[bool] = []
+    monkeypatch.setattr(
+        api,
+        "_fail_closed_resident_agent_after_release_failure",
+        lambda **_kw: reset_called.append(True),
+    )
+    with pytest.raises(api.AvaultError, match="receipt storage unavailable"):
+        api.release_vault_agent_scopes([{"grant_id": "vgr_1"}], reason="test_revoke")
+    assert reset_called == []
+
+
+def test_install_avault_fails_closed_when_binary_pin_missing_and_verifier_disallows_none_opt_out(tmp_path, monkeypatch):
+    # AvaultVerifier(resolve, verify_binary=None) MUST still verify before execution (no unverified opt-out).
+    v = channel.AvaultVerifier(lambda: str(tmp_path / "fake-avault"), verify_binary=None)
+    assert v.verifies_binary_before_use is True
+
+    # Missing binary digest pin in avault_verified_binaries.json must fail install_avault closed.
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        data = b"#!/bin/sh\necho fake\n"
+        info = tarfile.TarInfo("avault")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    archive_bytes = buf.getvalue()
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    monkeypatch.setattr(api, "_AVAULT_ARCHIVES", {"linux-x64": (archive_sha, len(archive_bytes))})
+    monkeypatch.setattr(
+        api,
+        "_download_pinned_release_file",
+        lambda _url, dest, _size: (Path(dest).write_bytes(archive_bytes), archive_sha)[1],
+    )
+    monkeypatch.setattr(av, "expected_avault_binary_digest", lambda _ver, _target: None)
+    install_target = tmp_path / ".local" / "bin" / "avault"
+    monkeypatch.setattr(api, "_avault_managed_bin_path", lambda _t=None: install_target)
+
+    out = api.install_avault(force=True)
+    assert out["ok"] is False
+    assert out["reason"] == "avault_checksum_mismatch"
+    assert not install_target.exists()
