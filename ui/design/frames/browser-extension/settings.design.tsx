@@ -8,7 +8,7 @@ import { frames, type FrameSpec } from '../../frame';
 import { DevicesPageView, type DevicesPageViewProps } from '@/components/devices/DevicesPageView';
 import type { Device, DeviceActivity, Reach } from '@/components/devices/types';
 import { settingsFixtures, settingsPage } from '../settings/fixtures';
-import { BrowserDeviceDetail, ComputerUseBrowserLink } from '../../kit/browser-extension';
+import { AddBrowserPanel, BrowserDeviceDetail, ComputerUseBrowserLink } from '../../kit/browser-extension';
 import { workbenchFixtures } from '../workbench/fixtures';
 
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
@@ -55,7 +55,7 @@ const designFrames = frames([
   frame('detail', '设置 › 设备 · 浏览器详情（已上线的详情页，只换数据）', 900, { reach, devices: [{ ...macbook, self: true }, iphone, extension], activity, detail: 'chrome-ext' }),
   {
     name: 'detail-additions',
-    title: '设置 › 设备 · 浏览器详情要补的（草稿）：「浏览器标签页」能力与收回；「允许 Agent 直接使用」开关（和插件里是同一个）；「移除」只断开这个实例',
+    title: '设置 › 设备 · 浏览器详情要补的（草稿）：「浏览器标签页」能力与收回；「允许 Agent 免确认使用」开关（和插件里是同一个）；「移除」只断开这个实例',
     width: 960,
     height: 470,
     status: 'proposed',
@@ -68,8 +68,21 @@ const designFrames = frames([
     ),
   },
   {
+    name: 'add-browser',
+    title: '设置 › 设备 ›「添加设备」多一项「浏览器」（次入口；主入口是会话里的卡片）：去 Chrome 应用商店安装，登录，勾选这个实例连接',
+    width: 820,
+    height: 340,
+    status: 'proposed',
+    fixtures: workbenchFixtures(),
+    render: () => (
+      <div className="p-6">
+        <AddBrowserPanel />
+      </div>
+    ),
+  },
+  {
     name: 'computer-use-link',
-    title: '设置 › 电脑操作 · 页面底部加一行（Chrome 在运行实例的这台 Mac 上时）：只是跳到浏览器详情，开关不在这里',
+    title: '设置 › 电脑操作 · 页面底部加一行（Chrome 和实例在同一台 Mac 上时）：只是跳到浏览器详情，开关不在这里',
     width: 808,
     height: 170,
     status: 'proposed',

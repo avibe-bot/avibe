@@ -7,7 +7,7 @@ import { workbenchFixtures } from '../workbench/fixtures';
 
 const WIDTH = 380;
 
-type Data = { name?: string; active?: TabRequest; pending?: TabRequest[]; direct?: boolean };
+type Data = { name?: string; active?: TabRequest; pending?: TabRequest[]; direct?: boolean; partial?: boolean };
 
 const popup = (state: PopupState, title: string, height: number, data: Data = {}): FrameSpec => ({
   name: data.name ?? state,
@@ -16,19 +16,20 @@ const popup = (state: PopupState, title: string, height: number, data: Data = {}
   height,
   status: 'proposed',
   fixtures: workbenchFixtures(),
-  render: () => <ExtensionPopup state={state} active={data.active} pending={data.pending} direct={data.direct} />,
+  render: () => <ExtensionPopup state={state} active={data.active} pending={data.pending} direct={data.direct} partial={data.partial} />,
 });
 
 const designFrames = frames([
-  popup('signed-out', '1 · 第一次点开：登录 Avibe 账号', 380),
-  popup('connect', '2 · 登录后：列出账号所在实例（完整地址和账号），一次确认全部连接', 440),
-  popup('connect-result', '2b · 部分连上：逐个实例显示结果；身份校验没通过的不降级，可重试', 470),
+  popup('signed-out', '1 · 从会话卡片装好扩展后第一次点开：登录 Avibe 账号', 380),
+  popup('connect', '2 · 登录后：列出账号所在实例（完整地址和账号），前面勾选、默认全选；「连接所选（N）」或「暂不」', 420),
+  popup('connect-result', '2b · 部分连上：逐个实例显示结果；身份校验没通过的不降级，可重试；「完成」关掉弹窗', 520),
+  popup('idle', '2c · 之后再点开：显示当前状态，Max 已连接、CoinSummer 没连上（可重试）', 540, { name: 'idle-partial', partial: true }),
   popup('not-connected', '3 · 选了「暂不」之后：再连接的入口', 360),
-  popup('idle', '4 · 已连接、没有请求：点开插件的样子；「允许 Agent 直接使用」开关（默认关）；离线实例', 520),
-  popup('direct-confirm', '4b · 打开直接使用前说清风险：以你的登录身份操作、网页诱导；付款 / 改密码 / 两步验证会停下等你；随时可关', 640),
-  popup('idle', '4c · 直接使用已打开、没有 Agent 在用', 520, { name: 'idle-direct-on', direct: true }),
-  popup('direct-active', '4d · 直接使用中：Agent 正在使用 · 来自哪个实例 / 会话，停止并收回，开关就在下面', 560),
-  popup('direct-active', '4e · 群里别人触发、你在会话里允许了这一轮：写明由谁触发', 590, { name: 'direct-active-other', active: DIRECT_OTHER }),
+  popup('idle', '4 · 已连接、没有请求：点开插件的样子；「允许 Agent 免确认使用」开关（默认关）；离线实例', 520),
+  popup('direct-confirm', '4b · 打开免确认：一屏读完的 3 条（登录身份与网页误导；付款 / 改密码 / 两步验证停下等你，发送删除先问；随时可关）', 460),
+  popup('idle', '4c · 免确认已打开、没有 Agent 在用', 520, { name: 'idle-direct-on', direct: true }),
+  popup('direct-active', '4d · 免确认使用中：Agent 正在使用 · 来自哪个实例 / 会话，停止并收回，开关就在下面', 560),
+  popup('direct-active', '4e · 群里别人让 Agent 用、你在会话里允许了这一次：写明是谁', 590, { name: 'direct-active-other', active: DIRECT_OTHER }),
   popup('new-instance', '5 · 账号加入了新实例：不静默连接，问一次', 600),
   popup('manage', '6 · 管理实例：逐个断开 / 连接；换账号；退出账号断开全部', 500),
   popup('manage-in-use', '6b · 管理实例：标出正在使用浏览器的实例，断开它会先收回', 600),
@@ -38,9 +39,9 @@ const designFrames = frames([
   popup('request-gone', '7c · 点之前请求已取消或过期：什么也没交出', 430),
   popup('two-requests', '8 · 两个请求同时到：逐个回应，一次只交给一个会话', 600),
   popup('active-waiting', '8b · 交给 CoinSummer 后：显示实际交给的实例 / 会话 / Agent；另一个请求可拒绝、不能交出', 760, { active: REQUEST_ORG, pending: [REQUEST_MAX] }),
-  popup('active', '9 · 已交出：标签组、弹出窗口、下载、不限时、收回', 520),
+  popup('active', '9 · 已交出：交给 Agent 的标签页、弹出窗口、下载、不限时、收回', 520),
   popup('your-turn', '10 · 遇到登录 / 两步验证 / 验证码：停下交给你；只给回会话入口', 620),
-  popup('ended', '11 · 结束提示：原因说一次，点「完成」回到还在等的请求', 420, { active: REQUEST_ORG, pending: [REQUEST_MAX] }),
+  popup('ended', '11 · 结束提示：原因说一次；「完成」关掉弹窗，还在等的请求下次点开再回应', 420, { active: REQUEST_ORG, pending: [REQUEST_MAX] }),
   popup('restored', '12 · 浏览器重启后：不自动接着用', 420),
   popup('blocked', '13 · 被公司管理策略屏蔽', 380),
   popup('update', '14 · 版本不匹配：扩展要更新 / 实例要更新', 500),

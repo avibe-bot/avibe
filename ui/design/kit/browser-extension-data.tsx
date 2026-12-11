@@ -56,6 +56,7 @@ export const DIRECT_USE: TabRequest = { ...REQUEST_MAX, id: 'direct', site: 'bil
 export const DIRECT_OTHER: TabRequest = {
   ...DIRECT_USE, id: 'other', session: { zh: '#ops 群 · 续费检查', en: '#ops group · Renewal check' },
   when: { zh: '刚刚', en: 'just now' }, triggeredBy: { zh: 'Lily', en: 'Lily' },
+  ask: { zh: '查 Example Cloud 账单', en: 'check the Example Cloud bill' },
 };
 
 /** A click-through prototype (the Show Page) drives the drafts through this context: buttons report
@@ -76,6 +77,11 @@ export type PrototypeDriver = {
   gone?: TabRequest;
   /** "Let Agents use this browser directly" is on. */
   direct?: boolean;
+  /** Instances ticked on the connect page. */
+  selected?: string[];
+  /** Instances this browser is connected to, and those whose connection failed (Retry). */
+  linked?: string[];
+  failed?: string[];
 };
 export const PrototypeContext = createContext<PrototypeDriver | null>(null);
 
@@ -91,6 +97,9 @@ export function usePrototype() {
     active: driver?.active ?? REQUEST_MAX,
     gone: driver?.gone,
     direct: driver?.direct ?? false,
+    selected: driver?.selected,
+    linked: driver?.linked,
+    failed: driver?.failed,
   };
 }
 
@@ -109,13 +118,13 @@ export function endReasonCopy(t: T): EndReason[] {
     { icon: <Undo2 className="size-4" />, popup: t('你收回了。', 'You took it back.'), chat: t('你在 Chrome 里收回了浏览器。', 'You took the browser back in Chrome.'), short: t('你在 Chrome 里收回了', 'You took it back in Chrome') },
     { icon: <Undo2 className="size-4" />, popup: t('你在会话里收回了。', 'You took it back from the chat.'), chat: t('你在会话里收回了浏览器。', 'You took the browser back from this chat.'), short: t('你在会话里收回了', 'You took it back in the chat') },
     { icon: <Ban className="size-4" />, popup: t('你点了 Chrome 调试提示上的「取消」。', 'You pressed Cancel on Chrome’s debugging bar.'), chat: t('你在 Chrome 的调试提示上点了「取消」，浏览器已收回。', 'You pressed Cancel on Chrome’s debugging bar; the browser was taken back.'), short: t('你点了 Chrome 的「取消」', 'You pressed Chrome’s Cancel') },
-    { icon: <AppWindow className="size-4" />, popup: t('Avibe 标签组里没有标签页了。', 'No tab is left in the Avibe group.'), chat: t('Avibe 标签组里的标签页都关掉或拖出了，浏览器已收回。', 'Every tab in the Avibe group was closed or dragged out; the browser was taken back.'), short: t('标签组空了', 'The group was emptied') },
-    { icon: <Hand className="size-4" />, popup: t('这一轮做完，自动交还了浏览器。', 'This run finished; the browser was handed back.'), chat: t('Agent 这一轮工作（含已登记的续接）做完，自动交还浏览器。', 'The Agent’s run (with the continuations it registered) finished, and the browser was handed back automatically.'), short: t('这一轮做完自动交还', 'Run finished, handed back') },
+    { icon: <AppWindow className="size-4" />, popup: t('交给 Agent 的标签页都关掉了。', 'Every tab the Agent had is closed.'), chat: t('交给 Agent 的标签页都关掉或拖走了，浏览器已收回。', 'Every tab the Agent had was closed or dragged away; the browser was taken back.'), short: t('标签页都关掉了', 'Its tabs were closed') },
+    { icon: <Hand className="size-4" />, popup: t('Agent 做完了，已交还浏览器。', 'The Agent is done and handed the browser back.'), chat: t('Agent 做完了，已交还浏览器。', 'The Agent is done and handed the browser back.'), short: t('Agent 做完了，已交还', 'The Agent is done, handed back') },
     { icon: <Link2 className="size-4" />, popup: t('这个实例和浏览器断开了。', 'This instance and the browser were disconnected.'), chat: t('这个浏览器已断开（在扩展里断开，或在设置 › 设备里移除），浏览器已收回。', 'This browser was disconnected (in the extension, or removed in Settings › Devices); it was taken back.'), short: t('浏览器已断开', 'The browser was disconnected') },
     { icon: <RefreshCw className="size-4" />, popup: t('扩展更新或重新加载了。', 'The extension updated or reloaded.'), chat: t('Avibe 扩展更新或重新加载，浏览器已收回。', 'The Avibe extension updated or reloaded; the browser was taken back.'), short: t('扩展更新或重新加载', 'The extension reloaded') },
     { icon: <WifiOff className="size-4" />, popup: t('Chrome 关闭或电脑睡眠，随即结束。', 'Chrome closed or the computer slept, so it ended.'), chat: t('Chrome · MacBook Pro 关闭或进入睡眠，浏览器已收回。重新打开不会自动接着用。', 'Chrome · MacBook Pro closed or went to sleep; the browser was taken back. Reopening does not resume it.'), short: t('Chrome 关闭或电脑睡眠', 'Chrome closed or the computer slept') },
     { icon: <RefreshCw className="size-4" />, popup: t('实例重启了。', 'The instance restarted.'), chat: t('实例重启，浏览器已收回。', 'The instance restarted; the browser was taken back.'), short: t('实例重启', 'The instance restarted') },
     { icon: <WifiOff className="size-4" />, popup: t('和实例断了联系超过 30 秒，实例那边已收回。', 'Out of touch with the instance for over 30 seconds; the instance ended it.'), chat: t('和 Chrome · MacBook Pro 断了联系超过 30 秒，原因不明，浏览器已收回。重新连上不会自动接着用。', 'Lost touch with Chrome · MacBook Pro for over 30 seconds, for no known reason; the browser was taken back. Reconnecting does not resume it.'), short: t('断了联系超过 30 秒', 'Out of touch for over 30 seconds') },
-    { only: 'direct', icon: <Power className="size-4" />, popup: t('你关掉了「允许 Agent 直接使用」。', 'You turned off “Let Agents use this browser directly”.'), chat: t('你关掉了这个浏览器的「允许 Agent 直接使用」（在扩展、设置或 iPhone 上），浏览器已收回。', 'You turned off direct use for this browser (in the extension, Settings, or on the iPhone); the browser was taken back.'), short: t('你关掉了直接使用', 'You turned off direct use') },
+    { only: 'direct', icon: <Power className="size-4" />, popup: t('你关掉了「允许 Agent 免确认使用」。', 'You turned off “Let Agents use this browser without asking”.'), chat: t('你关掉了这个浏览器的「允许 Agent 免确认使用」，浏览器已收回。', 'You turned off “use without asking” for this browser; the browser was taken back.'), short: t('你关掉了免确认', 'You turned off “without asking”') },
   ];
 }

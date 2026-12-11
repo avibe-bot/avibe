@@ -48,7 +48,7 @@ const irreversibleConversation = [
   ),
 ];
 
-const states: TabCardState[] = ['expiring', 'cancelled', 'declined', 'expired', 'no-browser', 'offline', 'busy', 'update', 'blocked'];
+const states: TabCardState[] = ['expiring', 'cancelled', 'declined', 'expired', 'offline', 'busy', 'update', 'blocked'];
 
 const designFrames = frames([
   {
@@ -61,7 +61,13 @@ const designFrames = frames([
     fixtures: chatFixtures({ messages: askConversation, session: { title: tx('整理 11 月报销', 'November expenses') } }),
     render: chatDesktop,
   },
-  card('request-card', '请求卡片 · 等你交出（也可以打开直接使用）→ 使用中（不限时，带收回）→ 已收回（摘要原因）＋同一事件写的系统结束记录', DESKTOP, 420, () => (
+  card('install-card', '首次使用从任务开始：Agent 要用浏览器但还没装扩展 → 卡片「这件事需要用你的 Chrome」＋「安装 Avibe 扩展」（去 Chrome 应用商店）→ 装好、登录、连接后自动变「已连接」，Agent 接着做', DESKTOP, 280, () => (
+    <>
+      <TabRequestCard state="no-browser" />
+      <TabRequestCard state="connected" />
+    </>
+  )),
+  card('request-card', '请求卡片 · 等你交出（也可以打开免确认）→ 使用中（不限时，带收回）→ 已收回（摘要原因）＋同一事件写的系统结束记录', DESKTOP, 420, () => (
     <>
       <TabRequestCard state="waiting" />
       <TabRequestCard state="active" />
@@ -69,7 +75,7 @@ const designFrames = frames([
       <LeaseEndRecord />
     </>
   )),
-  card('request-card-states', '请求卡片 · 其余状态：快过期、已取消、拒绝、过期、没有浏览器、浏览器不在线（实例在线）、在用、要更新、被组织限制。实例离线时不出新卡片', DESKTOP, 980, () => (
+  card('request-card-states', '请求卡片 · 其余状态：快过期、已取消、拒绝、过期、浏览器不在线（实例在线）、在用、要更新、被组织限制。实例离线时不出新卡片', DESKTOP, 880, () => (
     <>{states.map((state) => <TabRequestCard key={state} state={state} request={state === 'expiring' ? { ...REQUEST_MAX, expiringIn: 1 } : REQUEST_MAX} />)}</>
   )),
   card('request-card-phone', '请求卡片 · 手机宽度', PHONE, 470, () => (
@@ -79,20 +85,20 @@ const designFrames = frames([
       <LeaseBar />
     </>
   )),
-  card('lease-bar', '使用中：输入框上方的使用条（不限时，收回）；直接使用时的样子', DESKTOP, 170, () => (
+  card('lease-bar', '使用中：输入框上方的使用条（不限时，收回）；免确认时的样子', DESKTOP, 170, () => (
     <>
       <LeaseBar />
       <LeaseBar direct />
     </>
   )),
-  card('direct-use', '直接使用（开关开着）：不弹卡片，Agent 自己新开标签组；会话照常记步骤，使用条可收回，结束照常记一条', DESKTOP, 290, () => (
+  card('direct-use', '免确认（开关开着）：不弹卡片，Agent 自己新开标签页；会话照常记步骤，使用条可收回，结束照常记一条', DESKTOP, 290, () => (
     <>
       <BrowserStepsRecord direct count={2} />
       <LeaseBar direct />
       <LeaseEndRecord reason={4} steps={2} to="11:04" />
     </>
   )),
-  card('other-trigger', '直接使用 · 群里别人发的消息触发的这一轮：Agent 先停下，在会话里问你；只允许这一轮（含已登记的续接），做完自动交还', DESKTOP, 530, () => (
+  card('other-trigger', '免确认 · 群里别人让 Agent 用你的浏览器：先停下，在会话里问你「允许这一次吗」；做完自动交还', DESKTOP, 530, () => (
     <>
       <OtherTriggerCard state="ask" />
       <OtherTriggerCard state="allowed" />
@@ -123,7 +129,7 @@ const designFrames = frames([
     fixtures: chatFixtures({ messages: irreversibleConversation, session: { title: tx('整理 11 月报销', 'November expenses') } }),
     render: chatDesktop,
   },
-  card('end-reasons', '结束原因 · 每种原因在扩展里、会话记录里和卡片摘要里各怎么说（不限时；已知关闭或睡眠立即结束，原因不明的失联才等 30 秒；关掉直接使用只用于直接使用）', DESKTOP, 820, () => <EndReasons />),
+  card('end-reasons', '结束原因 · 每种原因在扩展里、会话记录里和卡片摘要里各怎么说（不限时；已知关闭或睡眠立即结束，原因不明的失联才等 30 秒；关掉免确认只在免确认时）', DESKTOP, 820, () => <EndReasons />),
 ]);
 
 export default designFrames;

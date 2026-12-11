@@ -1,6 +1,6 @@
 # Agents use the browser on the user's devices through an Avibe extension
 
-Status: proposal, third design round (2026-12-10, after the second review and the owner's decisions of 15:12, 15:18, 15:20 and 15:28). Nothing built. Owner: Max (since 2026-12-09); design first, build after the design review.
+Status: proposal, third design round (2026-12-10, after the second review and the owner's decisions of 15:12, 15:18, 15:20 and 15:28; revised 2026-12-11 after the owner's feedback of 10:42 and the name confirmed at 10:53). Nothing built. Owner: Max (since 2026-12-09); design first, build after the design review.
 
 Issue: https://github.com/avibe-bot/avibe/issues/4862
 
@@ -10,12 +10,13 @@ It replaces the direction text of #2613 (closed 2026-12-03). The device model it
 
 An Agent can work in the browser the user already uses, on any of their computers, with the sites that browser is signed in to. The instance and the browser are often on different machines.
 
-Set up once:
+The first time (2026-12-11), a task brings it up:
 
-1. Install the Avibe extension in Chrome.
-2. Click its icon and sign in to the Avibe account (at avibe.bot).
-3. The extension lists the instances the account belongs to, each with its full origin and the account, and asks once: connect this browser to these instances. One click connects all of them, each separately, and the popup shows each instance's result; "Not now" connects none and leaves a Connect button in the popup.
-4. The browser is now a row in Settings › Devices of each connected instance and in `vibe device list` there.
+1. In a chat, the Agent needs a browser and none is connected. The chat shows a card, "This needs your Chrome", with "Install the Avibe extension", which opens the Chrome Web Store (`chat/install-card`). The second way in is Settings › Devices › Add a device › Browser (`settings/add-browser`).
+2. Once installed, the user clicks its icon and signs in to the Avibe account (at avibe.bot).
+3. The extension lists the instances the account belongs to, each with its full origin and the account, each ticked by default. "Connect selected (N)" connects the ticked ones, each separately, and the popup shows each one's result; "Not now" connects none and leaves a Connect button in the popup.
+4. "Done" closes the popup. Opening it again shows where things stand, for example Max connected and CoinSummer not connected, with Retry.
+5. The card in the chat turns "Connected" by itself and the Agent carries on. The browser is now a row in Settings › Devices of each connected instance and in `vibe device list` there.
 
 Each time:
 
@@ -25,17 +26,17 @@ Each time:
 4. Before sending or deleting, the Agent asks in the chat. At a payment, a password change or two-step verification it stops, leaves the page open and says "Yours to finish". At a sign-in or a CAPTCHA it stops and hands the tab to the user.
 5. There is no time limit. It ends when the user takes it back (in the popup, in the chat, with Chrome's own Cancel, or by emptying the group), when the Agent finishes and hands it back (the chat's current run of work ends: its run chain, the turn and the continuations it registered), or when the browser, the computer or the instance goes away. The popup, the card and one end record in the chat say which.
 
-Or, with "Let Agents use this browser directly" turned on for that browser (off by default), the Agent opens its own Avibe tab group without a card or a click; see "Direct use" below.
+Or, with "Let Agents use this browser without asking" turned on for that browser (off by default), the Agent opens its own new tabs without a card or a click; see "Use without asking" below.
 
 ## Decided by the owner
 
 - **One Avibe extension** is the route. A separate browser profile does not meet the need: the value is in the sessions the user already has.
 - **The scope is the tab group, not the site** (2026-11-30): every tab in the Avibe group can be operated, on any site; a tab dragged in joins, a tab dragged out leaves, a page opened from inside the group joins. No per-site prompt. The consequence is accepted: inside the group the Agent can reach any site that browser is signed in to.
 - **Sign in once, every instance of the account** (2026-12-10). The extension signs in to the Avibe account in its own interface, lists the account's instances, and links each one after one confirmation. The account service only signs in and lists instances; it never holds a link or carries page content. Each instance issues and revokes its own link. An instance that appears later is never linked silently: the popup asks. On an organization instance only runs acting for this account may use it (D1). Mechanism: architecture §4.1.1.
-- **A tab the user already has open is handed over only by the user's own click in the extension's popup**, answering one specific request that names the instance, the chat and the Agent, whatever the direct-use switch says. A sentence in the chat, the Agent, page content, a scheduled Task or another device cannot hand such a tab over.
-- **Direct use** (2026-12-10 15:12, 15:18, 15:20, 15:28): a standing per-browser switch, "Let Agents use this browser directly", off by default. With it on, a run the user started (their own message, their voice device, their scheduled Task) opens its own new Avibe tab group with no card and no click; a run started by someone else's message in an IM group stops and asks the user in the chat. This **changes the round-1 principle "no use without the user present"** for that new group: the switch set in advance replaces the click. See "Direct use" below; it is question 5 for cyh and security.
-- **A hand-over is a lease** (D2): one chat at a time per browser, **with no time limit** (2026-12-10 15:12: no idle limit, no 60-minute cap, no warning, no countdown), ending on take-back, Chrome's Cancel, the group emptied, the Agent handing it back (the end of the run chain that holds it), disconnect, a lost connection, or the direct-use switch turned off. Inside the instance the lease is bound to *(Session, current run chain)*: the active turn plus the continuations it registered (an armed Watch or Task that descends from it), using the invocation identity the CLI already has. No credential is handed to the shell. This does not stop a process of the same OS user that sets `AVIBE_SESSION_ID` while the chain is active; that limit is accepted (architecture §4.3, §10). The lease token on the browser link is not a shell credential and travels only inside the encrypted channel. After a browser restart nothing resumes by itself. Mechanism: architecture §3.2, §3.3, §4.3.
-- **Risk tiers** (2026-12-10 15:12, 15:20). **Payment, a password change and two-step verification need the user present**: the Agent stops at that step, leaves the page open in the group and says "Yours to finish"; it never submits them, with or without direct use. **Sending and deleting** are asked in the chat first. On an organization instance only runs acting for this account may use the browser (D1). The chat record marks sign-in pages, payment pages and first visits. No per-site prompt in the browser.
+- **A tab the user already has open is handed over only by the user's own click in the extension's popup**, answering one specific request that names the instance, the chat and the Agent, whatever the "use without asking" switch says. A sentence in the chat, the Agent, page content, a scheduled Task or another device cannot hand such a tab over.
+- **Use without asking** (2026-12-10 15:12, 15:18, 15:20, 15:28; named 免确认 on 2026-12-11 10:53): a standing per-browser switch, "Let Agents use this browser without asking" / 「允许 Agent 免确认使用这个浏览器」, off by default. With it on, a run the user started (their own message, their voice device, their scheduled Task) opens its own new Avibe tab group with no card and no click; a run started by someone else's message in an IM group stops and asks the user in the chat. This **changes the round-1 principle "no use without the user present"** for that new group: the switch set in advance replaces the click. See "Use without asking" below; it is question 5 for cyh and security.
+- **A hand-over is a lease** (D2): one chat at a time per browser, **with no time limit** (2026-12-10 15:12: no idle limit, no 60-minute cap, no warning, no countdown), ending on take-back, Chrome's Cancel, the group emptied, the Agent handing it back (the end of the run chain that holds it), disconnect, a lost connection, or the "use without asking" switch turned off. Inside the instance the lease is bound to *(Session, current run chain)*: the active turn plus the continuations it registered (an armed Watch or Task that descends from it), using the invocation identity the CLI already has. No credential is handed to the shell. This does not stop a process of the same OS user that sets `AVIBE_SESSION_ID` while the chain is active; that limit is accepted (architecture §4.3, §10). The lease token on the browser link is not a shell credential and travels only inside the encrypted channel. After a browser restart nothing resumes by itself. Mechanism: architecture §3.2, §3.3, §4.3.
+- **Risk tiers** (2026-12-10 15:12, 15:20). **Payment, a password change and two-step verification need the user present**: the Agent stops at that step, leaves the page open in the group and says "Yours to finish"; it never submits them, whether or not the switch is on. **Sending and deleting** are asked in the chat first. On an organization instance only runs acting for this account may use the browser (D1). The chat record marks sign-in pages, payment pages and first visits. No per-site prompt in the browser.
 - **Sign-in, two-step checks, CAPTCHAs** (2026-12-10): the Agent stops and the user finishes them in the tab. OAuth and payment pop-up windows opened from a tab in the group are part of the lease; which origins a pop-up may follow and when it leaves is **待 cyh** (question 3 below).
 - **Files** (2026-12-10): downloads go to the user's own computer (the browser's Downloads), never to the instance, and are in the first version. Uploads are not part of the first version.
 - **Chrome only** in the first version. Other browsers that can install it (Edge, Brave) get a one-line explanation. No Safari, Firefox or phone browsers. Cross-device Computer Use is not part of this.
@@ -49,15 +50,16 @@ The frames are code in `ui/design/frames/browser-extension/` (status `proposed`)
 
 | Frame | What it shows |
 | --- | --- |
-| `browser-extension/popup/signed-out` | First open: what the extension does, Sign in to Avibe. |
-| `browser-extension/popup/connect` | After sign-in: the account, each instance with its name, kind (personal or organization) and full origin; one Connect for all; Not now; the connection security line. |
-| `browser-extension/popup/connect-result` | Each instance's result: one connected, one whose identity check failed, with Retry and no fallback to an unencrypted link. |
+| `browser-extension/popup/signed-out` | First open, after installing from the chat's card: what the extension does, Sign in to Avibe. The two lines are plain: sign-ins to websites stay on this computer; the Agent only works in tabs you hand over, and you can take them back any time. |
+| `browser-extension/popup/connect` | After sign-in: the account, each instance with its name, kind (personal or organization) and full origin, each with a checkbox ticked by default; "Connect selected (N)", disabled at 0; Not now; the connection security line. |
+| `browser-extension/popup/connect-result` | The result for each selected instance: one connected, one whose identity check failed, with Retry and no fallback to an unencrypted link. "Done" closes the popup. |
 | `browser-extension/popup/not-connected` | After Not now: the instances and a Connect button. |
-| `browser-extension/popup/idle` | Connected, no request: "No Agent is asking for a tab", the direct-use switch (off), connected instances with online and offline. |
-| `browser-extension/popup/direct-confirm` | Turning direct use on: the Agent acts with your sign-ins; pages may hide instructions that steer it; payment, a password change and two-step verification stop and wait for you, sending and deleting are asked; only its new group, your open tabs still need a click; turn it off here, in Settings › Devices or on the iPhone. Turn on or Cancel. |
-| `browser-extension/popup/idle-direct-on` | The same with direct use on and no Agent using it. |
-| `browser-extension/popup/direct-active` | "Agent is using it · direct use", from which instance and chat, the Agent's new group, Stop and take back, and the switch below. |
-| `browser-extension/popup/direct-active-other` | The same for a run someone else started in a group and the user allowed: "Started by Lily's message · you allowed this run in the chat". |
+| `browser-extension/popup/idle` | Connected, no request: "No Agent is asking for a tab", the "use without asking" switch (off) with one line of help, and the instances: online, offline, or not connected with Connect. |
+| `browser-extension/popup/idle-partial` | Opening the popup again after a partial connect shows the current state: Max connected, CoinSummer not connected, with Retry. It never falls back to "no instance connected". |
+| `browser-extension/popup/direct-confirm` | Turning on use without asking, readable on one screen: the intro ("When on, an Agent opens its own new tabs when it needs them, without waiting for your click each time") and three bullets: it uses your sign-ins on websites, and a web page can mislead it; payment, a password change and two-step verification stop and wait for you, and sending and deleting are asked first; turn it off any time here or in Settings › Devices. |
+| `browser-extension/popup/idle-direct-on` | The same with the switch on and no Agent using it. |
+| `browser-extension/popup/direct-active` | "An Agent is using it · without asking", from which instance and chat, the tabs the Agent opened, Stop and take back, and the switch below. |
+| `browser-extension/popup/direct-active-other` | The same when someone else asked in a group and the user allowed it: "Lily asked Vibey in the group · you allowed this once in the chat". |
 | `browser-extension/popup/new-instance` | The account joined another instance: Connect or Don't connect, never silent. |
 | `browser-extension/popup/manage` | Disconnect each instance, connect a new one, use another account, sign out and disconnect all. |
 | `browser-extension/popup/manage-in-use` | The same, marking the instance that is using the browser (chat and Agent); its Disconnect takes the tab back first; other instances are not affected. |
@@ -69,7 +71,7 @@ The frames are code in `ui/design/frames/browser-extension/` (status `proposed`)
 | `browser-extension/popup/active-waiting` | Handed to CoinSummer: the popup names the instance, chat and Agent actually holding the tab; the other request is listed, can be declined, and cannot be handed over until this one ends. |
 | `browser-extension/popup/active` | Handed over: the chat, the tabs in the group (with a pop-up window), a download, no time limit, Take back. |
 | `browser-extension/popup/your-turn` | The Agent stopped at two-step verification: finish it, then reply in the chat; the popup offers only "Back to the chat", not a second confirm (#10). |
-| `browser-extension/popup/ended` | The reason, said once; Done returns to the requests still waiting, or to idle. |
+| `browser-extension/popup/ended` | The reason, said once. "Done" closes the popup; requests still waiting are answered by opening the extension again, and the popup says how many. |
 | `browser-extension/popup/restored` | After a Chrome restart: the restored group is not handed over. |
 | `browser-extension/popup/blocked` | Chrome managed by an organization that blocks the debugger permission. |
 | `browser-extension/popup/update` | Version mismatch: the extension needs an update for one instance; another instance needs an Avibe update. |
@@ -81,16 +83,17 @@ The frames are code in `ui/design/frames/browser-extension/` (status `proposed`)
 | Frame | What it shows |
 | --- | --- |
 | `browser-extension/chat/ask` | The Agent asks for a tab, in its own words (shipped chat page). |
-| `browser-extension/chat/request-card` | The request card the instance writes: waiting (valid-until time, Cancel) → in use (no time limit, Take back) → taken back with the reason; and the one system end record written from the same end event. While waiting, the card hints "you can also turn on direct use". |
-| `browser-extension/chat/request-card-states` | Expiring (countdown in the last 2 minutes), cancelled, declined, expired, no browser connected (get the extension), browser offline while the instance is online, browser in use by another chat, extension too old, blocked by the organization. |
+| `browser-extension/chat/request-card` | The request card the instance writes: waiting (valid-until time, Cancel) → in use (no time limit, Take back) → taken back with the reason; and the one system end record written from the same end event. While waiting, the card hints "you can also turn on use without asking". |
+| `browser-extension/chat/request-card-states` | Expiring (countdown in the last 2 minutes), cancelled, declined, expired, browser offline while the instance is online, browser in use by another chat, extension too old, blocked by the organization. |
+| `browser-extension/chat/install-card` | The first-time entry: when the Agent needs a browser and none is connected, "This needs your Chrome" with "Install the Avibe extension" (Chrome Web Store); once installed, signed in and connected, the same card turns "Connected" and the Agent carries on. |
 | `browser-extension/chat/request-card-phone` | The card and the lease bar at phone width. |
-| `browser-extension/chat/lease-bar` | The bar above the composer while this chat holds the browser, with Take back; and its direct-use form. |
-| `browser-extension/chat/direct-use` | Direct use: no card; the step record marked "Direct use", the bar, and the end record (the run finished, handed back automatically). |
-| `browser-extension/chat/other-trigger` | A run started by someone else's message in a group: the card "Needs your OK" (who started it, the site, this run only, handed back when it ends) with Allow this run or Don't allow → allowed, with Take back → not allowed. |
+| `browser-extension/chat/lease-bar` | The bar above the composer while this chat holds the browser, with Take back; and its "without asking" form. |
+| `browser-extension/chat/direct-use` | Use without asking: no card; the step record marked "Without asking", the bar, and the end record "The Agent is done and handed the browser back · 11:02–11:04 · 2 steps". |
+| `browser-extension/chat/other-trigger` | Someone else asks in a group: "Lily asked Vibey in the group to use your browser to check the Example Cloud bill. Allow this once? It is handed back when done." with Allow this once or Don't allow → allowed, with Take back → handed back → not allowed. |
 | `browser-extension/chat/steps` | One record per hand-over, in time order: each step and site, marks for pop-up, sign-in page and first visit, your reply as a segment of the same record; the "your turn" record; the download record. |
 | `browser-extension/chat/steps-payment` | Payment needs you present: the Agent opens checkout and stops, the page stays open, "Yours to finish"; you pay and reply; the Agent only reads the result. |
 | `browser-extension/chat/irreversible-ask` | The Agent asks before deleting (shipped chat page). |
-| `browser-extension/chat/end-reasons` | Every way a hand-over ends: the popup's line, the chat record's line and the card's summary; "you turned off direct use" applies only to direct use. |
+| `browser-extension/chat/end-reasons` | Every way a hand-over ends: the popup's line, the chat record's line and the card's summary; "you turned off use without asking" applies only when used without asking. |
 
 ### Settings › Devices
 
@@ -98,9 +101,10 @@ The frames are code in `ui/design/frames/browser-extension/` (status `proposed`)
 | --- | --- |
 | `browser-extension/settings/list` | The browser as a row: name, "Browser · Avibe extension 1.0.0", online over the tunnel. |
 | `browser-extension/settings/list-offline` | The same row when the extension is not connected: last seen. |
+| `browser-extension/settings/add-browser` | The second way in: Settings › Devices › Add a device gains a "Browser" option next to iPhone, Android and another computer, with "Install the Avibe extension" (Chrome Web Store) and three steps: install it in Chrome, sign in, tick the instance and press "Connect selected". Phone browsers cannot install extensions. |
 | `browser-extension/settings/detail` | The shipped detail with proposed data. |
-| `browser-extension/settings/detail-additions` | Kit draft of what the shipped detail lacks: the "Browser tabs" capability with the hand-over in progress and Take back; the direct-use switch (the same one as in the popup) on and off; Remove, which disconnects this browser from this instance only (and takes back a hand-over in progress) while its links to other instances stay. |
-| `browser-extension/settings/computer-use-link` | When Chrome runs on the instance's own Mac, the bottom of the Computer Use page gets one row, "Chrome on this computer: direct use allowed →" (or "not allowed"), which jumps to the browser's detail. It has no switch of its own. |
+| `browser-extension/settings/detail-additions` | Kit draft of what the shipped detail lacks: the "Browser tabs" capability with the hand-over in progress and Take back; the "use without asking" switch (the same one as in the popup) on and off; Remove, which disconnects this browser from this instance only (and takes back a hand-over in progress) while its links to other instances stay. |
+| `browser-extension/settings/computer-use-link` | When Chrome is on the instance's own Mac, the bottom of the Computer Use page gets one row, "Chrome on this computer: allowed without asking →" (or "not allowed"), which jumps to the browser's detail. It has no switch of its own. |
 
 ### Round 1 sketches
 
@@ -120,38 +124,39 @@ The frames are code in `ui/design/frames/browser-extension/` (status `proposed`)
 - **Present for payment, password and two-step.** At a payment, a password change or two-step verification the Agent stops at that step and leaves the page open in the group; the instance writes "Yours to finish" into the chat. The user completes it and replies; the Agent may then read the result. Today this is a rule the Agent follows (the Skill); whether the extension can enforce it by recognising payment pages is **待 cyh** (question 5).
 - **Send and delete.** The Agent asks in the chat, naming what it will send or delete, and does nothing until the user answers. A confirmation covers that action and target only; a changed target asks again (**待 cyh**, 11C).
 - **Downloads.** Saved to the browser's Downloads on that computer; the chat records the file name and size and says it stayed there. The extension blocks file uploads (`DOM.setFileInputFiles`) and file choosers.
-- **Ends.** Each end is one event. From it the card turns "Taken back" with a short reason, and the chat gets one system end record; the two are never written separately (`chat/end-reasons`): taken back in Chrome, taken back in the chat, Chrome's Cancel, the group emptied (tabs closed, dragged out, or ungrouped), this run finished and was handed back automatically (its run chain, with the continuations it registered, ended), disconnected or removed, the extension updated or reloaded, Chrome closed or the computer asleep, the instance restarted, contact lost for over 30 seconds for no known reason, and (direct use only) the switch turned off. The group is tracked by the id the extension stored, never by its title or colour, so renaming it changes nothing.
+- **Ends.** Each end is one event. From it the card turns "Taken back" with a short reason, and the chat gets one system end record; the two are never written separately (`chat/end-reasons`): taken back in Chrome, taken back in the chat, Chrome's Cancel, the group emptied (tabs closed, dragged out, or ungrouped), this run finished and was handed back automatically (its run chain, with the continuations it registered, ended), disconnected or removed, the extension updated or reloaded, Chrome closed or the computer asleep, the instance restarted, contact lost for over 30 seconds for no known reason, and (only when used without asking) the switch turned off. The group is tracked by the id the extension stored, never by its title or colour, so renaming it changes nothing.
 - **Closing and sleeping.** When the extension knows Chrome is closing or the computer is going to sleep, it ends the hand-over at once. Only an unexplained loss of contact waits 30 seconds before the instance ends it. A restart of the extension's service worker alone is not an end: on waking, the extension asks the instance whether the lease is still live before it acts, and if Chrome detached the tab meanwhile, the hand-over ends as "the extension reloaded". Verifying these on the minimum Chrome version is **待 cyh** (question 4).
 - **Restart.** After Chrome restarts, the restored "Avibe" group is ordinary tabs. Presence to the instances reconnects by itself; a hand-over never does.
 - **Edges.** A managed Chrome that blocks the debugger permission shows "Blocked by your organization" in the popup and on the chat card. If policy blocks the extension itself, nothing runs to report it: the instance sees the browser offline (or never connected), and the card says so. A version mismatch names which side updates. With the browser offline and its instance online, the card says the browser is offline and promises no delivery; whether the request waits until its valid-until time or fails at once is **待 cyh** (12C). With the instance offline, its chats get no new card; the popup lists that instance as offline. Other browsers get one line.
 - **Accounts.** Signing out of the Avibe Web page signs out that page only; the extension's sign-in and links are separate. Signing out in the extension, or using another account, deletes every link of the current account in this browser (each instance revokes its own), ending any hand-over; nothing carries over to the new account, whose instances are listed for confirmation again. "Sign out all devices" on an instance removes this browser's link there (§4.1.1). Removing the browser in Settings › Devices disconnects it from that instance only.
 - **Failed key check.** An instance whose signed key cannot be verified is listed as not connected, with Retry and no way to continue unencrypted.
-- **Words.** "Hand over this tab" / 交出这个标签页 and "Take back" / 收回 everywhere; "instance" / 实例 as in Avibe Desktop; "chat" in English copy, 会话 in Chinese. No copy describes the product as unfinished.
+- **Done closes.** "Done" or "Close" on any result in the popup closes it; it never jumps to another view. The next open derives what to show from the current state.
+- **Words.** "Hand over this tab" / 交出这个标签页 and "Take back" / 收回 everywhere; "Without asking" / 免确认 for the switch and its badge; "instance" / 实例 as in Avibe Desktop; "chat" in English copy, 会话 in Chinese. User-facing copy says what happens in plain words: no "run", "continuation", "tab group" or "cookie"; the Agent "is done and hands back". No copy describes the product as unfinished.
 
-## Direct use
+## Use without asking
 
-Decided by the owner on 2026-12-10 at 15:12, with the switch's places confirmed at 15:18 and its copy at 15:20. It replaces the remote hand-over through an iPhone approval card (15:09), which is withdrawn: there is no remote request, and the only request left is "hand over a tab you have open".
+Decided by the owner on 2026-12-10 at 15:12, with the switch's places confirmed at 15:18 and its copy at 15:20; named "免确认" / "without asking" on 2026-12-11 at 10:53. It replaces the remote hand-over through an iPhone approval card (15:09), which is withdrawn: there is no remote request, and the only request left is "hand over a tab you have open".
 
-**The switch.** "Let Agents use this browser directly (in new tabs)" / 「允许 Agent 直接使用这个浏览器（新开的标签页）」 is one standing switch per browser, off by default. It lives in one place, the browser's detail in Settings › Devices (also reached from the iPhone App), and the same switch shows in the extension's popup. When Chrome runs on the instance's own Mac, the bottom of the Computer Use page has a row, "Chrome on this computer: direct use allowed →" (or "not allowed"), that only jumps to that detail. It holds for every instance this browser is connected to; on an organization instance only runs acting for this account may use it (D1).
+**The switch.** "Let Agents use this browser without asking" / 「允许 Agent 免确认使用这个浏览器」 is one standing switch per browser, off by default, with one line beside it: "When on, an Agent opens its own new tabs when it needs them, without waiting for your click each time" / 「打开后，Agent 需要时自己新开标签页去做，不用每次等你点」. It lives in one place, the browser's detail in Settings › Devices (also reached from the iPhone App), and the same switch shows in the extension's popup. When Chrome is on the instance's own Mac, the bottom of the Computer Use page has a row, "Chrome on this computer: allowed without asking →" (or "not allowed"), that only jumps to that detail. It holds for every instance this browser is connected to; on an organization instance only runs acting for this account may use it (D1).
 
-**Turning it on** explains the risk first (`popup/direct-confirm`): the Agent acts on sites with your sign-ins; pages may hide instructions that steer the Agent to do what you did not ask; payment, a password change and two-step verification stop and wait for you, and sending and deleting are asked in the chat; only the Agent's new group is used, and tabs you already have open still need your click; you can turn it off any time in the extension, in Settings › Devices or on the iPhone, and turning it off takes back any use in progress.
+**Turning it on** explains the risk first, on one screen (`popup/direct-confirm`): it uses your sign-ins on websites, and a web page can mislead it; payment, a password change and two-step verification stop and wait for you, and sending and deleting are asked first; turn it off any time here or in Settings › Devices. As rules (not copy): only the tabs the Agent opens are used, tabs the user already has open still need their click, and turning the switch off takes back any use in progress.
 
 **Switch on.**
 
-1. An Agent that needs the browser opens a new Avibe tab group in Chrome itself. No card, no click.
-2. The chat records the steps as for any hand-over, marked "Direct use", and the bar above the composer has Take back. Chrome's debugging bar shows as usual.
-3. The popup reads "Agent is using it · from <instance / chat>", with Stop and take back.
-4. It ends as any hand-over ends, or when the switch is turned off. No time limit.
+1. An Agent that needs the browser opens new tabs in Chrome itself (in an Avibe tab group, as for a hand-over). No card, no click.
+2. The chat records the steps as for any hand-over, marked "Without asking" / 免确认, and the bar above the composer has Take back. Chrome's debugging bar shows as usual.
+3. The popup reads "An Agent is using it · without asking", from <instance / chat>, with Stop and take back.
+4. It ends as any hand-over ends, or when the switch is turned off. No time limit. When the Agent is done, the chat records "The Agent is done and handed the browser back · 11:02–11:04 · 2 steps".
 
 **Who may use it** (15:28).
 
-- A run started by the user's own message uses the browser directly.
-- A run started by someone else's message in an IM group stops before opening anything and asks the user in the chat (`chat/other-trigger`). Allowing covers that run only, with the continuations it registered.
+- A run started by the user's own message uses the browser without asking.
+- A run started by someone else's message in an IM group stops before opening anything and asks the user in the chat (`chat/other-trigger`): "Lily asked Vibey in the group to use your browser to check the Example Cloud bill. Allow this once? It is handed back when done." / 「Lily 在群里让 Vibey 用你的浏览器查 Example Cloud 账单。允许这一次吗？做完会自动交还。」, with "Allow this once / Don't allow". Allowing covers that run only, with the continuations it registered.
 - A run started by the user's voice device follows the user's rules: payment, a password change and two-step verification need the user present; sending and deleting are asked in the chat.
-- An unattended scheduled Task may use it directly while the switch is on, provided Chrome is open and the computer is awake; otherwise the chat says so at once.
+- An unattended scheduled Task may use it while the switch is on, provided Chrome is open and the computer is awake; otherwise the chat says so at once.
 - Every use is handed back automatically when its run (with the continuations it registered) ends.
 
-**Switch off.** The Agent can only ask the user to hand over a tab they have open. While that request waits, the chat card adds "Not at the computer? You can also turn on direct use", which opens the switch.
+**Switch off.** The Agent can only ask the user to hand over a tab they have open. While that request waits, the chat card adds "Not at the computer? You can also turn on use without asking", which opens the switch.
 
 **Unchanged:** one chat at a time per browser; the risk tiers; "your turn" at sign-ins and CAPTCHAs; steps recorded by the instance; downloads to that computer; the lease bound to (Session, run chain) inside the instance. If the browser is offline, the chat says so at once; nothing is queued.
 
@@ -208,7 +213,7 @@ For #4510: its §2 table still lists downloads to the device after the first sli
 
 In: the Chrome extension from the store; account sign-in and per-instance links; requests, hand-over, the lease and its ends; reading a page, clicking, typing, scrolling, screenshots and navigating inside the group; downloads to the user's computer; the chat card, records and marks; the row in Settings › Devices; the command, the Skill rules (ask before sending or deleting; stop for the user at payments, password changes, two-step verification, sign-ins and CAPTCHAs).
 
-In as well (2026-12-10 15:12): direct use, a standing per-browser switch, off by default, limited to the new group the Agent opens.
+In as well (2026-12-10 15:12): use without asking, a standing per-browser switch, off by default, limited to the new tabs the Agent opens.
 
 Out: browsers other than Chrome; phone browsers; using tabs the user already has open without their click; approval cards on the iPhone; time limits on a hand-over; adding instances the account does not list by hand; uploads and moving files between the page and the instance; raw protocol access; a local Chrome DevTools Protocol route.
 
@@ -227,7 +232,7 @@ The second review's open product items, decided by the owner as the review recom
 
 ## 待 cyh (C)
 
-Not decided here. The review's four question groups, the C parts of gaps 11 and 12, and direct use:
+Not decided here. The review's four question groups, the C parts of gaps 11 and 12, and use without asking:
 
 | # | Question | Who |
 | --- | --- | --- |
@@ -237,7 +242,7 @@ Not decided here. The review's four question groups, the C parts of gaps 11 and 
 | 4 | Known close or sleep ends at once and only unexplained drops wait 30 seconds; on the minimum Chrome, recovery checks the lease first, a worker restart or a synced group never re-attaches, an instance restart records one end, nothing is sent twice. Verify PDF viewer, Developer Tools, managed blocking. Who owns store signing, rollback and the kill switch. | cyh, owner, security |
 | 11C | A send or delete confirmation covers the current action and target only; a changed target asks again; an unknown result after a drop is never retried. (The Agent no longer submits payments.) | cyh |
 | 12C | With the browser offline, whether a request waits until its valid-until time or fails at once. | cyh |
-| 5 | Direct use (owner, 2026-12-10 15:12) replaces each click with a standing switch, so the defence is the switch set in advance plus the Agent following its rules. (a) The risk that a page steers the Agent, inside its group, into the user's other signed-in sites: what limits it beyond the Skill rules. (b) Whether "payment needs you present" (and password change, two-step verification) can be enforced in the extension by recognising payment pages, so the extension refuses the submit, rather than resting on the Skill rules alone. (c) How the instance establishes who started a run (the user, someone else in an IM group, a voice device, a scheduled Task) so a group member's message cannot pass as the user's. | cyh, security |
+| 5 | Use without asking (owner, 2026-12-10 15:12) replaces each click with a standing switch, so the defence is the switch set in advance plus the Agent following its rules. (a) The risk that a page steers the Agent, inside its group, into the user's other signed-in sites: what limits it beyond the Skill rules. (b) Whether "payment needs you present" (and password change, two-step verification) can be enforced in the extension by recognising payment pages, so the extension refuses the submit, rather than resting on the Skill rules alone. (c) How the instance establishes who started a run (the user, someone else in an IM group, a voice device, a scheduled Task) so a group member's message cannot pass as the user's. | cyh, security |
 
 ## Feature completeness checklist
 
@@ -245,17 +250,17 @@ From the round-1 review, rescored by the second independent review (22 C, 22 P, 
 
 | # | Stage | Scenario | Review r2 | Now | Where / who |
 |---|---|---|---|---|---|
-| 1 | Setup | Install from store, permissions dialog | C | C | sketch 00 |
+| 1 | Setup | Install from store, permissions dialog | C | C | chat/install-card (from the task), settings/add-browser, sketch 00 |
 | 2 | Setup | Connect consent | C | C | popup/signed-out, popup/connect; sign-in mechanism: 待 cyh (1) |
-| 3 | Setup | "Not now", connecting later | C | C | popup/not-connected, popup/manage |
+| 3 | Setup | "Not now", connecting later | C | C | popup/not-connected, popup/idle-partial, popup/manage |
 | 4 | Setup | Foreign page / Show page / other instance | C | C | no page in the middle (§4.1.1) |
 | 5 | Setup | Local, LAN or custom-domain origin | P | C | decided 15:18: unlisted not hand-added, custom HTTPS domains supported |
 | 6 | Setup | Managed Chrome blocks it | P | C | popup/blocked, card `blocked`; extension itself blocked → browser offline (rule) |
 | 7 | Setup | Several profiles; Edge/Brave | C | C | each profile is its own row; popup/unsupported |
-| 8 | Setup | One browser, several instances | P | C | popup/connect, connect-result, new-instance, manage |
+| 8 | Setup | One browser, several instances | P | C | popup/connect (checkboxes), connect-result, idle-partial, new-instance, manage |
 | 9 | Setup | Shared instance: whose browser | C | C | the signed account's; D1 line in popup/connect |
 | 10 | Ask | Agent asks; waiting | C | C | chat/ask, chat/request-card |
-| 11 | Ask | No browser; offline; several browsers | P | C | card `no-browser`, `offline`; several browsers: the Agent asks (rule, §5) |
+| 11 | Ask | No browser; offline; several browsers | P | C | chat/install-card, card `offline`; several browsers: the Agent asks (rule, §5) |
 | 12 | Ask | Expires, cancelled, declined | P | C | card `expiring`, `cancelled`, `expired`, `declined`; popup/request-gone |
 | 13 | Ask | Two chats waiting; nothing waiting | P | C | popup/two-requests, popup/active-waiting, popup/ended, card `busy`; click-through prototype |
 | 14 | Ask | Popup names the chat and Agent | P | C | popup/request; disclosure rule; fallback 待 cyh (2) |
@@ -269,7 +274,7 @@ From the round-1 review, rescored by the second independent review (22 C, 22 P, 
 | 22 | Operate | Autofilled passwords in snapshots | M | M | 待 cyh (3), security |
 | 23 | Operate | Downloads; uploads | C | C | download records; uploads out |
 | 24 | Operate | JS dialogs, HTTP auth, permission prompts | P | P | HTTP auth and permission prompts are "your turn"; JS dialogs 待 cyh (3) |
-| 25 | Operate | Prompt injection | P | P | Agent words labelled in the popup; stated when turning on direct use; 待 cyh (3, 5), security |
+| 25 | Operate | Prompt injection | P | P | Agent words labelled in the popup; stated when turning on use without asking; 待 cyh (3, 5), security |
 | 26 | Operate | Another Agent or Task uses the group | P | C | lease bound to (Session, run chain) inside the instance (§4.3) |
 | 27 | Operate | Steps recorded with device and site | C | C | chat/steps |
 | 28 | Operate | Sensitive pages marked | C | C | chat/steps, chat/steps-payment |
@@ -292,4 +297,4 @@ From the round-1 review, rescored by the second independent review (22 C, 22 P, 
 | 45 | Release | Version skew | C | C | popup/update, card `update` |
 | 46 | Release | Telemetry | M | C | decided 15:18 (local, aggregated by reason, nothing uploaded) |
 
-Review r2: 22 C, 22 P, 2 M. Now (self-score): 37 C, 8 P, 1 M. Every remaining P or M waits on a 待 cyh question. Direct use is covered by its own section and frames, outside the review's 46 rows.
+Review r2: 22 C, 22 P, 2 M. Now (self-score): 37 C, 8 P, 1 M. Every remaining P or M waits on a 待 cyh question. Use without asking is covered by its own section and frames, outside the review's 46 rows.
