@@ -3842,7 +3842,9 @@
           "pluginUnsupported": "这台电脑上的语音硬件插件做不了这件事。",
           "stateUnavailable": "配对记录需要重置。",
           "switchedOff": "语音硬件已关闭。先在实验性里打开。",
-          "pluginNotInstalled": "先在这一页装好语音硬件插件。"
+          "pluginNotInstalled": "先在这一页装好语音硬件插件。",
+          "busy": "另一项语音硬件操作正在进行，请稍后再试。",
+          "listenerStillRunning": "连接点没能停下，所以什么都没改。请重试；如果一直这样，重启 Avibe。"
         },
         "switch": {
           "on": "已开启",

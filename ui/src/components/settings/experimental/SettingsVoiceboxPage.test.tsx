@@ -3,6 +3,7 @@
 // Settings › Experimental › Voice hardware (ui/design settings/cores3/*): Owner-only, opening the
 // page only reads status, every transition is an explicit press, no polling, no device identity
 // from the browser, wrong codes fail in place, Unpair is conditional on the binding shown.
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
@@ -35,7 +36,7 @@ const installed = (overrides: Record<string, unknown> = {}) => ({
 const binding = { binding_id: 'b'.repeat(32), device_id: '02:00:00:00:00:01', bot: 'main', confirmed: false };
 const answer = (body: unknown, code = 200) => new Response(JSON.stringify(body), { status: code });
 
-async function renderPage(role: InstanceAuthorizationValue['instanceRole'], lng = 'en', path = '/settings/experimental/voicebox') {
+async function renderPage(role: InstanceAuthorizationValue['instanceRole'], lng = 'en', path = '/settings/experimental/voicebox', strict = false) {
   const i18n = createInstance();
   await i18n.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } }, interpolation: { escapeValue: false } });
   const auth: InstanceAuthorizationValue = {
@@ -44,7 +45,7 @@ async function renderPage(role: InstanceAuthorizationValue['instanceRole'], lng 
     instanceRole: role,
     capabilities: role ? capabilitiesFor(role) : DENIED_INSTANCE_CAPABILITIES,
   };
-  return render(
+  const page = (
     <I18nextProvider i18n={i18n}>
       <InstanceAuthorizationContext.Provider value={auth}>
         <MemoryRouter initialEntries={[path]}>
@@ -55,8 +56,9 @@ async function renderPage(role: InstanceAuthorizationValue['instanceRole'], lng 
           </Routes>
         </MemoryRouter>
       </InstanceAuthorizationContext.Provider>
-    </I18nextProvider>,
+    </I18nextProvider>
   );
+  return render(strict ? <StrictMode>{page}</StrictMode> : page);
 }
 
 function routeApi(handlers: Record<string, (init?: RequestInit) => Response>) {
@@ -213,6 +215,21 @@ describe('voice hardware settings', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Install' }));
     expect(await screen.findByRole('progressbar')).toBeTruthy();
     expect(screen.queryByText('Download the voice codec')).toBeNull();  // Shipped with Desktop: no download step.
+    expect(await screen.findByText('Pair a device', {}, { timeout: 3000 })).toBeTruthy();
+  });
+
+  it('installs under StrictMode, which replays effect cleanup and setup', async () => {
+    let state = notInstalled();
+    routeApi({
+      [`GET ${BASE}`]: () => answer(state),
+      [`POST ${BASE}/plugin`]: () => answer({ ok: true, job: { job_id: 'j1', status: 'running', step: 'verify', error: null } }),
+      [`GET ${BASE}/plugin/j1`]: () => {
+        state = { ...installed(), ...common({ plugin: { state: 'installed', source: 'shipped', version: '1.5.2', download_size: null } }), installed: true };
+        return answer({ ok: true, job: { job_id: 'j1', status: 'succeeded', step: 'enable', error: null } });
+      },
+    });
+    await renderPage('owner', 'en', '/settings/experimental/voicebox', true);
+    fireEvent.click(await screen.findByRole('button', { name: 'Install' }));
     expect(await screen.findByText('Pair a device', {}, { timeout: 3000 })).toBeTruthy();
   });
 

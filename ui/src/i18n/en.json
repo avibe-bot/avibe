@@ -3842,7 +3842,9 @@
           "pluginUnsupported": "The voice hardware plugin on this computer can’t do this.",
           "stateUnavailable": "The pairing record needs a reset.",
           "switchedOff": "Voice hardware is off. Turn it on in Experimental first.",
-          "pluginNotInstalled": "Install the voice hardware plugin on this page first."
+          "pluginNotInstalled": "Install the voice hardware plugin on this page first.",
+          "busy": "Another voice hardware change is running. Try again in a moment.",
+          "listenerStillRunning": "The connection point did not stop, so nothing was changed. Try again; if it keeps happening, restart Avibe."
         },
         "switch": {
           "on": "On",

@@ -16,8 +16,10 @@ handed to the device process (``verified_library``).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -260,7 +262,34 @@ def status() -> dict[str, Any]:
     return {"state": "missing", "source": "download", "version": None, "download_size": _download_size()}
 
 
+@contextlib.contextmanager
+def _codec_change():
+    """The codec's one mutation lock (in-process and across processes), shared with the download
+    installer: an install and an uninstall never interleave. Yields None while held, else why not:
+    ``busy`` (another change holds it; retry) or ``failed`` (the guard itself is unusable)."""
+    current = manager()
+    try:
+        lock = current._acquire_mutation_lock()
+    except Exception:  # noqa: BLE001 - an unusable guard file is a failure, never a pass
+        yield "failed"
+        return
+    if lock is None:
+        yield "busy"
+        return
+    try:
+        yield None
+    finally:
+        current._release_mutation_lock(lock)
+
+
 def _install_shipped(library: Path, progress: Callable[[str], None]) -> dict[str, Any]:
+    with _codec_change() as refused:
+        if refused:
+            return {"ok": False, "error": refused}
+        return _enable_shipped(library, progress)
+
+
+def _enable_shipped(library: Path, progress: Callable[[str], None]) -> dict[str, Any]:
     progress("verify")
     if not bundled_signature_valid(library):
         return {"ok": False, "error": "signature_rejected"}
@@ -298,17 +327,33 @@ def install(progress: Callable[[str], None] = lambda step: None) -> dict[str, An
 
 
 def uninstall() -> dict[str, Any]:
-    """Turn the codec off. A shipped copy stays in the Runtime; a download is removed."""
-    if bundled_library() is not None:
+    """Turn the codec off. A shipped copy stays in the Runtime; everything a download put on this
+    computer is removed. Never while an install holds the codec: that is ``busy``, not success."""
+    shipped = bundled_library()
+    with _codec_change() as refused:
+        if refused:
+            return {"ok": False, "error": refused}
         try:
-            _enabled_marker().unlink(missing_ok=True)
+            if shipped is not None:
+                _enabled_marker().unlink(missing_ok=True)
+            else:
+                _remove_downloads(manager().runtime_dir)
         except OSError:
             return {"ok": False, "error": "no_write_access"}
-        return {"ok": True, **status()}
-    current = manager()
-    try:
-        (current.runtime_dir / "current.json").unlink(missing_ok=True)
-    except OSError:
-        return {"ok": False, "error": "no_write_access"}
-    current.clean(keep_previous=0)
     return {"ok": True, **status()}
+
+
+def _remove_downloads(runtime_dir: Path) -> None:
+    """Explicit uninstall: the pointer first (nothing resolves any more), then every installed
+    version, staging and cached archive. The guard file stays (it is held right now); the pairing
+    lives elsewhere (the voice hardware state directory) and is never touched."""
+    (runtime_dir / "current.json").unlink(missing_ok=True)
+    if not runtime_dir.is_dir():
+        return
+    for entry in runtime_dir.iterdir():
+        if entry.name == ".install.lock":
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()

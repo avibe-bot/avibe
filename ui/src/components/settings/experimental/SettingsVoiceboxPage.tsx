@@ -94,6 +94,8 @@ const ERROR_KEYS = {
   state_unavailable: 'settings.experimental.voicebox.errors.stateUnavailable',
   voice_hardware_off: 'settings.experimental.voicebox.errors.switchedOff',
   plugin_not_installed: 'settings.experimental.voicebox.errors.pluginNotInstalled',
+  busy: 'settings.experimental.voicebox.errors.busy',
+  listener_still_running: 'settings.experimental.voicebox.errors.listenerStillRunning',
 } as const;
 type ErrorKey = (typeof ERROR_KEYS)[keyof typeof ERROR_KEYS] | 'settings.experimental.voicebox.errors.generic';
 
@@ -449,7 +451,11 @@ function InstallPanel({ status, onInstalled }: { status: VoiceboxStatus; onInsta
   const [job, setJob] = useState<VoiceboxInstallJob | null>(null);
   const [error, setError] = useState<string | null>(null);
   const live = useRef(true);
-  useEffect(() => () => { live.current = false; }, []);
+  // Set on every setup, not only at creation: StrictMode replays cleanup and setup in development.
+  useEffect(() => {
+    live.current = true;
+    return () => { live.current = false; };
+  }, []);
   const shipped = status.plugin.source === 'shipped';
   const steps: VoiceboxInstallStep[] = shipped ? ['verify', 'enable'] : ['download', 'verify', 'enable'];
   const installing = job?.status === 'running';
@@ -510,7 +516,7 @@ function InstallPanel({ status, onInstalled }: { status: VoiceboxStatus; onInsta
         )}
         {(installing || failed) && <InstallSteps steps={steps} current={current} failed={failed} />}
         <div className="flex flex-wrap items-center gap-3">
-          <Button variant="brand" className="min-h-11" disabled={installing} onClick={() => { void start(); }}>
+          <Button variant="brand" className="min-h-11" disabled={installing} onClick={() => { void start(); }} data-voicebox="install">
             {installing ? <Loader2 aria-hidden className="animate-spin" /> : failed ? <RefreshCw aria-hidden /> : <Download aria-hidden />}
             {t(installing ? 'settings.experimental.voicebox.install.installing'
               : failed ? 'settings.experimental.voicebox.install.retry' : 'settings.experimental.voicebox.install.action')}

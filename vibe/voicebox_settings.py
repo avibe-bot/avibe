@@ -38,6 +38,7 @@ ERROR_STATUS = {
     "plugin_unsupported": 409,
     "listener_failed": 503,
     "listener_still_running": 409,
+    "busy": 409,
     "state_unavailable": 409,
     "stop_listener_first": 409,
     "unknown_model": 400,

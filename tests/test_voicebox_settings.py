@@ -425,8 +425,10 @@ def test_a_listener_that_will_not_stop_keeps_the_switch_on_and_the_codec(managem
     assert owner("PUT", BASE + "/enabled", payload={"enabled": False}).get_json()["enabled"] is False
 
 
-def test_switching_off_waits_for_a_start_in_progress_and_then_stops_it(monkeypatch, plugin, codec):  # noqa: F811
-    """A start that read the switch as on cannot leave a listener running after "off" succeeded.
+@pytest.mark.parametrize("second", ["off", "uninstall", "stop"])
+def test_changes_wait_for_a_start_in_progress_and_then_stop_it(monkeypatch, plugin, codec, second):  # noqa: F811
+    """A start that read the switch as on cannot leave a listener running after an off, uninstall or
+    stop that came while it was starting has succeeded.
 
     Requests run concurrently in the server (each in its own worker thread); this drives the two
     critical sections from two threads directly, since the test client serializes requests."""
@@ -449,15 +451,37 @@ def test_switching_off_waits_for_a_start_in_progress_and_then_stops_it(monkeypat
     starting = threading.Thread(target=lambda: ui_server._voicebox_change("start"))
     starting.start()
     assert plugin.entered.wait(5)  # The start read the switch as on and is now starting.
-    switching = threading.Thread(target=lambda: ui_server._voicebox_switch(False))
+    act = {"off": lambda: ui_server._voicebox_switch(False),
+           "uninstall": lambda: ui_server._voicebox_change("uninstall"),
+           "stop": lambda: ui_server._voicebox_change("stop")}[second]
+    switching = threading.Thread(target=act)
     switching.start()
     switching.join(0.5)
-    assert switching.is_alive()  # Off waits for the start already under way.
+    assert switching.is_alive()  # It waits for the start already under way.
     plugin.hold.set()
     starting.join(5)
     switching.join(5)
-    assert not switching.is_alive() and switch["on"] is False
-    assert plugin.running is None  # Off ran after the start, so it stopped that listener.
+    assert not switching.is_alive()
+    assert plugin.running is None  # It ran after the start, so it stopped that listener.
+    assert switch["on"] is (second != "off")
+    assert codec.state == ("missing" if second == "uninstall" else "installed")
+
+
+def test_uninstall_waits_out_an_accepted_install_job(management_http, plugin, codec, monkeypatch):  # noqa: F811
+    """An install job accepted before the uninstall, not yet holding the codec lock, would reinstall
+    right after an uninstall reported success: the uninstall answers busy and removes nothing."""
+    from vibe import api
+
+    owner = management_http("owner")
+    jobs = {"status": "running"}
+    monkeypatch.setattr(api, "get_agent_install_job",
+                        lambda job_id=None, *, backend=None: {"job_id": "j1", "backend": backend, **jobs})
+    refused = owner("POST", BASE + "/plugin", payload={"action": "uninstall"})
+    assert refused.status_code == 409 and refused.get_json()["error"] == "busy"
+    assert codec.calls == []
+    jobs["status"] = "succeeded"
+    assert owner("POST", BASE + "/plugin", payload={"action": "uninstall"}).status_code == 200
+    assert codec.calls == ["uninstall"]
 
 
 def test_switch_and_plugin_routes_are_owner_only(management_http, plugin, codec):  # noqa: F811

@@ -6189,6 +6189,17 @@ def _voicebox_change(operation, *args, model=None):
     if operation == "status":
         return _voicebox_settings(model).status()
     with _VOICEBOX_CHANGE_LOCK:
+        if operation == "uninstall":
+            from vibe import api
+            from vibe.voicebox_settings import MODELS, VoiceboxError
+
+            # An accepted install job that has not reached the codec lock yet would reinstall
+            # right after this uninstall reported success: refuse while one is running.
+            if api.get_agent_install_job(backend="voice-hardware").get("status") == "running":
+                raise VoiceboxError("busy")
+            # Every model shares the codec: no model's listener may keep using it.
+            for each in MODELS:
+                _voicebox_settings(each).switch_off(source="uninstall")
         return getattr(_voicebox_settings(model), operation)(*args)
 
 
@@ -6291,12 +6302,15 @@ async def voicebox_settings_plugin(starlette_request: FastAPIRequest):
             from vibe import api
             from vibe.voicebox_settings import VoiceboxError
 
-            settings = _voicebox_settings(body.get("model"))
-            if not settings.enabled:
-                raise VoiceboxError("voice_hardware_off")
-            if settings.codec.status()["state"] == "unsupported":
-                raise VoiceboxError("unsupported_platform")
-            return {"job": api.start_dependency_install_job("voice-hardware")}
+            # Under the change lock: an uninstall or off either finished before this reads the
+            # switch, or sees this job running (it only registers the job and returns).
+            with _VOICEBOX_CHANGE_LOCK:
+                settings = _voicebox_settings(body.get("model"))
+                if not settings.enabled:
+                    raise VoiceboxError("voice_hardware_off")
+                if settings.codec.status()["state"] == "unsupported":
+                    raise VoiceboxError("unsupported_platform")
+                return {"job": api.start_dependency_install_job("voice-hardware")}
 
         return await _voicebox_run(run)
 

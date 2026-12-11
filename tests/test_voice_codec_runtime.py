@@ -48,6 +48,60 @@ def test_download_installs_verifies_and_selects_atomically(tmp_path, monkeypatch
     assert codec.verified_library() is None and codec.status()["state"] == "missing"
 
 
+def test_uninstall_removes_every_downloaded_file_and_keeps_only_the_guard(tmp_path, monkeypatch, fresh):
+    _use_manifest(tmp_path, monkeypatch)
+    assert codec.install()["ok"]
+    runtime_dir = codec.manager().runtime_dir
+    assert (runtime_dir / "versions").is_dir()
+    result = codec.uninstall()
+    assert result["ok"] and result["state"] == "missing"
+    assert sorted(entry.name for entry in runtime_dir.iterdir()) == [".install.lock"]
+    assert codec.verified_library() is None
+
+
+@pytest.mark.parametrize("operation", ["uninstall", "install"])
+def test_install_and_uninstall_never_interleave(tmp_path, monkeypatch, fresh, operation):
+    """Each waits for neither: while one holds the codec, the other is busy and changes nothing."""
+    _use_manifest(tmp_path, monkeypatch)
+    assert codec.install()["ok"]
+    before = sorted(p.name for p in (codec.manager().runtime_dir / "versions").iterdir())
+    current = codec.manager()
+    held = current._acquire_mutation_lock()  # An install (or uninstall) is under way.
+    assert held is not None
+    try:
+        assert getattr(codec, operation)() == {"ok": False, "error": "busy"}
+    finally:
+        current._release_mutation_lock(held)
+    assert codec.verified_library() is not None
+    assert sorted(p.name for p in (codec.manager().runtime_dir / "versions").iterdir()) == before
+
+
+def test_an_unusable_codec_guard_is_a_failure_not_busy(tmp_path, monkeypatch, fresh):
+    _use_manifest(tmp_path, monkeypatch)
+
+    def broken(self):
+        raise OSError("guard is not a regular file")
+    monkeypatch.setattr(codec.VoiceCodecRuntimeManager, "_acquire_mutation_lock", broken)
+    assert codec.uninstall() == {"ok": False, "error": "failed"}
+
+
+def test_shipped_enable_and_disable_take_the_same_codec_lock(tmp_path, monkeypatch, fresh):
+    library = tmp_path / "python" / "lib" / "avibe-voice-codec" / "libopus.dylib"
+    library.parent.mkdir(parents=True)
+    shutil.copyfile(system_opus(), library)
+    monkeypatch.setattr(codec, "bundled_library", lambda: library)
+    monkeypatch.setattr(codec, "bundled_signature_valid", lambda path: True)
+    current = codec.manager()
+    held = current._acquire_mutation_lock()
+    try:
+        assert codec.install() == {"ok": False, "error": "busy"}
+        assert codec.uninstall() == {"ok": False, "error": "busy"}
+    finally:
+        current._release_mutation_lock(held)
+    assert codec.install()["ok"] and codec.status()["state"] == "installed"
+    assert codec.uninstall()["ok"] and codec.status()["state"] == "missing"
+
+
 @pytest.mark.parametrize(("archive", "kind"), [
     ({"sha256": "0" * 64}, "verify_failed"),
     ({"size": 1}, "verify_failed"),
