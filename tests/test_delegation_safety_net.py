@@ -956,6 +956,7 @@ def test_sync_wait_never_returns_text_before_steer_resolution(harness, callback_
     assert bool(sleeps) is not short_wait
     assert result["status"] == "succeeded"
     if resolution in {"deadline", "cli-timeout"}:
+        assert result["result_withheld"] is True
         assert "result_text" not in result and "other_outputs" not in result
     else:
         assert result["result_text"] == (reply if resolution == "harness" else _private_return("succeeded"))
@@ -1039,6 +1040,39 @@ def test_cli_active_and_carried_output_uses_accepted_inputs(harness, monkeypatch
         assert payload["result_text"] == (_private_return("canceled") if mixed else "Terminal result")
     else:
         assert "result_text" not in payload
+
+
+def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, monkeypatch, capsys):
+    from vibe import cli
+
+    h = harness
+    run = _send(h)
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        steer = _person_input(conn, platform="avibe")
+        assert deliveries.open_steer_attempt(
+            conn, steer["id"], expected_version=steer["version"], turn_id=turn,
+            attempt_id="show-pending-steer", expected_native_turn_id=turn,
+        )
+    _finish(h, turn, [run])
+    reply = "Reply recorded while the native receipt is pending"
+    h.requests.sqlite_backend.record_run_message(run.id, text=reply)
+    monkeypatch.setattr(cli, "_task_request_store", lambda **_: h.requests)
+    assert cli.cmd_runs_show(SimpleNamespace(run_id=run.id)) == 0
+    payload = json.loads(capsys.readouterr().out)["run"]
+    assert payload["status"] == "succeeded"
+    assert "result_text" not in payload and "other_outputs" not in payload
+    assert payload["result_withheld"] is True
+    assert h.requests.get_run(run.id)["result_text"] == reply
+
+    with h.engine.begin() as conn:
+        assert deliveries.materialize_steer_acceptance(
+            conn, leader_delivery_id=steer["id"], expected_attempt_id="show-pending-steer",
+            turn_id=turn, evidence={"kind": "accepted"},
+        )
+    assert cli.cmd_runs_show(SimpleNamespace(run_id=run.id)) == 0
+    payload = json.loads(capsys.readouterr().out)["run"]
+    assert payload["result_text"] == _private_return("succeeded")
 
 
 @pytest.mark.parametrize("accepted", [False, True])

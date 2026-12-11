@@ -4396,7 +4396,10 @@ def _cli_run_result_payload(
     # Turn. Only say the Turn replied to the user if we saw their accepted input.
     if privacy is TurnResultPrivacy.PERSON_INPUT and status in TERMINAL_RUN_STATUSES:
         safe_run["error" if brief else "result_text"] = private_turn_result_message(status)
-    return _run_payload(safe_run, brief=brief)
+    payload = _run_payload(safe_run, brief=brief)
+    if privacy is TurnResultPrivacy.UNKNOWN:
+        payload["result_withheld"] = True
+    return payload
 
 
 def _filter_cli_run_output_ledger(

@@ -659,10 +659,15 @@ def classify_turn_result(
                     return TurnResultPrivacy.UNKNOWN
                 return TurnResultPrivacy.SHAREABLE
         turn_id = str(turn["id"])
-        # Check unresolved steers before accepted inputs on the final-result
-        # path, so a late acceptance cannot slip between those reads.
-        if not require_settled or (turn["state"] == "terminal" and not turn_has_unresolved_steer(conn, turn_id)):
-            return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id) else TurnResultPrivacy.SHAREABLE
+        # Check unresolved steers before accepted inputs, so a late acceptance
+        # cannot slip between those reads. A snapshot does not wait, but it
+        # cannot quote text while a native steer might already have been written.
+        if not require_settled or turn["state"] == "terminal":
+            unresolved_steer = turn_has_unresolved_steer(conn, turn_id)
+            if not require_settled or not unresolved_steer:
+                if turn_took_person_input(conn, turn_id):
+                    return TurnResultPrivacy.PERSON_INPUT
+                return TurnResultPrivacy.UNKNOWN if unresolved_steer else TurnResultPrivacy.SHAREABLE
         if wait_for_inputs and _within_turn_input_wait(run.get("completed_at")):
             raise TurnInputsPending(turn_id)
         return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id) else TurnResultPrivacy.UNKNOWN
