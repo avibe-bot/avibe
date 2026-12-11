@@ -57,7 +57,10 @@
     "sessionBackendBusy": "这个会话在当前后端上还有后台任务在运行，等它结束后再切换。",
     "sessionControllerUnavailable": "暂时连不上 Avibe 服务，请稍后再试。",
     "sessionContinueAgentUnavailable": "{backend} 现在用不了，这个会话暂时没法切换过去。",
-    "assistantRecoveryPending": "这个助手暂时无法开始本轮。"
+    "assistantRecoveryPending": "这个助手暂时无法开始本轮。",
+    "vaultAgentReceiptStorageUnavailable": "当前无法校验本地 Vault 助手，因为它的运行时存储暂时不可用。请稍后再试。",
+    "vaultAgentVerificationInconclusive": "当前无法确认本地 Vault 助手的状态，请稍后再试。",
+    "vaultAgentReleaseDeferred": "授权已撤销，但从本地 Vault 助手清理该授权已延后。待本地运行环境恢复后请重试。"
   },
   "status": {
     "backendUnresponsive": "后端无响应",

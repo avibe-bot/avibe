@@ -201,8 +201,11 @@ def test_staging_no_replace_contamination_and_noexec_fallback(tmp_path, monkeypa
     fake_os_tmp = tmp_path / "fake-os-tmp"
     fake_os_tmp.mkdir(mode=0o700)
     monkeypatch.setattr(av, "_physical_avibe_home", lambda: fake_home)
-    monkeypatch.setattr(av, "_darwin_user_temp_dir", lambda: fake_os_tmp)
-    monkeypatch.setattr(av.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        av,
+        "_os_staging_fallback_candidates",
+        lambda: [(fake_os_tmp / "avibe-avault-verified", fake_os_tmp)],
+    )
     real_noexec = av._path_is_noexec
     monkeypatch.setattr(
         av,
@@ -301,6 +304,7 @@ def test_loader_isolation_strips_override_vars_on_all_launches_and_restricts_win
     assert win_env["KEEP"] == "1"
 
 
+@pytest.mark.uses_real_paths
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Darwin _CS_DARWIN_USER_TEMP_DIR lookup test")
 def test_darwin_receipt_store_uses_real_confstr_outside_home(tmp_path, monkeypatch):
     # Read-only verification of real Darwin _CS_DARWIN_USER_TEMP_DIR (65537).
@@ -601,8 +605,9 @@ def test_receipt_storage_unavailable_preserves_owned_child_and_unrelated_grants_
         "_fail_closed_resident_agent_after_release_failure",
         lambda **_kw: reset_called.append(True),
     )
-    with pytest.raises(api.AvaultError, match="receipt storage unavailable"):
+    with pytest.raises(api.AvaultAgentReleaseDeferredError) as exc_info:
         api.release_vault_agent_scopes([{"grant_id": "vgr_1"}], reason="test_revoke")
+    assert exc_info.value.grant_ids == ("vgr_1",)
     assert reset_called == []
 
 
@@ -641,3 +646,337 @@ def test_install_avault_fails_closed_when_binary_pin_missing_and_verifier_disall
     assert out["ok"] is False
     assert out["reason"] == "avault_checksum_mismatch"
     assert not install_target.exists()
+
+
+def test_windows_ancestor_chain_checks_owner_and_acl_rights(tmp_path, monkeypatch):
+    from core.private_fs import WindowsSecurity, _windows_ace_grants_untrusted_mutation
+
+    # Pure Windows ACE mutation check:
+    # - Inherit-only ACE does not grant access to this directory itself.
+    assert _windows_ace_grants_untrusted_mutation(
+        WindowsSecurity._ACCESS_ALLOWED_ACE_TYPE,
+        WindowsSecurity._INHERIT_ONLY_ACE | WindowsSecurity._OBJECT_INHERIT_ACE,
+        0x10000000,
+        sid_is_trusted=False,
+    ) is False
+    # - Trusted SID (current user / SYSTEM / Administrators) may hold full control.
+    assert _windows_ace_grants_untrusted_mutation(
+        WindowsSecurity._ACCESS_ALLOWED_ACE_TYPE,
+        0,
+        0x10000000,
+        sid_is_trusted=True,
+    ) is False
+    # - Untrusted read-only ACE (RX) on ancestor is safe.
+    assert _windows_ace_grants_untrusted_mutation(
+        WindowsSecurity._ACCESS_ALLOWED_ACE_TYPE,
+        0,
+        0x001200A9,  # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        sid_is_trusted=False,
+    ) is False
+    # - Untrusted DELETE / FILE_DELETE_CHILD / WRITE_DAC / FILE_ADD_SUBDIRECTORY rejected on non-root ancestor.
+    for bit in (0x0002, 0x0004, 0x0040, 0x00010000, 0x00040000, 0x00080000, 0x40000000, 0x10000000):
+        assert _windows_ace_grants_untrusted_mutation(
+            WindowsSecurity._ACCESS_ALLOWED_ACE_TYPE,
+            0,
+            bit,
+            sid_is_trusted=False,
+            allow_drive_root_subdir_create=False,
+        ) is True
+    # - Drive root allows default Authenticated Users FILE_ADD_SUBDIRECTORY (0x0004) only, still rejects delete/write.
+    assert _windows_ace_grants_untrusted_mutation(
+        WindowsSecurity._ACCESS_ALLOWED_ACE_TYPE,
+        0,
+        0x0004,
+        sid_is_trusted=False,
+        allow_drive_root_subdir_create=True,
+    ) is False
+    assert _windows_ace_grants_untrusted_mutation(
+        WindowsSecurity._ACCESS_ALLOWED_ACE_TYPE,
+        0,
+        0x0040,
+        sid_is_trusted=False,
+        allow_drive_root_subdir_create=True,
+    ) is True
+
+    # _validate_trusted_dir_chain on Windows must invoke is_trusted_windows_directory_ancestor for EVERY ancestor.
+    shared_parent = tmp_path / "shared"
+    leaf = shared_parent / "verified-avault"
+    leaf.mkdir(parents=True)
+    monkeypatch.setattr(av.os, "name", "nt")
+    checked: list[Path] = []
+
+    def _fake_acl_check(ancestor: Path, *, is_drive_root: bool = False) -> bool:
+        checked.append(ancestor)
+        return ancestor != shared_parent
+
+    monkeypatch.setattr(av, "is_trusted_windows_directory_ancestor", _fake_acl_check)
+    assert av._validate_trusted_dir_chain(leaf) is False
+    assert shared_parent in checked
+
+    monkeypatch.setattr(av, "is_trusted_windows_directory_ancestor", lambda _a, *, is_drive_root=False: True)
+    assert av._validate_trusted_dir_chain(leaf) is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX resident agent probe test")
+def test_current_agent_pubkey_timeout_and_unavailable_peer_creds_never_rotate(tmp_path, monkeypatch):
+    from vibe.avault_agent import (
+        AvaultAgentError,
+        AvaultAgentIndeterminateError,
+        AvaultAgentManager,
+    )
+
+    home = tmp_path / "avibe-home"
+    (home / "run").mkdir(parents=True)
+    sock = home / "run" / "avault.sock"
+    mgr = AvaultAgentManager(socket_path=sock, home_dir=lambda: home)
+
+    # 1. Pubkey reply timeout on a current agent must raise AvaultAgentIndeterminateError without calling on_mismatch.
+    monkeypatch.setattr(mgr, "inspect_live_agent", lambda **_kw: "current")
+
+    class _TimingOutClient:
+        def pubkey(self):
+            raise AvaultAgentError("avault agent request failed: timed out")
+
+    monkeypatch.setattr(mgr, "direct_client", lambda **_kw: _TimingOutClient())
+    mismatches: list[bool] = []
+    with pytest.raises(AvaultAgentIndeterminateError):
+        mgr.ensure_current_binary(on_mismatch=lambda: mismatches.append(True))
+    assert mismatches == []
+
+    # 2. Unavailable peer credentials (None, None) -> AvaultAgentIndeterminateError, not BinaryMismatchError.
+    receipt = {
+        "schema": 2,
+        "home_id": str(mgr._home_dir()),
+        "socket_path": mgr._canonical_socket_str(),
+        "store_args": mgr._store_args(),
+        "fingerprint": "fp-1",
+        "pid": os.getpid(),
+        "start_token": "tok-1",
+        "target": "linux-arm64",
+        "sha256": "a" * 64,
+        "exec_path": str(tmp_path / "staged" / "avault"),
+    }
+    with pytest.raises(AvaultAgentIndeterminateError):
+        mgr._validate_receipt_binding(receipt, peer_pid=None, peer_uid=None)
+
+    # 3. Unavailable process_start_token on a live PID -> AvaultAgentIndeterminateError, not BinaryMismatchError.
+    monkeypatch.setattr("vibe.avault_agent.process_start_token", lambda _pid: None)
+    with pytest.raises(AvaultAgentIndeterminateError):
+        mgr._validate_receipt_binding(receipt, peer_pid=os.getpid(), peer_uid=os.getuid())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX reset preflight test")
+def test_reset_reads_receipt_once_before_terminating_owned_child(tmp_path, monkeypatch):
+    from vibe.avault_agent import RESET_DEFERRED, AvaultAgentManager, AvaultAgentReceiptStorageError
+
+    home = tmp_path / "avibe-home"
+    (home / "run").mkdir(parents=True)
+    sock = home / "run" / "avault.sock"
+    mgr = AvaultAgentManager(socket_path=sock, home_dir=lambda: home)
+
+    read_calls = 0
+
+    def _read_once_then_fail():
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls == 1:
+            return None
+        raise AvaultAgentReceiptStorageError("storage failed after termination")
+
+    terminated: list[bool] = []
+    monkeypatch.setattr(mgr, "_read_receipt_or_raise", _read_once_then_fail)
+    monkeypatch.setattr(mgr, "_terminate_process_locked", lambda: terminated.append(True))
+
+    res = mgr.reset()
+    assert res is not RESET_DEFERRED
+    assert read_calls == 1
+    assert terminated == [True]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt search test")
+def test_read_agent_launch_receipt_continues_past_malformed_entry_and_preserves_root_error(tmp_path, monkeypatch):
+    home = tmp_path / "avibe-home"
+    (home / "run").mkdir(parents=True)
+    sock = home / "run" / "avault.sock"
+
+    parent1 = tmp_path / "root1"
+    root1 = parent1 / "receipts"
+    root1.mkdir(mode=0o700, parents=True)
+    parent1.chmod(0o700)
+
+    parent2 = tmp_path / "root2"
+    root2 = parent2 / "receipts"
+    root2.mkdir(mode=0o700, parents=True)
+    parent2.chmod(0o700)
+
+    filename = av._receipt_filename(av._canonical_socket_path_str(sock))
+    # Root 1 has a malformed/truncated receipt; Root 2 has a valid receipt.
+    bad = root1 / filename
+    bad.write_text("{truncated", encoding="utf-8")
+    bad.chmod(0o600)
+    good = root2 / filename
+    good.write_text(json.dumps({"schema": 2, "fingerprint": "fp-from-root2"}), encoding="utf-8")
+    good.chmod(0o600)
+
+    monkeypatch.setattr(
+        av,
+        "_inspect_receipt_root_candidates",
+        lambda _home: ([(root1, parent1), (root2, parent2)], []),
+    )
+    loaded = av.read_agent_launch_receipt(home_dir=home, socket_path=sock)
+    assert loaded is not None and loaded["fingerprint"] == "fp-from-root2"
+
+    # When another root failed validation and the remaining root has only a malformed receipt,
+    # raise AvaultReceiptStorageUnavailableError instead of claiming confirmed absence.
+    good.unlink()
+    monkeypatch.setattr(
+        av,
+        "_inspect_receipt_root_candidates",
+        lambda _home: ([(root1, parent1)], ["primary root /run/user unavailable"]),
+    )
+    with pytest.raises(av.AvaultReceiptStorageUnavailableError):
+        av.read_agent_launch_receipt(home_dir=home, socket_path=sock)
+
+
+def test_release_vault_agent_scopes_preserves_batch_and_revoke_retry_succeeds(tmp_path, monkeypatch):
+    from storage import vault_service
+
+    # 1. Batch deferral: g1 hits RESET_DEFERRED, g2 hits storage unavailable -> BOTH preserved and raised.
+    class _DeferredManager:
+        def recorded_identity_strict(self):
+            return {"pid": 123}
+
+        def reset(self):
+            from vibe.avault_agent import RESET_DEFERRED
+
+            return RESET_DEFERRED
+
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: _DeferredManager())
+    monkeypatch.setattr(api, "_require_avault_grant_protocol_surface", lambda _f: None)
+    monkeypatch.setattr(
+        api,
+        "avault_agent_release",
+        lambda *, grant_id: (_ for _ in ()).throw(api.AvaultError(f"release failed for {grant_id}")),
+    )
+    with pytest.raises(api.AvaultAgentReleaseDeferredError) as exc_info:
+        api.release_vault_agent_scopes([{"grant_id": "vgr_b1"}, {"grant_id": "vgr_b2"}], reason="batch_test")
+    assert set(exc_info.value.grant_ids) == {"vgr_b1", "vgr_b2"}
+    assert api._is_pending_agent_grant_release("vgr_b1")
+    assert api._is_pending_agent_grant_release("vgr_b2")
+
+    # 2. revoke_vault_grant does NOT return ok=True when targeted cleanup is deferred, and retry completes cleanly.
+    api._clear_pending_agent_grant_releases(None)
+    monkeypatch.setattr(api, "avault_seal_blind_box", lambda **_kw: api.Sealed("ct-stub", "n-stub", "wm-stub"))
+    api.create_vault_secret(
+        {
+            "name": "RETRY_SEC",
+            "protection": "protected",
+            "sealed": {"ciphertext": "ct-protected", "nonce": "n-protected", "wrap_meta": "wm-protected"},
+            "protection_meta": {"kdf": "prf-hkdf-v1", "credential_id": "cred_retry", "prf_salt": "salt_retry"},
+        }
+    )
+    engine = api._vault_engine()
+    with engine.begin() as conn:
+        req = vault_service.create_access_request(
+            conn,
+            "RETRY_SEC",
+            requester={"session_id": "ses_retry"},
+            delivery={"session_id": "ses_retry"},
+        )
+        option = req["card"]["grant_options"][0]
+        grant = vault_service.create_grant(
+            conn,
+            member_names=option["member_snapshot"],
+            source_selector=option["source_selector"],
+            purpose=option["purpose"],
+            session_id="ses_retry",
+            request_id=req["id"],
+            cache_ready=True,
+        )
+        conn.execute(
+            vault_service.vault_grants.update()
+            .where(vault_service.vault_grants.c.id == grant["id"])
+            .values(agent_ready=1)
+        )
+
+    with pytest.raises(api.VaultApiError) as revoke_err:
+        api.revoke_vault_grant(grant["id"])
+    assert revoke_err.value.code == "vault_grant_release_deferred"
+    assert revoke_err.value.status == 503
+    assert revoke_err.value.message_key == "errors.vaultAgentReleaseDeferred"
+    assert api._is_pending_agent_grant_release(grant["id"])
+
+    # Once storage recovers, retrying revoke_vault_grant drains the targeted release instead of 409 grant_not_active.
+    released: list[str] = []
+    monkeypatch.setattr(api, "avault_agent_release", lambda *, grant_id: (released.append(grant_id), {"ok": True})[1])
+    retry_out = api.revoke_vault_grant(grant["id"])
+    assert retry_out["ok"] is True
+    assert released == [grant["id"]]
+    assert not api._is_pending_agent_grant_release(grant["id"])
+
+
+def test_repair_decisions_bypass_poisoned_status_cache(tmp_path, monkeypatch):
+    valid_bytes = b"#!/bin/sh\necho valid-0.1.16\n"
+    target, _digest = _patch_single_binary_table(monkeypatch, content=valid_bytes, version="0.1.16")
+
+    bin_path = tmp_path / "avault"
+    bin_path.write_bytes(valid_bytes)
+    bin_path.chmod(0o755)
+
+    # Populate shared status cache with a positive entry.
+    cached = av.verify_avault_binary_for_status(str(bin_path), target=target)
+    assert cached is not None and cached.version == "0.1.16"
+
+    # Simulate an in-place modification with identical stat metadata (or concurrent cache repopulation).
+    original_stat = bin_path.stat()
+    tampered = b"#!/bin/sh\necho BAD!!-0.1.16\n"
+    assert len(tampered) == len(valid_bytes)
+    bin_path.write_bytes(tampered)
+    os.utime(bin_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+
+    # Even if the status cache still reports the stale positive entry, _resolve_avault_for_repair
+    # and _avault_status_uncached must read bytes directly and reject the tampered binary.
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(bin_path))
+    monkeypatch.setattr(av, "iter_passive_avault_candidates", lambda _c, path_env=None, target=None: [str(bin_path)])
+
+    repair_path, repair_ver = api._resolve_avault_for_repair()
+    assert repair_path is None and repair_ver is None
+    uncached_status = api._avault_status_uncached()
+    assert uncached_status["installed"] is False and uncached_status["status"] == "missing"
+
+
+def test_resident_agent_verification_errors_localize_at_web_api_boundary(monkeypatch):
+    from vibe.avault_agent import AvaultAgentIndeterminateError, AvaultAgentReceiptStorageError
+    from vibe.i18n import t as backend_t
+
+    class _FailingManager:
+        def __init__(self, exc):
+            self._exc = exc
+
+        def ensure_current_binary(self, **_kw):
+            raise self._exc
+
+    monkeypatch.setattr(api, "_require_avault_p2_surface", lambda _f: None)
+
+    for exc, expected_key, expected_code in (
+        (
+            AvaultAgentReceiptStorageError("internal receipt path /run/user/1001 failed"),
+            "errors.vaultAgentReceiptStorageUnavailable",
+            "avault_agent_receipt_storage_unavailable",
+        ),
+        (
+            AvaultAgentIndeterminateError("internal socket probe timed out"),
+            "errors.vaultAgentVerificationInconclusive",
+            "avault_agent_verification_inconclusive",
+        ),
+    ):
+        monkeypatch.setattr(api, "_avault_agent_manager", lambda exc=exc: _FailingManager(exc))
+        with pytest.raises(api.AvaultError) as raw_err:
+            api.avault_agent_pubkey()
+        api_err = api._vault_api_error_from_avault(raw_err.value, prefix="avault agent pubkey failed")
+        assert api_err.code == expected_code
+        assert api_err.status == 503
+        assert api_err.message_key == expected_key
+        assert backend_t(expected_key, "en") != expected_key
+        assert backend_t(expected_key, "zh") != expected_key
+        assert "internal" not in str(api_err)

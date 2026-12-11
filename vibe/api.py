@@ -2789,6 +2789,15 @@ def _vault_api_error_from_avault(exc: "AvaultError", *, prefix: str) -> VaultApi
             code=exc.code,
             status=409,
         )
+    message_key = getattr(exc, "message_key", None)
+    if isinstance(message_key, str) and message_key:
+        logger.warning("%s: %s", prefix, exc)
+        return VaultApiError(
+            backend_t(message_key),
+            code=getattr(exc, "code", None) or "avault_failed",
+            status=503,
+            message_key=message_key,
+        )
     message = str(exc)
     if isinstance(exc, AvaultAuthorizationRequiredError):
         return VaultApiError(f"{prefix}: {message}", code=exc.code, status=409)
@@ -6509,6 +6518,8 @@ def revoke_vault_grant(grant_id: str) -> dict:
     from storage import vault_service
 
     engine = _vault_engine()
+    grant_row = None
+    release_reason = f"revoke_vault_grant:{grant_id}"
     try:
         with engine.begin() as conn:
             grant_row = conn.execute(select(vault_service.vault_grants).where(vault_service.vault_grants.c.id == grant_id)).mappings().first()
@@ -6522,10 +6533,29 @@ def revoke_vault_grant(grant_id: str) -> dict:
     except vault_service.GrantNotFoundError as exc:
         raise VaultApiError(f"grant '{grant_id}' not found", code="grant_not_found", status=404) from exc
     except vault_service.GrantNotActiveError as exc:
-        raise VaultApiError(f"grant '{grant_id}' is not active", code="grant_not_active", status=409) from exc
+        if grant_row is None or not _is_pending_agent_grant_release(grant_id):
+            raise VaultApiError(f"grant '{grant_id}' is not active", code="grant_not_active", status=409) from exc
+        with engine.begin() as conn:
+            grant = vault_service._grant_payload(conn, dict(grant_row))
+        release_scopes = [{"grant_id": grant_id}]
+        release_reason = f"revoke_vault_grant_retry:{grant_id}"
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
-    release_vault_agent_scopes(release_scopes, reason=f"revoke_vault_grant:{grant_id}")
+    try:
+        release_vault_agent_scopes(release_scopes, reason=release_reason)
+    except AvaultAgentReleaseDeferredError as exc:
+        _publish_vaults_updated(
+            scope="grant",
+            grant_id=grant.get("id") or grant_id,
+            grant_status=grant.get("status"),
+            request_id=grant.get("request_id"),
+        )
+        raise VaultApiError(
+            backend_t("errors.vaultAgentReleaseDeferred"),
+            code="vault_grant_release_deferred",
+            status=503,
+            message_key="errors.vaultAgentReleaseDeferred",
+        ) from exc
     _publish_vaults_updated(
         scope="grant",
         grant_id=grant.get("id") or grant_id,
@@ -11315,6 +11345,26 @@ def _clear_macos_quarantine(path: Path) -> None:
         pass
 
 
+def _resolve_avault_for_repair() -> tuple[str | None, str | None]:
+    """Resolve and verify ``avault`` directly from disk without consulting the status cache.
+
+    Falls back to ``_resolve_avault_cli_path`` / ``_probe_avault_version`` only when a
+    unit test explicitly monkeypatches one of those helpers.
+    """
+    if (
+        _resolve_avault_cli_path is not _DEFAULT_RESOLVE_AVAULT_CLI_PATH
+        or _probe_avault_version is not _DEFAULT_PROBE_AVAULT_VERSION
+    ):
+        path = _resolve_avault_cli_path()
+        return path, (_probe_avault_version(path) if path else None)
+    from core.avault_verification import resolve_verified_avault_uncached
+
+    verified = resolve_verified_avault_uncached(_configured_avault_cli_path())
+    if verified is None:
+        return None, None
+    return verified.resolved_path, verified.version
+
+
 def install_avault(force: bool = False) -> dict:
     """Install (or refresh) avault, the required local custody-core dependency.
 
@@ -11322,12 +11372,8 @@ def install_avault(force: bool = False) -> dict:
     sha256, safely extracts the single ``avault`` member, and atomically
     installs it into Avibe's managed CLI location.
     """
-    from core.avault_verification import clear_avault_verification_cache
-
-    clear_avault_verification_cache()
-    path = _resolve_avault_cli_path()
+    path, existing_version = _resolve_avault_for_repair()
     if path and not force:
-        existing_version = _probe_avault_version(path)
         return {
             "ok": True,
             "message": backend_t("dependencies.avault.ready"),
@@ -11341,7 +11387,6 @@ def install_avault(force: bool = False) -> dict:
     target, platform_label = _avault_target()
     if target is None:
         if path:
-            existing_version = _probe_avault_version(path)
             return {
                 "ok": True,
                 "message": backend_t("dependencies.avault.ready"),
@@ -11464,11 +11509,7 @@ def ensure_avault_installed(force: bool = False) -> dict:
             "message": backend_t("dependencies.avault.alreadyRunning"),
         }
     try:
-        from core.avault_verification import clear_avault_verification_cache
-
-        clear_avault_verification_cache()
-        existing = _resolve_avault_cli_path()
-        existing_version = _probe_avault_version(existing) if existing else None
+        existing, existing_version = _resolve_avault_for_repair()
         ready_minimum = _avault_ready_min_version()
         existing_is_ready = _version_at_least(existing_version, ready_minimum)
         can_managed_install_ready = _managed_avault_release_satisfies_ready_minimum()
@@ -11510,9 +11551,8 @@ def ensure_avault_installed(force: bool = False) -> dict:
             }
         needs_upgrade = bool(existing and not existing_is_ready and can_managed_install_ready)
         result = install_avault(force=force or needs_upgrade)
-        resolved = _resolve_avault_cli_path()
+        resolved, resolved_version = _resolve_avault_for_repair()
         installed = bool(resolved)
-        resolved_version = _probe_avault_version(resolved) if resolved else None
         result["installed"] = installed
         result["version"] = resolved_version
         if "changed" not in result:
@@ -11541,6 +11581,16 @@ def _probe_avault_version(path: str | None) -> str | None:
     return verified.version if verified is not None else None
 
 
+def _avault_status_uncached() -> dict:
+    if avault_status is not _DEFAULT_AVAULT_STATUS:
+        return avault_status()
+    path, version = _resolve_avault_for_repair()
+    if not path:
+        return {"id": "avault", "installed": False, "version": None, "status": "missing", "path": None}
+    status = "ready" if _version_at_least(version, _avault_ready_min_version()) else "upgrade_required"
+    return {"id": "avault", "installed": True, "version": version, "status": status, "path": path}
+
+
 def refresh_avault_if_stale() -> dict:
     """Bring avault to the managed pin, installing only when that changes it.
 
@@ -11561,10 +11611,7 @@ def refresh_avault_if_stale() -> dict:
     surfaces that release gap. So the question is asked of the status as a
     whole, not of the version alone.
     """
-    from core.avault_verification import clear_avault_verification_cache
-
-    clear_avault_verification_cache()
-    status = avault_status()
+    status = _avault_status_uncached()
     current = (
         bool(status.get("installed"))
         and status.get("status") == "ready"
@@ -11581,6 +11628,11 @@ def avault_status() -> dict:
     version = _probe_avault_version(path)
     status = "ready" if _version_at_least(version, _avault_ready_min_version()) else "upgrade_required"
     return {"id": "avault", "installed": True, "version": version, "status": status, "path": path}
+
+
+_DEFAULT_RESOLVE_AVAULT_CLI_PATH = _resolve_avault_cli_path
+_DEFAULT_PROBE_AVAULT_VERSION = _probe_avault_version
+_DEFAULT_AVAULT_STATUS = avault_status
 
 
 def _version_at_least(current: str | None, minimum: str) -> bool:
@@ -11712,6 +11764,30 @@ _AVAULT_LINUX_TPM_DEVICE_PATHS = (Path("/dev/tpm0"), Path("/dev/tpmrm0"))
 class AvaultError(Exception):
     """An ``avault`` invocation failed. Messages never carry secret material —
     avault is designed to keep secrets out of its stdout/stderr and errors."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        code: str | None = None,
+        message_key: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        if message_key is not None:
+            self.message_key = message_key
+
+
+class AvaultAgentReleaseDeferredError(AvaultError):
+    """Targeted resident-agent grant release could not complete and remains pending retry."""
+
+    code = "vault_grant_release_deferred"
+    message_key = "errors.vaultAgentReleaseDeferred"
+
+    def __init__(self, message: str, *, grant_ids: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.grant_ids = tuple(grant_ids)
 
 
 class AvaultHdPublicIntegrityError(AvaultError):
@@ -12146,6 +12222,7 @@ def avault_agent_pubkey() -> dict:
         raise AvaultPreHandoffError(str(exc)) from exc
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
+        _raise_if_agent_verification_inconclusive(exc, context="avault_agent_pubkey")
         if _avault_agent_error_is_absent(str(exc)):
             raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc
@@ -12546,6 +12623,31 @@ def _agent_secret_payload(secret: dict, *, target_field: str) -> dict:
     return payload
 
 
+def _raise_if_agent_verification_inconclusive(
+    exc: Exception,
+    *,
+    context: str,
+    pre_handoff: bool = False,
+) -> None:
+    from vibe.avault_agent import AvaultAgentIndeterminateError, AvaultAgentReceiptStorageError
+
+    err_cls = AvaultPreHandoffError if pre_handoff else AvaultError
+    if isinstance(exc, AvaultAgentReceiptStorageError):
+        logger.warning("%s: %s", context, exc)
+        raise err_cls(
+            backend_t("errors.vaultAgentReceiptStorageUnavailable"),
+            code="avault_agent_receipt_storage_unavailable",
+            message_key="errors.vaultAgentReceiptStorageUnavailable",
+        ) from exc
+    if isinstance(exc, AvaultAgentIndeterminateError):
+        logger.warning("%s: %s", context, exc)
+        raise err_cls(
+            backend_t("errors.vaultAgentVerificationInconclusive"),
+            code="avault_agent_verification_inconclusive",
+            message_key="errors.vaultAgentVerificationInconclusive",
+        ) from exc
+
+
 def _require_current_resident_agent_binary(
     manager,
     *,
@@ -12555,9 +12657,23 @@ def _require_current_resident_agent_binary(
     with _avault_agent_lock(manager, create_parent=False):
         if hasattr(manager, "inspect_live_agent"):
             state = manager.inspect_live_agent(fingerprint=fingerprint, min_version=min_version)
-            if state in {"storage_unavailable", "indeterminate"}:
+            if state == "storage_unavailable":
+                logger.warning(
+                    "resident avault agent receipt storage unavailable while verifying live agent; refusing to rotate"
+                )
                 raise AvaultPreHandoffError(
-                    "resident avault agent state could not be verified; refusing to rotate live agent"
+                    backend_t("errors.vaultAgentReceiptStorageUnavailable"),
+                    code="avault_agent_receipt_storage_unavailable",
+                    message_key="errors.vaultAgentReceiptStorageUnavailable",
+                )
+            if state == "indeterminate":
+                logger.warning(
+                    "resident avault agent socket probe was inconclusive while verifying live agent; refusing to rotate"
+                )
+                raise AvaultPreHandoffError(
+                    backend_t("errors.vaultAgentVerificationInconclusive"),
+                    code="avault_agent_verification_inconclusive",
+                    message_key="errors.vaultAgentVerificationInconclusive",
                 )
             if state == "current":
                 return
@@ -12602,6 +12718,7 @@ def avault_agent_grant(
             )
         except AvaultAgentError as exc:
             _raise_if_agent_authorization_required(exc)
+            _raise_if_agent_verification_inconclusive(exc, context="avault_agent_grant", pre_handoff=True)
             if _avault_agent_error_is_absent(str(exc)):
                 raise AvaultPreHandoffError(str(exc)) from exc
             raise AvaultError(str(exc)) from exc
@@ -12636,6 +12753,7 @@ def avault_agent_release(*, grant_id: str) -> dict:
         return client.release(grant_id=grant_id)
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
+        _raise_if_agent_verification_inconclusive(exc, context="avault_agent_release")
         raise AvaultError(str(exc)) from exc
 
 
@@ -12688,9 +12806,70 @@ def _quarantine_resident_agent_socket(path: Path) -> None:
 
 _UNCONDITIONAL_RESET = object()
 _RECEIPT_STORAGE_UNAVAILABLE = object()
+_PENDING_AGENT_RELEASES_LOCK = threading.Lock()
 
 
-def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any = _UNCONDITIONAL_RESET) -> None:
+def _pending_agent_releases_path() -> Path:
+    return paths.get_vibe_remote_dir() / "run" / "avault-pending-releases.json"
+
+
+def _load_pending_agent_grant_releases() -> set[str]:
+    path = _pending_agent_releases_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        return set()
+    if not isinstance(raw, list):
+        return set()
+    return {str(item) for item in raw if isinstance(item, str) and item}
+
+
+def _save_pending_agent_grant_releases(grant_ids: set[str]) -> None:
+    path = _pending_agent_releases_path()
+    if not grant_ids:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(sorted(grant_ids)), encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        logger.debug("failed to persist pending resident-agent grant releases", exc_info=True)
+
+
+def _record_pending_agent_grant_releases(grant_ids: list[str] | set[str]) -> None:
+    if not grant_ids:
+        return
+    with _PENDING_AGENT_RELEASES_LOCK:
+        pending = _load_pending_agent_grant_releases()
+        pending.update(str(gid) for gid in grant_ids if gid)
+        _save_pending_agent_grant_releases(pending)
+
+
+def _clear_pending_agent_grant_releases(grant_ids: list[str] | set[str] | None = None) -> None:
+    with _PENDING_AGENT_RELEASES_LOCK:
+        if grant_ids is None:
+            _save_pending_agent_grant_releases(set())
+            return
+        pending = _load_pending_agent_grant_releases()
+        pending.difference_update(str(gid) for gid in grant_ids if gid)
+        _save_pending_agent_grant_releases(pending)
+
+
+def _is_pending_agent_grant_release(grant_id: str) -> bool:
+    if not grant_id:
+        return False
+    with _PENDING_AGENT_RELEASES_LOCK:
+        return grant_id in _load_pending_agent_grant_releases()
+
+
+def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any = _UNCONDITIONAL_RESET) -> str:
     from storage import vault_service
     from vibe.avault_agent import (
         RESET_DEFERRED,
@@ -12700,7 +12879,7 @@ def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any 
     )
 
     if expected_identity is _RECEIPT_STORAGE_UNAVAILABLE:
-        return
+        return "deferred"
     manager = _avault_agent_manager()
     with _avault_agent_lock(manager, create_parent=False):
         if expected_identity is not _UNCONDITIONAL_RESET:
@@ -12708,17 +12887,17 @@ def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any 
                 try:
                     current_identity = manager.recorded_identity_strict()
                 except AvaultAgentReceiptStorageError:
-                    return
+                    return "deferred"
                 if current_identity != expected_identity:
-                    return
+                    return "identity_changed"
             elif hasattr(manager, "recorded_identity"):
                 if manager.recorded_identity() != expected_identity:
-                    return
+                    return "identity_changed"
         reset_result = manager.reset()
         # If reset() deferred because receipt storage was unavailable, symlinked, or unlocked,
         # never unlink the live socket or wipe unrelated active grants.
         if reset_result is RESET_DEFERRED:
-            return
+            return "deferred"
         flock_held = (
             not isinstance(manager, AvaultAgentManager)
             or _fcntl is None
@@ -12733,6 +12912,7 @@ def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any 
                 reason="grant-expired-agent-cache-reset",
                 resident_agent_only=True,
             )
+        return "reset"
 
 
 def _release_failed_grant_scope(grant_id: str, *, reason: str) -> None:
@@ -12746,17 +12926,28 @@ def _release_failed_grant_scope(grant_id: str, *, reason: str) -> None:
         )
 
 
-def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> None:
-    from vibe.avault_agent import AvaultAgentReceiptStorageError
+def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> dict[str, Any]:
+    from vibe.avault_agent import AvaultAgentIndeterminateError, AvaultAgentReceiptStorageError
 
+    ordered_ids: list[str] = []
     seen: set[str] = set()
     for scope in scopes:
         grant_id = str(scope.get("grant_id") or "")
-        if not grant_id:
-            continue
-        if grant_id in seen:
-            continue
-        seen.add(grant_id)
+        if grant_id and grant_id not in seen:
+            seen.add(grant_id)
+            ordered_ids.append(grant_id)
+    with _PENDING_AGENT_RELEASES_LOCK:
+        for pending_id in sorted(_load_pending_agent_grant_releases()):
+            if pending_id not in seen:
+                seen.add(pending_id)
+                ordered_ids.append(pending_id)
+
+    released_ids: list[str] = []
+    deferred_ids: list[str] = []
+    did_reset = False
+    last_exc: Exception | None = None
+
+    for idx, grant_id in enumerate(ordered_ids):
         manager = _avault_agent_manager()
         if hasattr(manager, "recorded_identity_strict"):
             try:
@@ -12769,32 +12960,79 @@ def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> 
             observed_identity = None
         try:
             avault_agent_release(grant_id=grant_id)
+            _clear_pending_agent_grant_releases([grant_id])
+            released_ids.append(grant_id)
+            continue
         except AvaultError as exc:
             if _agent_release_failure_is_absent(exc):
                 logger.debug("%s: resident agent absent while releasing grant %s", reason, grant_id)
+                _clear_pending_agent_grant_releases([grant_id])
+                released_ids.append(grant_id)
                 continue
             if observed_identity is _RECEIPT_STORAGE_UNAVAILABLE or isinstance(
-                exc.__cause__, AvaultAgentReceiptStorageError
+                exc.__cause__, (AvaultAgentReceiptStorageError, AvaultAgentIndeterminateError)
             ):
                 logger.warning(
-                    "%s: receipt storage unavailable while releasing grant %s; keeping live agent intact",
+                    "%s: resident agent verification unavailable while releasing grant %s; deferring targeted release",
                     reason,
                     grant_id,
                     exc_info=True,
                 )
-                raise AvaultError(
-                    "resident avault agent receipt storage unavailable during grant release"
-                ) from exc
+                deferred_ids.append(grant_id)
+                last_exc = exc
+                continue
             try:
-                _fail_closed_resident_agent_after_release_failure(expected_identity=observed_identity)
+                outcome = _fail_closed_resident_agent_after_release_failure(expected_identity=observed_identity)
             except OSError as reset_exc:
-                raise AvaultError("failed to clear resident agent after release failure") from reset_exc
+                logger.warning(
+                    "%s: resident agent reset failed after release failure for grant %s; deferring targeted release",
+                    reason,
+                    grant_id,
+                    exc_info=True,
+                )
+                deferred_ids.append(grant_id)
+                last_exc = reset_exc
+                continue
+            if outcome == "deferred":
+                logger.warning(
+                    "%s: release failed for resident agent grant %s and cache reset was deferred; retaining pending release",
+                    reason,
+                    grant_id,
+                    exc_info=True,
+                )
+                deferred_ids.append(grant_id)
+                last_exc = exc
+                continue
+            if outcome == "identity_changed":
+                logger.info(
+                    "%s: resident agent generation already rotated while releasing grant %s",
+                    reason,
+                    grant_id,
+                )
+                _clear_pending_agent_grant_releases([grant_id])
+                released_ids.append(grant_id)
+                continue
+            # outcome is "reset" (or None from test monkeypatches): the entire resident cache was cleared.
+            did_reset = True
+            remaining_ids = ordered_ids[idx:]
+            _clear_pending_agent_grant_releases(None)
+            deferred_ids.clear()
+            released_ids.extend(remaining_ids)
             logger.warning(
                 "%s: release failed for resident agent grant %s; reset resident agent cache",
                 reason,
                 grant_id,
                 exc_info=True,
             )
+            break
+
+    if deferred_ids:
+        _record_pending_agent_grant_releases(deferred_ids)
+        raise AvaultAgentReleaseDeferredError(
+            f"resident avault agent grant release deferred for {', '.join(deferred_ids)}",
+            grant_ids=tuple(deferred_ids),
+        ) from last_exc
+    return {"released": released_ids, "deferred": [], "reset": did_reset}
 
 
 def avault_agent_deliver_run(
@@ -12827,6 +13065,7 @@ def avault_agent_deliver_run(
         )
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
+        _raise_if_agent_verification_inconclusive(exc, context="avault_agent_deliver_run", pre_handoff=True)
         if _avault_agent_error_is_absent(str(exc)) or _avault_agent_error_is_missing_grant(str(exc), verb="run"):
             raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc
@@ -12873,6 +13112,7 @@ def avault_agent_deliver_fetch(
         )
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
+        _raise_if_agent_verification_inconclusive(exc, context="avault_agent_deliver_fetch", pre_handoff=True)
         if _avault_agent_error_is_absent(str(exc)) or _avault_agent_error_is_missing_grant(str(exc), verb="fetch"):
             raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc
@@ -12906,6 +13146,7 @@ def avault_agent_deliver_inject(
         )
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
+        _raise_if_agent_verification_inconclusive(exc, context="avault_agent_deliver_inject", pre_handoff=True)
         if _avault_agent_error_is_absent(str(exc)) or _avault_agent_error_is_missing_grant(str(exc), verb="inject"):
             raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc
@@ -13030,6 +13271,7 @@ def avault_agent_totp(
         )
     except AvaultAgentError as exc:
         _raise_if_agent_authorization_required(exc)
+        _raise_if_agent_verification_inconclusive(exc, context="avault_agent_totp", pre_handoff=True)
         if _avault_agent_error_is_absent(str(exc)) or _avault_agent_error_is_missing_grant(str(exc), verb="totp"):
             raise AvaultPreHandoffError(str(exc)) from exc
         raise AvaultError(str(exc)) from exc

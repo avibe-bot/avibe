@@ -902,6 +902,45 @@ def _no_login_shell_lookup(monkeypatch):
         login_path._runtime_path.cache_clear()  # noqa: SLF001
 
 
+@pytest.fixture(autouse=True)
+def _isolate_avault_runtime_roots(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch):
+    """Redirect avault OS-runtime receipts and staging fallbacks into per-test tmp_path.
+
+    ``core.avault_verification`` deliberately ignores ``TMPDIR`` / ``XDG_RUNTIME_DIR``
+    and uses OS-owned runtime paths so a copied home cannot forge a launch receipt.
+    Without this fixture, unit tests that spawn or simulate resident agents would write
+    receipts into the live host's runtime namespace. Tests marked ``uses_real_paths``
+    opt out and must stay read-only.
+    """
+    if request.node.get_closest_marker("uses_real_paths"):
+        yield
+        return
+
+    receipt_parent = tmp_path / "avault-runtime"
+    receipt_root = receipt_parent / "receipts"
+    staging_root = tmp_path / "avault-verified-fallback"
+
+    def stub(avault_verification) -> None:
+        avault_verification.clear_avault_verification_cache()
+        receipt_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        monkeypatch.setattr(
+            avault_verification,
+            "_inspect_receipt_root_candidates",
+            lambda _home_dir: ([(receipt_root, receipt_parent)], []),
+        )
+        monkeypatch.setattr(
+            avault_verification,
+            "_os_staging_fallback_candidates",
+            lambda: [(staging_root, tmp_path)],
+        )
+
+    with _stubbed_for_this_test("core.avault_verification", stub):
+        yield
+    avault_verification = sys.modules.get("core.avault_verification")
+    if avault_verification is not None:
+        avault_verification.clear_avault_verification_cache()
+
+
 def _models_dev_unreachable(_previous: dict) -> dict:
     raise OSError("tests do not fetch models.dev")
 

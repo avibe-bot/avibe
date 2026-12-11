@@ -57,7 +57,10 @@
     "sessionBackendBusy": "This session still has background work running on its current backend. Switch after it finishes.",
     "sessionControllerUnavailable": "Avibe's service isn't reachable right now. Try again in a moment.",
     "sessionContinueAgentUnavailable": "{backend} isn't available right now, so this session can't switch to it.",
-    "assistantRecoveryPending": "This assistant can't start this turn right now."
+    "assistantRecoveryPending": "This assistant can't start this turn right now.",
+    "vaultAgentReceiptStorageUnavailable": "Could not verify the local Vault helper right now because its runtime storage is unavailable. Try again in a moment.",
+    "vaultAgentVerificationInconclusive": "Could not confirm the local Vault helper's state right now. Try again in a moment.",
+    "vaultAgentReleaseDeferred": "The grant was revoked, but clearing it from the local Vault helper was deferred. Retry once the local runtime is available."
   },
   "status": {
     "backendUnresponsive": "backend not responding",

@@ -521,28 +521,28 @@ def test_agent_manager_ensure_current_binary_rotates_legacy_store_args_and_skips
             "_socket_fingerprint",
             lambda *, expected_pid=None: manager._spawned_fingerprint if socket_alive["value"] else None,
         )
-        monkeypatch.setattr(manager, "_spawn_locked", _spawn)
-        monkeypatch.setattr(manager, "_wait_for_socket_locked", lambda: None)
-
-        # Simulate cold start (no receipt & no socket):
-        monkeypatch.setattr("vibe.avault_agent._socket_is_connectable", lambda _p: False)
-        monkeypatch.setattr(manager, "_has_existing_agent_locked", lambda: False)
-        monkeypatch.setattr(manager, "inspect_live_agent", lambda **_kw: "absent" if not socket_alive["value"] else "current")
-        manager.ensure_current_binary(on_mismatch=lambda: mismatches.append("cold"))
-        assert mismatches == []
-        assert spawns == [[]]
-
-        # Restore real inspect_live_agent and write a receipt with mismatched store_args.
-        monkeypatch.undo()
-        monkeypatch.setattr(manager, "_socket_responds", lambda: socket_alive["value"])
         monkeypatch.setattr(
             manager,
-            "_socket_fingerprint",
-            lambda *, expected_pid=None: manager._spawned_fingerprint if socket_alive["value"] else None,
+            "_probe_current_fingerprint",
+            lambda *, min_version=None: (
+                ("ok", manager._spawned_fingerprint)
+                if socket_alive["value"] and manager._spawned_fingerprint
+                else ("absent", None)
+            ),
         )
         monkeypatch.setattr(manager, "_spawn_locked", _spawn)
         monkeypatch.setattr(manager, "_wait_for_socket_locked", lambda: None)
 
+        # Simulate cold start (no receipt & no socket):
+        with monkeypatch.context() as mp:
+            mp.setattr("vibe.avault_agent._socket_is_connectable", lambda _p: False)
+            mp.setattr(manager, "_has_existing_agent_locked", lambda: False)
+            mp.setattr(manager, "inspect_live_agent", lambda **_kw: "absent" if not socket_alive["value"] else "current")
+            manager.ensure_current_binary(on_mismatch=lambda: mismatches.append("cold"))
+        assert mismatches == []
+        assert spawns == [[]]
+
+        # Real inspect_live_agent is restored; write a receipt with mismatched store_args.
         token = process_start_token(os.getpid())
         assert token is not None
         write_agent_launch_receipt(

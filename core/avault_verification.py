@@ -33,7 +33,13 @@ try:
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None
 
-from core.private_fs import PrivatePathError, ensure_private_directory, is_private, make_private_file
+from core.private_fs import (
+    PrivatePathError,
+    ensure_private_directory,
+    is_private,
+    is_trusted_windows_directory_ancestor,
+    make_private_file,
+)
 
 VERIFIED_BINARIES_PATH = Path(__file__).resolve().parent / "data" / "avault_verified_binaries.json"
 _HASH_CHUNK_BYTES = 64 * 1024
@@ -652,7 +658,7 @@ def _validate_trusted_dir_chain(path: Path) -> bool:
         if ".." in path.parts:
             return False
         if os.name == "nt":
-            cur = Path(os.path.abspath(os.fspath(path)))
+            cur = type(path)(os.path.abspath(os.fspath(path)))
             chain = [cur, *cur.parents]
             for ancestor in reversed(chain):
                 try:
@@ -662,6 +668,11 @@ def _validate_trusted_dir_chain(path: Path) -> bool:
                 if not stat.S_ISDIR(st.st_mode) or ancestor.is_symlink():
                     return False
                 if bool(getattr(st, "st_file_attributes", 0) & 0x0400):
+                    return False
+                if not is_trusted_windows_directory_ancestor(
+                    ancestor,
+                    is_drive_root=(ancestor == ancestor.parent),
+                ):
                     return False
             return True
 
@@ -751,6 +762,28 @@ def verify_staged_avault_path(
     )
 
 
+def _os_staging_fallback_candidates() -> list[tuple[Path, Path | None]]:
+    """Return OS-owned fallback staging roots used when ``AVIBE_HOME/run`` is unavailable."""
+    fallbacks: list[tuple[Path, Path | None]] = []
+    if sys.platform == "darwin":
+        darwin_tmp = _darwin_user_temp_dir()
+        if darwin_tmp is not None:
+            fallbacks.append((darwin_tmp / "avibe-avault-verified", darwin_tmp))
+    elif sys.platform.startswith("linux"):
+        uid = os.getuid()
+        run_user = Path(f"/run/user/{uid}")
+        if _is_trusted_linux_run_user_dir(run_user, uid):
+            fallbacks.append((run_user / "avibe-avault-verified", run_user))
+        tmp_root = Path("/tmp")
+        if _is_trusted_sticky_tmp(tmp_root):
+            fallbacks.append((tmp_root / f"avibe-avault-verified-{uid}", tmp_root))
+    elif os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            fallbacks.append((Path(local_app_data) / "Avibe" / "verified-avault", None))
+    return fallbacks
+
+
 def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
     if explicit_stage_root is not None:
         candidate = explicit_stage_root
@@ -773,22 +806,7 @@ def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
     except Exception:  # noqa: BLE001
         pass
 
-    if sys.platform == "darwin":
-        darwin_tmp = _darwin_user_temp_dir()
-        if darwin_tmp is not None:
-            candidates.append((darwin_tmp / "avibe-avault-verified", darwin_tmp))
-    elif sys.platform.startswith("linux"):
-        uid = os.getuid()
-        run_user = Path(f"/run/user/{uid}")
-        if _is_trusted_linux_run_user_dir(run_user, uid):
-            candidates.append((run_user / "avibe-avault-verified", run_user))
-        tmp_root = Path("/tmp")
-        if _is_trusted_sticky_tmp(tmp_root):
-            candidates.append((tmp_root / f"avibe-avault-verified-{uid}", tmp_root))
-    elif os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            candidates.append((Path(local_app_data) / "Avibe" / "verified-avault", None))
+    candidates.extend(_os_staging_fallback_candidates())
 
     last_error: str = "no writable executable private staging directory available"
     for candidate, anchor in candidates:
@@ -1360,22 +1378,22 @@ def read_agent_launch_receipt(
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                return None
+                continue
             if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
-                return None
+                continue
             if st.st_size <= 0 or st.st_size > 16 * 1024:
-                return None
+                continue
             raw = os.read(fd, 16 * 1024 + 1)
             if len(raw) > 16 * 1024:
-                return None
+                continue
         finally:
             os.close(fd)
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            return None
+            continue
         if not isinstance(parsed, dict):
-            return None
+            continue
         return parsed
 
     if last_storage_error is not None:

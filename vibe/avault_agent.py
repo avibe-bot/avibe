@@ -58,6 +58,7 @@ DEFAULT_AGENT_SOCKET_TIMEOUT = 20.0
 DEFAULT_AGENT_START_TIMEOUT = 5.0
 DEFAULT_AGENT_IDLE_TIMEOUT_SECS = 3600
 RESET_DEFERRED = object()
+_RECEIPT_UNSET = object()
 
 
 # Error-frame ``code`` avault 0.1.8+ sets when macOS Keychain has not yet
@@ -79,6 +80,10 @@ class AvaultAgentBinaryMismatchError(AvaultAgentError):
 
 class AvaultAgentReceiptStorageError(AvaultAgentError):
     """The OS-runtime receipt store could not be validated; fail closed without detaching."""
+
+
+class AvaultAgentIndeterminateError(AvaultAgentError):
+    """Resident agent probe or peer attestation was inconclusive; fail closed without detaching."""
 
 
 class AvaultAgentClient:
@@ -516,10 +521,20 @@ class AvaultAgentManager:
             raise AvaultAgentBinaryMismatchError("resident avault agent receipt is missing process identity")
 
         if os.name != "nt":
+            if peer_uid is None or peer_pid is None:
+                raise AvaultAgentIndeterminateError(
+                    "resident avault agent socket peer credentials are unavailable"
+                )
             if peer_uid != os.getuid() or peer_pid != receipt_pid:
                 raise AvaultAgentBinaryMismatchError("resident avault agent socket peer does not match launch receipt")
             live_token = process_start_token(peer_pid)
-            if live_token is None or live_token != receipt_token:
+            if live_token is None:
+                if _pid_is_definitely_gone(peer_pid):
+                    raise AvaultAgentBinaryMismatchError("resident avault agent process exited during verification")
+                raise AvaultAgentIndeterminateError(
+                    "resident avault agent process start token is unavailable"
+                )
+            if live_token != receipt_token:
                 raise AvaultAgentBinaryMismatchError("resident avault agent process identity changed")
 
         target = receipt.get("target")
@@ -616,8 +631,14 @@ class AvaultAgentManager:
                     min_version=min_version,
                     expected_fingerprint=fingerprint,
                 )
-            except AvaultAgentError:
+            except AvaultAgentReceiptStorageError:
+                return "storage_unavailable"
+            except AvaultAgentIndeterminateError:
+                return "indeterminate"
+            except AvaultAgentBinaryMismatchError:
                 return "mismatch"
+            except AvaultAgentError:
+                return "indeterminate"
 
             current_digest = self._current_expected_digest()
             if not current_digest or receipt.get("sha256") != current_digest:
@@ -649,6 +670,42 @@ class AvaultAgentManager:
             self._wait_for_socket_locked()
             self._record_binary_identity_locked()
 
+    def _verify_current_live_agent_locked(self, *, min_version: str | None = None) -> str:
+        """Confirm a ``current`` live agent responds with its attested fingerprint.
+
+        Returns ``"current"``, ``"mismatch"``, or ``"absent"``. Raises
+        :class:`AvaultAgentReceiptStorageError` or :class:`AvaultAgentIndeterminateError`
+        without mutating or rotating when storage or the pubkey probe is inconclusive.
+        """
+        probe_status, live_fp = self._probe_current_fingerprint(min_version=min_version)
+        if probe_status == "storage_unavailable":
+            raise AvaultAgentReceiptStorageError(
+                "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
+            )
+        if probe_status == "ok" and live_fp is not None:
+            fp_state = self.inspect_live_agent(fingerprint=live_fp, min_version=min_version)
+            if fp_state == "storage_unavailable":
+                raise AvaultAgentReceiptStorageError(
+                    "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
+                )
+            if fp_state == "indeterminate":
+                raise AvaultAgentIndeterminateError(
+                    "resident avault agent socket probe was inconclusive; refusing to rotate live agent"
+                )
+            return fp_state
+        if probe_status == "indeterminate":
+            recheck = self.inspect_live_agent(min_version=min_version)
+            if recheck == "storage_unavailable":
+                raise AvaultAgentReceiptStorageError(
+                    "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
+                )
+            if recheck in {"current", "indeterminate"}:
+                raise AvaultAgentIndeterminateError(
+                    "resident avault agent pubkey probe timed out or was inconclusive; refusing to rotate live agent"
+                )
+            return recheck
+        return probe_status
+
     def ensure_current_binary(
         self,
         *,
@@ -658,7 +715,7 @@ class AvaultAgentManager:
         """Ensure a live resident agent runs the current verified binary and store args.
 
         Fails closed WITHOUT calling ``on_mismatch`` or detaching a live listener
-        when receipt storage itself cannot be validated.
+        when receipt storage cannot be validated or a socket/pubkey probe is inconclusive.
         """
         with self.lifecycle_lock(create_parent=True):
             state = self.inspect_live_agent(min_version=min_version)
@@ -667,24 +724,31 @@ class AvaultAgentManager:
                     "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
                 )
             if state == "indeterminate":
-                raise AvaultAgentError(
+                raise AvaultAgentIndeterminateError(
                     "resident avault agent socket probe was inconclusive; refusing to rotate live agent"
                 )
             if state == "current":
-                live_fp = self._socket_fingerprint()
-                if live_fp is not None and self.serves_current_binary(fingerprint=live_fp, min_version=min_version):
+                verified_state = self._verify_current_live_agent_locked(min_version=min_version)
+                if verified_state == "current":
                     return
+                state = verified_state
             for attempt in range(2):
-                state = self.inspect_live_agent(min_version=min_version)
-                if state == "storage_unavailable":
-                    raise AvaultAgentReceiptStorageError(
-                        "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
-                    )
-                if state == "indeterminate":
-                    raise AvaultAgentError(
-                        "resident avault agent socket probe was inconclusive; refusing to rotate live agent"
-                    )
-                if self._has_existing_agent_locked() or state == "mismatch":
+                if attempt > 0:
+                    state = self.inspect_live_agent(min_version=min_version)
+                    if state == "storage_unavailable":
+                        raise AvaultAgentReceiptStorageError(
+                            "resident avault agent receipt storage is unavailable; refusing to rotate live agent"
+                        )
+                    if state == "indeterminate":
+                        raise AvaultAgentIndeterminateError(
+                            "resident avault agent socket probe was inconclusive; refusing to rotate live agent"
+                        )
+                    if state == "current":
+                        verified_state = self._verify_current_live_agent_locked(min_version=min_version)
+                        if verified_state == "current":
+                            return
+                        state = verified_state
+                if state == "mismatch" or (state == "absent" and self._has_existing_agent_locked()):
                     on_mismatch()
                 try:
                     self.ensure_running()
@@ -693,8 +757,8 @@ class AvaultAgentManager:
                         continue
                     on_mismatch()
                     raise
-                live_fp = self._socket_fingerprint()
-                if live_fp is not None and self.serves_current_binary(fingerprint=live_fp, min_version=min_version):
+                post_state = self._verify_current_live_agent_locked(min_version=min_version)
+                if post_state == "current":
                     return
                 if attempt == 0:
                     continue
@@ -706,21 +770,24 @@ class AvaultAgentManager:
 
     def reset(self) -> Any:
         with self.lifecycle_lock(create_parent=False):
-            # Validate receipt storage and lock state BEFORE mutating or terminating any process
-            # so unavailable receipt storage fails closed without destroying a live owned agent.
+            # Complete ALL preflight checks (symlink, flock, single receipt read) BEFORE
+            # mutating or terminating any process so a deferred reset never causes any
+            # destructive side effect.
+            preflight_receipt: Any = None
             if os.name != "nt":
                 if _socket_path_has_untrusted_symlink(self.socket_path):
                     return RESET_DEFERRED
                 if fcntl is not None and self._file_lock_fd is None:
                     return RESET_DEFERRED
                 try:
-                    self._read_receipt_or_raise()
+                    preflight_receipt = self._read_receipt_or_raise()
                 except AvaultAgentReceiptStorageError:
                     return RESET_DEFERRED
             self._terminate_process_locked()
-            reaped = self._reap_superseded_agents_locked(keep_live_owner=False)
-            if reaped is RESET_DEFERRED:
-                return RESET_DEFERRED
+            reaped = self._reap_superseded_agents_locked(
+                keep_live_owner=False,
+                validated_receipt=preflight_receipt,
+            )
             self._spawned_launch = None
             self._spawned_store_args = None
             self._spawned_fingerprint = None
@@ -746,17 +813,25 @@ class AvaultAgentManager:
             reaped = self._reap_superseded_agents_locked(keep_live_owner=keep_live_owner)
             return reaped if isinstance(reaped, int) else 0
 
-    def _reap_superseded_agents_locked(self, *, keep_live_owner: bool) -> Any:
+    def _reap_superseded_agents_locked(
+        self,
+        *,
+        keep_live_owner: bool,
+        validated_receipt: Any = _RECEIPT_UNSET,
+    ) -> Any:
         if os.name == "nt":
             return 0
-        if _socket_path_has_untrusted_symlink(self.socket_path):
-            return RESET_DEFERRED
-        if fcntl is not None and self._file_lock_fd is None:
-            return RESET_DEFERRED
-        try:
-            receipt = self._read_receipt_or_raise()
-        except AvaultAgentReceiptStorageError:
-            return RESET_DEFERRED
+        if validated_receipt is _RECEIPT_UNSET:
+            if _socket_path_has_untrusted_symlink(self.socket_path):
+                return RESET_DEFERRED
+            if fcntl is not None and self._file_lock_fd is None:
+                return RESET_DEFERRED
+            try:
+                receipt = self._read_receipt_or_raise()
+            except AvaultAgentReceiptStorageError:
+                return RESET_DEFERRED
+        else:
+            receipt = validated_receipt
         if keep_live_owner or receipt is None:
             return 0
         if (
@@ -901,6 +976,32 @@ class AvaultAgentManager:
         self._terminate_process_locked()
         raise AvaultAgentError("timed out waiting for avault agent socket")
 
+    def _probe_current_fingerprint(self, *, min_version: str | None = None) -> tuple[str, str | None]:
+        """Probe a live attested agent for its fingerprint without collapsing timeouts to mismatch."""
+        for timeout in (0.5, 2.0):
+            try:
+                client = self.direct_client(timeout=timeout, min_version=min_version)
+                payload = client.pubkey()
+                fp = payload.get("fingerprint")
+                if isinstance(fp, str) and fp:
+                    return "ok", fp
+                return "indeterminate", None
+            except AvaultAgentReceiptStorageError:
+                return "storage_unavailable", None
+            except AvaultAgentBinaryMismatchError:
+                return "mismatch", None
+            except AvaultAgentIndeterminateError:
+                continue
+            except AvaultAgentError as exc:
+                lowered = str(exc).lower()
+                if any(
+                    marker in lowered
+                    for marker in ("no such file", "connection refused", "not found", "not running")
+                ):
+                    return "absent", None
+                continue
+        return "indeterminate", None
+
     def _socket_fingerprint(self, *, expected_pid: int | None = None) -> str | None:
         if expected_pid is None:
             try:
@@ -997,6 +1098,19 @@ def _socket_peer_credentials(sock: socket.socket) -> tuple[int | None, int | Non
     except OSError:
         return None, None
     return None, None
+
+
+def _pid_is_definitely_gone(pid: int) -> bool:
+    """Return True only when the OS confirms ``pid`` no longer exists."""
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
 
 
 def _socket_peer_pid(sock: socket.socket) -> int | None:
