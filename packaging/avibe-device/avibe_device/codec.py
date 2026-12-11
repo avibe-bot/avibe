@@ -158,6 +158,7 @@ class Utterance:
         self.onset_frame: int | None = None
         self.end_frame: int | None = None
         self.onset_at: float | None = None
+        self.candidate_end_level = 0  # The end level in force at onset: every end path judges by it.
         self.false_onsets = 0
         self.short_bursts = 0
         self.above = 0  # Pre-onset frames at or above the start level.
@@ -204,6 +205,7 @@ class Utterance:
             self.onset_at = time.monotonic()
             self.frames = list(self.preroll)
             self.silence = 0
+            self.candidate_end_level = self.end_level
             window = self.levels[max(0, self.onset_frame - PREROLL_FRAMES):]
             self.confirmed = self.confirmed or max(window) >= STEADY_RATIO * max(1, min(window))
             return None
@@ -212,46 +214,54 @@ class Utterance:
             restarted = self._confirm(level)
             if restarted is not None or not self.started:
                 return restarted
-        self.silence = 0 if level >= self.end_level else self.silence + 1
+        self.silence = 0 if level >= self.candidate_end_level else self.silence + 1
         if self.silence >= END_SILENCE_FRAMES:
             return self._finish(len(self.levels) - END_SILENCE_FRAMES, "silence")
         if self.fixed is None and len(self.levels) - self.onset_frame > STEADY_FRAMES:
             window = self.levels[-STEADY_FRAMES:]
-            if min(window) >= self.end_level and max(window) < STEADY_RATIO * max(1, min(window)):
+            if min(window) >= self.candidate_end_level and max(window) < STEADY_RATIO * max(1, min(window)):
                 # 1.5 s of unchanging energy keeps no speaker going: the room changed (a fan, a hum).
-                # It becomes floor, and what came before it is judged on its own.
+                # What came before it is judged first, by the levels it was captured under; only
+                # then does the new room become floor.
+                ended = self._finish(len(self.levels) - STEADY_FRAMES, "silence")
                 self._learn(window)
-                return self._finish(len(self.levels) - STEADY_FRAMES, "silence")
+                return ended
         if len(self.frames) >= MAX_FRAMES:
-            return self._finish(len(self.levels), "max")
+            return self._finish(len(self.levels) - self.silence, "max")
         return None
 
     def _finish(self, end_frame: int, reason: str) -> str | None:
-        """End the utterance at ``end_frame``, unless what it holds is not speech (adaptive only)."""
+        """The one way a candidate ends, on every path (quiet, steady room, 10 s, wall clock): keep
+        it as speech, or drop it (adaptive only) when its start was never confirmed, or it is too
+        short or too sparse for words. ``end_frame`` is just past its last voiced frame on every
+        path, and it is judged by the end level in force at its onset, never a floor learned later."""
         span = self.levels[self.onset_frame:end_frame]
-        voiced = sum(1 for value in span if value >= self.end_level)
+        voiced = sum(1 for value in span if value >= self.candidate_end_level)
+        if self.fixed is None and not self.confirmed:
+            self.false_onsets += 1
+            return self._drop()
         if self.fixed is None and (voiced < MIN_VOICED_FRAMES or voiced < VOICED_SHARE * len(span)):
-            # Too short or too sparse for words (a knock, keystrokes, the speaker's tail): forget the
-            # start and keep listening; nothing is transcribed.
+            # Too short or too sparse for words (a knock, keystrokes, the speaker's tail).
             self.short_bursts += 1
-            self.started = self.confirmed = False
-            self.onset, self.onset_frame, self.onset_at, self.silence = 0, None, None, 0
-            self.preroll, self.frames = self.frames[-PREROLL_FRAMES:], []
-            return "no_speech" if len(self.levels) >= NO_SPEECH_FRAMES else None
+            return self._drop()
         self.end_frame = end_frame
         self.voiced_frames = voiced
         return reason
 
+    def _drop(self) -> str | None:
+        """Forget the candidate and keep listening; nothing is transcribed."""
+        self.started = self.confirmed = False
+        self.onset, self.onset_frame, self.onset_at, self.silence = 0, None, None, 0
+        self.preroll, self.frames = self.frames[-PREROLL_FRAMES:], []
+        return "no_speech" if len(self.levels) >= NO_SPEECH_FRAMES else None
+
     def expire(self) -> str:
         """The wall clock ran out before the frames did (the device stopped sending). A candidate
-        is judged exactly as at a frame end: unconfirmed, too short or too sparse is no speech."""
-        if self.started and (self.fixed is not None or self.confirmed):
-            if self._finish(len(self.levels), "wall_max") == "wall_max":
-                return "wall_max"
-        elif self.started:
-            self.false_onsets += 1
+        is judged exactly as at a frame end, by the same finalizer; otherwise it is no speech."""
+        if self.started and self._finish(len(self.levels) - self.silence, "wall_max") == "wall_max":
+            return "wall_max"
         self.started = self.confirmed = False
-        self.onset, self.onset_frame, self.onset_at = 0, None, None
+        self.onset, self.onset_frame, self.onset_at, self.silence = 0, None, None, 0
         self.frames = []
         return "wall_no_speech"
 
@@ -268,7 +278,7 @@ class Utterance:
         # The steady stretch was the room: learn it, forget the start, judge this frame afresh.
         self.false_onsets += 1
         self._learn(self.levels[self.onset_frame:-1] if rose else self.levels[self.onset_frame:])
-        self.started, self.onset, self.onset_frame, self.onset_at = False, 0, None, None
+        self.started, self.onset, self.onset_frame, self.onset_at, self.silence = False, 0, None, None, 0
         self.preroll, self.frames = self.frames[-PREROLL_FRAMES:], []
         if rose and level >= self.start_level:
             self.onset = 1

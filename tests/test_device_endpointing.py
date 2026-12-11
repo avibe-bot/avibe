@@ -238,6 +238,92 @@ def test_short_sounds_on_a_quiet_board_are_not_speech(name, samples):
     assert utterance.stats()["buffered_ms"] == 0
 
 
+QUIET_BOARD = [4, 5, 6, 3, 4, 5]
+SAYING = speech(1.0, 900, 4, 110)  # ~0.6 s of voiced frames rising and falling.
+
+
+def ending(samples, *, stall=False):
+    utterance = endpoint.Utterance(None, QUIET_BOARD)
+    reason = None
+    for pcm in pack(samples):
+        reason = utterance.feed(pcm)
+        if reason:
+            break
+    if reason is None and stall:
+        reason = utterance.expire()
+    return reason, utterance
+
+
+# Every way a candidate can end, each with speech that must be kept and non-speech that must be
+# dropped. They all go through one finalizer, judged by the levels in force at the candidate's onset.
+@pytest.mark.parametrize(("path", "samples", "stall", "kept", "reason"), [
+    ("quiet", noise(0.3, 4, 111) + SAYING + noise(1.0, 4, 112), False, True, "silence"),
+    ("quiet", noise(0.3, 4, 113) + burst(0.12, 6000, 114) + noise(6, 4, 115), False, False, "no_speech"),
+    ("steady room", noise(0.3, 4, 116) + SAYING + noise(2.0, 1000, 117), False, True, "silence"),
+    ("steady room", noise(0.3, 4, 118) + noise(6, 1000, 119), False, False, "no_speech"),
+    ("ten seconds", speech(12, 3000, 4, 120, syllables=5), False, True, "max"),
+    ("ten seconds", clicks(12, 5, 121, every=(0.25, 0.45)), False, False, "no_speech"),
+    ("wall clock", noise(0.3, 4, 122) + speech(0.9, 900, 4, 123), True, True, "wall_max"),
+    ("wall clock", noise(0.3, 4, 124) + burst(0.12, 6000, 125) + noise(0.06, 4, 126), True, False, "wall_no_speech"),
+])
+def test_every_end_path_keeps_speech_and_drops_the_rest(path, samples, stall, kept, reason):
+    ended, utterance = ending(samples, stall=stall)
+    assert ended == reason, (path, utterance.stats())
+    assert bool(utterance.frames) is kept and utterance.started is kept, path
+    if kept:
+        assert utterance.stats()["voiced_ms"] >= endpoint.MIN_VOICED_FRAMES * endpoint.FRAME_MS
+
+
+def flat_frames(*runs):
+    """Constant-level frames: (count, rms) runs, deterministic, for exact path comparisons."""
+    out = []
+    for count, rms in runs:
+        frame = struct.pack("<960h", *[int(rms * math.sqrt(2) * math.sin(2 * math.pi * 180 * i / RATE)) for i in range(960)])
+        out += [frame] * count
+    return out
+
+
+@pytest.mark.parametrize("stall_after", list(range(0, 13)))
+def test_the_verdict_does_not_depend_on_when_the_frames_stop(stall_after):
+    """A short reply judged on the quiet path, or cut off by the wall clock anywhere in the quiet
+    after it, gets the same verdict: the span ends at the last voiced frame on every path."""
+    frames = flat_frames((10, 5), (8, 800), (stall_after, 5))
+    utterance = endpoint.Utterance(None, QUIET_BOARD)
+    reason = None
+    for pcm in frames:
+        reason = utterance.feed(pcm)
+        if reason:
+            break
+    if reason is None:
+        reason = utterance.expire()
+    assert reason in {"silence", "wall_max"} and utterance.stats()["voiced_ms"] == 8 * endpoint.FRAME_MS
+
+
+@pytest.mark.parametrize("stall", [False, True], ids=["quiet path", "wall clock"])
+def test_an_unconfirmed_start_is_never_speech_on_any_path(stall):
+    """Opens loud with no quiet preroll and never clearly falls back or rises: unconfirmed."""
+    frames = flat_frames((8, 160), (12 if not stall else 6, 90))
+    utterance = endpoint.Utterance(None, [50] * 6)
+    reason = None
+    for pcm in frames:
+        reason = utterance.feed(pcm)
+        if reason:
+            break
+    if reason is None and stall:
+        reason = utterance.expire()
+    assert reason in {None, "wall_no_speech"} and not utterance.started and utterance.frames == []
+    assert utterance.stats()["false_onsets"] == 1
+
+
+def test_a_new_room_level_never_judges_the_speech_before_it():
+    """Codex repro: speech followed by a steady RMS 1000 room was dropped once the room became floor."""
+    samples = noise(0.3, 4, 127)
+    samples += [v for i in range(10) for v in noise(0.06, 300 if i % 2 else 900, 128 + i)]
+    samples += noise(2.0, 1000, 140)
+    ended, utterance = ending(samples)
+    assert ended == "silence" and utterance.stats()["floor"] >= 800  # Kept, then the room was learned.
+
+
 def test_bounds_hold_for_any_frame_sequence():
     """Whatever arrives, a round ends within no-speech + the steady guard + max frames."""
     rng = random.Random(7)
