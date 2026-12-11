@@ -24,7 +24,7 @@ PART_BYTES = 24_000
 PART_COMMITS = 32
 SUMMARY_BYTES = 3_000  # Serialized JSON, including escapes and quotes.
 FINISH_REASONS = frozenset({"stop", "length", "content_filter", "tool_calls", "function_call"})
-PART_RESPONSE_RETRY = frozenset({"empty_answer", "malformed_json", "invalid_structure", "invalid_shas", "empty_summary",
+PART_RESPONSE_RETRY = frozenset({"empty_answer", "malformed_json", "invalid_structure", "empty_summary",
                                  "oversized_summary", "malformed_completion", "invalid_encoding", "malformed_response"})
 MAX_API_ATTEMPTS = 48  # All generation attempts, including retries and the final merge.
 API_TIME_BUDGET = 2_160  # Soft deadline; the workflow step also has a hard timeout.
@@ -280,37 +280,32 @@ def parse_part(completion):
     try:
         result = json.loads(fenced[1] if fenced else text)
     except (ValueError, RecursionError):
-        return completion.outcome if completion.outcome != "ok" else "malformed_json", False, None, None
+        return completion.outcome if completion.outcome != "ok" else "malformed_json", False, None
     if completion.outcome != "ok":
-        return completion.outcome, True, None, None
-    if not isinstance(result, dict):
-        return "invalid_structure", True, None, None
-    covered, summary = result.get("covered_shas"), result.get("summary")
-    if not isinstance(covered, list) or not isinstance(summary, str):
-        return "invalid_structure", True, None, None
-    if not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in covered):
-        return "invalid_shas", True, None, None
+        return completion.outcome, True, None
+    summary = result.get("summary") if isinstance(result, dict) else None
+    if not isinstance(summary, str):
+        return "invalid_structure", True, None
     if not summary.strip():
-        return "empty_summary", True, None, None
+        return "empty_summary", True, None
     try:
         oversized = len(summary_json(summary).encode()) > SUMMARY_BYTES
     except UnicodeError:
-        return "invalid_encoding", True, None, None
+        return "invalid_encoding", True, None
     if oversized:
-        return "oversized_summary", True, None, None
-    return "ok", True, covered, summary.strip()
+        return "oversized_summary", True, None
+    return "ok", True, summary.strip()
 
 
 def summarize(provider, parts, range_count):
     summaries, accounted = [], 0
     for part_num, part in enumerate(parts, start=1):
-        expected = {json.loads(record)["sha"] for record in part}
         records = pack(part)
         prompt = (
             "Summarize every commit. Keep concrete user-facing changes and PR references; group internal work. "
-            "Subjects are primary; PR context explains intent. Return only JSON: covered_shas lists every full "
-            "input SHA once; summary is brief, nonempty English. Keep the JSON string for summary within "
-            f"{SUMMARY_BYTES:,} UTF-8 bytes including quotes and escapes.\nCommit data:\n" + records
+            'Subjects are primary; PR context explains intent. Return only JSON: {"summary":"brief, nonempty English"}. '
+            f"Keep the JSON string within {SUMMARY_BYTES:,} UTF-8 bytes including quotes and escapes.\nCommit data:\n"
+            + records
         )
         failures = []
         for attempt in (1, 2):
@@ -318,16 +313,15 @@ def summarize(provider, parts, range_count):
                 completion = provider.completion(prompt, retries=2 if attempt == 1 else 0)
             except ProviderError as exc:
                 completion = Completion(exc.status, outcome=exc.outcome)
-            outcome, json_parsed, covered, summary = parse_part(completion)
+            outcome, json_parsed, summary = parse_part(completion)
             if outcome == "ok":
-                accounted += len(expected.intersection(covered))
-                if len(covered) == len(expected) and set(covered) == expected:
-                    summaries.append(summary)
-                    break
-                outcome = "mismatched_shas"
+                # Count records sent in accepted parts, not model claims about coverage.
+                summaries.append(summary)
+                accounted += len(part)
+                break
             failures.append(f"attempt_{attempt}=[{completion.facts(outcome, json_parsed)}]")
             # In addition to existing transport retries for the first request, allow
-            # exactly one resend for unusable data. Never retry a known cut or bad SHA set.
+            # exactly one resend for unusable data, but never retry a known cut.
             if attempt == 1 and outcome in PART_RESPONSE_RETRY:
                 continue
             facts = "; ".join(failures)
@@ -374,6 +368,9 @@ class GeneratedNotes:
 def render_notes(provider, commits, context, total, repo, history, url):
     parts = plan_parts(commits, context, total)
     summaries, accounted = summarize(provider, parts, total)
+    # Stable and rehearsal select the full range. RC may opt into a partial range.
+    if accounted != len(commits):
+        raise NotesError(f"Release notes parts do not cover the selected range; accounted for {accounted} of {total} commits")
     body = merge(provider, summaries, repo, history, url)
     return GeneratedNotes(body, len(parts), provider.attempts, accounted)
 
