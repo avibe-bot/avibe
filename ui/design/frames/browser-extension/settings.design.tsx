@@ -30,7 +30,7 @@ const iphone: Device = {
 };
 const extension: Device = {
   id: 'chrome-ext', group: 'mine', kind: 'browser', name: 'Chrome · MacBook Pro', account,
-  client: { kind: 'browser', platform: tx('Avibe 扩展 1.0.0', 'Avibe extension 1.0.0') },
+  client: { kind: 'browser', platform: tx('Avibe 扩展 v1.0.0', 'Avibe extension v1.0.0') },
   online: { path: 'tunnel', ms: 110 }, signedInAt: ago(2 * 24 * 60), functions: [],
 };
 const offline: Device = { ...extension, online: undefined, lastActiveAt: ago(3 * 60) };

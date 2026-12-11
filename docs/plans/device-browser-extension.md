@@ -98,7 +98,7 @@ The frames are code in `ui/design/frames/browser-extension/` (status `proposed`)
 
 | Frame | What it shows |
 | --- | --- |
-| `browser-extension/settings/list` | The browser as a row: name, "Browser · Avibe extension 1.0.0", online over the tunnel. |
+| `browser-extension/settings/list` | The browser as a row: name, "Browser · Avibe extension v1.0.0", online over the tunnel. |
 | `browser-extension/settings/list-offline` | The same row when the extension is not connected: last seen. |
 | `browser-extension/settings/add-browser` | The second way in, drawn inside the shipped 「添加设备」 dialog: a "Browser" option next to iPhone, Android and another computer, with "Install the Avibe extension" (Chrome Web Store) and three steps: install it in Chrome, sign in, tick the instance and press "Connect selected". Phone browsers cannot install extensions. |
 | `browser-extension/settings/detail` | The shipped detail with proposed data. |

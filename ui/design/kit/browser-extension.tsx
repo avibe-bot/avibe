@@ -203,7 +203,7 @@ function ThisTab({ title, origin, tag }: { title: string; origin: string; tag?: 
 const footerLinks = (t: T, manage = true) => (
   <>
     {manage && <span>{t('管理实例', 'Manage instances')}</span>}
-    <span className="ml-auto">{t('扩展 1.0.0', 'Extension 1.0.0')}</span>
+    <span className="ml-auto">{t('v1.0.0', 'v1.0.0')}</span>
   </>
 );
 
