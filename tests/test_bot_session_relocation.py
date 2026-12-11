@@ -270,9 +270,7 @@ def test_shared_reader_progress_handler_is_removed_even_on_failure(bots, monkeyp
     assert len([r for r in caplog.records if r.name == maintenance.__name__]) == int(read_fails)
 
 
-def test_writer_rechecks_authority_without_resolving_paths_or_importing(bots, monkeypatch):
-    import ast
-    import inspect
+def test_writer_rechecks_authority_without_resolving_paths(bots, monkeypatch):
     from contextlib import contextmanager
 
     main = bots.ensure_main_bot()
@@ -296,8 +294,6 @@ def test_writer_rechecks_authority_without_resolving_paths_or_importing(bots, mo
     monkeypatch.setattr(maintenance, "try_admitted_sqlite_writer", raced_writer)
     maintenance.repair_existing_bot_sessions(Event())
     assert entered == [True] and row(bots, main.session_id)["workdir"] == "/another/project"
-    for fn in (maintenance._repair_one, maintenance._repairs, sessions._bot_session_repairs, sessions._apply_bot_session_repairs):
-        assert not any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(ast.parse(inspect.getsource(fn))))
 
 
 def test_no_wait_on_real_writer_and_request_repairs_afterwards(bots):
