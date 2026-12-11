@@ -114,6 +114,7 @@ import {
 import { prefersReducedMotion } from '../../lib/motion';
 import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, type ScrollAnchor } from '../../lib/transcriptScrollAnchor';
 import { BeforeCommit, HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, SIDE_ATTRIBUTE, useTranscriptMotion, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
+import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { useDisclosure } from '../../lib/motion';
 import { AgentRoutePicker } from './AgentRoutePicker';
@@ -968,6 +969,7 @@ export const ChatPage: React.FC = () => {
   // settle fetch schedules exactly one bounded retry (the next settle also rebuilds).
   const activityRefreshInFlightRef = useRef(false);
   const activityRefreshPendingRef = useRef(false);
+  const activityRefreshPendingPrefetchRef = useRef<Promise<{ groups: TurnActivityGroupWire[] }> | null>(null);
   // Cross-cycle dedup state for repeated idle turn-state reconciliation ticks.
   const activityRecoverySeqRef = useRef(0);
   const backgroundActivitySigRef = useRef(backgroundActivitySignature(emptyRuntimeState()));
@@ -980,7 +982,7 @@ export const ChatPage: React.FC = () => {
   const activityRetryTimerRef = useRef<number | null>(null);
   // Latest ``scheduleActivityRefresh`` (assigned below) so its own async resolution
   // can re-enter for the trailing / retry pass without a definition cycle.
-  const scheduleActivityRefreshRef = useRef<(isRetry?: boolean) => void>(() => {});
+  const scheduleActivityRefreshRef = useRef<(isRetry?: boolean, prefetched?: Promise<{ groups: TurnActivityGroupWire[] }>) => void>(() => {});
   // Advance the live-buffer state machine + mirror it into render state. The ref is
   // updated synchronously so same-tick reads (generation, settled) are current.
   const dispatchLive = useCallback((event: LiveActivityEvent) => {
@@ -1052,7 +1054,10 @@ export const ChatPage: React.FC = () => {
   // is only touched when the resolution is still for the CURRENT generation (a newer
   // turn.start bumped it → a late resolution is a structural no-op).
   const refreshActivity = useCallback(
-    async (issuedGen: number): Promise<boolean> => {
+    async (
+      issuedGen: number,
+      prefetched?: Promise<{ groups: TurnActivityGroupWire[] }>,
+    ): Promise<boolean> => {
       const sid = sessionIdRef.current;
       if (!sid || !showAgentActivityRef.current) return true;
       const epochAtRequest = turnEpochRef.current;
@@ -1071,7 +1076,7 @@ export const ChatPage: React.FC = () => {
       inFlightIdleActivitySummaryRef.current = idleMarkerAtRequest;
       let res: { groups: TurnActivityGroupWire[] };
       try {
-        res = await api.getSessionActivity(sid);
+        res = await (prefetched ?? api.getSessionActivity(sid));
       } catch {
         if (inFlightIdleActivitySummaryRef.current === idleMarkerAtRequest) {
           inFlightIdleActivitySummaryRef.current = null;
@@ -1150,19 +1155,22 @@ export const ChatPage: React.FC = () => {
   // interpreted against the latest controller foreground state at commit time. On
   // a transient failure schedule one bounded retry (the next settle also rebuilds).
   const scheduleActivityRefresh = useCallback(
-    (isRetry = false) => {
+    (isRetry = false, prefetched?: Promise<{ groups: TurnActivityGroupWire[] }>) => {
       if (!showAgentActivityRef.current) return;
       if (activityRefreshInFlightRef.current) {
         activityRefreshPendingRef.current = true;
+        if (prefetched) activityRefreshPendingPrefetchRef.current = prefetched;
         return;
       }
       activityRefreshInFlightRef.current = true;
       const issuedGen = liveStateRef.current.gen;
-      void refreshActivity(issuedGen).then((ok) => {
+      void refreshActivity(issuedGen, prefetched).then((ok) => {
         activityRefreshInFlightRef.current = false;
         if (activityRefreshPendingRef.current) {
           activityRefreshPendingRef.current = false;
-          scheduleActivityRefreshRef.current(false);
+          const nextPrefetched = activityRefreshPendingPrefetchRef.current ?? undefined;
+          activityRefreshPendingPrefetchRef.current = null;
+          scheduleActivityRefreshRef.current(false, nextPrefetched);
         } else if (ok === false && !isRetry && activityRetryTimerRef.current === null) {
           activityRetryTimerRef.current = window.setTimeout(() => {
             activityRetryTimerRef.current = null;
@@ -1195,6 +1203,7 @@ export const ChatPage: React.FC = () => {
         setLoadingActivity({});
         setActivityError({});
         activityRefreshPendingRef.current = false;
+        activityRefreshPendingPrefetchRef.current = null;
         lastIdleActivitySummaryRef.current = null;
         inFlightIdleActivitySummaryRef.current = null;
         if (activityRetryTimerRef.current !== null) {
@@ -1867,6 +1876,18 @@ export const ChatPage: React.FC = () => {
           && committedTranscriptReadGenerationRef.current === generation
           && isChatSnapshotPainted() === painted;
       };
+      // Start the server page read immediately in parallel with IndexedDB and
+      // momentum-settle waits when online (not reading from an offline painted
+      // snapshot), so paging never pays a serial IDB + settle + network waterfall.
+      type ServerPageResult =
+        | { ok: true; value: Awaited<ReturnType<typeof api.listSessionMessages>> }
+        | { ok: false; error: unknown };
+      const serverRead: Promise<ServerPageResult> | null = !painted
+        ? api.listSessionMessages(sessionId, { limit: OLDER_PAGE_SIZE, beforeId: olderCursor }).then(
+            (value) => ({ ok: true as const, value }),
+            (error: unknown) => ({ ok: false as const, error }),
+          )
+        : null;
       const local = head && head.id === olderCursor ? await readLocalStoreOlder(sessionId, head, OLDER_PAGE_SIZE) : null;
       if (sessionId !== sessionIdRef.current) return true; // switched chats mid-read
       // A live window landed while the store answered (the bootstrap after a
@@ -1895,17 +1916,16 @@ export const ChatPage: React.FC = () => {
         setHistoryGap(true);
         return false;
       };
-      if (painted) {
+      if (painted || !serverRead) {
         const more = fromDevice();
         // At the end of what is saved, the bootstrap that could not answer is the
         // way past it: try it again (it replaces everything shown when it lands).
         if (!more) retryBootstrapRef.current();
         return more;
       }
-      let res: Awaited<ReturnType<typeof api.listSessionMessages>>;
-      try {
-        res = await api.listSessionMessages(sessionId, { limit: OLDER_PAGE_SIZE, beforeId: olderCursor });
-      } catch (error) {
+      const serverResult = await serverRead;
+      if (!serverResult.ok) {
+        const error = serverResult.error;
         if (sessionId !== sessionIdRef.current) return true;
         if (serverUnreachable(error)) return fromDevice();
         // The server answered with a refusal: the saved rows shown ahead of it go,
@@ -1920,6 +1940,7 @@ export const ChatPage: React.FC = () => {
         setHistoryGap(false);
         return false;
       }
+      const res = serverResult.value;
       if (sessionId !== sessionIdRef.current) return true; // switched chats mid-fetch
       const older = res.messages.filter(isTranscriptMessage);
       // The server's page speaks for the stretch the saved rows showed: its rows
@@ -2059,14 +2080,24 @@ export const ChatPage: React.FC = () => {
   useEffect(() => {
     restoreReaderRef.current = { principal: readerPrincipal ?? null, provisional: readerProvisional };
     if (!sessionId || hydratedTranscriptSessionId !== sessionId || !writable) return;
+    let pass = restorePassRef.current;
+    // Steady-state fast path: once this session's initial unacknowledged-send
+    // check has finished with nothing to restore or retry, avoid scanning all
+    // 300 messages on every subsequent message/queue update.
+    if (pass?.sessionId === sessionId && pass.sends.size === 0 && !pass.retry && !pass.running) {
+      return;
+    }
     const held = new Set<string>();
-    for (const row of [...messages, ...queue]) {
+    for (const row of messages) {
+      const clientId = clientMessageIdOf(row);
+      if (clientId) held.add(clientId);
+    }
+    for (const row of queue) {
       const clientId = clientMessageIdOf(row);
       if (clientId) held.add(clientId);
     }
     heldClientIdsRef.current = { sessionId, ids: held };
     if (!composerRef.current) return;
-    let pass = restorePassRef.current;
     if (pass?.sessionId === sessionId) {
       for (const clientId of pass.streamed) held.add(clientId);
       for (const [clientId, send] of pass.sends) {
@@ -2317,6 +2348,17 @@ export const ChatPage: React.FC = () => {
       const epochAtRequest = turnEpochRef.current;
       const claimQueueSnapshot = beginQueueSnapshotRead(sessionId);
       const queueRead = queueReadGenerationRef.current;
+      // When Agent Activity is already known to be enabled (e.g., switching
+      // between chats), start the durable activity summary read in parallel
+      // with bootstrap so session switching never pays a 2-RTT serial waterfall.
+      let prefetchedActivity: Promise<{ groups: TurnActivityGroupWire[] }> | null = null;
+      if (showAgentActivityRef.current) {
+        prefetchedActivity = api.getSessionActivity(sessionId);
+        // Attach a no-op rejection handler so an early bailout (cancelled route,
+        // bootstrap failure, or global toggle turned off elsewhere) never surfaces
+        // an unhandled promise rejection.
+        void prefetchedActivity.catch(() => undefined);
+      }
       const bootstrap = await api.getSessionBootstrap(sessionId);
       // Drop a response if the user switched chats or a newer bootstrap for
       // this route began while it was in flight.
@@ -2441,7 +2483,7 @@ export const ChatPage: React.FC = () => {
       // Reconcile only after restoring the live generation above, so a recovered
       // running turn's history request is tagged with the generation it belongs to.
       if (activityEnabled) {
-        scheduleActivityRefresh();
+        scheduleActivityRefresh(false, prefetchedActivity ?? undefined);
       } else {
         setActivityGroups([]);
       }
@@ -2566,6 +2608,7 @@ export const ChatPage: React.FC = () => {
     setLoadingActivity({});
     setActivityError({});
     activityRefreshPendingRef.current = false;
+    activityRefreshPendingPrefetchRef.current = null;
     lastIdleActivitySummaryRef.current = null;
     inFlightIdleActivitySummaryRef.current = null;
     if (activityRetryTimerRef.current !== null) {
@@ -2815,7 +2858,11 @@ export const ChatPage: React.FC = () => {
   }, [api, hasSessionId, workbenchEventsCallbacksRef]);
 
   useEffect(() => {
-    setRuntimeState((current) => ({ ...current, pending_input_count: queue.length }));
+    setRuntimeState((current) => (
+      current.pending_input_count === queue.length
+        ? current
+        : { ...current, pending_input_count: queue.length }
+    ));
   }, [queue.length]);
 
   // Returning to visible after being hidden invalidates the idle-reconcile
@@ -3766,6 +3813,7 @@ export const ChatPage: React.FC = () => {
   // happens to bring the same count back is new. The refusal is recorded after
   // the Inbox has put the count back, so its own clear is never seen after it.
   const refusedReadRef = useRef<{ sessionId: string; count: number } | null>(null);
+  const currentSessionInboxUnread = sessionId ? unreadBySession[sessionId] ?? 0 : 0;
   useEffect(() => {
     // Org members without chat capability are viewers; viewing must not
     // consume the owner's unread state.
@@ -3782,8 +3830,7 @@ export const ChatPage: React.FC = () => {
       refusedReadRef.current = null;
       return;
     }
-    const inboxCount = sessionId ? unreadBySession[sessionId] ?? 0 : 0;
-    const count = Math.max(inboxCount, bootstrapUnreadPendingClear);
+    const count = Math.max(currentSessionInboxUnread, bootstrapUnreadPendingClear);
     if (!sessionId || count <= 0) {
       refusedReadRef.current = null;
       return;
@@ -3799,7 +3846,7 @@ export const ChatPage: React.FC = () => {
     });
   }, [
     sessionId,
-    unreadBySession,
+    currentSessionInboxUnread,
     bootstrapUnreadPendingClear,
     markInboxRead,
     loading,
@@ -6325,6 +6372,80 @@ export const Transcript = memo(function Transcript({
     (messageId: string, open: boolean) => setRowIdsOpen([messageId], open),
     [setRowIdsOpen],
   );
+  const messageById = useMemo(() => {
+    const map = new Map<string, WorkbenchMessage>();
+    for (const message of messages) map.set(message.id, message);
+    return map;
+  }, [messages]);
+  const removedFallback = t('common.removedAssistant');
+  const rowAuthorMetaById = useMemo(() => {
+    const map = new Map<string, { agentDisplayName: string | null; agentBackend: string | null; sourceBotName: string | null }>();
+    for (const message of messages) {
+      // A reply keeps the Agent that wrote it, which a switch may have replaced.
+      // Never borrow the session's name for a reply marked removed without a
+      // per-message snapshot: pass the localized removed-assistant fallback only.
+      const author = message.author === 'agent'
+        ? messageAuthorAgent(message, agents, removedFallback)
+        : null;
+      const rowAgentDisplayName = author
+        ? author.displayName
+        : message.author_display_state === 'removed'
+          ? removedFallback
+          : agentDisplayName;
+      const sourceBot = message.source_session_id ? botForSession(message.source_session_id) : undefined;
+      const sourceBotName = sourceBot ? botDisplayName(sourceBot) : null;
+      map.set(message.id, {
+        agentDisplayName: rowAgentDisplayName,
+        agentBackend: author?.backend ?? agentBackend,
+        sourceBotName,
+      });
+    }
+    return map;
+  }, [messages, agents, removedFallback, agentDisplayName, agentBackend, botForSession, botDisplayName]);
+  const offloadIneligibleIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const message of messages) {
+      const vaultReqs = provisionRequestsByMessage.get(message.id);
+      if (!isMessageRowOffloadEligible(message, { hasVaultRequests: Boolean(vaultReqs && vaultReqs.length > 0) })) {
+        set.add(message.id);
+      }
+    }
+    return set;
+  }, [messages, provisionRequestsByMessage]);
+  const activeFindMessageId = find?.activeMatch?.messageId ?? null;
+  const findQueryTrimmed = find?.query?.trim() ?? '';
+  const findMatchedMessageIds = find?.matchedMessageIds;
+  const offloadPinnedIds = useMemo(() => {
+    const set = new Set<string>();
+    const tailStart = Math.max(0, messages.length - TAIL_KEEP_MOUNTED_COUNT);
+    for (let i = tailStart; i < messages.length; i += 1) {
+      set.add(messages[i].id);
+    }
+    for (const id of pendingIds) set.add(id);
+    if (highlightedId) set.add(highlightedId);
+    if (jumpTarget) set.add(jumpTarget);
+    if (unreadJumpTarget) set.add(unreadJumpTarget);
+    if (unreadDividerMessageId) set.add(unreadDividerMessageId);
+    if (findQueryTrimmed && findMatchedMessageIds) {
+      for (const id of findMatchedMessageIds) set.add(id);
+      if (activeFindMessageId) set.add(activeFindMessageId);
+    }
+    for (const id of openRowIds) set.add(id);
+    for (const id of openGroupIds) set.add(id);
+    return set;
+  }, [
+    messages,
+    pendingIds,
+    highlightedId,
+    jumpTarget,
+    unreadJumpTarget,
+    unreadDividerMessageId,
+    findQueryTrimmed,
+    findMatchedMessageIds,
+    activeFindMessageId,
+    openRowIds,
+    openGroupIds,
+  ]);
   // A deep link or search hit opens the group it lands in, in the render that
   // carries it (so the jump below finds the row) and for good.
   if (jumpTarget && !openGroupIds.has(jumpTarget)) setGroupIdsOpen([jumpTarget], true);
@@ -6334,7 +6455,6 @@ export const Transcript = memo(function Transcript({
   }
   // An active in-conversation Find match inside a collapsed Harness group, row,
   // or folded notice run opens it so the highlighted text is visible to the reader.
-  const activeFindMessageId = find?.activeMatch?.messageId ?? null;
   if (activeFindMessageId && !openGroupIds.has(activeFindMessageId)) {
     const inGroup = transcriptItems.some(
       (item) => item.kind === 'harnessGroup' && item.members.some(({ message }) => message.id === activeFindMessageId),
@@ -6342,7 +6462,7 @@ export const Transcript = memo(function Transcript({
     if (inGroup) setGroupIdsOpen([activeFindMessageId], true);
   }
   if (activeFindMessageId && !openRowIds.has(activeFindMessageId)) {
-    const activeRow = messages.find((m) => m.id === activeFindMessageId);
+    const activeRow = messageById.get(activeFindMessageId);
     if (activeRow && chatRowKind(activeRow).kind === 'harness') {
       setRowIdsOpen([activeFindMessageId], true);
     }
@@ -6377,6 +6497,20 @@ export const Transcript = memo(function Transcript({
   // the group's head is brought back into view once it commits (see the layout
   // effect next to the anchor restore).
   const revealHarnessGroupRef = useRef<string | null>(null);
+  // Offload far-off-screen settled message bodies on long transcripts (>60 rows)
+  // once their exact height is measured, keeping every `[data-message-id]` wrapper
+  // in DOM for scroll anchoring, motion, and E2E invariants.
+  const offloadedHeights = useTranscriptRowOffload({
+    sessionId: session.id,
+    messages,
+    messageById,
+    messageFontSize,
+    scrollRef,
+    contentRef,
+    disabled: skeleton,
+    pinnedIds: offloadPinnedIds,
+    ineligibleIds: offloadIneligibleIds,
+  });
   // One transcript row with the Activity chips positioned relative to it: 'before'
   // it (done/failed, hugging the reply from above) and 'after' it (interrupted, or
   // a Turn that did not reply, just below its trigger). A Harness group draws its
@@ -6384,27 +6518,18 @@ export const Transcript = memo(function Transcript({
   const renderTranscriptRow = (
     message: WorkbenchMessage,
     index: number,
-    options?: { omitBeforeActivity?: boolean; omitUnreadDivider?: boolean },
+    options?: { omitBeforeActivity?: boolean; omitUnreadDivider?: boolean; disableOffload?: boolean },
   ) => {
     const before = activity?.enabled && !options?.omitBeforeActivity
       ? activity.beforeAnchor.get(message.id)
       : undefined;
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
     const showDividerHere = !options?.omitUnreadDivider && unreadDividerMessageId === message.id;
-    // A reply keeps the Agent that wrote it, which a switch may have replaced.
-    // Never borrow the session's name for a reply marked removed without a
-    // per-message snapshot: pass the localized removed-assistant fallback only.
-    const removedFallback = t('common.removedAssistant');
-    const author = message.author === 'agent'
-      ? messageAuthorAgent(message, agents, removedFallback)
-      : null;
-    const rowAgentDisplayName = author
-      ? author.displayName
-      : message.author_display_state === 'removed'
-        ? removedFallback
-        : agentDisplayName;
-    const sourceBot = message.source_session_id ? botForSession(message.source_session_id) : undefined;
-    const sourceBotName = sourceBot ? botDisplayName(sourceBot) : null;
+    const authorMeta = rowAuthorMetaById.get(message.id);
+    const rowOffloadedHeight =
+      options?.disableOffload || offloadPinnedIds.has(message.id) || offloadIneligibleIds.has(message.id)
+        ? null
+        : (offloadedHeights.get(message.id) ?? null);
     return (
       <>
         {showDividerHere && <UnreadDivider />}
@@ -6417,9 +6542,9 @@ export const Transcript = memo(function Transcript({
           sessionAgentBackend={session.agent_backend}
           replyBotName={replyBotName}
           replyBotAvatar={replyBotAvatar}
-          sourceBotName={sourceBotName}
-          agentDisplayName={rowAgentDisplayName}
-          agentBackend={author?.backend ?? agentBackend}
+          sourceBotName={authorMeta?.sourceBotName ?? null}
+          agentDisplayName={authorMeta?.agentDisplayName ?? agentDisplayName}
+          agentBackend={authorMeta?.agentBackend ?? agentBackend}
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
           onFailureRetry={onFailureRetry}
@@ -6445,6 +6570,7 @@ export const Transcript = memo(function Transcript({
           pending={pendingIds.has(message.id)}
           enterClassName={rowHandover}
           onDepart={motion.depart}
+          offloadedHeight={rowOffloadedHeight}
         />
         {after?.map((group) => renderActivityChip(group))}
       </>
@@ -6476,7 +6602,7 @@ export const Transcript = memo(function Transcript({
     if (!el || !content) return;
     const viewport = el.getBoundingClientRect();
     anchorRef.current = pickScrollAnchor(
-      Array.from(content.children) as HTMLElement[],
+      content.children as unknown as ArrayLike<HTMLElement>,
       { top: viewport.top, bottom: viewport.bottom },
       content.getBoundingClientRect().top,
       content,
@@ -6957,14 +7083,14 @@ export const Transcript = memo(function Transcript({
       const element = target instanceof Element ? target : target.parentElement;
       const control = element?.closest('[aria-expanded]');
       if (!control || !content.contains(control)) return;
-      const anchor = anchorForTouched(Array.from(content.children) as HTMLElement[], target, content.getBoundingClientRect().top, content);
+      const anchor = anchorForTouched(content.children as unknown as ArrayLike<HTMLElement>, target, content.getBoundingClientRect().top, content);
       if (!anchor) return;
       setFollowingTail(false);
       anchorRef.current = anchor;
       return;
     }
     restoreScrollPosition();
-    const anchor = anchorForTouched(Array.from(content.children) as HTMLElement[], target, content.getBoundingClientRect().top, content);
+    const anchor = anchorForTouched(content.children as unknown as ArrayLike<HTMLElement>, target, content.getBoundingClientRect().top, content);
     if (anchor) anchorRef.current = anchor;
   };
   // A touch that left the tail but never moved the transcript (a tap, or a drag
@@ -7177,7 +7303,7 @@ export const Transcript = memo(function Transcript({
   // target row just entered `messages` — never on unrelated live updates while reading.
   const activeFindOccurrence = find?.activeMatch?.occurrenceInMessage ?? null;
   const findScrollNonce = find?.scrollNonce ?? 0;
-  const activeFindRowLoaded = Boolean(activeFindMessageId && messages.some((m) => m.id === activeFindMessageId));
+  const activeFindRowLoaded = Boolean(activeFindMessageId && messageById.has(activeFindMessageId));
   const lastFindScrollRef = useRef<{
     nonce: number;
     messageId: string | null;
@@ -7575,77 +7701,92 @@ export const Transcript = memo(function Transcript({
           {skeleton && <TranscriptSkeleton older={transcriptItems.length > 0} />}
           {/* Degenerate null-anchor groups render at the TOP (never the tail). */}
           {activity?.enabled && activity.topGroups.map((group) => renderActivityChip(group))}
-          {transcriptItems.flatMap((item) => {
-            if (item.kind === 'harnessGroup') {
-              const memberIds = item.members.map(({ message }) => message.id);
-              const open = memberIds.some((id) => openGroupIds.has(id) || id === jumpTarget || id === unreadJumpTarget);
-              const hasCollapsedUnread = !open && Boolean(unreadDividerMessageId && memberIds.includes(unreadDividerMessageId));
-              const key = harnessGroupKeys.get(memberIds[0]) ?? memberIds[0];
-              const toggle = () => {
-                if (!open) {
-                  setGroupIdsOpen(memberIds, true);
-                  return;
+          {(() => {
+            const rendered: React.ReactNode[] = [];
+            for (const item of transcriptItems) {
+              if (item.kind === 'harnessGroup') {
+                const memberIds = item.members.map(({ message }) => message.id);
+                const open = memberIds.some((id) => openGroupIds.has(id) || id === jumpTarget || id === unreadJumpTarget);
+                const hasCollapsedUnread = !open && Boolean(unreadDividerMessageId && memberIds.includes(unreadDividerMessageId));
+                const key = harnessGroupKeys.get(memberIds[0]) ?? memberIds[0];
+                const toggle = () => {
+                  if (!open) {
+                    setGroupIdsOpen(memberIds, true);
+                    return;
+                  }
+                  // Closing the group closes its rows too, so none holds it open.
+                  setGroupIdsOpen(memberIds, false);
+                  setRowIdsOpen(memberIds, false);
+                  revealHarnessGroupRef.current = key;
+                };
+                if (hasCollapsedUnread) rendered.push(<UnreadDivider key={`unread-divider:${key}`} />);
+                rendered.push(
+                  <HarnessGroupItem
+                    key={key}
+                    groupKey={key}
+                    members={item.members}
+                    open={open}
+                    onToggle={toggle}
+                    renderRow={(msg, idx) => renderTranscriptRow(msg, idx, { disableOffload: true })}
+                  />,
+                );
+                continue;
+              }
+              if (item.kind === 'noticeGroup') {
+                const memberIds = item.members.map(({ message }) => message.id);
+                const earlier = item.members.slice(0, -1);
+                const latest = item.members[item.members.length - 1];
+                const open = memberIds.some((id) => openNoticeGroupIds.has(id) || id === unreadDividerMessageId || id === unreadJumpTarget);
+                const key = noticeGroupKeys.get(memberIds[0]) ?? `notice-group:${memberIds[0]}`;
+                const toggle = () => setNoticeGroupIdsOpen(memberIds, !open);
+                // Keep any Activity chip anchored before the run's first notice visible
+                // even while the earlier notices are folded, so collapsing notices never
+                // hides access to that turn's execution process.
+                const leadingBefore = activity?.enabled
+                  ? activity.beforeAnchor.get(earlier[0].message.id)
+                  : undefined;
+                const dividerBeforeLeading = unreadDividerMessageId === earlier[0].message.id;
+                if (dividerBeforeLeading) rendered.push(<UnreadDivider key={`unread-divider:${key}`} />);
+                if (leadingBefore) {
+                  for (const group of leadingBefore) rendered.push(renderActivityChip(group));
                 }
-                // Closing the group closes its rows too, so none holds it open.
-                setGroupIdsOpen(memberIds, false);
-                setRowIdsOpen(memberIds, false);
-                revealHarnessGroupRef.current = key;
-              };
-              return [
-                ...(hasCollapsedUnread ? [<UnreadDivider key={`unread-divider:${key}`} />] : []),
-                <HarnessGroupItem
-                  key={key}
-                  groupKey={key}
-                  members={item.members}
-                  open={open}
-                  onToggle={toggle}
-                  renderRow={renderTranscriptRow}
-                />,
-              ];
-            }
-            if (item.kind === 'noticeGroup') {
-              const memberIds = item.members.map(({ message }) => message.id);
-              const earlier = item.members.slice(0, -1);
-              const latest = item.members[item.members.length - 1];
-              const open = memberIds.some((id) => openNoticeGroupIds.has(id) || id === unreadDividerMessageId || id === unreadJumpTarget);
-              const key = noticeGroupKeys.get(memberIds[0]) ?? `notice-group:${memberIds[0]}`;
-              const toggle = () => setNoticeGroupIdsOpen(memberIds, !open);
-              // Keep any Activity chip anchored before the run's first notice visible
-              // even while the earlier notices are folded, so collapsing notices never
-              // hides access to that turn's execution process.
-              const leadingBefore = activity?.enabled
-                ? activity.beforeAnchor.get(earlier[0].message.id)
-                : undefined;
-              const dividerBeforeLeading = unreadDividerMessageId === earlier[0].message.id;
-              return [
-                ...(dividerBeforeLeading ? [<UnreadDivider key={`unread-divider:${key}`} />] : []),
-                ...(leadingBefore?.map((group) => renderActivityChip(group)) ?? []),
-                ...(open
-                  ? earlier.map(({ message, index }, idx) => (
+                if (open) {
+                  for (let idx = 0; idx < earlier.length; idx += 1) {
+                    const { message, index } = earlier[idx];
+                    rendered.push(
                       <Fragment key={transcriptRowKey(message)}>
                         {renderTranscriptRow(message, index, {
                           omitBeforeActivity: idx === 0,
                           omitUnreadDivider: idx === 0 && dividerBeforeLeading,
                         })}
-                      </Fragment>
-                    ))
-                  : []),
-                <NoticeFoldBar
-                  key={key}
-                  groupKey={key}
-                  count={earlier.length}
-                  memberIds={memberIds}
-                  open={open}
-                  onToggle={toggle}
-                />,
-                <Fragment key={transcriptRowKey(latest.message)}>
-                  {renderTranscriptRow(latest.message, latest.index)}
+                      </Fragment>,
+                    );
+                  }
+                }
+                rendered.push(
+                  <NoticeFoldBar
+                    key={key}
+                    groupKey={key}
+                    count={earlier.length}
+                    memberIds={memberIds}
+                    open={open}
+                    onToggle={toggle}
+                  />,
+                  <Fragment key={transcriptRowKey(latest.message)}>
+                    {renderTranscriptRow(latest.message, latest.index)}
+                  </Fragment>,
+                );
+                continue;
+              }
+              // Keyed so a sent row keeps its element from pending to the server's row.
+              rendered.push(
+                <Fragment key={transcriptRowKey(item.message)}>
+                  {renderTranscriptRow(item.message, item.index)}
                 </Fragment>,
-              ];
+              );
             }
-            // Keyed so a sent row keeps its element from pending to the server's row.
-            return [<Fragment key={transcriptRowKey(item.message)}>{renderTranscriptRow(item.message, item.index)}</Fragment>];
-          })}
+            return rendered;
+          })()}
           {/* The transcript TAIL is reserved exclusively for the live running card
               (or the ThinkingBubble fallback) — never a settled/interrupted chip. */}
           {showActivityCard && activity ? (
@@ -7892,12 +8033,81 @@ export type MessageRowProps = {
   // Told as a sending row goes without the server's row taking its place (the
   // send failed), while it is still on screen, so it can sink back the way it came.
   onDepart?: (node: HTMLElement, kind: DepartureKind) => void;
+  /** Exact previously measured height (px) while this far-off-screen settled row's
+   *  inner body is offloaded; null/undefined renders the full row body. */
+  offloadedHeight?: number | null;
 };
 
-// Memoized row implementation that receives ONLY primitive session/bot fields
-// and never subscribes directly to `useBots()`, so unrelated Bot status updates
-// or `refreshSessionRow()` object replacements never re-render 300 transcript rows.
-export const MessageRow = memo(function MessageRow({
+// Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
+// permanently mounted while allowing far-off-screen settled user/agent/system
+// rows to offload their heavy Markdown/hook subtrees behind an exact-height
+// placeholder (`data-offloaded-body`). Receives ONLY primitive session/bot
+// fields and never subscribes directly to `useBots()`.
+export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
+  const {
+    message,
+    highlighted,
+    pending = false,
+    enterClassName,
+    onDepart,
+    offloadedHeight = null,
+  } = props;
+  // A sending row that goes is a send withdrawn: it leaves the way it came. Told
+  // whenever it stops sending; the transcript keeps only a row that left the page.
+  const sendingRowRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = sendingRowRef.current;
+    if (!pending || !node || !onDepart) return undefined;
+    return () => onDepart(node, 'withdrawn');
+  }, [pending, onDepart]);
+
+  const row = chatRowKind(message);
+  const rowClass = (extra: string) => clsx('flex w-full', extra, highlighted && 'msg-highlight', enterClassName);
+
+  if (row.kind === 'user') {
+    return (
+      <div
+        ref={sendingRowRef}
+        data-message-id={message.id}
+        {...{ [SIDE_ATTRIBUTE]: 'end' }}
+        className={rowClass('justify-end')}
+        aria-busy={pending || undefined}
+      >
+        {offloadedHeight != null ? (
+          <div
+            data-offloaded-body=""
+            aria-hidden="true"
+            className="w-full shrink-0"
+            style={{ height: offloadedHeight, minHeight: offloadedHeight }}
+          />
+        ) : (
+          <MessageRowInner {...props} omitOuterWrapper />
+        )}
+      </div>
+    );
+  }
+
+  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {
+    return (
+      <div data-message-id={message.id} className={rowClass('justify-start')}>
+        {offloadedHeight != null ? (
+          <div
+            data-offloaded-body=""
+            aria-hidden="true"
+            className="w-full shrink-0"
+            style={{ height: offloadedHeight, minHeight: offloadedHeight }}
+          />
+        ) : (
+          <MessageRowInner {...props} omitOuterWrapper />
+        )}
+      </div>
+    );
+  }
+
+  return <MessageRowInner {...props} omitOuterWrapper={false} />;
+});
+
+const MessageRowInner = memo(function MessageRowInner({
   message,
   sessionWorkdir,
   sessionAgentDisplayName,
@@ -7924,18 +8134,10 @@ export const MessageRow = memo(function MessageRow({
   onHarnessOpenChange,
   pending = false,
   enterClassName,
-  onDepart,
-}: MessageRowProps) {
+  omitOuterWrapper,
+}: MessageRowProps & { omitOuterWrapper: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  // A sending row that goes is a send withdrawn: it leaves the way it came. Told
-  // whenever it stops sending; the transcript keeps only a row that left the page.
-  const sendingRowRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const node = sendingRowRef.current;
-    if (!pending || !node || !onDepart) return undefined;
-    return () => onDepart(node, 'withdrawn');
-  }, [pending, onDepart]);
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
   // without the page having to re-create every row's props.
@@ -8250,25 +8452,29 @@ export const MessageRow = memo(function MessageRow({
           createdAt={message.created_at}
         />
       ) : null;
-    return (
-      <div ref={sendingRowRef} data-message-id={message.id} {...{ [SIDE_ATTRIBUTE]: 'end' }} className={rowClass('justify-end')} aria-busy={pending || undefined}>
-        <div className="group/message flex max-w-[min(92%,860px)] flex-col items-end gap-1">
-          {senderHead}
-          <div
-            className={clsx(USER_BUBBLE, 'transition-opacity duration-200', pending && 'opacity-60')}
-            style={messageFontStyle}
-          >
-            {bodyNode}
-            {attachmentsNode}
-          </div>
-          {/* A spoken message says so under its bubble (ui/design: mobile/main-bot-voice/i-conversation). */}
-          {isVoiceMessage(message.metadata) ? (
-            <div className="flex items-center gap-1.5">
-              {senderHead ? null : time}
-              <VoiceMark />
-            </div>
-          ) : senderHead ? null : time}
+    const userInner = (
+      <div className="group/message flex max-w-[min(92%,860px)] flex-col items-end gap-1">
+        {senderHead}
+        <div
+          className={clsx(USER_BUBBLE, 'transition-opacity duration-200', pending && 'opacity-60')}
+          style={messageFontStyle}
+        >
+          {bodyNode}
+          {attachmentsNode}
         </div>
+        {/* A spoken message says so under its bubble (ui/design: mobile/main-bot-voice/i-conversation). */}
+        {isVoiceMessage(message.metadata) ? (
+          <div className="flex items-center gap-1.5">
+            {senderHead ? null : time}
+            <VoiceMark />
+          </div>
+        ) : senderHead ? null : time}
+      </div>
+    );
+    if (omitOuterWrapper) return userInner;
+    return (
+      <div data-message-id={message.id} {...{ [SIDE_ATTRIBUTE]: 'end' }} className={rowClass('justify-end')} aria-busy={pending || undefined}>
+        {userInner}
       </div>
     );
   }
@@ -8388,36 +8594,40 @@ export const MessageRow = memo(function MessageRow({
   // Temporary RC indicator: small plain muted tag beside the Bot name above the
   // bubble for stored mid-Turn reply tool results (metadata.output_id starting "reply:").
   const showMidTurnReplyTag = isAgent && isMidTurnReplyMessage(message);
+  const agentInner = (
+    <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
+      {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
+      <div {...{ [HEAD_ATTRIBUTE]: '' }} className="flex items-center gap-2 px-0.5">
+        {agentIdentity && replyBotName ? (
+          <BotAvatar avatar={replyBotAvatar} name={replyBotName} size={24} />
+        ) : (
+          <RoleAvatar tone={isAgent ? 'mint' : 'muted'}>{agentIdentity ? <BackendAvatar backend={agentBackend ?? sessionAgentBackend ?? ''} /> : <Info />}</RoleAvatar>
+        )}
+        {name && <span className="text-[11px] font-medium text-muted">{name}</span>}
+        {showMidTurnReplyTag && (
+          <span
+            data-mid-turn-reply-tag=""
+            className="rounded border border-border/80 bg-foreground/[0.03] px-1.5 py-px text-[10px] leading-tight text-muted"
+          >
+            {t('chat.midTurnReplyTag')}
+          </span>
+        )}
+      </div>
+      {bodyNode || attachmentsNode ? (
+        <div className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE} style={messageFontStyle}>
+          {bodyNode}
+          {attachmentsNode}
+        </div>
+      ) : null}
+      {quickRepliesNode}
+      {vaultRequestsNode}
+      {time}
+    </div>
+  );
+  if (omitOuterWrapper) return agentInner;
   return (
     <div data-message-id={message.id} className={rowClass('justify-start')}>
-      <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
-        {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
-        <div {...{ [HEAD_ATTRIBUTE]: '' }} className="flex items-center gap-2 px-0.5">
-          {agentIdentity && replyBotName ? (
-            <BotAvatar avatar={replyBotAvatar} name={replyBotName} size={24} />
-          ) : (
-            <RoleAvatar tone={isAgent ? 'mint' : 'muted'}>{agentIdentity ? <BackendAvatar backend={agentBackend ?? sessionAgentBackend ?? ''} /> : <Info />}</RoleAvatar>
-          )}
-          {name && <span className="text-[11px] font-medium text-muted">{name}</span>}
-          {showMidTurnReplyTag && (
-            <span
-              data-mid-turn-reply-tag=""
-              className="rounded border border-border/80 bg-foreground/[0.03] px-1.5 py-px text-[10px] leading-tight text-muted"
-            >
-              {t('chat.midTurnReplyTag')}
-            </span>
-          )}
-        </div>
-        {bodyNode || attachmentsNode ? (
-          <div className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE} style={messageFontStyle}>
-            {bodyNode}
-            {attachmentsNode}
-          </div>
-        ) : null}
-        {quickRepliesNode}
-        {vaultRequestsNode}
-        {time}
-      </div>
+      {agentInner}
     </div>
   );
 });

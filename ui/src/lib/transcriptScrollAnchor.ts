@@ -63,6 +63,20 @@ export type ScrollViewport = { top: number; bottom: number };
 const isTranscriptRow = (el: HTMLElement): boolean =>
   el.dataset.messageId !== undefined || el.dataset.transcriptRow !== undefined;
 
+function findFirstTranscriptRowIndex(children: ArrayLike<HTMLElement>): number {
+  for (let i = 0; i < children.length; i += 1) {
+    if (isTranscriptRow(children[i])) return i;
+  }
+  return -1;
+}
+
+function findTouchedChildIndex(children: ArrayLike<HTMLElement>, start: number, target: Node): number {
+  for (let i = start; i < children.length; i += 1) {
+    if (children[i].contains(target)) return i;
+  }
+  return -1;
+}
+
 // A row with an animation of its own running (a reply growing in at the tail,
 // ui: transcriptMotion) is drawn away from where its layout puts it until it
 // ends. Its box would read the animation as the content moving, so it is never
@@ -76,14 +90,14 @@ const isAnimating = (el: HTMLElement): boolean =>
  * coordinates) is what the anchor's position is measured from.
  */
 export const pickScrollAnchor = (
-  children: readonly HTMLElement[],
+  children: ArrayLike<HTMLElement>,
   viewport: ScrollViewport,
   contentTop: number,
   content?: Element,
 ): ScrollAnchor | null => {
   // Everything before the first row holds still while the content grows above it,
   // so it can never restore anything.
-  const firstRow = children.findIndex(isTranscriptRow);
+  const firstRow = findFirstTranscriptRowIndex(children);
   if (firstRow < 0) return null;
   // Departing ghost clones (lib/transcriptMotion `ghostOf`) are `inert` and
   // `position: absolute` appended to the tail — exclude them from the flow range
@@ -141,14 +155,15 @@ export const pickScrollAnchor = (
  * anything above the first row, which holds still anyway.
  */
 export const anchorForTouched = (
-  children: readonly HTMLElement[],
+  children: ArrayLike<HTMLElement>,
   target: Node,
   contentTop: number,
   content?: Element,
 ): ScrollAnchor | null => {
-  const firstRow = children.findIndex(isTranscriptRow);
-  const touched = children.findIndex((child) => child.contains(target));
-  if (firstRow < 0 || touched < firstRow) return null;
+  const firstRow = findFirstTranscriptRowIndex(children);
+  if (firstRow < 0) return null;
+  const touched = findTouchedChildIndex(children, firstRow, target);
+  if (touched < firstRow) return null;
   const el = children[touched];
   return anchorAt(el, el.getBoundingClientRect(), contentTop, content);
 };

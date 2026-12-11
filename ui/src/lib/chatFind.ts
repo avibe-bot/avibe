@@ -546,6 +546,35 @@ function visibleTranscriptBlocks(
   return blocks;
 }
 
+/**
+ * Exact, zero-false-negative prefilter before running a full unified/remark/rehype
+ * AST parse in `buildLocalFindMatches`. Markdown parsing only removes syntax
+ * delimiters (except HTML entities `&...;` and the `🖼 ` prefix on non-proxy
+ * images), so if `lowerQuery` is not even a subsequence of `rawText.toLowerCase()`
+ * when neither exception applies, no rendered HAST block can match.
+ */
+function canRawTextMatchQuery(rawText: string, lowerQuery: string): boolean {
+  if (!rawText) return false;
+  if (
+    rawText.includes('&')
+    || lowerQuery.includes('\u{1f5bc}')
+    || lowerQuery.includes('\u03c3')
+    || lowerQuery.includes('\u03c2')
+  ) {
+    return true;
+  }
+  const lowerRaw = rawText.toLowerCase();
+  if (lowerRaw.length !== rawText.length) return true;
+  if (lowerRaw.includes(lowerQuery)) return true;
+  let pos = 0;
+  for (let i = 0; i < lowerQuery.length; i += 1) {
+    const found = lowerRaw.indexOf(lowerQuery[i], pos);
+    if (found === -1) return false;
+    pos = found + 1;
+  }
+  return true;
+}
+
 export function buildLocalFindMatches(
   messages: readonly WorkbenchMessage[],
   query: string,
@@ -555,6 +584,11 @@ export function buildLocalFindMatches(
   const lowerQuery = query.toLowerCase();
   const matches: FindMessageMatch[] = [];
   for (const message of messages) {
+    const cacheKey = `${showHarnessMessages ? 1 : 0}:${message.text}`;
+    const cached = renderedBlocksCache.get(message);
+    if (!cached || cached.key !== cacheKey) {
+      if (!canRawTextMatchQuery(message.text, lowerQuery)) continue;
+    }
     const blocks = visibleTranscriptBlocks(message, showHarnessMessages);
     let count = 0;
     for (const block of blocks) {

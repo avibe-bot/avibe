@@ -153,6 +153,21 @@ describe('rendered Markdown Find matching parity', () => {
     ]);
     expect(buildLocalFindMatches([harnessMsg], 'scheduled check', false)).toEqual([]);
   });
+
+  it('keeps zero-false-negative prefilter parity on HTML entities, inline markup, image prefix, and contextual Greek sigma', () => {
+    const msgs = [
+      makeMsg('m_entity', 'Check A &amp; B carefully'),
+      makeMsg('m_split', 'Run **de**ploy_script now'),
+      makeMsg('m_img', 'Look: ![diagram](https://cdn.example/pic.png)'),
+      makeMsg('m_sigma', 'Greek Σ**Α** word'),
+      makeMsg('m_miss', 'Completely unrelated prose without target terms'),
+    ];
+    expect(buildLocalFindMatches(msgs, 'A & B', true)).toEqual([{ message_id: 'm_entity', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, 'deploy', true)).toEqual([{ message_id: 'm_split', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, '🖼 diagram', true)).toEqual([{ message_id: 'm_img', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, 'σα', true)).toEqual([{ message_id: 'm_sigma', count: 1 }]);
+    expect(buildLocalFindMatches(msgs, 'nonexistent-needle', true)).toEqual([]);
+  });
 });
 
 describe('mergeFindMatches & navigation indexing', () => {
