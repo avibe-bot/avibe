@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Loader2, MessageCircle, Mic, Pencil, Plus, Send, UserMinus, X } from 'lucide-react';
@@ -88,7 +88,7 @@ export const BotStrip: React.FC<{
   placement?: 'sidebar' | 'page';
 }> = ({ unreadBySession, placement = 'sidebar' }) => {
   const { t } = useTranslation();
-  const { enabled, canManage, bots, atLimit, statusBySession, displayName, openProfile } = useBots();
+  const { enabled, canManage, bots, mainBotUnavailable, atLimit, statusBySession, displayName, openProfile } = useBots();
   const visible = enabled && (canManage || bots.length > 0);
   const navigate = useNavigate();
   const location = useLocation();
@@ -107,7 +107,7 @@ export const BotStrip: React.FC<{
       const index = botIndexFromShortcut(event);
       if (index === null || desktopPetOwnsBotShortcut(index, pet.state)) return;
       const bot = botFromShortcut(bots, event);
-      if (!bot) return;
+      if (!bot || (bot.builtin && mainBotUnavailable)) return;
       event.preventDefault();
       const path = botSessionPath(bot);
       if (location.pathname === path) return;
@@ -119,7 +119,7 @@ export const BotStrip: React.FC<{
       unbind();
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [desktopShortcuts, bots, location.pathname, navigate, authorizeRouteAction, pet.state]);
+  }, [desktopShortcuts, bots, mainBotUnavailable, location.pathname, navigate, authorizeRouteAction, pet.state]);
   // The Bot whose removal waits on the confirmation; the strip has one dialog for all its slots.
   const [removing, setRemoving] = useState<Bot | null>(null);
   const [rowWidth, setRowWidth] = useState<number | null>(null);
@@ -204,18 +204,23 @@ export const BotStrip: React.FC<{
 
   if (!visible) return null;
 
-  const slotProps = (bot: Bot, index: number) => ({
-    bot,
-    index,
-    name: displayName(bot),
-    unread: unreadBySession[bot.session_id] ?? 0,
-    status: statusBySession[bot.session_id],
-    scrollEpoch,
-    admitsHover,
-    onRemove: setRemoving,
-    shortcut: desktopShortcuts && !desktopPetOwnsBotShortcut(index, pet.state) ? botShortcutLabel(index) : undefined,
-    showNumber: desktopShortcuts && showNumbers && index < 9 && !desktopPetOwnsBotShortcut(index, pet.state),
-  });
+  // ui/design: home/main-bot-unavailable/strip-invalid, home/main-bot-unavailable/strip-archived
+  const slotProps = (bot: Bot, index: number) => {
+    const unavailable = bot.builtin && Boolean(mainBotUnavailable);
+    return {
+      bot,
+      index,
+      name: displayName(bot),
+      unavailable,
+      unread: unavailable ? 0 : (unreadBySession[bot.session_id] ?? 0),
+      status: unavailable ? undefined : statusBySession[bot.session_id],
+      scrollEpoch,
+      admitsHover,
+      onRemove: setRemoving,
+      shortcut: !unavailable && desktopShortcuts && !desktopPetOwnsBotShortcut(index, pet.state) ? botShortcutLabel(index) : undefined,
+      showNumber: !unavailable && desktopShortcuts && showNumbers && index < 9 && !desktopPetOwnsBotShortcut(index, pet.state),
+    };
+  };
 
   const addSlot = !showAdd ? null : (
     <div className="flex w-[50px] shrink-0 flex-col items-center gap-1">
@@ -373,6 +378,8 @@ type BotSlotProps = {
   /** Its place in the strip: the open Bot stays in view when its place changes. */
   index: number;
   name: string;
+  /** The main Bot is still in the roster (`main_session_invalid`) but cannot be opened. */
+  unavailable?: boolean;
   unread: number;
   status: BotRuntimeStatus | undefined;
   /** Bumped when the strip starts to scroll: an open or pending card closes at once. */
@@ -383,8 +390,21 @@ type BotSlotProps = {
   onRemove: (bot: Bot) => void;
 };
 
-const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scrollEpoch, admitsHover, onRemove, shortcut, showNumber }) => {
+const BotSlot: React.FC<BotSlotProps> = ({
+  bot,
+  index,
+  name,
+  unavailable = false,
+  unread,
+  status,
+  scrollEpoch,
+  admitsHover,
+  onRemove,
+  shortcut,
+  showNumber,
+}) => {
   const { t } = useTranslation();
+  const unavailableNoteId = useId();
   const { held, bind } = useBotHold();
   const heldHere = held?.handle === bot.handle ? held : null;
   const api = useApi();
@@ -422,7 +442,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
   useEffect(() => clearTimers, []);
 
   const queueOpen = (event: React.MouseEvent) => {
-    if (menuOpen || held || !admitsHover(event)) return;
+    if (unavailable || menuOpen || held || !admitsHover(event)) return;
     if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
     closeTimer.current = null;
     if (hoverOpen || openTimer.current !== null) return;
@@ -463,6 +483,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
   }, [api, bot.session_id, hoverOpen]);
 
   const open = () => {
+    if (unavailable) return;
     clearTimers();
     setHoverOpen(false);
     const authorization = authorizeRouteAction();
@@ -470,11 +491,11 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
     authorization.runNavigation(() => navigate(path));
   };
 
-  const showMenu = canManage && menuOpen;
+  const showMenu = canManage && menuOpen && !unavailable;
   const label = unread > 0 ? t('bots.slotLabelUnread', { name, count: unread }) : name;
-  const showCard = hoverOpen && !showMenu && !held;
+  const showCard = hoverOpen && !showMenu && !held && !unavailable;
   // Hold to talk (BotHold): the press is the hold's until it is a tap, a scroll, or a right-click.
-  const hold = bind?.(bot);
+  const hold = unavailable ? undefined : bind?.(bot);
   const voice = heldHere !== null && heldHere.phase !== 'pressing' && heldHere.phase !== 'interrupted';
   // A card or menu open over the strip holds the order, also once the pointer is on it (D13).
   useBotOrderHold(showCard || showMenu);
@@ -498,6 +519,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
         >
           <button
             type="button"
+            disabled={unavailable}
             data-bot-hold-anchor={bot.handle}
             tabIndex={heldHere?.phase === 'locked' || heldHere?.phase === 'interrupted' ? -1 : undefined}
             aria-hidden={heldHere?.phase === 'locked' || heldHere?.phase === 'interrupted' ? true : undefined}
@@ -507,6 +529,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
             onLostPointerCapture={hold?.onLostPointerCapture}
             style={hold?.style}
             onPointerDown={(event) => {
+              if (unavailable) return;
               // A hold starting takes the card away.
               if (event.button === 0) {
                 clearTimers();
@@ -515,23 +538,28 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
               hold?.onPointerDown(event, open);
             }}
             onClick={(event) => {
+              if (unavailable) return;
               hold?.onClick(event);
               if (!event.defaultPrevented) open();
             }}
             onContextMenu={(event) => {
               // A long press the hold has (a phone's menu gesture) is not the menu.
               hold?.onContextMenu(event);
-              if (event.defaultPrevented || !canManage) return;
+              if (unavailable || event.defaultPrevented || !canManage) return;
               event.preventDefault();
               clearTimers();
               setHoverOpen(false);
               setMenuOpen(true);
             }}
-            aria-label={label}
-            title={shortcut ? t('bots.shortcutTooltip', { name, shortcut }) : name}
+            aria-label={unavailable ? name : label}
+            aria-describedby={unavailable ? unavailableNoteId : undefined}
+            title={unavailable ? t('workbench.home.mainBotUnavailable') : shortcut ? t('bots.shortcutTooltip', { name, shortcut }) : name}
             aria-keyshortcuts={shortcut ? `${shortcut.startsWith('⌘') ? 'Meta' : 'Control'}+${index + 1}` : undefined}
-            aria-current={selected ? 'page' : undefined}
-            className="bot-avatar-hover relative rounded-full p-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-current={selected && !unavailable ? 'page' : undefined}
+            className={clsx(
+              'relative rounded-full p-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              unavailable ? 'cursor-not-allowed opacity-45' : 'bot-avatar-hover',
+            )}
           >
             {/* The open Bot's own edge lights up (the shared selected look); a hovered
                 one shows a quiet edge in the same place. */}
@@ -540,7 +568,7 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
               name={name}
               size={40}
               inList
-              selected={selected && !voice}
+              selected={selected && !voice && !unavailable}
               className={clsx('transition', heldHere && holdFaceClass(heldHere))}
             />
             {unread > 0 && !voice && (
@@ -559,12 +587,17 @@ const BotSlot: React.FC<BotSlotProps> = ({ bot, index, name, unread, status, scr
           <span
             className={clsx(
               'w-full truncate text-center text-[11px] leading-tight',
-              selected ? 'font-semibold text-foreground' : 'text-muted',
+              unavailable ? 'text-muted opacity-50' : selected ? 'font-semibold text-foreground' : 'text-muted',
             )}
-            title={name}
+            title={unavailable ? t('workbench.home.mainBotUnavailable') : name}
           >
             {name}
           </span>
+          {unavailable && (
+            <span id={unavailableNoteId} className="sr-only">
+              {t('workbench.home.mainBotUnavailable')}
+            </span>
+          )}
         </div>
       </PopoverAnchor>
       {showMenu ? (

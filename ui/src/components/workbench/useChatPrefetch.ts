@@ -17,7 +17,8 @@ export function useChatPrefetch(sessions: readonly Pick<InboxSession, 'session_i
     () => sessions.slice(0, CHAT_PREFETCH_CANDIDATES).map((row) => row.session_id).join('\n'),
     [sessions],
   );
-  const pinned = useBots().mainBot?.session_id ?? null;
+  const { mainBot, mainBotUnavailable } = useBots();
+  const pinned = mainBotUnavailable ? null : (mainBot?.session_id ?? null);
   const open = useMatch('/chat/:sessionId')?.params.sessionId ?? null;
   useEffect(() => {
     if (!ready || (!candidates && !pinned)) return;

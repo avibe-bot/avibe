@@ -335,4 +335,21 @@ describe('WorkbenchMobileTabBar', () => {
     fireEvent.click(center);
     expect(onNewSession).toHaveBeenCalledTimes(1);
   });
+
+  it('replaces the main Bot center button with new-session ＋ when the owner main Bot is unavailable', () => {
+    const onNewSession = vi.fn();
+    renderBar(
+      bots({ mainBotUnavailable: 'main_session_invalid' }),
+      { ses_main: 2 },
+      onNewSession,
+      capabilitiesFor('owner'),
+    );
+
+    expect(screen.queryByRole('button', { name: /appShell\.openMainBot/ })).toBeNull();
+    expect(hold.options).toBeNull();
+    const center = screen.getByRole('button', { name: 'appShell.newSession' });
+    expect(center.dataset.testid).toBe('mobile-tab-bar-new-chat');
+    fireEvent.click(center);
+    expect(onNewSession).toHaveBeenCalledTimes(1);
+  });
 });

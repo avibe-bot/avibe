@@ -29,9 +29,9 @@ export const WorkbenchMobileTabBar: React.FC<{
   onNewSession?: () => void;
 }> = ({ items, barHidden = false, onNewSession }) => {
   const { t } = useTranslation();
-  const { enabled, canManage, mainBot } = useBots();
+  const { enabled, canManage, mainBot, mainBotUnavailable } = useBots();
   const { capabilities } = useInstanceAuthorization();
-  if (enabled && (canManage || mainBot !== null)) {
+  if (enabled && !mainBotUnavailable && (canManage || mainBot !== null)) {
     return capabilities.can_chat
       ? <MainBotTabBar items={items} barHidden={barHidden} />
       : <ReadOnlyMainBotTabBar items={items} barHidden={barHidden} />;

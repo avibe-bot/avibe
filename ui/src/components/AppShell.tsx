@@ -17,6 +17,7 @@ import { APP_REGISTRY, type AppId } from '../apps/registry';
 import { useAppLaunch } from '../apps/useAppLaunch';
 import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { ShellSidebarContext } from '../context/ShellSidebarContext';
+import { NewSessionSheetContext, type OpenNewSessionSheet } from '../context/NewSessionSheetContext';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
 import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
 import { useStatus } from '../context/StatusContext';
@@ -284,13 +285,23 @@ const SidebarStatusFooter: React.FC<{
 // behave identically without paying their parse/hook cost on the first screen.
 const LazyNewSessionSheet = lazyPage(() => import('./workbench/NewSessionSheet').then((module) => module.NewSessionSheet));
 
-function NewSessionSheetSlot({ open, onClose, onOpen }: { open: boolean; onClose: () => void; onOpen: () => void }) {
+function NewSessionSheetSlot({
+  open,
+  initialDraft,
+  onClose,
+  onOpen,
+}: {
+  open: boolean;
+  initialDraft?: string;
+  onClose: () => void;
+  onOpen: () => void;
+}) {
   const [requested, setRequested] = useState(false);
   if (open && !requested) setRequested(true);
   if (!requested) return null;
   return (
     <LazyDialog onFailed={() => { setRequested(false); onClose(); }}>
-      <LazyNewSessionSheet open={open} onClose={onClose} onOpen={onOpen} />
+      <LazyNewSessionSheet open={open} initialDraft={initialDraft} onClose={onClose} onOpen={onOpen} />
     </LazyDialog>
   );
 }
@@ -563,6 +574,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   useEffect(() => prefetchRoutePages(), []);
   const [config, setConfig] = useState<any>(null);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const [newSessionDraft, setNewSessionDraft] = useState('');
+  const openNewSessionSheet = useCallback<OpenNewSessionSheet>((options) => {
+    setNewSessionDraft(options?.draft ?? '');
+    setNewSessionOpen(true);
+  }, []);
   const [searchOpen, setSearchOpen] = useState(false);
   // The mobile Dock drawer (opened from the workbench Apps tab). Like the admin
   // sheet it closes on any route change — tapping a tile navigates + dismisses.
@@ -787,6 +803,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     <PendingVaultRequestsContext.Provider value={pendingVaultRequests}>
     <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
     <ShellSidebarContext.Provider value={shellDrawsSidebar}>
+    <NewSessionSheetContext.Provider value={capabilities.can_chat ? openNewSessionSheet : null}>
     <WebPushReconciler />
     {systemScheduleActive && (
       <OptionalChromeSlot onReset={LazySystemScheduleForwarder.reset}>
@@ -1058,7 +1075,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         <WorkbenchMobileTabBar
           items={workbenchTabs}
           barHidden={!bottomNavVisible}
-          onNewSession={capabilities.can_chat ? () => setNewSessionOpen(true) : undefined}
+          onNewSession={capabilities.can_chat ? () => openNewSessionSheet() : undefined}
         />
       )}
 
@@ -1073,7 +1090,8 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         <RouteSurfaceActivityBoundary active={!settingsCoversSidebar}>
           <NewSessionSheetSlot
             open={newSessionOpen}
-            onClose={() => setNewSessionOpen(false)}
+            initialDraft={newSessionDraft}
+            onClose={() => { setNewSessionOpen(false); setNewSessionDraft(''); }}
             onOpen={() => setNewSessionOpen(true)}
           />
         </RouteSurfaceActivityBoundary>
@@ -1127,6 +1145,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     </WindowManagerProvider>
     </SettingsFocusHandoffContext.Provider>
     </SettingsOverlayNavigationBoundary>
+    </NewSessionSheetContext.Provider>
     </ShellSidebarContext.Provider>
     </PendingDeviceRequestsContext.Provider>
     </PendingVaultRequestsContext.Provider>

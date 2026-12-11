@@ -35,7 +35,16 @@ import {
   wipeLocalStore,
 } from '../lib/localStore';
 import { blockBootSessionRecording, settleSignOutBootSession } from '../lib/bootSession';
-import { parseBot, parseBotLimit, type AgentBotSummary, type Bot, type BotEmojiAvatarInput, type BotLimit } from '../lib/bots';
+import {
+  parseBot,
+  parseBotLimit,
+  parseMainBotUnavailable,
+  type AgentBotSummary,
+  type Bot,
+  type BotEmojiAvatarInput,
+  type BotLimit,
+  type MainBotUnavailableCode,
+} from '../lib/bots';
 import { parseNotificationPreferences, type InboxCategory, type NotificationPreferences } from '../lib/notificationPreferences';
 import { mcpPath } from '../lib/mcpPath';
 import { parseHomePreferences, type HomePreferences, type HomePreferencesPatch } from '../lib/homePreferences';
@@ -1334,7 +1343,11 @@ export type ApiContextType = {
   // writes reject with an ``ApiError`` carrying the server's localized message and
   // code, and raise no toast: the Bot dialogs show the refusal where it was made.
   /** The Bots in display order, and the places for custom Bots (`null` from a server without the limit). */
-  listBots: (params?: { cache?: boolean }) => Promise<{ bots: Bot[]; limit: BotLimit | null }>;
+  listBots: (params?: { cache?: boolean }) => Promise<{
+    bots: Bot[];
+    limit: BotLimit | null;
+    main_bot_unavailable?: MainBotUnavailableCode | null;
+  }>;
   createBot: (payload: {
     display_name: string;
     handle?: string | null;
@@ -6105,9 +6118,11 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const parsed = payload ? selectApiErrorFields(payload, 'Request failed: /api/bots') : null;
         throw new ApiError(parsed?.fallback ?? 'Request failed: /api/bots', 0, parsed?.code ?? null);
       }
+      const mainBotUnavailable = parseMainBotUnavailable(payload.main_bot_unavailable);
       return {
         bots: (payload.bots as unknown[]).map(parseBot).filter((bot): bot is Bot => bot !== null),
         limit: parseBotLimit(payload.limit),
+        ...(mainBotUnavailable ? { main_bot_unavailable: mainBotUnavailable } : {}),
       };
     },
     createBot: async (payload) => botFromResponse(await botRequest('/api/bots', {

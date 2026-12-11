@@ -19,6 +19,8 @@ interface NewSessionSheetProps {
   open: boolean;
   onClose: () => void;
   onOpen: () => void;
+  /** Optional draft seeded when opening the sheet; never auto-sent. */
+  initialDraft?: string;
 }
 
 // The workbench center ＋ opens this instead of jumping to the home canvas.
@@ -27,7 +29,7 @@ interface NewSessionSheetProps {
 // the desktop Workbench home, surfaced as a mobile bottom sheet (ui/design: mobile/new-session-sheet/open).
 // The create flow itself lives in the shared useNewSession hook (one source of
 // truth with the home); the sheet only owns its open/close + draft lifecycle.
-export const NewSessionSheet: React.FC<NewSessionSheetProps> = ({ open, onClose, onOpen }) => {
+export const NewSessionSheet: React.FC<NewSessionSheetProps> = ({ open, onClose, onOpen, initialDraft }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const surfaceActive = useRouteSurfaceActive();
@@ -42,7 +44,7 @@ export const NewSessionSheet: React.FC<NewSessionSheetProps> = ({ open, onClose,
   });
   // This existing stash owns text while the modal's Composer is unmounted,
   // both for Settings suspension and the no-project handoff.
-  const [pendingDraft, setPendingDraft] = useState('');
+  const [pendingDraft, setPendingDraft] = useState(initialDraft ?? '');
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [pendingNavigation, setPendingNavigation] = useState<{
     sessionId: string;
@@ -56,7 +58,11 @@ export const NewSessionSheet: React.FC<NewSessionSheetProps> = ({ open, onClose,
     setPreviousOpen(open);
     setLifetime(lifetime + 1);
     setPendingNavigation(null);
-    if (!open && !newProjectOpen) setPendingDraft('');
+    if (open) {
+      if (initialDraft) setPendingDraft(initialDraft);
+    } else if (!newProjectOpen) {
+      setPendingDraft('');
+    }
   }
   const current = useRef({ open, surfaceActive, lifetime, mounted: true });
   useLayoutEffect(() => {

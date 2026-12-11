@@ -422,6 +422,17 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
     const anchor = outsideRouter.container.querySelector('a[data-bot-mention="main"]');
     expect(anchor?.getAttribute('href')).toBe('/chat/ses_main');
     outsideRouter.unmount();
+
+    const unavailableMain = render(
+      <I18nextProvider i18n={i18n}>
+        <BotsContext.Provider value={{ ...mockBotsState, mainBotUnavailable: 'main_session_invalid' }}>
+          <BotMentionChip handle="main" fallback="@奶酪包" />
+        </BotsContext.Provider>
+      </I18nextProvider>,
+    );
+    expect(unavailableMain.container.querySelector('a')).toBeNull();
+    expect(unavailableMain.container.querySelector('span[data-bot-mention="main"]')).toBeTruthy();
+    unavailableMain.unmount();
   });
 
   it('opens an existing Agent chip on the Agents page and keeps a deleted or non-interactive Agent chip plain', () => {

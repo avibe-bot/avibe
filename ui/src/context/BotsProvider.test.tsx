@@ -12,7 +12,7 @@ import { useBots } from './BotsContext';
 import { InstanceAuthorizationContext } from './InstanceAuthorizationContext';
 import { ToastContext } from './ToastContext';
 import { BotProfileDialogHost } from '../components/workbench/bots/BotProfileDialog';
-import type { Bot } from '../lib/bots';
+import type { Bot, MainBotUnavailableCode } from '../lib/bots';
 import { voiceVocabulary } from '../lib/voiceVocabulary';
 import { DENIED_INSTANCE_CAPABILITIES, type InstanceCapabilities } from '../lib/sessionInfo';
 import { capabilitiesFor } from '../lib/testing/instanceRoleCapabilities';
@@ -473,6 +473,44 @@ describe('publishing the Bot list to the Inbox', () => {
 
       expect(api.getSession).toHaveBeenCalledWith('ses_cso', { cache: false, handleError: false });
       expect(latestRef.current?.statusBySession.ses_cso).toBe('idle');
+    });
+
+    it.each<[MainBotUnavailableCode, Bot[]]>([
+      ['builtin_agent_unavailable', [CSO]],
+      ['main_session_archived', [CSO]],
+      ['main_session_invalid', [MAIN, CSO]],
+    ])('owner: exposes main_bot_unavailable=%s while keeping other Bots usable and skipping main session status reads', async (code, listedBots) => {
+      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('owner'));
+      api.listBots.mockResolvedValue({
+        bots: listedBots,
+        limit: { count: 1, max: 8 },
+        main_bot_unavailable: code,
+      } as never);
+      await flush();
+
+      expect(latestRef.current?.enabled).toBe(true);
+      expect(latestRef.current?.listed).toBe(true);
+      expect(latestRef.current?.mainBotUnavailable).toBe(code);
+      expect(latestRef.current?.bots.map((b) => b.handle)).toEqual(listedBots.map((b) => b.handle));
+      expect(api.getSession).toHaveBeenCalledWith('ses_cso', { cache: false, handleError: false });
+      expect(api.getSession).not.toHaveBeenCalledWith('ses_main', expect.anything());
+      expect(latestRef.current?.statusBySession.ses_main).toBeUndefined();
+      expect(voiceVocabulary()).toEqual(['Security Lead']);
+    });
+
+    it('non-owner: ignores main_bot_unavailable and stays unchanged', async () => {
+      const { api, latestRef } = mountWithCapabilities(capabilitiesFor('member'));
+      api.listBots.mockResolvedValue({
+        bots: [SLIM_MAIN, SLIM_CSO],
+        limit: null,
+        main_bot_unavailable: 'main_session_invalid',
+      } as never);
+      await flush();
+
+      expect(latestRef.current?.enabled).toBe(true);
+      expect(latestRef.current?.canManage).toBe(false);
+      expect(latestRef.current?.mainBotUnavailable).toBeNull();
+      expect(latestRef.current?.bots.map((b) => b.handle)).toEqual(['main', 'cso']);
     });
   });
 });

@@ -6238,6 +6238,11 @@ async def _voicebox_run(run):
     except VoiceboxError as exc:
         # Only the typed code (and a retry hint) leaves: never the request body or plugin output.
         return jsonify({"ok": False, "error": exc.code, **exc.detail}), exc.status
+    except Exception as exc:
+        if (code := _main_bot_unavailable_code(exc)) is None:
+            raise
+        # Voice hardware clients read a string error code, not a localized Bot error object.
+        return jsonify({"ok": False, "error": code}), 409
 
 
 def _voicebox_body(*keys):
@@ -14594,6 +14599,26 @@ def desktop_mini_session_ensure():
     return jsonify({**session, "capabilities": {"can_chat": can_chat}})
 
 
+def _main_bot_unavailable_code(exc: Exception) -> str | None:
+    from core.bots import BotError
+    from storage.workbench_sessions_service import MainSessionArchivedError, MainSessionInvariantError
+
+    if isinstance(exc, (MainSessionArchivedError, MainSessionInvariantError)):
+        return exc.code
+    if isinstance(exc, BotError) and exc.code == "bot_main_unavailable":
+        return "builtin_agent_unavailable"
+    return None
+
+
+def _main_bot_conflict(code: str):
+    key = {
+        "builtin_agent_unavailable": "desktopMini.builtinAgentUnavailable",
+        "main_session_archived": "desktopMini.mainSessionArchived",
+        "main_session_invalid": "desktopMini.mainSessionInvalid",
+    }[code]
+    return _coded_error_response(code, t(key, _request_ui_language()), 409)
+
+
 @app.route("/api/sessions/main", methods=["GET"])
 def sessions_main():
     """Return the main Bot's ``ses_main``, creating it on first use (``docs/plans/bots.md`` D9)."""
@@ -14623,21 +14648,11 @@ def sessions_main():
             {"ok": False, "error": "instance_access_forbidden", "required_role": "owner"}
         ), 403
     except BotError:
-        return _coded_error_response("builtin_agent_unavailable", t("desktopMini.builtinAgentUnavailable", lang), 409)
+        return _main_bot_conflict("builtin_agent_unavailable")
     except (VibeAgentAccessError, workbench_sessions_service.ProjectAccessDeniedError):
         return _coded_error_response("project_access_denied", t("error.projectAccessDenied", lang), 403)
-    except MainSessionArchivedError:
-        return _coded_error_response(
-            MainSessionArchivedError.code,
-            t("desktopMini.mainSessionArchived", lang),
-            409,
-        )
-    except MainSessionInvariantError:
-        return _coded_error_response(
-            MainSessionInvariantError.code,
-            t("desktopMini.mainSessionInvalid", lang),
-            409,
-        )
+    except (MainSessionArchivedError, MainSessionInvariantError) as exc:
+        return _main_bot_conflict(exc.code)
     return jsonify(
         {
             "session": session,
@@ -14657,6 +14672,8 @@ def _bot_error_response(exc: Exception):
 
     if isinstance(exc, InstanceAuthorizationError):
         return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": exc.minimum_role}), 403
+    if (code := _main_bot_unavailable_code(exc)) is not None:
+        return _main_bot_conflict(code)
     if isinstance(exc, BotError):
         lang = _request_ui_language()
         key = f"error.bots.{exc.code}"
@@ -14685,11 +14702,17 @@ def bots_list():
     from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions
 
+    unavailable = None
     context = g.authorization_context
     try:
         if context.is_instance_owner:
             with BotService() as service:
-                service.ensure_main_bot(authorization_context=context)
+                try:
+                    service.ensure_main_bot(authorization_context=context)
+                except Exception as exc:
+                    unavailable = _main_bot_unavailable_code(exc)
+                    if unavailable is None:
+                        raise
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
             conn.exec_driver_sql("BEGIN")
             bots = BotService.roster(conn, authorization_context=context)
@@ -14704,7 +14727,10 @@ def bots_list():
                 ]})
     except Exception as exc:
         return _bot_error_response(exc)
-    return jsonify({"ok": True, "bots": [bot.to_payload() for bot in bots], "limit": bot_limit_payload(bots)})
+    result = {"ok": True, "bots": [bot.to_payload() for bot in bots], "limit": bot_limit_payload(bots)}
+    if unavailable is not None:
+        result["main_bot_unavailable"] = unavailable
+    return jsonify(result)
 
 
 @app.route("/api/bots", methods=["POST"])

@@ -2190,10 +2190,12 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           </div>
           {bot && (
             <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" variant="outline" size="xs" className={MINT_ACTION} onClick={() => navigate(botSessionPath(bot))}>
-                <MessageSquare className="size-3" />
-                {t('bots.agents.openConversation')}
-              </Button>
+              {!(bot.builtin && bots.mainBotUnavailable) && (
+                <Button type="button" variant="outline" size="xs" className={MINT_ACTION} onClick={() => navigate(botSessionPath(bot))}>
+                  <MessageSquare className="size-3" />
+                  {t('bots.agents.openConversation')}
+                </Button>
+              )}
               {canEdit && bots.canManage && (
                 <Button type="button" variant="outline" size="xs" onClick={() => bots.openProfile({ kind: 'edit', handle: bot.handle })}>
                   <Pencil className="size-3" />

@@ -27,7 +27,7 @@ export function BotConversationTitle({ bot }: { bot: Bot }) {
   const { t } = useTranslation();
   const isDesktop = useIsDesktop();
   const [open, setOpen] = useState(false);
-  const { bots, displayName, statusBySession } = useBots();
+  const { bots, mainBotUnavailable, displayName, statusBySession } = useBots();
   const { unreadBySession } = useWorkbenchInbox({ feed: false });
   const name = displayName(bot);
   if (isDesktop) {
@@ -39,7 +39,7 @@ export function BotConversationTitle({ bot }: { bot: Bot }) {
     );
   }
   const othersUnread = bots
-    .filter((each) => each.handle !== bot.handle)
+    .filter((each) => each.handle !== bot.handle && !(each.builtin && mainBotUnavailable))
     .reduce((sum, each) => sum + (unreadBySession[each.session_id] ?? 0), 0);
   return (
     <>
@@ -85,7 +85,7 @@ export function BotConversationTitle({ bot }: { bot: Bot }) {
 function BotSwitchList({ current, onDone }: { current: string; onDone: () => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { bots, canManage, atLimit, openProfile } = useBots();
+  const { bots, mainBotUnavailable, canManage, atLimit, openProfile } = useBots();
   // The rows' previews follow the Inbox feed while the sheet is open.
   useWorkbenchInbox();
   // No Bot moves under the finger picking one.
@@ -111,18 +111,23 @@ function BotSwitchList({ current, onDone }: { current: string; onDone: () => voi
         )}
       </div>
       <ul className="flex flex-col gap-1">
-        {bots.map((bot) => (
-          <li key={bot.handle}>
-            <BotSwitchRow
-              bot={bot}
-              selected={bot.handle === current}
-              onPick={() => {
-                onDone();
-                if (bot.handle !== current) navigate(botSessionPath(bot));
-              }}
-            />
-          </li>
-        ))}
+        {bots.map((bot) => {
+          const unavailable = bot.builtin && Boolean(mainBotUnavailable);
+          return (
+            <li key={bot.handle}>
+              <BotSwitchRow
+                bot={bot}
+                selected={bot.handle === current}
+                disabled={unavailable}
+                onPick={() => {
+                  if (unavailable) return;
+                  onDone();
+                  if (bot.handle !== current) navigate(botSessionPath(bot));
+                }}
+              />
+            </li>
+          );
+        })}
       </ul>
     </>
   );

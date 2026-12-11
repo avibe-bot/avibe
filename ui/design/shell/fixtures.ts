@@ -3,7 +3,7 @@ import type { TranslationKey } from '@/i18n/types';
 import type { InboxSession, InstanceCapabilities, WorkbenchMessage, WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
 import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
-import type { Bot, BotAvatar, BotLimit } from '@/lib/bots';
+import type { Bot, BotAvatar, BotLimit, MainBotUnavailableCode } from '@/lib/bots';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
 
 import { DESIGN_NOW } from './clock';
@@ -61,6 +61,8 @@ export interface WorkbenchFixtures {
   botLimit?: BotLimit;
   /** Agent status of Bot Sessions, by Session id (the running dot). */
   botStatus?: Record<string, BotRuntimeStatus>;
+  /** Optional `main_bot_unavailable` code on the owner's `GET /api/bots` and matching 409 on `GET /api/sessions/main`. */
+  mainBotUnavailable?: MainBotUnavailableCode;
   /** The phone link has failed through every back-off on a quiet home left unmoved at its start: the shell's
    *  notice bar says to restart Avibe once (`useDeviceChannelRestartHint`). */
   deviceChannelRestartHint?: boolean;
@@ -121,7 +123,12 @@ export function apiResponses(fixtures: WorkbenchFixtures = {}): Record<string, u
   const isOwner = capabilities.is_instance_owner === true;
   if (fixtures.bots) {
     responses['/api/bots'] = isOwner
-      ? { ok: true, bots: fixtures.bots, limit: fixtures.botLimit ?? botLimitOf(fixtures.bots) }
+      ? {
+          ok: true,
+          bots: fixtures.bots,
+          limit: fixtures.botLimit ?? botLimitOf(fixtures.bots),
+          ...(fixtures.mainBotUnavailable ? { main_bot_unavailable: fixtures.mainBotUnavailable } : {}),
+        }
       : {
           ok: true,
           bots: fixtures.bots.map(({ handle, display_name, avatar, session_id, builtin }) => ({
@@ -142,7 +149,13 @@ export function apiResponses(fixtures: WorkbenchFixtures = {}): Record<string, u
     const row = session(sessionId, '', '', { scope_id: null, project_id: null, agent_status: status });
     responses[`/api/sessions/${sessionId}`] = row;
     // The main Bot's conversation is also read through `/api/sessions/main`, which is owner-only.
-    if (builtin && isOwner) responses['/api/sessions/main'] = { session: row };
+    if (builtin && isOwner && !fixtures.mainBotUnavailable) responses['/api/sessions/main'] = { session: row };
+  }
+  if (isOwner && fixtures.mainBotUnavailable) {
+    responses['/api/sessions/main'] = new Response(
+      JSON.stringify({ ok: false, error: { code: fixtures.mainBotUnavailable, message: fixtures.mainBotUnavailable } }),
+      { status: 409, headers: { 'content-type': 'application/json' } },
+    );
   }
   return { ...responses, ...fixtures.api };
 }

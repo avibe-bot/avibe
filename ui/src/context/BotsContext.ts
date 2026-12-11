@@ -1,6 +1,6 @@
 import { createContext, use, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
-import type { Bot, BotLimit } from '../lib/bots';
+import type { Bot, BotLimit, MainBotUnavailableCode } from '../lib/bots';
 
 /** What the shared add/edit dialog opens on (see `BotProfileDialog`). */
 export type BotProfileRequest =
@@ -27,6 +27,8 @@ export interface BotsState {
   /** The server has returned a list: a failed read is not "no Bots". */
   listed: boolean;
   mainBot: Bot | null;
+  /** Non-null for an owner when `GET /api/bots` reports the main Bot cannot be opened. */
+  mainBotUnavailable?: MainBotUnavailableCode | null;
   /** The places for custom Bots, from the same read as `bots` (docs/plans/bots.md D12): a new
    *  object on every read, so a reader can tell a later read from the one it acted on. */
   limit: BotLimit | null;
@@ -69,6 +71,7 @@ const EMPTY: BotsState = {
   loaded: false,
   listed: false,
   mainBot: null,
+  mainBotUnavailable: null,
   limit: null,
   atLimit: false,
   statusBySession: {},

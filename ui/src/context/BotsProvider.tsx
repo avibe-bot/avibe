@@ -13,7 +13,15 @@ import {
 } from './BotsContext';
 import { UNKNOWN_BOT_ROSTER, useBotRoster } from './BotRosterContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
-import { botDisplayName, botLimitReached, keepBotOrder, type Bot, type BotLimit } from '../lib/bots';
+import {
+  MAIN_BOT_SESSION_ID,
+  botDisplayName,
+  botLimitReached,
+  keepBotOrder,
+  type Bot,
+  type BotLimit,
+  type MainBotUnavailableCode,
+} from '../lib/bots';
 import { setVoiceVocabulary } from '../lib/voiceVocabulary';
 
 const EMPTY_STATUS_BY_SESSION: Record<string, BotRuntimeStatus> = {};
@@ -33,6 +41,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
   const api = useApi();
   const [rawBots, setBots] = useState<Bot[]>([]);
   const [ownerLimit, setLimit] = useState<BotLimit | null>(null);
+  const [mainBotUnavailable, setMainBotUnavailable] = useState<MainBotUnavailableCode | null>(null);
   const [loaded, setLoaded] = useState(false);
   // A list the server returned, as opposed to a first read that merely ended.
   const [listed, setListed] = useState(false);
@@ -74,19 +83,22 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
     if (options?.refreshStatuses) pendingStatusReconcileRef.current = true;
     const read = ++readRef.current;
     try {
-      const { bots: next, limit } = await api.listBots({ cache: false });
+      const { bots: next, limit, main_bot_unavailable: unavailable } = await api.listBots({ cache: false });
       if (read !== readRef.current) return;
       const refreshStatuses = pendingStatusReconcileRef.current;
       pendingStatusReconcileRef.current = false;
+      const nextUnavailable = canManage ? (unavailable ?? null) : null;
       setBots(next);
       orderRef.current = next.map((bot) => bot.handle);
       setLimit(canManage ? limit : null);
+      setMainBotUnavailable(nextUnavailable);
       setDenied(false);
       setListed(true);
       const known = sessionIdsRef.current;
       const seeded: Record<string, BotRuntimeStatus> = {};
       const needsFetch: string[] = [];
       for (const bot of next) {
+        if (bot.builtin && nextUnavailable !== null) continue;
         const isFresh = !known.has(bot.session_id);
         if (bot.agent_status) {
           if (isFresh || refreshStatuses) seeded[bot.session_id] = bot.agent_status;
@@ -94,10 +106,14 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
           needsFetch.push(bot.session_id);
         }
       }
-      if (Object.keys(seeded).length > 0) {
+      if (Object.keys(seeded).length > 0 || nextUnavailable !== null) {
         setStatusBySession((prev) => {
           let changed = false;
           const merged = { ...prev };
+          if (nextUnavailable !== null && MAIN_BOT_SESSION_ID in merged) {
+            delete merged[MAIN_BOT_SESSION_ID];
+            changed = true;
+          }
           for (const [id, status] of Object.entries(seeded)) {
             if (merged[id] !== status) {
               merged[id] = status;
@@ -107,7 +123,9 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
           return changed ? merged : prev;
         });
       }
-      sessionIdsRef.current = new Set(next.map((bot) => bot.session_id));
+      sessionIdsRef.current = new Set(
+        next.filter((bot) => !(bot.builtin && nextUnavailable !== null)).map((bot) => bot.session_id),
+      );
       if (needsFetch.length > 0) void readStatuses(needsFetch);
     } catch (err) {
       if (!canManage && err instanceof ApiError && err.status === 403) {
@@ -115,6 +133,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
         setBots([]);
         orderRef.current = [];
         sessionIdsRef.current = new Set();
+        setMainBotUnavailable(null);
         setListed(false);
         setDenied(true);
       }
@@ -182,6 +201,7 @@ function useReadableBotRoster(canRead: boolean, canManage: boolean) {
     rawBots,
     setBots,
     ownerLimit,
+    mainBotUnavailable,
     loaded,
     listed,
     denied,
@@ -288,6 +308,7 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       loaded: canRead && roster.loaded,
       listed: enabled && roster.listed,
       mainBot: bots.find((bot) => bot.builtin) ?? null,
+      mainBotUnavailable: enabled && canManage ? roster.mainBotUnavailable : null,
       limit,
       atLimit: canManage ? botLimitReached(limit) : false,
       botForSession: (sessionId) => (sessionId ? bySession.get(sessionId) : undefined),
@@ -308,6 +329,7 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
     roster.rawBots,
     roster.heldOrder,
     roster.ownerLimit,
+    roster.mainBotUnavailable,
     roster.loaded,
     roster.listed,
     roster.holdOrder,
@@ -356,9 +378,12 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       setVoiceVocabulary([]);
       return;
     }
-    const names = [...rosterValue.bots].sort((a, b) => Number(b.builtin) - Number(a.builtin)).map(rosterValue.displayName);
+    const names = [...rosterValue.bots]
+      .filter((bot) => !(bot.builtin && rosterValue.mainBotUnavailable))
+      .sort((a, b) => Number(b.builtin) - Number(a.builtin))
+      .map(rosterValue.displayName);
     setVoiceVocabulary(names);
-  }, [canChat, rosterValue.bots, rosterValue.displayName]);
+  }, [canChat, rosterValue.bots, rosterValue.mainBotUnavailable, rosterValue.displayName]);
   useEffect(() => () => setVoiceVocabulary([]), []);
 
   return (

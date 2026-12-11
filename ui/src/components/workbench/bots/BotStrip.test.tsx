@@ -355,4 +355,63 @@ describe('BotStrip', () => {
     expect(observed.some((el) => el.hasAttribute('data-bot-strip-row'))).toBe(true);
     expect(addListener.mock.calls.some(([type, , opts]) => type === 'touchmove' && typeof opts === 'object' && opts?.passive === false)).toBe(true);
   });
+
+  // ui/design: home/main-bot-unavailable/strip-invalid, home/main-bot-unavailable/strip-archived
+  it('disables the main Bot slot in main_session_invalid while other Bots remain openable by click and shortcut', () => {
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    const authorize = vi.fn(() => ({ runNavigation: (navigate: () => void) => navigate() }));
+    const Path = () => <output data-testid="path">{useLocation().pathname}</output>;
+    render(
+      <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: authorize }}>
+        <BotsContext.Provider value={state({ mainBotUnavailable: 'main_session_invalid', statusBySession: { ses_main: 'running', ses_cso: 'running' } })}>
+          <MemoryRouter initialEntries={['/']}>
+            <BotStrip unreadBySession={{ ses_main: 4, ses_cso: 2 }} />
+            <Path />
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    const mainButton = screen.getByRole('button', { name: 'Vibey' }) as HTMLButtonElement;
+    expect(mainButton.disabled).toBe(true);
+    expect(mainButton.title).toBe('workbench.home.mainBotUnavailable');
+    const describedBy = mainButton.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)?.textContent).toBe('workbench.home.mainBotUnavailable');
+    expect(mainButton.hasAttribute('aria-keyshortcuts')).toBe(false);
+    fireEvent.click(mainButton);
+    fireEvent.contextMenu(mainButton);
+    fireEvent.mouseEnter(document.querySelector('[data-bot-handle="main"]')!);
+    fireEvent.keyDown(window, { code: 'Digit1', metaKey: true });
+    expect(screen.getByTestId('path').textContent).toBe('/');
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(api.listInbox).not.toHaveBeenCalled();
+
+    const csoButton = screen.getByRole('button', { name: 'bots.slotLabelUnread:{"name":"Security lead","count":2}' });
+    fireEvent.click(csoButton);
+    expect(screen.getByTestId('path').textContent).toBe('/chat/ses_cso');
+  });
+
+  it('keeps other Bots and Add usable when the main Bot is absent in main_session_archived', () => {
+    const authorize = vi.fn(() => ({ runNavigation: (navigate: () => void) => navigate() }));
+    const Path = () => <output data-testid="path">{useLocation().pathname}</output>;
+    const value = state({ bots: [bots[1]], mainBot: null, mainBotUnavailable: 'main_session_archived' });
+    render(
+      <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: authorize }}>
+        <BotsContext.Provider value={value}>
+          <MemoryRouter initialEntries={['/']}>
+            <BotStrip unreadBySession={{ ses_cso: 2 }} />
+            <Path />
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    expect(screen.queryByRole('button', { name: 'Vibey' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'bots.slotLabelUnread:{"name":"Security lead","count":2}' }));
+    expect(screen.getByTestId('path').textContent).toBe('/chat/ses_cso');
+    fireEvent.click(screen.getByRole('button', { name: 'bots.addLabel' }));
+    expect(value.openProfile).toHaveBeenCalledWith({ kind: 'create' });
+  });
 });

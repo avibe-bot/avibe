@@ -4565,6 +4565,10 @@
       "placeholder": "Message {{name}}…",
       "noModelPlaceholder": "Talk once it has a model",
       "addModel": "Add a model",
+      "mainBotUnavailable": "The main Bot's data is damaged.",
+      "mainBotUnavailableFeedback": "Send feedback",
+      "mainBotUnavailableFeedbackDraft": "Please report this problem to Avibe: the main Bot's data is damaged (code {{code}}, version {{version}}).",
+      "mainBotUnavailableFeedbackDraftNoVersion": "Please report this problem to Avibe: the main Bot's data is damaged (code {{code}}).",
       "inputPlaceholder": "Tell the agent what you want…",
       "noProjectForChat": "No projects yet — add one before starting a chat",
       "computerUse": {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { conversationDetails, liveBotAgentNames, parseBot } from './bots';
+import { conversationDetails, liveBotAgentNames, parseBot, parseMainBotUnavailable } from './bots';
 
 // What a Bot's conversation shows besides what the Bot says (docs/plans/bots.md D5):
 // "Hide details" (per Bot, on by default) and the Settings switch "Show Agent
@@ -55,5 +55,17 @@ describe('liveBotAgentNames', () => {
     expect(liveBotAgentNames({ bots: [{ agent_name: 'cso' }], listed: true, canManage: false })).toBeNull();
     expect(liveBotAgentNames({ bots: [{ agent_name: '' }], listed: true, canManage: true })).toBeNull();
     expect(liveBotAgentNames({ bots: [{ agent_name: 'cso' }], listed: true, canManage: true })).toEqual(new Set(['cso']));
+  });
+});
+
+describe('parseMainBotUnavailable', () => {
+  it('accepts only the three closed main-Bot unavailable codes', () => {
+    expect(parseMainBotUnavailable('builtin_agent_unavailable')).toBe('builtin_agent_unavailable');
+    expect(parseMainBotUnavailable('main_session_archived')).toBe('main_session_archived');
+    expect(parseMainBotUnavailable('main_session_invalid')).toBe('main_session_invalid');
+    expect(parseMainBotUnavailable('unknown_code')).toBeNull();
+    expect(parseMainBotUnavailable('')).toBeNull();
+    expect(parseMainBotUnavailable(null)).toBeNull();
+    expect(parseMainBotUnavailable(undefined)).toBeNull();
   });
 });
