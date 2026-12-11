@@ -20,7 +20,6 @@ import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
 import { isComposingKey } from '../../lib/imeComposition';
 import { hasNativeVoiceCapture, nativeHapticImpact } from '../../lib/native';
-import { appRecordsEveryTake, emptyVoiceStream, nativeCaptureAllowed, nativeCaptureFactory } from '../../lib/nativeVoiceCapture';
 import { dismissSoftKeyboard, isSoftKeyboardOpen, isTouchCapableDevice } from '../../lib/softKeyboard';
 import { cn, copyTextToClipboard } from '../../lib/utils';
 import {
@@ -29,41 +28,41 @@ import {
   useActionShortcutLabel,
   useActionShortcuts,
 } from '../../lib/actionShortcuts';
-import {
-  applyVoiceInsertionWithSnapshot,
-  voiceInsertionSnapshot,
-  type VoiceInsertionSnapshot,
-} from '../../lib/voiceCleanup';
-import {
-  finalizeVoiceDictation,
-  VOICE_SEGMENT_MS,
-  VOICE_TRANSCRIPTION_CONCURRENCY,
+import type {
+  VoiceCleanupOutcome,
   VoiceTranscriptionQueue,
-  VOICE_SETTLE_RETRY_WINDOW_MS,
-  type VoiceCleanupOutcome,
-  type VoiceTranscriptionSegment,
-  VoiceTranscriptionError,
+  VoiceTranscriptionSegment,
 } from '../../lib/voiceTranscription';
-import { createVoiceActivity, reportVoiceSilenceGate, type VoiceActivity } from '../../lib/voiceActivity';
-import { VoiceCaptureTrace, type VoiceCaptureClass } from '../../lib/voiceCaptureTrace';
-import { VoiceTakeKeeper } from '../../lib/voiceTakeKeeper';
+import type { VoiceActivity } from '../../lib/voiceActivity';
+import type { VoiceTakeKeeper } from '../../lib/voiceTakeKeeper';
 import {
   emitVoiceTelemetry,
   type VoiceTelemetryOutcome,
 } from '../../lib/voiceTelemetry';
+import type { VoiceRecordingPipeline } from '../../lib/voiceRecording';
+import type {
+  VoiceRealtimeFinal,
+  VoiceRealtimeSession,
+} from '../../lib/voiceRealtime';
 import {
+  appRecordsEveryTake,
   claimVoiceCapture,
-  isVoiceCaptureActive,
   deleteMapValueIfCurrent,
   isVoiceControlDisabled,
-  prewarmVoiceCapture,
+  VOICE_SEGMENT_MS,
+  VOICE_SETTLE_RETRY_WINDOW_MS,
+  VOICE_TRANSCRIPTION_CONCURRENCY,
+  voiceInsertionSnapshot,
+  VoiceTranscriptionError,
   type VoiceCaptureClaim,
-  VoiceRecordingPipeline,
-} from '../../lib/voiceRecording';
+  type VoiceCaptureClass,
+  type VoiceInsertionSnapshot,
+} from '../../lib/voiceRuntimeCore';
 import {
-  VoiceRealtimeSession,
-  type VoiceRealtimeFinal,
-} from '../../lib/voiceRealtime';
+  getLoadedVoiceRuntime,
+  isAnyVoiceCaptureActive,
+  loadVoiceRuntime,
+} from '../../lib/voiceRuntimeLoader';
 import { resolveVoiceContext, type VoiceContext, type VoiceContextSource } from '../../lib/voiceContext';
 import { VOICE_MESSAGE_METADATA, type VoiceMessageMetadata } from '../../lib/voiceMessage';
 import { readDraftInputSurface, writeDraftInputSurface, type DraftInputSurface } from '../../lib/draftInputSurface';
@@ -73,7 +72,7 @@ import {
   type HoldPointer,
 } from '../voice/ComposerHold';
 import { MOUSE_HOLD_GESTURE, useHoldToTalk } from '../voice/useHoldToTalk';
-import type { VoiceTarget } from '../voice/VoiceCard';
+import type { VoiceTarget } from '../voice/VoicePrimitives';
 import {
   MAX_WORKBENCH_ATTACHMENT_BYTES,
   isWorkbenchUploadRetryable,
@@ -274,6 +273,7 @@ const settleVoiceSession = async (session: VoiceRecordingSession): Promise<void>
     session.finalizedSegmentCount = session.segments.filter((segment) => segment.blob).length;
     const result = await (async () => {
       try {
+        const { finalizeVoiceDictation } = await loadVoiceRuntime();
         return await finalizeVoiceDictation(session.segments, {
           dictationId: session.dictationId,
           before: session.insertion.before,
@@ -806,7 +806,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     // Not in the iOS App, which records every take itself: an audio context of the page's
     // there shares the App's audio session, and made the next take's microphone open a second late.
     // Whether it does is known with the status below (the instance can turn it off).
-    if (!hasNativeVoiceCapture()) void prewarmVoiceCapture().catch(() => undefined);
+    if (!hasNativeVoiceCapture()) {
+      void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
+    }
     let alive = true;
     const statusRead = beginVoiceStatusRead();
     const consentRead = beginVoiceConsentRead();
@@ -827,7 +829,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         statusRead.remember({ available, maxFileBytes });
         noteVoiceStatus(data, consentRead);
         // In the App with its own recording turned off, tap takes are the page's again.
-        if (hasNativeVoiceCapture() && !appRecordsEveryTake()) void prewarmVoiceCapture().catch(() => undefined);
+        if (hasNativeVoiceCapture() && !appRecordsEveryTake()) {
+          void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
+        }
         // Prewarm the cloud token so the first recording uploads straight to
         // avibe.bot with no mint latency (no-op when the cloud is unavailable).
         // The instance mints none before this account allowed voice input.
@@ -1050,7 +1054,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       return inserted !== null;
     }
     const current = valueRef.current;
-    const result = applyVoiceInsertionWithSnapshot(
+    const runtime = getLoadedVoiceRuntime();
+    if (!runtime) return false;
+    const result = runtime.applyVoiceInsertionWithSnapshot(
       current,
       session.previewInsertion ?? session.insertion,
       session.transcript ?? '',
@@ -1102,7 +1108,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       return;
     }
     const current = valueRef.current;
-    const result = applyVoiceInsertionWithSnapshot(
+    const runtime = getLoadedVoiceRuntime();
+    if (!runtime) return;
+    const result = runtime.applyVoiceInsertionWithSnapshot(
       current,
       session.previewInsertion ?? session.insertion,
       normalized,
@@ -1354,11 +1362,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     // Voice goes to a third-party AI service: the mic button and ⌥Z ask until this account
     // said yes, and record nothing meanwhile. The draft's caret and the
     // conversation are taken first, as they were when the press came (ui/design: composer/voice-consent/*).
-    if (await resolveVoicePress() !== 'granted' || !desktopVoiceLock.current(lockToken)) return;
+    const [consent, voiceRuntime] = await Promise.all([resolveVoicePress(), loadVoiceRuntime()]);
+    if (consent !== 'granted' || !desktopVoiceLock.current(lockToken)) return;
     if (recordingStartRef.current || voiceSessionsById.has(voiceKey)) return;
     // Start compiling the capture graph in parallel with the permission and
     // lock steps. The microphone is still requested only by getUserMedia below.
-    if (!appRecordsEveryTake()) void prewarmVoiceCapture().catch(() => undefined);
+    if (!appRecordsEveryTake()) void voiceRuntime.prewarmVoiceCapture().catch(() => undefined);
     recordingStartRef.current = true;
     setRecordingStarting(true);
     let stream: MediaStream | null = null;
@@ -1401,17 +1410,17 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     });
     // The take's capture, from here to the end of its microphone (lib/voiceCaptureTrace).
     const dictationId = newVoiceDictationId();
-    const trace = new VoiceCaptureTrace('tap', dictationId);
+    const trace = new voiceRuntime.VoiceCaptureTrace('tap', dictationId);
     let micRequestedAt: number | null = null;
     try {
       await captureClaim.ready;
       if (!desktopVoiceLock.current(lockToken)) return;
       // In the iOS App the App records this take too, once its microphone is allowed
       // (lib/nativeVoiceCapture): one owner of the audio session, and no microphone of the page's.
-      const nativeCapture = await nativeCaptureAllowed();
+      const nativeCapture = await voiceRuntime.nativeCaptureAllowed();
       if (!desktopVoiceLock.current(lockToken)) return;
       micRequestedAt = trace.mark();
-      stream = nativeCapture ? emptyVoiceStream() : await requestVoiceInputStream();
+      stream = nativeCapture ? voiceRuntime.emptyVoiceStream() : await requestVoiceInputStream();
       // The App's capture settles its own microphone.
       if (!nativeCapture) trace.micSettled(micRequestedAt);
       if (!captureClaim.isCurrent() || unmountedRef.current || disabledRef.current) {
@@ -1435,9 +1444,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         retryCount: 0,
         insertion,
         context,
-        activity: createVoiceActivity(),
-        keeper: voiceKeepTarget ? new VoiceTakeKeeper(dictationId, { target: voiceKeepTarget, intent: 'insert' }) : undefined,
-        transcriptionQueue: new VoiceTranscriptionQueue({
+        activity: voiceRuntime.createVoiceActivity(),
+        keeper: voiceKeepTarget ? new voiceRuntime.VoiceTakeKeeper(dictationId, { target: voiceKeepTarget, intent: 'insert' }) : undefined,
+        transcriptionQueue: new voiceRuntime.VoiceTranscriptionQueue({
           concurrency: VOICE_TRANSCRIPTION_CONCURRENCY,
           signal: abortController.signal,
           retrySignal: captureRetries.signal,
@@ -1446,7 +1455,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         }),
       };
       session.realtimeState = 'connecting';
-      session.realtime = new VoiceRealtimeSession({
+      session.realtime = new voiceRuntime.VoiceRealtimeSession({
         before: insertion.before,
         after: insertion.after,
         context,
@@ -1473,10 +1482,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       });
       startingSession = session;
       session.keeper?.begin();
-      const pipeline = new VoiceRecordingPipeline({
+      const pipeline = new voiceRuntime.VoiceRecordingPipeline({
         stream,
         trace,
-        ...(nativeCapture ? { createCapture: nativeCaptureFactory } : {}),
+        ...(nativeCapture ? { createCapture: voiceRuntime.nativeCaptureFactory } : {}),
         segmentMs: VOICE_SEGMENT_MS,
         maxFileBytes: asrMaxFileBytes,
         onSegment: (blob, metadata) => {
@@ -1545,7 +1554,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           // soft syllable (the silence gate, lib/voiceActivity): no speech, and recognition is
           // not asked, since on near-silence it can return its hotwords as text.
           const silent = session.activity.silent() && !session.realtimeHeardWords && !session.unjudgedAudio;
-          if (silent) reportVoiceSilenceGate(session.activity, session.stoppedAt === undefined || session.startedAt === undefined ? undefined : session.stoppedAt - session.startedAt);
+          if (silent) voiceRuntime.reportVoiceSilenceGate(session.activity, session.stoppedAt === undefined || session.startedAt === undefined ? undefined : session.stoppedAt - session.startedAt);
           if ((!session.segments.length && session.captureError === undefined) || silent) {
             session.keeper?.forget();
             session.abortController.abort();
@@ -1961,7 +1970,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       // The controls in the box are buttons, never a hold.
       if (isInteractiveTarget(event.target)) return;
       // The same conditions the hook takes a press on.
-      const takes = event.button === 0 && hold.phase === 'idle' && canHoldNow(event.pointerType) && !isVoiceCaptureActive();
+      const takes = event.button === 0 && hold.phase === 'idle' && canHoldNow(event.pointerType) && !isAnyVoiceCaptureActive();
       touchHeldRef.current = takes && event.pointerType !== 'mouse';
       if (takes) {
         const rect = event.currentTarget.getBoundingClientRect();
@@ -2388,7 +2397,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           variant="ghost"
           size="icon"
           onPointerDown={() => {
-            if (!appRecordsEveryTake()) void prewarmVoiceCapture().catch(() => undefined);
+            if (!appRecordsEveryTake()) {
+              void loadVoiceRuntime().then((rt) => rt.prewarmVoiceCapture()).catch(() => undefined);
+            }
             pendingVoiceInsertionRef.current = captureVoiceInsertion();
           }}
           onPointerCancel={() => {

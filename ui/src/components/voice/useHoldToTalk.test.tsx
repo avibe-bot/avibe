@@ -2,13 +2,14 @@
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { useLayoutEffect, useRef } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { NATIVE_HOLD_GONE } from '../../lib/nativeVoiceCapture';
 import { noteAppVoice } from '../../lib/appVoice';
 import { NATIVE_HOLD_GRACE_MS } from '../../lib/nativeVoiceHold';
 import { VoiceCaptureTrace } from '../../lib/voiceCaptureTrace';
 import { answerVoiceConsent, closeVoiceConsent, noteVoiceStatus, voiceConsentAsking } from '../../lib/voiceConsent';
+import { loadVoiceRuntime } from '../../lib/voiceRuntimeLoader';
 import { VoiceTranscriptionError } from '../../lib/voiceTranscription';
 import { MobileBotCenter } from '../MobileChrome';
 import { MOUSE_HOLD_GESTURE, useHoldToTalk, type HoldToTalkOptions } from './useHoldToTalk';
@@ -211,6 +212,10 @@ async function holdFor(el: HTMLElement, ms = 200) {
 const speak = (text: string, stash = '') => act(() => pipeline.takes.at(-1)!.input.onPreviewParts?.({ text, stash }));
 const elapse = (ms: number) => act(async () => {
   vi.advanceTimersByTime(ms);
+});
+
+beforeAll(async () => {
+  await loadVoiceRuntime();
 });
 
 beforeEach(() => {
@@ -2443,7 +2448,11 @@ describe('slide-to-Edit and slide-to-Lock arc', () => {
     await flush();
   };
 
-  beforeEach(() => {
+  beforeAll(async () => {
+  await loadVoiceRuntime();
+});
+
+beforeEach(() => {
     native.keepAwake.mockClear();
   });
 

@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { useEffect } from 'react';
-import { cleanup, fireEvent, render } from '@testing-library/react';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
@@ -159,15 +159,18 @@ describe('the hold every Bot avatar shares', () => {
     expect(gesture('touch')).toEqual({});
   });
 
-  it('renders both the arc Send button and a clickable Send avatar above the z-40 shield while a strip take is locked', () => {
+  it('renders both the arc Send button and a clickable Send avatar above the z-40 shield while a strip take is locked', async () => {
     const { container, getByText, getAllByRole, rerender } = render(view([pm, cso]));
     fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'mouse' });
     hold.phase = 'locked';
     rerender(view([pm, cso]));
-    const arcSend = container.querySelector<HTMLButtonElement>('[data-voice-target="send"]')!;
-    expect(arcSend).toBeTruthy();
-    expect(arcSend.getAttribute('aria-label')).toBe('voice.send');
-    fireEvent.click(arcSend);
+    let arcSend: HTMLButtonElement | null = null;
+    await waitFor(() => {
+      arcSend = container.querySelector<HTMLButtonElement>('[data-voice-target="send"]');
+      expect(arcSend).toBeTruthy();
+    });
+    expect(arcSend!.getAttribute('aria-label')).toBe('voice.send');
+    fireEvent.click(arcSend!);
     expect(hold.sendLocked).toHaveBeenCalledTimes(1);
 
     const sendButtons = getAllByRole('button', { name: 'voice.send' });

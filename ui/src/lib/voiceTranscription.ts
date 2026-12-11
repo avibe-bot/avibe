@@ -14,8 +14,21 @@ import {
   type VoiceTelemetryOutcome,
 } from './voiceTelemetry';
 
-export const VOICE_SEGMENT_MS = 60_000;
-export const VOICE_TRANSCRIPTION_CONCURRENCY = 2;
+import {
+  VOICE_SEGMENT_MS,
+  VOICE_SETTLE_RETRY_WINDOW_MS,
+  VOICE_TRANSCRIPTION_CONCURRENCY,
+  VoiceTranscriptionError,
+  type VoiceTranscriptionErrorCode,
+} from './voiceRuntimeCore';
+
+export {
+  VOICE_SEGMENT_MS,
+  VOICE_SETTLE_RETRY_WINDOW_MS,
+  VOICE_TRANSCRIPTION_CONCURRENCY,
+  VoiceTranscriptionError,
+  type VoiceTranscriptionErrorCode,
+};
 
 const ASR_UPSTREAM_TIMEOUT_MS = 120_000;
 const CLEANUP_UPSTREAM_TIMEOUT_MS = 30_000;
@@ -51,10 +64,6 @@ export const voiceDictationAttemptTimeoutMs = (bytes: number, final: boolean): n
 
 /** The pauses between automatic attempts of one dictation request: three attempts in all. */
 export const VOICE_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000];
-/** After a release, no new automatic attempt starts this long after the first one: the take is
- *  then left for the user to retry, its audio kept, instead of 「正在整理」 waiting on a network
- *  that is not there. */
-export const VOICE_SETTLE_RETRY_WINDOW_MS = 10_000;
 
 const EXTENSION_BY_MIME: Record<string, string> = {
   'audio/aac': 'aac',
@@ -66,26 +75,6 @@ const EXTENSION_BY_MIME: Record<string, string> = {
   'audio/webm': 'webm',
   'audio/x-m4a': 'm4a',
 };
-
-export type VoiceTranscriptionErrorCode =
-  | 'cancelled'
-  | 'empty'
-  | 'failed'
-  | 'timeout'
-  | 'too_large'
-  | 'unavailable';
-
-export class VoiceTranscriptionError extends Error {
-  readonly code: VoiceTranscriptionErrorCode;
-  readonly status?: number;
-
-  constructor(code: VoiceTranscriptionErrorCode, options: { cause?: unknown; status?: number } = {}) {
-    super(code, { cause: options.cause });
-    this.name = 'VoiceTranscriptionError';
-    this.code = code;
-    this.status = options.status;
-  }
-}
 
 type VoiceFetch = (path: string, init?: RequestInit) => Promise<Response>;
 type VoiceCloudFetch = (path: string, init?: AvibeFetchRequestInit) => Promise<Response>;

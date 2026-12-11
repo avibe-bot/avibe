@@ -43,7 +43,7 @@ it.each(['reader switch', 'pagehide'])('discards an in-flight attachment on %s',
     const { rerender } = render(surface('first reader'));
     fireEvent.click(screen.getByRole('link', { name: 'chat.media.download' }));
     await waitFor(() => expect(transferSignal?.aborted).toBe(false));
-    expect(screen.getByText('chat.media.progress.downloading')).toBeTruthy();
+    expect(await screen.findByText('chat.media.progress.downloading')).toBeTruthy();
 
     if (exit === 'reader switch') rerender(surface('second reader'));
     else act(() => { window.dispatchEvent(new Event('pagehide')); });

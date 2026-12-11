@@ -1,13 +1,18 @@
-import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { AttachmentDownloadContext, AttachmentDownloadStackContext } from './attachment-download-context';
-import { DownloadProgressToast, DownloadToastStack } from './download-progress-toast';
+import { ErrorBoundary } from './error-boundary';
+import { preloadableLazy } from '@/lib/preloadableLazy';
 import {
   ATTACHMENT_PROGRESS_EVENT, attachmentAttemptId, attachmentMediaUrl, attachmentTransport,
   handoffAttachment, handoffBufferedAttachment, positiveBytes, progress, readNativeDownload, receiveAttachment,
   type Attachment, type DownloadState,
 } from '@/lib/attachmentDownload';
 import { isDesktopViewport, useIsDesktop } from '@/lib/useIsDesktop';
+
+const LazyAttachmentDownloadToastStack = preloadableLazy(() =>
+  import('./attachment-download-toast-stack').then((module) => module.AttachmentDownloadToastStack),
+);
 
 const HANDOFF_MS = 3_000;
 const RESULT_MS = 6_000;
@@ -279,31 +284,37 @@ export function AttachmentDownloads({ children, chatOnly = false, stackClassName
     };
   }, [paint, update, finishAction]);
 
+  const dismissEntry = useCallback((entry: { id: string; key: string }) => {
+    const current = attempts.current.get(entry.key);
+    if (current?.id !== entry.id) return;
+    if (current.state.kind === 'downloading' || current.state.kind === 'handoff') {
+      current.hidden = true;
+      paint();
+    } else forget(current);
+  }, [forget, paint]);
+
   const controls = useMemo(() => ({ start, chatOnly }), [start, chatOnly]);
   return (
     <AttachmentDownloadContext.Provider value={controls}>
       <AttachmentDownloadStackContext.Provider value={visible.length > 0 ? (
-        <DownloadToastStack className={stackClassName} avoidMini={!hitRegion}>
-          {visible.map((entry) => {
-            const dismiss = () => {
-              const current = attempts.current.get(entry.key);
-              if (current?.id !== entry.id) return;
-              if (current.state.kind === 'downloading' || current.state.kind === 'handoff') {
-                current.hidden = true;
-                paint();
-              } else forget(current);
-            };
-            return <DownloadProgressToast key={entry.id} filename={entry.attachment.filename} state={entry.state} hitRegion={hitRegion}
-              completionActions={wide && entry.state.kind === 'saved' ? entry.state.actions : undefined}
-              actionUnavailable={entry.actionUnavailable}
+        <ErrorBoundary
+          variant="inline"
+          onError={() => LazyAttachmentDownloadToastStack.reset()}
+          fallback={() => null}
+        >
+          <Suspense fallback={null}>
+            <LazyAttachmentDownloadToastStack
+              entries={visible}
+              wide={wide}
+              stackClassName={stackClassName}
+              hitRegion={hitRegion}
               onCompletionAction={startAction}
               onCompletionInteraction={onCompletionInteraction}
-              onDismiss={dismiss}
-              onAction={entry.state.kind === 'shareReady' || entry.state.kind === 'failed'
-                ? () => start(entry.attachment) : undefined}
-            />;
-          })}
-        </DownloadToastStack>
+              onDismiss={dismissEntry}
+              onRetry={start}
+            />
+          </Suspense>
+        </ErrorBoundary>
       ) : null}>
         {children}
       </AttachmentDownloadStackContext.Provider>

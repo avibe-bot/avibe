@@ -1,49 +1,21 @@
-export const VOICE_CONTEXT_BEFORE_CHARS = 500;
-export const VOICE_CONTEXT_AFTER_CHARS = 200;
+import {
+  VOICE_CONTEXT_AFTER_CHARS,
+  VOICE_CONTEXT_BEFORE_CHARS,
+  voiceInsertionSnapshot,
+  type VoiceInsertionSnapshot,
+} from './voiceRuntimeCore';
 
-export type VoiceInsertionSnapshot = {
-  text: string;
-  start: number;
-  end: number;
-  before: string;
-  after: string;
-  leftBoundary?: string;
-  rightBoundary?: string;
+export {
+  VOICE_CONTEXT_AFTER_CHARS,
+  VOICE_CONTEXT_BEFORE_CHARS,
+  voiceInsertionSnapshot,
+  type VoiceInsertionSnapshot,
 };
 
 export type VoiceInsertionResult = {
   text: string;
   insertion: string;
   snapshot: VoiceInsertionSnapshot;
-};
-
-type VoiceInsertionBoundaries = {
-  left?: string;
-  right?: string;
-};
-
-const boundedSelection = (text: string, start: number, end: number): [number, number] => {
-  const safeStart = Math.max(0, Math.min(text.length, Math.floor(start)));
-  const safeEnd = Math.max(safeStart, Math.min(text.length, Math.floor(end)));
-  return [safeStart, safeEnd];
-};
-
-export const voiceInsertionSnapshot = (
-  text: string,
-  start: number,
-  end: number,
-  boundaries: VoiceInsertionBoundaries = {},
-): VoiceInsertionSnapshot => {
-  const [safeStart, safeEnd] = boundedSelection(text, start, end);
-  return {
-    text,
-    start: safeStart,
-    end: safeEnd,
-    before: text.slice(Math.max(0, safeStart - VOICE_CONTEXT_BEFORE_CHARS), safeStart),
-    after: text.slice(safeEnd, safeEnd + VOICE_CONTEXT_AFTER_CHARS),
-    leftBoundary: boundaries.left,
-    rightBoundary: boundaries.right,
-  };
 };
 
 const WORD_CHARACTER = /[\p{L}\p{N}_]/u;

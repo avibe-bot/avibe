@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { createInstance } from 'i18next';
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -91,13 +91,17 @@ describe('MainBotHoldOverlay iOS keyboard inset lifecycle', () => {
     expect(scrollIntoView).not.toHaveBeenCalled();
   });
 
-  it('applies iOS keyboard inset while editing and detaches listeners on close', () => {
+  it('applies iOS keyboard inset while editing and detaches listeners on close', async () => {
     const bot = { name: 'Vibey', avatar: null };
     const { rerender } = render(
       <I18nextProvider i18n={i18n}>
         <MainBotHoldOverlay hold={makeHold({ phase: 'editing', editText: 'hello' })} bot={bot} />
       </I18nextProvider>,
     );
+    await act(async () => {
+      await import('./MainBotHoldActiveOverlay');
+      await Promise.resolve();
+    });
 
     const editTextarea = screen.getByRole('textbox') as HTMLTextAreaElement;
     const scrollIntoView = vi.fn();

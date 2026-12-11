@@ -18,7 +18,6 @@ import {
   nativeVoicePermission,
   type NativeImpactStyle,
 } from '../../lib/native';
-import { isNativeHoldGone } from '../../lib/nativeVoiceCapture';
 import {
   holdFollowed,
   holdMissReason,
@@ -28,22 +27,27 @@ import {
   type HoldMiss,
 } from '../../lib/nativeVoiceHold';
 import { IS_APPLE, isIosDevice } from '../../lib/platform';
-import { ShowPageVoiceDictation } from '../../lib/showPageVoiceDictation';
+import type { ShowPageVoiceDictation } from '../../lib/showPageVoiceDictation';
 import { requestVoiceInputStream } from '../../lib/voiceInput';
 import type { VoiceContextSource } from '../../lib/voiceContext';
-import {
-  micErrorName,
-  notePageHoldTap,
-  VoiceCaptureTrace,
-  type HoldStartApplied,
-  type VoiceHoldSurface,
-} from '../../lib/voiceCaptureTrace';
 import type { VoiceTakeKeep } from '../../lib/voiceTakeKeeper';
 import { createVoiceLevel } from '../../lib/voiceLevel';
 import { VOICE_MESSAGE_METADATA, type VoiceMessageMetadata } from '../../lib/voiceMessage';
-import { isVoiceCaptureActive, prewarmVoiceCapture, type VoiceCaptureState } from '../../lib/voiceRecording';
+import type { VoiceCaptureState } from '../../lib/voiceRecording';
 import { emitVoiceTelemetry, type VoiceTelemetryEvent, type VoiceTelemetryOutcome } from '../../lib/voiceTelemetry';
-import { VoiceTranscriptionError } from '../../lib/voiceTranscription';
+import {
+  micErrorName,
+  notePageHoldTap,
+  VoiceTranscriptionError,
+  type HoldStartApplied,
+  type VoiceHoldSurface,
+} from '../../lib/voiceRuntimeCore';
+import {
+  getLoadedVoiceRuntime,
+  isAnyVoiceCaptureActive,
+  loadVoiceRuntime,
+  type VoiceRuntime,
+} from '../../lib/voiceRuntimeLoader';
 import { beginVoiceConsentRead, noteVoiceStatus, resolveVoicePress, subscribeVoiceConsent, voiceConsentForPress } from '../../lib/voiceConsent';
 import {
   hitVoiceArc,
@@ -910,7 +914,13 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const restartTake = useRef<(granted: boolean, pressedAt: number) => void>(() => undefined);
   // `adopt`: the App recognised this hold itself and has been recording since touch-down; the
   // take is that one, taken, and the cue is already given.
-  const startTake = useCallback((granted: boolean, pressedAt: number, adopt?: string, extra: StartTakeExtra = {}) => {
+  const startTakeWithRuntime = useCallback((
+    voiceRuntime: VoiceRuntime,
+    granted: boolean,
+    pressedAt: number,
+    adopt?: string,
+    extra: StartTakeExtra = {},
+  ) => {
     const startupAsk = isDesktopShell() ? Symbol('capture-start') : null;
     if (startupAsk) permissionAsk.current = startupAsk;
     const keep = latest.current.keep?.();
@@ -925,7 +935,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     const prefixText = extra.prefixText ?? '';
     const offsetSeconds = extra.offsetSeconds ?? 0;
-    const dictation = new ShowPageVoiceDictation({
+    const dictation = new voiceRuntime.ShowPageVoiceDictation({
       entry: 'hold',
       pressedAt,
       // The page's own take of a press the App did not follow, or could not record: why.
@@ -1021,7 +1031,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }, (error: unknown) => {
       // The App no longer had the take (it waits a second for the page, or the system ended it):
       // while the finger is still down, the page starts the take itself, as it does elsewhere.
-      if (adopt && isNativeHoldGone(error) && take.current === current && current.ending === 'none' && mounted.current) {
+      if (adopt && voiceRuntime.isNativeHoldGone(error) && take.current === current && current.ending === 'none' && mounted.current) {
         if (press.current) press.current.miss = 'gone';
         take.current = null;
         dictation.abort();
@@ -1042,6 +1052,21 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       dictation.abort();
     });
   }, [fail, level, settle, toPhase, updateSeconds, updateStash, updateText]);
+  const startTake = useCallback((granted: boolean, pressedAt: number, adopt?: string, extra: StartTakeExtra = {}) => {
+    const loaded = getLoadedVoiceRuntime();
+    if (loaded) {
+      startTakeWithRuntime(loaded, granted, pressedAt, adopt, extra);
+      return;
+    }
+    const pendingPress = press.current;
+    void loadVoiceRuntime().then((voiceRuntime) => {
+      if (!mounted.current) return;
+      if (pendingPress && press.current !== pendingPress) return;
+      startTakeWithRuntime(voiceRuntime, granted, pressedAt, adopt, extra);
+    }, (error: unknown) => {
+      if (mounted.current) setOutcome(microphoneFailure(error));
+    });
+  }, [startTakeWithRuntime]);
   useEffect(() => {
     restartTake.current = startTake;
   }, [startTake]);
@@ -1074,9 +1099,13 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // press, as the system's microphone question does: after Allow, the next press records.
     // The App's word may come while these two are read (a busy page): its take then is the
     // press's, and this recognition stops here, before a start of its own.
-    const consent = await resolveVoicePress();
+    const [consent, voiceRuntime] = await Promise.all([resolveVoicePress(), loadVoiceRuntime()]);
     if (press.current !== current || current.taken) return;
     if (consent !== 'granted') {
+      end(null);
+      return;
+    }
+    if (voiceRuntime.isVoiceCaptureActive()) {
       end(null);
       return;
     }
@@ -1092,7 +1121,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       end('asking');
       const ask = Symbol('permission-ask');
       permissionAsk.current = ask;
-      const trace = new VoiceCaptureTrace('hold');
+      const trace = new voiceRuntime.VoiceCaptureTrace('hold');
       if (current.holdStart) trace.holdStart(current.holdStart.ms, current.holdStart.source);
       if (!hasNativeVoiceCapture() && latest.current.holdSurface) trace.holdSurface(latest.current.holdSurface);
       const requestedAt = trace.mark();
@@ -1542,7 +1571,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // Locked take: resume hands-free recording from where it stopped, keeping prior words & clock.
     // If another capture took the microphone meanwhile or the take already hit the 5-minute cap,
     // restore the saved words as interrupted rather than clobbering the other capture or dropping words.
-    if (saved.seconds >= LOCKED_MAX_SECONDS || isVoiceCaptureActive() || !desktopVoiceLock.allowed()) {
+    if (saved.seconds >= LOCKED_MAX_SECONDS || isAnyVoiceCaptureActive() || !desktopVoiceLock.allowed()) {
       const reason: HoldInterruptReason = saved.seconds >= LOCKED_MAX_SECONDS ? 'cap' : 'system';
       if (saved.priorTakes?.length) detachedPriorsRef.current = [...detachedPriorsRef.current, ...saved.priorTakes];
       setInterruptReason(reason);
@@ -1656,7 +1685,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
    *  (all tap buttons, no slide needed). */
   const startLocked = useCallback(async () => {
     if (!desktopVoiceLock.allowed() || press.current || phaseRef.current !== 'idle') return;
-    if (isVoiceCaptureActive()) return;
+    if (isAnyVoiceCaptureActive()) return;
     if (availableRef.current === false) {
       end('unavailable');
       return;
@@ -1671,9 +1700,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (anchor) {
       setGeo(measureVoiceArc(anchor, viewportArcRoot(), { wide: !coarse }));
     }
-    const consent = await resolveVoicePress();
+    const [consent, voiceRuntime] = await Promise.all([resolveVoicePress(), loadVoiceRuntime()]);
     if (!mounted.current || phaseRef.current !== 'idle') return;
-    if (consent !== 'granted') return;
+    if (consent !== 'granted' || voiceRuntime.isVoiceCaptureActive()) return;
     const permission = await permissionState();
     if (!mounted.current || phaseRef.current !== 'idle') return;
     if (permission === 'denied') {
@@ -1905,7 +1934,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const current = press.current;
     if (!current || current.startedAt !== startedAt || current.reached || current.mic) return;
     if (availableRef.current !== true || voiceConsentForPress() !== 'granted') return;
-    if (!desktopVoiceLock.allowed() || isVoiceCaptureActive()) return;
+    if (!desktopVoiceLock.allowed() || isAnyVoiceCaptureActive()) return;
     // WebKit on iOS can ask again even after Allow (after about a minute idle, or while it keeps
     // answering `prompt`): there a request is the hold's alone.
     if (isIosDevice()) return;
@@ -1938,7 +1967,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     if (latest.current.canHold && !latest.current.canHold(event.pointerType)) return;
     // A tap dictation (or another hold) has the microphone: this press is the system's.
-    if (isVoiceCaptureActive()) return;
+    if (isAnyVoiceCaptureActive()) return;
     clearUndo(true);
     permissionAsk.current = null;
     handled.current = true;
@@ -1986,8 +2015,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         window.removeEventListener('pointercancel', onPointerCancel, true);
       };
     }
-    // The App's own capture needs no audio context of the page's.
-    if (!hasNativeVoiceCapture()) void prewarmVoiceCapture().catch(() => undefined);
+    // The App's own capture needs no audio context of the page's; still load the voice runtime
+    // during the hold delay so capture starts immediately once the hold threshold lands.
+    void loadVoiceRuntime().then((rt) => {
+      if (!hasNativeVoiceCapture()) void rt.prewarmVoiceCapture().catch(() => undefined);
+    }).catch(() => undefined);
     const startedAt = Date.now();
     const requested = latest.current.gesture;
     const gesture: HoldGesture = { ...HOLD_GESTURE, ...(typeof requested === 'function' ? requested(event.pointerType) : requested) };

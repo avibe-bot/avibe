@@ -1,17 +1,19 @@
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
-import { ResponsiveMenu } from '@/components/ui/responsive-menu';
+import { ErrorBoundary } from '@/components/ui/error-boundary';
 import { BotFace } from '@/components/workbench/bots/BotFace';
-import { BotSwitchRow } from '@/components/workbench/bots/BotSwitch';
 import { useBots } from '@/context/BotsContext';
 import { useWorkbenchInbox } from '@/context/WorkbenchInboxContext';
 import { botSessionPath, type Bot } from '@/lib/bots';
+import { preloadableLazy } from '@/lib/preloadableLazy';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { timeOfDay } from './homeCopy';
+
+const LazyBusyBotsMenu = preloadableLazy(() => import('./BusyBotsMenu').then((m) => m.BusyBotsMenu));
 
 /**
  * The group's first block (ui/design: home/home/*): the main Bot's face, the greeting, and, below
@@ -69,9 +71,9 @@ const BUSY_CHIP_CLASS = 'inline-flex h-7 items-center gap-1.5 rounded-full borde
  *  popover on a desktop, a sheet on a phone), and the one picked opens. */
 function BusyBots({ running }: { running: Bot[] }) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const { displayName } = useBots();
   const [open, setOpen] = useState(false);
+  const [menuRequested, setMenuRequested] = useState(false);
   const label = t('workbench.home.status.working', { count: running.length });
   const chip = (
     <>
@@ -86,30 +88,42 @@ function BusyBots({ running }: { running: Bot[] }) {
   if (running.length === 1) {
     return <Link to={botSessionPath(running[0])} className={BUSY_CHIP_CLASS}>{chip}</Link>;
   }
-  return (
-    <ResponsiveMenu
-      open={open}
-      onOpenChange={setOpen}
-      trigger={<button type="button" aria-haspopup="dialog" className={BUSY_CHIP_CLASS}>{chip}</button>}
-      sheetTitle={label}
-      align="center"
-      className="w-80"
+  const preload = () => {
+    void LazyBusyBotsMenu.preload().catch(() => undefined);
+  };
+  const trigger = (
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      onMouseEnter={preload}
+      onFocus={preload}
+      onClick={!menuRequested ? () => { setMenuRequested(true); setOpen(true); } : undefined}
+      className={BUSY_CHIP_CLASS}
     >
-      {open && <BusyList running={running} onPick={(bot) => { setOpen(false); navigate(botSessionPath(bot)); }} />}
-    </ResponsiveMenu>
+      {chip}
+    </button>
   );
-}
-
-/** Mounted only while the list is open, so only then does it follow the Inbox feed for the previews. */
-function BusyList({ running, onPick }: { running: Bot[]; onPick: (bot: Bot) => void }) {
-  useWorkbenchInbox();
+  if (!menuRequested) return trigger;
   return (
-    <ul className="flex flex-col gap-1 p-1">
-      {running.map((bot) => (
-        <li key={bot.handle}>
-          <BotSwitchRow bot={bot} onPick={() => onPick(bot)} />
-        </li>
-      ))}
-    </ul>
+    <ErrorBoundary
+      variant="inline"
+      onError={() => {
+        LazyBusyBotsMenu.reset();
+        setMenuRequested(false);
+        setOpen(false);
+      }}
+      fallback={() => trigger}
+    >
+      <Suspense fallback={trigger}>
+        <LazyBusyBotsMenu
+          running={running}
+          label={label}
+          open={open}
+          onOpenChange={setOpen}
+          trigger={trigger}
+        />
+      </Suspense>
+    </ErrorBoundary>
   );
 }
