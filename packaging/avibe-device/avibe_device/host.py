@@ -18,6 +18,21 @@ class TargetUnavailable(ValueError):
         super().__init__(code)
 
 
+# Fixed failure codes the host may name; anything else stays host_voice_unavailable.
+HOST_CODES = {"device_voice_unavailable", "deadline_expired", "invalid_device_request", "local_device_only"}
+REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_too_large", "audio_too_large",
+           "invalid_speech", "speech_withheld", "invalid_device_id", "chat_failed"}
+
+
+class HostFailure(ValueError):
+    """A host refusal with a fixed code and, when the host knows it, a fixed reason."""
+
+    def __init__(self, code, reason=None):
+        self.code = code
+        self.reason = reason if reason in REASONS else None
+        super().__init__(code)
+
+
 class Host:
     async def call(self, action: str, **arguments) -> dict:
         from core.control_requests import new_request, validate_result
@@ -80,7 +95,8 @@ class Host:
         if not payload.get("ok"):
             if payload.get("code") in TARGET_CODES:
                 raise TargetUnavailable(payload["code"])
-            raise ValueError("host_voice_unavailable")
+            code = payload.get("code")
+            raise HostFailure(code if code in HOST_CODES else "host_voice_unavailable", payload.get("reason"))
         return payload
 
     async def answer(self, conversation_id: str, request_id: str, text: str) -> str:
