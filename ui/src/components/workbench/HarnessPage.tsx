@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 import type { TranslationKey } from '@/i18n/types';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
@@ -47,11 +47,13 @@ import type {
 import { formatRelativeTime } from '../../lib/relativeTime';
 import { formatLocalDateTime } from '../../lib/datetime';
 import { formatElapsed, runElapsedSeconds } from '../../lib/agentGraph';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { useVisibleNow } from '../../lib/useVisibleNow';
 import { PlatformIcon } from '../visual/PlatformIcon';
 import { CreateViaChatDialog } from './CreateViaChatDialog';
 import type { CreateViaChatKind } from './CreateViaChatDialog';
 import { CapabilityTabs } from './CapabilityTabs';
+import { useIncrementalList } from './useIncrementalList';
 import { SearchBox } from '../ui/search-box';
 import {
   BLANK_SESSION_SUMMARY,
@@ -145,6 +147,14 @@ function formatTimeout(
 // Status segments per tab. Definitions filter by what they are doing; runs by
 // execution outcome. One control renders whichever set the tab needs.
 const RUN_STATUS_FILTERS = ['all', 'queued', 'running', 'succeeded', 'failed', 'canceled'] as const;
+const RUN_STATUS_OPTIONS = RUN_STATUS_FILTERS.map((value) => ({
+  value,
+  labelKey: `harness.runStatus.${value}` as const,
+}));
+const DEFINITION_STATUS_OPTIONS = DEFINITION_STATUS_FILTERS.map((value) => ({
+  value,
+  labelKey: `harness.statusFilter.${value}` as const,
+}));
 
 // ``default`` hides heartbeats, ``all`` shows every type, anything else is an
 // exact run_type match. Kept as one value so the selector has a single source
@@ -185,7 +195,6 @@ export const HarnessPage: React.FC = () => {
   // switch must read as read-only instead of silently reverting.
   const { capabilities } = useInstanceAuthorization();
   const canManageBanner = capabilities.can_manage_instance;
-  const now = useVisibleNow();
   const [tab, setTab] = useState<TabKey>(DEFAULT_TAB);
   const [tasks, setTasks] = useState<HarnessTask[]>([]);
   const [watches, setWatches] = useState<HarnessWatch[]>([]);
@@ -455,6 +464,13 @@ export const HarnessPage: React.FC = () => {
     });
   }, []);
 
+  const refreshRef = useLatestRef(refresh);
+  const statusFilterRef = useLatestRef(statusFilter);
+  const tasksCountRef = useLatestRef(tasks.length);
+  const tasksPageRef = useLatestRef(tasksPage);
+  const watchesCountRef = useLatestRef(watches.length);
+  const watchesPageRef = useLatestRef(watchesPage);
+
   const toggleTaskEnabled = useCallback(
     async (task: HarnessTask) => {
       markPending(task.id, true);
@@ -463,10 +479,10 @@ export const HarnessPage: React.FC = () => {
       setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, enabled: next } : t)));
       try {
         await api.setHarnessTaskEnabled(task.id, next);
-        if (!definitionSurvivesToggle(statusFilter, next, task)) {
+        if (!definitionSurvivesToggle(statusFilterRef.current, next, task)) {
           setSelection((prev) => (prev?.kind === 'task' && prev.id === task.id ? null : prev));
         }
-        await refresh();
+        await refreshRef.current();
       } catch (err) {
         setError(errorMessage(err) ?? String(err));
         setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, enabled: task.enabled } : t)));
@@ -474,7 +490,7 @@ export const HarnessPage: React.FC = () => {
         markPending(task.id, false);
       }
     },
-    [api, markPending, refresh, statusFilter],
+    [api, markPending, refreshRef, statusFilterRef],
   );
 
   const deleteTask = useCallback(
@@ -487,15 +503,15 @@ export const HarnessPage: React.FC = () => {
       try {
         await api.deleteHarnessTask(task.id);
         setSelection((prev) => (prev?.kind === 'task' && prev.id === task.id ? null : prev));
-        if (tasks.length === 1 && tasksPage > 1) setTasksPage((page) => Math.max(1, page - 1));
-        else await refresh();
+        if (tasksCountRef.current === 1 && tasksPageRef.current > 1) setTasksPage((page) => Math.max(1, page - 1));
+        else await refreshRef.current();
       } catch (err) {
         setError(errorMessage(err) ?? String(err));
       } finally {
         markPending(task.id, false);
       }
     },
-    [api, markPending, refresh, t, tasks.length, tasksPage],
+    [api, markPending, refreshRef, t, tasksCountRef, tasksPageRef],
   );
 
   const toggleWatchEnabled = useCallback(
@@ -505,10 +521,10 @@ export const HarnessPage: React.FC = () => {
       setWatches((prev) => prev.map((w) => (w.id === watch.id ? { ...w, enabled: next } : w)));
       try {
         await api.setHarnessWatchEnabled(watch.id, next);
-        if (!definitionSurvivesToggle(statusFilter, next, watch)) {
+        if (!definitionSurvivesToggle(statusFilterRef.current, next, watch)) {
           setSelection((prev) => (prev?.kind === 'watch' && prev.id === watch.id ? null : prev));
         }
-        await refresh();
+        await refreshRef.current();
       } catch (err) {
         setError(errorMessage(err) ?? String(err));
         setWatches((prev) => prev.map((w) => (w.id === watch.id ? { ...w, enabled: watch.enabled } : w)));
@@ -516,7 +532,7 @@ export const HarnessPage: React.FC = () => {
         markPending(watch.id, false);
       }
     },
-    [api, markPending, refresh, statusFilter],
+    [api, markPending, refreshRef, statusFilterRef],
   );
 
   const deleteWatch = useCallback(
@@ -529,15 +545,15 @@ export const HarnessPage: React.FC = () => {
       try {
         await api.deleteHarnessWatch(watch.id);
         setSelection((prev) => (prev?.kind === 'watch' && prev.id === watch.id ? null : prev));
-        if (watches.length === 1 && watchesPage > 1) setWatchesPage((page) => Math.max(1, page - 1));
-        else await refresh();
+        if (watchesCountRef.current === 1 && watchesPageRef.current > 1) setWatchesPage((page) => Math.max(1, page - 1));
+        else await refreshRef.current();
       } catch (err) {
         setError(errorMessage(err) ?? String(err));
       } finally {
         markPending(watch.id, false);
       }
     },
-    [api, markPending, refresh, t, watches.length, watchesPage],
+    [api, markPending, refreshRef, t, watchesCountRef, watchesPageRef],
   );
 
   // Fetch run detail (stdout/stderr) whenever a run is selected so the
@@ -574,22 +590,34 @@ export const HarnessPage: React.FC = () => {
     [taskCounts, watchCounts, runCounts.all],
   );
 
+  const tasksById = useMemo(() => {
+    const map = new Map<string, HarnessTask>();
+    for (const task of tasks) map.set(task.id, task);
+    return map;
+  }, [tasks]);
+  const watchesById = useMemo(() => {
+    const map = new Map<string, HarnessWatch>();
+    for (const watch of watches) map.set(watch.id, watch);
+    return map;
+  }, [watches]);
+
   const selectedTask = useMemo(
-    () => (selection?.kind === 'task' ? tasks.find((task) => task.id === selection.id) ?? null : null),
-    [selection, tasks],
+    () => (selection?.kind === 'task' ? tasksById.get(selection.id) ?? null : null),
+    [selection, tasksById],
   );
   const selectedWatch = useMemo(
-    () => (selection?.kind === 'watch' ? watches.find((watch) => watch.id === selection.id) ?? null : null),
-    [selection, watches],
+    () => (selection?.kind === 'watch' ? watchesById.get(selection.id) ?? null : null),
+    [selection, watchesById],
   );
+  const selectedTaskRef = useLatestRef(selectedTask);
+  const selectedWatchRef = useLatestRef(selectedWatch);
 
   const hasSelection = !!(selectedTask || selectedWatch || selectedRun);
   const isRunsTab = tab === 'runs';
   // One filter row, three tabs. Runs swap in outcome statuses and add a type
   // selector; everything else (search, the shown/total hint) is shared.
-  const statusOptions = isRunsTab
-    ? RUN_STATUS_FILTERS.map((value) => ({ value, labelKey: `harness.runStatus.${value}` as const }))
-    : DEFINITION_STATUS_FILTERS.map((value) => ({ value, labelKey: `harness.statusFilter.${value}` as const }));
+  const statusOptions = isRunsTab ? RUN_STATUS_OPTIONS : DEFINITION_STATUS_OPTIONS;
+  const availableRunTypes = useMemo(() => runTypeOptions(presentRunTypes), [presentRunTypes]);
   const activeStatus: string = isRunsTab ? runStatusFilter : statusFilter;
   const queryDefinitionCounts = tab === 'tasks' ? queryTaskCounts : queryWatchCounts;
   const totalForTab = isRunsTab ? queryRunCounts.all : queryDefinitionCounts.total;
@@ -626,6 +654,38 @@ export const HarnessPage: React.FC = () => {
     },
     [isRunsTab, resetPaging],
   );
+
+  const onSelectTask = useCallback((id: string) => setSelection({ kind: 'task', id }), []);
+  const onSelectWatch = useCallback((id: string) => setSelection({ kind: 'watch', id }), []);
+  const onSelectRun = useCallback((id: string) => setSelection({ kind: 'run', id }), []);
+  const onTasksPageChange = useCallback((page: number) => {
+    setTasksPage(page);
+    setSelection(null);
+  }, []);
+  const onWatchesPageChange = useCallback((page: number) => {
+    setWatchesPage(page);
+    setSelection(null);
+  }, []);
+  const onRunsPageChange = useCallback((page: number) => {
+    setRunsPage(page);
+    setSelection(null);
+  }, []);
+  const onToggleSelectedTask = useCallback(() => {
+    if (selectedTaskRef.current) void toggleTaskEnabled(selectedTaskRef.current);
+  }, [selectedTaskRef, toggleTaskEnabled]);
+  const onToggleSelectedWatch = useCallback(() => {
+    if (selectedWatchRef.current) void toggleWatchEnabled(selectedWatchRef.current);
+  }, [selectedWatchRef, toggleWatchEnabled]);
+  const onCloseCreate = useCallback(() => setCreateKind(null), []);
+  const onClearSelection = useCallback(() => setSelection(null), []);
+  const onSearchChange = useCallback((next: string) => {
+    setSearch(next);
+    resetPaging();
+  }, [resetPaging]);
+  const onRunTypeFilterChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
+    setRunTypeFilter(e.target.value as RunTypeFilter);
+    resetPaging();
+  }, [resetPaging]);
 
   return (
     <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-5 py-2">
@@ -714,10 +774,7 @@ export const HarnessPage: React.FC = () => {
       <div className="flex flex-wrap items-center gap-2.5">
         <SearchBox
           value={search}
-          onValueChange={(next) => {
-            setSearch(next);
-            resetPaging();
-          }}
+          onValueChange={onSearchChange}
           placeholder={t(isRunsTab ? 'harness.searchRunsPlaceholder' : 'harness.searchPlaceholder')}
           className="w-full sm:w-[320px]"
         />
@@ -752,16 +809,13 @@ export const HarnessPage: React.FC = () => {
           // an unfiltered list that happens to be short.
           <select
             value={runTypeFilter}
-            onChange={(e) => {
-              setRunTypeFilter(e.target.value as RunTypeFilter);
-              resetPaging();
-            }}
+            onChange={onRunTypeFilterChange}
             aria-label={t('harness.runTypeFilter.label')}
             className="h-9 rounded-md border border-field-edge bg-field px-2.5 text-[11px] font-medium text-foreground outline-none transition-colors focus:border-ring focus-visible:ring-2 focus-visible:ring-ring"
           >
             <option value="default">{t('harness.runTypeFilter.default')}</option>
             <option value="all">{t('harness.runTypeFilter.all')}</option>
-            {runTypeOptions(presentRunTypes).map((type) => (
+            {availableRunTypes.map((type) => (
               <option key={type} value={type}>
                 {runTypeLabel(type, t)}
               </option>
@@ -815,17 +869,13 @@ export const HarnessPage: React.FC = () => {
               loading={loading}
               hasStoredRows={taskCounts.total > 0}
               selectedId={selection?.kind === 'task' ? selection.id : null}
-              onSelect={(id) => setSelection({ kind: 'task', id })}
+              onSelect={onSelectTask}
               onToggleEnabled={toggleTaskEnabled}
               onDelete={deleteTask}
               pending={pendingMutation}
-              now={now}
               page={tasksPage}
               hasMore={tasksHasMore}
-              onPageChange={(page) => {
-                setTasksPage(page);
-                setSelection(null);
-              }}
+              onPageChange={onTasksPageChange}
             />
           )}
           {tab === 'watches' && (
@@ -834,17 +884,13 @@ export const HarnessPage: React.FC = () => {
               loading={loading}
               hasStoredRows={watchCounts.total > 0}
               selectedId={selection?.kind === 'watch' ? selection.id : null}
-              onSelect={(id) => setSelection({ kind: 'watch', id })}
+              onSelect={onSelectWatch}
               onToggleEnabled={toggleWatchEnabled}
               onDelete={deleteWatch}
               pending={pendingMutation}
-              now={now}
               page={watchesPage}
               hasMore={watchesHasMore}
-              onPageChange={(page) => {
-                setWatchesPage(page);
-                setSelection(null);
-              }}
+              onPageChange={onWatchesPageChange}
             />
           )}
           {tab === 'runs' && (
@@ -854,14 +900,10 @@ export const HarnessPage: React.FC = () => {
               loading={loading}
               hasStoredRows={runCounts.all > 0}
               selectedId={selection?.kind === 'run' ? selection.id : null}
-              onSelect={(id) => setSelection({ kind: 'run', id })}
-              now={now}
+              onSelect={onSelectRun}
               page={runsPage}
               hasMore={runsHasMore}
-              onPageChange={(page) => {
-                setRunsPage(page);
-                setSelection(null);
-              }}
+              onPageChange={onRunsPageChange}
             />
           )}
         </div>
@@ -872,7 +914,7 @@ export const HarnessPage: React.FC = () => {
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => setSelection(null)}
+              onClick={onClearSelection}
               className="-mt-1 h-auto gap-1.5 self-start px-0 text-[12px] font-medium text-muted hover:bg-transparent hover:text-foreground lg:hidden"
             >
               <ArrowLeft className="size-3.5" />
@@ -882,14 +924,14 @@ export const HarnessPage: React.FC = () => {
               <TaskDetail
                 task={selectedTask}
                 agent={agentsByName[selectedTask.agent_name ?? '']}
-                onToggleEnabled={() => toggleTaskEnabled(selectedTask)}
+                onToggleEnabled={onToggleSelectedTask}
                 pending={!!pendingMutation[selectedTask.id]}
               />
             ) : selectedWatch ? (
               <WatchDetail
                 watch={selectedWatch}
                 agent={agentsByName[selectedWatch.agent_name ?? '']}
-                onToggleEnabled={() => toggleWatchEnabled(selectedWatch)}
+                onToggleEnabled={onToggleSelectedWatch}
                 pending={!!pendingMutation[selectedWatch.id]}
               />
             ) : selectedRun ? (
@@ -900,7 +942,7 @@ export const HarnessPage: React.FC = () => {
       </div>
 
       {createKind && (
-        <CreateViaChatDialog kind={createKind} onClose={() => setCreateKind(null)} />
+        <CreateViaChatDialog kind={createKind} onClose={onCloseCreate} />
       )}
     </div>
   );
@@ -911,12 +953,12 @@ interface TabIconProps {
   active: boolean;
 }
 
-const HarnessTabIcon: React.FC<TabIconProps> = ({ tab, active }) => {
+const HarnessTabIcon: React.FC<TabIconProps> = memo(function HarnessTabIcon({ tab, active }) {
   const cls = clsx('size-3.5', active ? 'text-violet-ink' : 'text-muted');
   if (tab === 'tasks') return <Calendar className={cls} />;
   if (tab === 'watches') return <Eye className={cls} />;
   return <History className={cls} />;
-};
+});
 
 interface HarnessPagerProps {
   page: number;
@@ -924,7 +966,7 @@ interface HarnessPagerProps {
   onPageChange: (page: number) => void;
 }
 
-const HarnessPager: React.FC<HarnessPagerProps> = ({ page, hasMore, onPageChange }) => {
+const HarnessPager: React.FC<HarnessPagerProps> = memo(function HarnessPager({ page, hasMore, onPageChange }) {
   const { t } = useTranslation();
   if (page <= 1 && !hasMore) return null;
   return (
@@ -952,7 +994,7 @@ const HarnessPager: React.FC<HarnessPagerProps> = ({ page, hasMore, onPageChange
       </Button>
     </div>
   );
-};
+});
 
 // ---------------------------------------------------------------------------
 // Tasks tab
@@ -967,13 +1009,12 @@ interface TasksListProps {
   onToggleEnabled: (task: HarnessTask) => void;
   onDelete: (task: HarnessTask) => void;
   pending: Record<string, boolean>;
-  now: number;
   page: number;
   hasMore: boolean;
   onPageChange: (page: number) => void;
 }
 
-const TasksList: React.FC<TasksListProps> = ({
+const TasksList: React.FC<TasksListProps> = memo(function TasksList({
   tasks,
   loading,
   hasStoredRows,
@@ -982,16 +1023,27 @@ const TasksList: React.FC<TasksListProps> = ({
   onToggleEnabled,
   onDelete,
   pending,
-  now,
   page,
   hasMore,
   onPageChange,
-}) => {
+}) {
   const { t } = useTranslation();
+  const now = useVisibleNow();
+  const selectedIndex = useMemo(
+    () => (selectedId ? tasks.findIndex((task) => task.id === selectedId) : -1),
+    [selectedId, tasks],
+  );
+  const { visibleCount, hasMore: hasMoreSlice, loadMore, sentinelRef } = useIncrementalList(
+    tasks.length,
+    `tasks:${page}:${tasks.length}`,
+    { minVisibleCount: selectedIndex >= 0 ? selectedIndex + 1 : 0 },
+  );
+  const visibleTasks = useMemo(() => tasks.slice(0, visibleCount), [tasks, visibleCount]);
+
   if (tasks.length === 0 && !loading) return <EmptyState i18nKey={harnessEmptyStateKey('tasks', hasStoredRows)} />;
   return (
     <>
-      {tasks.map((task) => (
+      {visibleTasks.map((task) => (
         <DefinitionRow
           key={task.id}
           row={task}
@@ -999,16 +1051,23 @@ const TasksList: React.FC<TasksListProps> = ({
           active={selectedId === task.id}
           pending={!!pending[task.id]}
           now={now}
-          onSelect={() => onSelect(task.id)}
-          onToggle={() => onToggleEnabled(task)}
-          onDelete={() => onDelete(task)}
+          onSelect={onSelect}
+          onToggle={onToggleEnabled}
+          onDelete={onDelete}
         />
       ))}
+      {hasMoreSlice && (
+        <div ref={sentinelRef} className="flex justify-center py-2">
+          <Button type="button" variant="outline" size="xs" onClick={loadMore}>
+            {t('workbench.inbox.loadMore')}
+          </Button>
+        </div>
+      )}
       {tasks.length === 0 && loading && <div className="px-4 py-6 text-[12px] text-muted">{t('common.loading')}</div>}
       <HarnessPager page={page} hasMore={hasMore} onPageChange={onPageChange} />
     </>
   );
-};
+});
 
 // One row shape for both definition tabs: a task and a watch differ in what
 // their second line *says*, never in how the row is built. ``definitionRowLine``
@@ -1058,7 +1117,7 @@ const ALERT_CLASS: Record<HarnessRowAlert, string> = {
 // moment the failure signal could not be computed, which is the opposite of what
 // the projection contract promises. Muted rather than pink or amber, because
 // what is broken is the reporting path, not necessarily the definition.
-export const HealthBadge: React.FC<{ row: HarnessTask | HarnessWatch }> = ({ row }) => {
+export const HealthBadge: React.FC<{ row: HarnessTask | HarnessWatch }> = memo(function HealthBadge({ row }) {
   const { t } = useTranslation();
   const health = definitionHealth(row);
   if (health !== 'failing' && health !== 'degraded' && health !== 'unknown') return null;
@@ -1079,14 +1138,14 @@ export const HealthBadge: React.FC<{ row: HarnessTask | HarnessWatch }> = ({ row
       {count > 1 ? ` ${count}` : ''}
     </Badge>
   );
-};
+});
 
 const visibleProcessingHealth = (row: HarnessWatch) => {
   const health = definitionProcessingHealth(row);
   return health === 'failing' || health === 'degraded' || health === 'unknown' ? health : null;
 };
 
-export const ProcessingHealthBadge: React.FC<{ row: HarnessWatch }> = ({ row }) => {
+export const ProcessingHealthBadge: React.FC<{ row: HarnessWatch }> = memo(function ProcessingHealthBadge({ row }) {
   const { t } = useTranslation();
   const health = visibleProcessingHealth(row);
   if (!health) return null;
@@ -1108,7 +1167,7 @@ export const ProcessingHealthBadge: React.FC<{ row: HarnessWatch }> = ({ row }) 
       {count > 1 ? ` ${count}` : ''}
     </Badge>
   );
-};
+});
 
 // What a task *does*, when that is not the default. A command task runs a
 // subprocess instead of prompting an Agent, and nothing else on the row says so:
@@ -1121,31 +1180,30 @@ export const ProcessingHealthBadge: React.FC<{ row: HarnessWatch }> = ({ row }) 
 // of them is noise, and the silence is what makes this chip worth reading.
 // Watches are excluded outright: every watch runs a command, so the chip would
 // say nothing there (their ``kind`` chip already reads once/continuous).
-export const TaskKindBadge: React.FC<{ row: HarnessTask | HarnessWatch; kind: HarnessDefinitionKind }> = ({
-  row,
-  kind,
-}) => {
-  const { t } = useTranslation();
-  if (kind !== 'task' || !taskIsCommand(row)) return null;
-  return (
-    <Badge variant="secondary" className="shrink-0 font-mono text-[9px] uppercase" title={taskCommandPreview(row)}>
-      {t('harness.taskKind.command')}
-    </Badge>
-  );
-};
+export const TaskKindBadge: React.FC<{ row: HarnessTask | HarnessWatch; kind: HarnessDefinitionKind }> = memo(
+  function TaskKindBadge({ row, kind }) {
+    const { t } = useTranslation();
+    if (kind !== 'task' || !taskIsCommand(row)) return null;
+    return (
+      <Badge variant="secondary" className="shrink-0 font-mono text-[9px] uppercase" title={taskCommandPreview(row)}>
+        {t('harness.taskKind.command')}
+      </Badge>
+    );
+  },
+);
 
-interface DefinitionRowProps {
-  row: HarnessTask | HarnessWatch;
+interface DefinitionRowProps<T extends HarnessTask | HarnessWatch> {
+  row: T;
   kind: HarnessDefinitionKind;
   active: boolean;
   pending: boolean;
   now: number;
-  onSelect: () => void;
-  onToggle: () => void;
-  onDelete: () => void;
+  onSelect: (id: string) => void;
+  onToggle: (row: T) => void;
+  onDelete: (row: T) => void;
 }
 
-const DefinitionRow: React.FC<DefinitionRowProps> = ({
+function DefinitionRowInner<T extends HarnessTask | HarnessWatch>({
   row,
   kind,
   active,
@@ -1154,8 +1212,11 @@ const DefinitionRow: React.FC<DefinitionRowProps> = ({
   onSelect,
   onToggle,
   onDelete,
-}) => {
+}: DefinitionRowProps<T>) {
   const { t } = useTranslation();
+  const handleSelect = useCallback(() => onSelect(row.id), [onSelect, row.id]);
+  const handleToggle = useCallback(() => onToggle(row), [onToggle, row]);
+  const handleDelete = useCallback(() => onDelete(row), [onDelete, row]);
   // A command task has no name and no message to fall back to — its ``prompt``
   // is empty by construction — so the existing chain landed on the kind label
   // and every unnamed command task in the list rendered as the word "Task".
@@ -1175,7 +1236,7 @@ const DefinitionRow: React.FC<DefinitionRowProps> = ({
         active ? 'border-violet/40 bg-violet/[0.05]' : 'border-edge bg-surface hover:bg-foreground/[0.03] shadow-elevation-0',
       )}
     >
-      <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-center gap-3 text-left">
+      <button type="button" onClick={handleSelect} className="flex min-w-0 flex-1 items-center gap-3 text-left">
         <span
           aria-hidden
           className={clsx('size-2 shrink-0 rounded-full', stateDotClass(row.lifecycle_state))}
@@ -1205,10 +1266,12 @@ const DefinitionRow: React.FC<DefinitionRowProps> = ({
           </div>
         </div>
       </button>
-      <RowActions enabled={row.enabled} pending={pending} onToggle={onToggle} onDelete={onDelete} />
+      <RowActions enabled={row.enabled} pending={pending} onToggle={handleToggle} onDelete={handleDelete} />
     </div>
   );
-};
+}
+
+const DefinitionRow = memo(DefinitionRowInner) as typeof DefinitionRowInner;
 
 interface RowActionsProps {
   enabled: boolean;
@@ -1219,7 +1282,7 @@ interface RowActionsProps {
 
 // Desktop-only hover action cluster. Mobile opens the detail panel first, where
 // destructive/enable controls are explicit instead of invisible row hit targets.
-const RowActions: React.FC<RowActionsProps> = ({ enabled, pending, onToggle, onDelete }) => {
+const RowActions: React.FC<RowActionsProps> = memo(function RowActions({ enabled, pending, onToggle, onDelete }) {
   const { t } = useTranslation();
   return (
     <div className="pointer-events-none hidden items-center gap-1 opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 md:flex">
@@ -1267,7 +1330,7 @@ const RowActions: React.FC<RowActionsProps> = ({ enabled, pending, onToggle, onD
       </button>
     </div>
   );
-};
+});
 
 /** What to print for a command task that stores no working directory of its own.
  *
@@ -1343,7 +1406,7 @@ const RoutingFields: React.FC<{
   return group ? <DetailGroup label={group}>{fields}</DetailGroup> : fields;
 };
 
-export const TaskDetail: React.FC<TaskDetailProps> = ({ task, agent, onToggleEnabled, pending }) => {
+export const TaskDetail: React.FC<TaskDetailProps> = memo(function TaskDetail({ task, agent, onToggleEnabled, pending }) {
   const { t } = useTranslation();
   const isCommand = taskIsCommand(task);
   const commandPreview = isCommand ? taskCommandPreview(task) : '';
@@ -1510,7 +1573,7 @@ export const TaskDetail: React.FC<TaskDetailProps> = ({ task, agent, onToggleEna
       </DetailField>
     </div>
   );
-};
+});
 
 // ---------------------------------------------------------------------------
 // Watches tab
@@ -1525,13 +1588,12 @@ interface WatchesListProps {
   onToggleEnabled: (watch: HarnessWatch) => void;
   onDelete: (watch: HarnessWatch) => void;
   pending: Record<string, boolean>;
-  now: number;
   page: number;
   hasMore: boolean;
   onPageChange: (page: number) => void;
 }
 
-const WatchesList: React.FC<WatchesListProps> = ({
+const WatchesList: React.FC<WatchesListProps> = memo(function WatchesList({
   watches,
   loading,
   hasStoredRows,
@@ -1540,18 +1602,29 @@ const WatchesList: React.FC<WatchesListProps> = ({
   onToggleEnabled,
   onDelete,
   pending,
-  now,
   page,
   hasMore,
   onPageChange,
-}) => {
+}) {
   const { t } = useTranslation();
+  const now = useVisibleNow();
+  const selectedIndex = useMemo(
+    () => (selectedId ? watches.findIndex((watch) => watch.id === selectedId) : -1),
+    [selectedId, watches],
+  );
+  const { visibleCount, hasMore: hasMoreSlice, loadMore, sentinelRef } = useIncrementalList(
+    watches.length,
+    `watches:${page}:${watches.length}`,
+    { minVisibleCount: selectedIndex >= 0 ? selectedIndex + 1 : 0 },
+  );
+  const visibleWatches = useMemo(() => watches.slice(0, visibleCount), [watches, visibleCount]);
+
   if (watches.length === 0 && !loading) {
     return <EmptyState i18nKey={harnessEmptyStateKey('watches', hasStoredRows)} />;
   }
   return (
     <>
-      {watches.map((watch) => (
+      {visibleWatches.map((watch) => (
         <DefinitionRow
           key={watch.id}
           row={watch}
@@ -1559,16 +1632,23 @@ const WatchesList: React.FC<WatchesListProps> = ({
           active={selectedId === watch.id}
           pending={!!pending[watch.id]}
           now={now}
-          onSelect={() => onSelect(watch.id)}
-          onToggle={() => onToggleEnabled(watch)}
-          onDelete={() => onDelete(watch)}
+          onSelect={onSelect}
+          onToggle={onToggleEnabled}
+          onDelete={onDelete}
         />
       ))}
+      {hasMoreSlice && (
+        <div ref={sentinelRef} className="flex justify-center py-2">
+          <Button type="button" variant="outline" size="xs" onClick={loadMore}>
+            {t('workbench.inbox.loadMore')}
+          </Button>
+        </div>
+      )}
       {watches.length === 0 && loading && <div className="px-4 py-6 text-[12px] text-muted">{t('common.loading')}</div>}
       <HarnessPager page={page} hasMore={hasMore} onPageChange={onPageChange} />
     </>
   );
-};
+});
 
 interface WatchDetailProps {
   watch: HarnessWatch;
@@ -1577,7 +1657,7 @@ interface WatchDetailProps {
   pending: boolean;
 }
 
-export const WatchDetail: React.FC<WatchDetailProps> = ({ watch, agent, onToggleEnabled, pending }) => {
+export const WatchDetail: React.FC<WatchDetailProps> = memo(function WatchDetail({ watch, agent, onToggleEnabled, pending }) {
   const { t } = useTranslation();
   const cmd = formatCommandLine(watch.shell_command, watch.command) || '—';
   const title = definitionRowTitle(watch, t('harness.kind.watch'));
@@ -1676,11 +1756,77 @@ export const WatchDetail: React.FC<WatchDetailProps> = ({ watch, agent, onToggle
       </DetailField>
     </div>
   );
-};
+});
 
 // ---------------------------------------------------------------------------
 // Runs tab
 // ---------------------------------------------------------------------------
+
+interface RunRowProps {
+  run: HarnessRun;
+  agent?: VibeAgentBrief;
+  active: boolean;
+  now: number;
+  onSelect: (id: string) => void;
+}
+
+const RunRow: React.FC<RunRowProps> = memo(function RunRow({ run, agent, active, now, onSelect }) {
+  const { t } = useTranslation();
+  const handleSelect = useCallback(() => onSelect(run.id), [onSelect, run.id]);
+  const typeLabel = runTypeLabel(run.run_type, t);
+  const title = runRowTitle(run, typeLabel);
+  const elapsed = runElapsedSeconds(run, now);
+  // The whole row selects the run, but the trigger chip is its own link,
+  // so the row can't be a <button> (no interactive descendants). An
+  // absolutely-positioned overlay button takes the row click instead, and
+  // the content opts out of pointer events except where it links.
+  return (
+    <div
+      className={clsx(
+        'relative rounded-lg border px-4 py-3 transition',
+        active ? 'border-violet/40 bg-violet/[0.05]' : 'border-edge bg-surface hover:bg-foreground/[0.03] shadow-elevation-0',
+      )}
+    >
+      <button
+        type="button"
+        onClick={handleSelect}
+        aria-label={title}
+        className="absolute inset-0 z-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      />
+      <div className="pointer-events-none relative z-10 flex items-start gap-3">
+        <span className="mt-0.5">
+          <RunStatusIcon status={run.status} />
+        </span>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex min-w-0 items-center gap-2">
+            {/* CSS truncation, never a slice: the detail panel and the
+                server-side search keep the full message. */}
+            <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-foreground">{title}</span>
+            <span className="shrink-0 rounded border border-edge bg-foreground/[0.04] px-1.5 py-0 text-[9px] font-medium uppercase tracking-wide text-muted shadow-elevation-0">
+              {typeLabel}
+            </span>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted">
+            <RunTriggerChip run={run} />
+            {(run.agent_name || run.agent_display_name || isHarnessAgentRemoved(run)) && (
+              <span className="inline-flex min-w-0 items-center gap-1">
+                <Bot className="size-3 shrink-0" />
+                <span className="truncate">
+                  {agentDisplayName(run.agent_name, agent, t('common.removedAssistant'), run)}
+                </span>
+              </span>
+            )}
+            <RunSessionLabel run={run} />
+            {elapsed != null && <span className="shrink-0 font-mono">{formatElapsed(elapsed, t)}</span>}
+            {run.created_at && (
+              <span className="shrink-0">{formatRelativeTime(run.created_at, t, now)}</span>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
 
 interface RunsListProps {
   runs: HarnessRun[];
@@ -1689,94 +1835,64 @@ interface RunsListProps {
   hasStoredRows: boolean;
   selectedId: string | null;
   onSelect: (id: string) => void;
-  now: number;
   page: number;
   hasMore: boolean;
   onPageChange: (page: number) => void;
 }
 
-const RunsList: React.FC<RunsListProps> = ({
+const RunsList: React.FC<RunsListProps> = memo(function RunsList({
   runs,
   agentsByName,
   loading,
   hasStoredRows,
   selectedId,
   onSelect,
-  now,
   page,
   hasMore,
   onPageChange,
-}) => {
+}) {
   const { t } = useTranslation();
+  const now = useVisibleNow();
+  const selectedIndex = useMemo(
+    () => (selectedId ? runs.findIndex((run) => run.id === selectedId) : -1),
+    [selectedId, runs],
+  );
+  const { visibleCount, hasMore: hasMoreSlice, loadMore, sentinelRef } = useIncrementalList(
+    runs.length,
+    `runs:${page}:${runs.length}`,
+    { minVisibleCount: selectedIndex >= 0 ? selectedIndex + 1 : 0 },
+  );
+  const visibleRuns = useMemo(() => runs.slice(0, visibleCount), [runs, visibleCount]);
+
   if (runs.length === 0 && !loading) return <EmptyState i18nKey={harnessEmptyStateKey('runs', hasStoredRows)} />;
   return (
     <>
-      {runs.map((run) => {
-        const active = selectedId === run.id;
-        const typeLabel = runTypeLabel(run.run_type, t);
-        const title = runRowTitle(run, typeLabel);
-        const elapsed = runElapsedSeconds(run, now);
-        // The whole row selects the run, but the trigger chip is its own link,
-        // so the row can't be a <button> (no interactive descendants). An
-        // absolutely-positioned overlay button takes the row click instead, and
-        // the content opts out of pointer events except where it links.
-        return (
-          <div
-            key={run.id}
-            className={clsx(
-              'relative rounded-lg border px-4 py-3 transition',
-              active ? 'border-violet/40 bg-violet/[0.05]' : 'border-edge bg-surface hover:bg-foreground/[0.03] shadow-elevation-0',
-            )}
-          >
-            <button
-              type="button"
-              onClick={() => onSelect(run.id)}
-              aria-label={title}
-              className="absolute inset-0 z-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-            <div className="pointer-events-none relative z-10 flex items-start gap-3">
-              <span className="mt-0.5">
-                <RunStatusIcon status={run.status} />
-              </span>
-              <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <div className="flex min-w-0 items-center gap-2">
-                  {/* CSS truncation, never a slice: the detail panel and the
-                      server-side search keep the full message. */}
-                  <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-foreground">{title}</span>
-                  <span className="shrink-0 rounded border border-edge bg-foreground/[0.04] px-1.5 py-0 text-[9px] font-medium uppercase tracking-wide text-muted shadow-elevation-0">
-                    {typeLabel}
-                  </span>
-                </div>
-                <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted">
-                  <RunTriggerChip run={run} />
-                  {(run.agent_name || run.agent_display_name || isHarnessAgentRemoved(run)) && (
-                    <span className="inline-flex min-w-0 items-center gap-1">
-                      <Bot className="size-3 shrink-0" />
-                      <span className="truncate">
-                        {agentDisplayName(run.agent_name, agentsByName[run.agent_name ?? ''], t('common.removedAssistant'), run)}
-                      </span>
-                    </span>
-                  )}
-                  <RunSessionLabel run={run} />
-                  {elapsed != null && <span className="shrink-0 font-mono">{formatElapsed(elapsed, t)}</span>}
-                  {run.created_at && (
-                    <span className="shrink-0">{formatRelativeTime(run.created_at, t, now)}</span>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        );
-      })}
+      {visibleRuns.map((run) => (
+        <RunRow
+          key={run.id}
+          run={run}
+          agent={agentsByName[run.agent_name ?? '']}
+          active={selectedId === run.id}
+          now={now}
+          onSelect={onSelect}
+        />
+      ))}
+      {hasMoreSlice && (
+        <div ref={sentinelRef} className="flex justify-center py-2">
+          <Button type="button" variant="outline" size="xs" onClick={loadMore}>
+            {t('workbench.inbox.loadMore')}
+          </Button>
+        </div>
+      )}
       <HarnessPager page={page} hasMore={hasMore} onPageChange={onPageChange} />
     </>
   );
-};
+});
 
 // The task/watch a run came from, named. Links back to it unless the
 // definition was deleted — a run outlives its definition, and the name is still
 // worth showing even when there is nothing left to open.
-export const RunTriggerChip: React.FC<{ run: HarnessRun }> = ({ run }) => {
+export const RunTriggerChip: React.FC<{ run: HarnessRun }> = memo(function RunTriggerChip({ run }) {
   const { t } = useTranslation();
   if (!run.definition_name && !run.definition_id) return null;
   const label = run.definition_name || run.definition_id || '';
@@ -1802,11 +1918,11 @@ export const RunTriggerChip: React.FC<{ run: HarnessRun }> = ({ run }) => {
       {body}
     </Link>
   );
-};
+});
 
 // Compact session label for a run row. The row is for scanning; the actionable
 // chat link lives in the detail panel's DetailSession.
-const RunSessionLabel: React.FC<{ run: HarnessRun }> = ({ run }) => {
+const RunSessionLabel: React.FC<{ run: HarnessRun }> = memo(function RunSessionLabel({ run }) {
   const { t } = useTranslation();
   const state = harnessSessionState(run, run.session_id);
   if (state === 'none') return null;
@@ -1828,14 +1944,14 @@ const RunSessionLabel: React.FC<{ run: HarnessRun }> = ({ run }) => {
       <span className="max-w-[200px] truncate">{run.session_label || run.session_title || '—'}</span>
     </span>
   );
-};
+});
 
 interface RunDetailProps {
   run: HarnessRun;
   agent?: VibeAgentBrief;
 }
 
-export const RunDetail: React.FC<RunDetailProps> = ({ run, agent }) => {
+export const RunDetail: React.FC<RunDetailProps> = memo(function RunDetail({ run, agent }) {
   const { t } = useTranslation();
   const typeLabel = runTypeLabel(run.run_type || run.request_type, t);
   const title = runRowTitle(run, typeLabel);
@@ -2028,7 +2144,7 @@ export const RunDetail: React.FC<RunDetailProps> = ({ run, agent }) => {
       </DetailField>
     </div>
   );
-};
+});
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -2280,7 +2396,7 @@ const FailureDetails: React.FC<{
   );
 };
 
-const EmptyState: React.FC<{ i18nKey: TranslationKey }> = ({ i18nKey }) => {
+const EmptyState: React.FC<{ i18nKey: TranslationKey }> = memo(function EmptyState({ i18nKey }) {
   const { t } = useTranslation();
   return (
     <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center">
@@ -2288,4 +2404,4 @@ const EmptyState: React.FC<{ i18nKey: TranslationKey }> = ({ i18nKey }) => {
       <div className="text-[13px] text-muted">{t(i18nKey)}</div>
     </div>
   );
-};
+});

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ChevronRight, Clock, ExternalLink, Eye, FileUp, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Settings, ShieldCheck, Tag, Trash2, Upload, Wallet, WalletCards, X } from 'lucide-react';
 import type { TFunction } from 'i18next';
@@ -27,6 +27,7 @@ import { SearchBox } from '../ui/search-box';
 import { Select } from '../ui/select';
 import { SegmentedRadio } from '../ui/segmented';
 import { VaultFilterTag, VaultRowTags, VaultTagDropdown } from './VaultListTags';
+import { useIncrementalList } from './useIncrementalList';
 import {
   useApi,
   type VaultAuditEvent,
@@ -84,13 +85,31 @@ const proxyHosts = (s: VaultSecret): string[] => {
   return Array.isArray(hosts) ? hosts : [];
 };
 
-function SearchHighlight({ text, terms }: { text: string; terms: string[] }) {
-  if (!terms.length) return <>{text}</>;
-  const escaped = [...terms].sort((a, b) => b.length - a.length).map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return <>{text.split(new RegExp(`(${escaped.join('|')})`, 'ig')).map((part, index) =>
+const MemoVaultTagDropdown = memo(VaultTagDropdown);
+const MemoVaultFilterTag = memo(VaultFilterTag);
+
+/** Mounts a Radix dialog only on first open, keeps it mounted through exit animation,
+ *  and skips re-renders while it stays closed. */
+const LazyDialogSlot = memo(
+  function LazyDialogSlot({ open, render }: { open: boolean; render: () => ReactNode }) {
+    const [mounted, setMounted] = useState(open);
+    if (open && !mounted) setMounted(true);
+    return mounted ? <>{render()}</> : null;
+  },
+  (prev, next) => !prev.open && !next.open,
+);
+
+const SearchHighlight = memo(function SearchHighlight({ text, terms }: { text: string; terms: string[] }) {
+  const regex = useMemo(() => {
+    if (!terms.length) return null;
+    const escaped = [...terms].sort((a, b) => b.length - a.length).map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    return new RegExp(`(${escaped.join('|')})`, 'ig');
+  }, [terms]);
+  if (!regex) return <>{text}</>;
+  return <>{text.split(regex).map((part, index) =>
     index % 2 ? <mark key={index} className="rounded-sm bg-gold/20 text-inherit">{part}</mark> : part,
   )}</>;
-}
+});
 
 // ui/design: vault/signing/capabilities
 const SecretRow: React.FC<{
@@ -112,11 +131,14 @@ const SecretRow: React.FC<{
   /** Opens a seed-phrase wallet's accounts. */
   onOpenWallet: (secret: VaultSecret) => void;
   menuOpen: boolean;
-  onMenuOpenChange: (open: boolean) => void;
+  onMenuOpenChange: (secretName: string, open: boolean) => void;
   /** The open menu's reveal context or sandbox client is not ready yet. */
   revealPreparing: boolean;
-}> = ({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onViewTotp, totpStandardSupported, totpProtectedSupported, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange: setMenuOpen, revealPreparing }) => {
+  /** Bumps when an in-app passkey step falls back to the browser hand-off so entryIssue recomputes. */
+  passkeyHandoff: unknown;
+}> = memo(function SecretRow({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onViewTotp, totpStandardSupported, totpProtectedSupported, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange, revealPreparing, passkeyHandoff: _passkeyHandoff }) {
   const { t } = useTranslation();
+  const setMenuOpen = useCallback((open: boolean) => onMenuOpenChange(s.name, open), [onMenuOpenChange, s.name]);
   const isKeypair = s.kind === 'keypair';
   const isWallet = isHdWallet(s);
   // A wallet whose post-save address check failed stays blocked here until it is deleted.
@@ -131,6 +153,8 @@ const SecretRow: React.FC<{
   const canReveal = canUse && isProtected && !isKeypair && !isTemporary;
   const canEdit = canManage && !isTemporary;
   const fields = vaultFieldNames(s);
+  const defaultField = vaultDefaultField(s);
+  const hosts = proxyHosts(s);
   const totpFields = isKeypair || isTemporary ? [] : vaultTotpFields(s);
   const totpSupported = isProtected ? totpProtectedSupported : totpStandardSupported;
   const canViewStandardTotp = canUse && !isProtected && totpStandardSupported && totpFields.length > 0;
@@ -196,7 +220,7 @@ const SecretRow: React.FC<{
         {!isKeypair && vaultHasNamedFieldShape(s) ? (
           <div className="flex flex-wrap gap-1">
             {fields.map((field) => {
-              const isDefault = field === vaultDefaultField(s);
+              const isDefault = field === defaultField;
               if (isVaultTotpField(s, field) && !isTemporary && totpSupported) {
                 if (!canUse) {
                   return (
@@ -245,10 +269,10 @@ const SecretRow: React.FC<{
       </div>
       <div className="order-last flex w-full min-w-0 flex-wrap items-center gap-1.5 md:order-none md:w-auto md:max-w-sm md:flex-col md:items-end">
         <VaultRowTags secret={s} selected={selected} onToggle={onToggleTag} />
-        {proxyHosts(s).length > 0 ? (
-          <Badge variant="info" className="max-w-full" title={proxyHosts(s).join(', ')}>
-            <span className="truncate">{t('vaults.proxyHost', { host: proxyHosts(s)[0] })}</span>
-            {proxyHosts(s).length > 1 ? ` +${proxyHosts(s).length - 1}` : ''}
+        {hosts.length > 0 ? (
+          <Badge variant="info" className="max-w-full" title={hosts.join(', ')}>
+            <span className="truncate">{t('vaults.proxyHost', { host: hosts[0] })}</span>
+            {hosts.length > 1 ? ` +${hosts.length - 1}` : ''}
           </Badge>
         ) : null}
       </div>
@@ -340,7 +364,7 @@ const SecretRow: React.FC<{
       </div> : null}
     </li>
   );
-};
+});
 
 /** Break a grant's time-to-expiry into parts; the units are localized in the row. */
 function remaining(expiresAt: string, now: number): { h: number; m: number; s: number; expired: boolean; urgent: boolean } {
@@ -388,24 +412,26 @@ function chipCountdown(rem: { h: number; m: number; s: number }): string {
 }
 
 /** Countdown chip on a temporary secret row, styled after GrantChip (ui/design: vault/temporary-secret/list). */
-const TemporaryCountdownChip: React.FC<{ rem: { h: number; m: number; s: number; urgent: boolean } }> = ({ rem }) => {
-  const { t } = useTranslation();
-  const countdown = chipCountdown(rem);
-  const parts = t('vaults.temp.deletesIn', { time: '\u0000' }).split('\u0000');
-  const timeNode = (
-    <span className={cn('font-mono font-semibold tabular-nums', rem.urgent && 'text-gold-ink')}>
-      {countdown}
-    </span>
-  );
-  return (
-    <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-mint/40 bg-mint-soft px-2.5 py-0.5 text-[11px] font-medium text-mint-ink">
-      <Clock className="size-3 shrink-0" />
-      <span>
-        {parts.length === 2 ? <>{parts[0]}{timeNode}{parts[1]}</> : t('vaults.temp.deletesIn', { time: countdown })}
+const TemporaryCountdownChip: React.FC<{ rem: { h: number; m: number; s: number; urgent: boolean } }> = memo(
+  function TemporaryCountdownChip({ rem }) {
+    const { t } = useTranslation();
+    const countdown = chipCountdown(rem);
+    const parts = t('vaults.temp.deletesIn', { time: '\u0000' }).split('\u0000');
+    const timeNode = (
+      <span className={cn('font-mono font-semibold tabular-nums', rem.urgent && 'text-gold-ink')}>
+        {countdown}
       </span>
-    </span>
-  );
-};
+    );
+    return (
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-mint/40 bg-mint-soft px-2.5 py-0.5 text-[11px] font-medium text-mint-ink">
+        <Clock className="size-3 shrink-0" />
+        <span>
+          {parts.length === 2 ? <>{parts[0]}{timeNode}{parts[1]}</> : t('vaults.temp.deletesIn', { time: countdown })}
+        </span>
+      </span>
+    );
+  },
+);
 
 /**
  * Icon + labels for an active grant. Builds from EVERY populated `source_selector` bucket
@@ -444,48 +470,46 @@ function describeGrant(g: VaultGrant, t: TFunction): { Icon: typeof KeyRound; la
  */
 // ``onRevoke`` is omitted when the current runtime policy withholds revocation,
 // which renders the chip read-only.
-const GrantChip: React.FC<{ grant: VaultGrant; now: number; onRevoke?: (grant: VaultGrant) => void }> = ({
-  grant: g,
-  now,
-  onRevoke,
-}) => {
-  const { t } = useTranslation();
-  const rem = remaining(g.expires_at, now);
-  const { Icon, label, full } = useMemo(() => describeGrant(g, t), [g, t]);
-  // Tooltip carries the full selector plus the covered secret names, so a truncated label
-  // never hides which grant this is.
-  const tip = [full, g.member_snapshot?.length ? g.member_snapshot.join(', ') : '']
-    .filter(Boolean)
-    .join(' · ');
-  return (
-    <span
-      className="inline-flex items-center gap-2 rounded-full border border-mint/40 bg-mint-soft py-1 pl-2.5 pr-1.5 text-xs text-mint-ink"
-      title={tip || undefined}
-    >
-      <Icon className="size-3.5 shrink-0" />
-      <span className="font-medium">{label}</span>
+const GrantChip: React.FC<{ grant: VaultGrant; now: number; onRevoke?: (grant: VaultGrant) => void }> = memo(
+  function GrantChip({ grant: g, now, onRevoke }) {
+    const { t } = useTranslation();
+    const rem = remaining(g.expires_at, now);
+    const { Icon, label, full } = useMemo(() => describeGrant(g, t), [g, t]);
+    // Tooltip carries the full selector plus the covered secret names, so a truncated label
+    // never hides which grant this is.
+    const tip = [full, g.member_snapshot?.length ? g.member_snapshot.join(', ') : '']
+      .filter(Boolean)
+      .join(' · ');
+    return (
       <span
-        className="flex shrink-0"
-        title={g.session_id ? t('vaults.grants.session.bound') : t('vaults.grants.session.any')}
+        className="inline-flex items-center gap-2 rounded-full border border-mint/40 bg-mint-soft py-1 pl-2.5 pr-1.5 text-xs text-mint-ink"
+        title={tip || undefined}
       >
-        {g.session_id ? <Link2 className="size-3 opacity-70" /> : <Globe className="size-3 opacity-70" />}
-      </span>
-      <span className={cn('font-mono tabular-nums', rem.urgent ? 'text-gold-ink' : 'text-mint-ink/80')}>
-        {rem.expired ? t('vaults.grants.expired') : chipCountdown(rem)}
-      </span>
-      {onRevoke ? (
-        <button
-          type="button"
-          onClick={() => onRevoke(g)}
-          aria-label={t('vaults.grants.revoke')}
-          className="flex size-4 items-center justify-center rounded-full text-mint-ink/70 transition-colors hover:bg-mint/15 hover:text-mint-ink"
+        <Icon className="size-3.5 shrink-0" />
+        <span className="font-medium">{label}</span>
+        <span
+          className="flex shrink-0"
+          title={g.session_id ? t('vaults.grants.session.bound') : t('vaults.grants.session.any')}
         >
-          <X className="size-3" />
-        </button>
-      ) : null}
-    </span>
-  );
-};
+          {g.session_id ? <Link2 className="size-3 opacity-70" /> : <Globe className="size-3 opacity-70" />}
+        </span>
+        <span className={cn('font-mono tabular-nums', rem.urgent ? 'text-gold-ink' : 'text-mint-ink/80')}>
+          {rem.expired ? t('vaults.grants.expired') : chipCountdown(rem)}
+        </span>
+        {onRevoke ? (
+          <button
+            type="button"
+            onClick={() => onRevoke(g)}
+            aria-label={t('vaults.grants.revoke')}
+            className="flex size-4 items-center justify-center rounded-full text-mint-ink/70 transition-colors hover:bg-mint/15 hover:text-mint-ink"
+          >
+            <X className="size-3" />
+          </button>
+        ) : null}
+      </span>
+    );
+  },
+);
 
 /**
  * Pending approvals strip for the hub: lists requests an agent is waiting on, follows Vault events
@@ -499,7 +523,7 @@ const PendingRequestsSection: React.FC<{
   /** Open a focused provision request on the Protected tier (the desktop app's handoff). */
   focusStartProtected?: boolean;
   onFocusRequestOpened?: () => void;
-}> = ({ onResolved, focusRequestId, focusStartProtected = false, onFocusRequestOpened }) => {
+}> = memo(function PendingRequestsSection({ onResolved, focusRequestId, focusStartProtected = false, onFocusRequestOpened }) {
   const api = useApi();
   const [requests, setRequests] = useState<VaultRequest[]>([]);
 
@@ -548,7 +572,7 @@ const PendingRequestsSection: React.FC<{
       onFocusRequestOpened={onFocusRequestOpened}
     />
   );
-};
+});
 
 const QUICK_FILTERS = ['all', 'protected', 'signing', 'unused'] as const;
 // Most recent activity first is the default (owner decision, 2026-11-12): last used, or added when never used.
@@ -571,10 +595,15 @@ export const VaultsPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const [secrets, setSecrets] = useState<VaultSecret[]>([]);
   const [vaultCapabilities, setVaultCapabilities] = useState<VaultCapabilities>({});
+  const secretsByName = useMemo(() => {
+    const map = new Map<string, VaultSecret>();
+    for (const secret of secrets) map.set(secret.name, secret);
+    return map;
+  }, [secrets]);
   // The seed-phrase wallet whose accounts dialog is open, by name: it shows the listed secret, so an
   // account change the server answers with replaces the row and the dialog together.
   const [walletName, setWalletName] = useState<string | null>(null);
-  const openWallet = walletName ? secrets.find((secret) => secret.name === walletName) ?? null : null;
+  const openWallet = walletName ? secretsByName.get(walletName) ?? null : null;
   const [grants, setGrants] = useState<VaultGrant[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -596,14 +625,14 @@ export const VaultsPage: React.FC = () => {
   const quick = QUICK_FILTERS.find((value) => value === searchParams.get('filter')) ?? 'all';
   const sort = SORT_ORDERS.find((value) => value === searchParams.get('sort')) ?? DEFAULT_SORT;
   const searchRef = useRef<HTMLInputElement>(null);
-  const updateView = (changes: Record<string, string[]>) => setSearchParams((prev) => {
+  const updateView = useCallback((changes: Record<string, string[]>) => setSearchParams((prev) => {
     const next = new URLSearchParams(prev);
     for (const [key, values] of Object.entries(changes)) {
       next.delete(key);
       for (const value of values) if (value) next.append(key, value);
     }
     return next;
-  }, { replace: true });
+  }, { replace: true }), [setSearchParams]);
   const cancelUrlSync = useCallback(() => {
     window.clearTimeout(urlSyncTimerRef.current);
     urlSyncTimerRef.current = undefined;
@@ -643,16 +672,16 @@ export const VaultsPage: React.FC = () => {
     desiredQueryRef.current = urlQuery;
     setQuery(urlQuery);
   }, [urlQuery, cancelUrlSync]);
-  const handleQueryChange = (next: string) => {
+  const handleQueryChange = useCallback((next: string) => {
     setQuery(next);
     desiredQueryRef.current = next;
     scheduleUrlSync(next);
-  };
-  const clearSearch = () => {
+  }, [scheduleUrlSync]);
+  const clearSearch = useCallback(() => {
     desiredQueryRef.current = '';
     setQuery('');
     syncQueryToUrl('');
-  };
+  }, [syncQueryToUrl]);
   useRouteSurfaceWindowEvent('keydown', (event) => {
     const target = document.activeElement;
     const editing = target instanceof HTMLElement && (target.matches('input, textarea, select') || target.isContentEditable || target.closest('[contenteditable]:not([contenteditable="false"])'));
@@ -784,8 +813,11 @@ export const VaultsPage: React.FC = () => {
   // Live grants and temporary secrets need seconds; an otherwise idle, SSE-connected inventory still
   // needs minutes even though it has neither countdowns nor fallback polling.
   const hasGrants = grants.length > 0;
-  const hasTemporarySecrets = secrets.some((secret) => isTemporaryVaultSecret(secret) && Boolean(secret.expires_at));
-  const hasLastUse = secrets.some((secret) => Boolean(secret.last_used_at));
+  const hasTemporarySecrets = useMemo(
+    () => secrets.some((secret) => isTemporaryVaultSecret(secret) && Boolean(secret.expires_at)),
+    [secrets],
+  );
+  const hasLastUse = useMemo(() => secrets.some((secret) => Boolean(secret.last_used_at)), [secrets]);
   const secretsRef = useLatestRef(secrets);
   const lastTempDeadlineRef = useRef<number | null>(null);
   const tempGraceRefreshTimerRef = useRef<number | undefined>(undefined);
@@ -848,11 +880,14 @@ export const VaultsPage: React.FC = () => {
     });
   }, [hasTemporarySecrets, eventBridgeConnected, refresh]);
 
-  const terms = useMemo(() => vaultSearchTerms(query), [query]);
-  const selected = [...activeSkills.map(toSkillTag), ...activeTags];
+  const deferredQuery = useDeferredValue(query);
+  const terms = useMemo(() => vaultSearchTerms(deferredQuery), [deferredQuery]);
+  const selected = useMemo(() => [...activeSkills.map(toSkillTag), ...activeTags], [activeSkills, activeTags]);
+  const tempExpiryNow = hasTemporarySecrets ? now : 0;
+  const minuteNow = Math.floor(now / 60_000) * 60_000;
   const visibleSecrets = useMemo(() => {
     const matches = secrets.filter((secret) => {
-      if (isExpiredTemporarySecret(secret, now)) return false;
+      if (tempExpiryNow > 0 && isExpiredTemporarySecret(secret, tempExpiryNow)) return false;
       const parts = partitionTags(secret.tags);
       if (!activeTags.every((tag) => parts.tags.includes(tag)) || !activeSkills.every((skill) => parts.skills.includes(skill))) return false;
       if (quick === 'protected' && (isTemporaryVaultSecret(secret) || secret.protection !== 'protected')) return false;
@@ -878,16 +913,39 @@ export const VaultsPage: React.FC = () => {
       }
       return a.name.localeCompare(b.name);
     });
-  }, [secrets, now, activeTags, activeSkills, quick, sort, terms, t]);
+  }, [secrets, tempExpiryNow, activeTags, activeSkills, quick, sort, terms, t]);
+  const visibleSecretNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const entry of visibleSecrets) names.add(entry.name);
+    return names;
+  }, [visibleSecrets]);
+  const menuSecretIndex = useMemo(
+    () => (menuSecret ? visibleSecrets.findIndex((entry) => entry.name === menuSecret) : -1),
+    [menuSecret, visibleSecrets],
+  );
+  const {
+    visibleCount: renderedSecretCount,
+    hasMore: hasMoreSecrets,
+    loadMore: loadMoreSecrets,
+    sentinelRef: secretsSentinelRef,
+  } = useIncrementalList(
+    visibleSecrets.length,
+    `${quick}\0${sort}\0${deferredQuery}\0${selected.join('\u0001')}`,
+    { minVisibleCount: menuSecretIndex >= 0 ? menuSecretIndex + 1 : 0 },
+  );
+  const renderedSecrets = useMemo(
+    () => visibleSecrets.slice(0, renderedSecretCount),
+    [visibleSecrets, renderedSecretCount],
+  );
 
   // Explicit row handoffs win over a hiding view. Clear only the view filters,
   // preserve sort/unrelated params, and consume reveal/edit atomically. An Editor's
   // edit handoff reveals the row, not the manager-only edit dialog.
   useEffect(() => {
     if (!canUseVaultSecrets || (step?.kind !== 'reveal' && step?.kind !== 'edit')) return;
-    const secret = secrets.find((entry) => entry.name === step.secretName);
+    const secret = secretsByName.get(step.secretName);
     if (!secret) return;
-    const hidden = !visibleSecrets.some((entry) => entry.name === secret.name);
+    const hidden = !visibleSecretNames.has(secret.name);
     if (step.kind === 'reveal') {
       // A link naming one field (older handoffs) opens the same menu: the window shows every field.
       if (!isTemporaryVaultSecret(secret)) setMenuSecret(secret.name);
@@ -899,15 +957,18 @@ export const VaultsPage: React.FC = () => {
       if (hidden) for (const key of ['q', 'tag', 'skill', 'filter']) next.delete(key);
       return next;
     }, { replace: true });
-  }, [canManageVaultSecrets, canUseVaultSecrets, step, secrets, visibleSecrets, setSearchParams]);
+  }, [canManageVaultSecrets, canUseVaultSecrets, step, secretsByName, visibleSecretNames, setSearchParams]);
 
-  const toggleTag = (tag: string) => {
+  const activeSkillsRef = useLatestRef(activeSkills);
+  const activeTagsRef = useLatestRef(activeTags);
+  const toggleTag = useCallback((tag: string) => {
     const key = isSkillTag(tag) ? 'skill' : 'tag';
-    const values = key === 'skill' ? activeSkills : activeTags;
+    const values = key === 'skill' ? activeSkillsRef.current : activeTagsRef.current;
     const value = skillName(tag);
     updateView({ [key]: values.includes(value) ? values.filter((item) => item !== value) : [...values, value] });
-  };
-  const clearFilters = () => {
+  }, [activeSkillsRef, activeTagsRef, updateView]);
+  const clearTagFilters = useCallback(() => updateView({ tag: [], skill: [] }), [updateView]);
+  const clearFilters = useCallback(() => {
     cancelUrlSync();
     desiredQueryRef.current = '';
     setQuery('');
@@ -919,8 +980,21 @@ export const VaultsPage: React.FC = () => {
       for (const key of ['q', 'tag', 'skill', 'filter']) next.delete(key);
       return next;
     }, { replace: true });
-  };
+  }, [cancelUrlSync, setSearchParams]);
   const hasActiveFilter = terms.length > 0 || selected.length > 0 || quick !== 'all';
+  const quickFilterOptions = useMemo(
+    () => QUICK_FILTERS.map((id) => ({ id, label: t(`vaults.filter.${id}`) })),
+    [t],
+  );
+  const onQuickFilterChange = useCallback(
+    (value: (typeof QUICK_FILTERS)[number]) => updateView({ filter: value === 'all' ? [] : [value] }),
+    [updateView],
+  );
+  const onSortChange = useCallback(
+    (event: React.ChangeEvent<HTMLSelectElement>) =>
+      updateView({ sort: event.target.value === DEFAULT_SORT ? [] : [event.target.value] }),
+    [updateView],
+  );
 
   const toggleAudit = useCallback(async () => {
     const next = !showAudit;
@@ -937,12 +1011,18 @@ export const VaultsPage: React.FC = () => {
 
   const [deleteTarget, setDeleteTarget] = useState<VaultSecret | null>(null);
   const [editTarget, setEditTarget] = useState<VaultSecret | null>(null);
-  const activeDeleteTarget = deleteTarget && secrets.some((entry) => entry.name === deleteTarget.name) ? deleteTarget : null;
+  const activeDeleteTarget = deleteTarget && secretsByName.has(deleteTarget.name) ? deleteTarget : null;
   const activeEditSecret = editTarget
-    ? secrets.find((entry) => entry.name === editTarget.name) ?? editTarget
+    ? secretsByName.get(editTarget.name) ?? editTarget
     : null;
-  const onDelete = (secret: VaultSecret) => setDeleteTarget(secret);
-  const onEdit = (secret: VaultSecret) => setEditTarget(secret);
+  const onDelete = setDeleteTarget;
+  const onEdit = setEditTarget;
+  const onViewTotp = useCallback((secret: VaultSecret, field: string) => setTotpTarget({ secretName: secret.name, field }), []);
+  const onOpenWallet = useCallback((secret: VaultSecret) => setWalletName(secret.name), []);
+  const onMenuOpenChange = useCallback(
+    (secretName: string, open: boolean) => setMenuSecret((prev) => (open ? secretName : prev === secretName ? null : prev)),
+    [],
+  );
 
   // Reveal a protected static value inside the sandbox frame (protocol v2 §7.4): fetch a signed
   // reveal context + the sealed envelope, then let the sandbox open + display it. Plaintext never
@@ -961,11 +1041,13 @@ export const VaultsPage: React.FC = () => {
   );
   const menuRevealKey = useMemo(() => {
     if (!canUseVaultSecrets || vaultEntryIssue()) return null;
-    const secret = secrets.find((entry) => entry.name === menuSecret);
+    const secret = menuSecret ? secretsByName.get(menuSecret) : undefined;
     if (!secret || isTemporaryVaultSecret(secret) || secret.protection !== 'protected' || secret.kind === 'keypair') return null;
     return { name: secret.name, fields: vaultFieldNames(secret), version: vaultFieldFingerprint(secret) };
-  }, [canUseVaultSecrets, secrets, menuSecret, passkeyHandoff]);
+  }, [canUseVaultSecrets, secretsByName, menuSecret, passkeyHandoff]);
   const revealContext = usePreparedRequest(menuRevealKey, requestRevealContext, revealContextsIssued, PREPARED_REVEAL);
+  const revealContextRef = useLatestRef(revealContext);
+  const vaultRef = useLatestRef(vault);
   const revealSandboxReady = useVaultSandboxWarm(menuRevealKey !== null);
   // Show and Copy wait for both, so their click never waits on either.
   const revealPreparing = !revealSandboxReady || revealContext.pending;
@@ -976,7 +1058,7 @@ export const VaultsPage: React.FC = () => {
         authorizationWindow = openVaultAuthorizationWindow();
         const fields = vaultFieldNames(secret);
         const defaultField = vaultDefaultField(secret);
-        const res = await revealContext.claim({ name: secret.name, fields, version: vaultFieldFingerprint(secret) });
+        const res = await revealContextRef.current.claim({ name: secret.name, fields, version: vaultFieldFingerprint(secret) });
         if (!res.ok) {
           const failed = res.failed;
           const message = vaultErrorMessage(t, failed, t('vaults.reveal.errors.contextFailed'));
@@ -994,7 +1076,7 @@ export const VaultsPage: React.FC = () => {
             ...(reply.field_type === 'totp' ? { fieldType: 'totp' as const } : {}),
           };
         });
-        await vault.revealProtectedSecret(items, defaultField, authorizationWindow?.id);
+        await vaultRef.current.revealProtectedSecret(items, defaultField, authorizationWindow?.id);
       } catch (err: unknown) {
         // This attempt moved the app to the browser hand-off: the row's menu now offers View in browser.
         showToast(isVaultPasskeyFallback(err)
@@ -1004,7 +1086,7 @@ export const VaultsPage: React.FC = () => {
         authorizationWindow?.close();
       }
     },
-    [revealContext, vault, showToast, t],
+    [revealContextRef, vaultRef, showToast, t],
   );
   const confirmDelete = async () => {
     const secret = activeDeleteTarget;
@@ -1027,7 +1109,7 @@ export const VaultsPage: React.FC = () => {
     }
   };
 
-  const onRevokeGrant = async (g: VaultGrant) => {
+  const onRevokeGrant = useCallback(async (g: VaultGrant) => {
     // Name the grant by its FULL selector in the confirm/toast so two grants that share a
     // bucket (e.g. the same skill but a different tag/env) aren't confused.
     const { label, full } = describeGrant(g, t);
@@ -1039,7 +1121,7 @@ export const VaultsPage: React.FC = () => {
     } catch (err: unknown) {
       setError(messageFromError(t, err));
     }
-  };
+  }, [api, refresh, showToast, t]);
 
   return (
     <div className="mx-auto flex w-full max-w-[1200px] flex-col gap-5 py-2">
@@ -1143,17 +1225,17 @@ export const VaultsPage: React.FC = () => {
             placeholder={t('vaults.search.placeholder')}
             className="min-w-48 flex-1"
           />
-          <VaultTagDropdown secrets={secrets} selected={selected} onToggle={toggleTag} onClear={() => updateView({ tag: [], skill: [] })} />
+          <MemoVaultTagDropdown secrets={secrets} selected={selected} onToggle={toggleTag} onClear={clearTagFilters} />
           <SegmentedRadio
             value={quick}
-            options={QUICK_FILTERS.map((id) => ({ id, label: t(`vaults.filter.${id}`) }))}
+            options={quickFilterOptions}
             ariaLabel={t('vaults.filter.quick')}
-            onChange={(value) => updateView({ filter: value === 'all' ? [] : [value] })}
+            onChange={onQuickFilterChange}
             // One text size across the toolbar row (13px, the Tags button's): the
             // segmented items default to 12px.
             className="h-auto min-h-9 max-w-full flex-wrap [&>button]:text-[13px]"
           />
-          <Select aria-label={t('vaults.sort.label')} value={sort} onChange={(event) => updateView({ sort: event.target.value === DEFAULT_SORT ? [] : [event.target.value] })} wrapperClassName="w-auto" className="text-[13px]">
+          <Select aria-label={t('vaults.sort.label')} value={sort} onChange={onSortChange} wrapperClassName="w-auto" className="text-[13px]">
             {SORT_ORDERS.map((value) => <option key={value} value={value}>{t(`vaults.sort.${value}`)}</option>)}
           </Select>
         </div>
@@ -1163,7 +1245,7 @@ export const VaultsPage: React.FC = () => {
               ? t('vaults.search.filtered', { visible: visibleSecrets.length, total: secrets.length })
               : t('vaults.search.count', { count: secrets.length })}
           </span>
-          {selected.map((tag) => <VaultFilterTag key={tag} tag={tag} active onToggle={toggleTag} removable />)}
+          {selected.map((tag) => <MemoVaultFilterTag key={tag} tag={tag} active onToggle={toggleTag} removable />)}
           {hasActiveFilter ? <Button variant="ghost" size="sm" onClick={clearFilters}>{t('vaults.filter.clearAll')}</Button> : null}
         </div>
       </div>
@@ -1202,30 +1284,40 @@ export const VaultsPage: React.FC = () => {
           <Button variant="ghost" size="sm" onClick={clearFilters}>{t('vaults.filter.reset')}</Button>
         </div>
       ) : (
-        <ul aria-label={t('vaults.title')} className="flex flex-col gap-2">
-          {visibleSecrets.map((s) => (
-            <SecretRow
-              key={s.name}
-              secret={s}
-              terms={terms}
-              now={now}
-              selected={selected}
-              onToggleTag={toggleTag}
-              onEdit={onEdit}
-              onDelete={onDelete}
-              onReveal={revealSecret}
-              onViewTotp={(secret, field) => setTotpTarget({ secretName: secret.name, field })}
-              totpStandardSupported={Boolean(vaultCapabilities.totp_standard)}
-              totpProtectedSupported={Boolean(vaultCapabilities.totp_protected)}
-              canManage={canManageVaultSecrets}
-              canUse={canUseVaultSecrets}
-              onOpenWallet={(secret) => setWalletName(secret.name)}
-              menuOpen={s.name === menuSecret}
-              revealPreparing={s.name === menuRevealKey?.name && revealPreparing}
-              onMenuOpenChange={(open) => setMenuSecret(open ? s.name : null)}
-            />
-          ))}
-        </ul>
+        <>
+          <ul aria-label={t('vaults.title')} className="flex flex-col gap-2">
+            {renderedSecrets.map((s) => (
+              <SecretRow
+                key={s.name}
+                secret={s}
+                terms={terms}
+                now={isTemporaryVaultSecret(s) ? now : s.last_used_at ? minuteNow : 0}
+                selected={selected}
+                onToggleTag={toggleTag}
+                onEdit={onEdit}
+                onDelete={onDelete}
+                onReveal={revealSecret}
+                onViewTotp={onViewTotp}
+                totpStandardSupported={Boolean(vaultCapabilities.totp_standard)}
+                totpProtectedSupported={Boolean(vaultCapabilities.totp_protected)}
+                canManage={canManageVaultSecrets}
+                canUse={canUseVaultSecrets}
+                onOpenWallet={onOpenWallet}
+                menuOpen={s.name === menuSecret}
+                revealPreparing={s.name === menuRevealKey?.name && revealPreparing}
+                onMenuOpenChange={onMenuOpenChange}
+                passkeyHandoff={passkeyHandoff}
+              />
+            ))}
+          </ul>
+          {hasMoreSecrets ? (
+            <div ref={secretsSentinelRef} className="flex justify-center py-2">
+              <Button type="button" variant="outline" size="xs" onClick={loadMoreSecrets}>
+                {t('workbench.inbox.loadMore')}
+              </Button>
+            </div>
+          ) : null}
+        </>
       )}
       {canReadVaultState && showAudit && (
         <div className="rounded-2xl border border-edge bg-surface p-4 shadow-elevation-0">
@@ -1245,7 +1337,12 @@ export const VaultsPage: React.FC = () => {
           )}
         </div>
       )}
-      {canManageVaultSecrets ? <VaultSettingsDialog open={showSettings} onOpenChange={setShowSettings} /> : null}
+      {canManageVaultSecrets ? (
+        <LazyDialogSlot
+          open={showSettings}
+          render={() => <VaultSettingsDialog open={showSettings} onOpenChange={setShowSettings} />}
+        />
+      ) : null}
       {canUseVaultSecrets && totpTarget ? (
         <VaultTotpRevealDialog
           open
@@ -1256,83 +1353,109 @@ export const VaultsPage: React.FC = () => {
           field={totpTarget.field}
         />
       ) : null}
-      {canUseVaultSecrets ? <VaultEnvImportDialog
-        open={importing != null}
-        startProtected={importing?.startProtected}
-        onOpenChange={(o) => {
-          if (!o) setImporting(null);
-        }}
-        existingSecrets={secrets}
-        canUpdateExisting={canManageVaultSecrets}
-        onImported={(name) => {
-          if (importing?.desktopHandoff) setDesktopHandoffDone(true);
-          showToast(t('vaults.saved', { name }), 'success');
-          refresh();
-        }}
-      /> : null}
-      {canUseVaultSecrets ? <VaultSecretDialog
-        open={adding != null}
-        name={adding?.name}
-        startProtected={adding?.startProtected}
-        onOpenChange={(o) => {
-          if (!o) setAdding(null);
-        }}
-        onCreated={(name, reason) => {
-          if (adding?.desktopHandoff) setDesktopHandoffDone(true);
-          setAdding(null);
-          // Only an Add for a name an agent asked for treats an existing secret as provided.
-          if (reason !== 'already_exists') showToast(t('vaults.created', { name }), 'success');
-          refresh();
-        }}
-      /> : null}
-      {canManageVaultSecrets ? <VaultSecretDialog
-        open={editTarget != null}
-        editSecret={activeEditSecret}
-        onOpenChange={(o) => {
-          if (!o) setEditTarget(null);
-        }}
-        onCancel={() => setEditTarget(null)}
-        onCreated={() => setEditTarget(null)}
-        onSaved={(name) => {
-          if (desktopHandoff?.step.kind === 'edit' && desktopHandoff.step.secretName === name) setDesktopHandoffDone(true);
-          setEditTarget(null);
-          showToast(t('vaults.saved', { name }), 'success');
-          refresh();
-        }}
-      /> : null}
-      <ConfirmDialog
+      {canUseVaultSecrets ? (
+        <LazyDialogSlot
+          open={importing != null}
+          render={() => (
+            <VaultEnvImportDialog
+              open={importing != null}
+              startProtected={importing?.startProtected}
+              onOpenChange={(o) => {
+                if (!o) setImporting(null);
+              }}
+              existingSecrets={secrets}
+              canUpdateExisting={canManageVaultSecrets}
+              onImported={(name) => {
+                if (importing?.desktopHandoff) setDesktopHandoffDone(true);
+                showToast(t('vaults.saved', { name }), 'success');
+                refresh();
+              }}
+            />
+          )}
+        />
+      ) : null}
+      {canUseVaultSecrets ? (
+        <LazyDialogSlot
+          open={adding != null}
+          render={() => (
+            <VaultSecretDialog
+              open={adding != null}
+              name={adding?.name}
+              startProtected={adding?.startProtected}
+              onOpenChange={(o) => {
+                if (!o) setAdding(null);
+              }}
+              onCreated={(name, reason) => {
+                if (adding?.desktopHandoff) setDesktopHandoffDone(true);
+                setAdding(null);
+                // Only an Add for a name an agent asked for treats an existing secret as provided.
+                if (reason !== 'already_exists') showToast(t('vaults.created', { name }), 'success');
+                refresh();
+              }}
+            />
+          )}
+        />
+      ) : null}
+      {canManageVaultSecrets ? (
+        <LazyDialogSlot
+          open={editTarget != null}
+          render={() => (
+            <VaultSecretDialog
+              open={editTarget != null}
+              editSecret={activeEditSecret}
+              onOpenChange={(o) => {
+                if (!o) setEditTarget(null);
+              }}
+              onCancel={() => setEditTarget(null)}
+              onCreated={() => setEditTarget(null)}
+              onSaved={(name) => {
+                if (desktopHandoff?.step.kind === 'edit' && desktopHandoff.step.secretName === name) setDesktopHandoffDone(true);
+                setEditTarget(null);
+                showToast(t('vaults.saved', { name }), 'success');
+                refresh();
+              }}
+            />
+          )}
+        />
+      ) : null}
+      <LazyDialogSlot
         open={canManageVaultSecrets && activeDeleteTarget != null}
-        onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
-        }}
-        destructive
-        title={t('vaults.deleteDialog.title', { name: activeDeleteTarget?.name ?? '' })}
-        description={t('vaults.deleteDialog.description')}
-        confirmLabel={t('common.delete')}
-        holdSeconds={!isTemporaryVaultSecret(activeDeleteTarget) && (activeDeleteTarget?.kind === 'keypair' || activeDeleteTarget?.protection === 'protected') ? 5 : 0}
-        onConfirm={confirmDelete}
-      >
-        {activeDeleteTarget?.kind === 'keypair' ? (
-          <div className="flex flex-col gap-2 rounded-[10px] border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-[12.5px] leading-snug text-foreground">
-            <span className="flex items-start gap-2">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive-ink" />
-              <span>{t('vaults.deleteDialog.keypairIrreversible')}</span>
-            </span>
-            <span className="flex items-start gap-2">
-              <Wallet className="mt-0.5 size-4 shrink-0 text-destructive-ink" />
-              <span>{t('vaults.deleteDialog.keypairFunds')}</span>
-            </span>
-          </div>
-        ) : null}
-        {!isTemporaryVaultSecret(activeDeleteTarget) && activeDeleteTarget?.protection === 'protected' ? (
-          <div className="flex flex-col gap-2 rounded-[10px] border border-gold/30 bg-gold/5 px-3 py-2.5 text-[12.5px] leading-snug text-foreground">
-            <span className="flex items-start gap-2">
-              <ShieldCheck className="mt-0.5 size-4 shrink-0 text-gold-ink" />
-              <span>{t('vaults.deleteDialog.protectedUnlockNote')}</span>
-            </span>
-          </div>
-        ) : null}
-      </ConfirmDialog>
+        render={() => (
+          <ConfirmDialog
+            open={canManageVaultSecrets && activeDeleteTarget != null}
+            onOpenChange={(open) => {
+              if (!open) setDeleteTarget(null);
+            }}
+            destructive
+            title={t('vaults.deleteDialog.title', { name: activeDeleteTarget?.name ?? '' })}
+            description={t('vaults.deleteDialog.description')}
+            confirmLabel={t('common.delete')}
+            holdSeconds={!isTemporaryVaultSecret(activeDeleteTarget) && (activeDeleteTarget?.kind === 'keypair' || activeDeleteTarget?.protection === 'protected') ? 5 : 0}
+            onConfirm={confirmDelete}
+          >
+            {activeDeleteTarget?.kind === 'keypair' ? (
+              <div className="flex flex-col gap-2 rounded-[10px] border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-[12.5px] leading-snug text-foreground">
+                <span className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive-ink" />
+                  <span>{t('vaults.deleteDialog.keypairIrreversible')}</span>
+                </span>
+                <span className="flex items-start gap-2">
+                  <Wallet className="mt-0.5 size-4 shrink-0 text-destructive-ink" />
+                  <span>{t('vaults.deleteDialog.keypairFunds')}</span>
+                </span>
+              </div>
+            ) : null}
+            {!isTemporaryVaultSecret(activeDeleteTarget) && activeDeleteTarget?.protection === 'protected' ? (
+              <div className="flex flex-col gap-2 rounded-[10px] border border-gold/30 bg-gold/5 px-3 py-2.5 text-[12.5px] leading-snug text-foreground">
+                <span className="flex items-start gap-2">
+                  <ShieldCheck className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+                  <span>{t('vaults.deleteDialog.protectedUnlockNote')}</span>
+                </span>
+              </div>
+            ) : null}
+          </ConfirmDialog>
+        )}
+      />
       {openWallet && isHdWallet(openWallet) && !isHdWalletBlocked(openWallet.name) ? (
         <VaultHdWalletDialog
           secret={openWallet}
