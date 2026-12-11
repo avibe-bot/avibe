@@ -601,12 +601,21 @@ def _get_darwin_libc():
     return _DARWIN_LIBC
 
 
-def _darwin_acl_text_has_untrusted_mutation(acl_text: str, my_uid: int) -> bool:
+def _darwin_acl_text_has_untrusted_mutation(
+    acl_text: str,
+    my_uid: int,
+    *,
+    reject_inheritable_mutation: bool = False,
+) -> bool:
     """Return True if macOS ``acl_to_text`` output grants any non-root/non-self principal mutation rights.
 
     Harmless ``deny`` entries (such as macOS's default ``everyone:12:deny:delete`` on home
-    directories) and ``only_inherit`` entries are ignored. Unexpected/malformed allow entries
-    fail closed (return True).
+    directories) are ignored. When ``reject_inheritable_mutation`` is False (ancestor checks),
+    ``only_inherit`` entries are ignored because they do not grant access to the existing
+    ancestor itself; when True (staging-root selection), untrusted ``only_inherit`` entries
+    with ``directory_inherit`` or ``file_inherit`` and mutation rights are rejected because
+    newly created ``.staging-*`` children would inherit effective write access immediately.
+    Unexpected/malformed allow entries fail closed (return True).
     """
     trusted_uids = {"0", str(my_uid)}
     for raw_line in acl_text.splitlines():
@@ -626,19 +635,27 @@ def _darwin_acl_text_has_untrusted_mutation(acl_text: str, my_uid: int) -> bool:
             continue
         if verb != "allow":
             return True
-        if "only_inherit" in action_flags:
-            continue
         if principal_type == "user" and principal_id in trusted_uids:
             continue
         perms = {p.strip().lower() for p in perms_raw.split(",") if p.strip()}
-        if "only_inherit" in perms:
-            continue
+        all_flags = action_flags | perms
+        if "only_inherit" in all_flags:
+            if not reject_inheritable_mutation:
+                continue
+            if not (all_flags & {"directory_inherit", "file_inherit"}):
+                continue
         if perms & _DARWIN_ACL_MUTATION_PERMS:
             return True
     return False
 
 
-def _darwin_acl_handle_is_trusted(acl_ptr: Any, errno_val: int, my_uid: int) -> bool:
+def _darwin_acl_handle_is_trusted(
+    acl_ptr: Any,
+    errno_val: int,
+    my_uid: int,
+    *,
+    reject_inheritable_mutation: bool = False,
+) -> bool:
     import ctypes
     import errno as _errno
 
@@ -651,14 +668,23 @@ def _darwin_acl_handle_is_trusted(acl_ptr: Any, errno_val: int, my_uid: int) -> 
         if not txt_ptr:
             return False
         acl_text = ctypes.string_at(txt_ptr).decode("utf-8", "replace")
-        return not _darwin_acl_text_has_untrusted_mutation(acl_text, my_uid)
+        return not _darwin_acl_text_has_untrusted_mutation(
+            acl_text,
+            my_uid,
+            reject_inheritable_mutation=reject_inheritable_mutation,
+        )
     finally:
         if txt_ptr:
             libc.acl_free(txt_ptr)
         libc.acl_free(acl_ptr)
 
 
-def _darwin_path_acl_is_trusted(path: Path, my_uid: int) -> bool:
+def _darwin_path_acl_is_trusted(
+    path: Path,
+    my_uid: int,
+    *,
+    reject_inheritable_mutation: bool = False,
+) -> bool:
     if sys.platform != "darwin":
         return True
     import ctypes
@@ -667,12 +693,22 @@ def _darwin_path_acl_is_trusted(path: Path, my_uid: int) -> bool:
         libc, _ = _get_darwin_libc()
         ctypes.set_errno(0)
         acl_ptr = libc.acl_get_file(os.fsencode(os.fspath(path)), _DARWIN_ACL_TYPE_EXTENDED)
-        return _darwin_acl_handle_is_trusted(acl_ptr, ctypes.get_errno(), my_uid)
+        return _darwin_acl_handle_is_trusted(
+            acl_ptr,
+            ctypes.get_errno(),
+            my_uid,
+            reject_inheritable_mutation=reject_inheritable_mutation,
+        )
     except OSError:
         return False
 
 
-def _darwin_fd_acl_is_trusted(fd: int, my_uid: int) -> bool:
+def _darwin_fd_acl_is_trusted(
+    fd: int,
+    my_uid: int,
+    *,
+    reject_inheritable_mutation: bool = False,
+) -> bool:
     if sys.platform != "darwin":
         return True
     import ctypes
@@ -681,7 +717,12 @@ def _darwin_fd_acl_is_trusted(fd: int, my_uid: int) -> bool:
         libc, _ = _get_darwin_libc()
         ctypes.set_errno(0)
         acl_ptr = libc.acl_get_fd_np(fd, _DARWIN_ACL_TYPE_EXTENDED)
-        return _darwin_acl_handle_is_trusted(acl_ptr, ctypes.get_errno(), my_uid)
+        return _darwin_acl_handle_is_trusted(
+            acl_ptr,
+            ctypes.get_errno(),
+            my_uid,
+            reject_inheritable_mutation=reject_inheritable_mutation,
+        )
     except OSError:
         return False
 
@@ -773,7 +814,7 @@ def _darwin_user_temp_dir() -> Path | None:
     return base
 
 
-def _validate_private_dir_strict(path: Path) -> bool:
+def _validate_private_dir_strict(path: Path, *, reject_inheritable_mutation: bool = False) -> bool:
     try:
         st = path.lstat()
     except OSError:
@@ -787,7 +828,11 @@ def _validate_private_dir_strict(path: Path) -> bool:
     my_uid = os.getuid()
     if st.st_uid != my_uid or stat.S_IMODE(st.st_mode) != 0o700:
         return False
-    return _darwin_path_acl_is_trusted(path, my_uid)
+    return _darwin_path_acl_is_trusted(
+        path,
+        my_uid,
+        reject_inheritable_mutation=reject_inheritable_mutation,
+    )
 
 
 def _validate_trusted_dir_chain(path: Path) -> bool:
@@ -963,7 +1008,7 @@ def _ensure_owned_private_staging_dir(candidate: Path, *, allow_repair_owned: bo
         my_uid = os.getuid()
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
             raise PrivatePathError(f"staging directory is not owned by current user at {candidate}")
-        if not _darwin_fd_acl_is_trusted(fd, my_uid):
+        if not _darwin_fd_acl_is_trusted(fd, my_uid, reject_inheritable_mutation=True):
             raise PrivatePathError(f"staging directory has untrusted ACL at {candidate}")
         if stat.S_IMODE(st.st_mode) != 0o700:
             if not allow_repair_owned:
@@ -973,21 +1018,7 @@ def _ensure_owned_private_staging_dir(candidate: Path, *, allow_repair_owned: bo
         os.close(fd)
 
 
-def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
-    if explicit_stage_root is not None:
-        candidate = explicit_stage_root
-        try:
-            _ensure_owned_private_staging_dir(candidate, allow_repair_owned=True)
-        except (OSError, PrivatePathError) as exc:
-            raise AvaultStagingError(f"staging directory unavailable at {candidate}: {exc}") from exc
-        if (
-            _path_is_noexec(candidate)
-            or not _validate_private_dir_strict(candidate)
-            or not _validate_trusted_dir_chain(candidate)
-        ):
-            raise AvaultStagingError(f"staging directory is not executable, private, or safely anchored: {candidate}")
-        return candidate
-
+def _select_staging_root() -> Path:
     candidates: list[tuple[Path, Path | None]] = []
     try:
         physical_home = _physical_avibe_home()
@@ -1021,7 +1052,10 @@ def _select_staging_root(explicit_stage_root: Path | None = None) -> Path:
         if _path_is_noexec(candidate):
             last_error = f"staging filesystem is mounted noexec at {candidate}"
             continue
-        if not _validate_private_dir_strict(candidate) or not _validate_trusted_dir_chain(candidate):
+        if (
+            not _validate_private_dir_strict(candidate, reject_inheritable_mutation=True)
+            or not _validate_trusted_dir_chain(candidate)
+        ):
             last_error = f"staging directory permissions or ancestor chain invalid at {candidate}"
             continue
         return candidate
@@ -1068,7 +1102,6 @@ def _stage_verified_candidate_from_path(
     *,
     target: str,
     min_version: str | None = None,
-    stage_root: Path | None = None,
 ) -> VerifiedAvaultLaunch:
     table = _load_digest_table()
     known_sizes = table.by_target_sizes.get(target)
@@ -1103,7 +1136,7 @@ def _stage_verified_candidate_from_path(
                 minimum_version=min_version,
             )
 
-        resolved_stage_root = _select_staging_root(stage_root)
+        resolved_stage_root = _select_staging_root()
         binary_name = avault_binary_name_for_target(target)
         gen_dir = resolved_stage_root / f"{version}-{digest[:16]}"
         gen_bin = gen_dir / binary_name
@@ -1208,7 +1241,6 @@ def prepare_verified_avault_launch(
     configured_path: str | None = None,
     path_env: str | None = None,
     min_version: str | None = None,
-    stage_root: Path | None = None,
     target: str | None = None,
 ) -> VerifiedAvaultLaunch:
     """Verify and stage an ``avault`` executable for launch (never uses status cache).
@@ -1247,7 +1279,6 @@ def prepare_verified_avault_launch(
                 candidate,
                 target=resolved_target,
                 min_version=min_version,
-                stage_root=stage_root,
             )
         except AvaultVersionTooOldError as exc:
             if too_old_error is None:
@@ -1296,6 +1327,45 @@ def _windows_trusted_system_dirs() -> tuple[str, str]:
     return _call(kernel32.GetSystemDirectoryW), _call(kernel32.GetWindowsDirectoryW)
 
 
+def _store_env_needs_anchoring(value: str, *, is_windows: bool) -> bool:
+    if value == "":
+        return True
+    if is_windows:
+        import ntpath
+
+        drive, _ = ntpath.splitdrive(value)
+        return not (ntpath.isabs(value) and bool(drive))
+    return not os.path.isabs(value)
+
+
+def _anchor_store_env_path(value: str, *, caller_cwd: str, is_windows: bool) -> str:
+    """Anchor empty, relative, or Windows drive-relative ``AVAULT_HOME``/``HOME`` before changing subprocess cwd."""
+    if value == "":
+        return caller_cwd
+    if is_windows:
+        import ntpath
+
+        drive, rest = ntpath.splitdrive(value)
+        if ntpath.isabs(value) and bool(drive):
+            return value
+        if os.path is ntpath:
+            # On Windows, os.path.abspath delegates to Win32 GetFullPathNameW, which
+            # resolves drive-relative paths (e.g. "D:store") and root-relative "\\store".
+            return os.path.abspath(value)
+        if drive:
+            cwd_drive, _ = ntpath.splitdrive(caller_cwd)
+            if cwd_drive.upper() == drive.upper():
+                return ntpath.normpath(ntpath.join(caller_cwd, rest))
+            return ntpath.normpath(f"{drive}\\{rest}")
+        if value.startswith(("\\", "/")):
+            cwd_drive = ntpath.splitdrive(caller_cwd)[0] or "C:"
+            return ntpath.normpath(f"{cwd_drive}{value}")
+        return ntpath.normpath(ntpath.join(caller_cwd, value))
+    if os.path.isabs(value):
+        return value
+    return os.path.join(caller_cwd, value)
+
+
 def build_avault_subprocess_env(
     *,
     base_env: Mapping[str, str] | None = None,
@@ -1310,18 +1380,19 @@ def build_avault_subprocess_env(
     """
     source = os.environ if base_env is None else base_env
     cleaned: dict[str, str] = {}
+    is_windows = os.name == "nt"
     caller_cwd: str | None = None
     for key, value in source.items():
         upper = key.upper()
         if upper in _POSIX_STRIPPED_ENV_EXACT or upper.startswith(("LD_", "DYLD_")):
             continue
-        if upper in {"AVAULT_HOME", "HOME"} and not os.path.isabs(value):
-            # Anchor empty or relative AVAULT_HOME / HOME against the caller's cwd BEFORE
-            # spawning in launch.exec_dir (preserving symlinks/.. rather than lexically
-            # collapsing via abspath) so avault never selects the immutable staged directory.
+        if upper in {"AVAULT_HOME", "HOME"} and _store_env_needs_anchoring(value, is_windows=is_windows):
+            # Anchor empty, relative, or Windows drive-relative AVAULT_HOME / HOME
+            # against the caller's cwd BEFORE spawning in launch.exec_dir so avault
+            # never resolves relative store paths inside the immutable staged directory.
             if caller_cwd is None:
                 caller_cwd = os.getcwd()
-            cleaned[key] = caller_cwd if value == "" else os.path.join(caller_cwd, value)
+            cleaned[key] = _anchor_store_env_path(value, caller_cwd=caller_cwd, is_windows=is_windows)
             continue
         cleaned[key] = value
 

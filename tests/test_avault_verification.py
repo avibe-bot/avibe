@@ -172,8 +172,12 @@ def test_staging_no_replace_contamination_ancestor_chain_and_noexec_fallback(tmp
     src.chmod(0o755)
     target, digest = _patch_single_binary_table(monkeypatch, content=content, version="0.1.16")
 
-    stage_root = tmp_path / "stage"
-    launch = av.prepare_verified_avault_launch(candidate_path=str(src), stage_root=stage_root, target=target)
+    home_stage = tmp_path / "home-stage"
+    stage_root = home_stage / "run" / "verified-avault"
+    monkeypatch.setattr(av, "_physical_avibe_home", lambda: home_stage)
+    monkeypatch.setattr(av, "_os_staging_fallback_candidates", lambda: [])
+
+    launch = av.prepare_verified_avault_launch(candidate_path=str(src), target=target)
     gen_dir = Path(launch.exec_dir)
     gen_bin = Path(launch.exec_path)
     assert gen_dir == stage_root / f"0.1.16-{digest[:16]}"
@@ -191,15 +195,17 @@ def test_staging_no_replace_contamination_ancestor_chain_and_noexec_fallback(tmp
     # Contaminated existing generation dir fails closed without overwriting.
     (gen_dir / "extra.so").write_bytes(b"evil")
     with pytest.raises(av.AvaultStagingError):
-        av.prepare_verified_avault_launch(candidate_path=str(src), stage_root=stage_root, target=target)
+        av.prepare_verified_avault_launch(candidate_path=str(src), target=target)
     assert (gen_dir / "extra.so").exists()
 
     # Pre-existing empty generation dir also fails closed (no os.rename overwrite).
-    stage_root_empty = tmp_path / "stage-empty"
+    home_empty = tmp_path / "home-empty"
+    stage_root_empty = home_empty / "run" / "verified-avault"
     pre_existing_empty = stage_root_empty / f"0.1.16-{digest[:16]}"
     pre_existing_empty.mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(av, "_physical_avibe_home", lambda: home_empty)
     with pytest.raises(av.AvaultStagingError):
-        av.prepare_verified_avault_launch(candidate_path=str(src), stage_root=stage_root_empty, target=target)
+        av.prepare_verified_avault_launch(candidate_path=str(src), target=target)
 
     # Group/world-writable parent in AVIBE_HOME/run fails ancestor validation and falls back to OS fallback.
     fake_home = tmp_path / "home-writable"
@@ -500,6 +506,24 @@ def test_ld_trace_loaded_objects_stripped_and_relative_avault_home_normalized_an
     assert empty_env["AVAULT_HOME"] == cwd_now
     assert empty_env["HOME"] == cwd_now
 
+    # Windows drive-relative ("D:store") and root-relative ("\\store") paths must be fully qualified.
+    assert av._anchor_store_env_path(r"D:store", caller_cwd=r"C:\work\proj", is_windows=True) == r"D:\store"
+    assert av._anchor_store_env_path(r"C:store", caller_cwd=r"C:\work\proj", is_windows=True) == r"C:\work\proj\store"
+    assert av._anchor_store_env_path(r"\store", caller_cwd=r"D:\work\proj", is_windows=True) == r"D:\store"
+    assert av._anchor_store_env_path(r"C:\abs\store", caller_cwd=r"D:\work\proj", is_windows=True) == r"C:\abs\store"
+    assert av._anchor_store_env_path(r"\\srv\share\store", caller_cwd=r"D:\work\proj", is_windows=True) == r"\\srv\share\store"
+
+    monkeypatch.setattr(av.os, "name", "nt")
+    monkeypatch.setattr(av.os, "getcwd", lambda: r"C:\work\proj")
+    monkeypatch.setattr(av, "_windows_trusted_system_dirs", lambda: (r"C:\Windows\System32", r"C:\Windows"))
+    win_rel_env = av.build_avault_subprocess_env(
+        base_env={"AVAULT_HOME": r"D:store", "HOME": r"\users\me"},
+        deliver_run=False,
+    )
+    assert win_rel_env["AVAULT_HOME"] == r"D:\store"
+    assert win_rel_env["HOME"] == r"C:\users\me"
+    monkeypatch.setattr(av.os, "name", "posix")
+
     # _avault_subprocess_env(deliver_run=True, path_anchor=source_bin) prepends source dir, NOT staged dir.
     pkg_dir = tmp_path / "pkg-bin"
     staged_dir = tmp_path / "staged-gen"
@@ -531,7 +555,29 @@ def test_darwin_acl_parser_and_noexec_detection_and_safe_tmp_leaf_ownership(tmp_
         "group:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:staff:20:allow,directory_inherit,only_inherit:write,delete_child\n",
         my_uid=501,
     ) is False
-    # Owner allow ACE is accepted.
+    # On the staging root itself (reject_inheritable_mutation=True), untrusted only_inherit
+    # entries that propagate mutation rights to new .staging-* children or binaries are rejected.
+    inherit_dir_mutation = (
+        "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:staff:20:"
+        "allow,directory_inherit,only_inherit:write,delete_child\n"
+    )
+    inherit_file_mutation = (
+        "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:staff:20:"
+        "allow,file_inherit,only_inherit:write\n"
+    )
+    inherit_readonly = (
+        "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:"
+        "allow,directory_inherit,file_inherit,only_inherit:read\n"
+    )
+    assert av._darwin_acl_text_has_untrusted_mutation(inherit_dir_mutation, my_uid=501, reject_inheritable_mutation=True) is True
+    assert av._darwin_acl_text_has_untrusted_mutation(inherit_file_mutation, my_uid=501, reject_inheritable_mutation=True) is True
+    assert av._darwin_acl_text_has_untrusted_mutation(inherit_readonly, my_uid=501, reject_inheritable_mutation=True) is False
+    # Owner allow ACE is accepted (even with inheritable mutation).
+    assert av._darwin_acl_text_has_untrusted_mutation(
+        "!#acl 1\nuser:00000000-0000-0000-0000-000000000000:cyh:501:allow,directory_inherit,only_inherit:write,delete_child\n",
+        my_uid=501,
+        reject_inheritable_mutation=True,
+    ) is False
     assert av._darwin_acl_text_has_untrusted_mutation(
         "!#acl 1\nuser:00000000-0000-0000-0000-000000000000:cyh:501:allow,inherited:write,delete_child\n",
         my_uid=501,
@@ -553,11 +599,12 @@ def test_darwin_acl_parser_and_noexec_detection_and_safe_tmp_leaf_ownership(tmp_
         libc, _ = av._get_darwin_libc()
         libc.acl_from_text.argtypes = [ctypes.c_char_p]
         libc.acl_from_text.restype = ctypes.c_void_p
-        for raw, expect_untrusted in (
-            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,inherited:read\n", False),
-            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny,file_inherit:read\n", False),
-            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,directory_inherit,only_inherit:write\n", False),
-            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,inherited:write\n", True),
+        for raw, reject_inh, expect_untrusted in (
+            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,inherited:read\n", False, False),
+            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny,file_inherit:read\n", False, False),
+            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,directory_inherit,only_inherit:write\n", False, False),
+            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,directory_inherit,only_inherit:write\n", True, True),
+            (b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,inherited:write\n", False, True),
         ):
             acl_ptr = libc.acl_from_text(raw)
             assert acl_ptr
@@ -566,7 +613,14 @@ def test_darwin_acl_parser_and_noexec_detection_and_safe_tmp_leaf_ownership(tmp_
                 txt_ptr = libc.acl_to_text(acl_ptr, None)
                 assert txt_ptr
                 roundtripped = ctypes.string_at(txt_ptr).decode("utf-8")
-                assert av._darwin_acl_text_has_untrusted_mutation(roundtripped, my_uid=os.getuid()) is expect_untrusted
+                assert (
+                    av._darwin_acl_text_has_untrusted_mutation(
+                        roundtripped,
+                        my_uid=os.getuid(),
+                        reject_inheritable_mutation=reject_inh,
+                    )
+                    is expect_untrusted
+                )
             finally:
                 if txt_ptr:
                     libc.acl_free(txt_ptr)
@@ -668,22 +722,46 @@ def test_signing_trust_inputs_covered_by_codeowners_qualification_and_manifest_p
     assert all(c["cwd"] == str(staged_dir) for c in run_calls)
     assert verifier_paths == [str(staged_bin)]
 
-    # Frozen rehearsal revision 275e15031676 uses its revision-specific file list and every blob exists in git.
+
+def test_frozen_rehearsal_revision_blobs_and_digest_match_git_tree(tmp_path):
+    """Verify the frozen rehearsal revision uses its 14-file manifest and matches its exact digest (no subprocess mocking)."""
+    import importlib.util
+
+    root = Path(__file__).resolve().parent.parent
+    qual_path = root / "scripts" / "model_hub_engine_qualification.py"
+    qual_spec = importlib.util.spec_from_file_location("qual_frozen_git_check", qual_path)
+    assert qual_spec is not None and qual_spec.loader is not None
+    qual_mod = importlib.util.module_from_spec(qual_spec)
+    sys.modules[qual_spec.name] = qual_mod
+    qual_spec.loader.exec_module(qual_mod)
+
     frozen_rev = "275e150316765a3b5f1e467b249ccdca08327832"
     frozen_files = qual_mod.harness_files_for_revision(frozen_rev)
     assert "core/avault_verification.py" not in frozen_files
     assert "core/avault_verification.py" in qual_mod.harness_files_for_revision("0" * 40)
+
     rev_check = subprocess.run(
         ["git", "-C", str(root), "cat-file", "-e", f"{frozen_rev}^{{commit}}"],
         capture_output=True,
+        check=False,
     )
-    if rev_check.returncode == 0:
-        for rel in frozen_files:
-            blob_check = subprocess.run(
-                ["git", "-C", str(root), "cat-file", "-e", f"{frozen_rev}:{rel}"],
-                capture_output=True,
-            )
-            assert blob_check.returncode == 0, f"missing {rel} in frozen producer revision {frozen_rev}"
+    if rev_check.returncode != 0:
+        pytest.skip("shallow clone does not contain frozen rehearsal commit")
+
+    extracted = tmp_path / "frozen-tree"
+    for rel in frozen_files:
+        blob = subprocess.run(
+            ["git", "-C", str(root), "show", f"{frozen_rev}:{rel}"],
+            capture_output=True,
+            check=False,
+        )
+        assert blob.returncode == 0, f"missing {rel} in frozen producer revision {frozen_rev}"
+        dest = extracted / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(blob.stdout)
+
+    actual_digest = qual_mod.harness_digest(extracted, files=frozen_files)
+    assert actual_digest == "0bc36acf5ef0c0c92f27f2404109a34aa8baeee18bfbf587eff82bc1b5b8d18b"
 
 
 def test_install_avault_ignores_overlong_configured_cli_path_without_raising(monkeypatch):
