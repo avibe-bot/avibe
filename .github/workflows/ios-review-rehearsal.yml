@@ -79,6 +79,7 @@ jobs:
           except (KeyError, OSError, TypeError, ValueError):
               raise SystemExit('Invalid dispatch SHA') from None
           PY
+          printf 'REHEARSAL_EVIDENCE_START=%s\n' "$(/bin/date +%s)" >> "$GITHUB_ENV"
           echo "PRIVATE_DIR=$RUNNER_TEMP/review-rehearsal" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -98,6 +99,7 @@ jobs:
           mkdir "$PRIVATE_DIR"
           # Use trusted workflow-revision scripts, not scripts from the selected source.
           git show "$GITHUB_SHA:ios/scripts/review_rehearsal.py" > "$PRIVATE_DIR/report.py"
+          git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py" > "$PRIVATE_DIR/helper_crash_report.py"
           git show "$GITHUB_SHA:ios/scripts/review_voice_probe.py" > "$PRIVATE_DIR/voice.py"
           git show "$GITHUB_SHA:ios/scripts/check_rehearsal_instance_copy.py" > "$PRIVATE_DIR/check-copy.py"
           git show "$GITHUB_SHA:ios/scripts/select_simulator.py" > "$PRIVATE_DIR/select-simulator.py"
@@ -439,6 +441,7 @@ jobs:
           unset TEST_RUNNER_REHEARSAL_PASSWORD
           status=failed
           xcode_wait=unknown
+          xcode_status=
           scan=unknown
           scan_reason=scanner_crashed
           report_digest=
@@ -510,6 +513,14 @@ jobs:
             if [[ -n "$child" ]] && ! stop_child "$child"; then
               failures+=(child_not_stopped)
               blocked=1
+            fi
+            # Sample the dedicated simulator before our own shutdown changes its state.
+            # Only the later credential-free step can publish this diagnostic.
+            if [[ -n "$xcode_status" || "$xcode_wait" == timeout ]]; then
+              local booted
+              booted=$(/usr/bin/python3 -I "$PRIVATE_DIR/helper_crash_report.py" simulator-booted "$SIMULATOR_ID") || booted=unknown
+              case "$booted" in true|false) ;; *) booted=unknown ;; esac
+              (set -C; printf '%s %s\n' "$booted" "${xcode_status:--}" > "$PRIVATE_DIR/xctest-state") || true
             fi
             # Stop writers before unlinking evidence. The final sweep is a fallback.
             simctl_bounded terminate "$SIMULATOR_ID" bot.avibe.ios || failures+=(simulator_terminate)
@@ -668,6 +679,24 @@ jobs:
             fi
           fi
           [[ "$scan" == false ]]
+
+      - name: Print closed crash evidence after a failed rehearsal
+        # xctest_lifecycle is emitted only for missing UI evidence, which already
+        # fails the sign-in step. No need to reopen the report to gate this step.
+        if: ${{ always() && !cancelled() && failure() }}
+        run: |
+          set -o pipefail
+          # Use the workflow revision, not the checked-out App source. No credential,
+          # app log, result bundle or artifact is passed to the diagnostic.
+          unset EVIDENCE_WINDOW_SECONDS CRASH_REPORT_DIR
+          if [[ "${REHEARSAL_EVIDENCE_START:-}" =~ ^[1-9][0-9]{9}$ ]]; then
+            export EVIDENCE_WINDOW_SECONDS="$(( $(/bin/date +%s) - REHEARSAL_EVIDENCE_START ))"
+          fi
+          if [[ -z "${PRIVATE_DIR:-}" ]] || ! { git show "$GITHUB_SHA:ios/scripts/helper_crash_report.py" |
+            /usr/bin/python3 -I - rehearsal "$PRIVATE_DIR/xctest-state"; } 2>/dev/null; then
+            echo '[crash-report] unavailable'
+          fi
+          exit 0
 
       - name: Erase the signed-in simulator and remove private evidence
         id: final-cleanup
