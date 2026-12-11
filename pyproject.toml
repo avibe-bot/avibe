@@ -137,6 +137,7 @@ artifacts = [
     "vibe/ripgrep_runtime_manifest.json",
     "vibe/cloudflared_runtime_manifest.json",
     "vibe/direct_transport_runtime_manifest.json",
+    "vibe/voice_codec_runtime_manifest.json",
     "vibe/model_hub_runtime/cliproxyapi_manifest.json",
 ]
 
@@ -151,6 +152,9 @@ packages = ["vibe", "config", "core", "modules", "storage"]
 "main.py" = "vibe/service_main.py"
 "ui/dist" = "vibe/ui/dist"
 "skills" = "vibe/builtin_skills_source"
+# Voice hardware's device process ships with Avibe; it does nothing until the Owner installs voice
+# hardware in Settings (core/voice_codec_runtime.py).
+"packaging/avibe-device/avibe_device" = "avibe_device"
 
 [tool.hatch.build.targets.sdist]
 # Include ui/dist for source distribution
@@ -178,7 +182,9 @@ include = [
     "vibe/ripgrep_runtime_manifest.json",
     "vibe/cloudflared_runtime_manifest.json",
     "vibe/direct_transport_runtime_manifest.json",
+    "vibe/voice_codec_runtime_manifest.json",
     "vibe/model_hub_runtime/cliproxyapi_manifest.json",
+    "packaging/avibe-device/avibe_device/**",
     "README.md",
     "LICENSE",
 ]

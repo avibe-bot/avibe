@@ -1,0 +1,9 @@
+{
+  "archives": {},
+  "opus_version": "1.5.2",
+  "release_state": "pending",
+  "release_tag": null,
+  "schema_version": 1,
+  "source": "xiph/opus",
+  "source_url": "https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz"
+}

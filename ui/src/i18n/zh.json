@@ -1167,6 +1167,16 @@
         "node": {
           "label": "Node.js",
           "detail": "上述运行时的共同前置依赖。"
+        },
+        "voice-hardware": {
+          "label": "语音硬件插件",
+          "detail": "在「实验性 → 语音硬件设备」里安装。让语音硬件连接这台电脑并处理语音。",
+          "uninstall": "卸载",
+          "uninstallTitle": "卸载语音硬件插件？",
+          "uninstallBody": "语音硬件会停止连接这台电脑。配对记录会保留，之后在语音硬件页重新安装即可继续使用。",
+          "keep": "保留",
+          "uninstallFailed": "没能卸载，请重试。",
+          "readyVersion": "就绪 · v{{version}}"
         }
       },
       "statusUnsupported": "不受支持",
@@ -3736,7 +3746,7 @@
       "voicebox": {
         "title": "语音硬件设备",
         "summary": "用支持语音对话的硬件设备和AI伙伴聊天",
-        "subtitle": "把一台支持语音对话的硬件设备配对到这台电脑，用它和 AI 伙伴说话。现在支持 M5Stack CoreS3。",
+        "subtitle": "把一台支持语音对话的硬件设备配对到这台电脑，用它和 AI 伙伴说话。",
         "pair": {
           "title": "配对设备",
           "descriptionOn": "语音硬件联网之后，屏幕上会显示六位数字，输进来就绑上了。",
@@ -3787,15 +3797,31 @@
           "separateHint": "设备上的对话和 Avibe 里的聊天分开，也不能执行任务。"
         },
         "install": {
-          "title": "先在这台电脑上安装语音硬件支持",
-          "description": "语音硬件需要一个单独的插件，只能在运行 Avibe 的 Mac 或 Linux 电脑上安装。装好后回到这里配对。",
-          "outdatedTitle": "先更新这台电脑上的语音硬件支持",
-          "outdatedDescription": "已安装的语音硬件插件版本太旧，不支持配对码。请在运行 Avibe 的电脑上更新后，再回来检查。",
-          "guide": "打开安装指南（英文）",
-          "guideAria": "打开安装指南（英文，在新标签页打开）",
-          "checkAgain": "装好了，重新检查",
-          "diagnostic": "检查不到的话，在那台电脑的终端跑：",
-          "diagnosticCommand": "vibe device voicebox status"
+          "title": "安装语音硬件插件",
+          "failedTitle": "语音硬件插件没装上",
+          "description": "{{model}} 需要这个插件来连接设备和处理语音。装好后就在这一页配对。",
+          "action": "安装",
+          "installing": "安装中…",
+          "retry": "重试",
+          "progress": "{{done}} / {{total}}",
+          "whereShipped": "装在运行这个 Avibe 的电脑上：{{host}}。插件随 Avibe 一起提供，启用前会校验。",
+          "whereDownload": "装在运行这个 Avibe 的电脑上：{{host}}。约 {{size}} MB，来自 Avibe 的官方发布，安装前校验完整性。",
+          "steps": {
+            "download": "下载语音编解码组件",
+            "verify": "校验完整性",
+            "enable": "启用插件"
+          },
+          "errors": {
+            "offline": "下载失败：这台电脑连不上 Avibe 的发布服务器。检查网络后重试；下载到一半的文件不会被使用。",
+            "verifyFailed": "文件不完整或被改动过，已丢弃。请重试。",
+            "diskFull": "这台电脑的磁盘空间不足。清理一些空间后重试。",
+            "noWriteAccess": "Avibe 没法写入它的数据目录。检查这台电脑上的文件权限后重试。",
+            "signatureRejected": "语音编解码组件的签名不对，已拒绝使用。更新 Avibe 后重试。",
+            "unavailable": "这个版本的 Avibe 还没有可用的语音编解码组件。更新 Avibe 后重试。",
+            "busy": "已经在安装了，稍等片刻再试。",
+            "failed": "安装没完成，请重试。"
+          },
+          "running": "正在{{step}}…"
         },
         "reset": {
           "title": "配对记录需要重置",
@@ -3814,7 +3840,26 @@
           "listenerFailed": "接入没能开启。确认 8766 端口没被占用后再试。",
           "stopListenerFirst": "先停止接入。",
           "pluginUnsupported": "这台电脑上的语音硬件插件做不了这件事。",
-          "stateUnavailable": "配对记录需要重置。"
+          "stateUnavailable": "配对记录需要重置。",
+          "switchedOff": "语音硬件已关闭。先在实验性里打开。",
+          "pluginNotInstalled": "先在这一页装好语音硬件插件。"
+        },
+        "switch": {
+          "on": "已开启",
+          "label": "开启语音硬件",
+          "open": "打开语音硬件设置",
+          "unsupported": "需要在 macOS 或 Linux 电脑上运行 Avibe。这台电脑是 Windows。",
+          "failed": "没能切换，请重试。",
+          "title": "开启语音硬件",
+          "description": "开启后，在这一页装好语音硬件插件，再把设备配对到这台电脑。不用打开终端。"
+        },
+        "model": {
+          "label": "硬件型号"
+        },
+        "unsupported": {
+          "title": "这台电脑用不了语音硬件",
+          "description": "语音硬件插件需要在 macOS 或 Linux 电脑上运行 Avibe。这个 Avibe 运行在 Windows 上，所以这里不提供安装。",
+          "hint": "可以在一台 Mac 或 Linux 电脑上运行 Avibe，再从那里配对。"
         }
       }
     }

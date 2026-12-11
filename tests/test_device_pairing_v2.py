@@ -14,6 +14,8 @@ import tempfile
 
 import pytest
 
+from tests.fixtures.voice_codec import voice_codec  # noqa: F401 - fixture
+
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="The device plugin is a POSIX process")
 PACKAGE = Path(__file__).parents[1] / "packaging" / "avibe-device"
 
@@ -286,9 +288,8 @@ def _port() -> int:
 
 
 @pytest.mark.asyncio
-async def test_loopback_listener_end_to_end(short_root, caplog):
+async def test_loopback_listener_end_to_end(short_root, caplog, voice_codec):
     pytest.importorskip("audioop")
-    pytest.importorskip("opuslib_next")
     import aiohttp
     from avibe_device import v2_service
     from avibe_device.v2 import Identity
@@ -392,9 +393,8 @@ def test_spki_fingerprint_matches_the_certificate_key(tmp_path):
     assert fingerprint == b64url(hashlib.sha256(spki).digest()) and len(fingerprint) == 43
 
 
-def test_service_starts_and_stops_a_detached_listener(short_root, monkeypatch):
+def test_service_starts_and_stops_a_detached_listener(short_root, monkeypatch, voice_codec):
     pytest.importorskip("audioop")
-    pytest.importorskip("opuslib_next")
     from avibe_device import v2_service
     from avibe_device.v2 import PairingError
 
@@ -788,9 +788,8 @@ def test_rollback_restores_the_recorded_pairing_as_documented(tmp_path):
     _assert_bound_only_to(Store(tmp_path / "live"), board)
 
 
-def test_service_start_resolves_a_relative_root(short_root, monkeypatch):
+def test_service_start_resolves_a_relative_root(short_root, monkeypatch, voice_codec):
     pytest.importorskip("audioop")
-    pytest.importorskip("opuslib_next")
     from avibe_device import v2_service
 
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(PACKAGE), os.environ.get("PYTHONPATH", "")]))
@@ -804,10 +803,9 @@ def test_service_start_resolves_a_relative_root(short_root, monkeypatch):
         assert v2_service.stop(Path("relative"))["listener"] is None
 
 
-def test_cross_process_listener_claims_while_the_host_redeems_and_unpairs(short_root, monkeypatch):
+def test_cross_process_listener_claims_while_the_host_redeems_and_unpairs(short_root, monkeypatch, voice_codec):
     """The listener process writes requests while the host process redeems and unpairs."""
     pytest.importorskip("audioop")
-    pytest.importorskip("opuslib_next")
     import http.client
     from avibe_device import v2_service
     from avibe_device.v2 import Identity, PairingError, Store
@@ -890,6 +888,9 @@ def test_a_start_that_times_out_ends_its_own_child(tmp_path, monkeypatch):
 
     class SlowChild:
         def __init__(self, *args, **kwargs):
+            from io import BytesIO
+            self.stderr = BytesIO()
+            self.pid = 123
             self.terminated = False
             children.append(self)
 
@@ -911,15 +912,81 @@ def test_a_start_that_times_out_ends_its_own_child(tmp_path, monkeypatch):
     assert children and children[0].terminated  # A failed start can never come up later.
 
 
+def test_listener_diagnostics_drop_free_text_and_bound_storage(tmp_path):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from avibe_device import listener_log
+
+    child = SimpleNamespace(pid=100, stderr=BytesIO(b'x' * 50000 + b'\n127.0.0.1/012345 bearer secret\naddress_in_use\n'), wait=lambda: 1)
+    listener_log.reap(tmp_path, child, 'untrusted-source-with-secret')
+    path = tmp_path / 'plugin.log'
+    row = json.loads(path.read_text())
+    assert row['source'] == 'service' and row['stderr'] == ['address_in_use']
+    assert row['stderr_truncated'] and row['stderr_redacted'] and row['exit_code'] == 1
+    assert not any(secret in path.read_text() for secret in ('127.0.0.1', '012345', 'secret'))
+    assert path.stat().st_mode & 0o777 == 0o600
+    with path.open('ab') as f:
+        f.write(b'x' * listener_log.FILE_LIMIT)
+    listener_log.event(tmp_path, 'ready', 'runtime')
+    assert json.loads(path.read_text())['action'] == 'ready' and path.stat().st_size < listener_log.FILE_LIMIT
+    path.unlink()
+    unrelated = tmp_path / 'unrelated'
+    unrelated.write_text('unchanged')
+    path.symlink_to(unrelated)
+    listener_log.event(tmp_path, 'ready', 'runtime')
+    assert unrelated.read_text() == 'unchanged'
+
+
+def test_listener_diagnostics_explain_stop_signal_and_bind_failure(short_root, monkeypatch, voice_codec):
+    import signal
+    import time
+    from avibe_device import v2_service
+    from avibe_device.v2 import PairingError
+
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join([str(PACKAGE), os.environ.get('PYTHONPATH', '')]))
+    def rows():
+        return [json.loads(line) for line in (short_root / 'plugin.log').read_text().splitlines()]
+
+    def exited(pid):
+        for _ in range(100):
+            match = [r for r in rows() if r['action'] == 'exit' and r['pid'] == pid]
+            if match:
+                return match[0]
+            time.sleep(0.02)
+        pytest.fail('listener exit was not recorded')
+
+    for origin in ('settings', 'experiment_off', 'uninstall', 'cli', 'signal'):
+        v2_service.start(short_root, bind='127.0.0.1', port=_port(), source='settings')
+        pid = next(r['pid'] for r in reversed(rows()) if r['action'] == 'spawn')
+        try:
+            if origin == 'signal':
+                os.kill(pid, signal.SIGTERM)
+            else:
+                v2_service.stop(short_root, source=origin)
+            assert exited(pid)['exit_code'] == 0
+            assert any(r['action'] == 'stop_received' and r['pid'] == pid and r['source'] == origin
+                       and r['reason'] == ('SIGTERM' if origin == 'signal' else 'control') for r in rows())
+        finally:
+            v2_service.stop(short_root)
+    with socket.socket() as occupied:
+        occupied.bind(('127.0.0.1', 0))
+        occupied.listen()
+        with pytest.raises(PairingError, match='listener_failed'):
+            v2_service.start(short_root, bind='127.0.0.1', port=occupied.getsockname()[1])
+    pid = next(r['pid'] for r in reversed(rows()) if r['action'] == 'spawn')
+    failure = exited(pid)
+    assert failure['exit_code'] != 0 and failure['stderr'] == ['address_in_use']
+    assert '127.0.0.1' not in (short_root / 'plugin.log').read_text()
+
+
 # Listener lifecycle and lease coherence: every member of the class, against real processes.
 def _spawned_pid(root):
     return json.loads((root / "serve.lock").read_text())["pid"]
 
 
 @pytest.fixture
-def lifecycle_env(short_root, monkeypatch):
+def lifecycle_env(short_root, monkeypatch, voice_codec):
     pytest.importorskip("audioop")
-    pytest.importorskip("opuslib_next")
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(PACKAGE), os.environ.get("PYTHONPATH", "")]))
     fingerprint_of(short_root)
     return short_root

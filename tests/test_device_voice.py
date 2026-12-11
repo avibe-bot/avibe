@@ -24,6 +24,7 @@ import pytest
 
 from core.bots import BotService
 from core.control_requests import new_request
+from tests.fixtures.voice_codec import voice_codec  # noqa: F401 - fixture
 from tests.fixtures.device_test_helpers import (
     ASYNC_WAIT_TIMEOUT_SECONDS,
     CHILD_READY_TIMEOUT_SECONDS,
@@ -37,7 +38,7 @@ from storage.importer import ensure_sqlite_state
 
 
 @pytest.fixture
-def plugin(monkeypatch):
+def plugin(monkeypatch, voice_codec):
     if os.name == "nt":
         pytest.skip("The optional device process uses POSIX state and listener locks")
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "packaging" / "avibe-device"))
@@ -174,7 +175,6 @@ async def test_remote_caller_cannot_use_device_proxy(monkeypatch):
 @pytest.mark.parametrize("target", ["main", "writer-1"])
 async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeypatch, tmp_path, caplog, target):
     """Only cloud providers and native model work are synthetic; wire/host/DB real."""
-    pytest.importorskip("opuslib_next")
     from avibe_device.codec import Codec
     from avibe_device.host import Host
     from avibe_device.pairing import Pairing
@@ -392,7 +392,6 @@ def test_pair_revoke_and_disabled_state(plugin, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["revoke", "disable", "abort", "wrong_playback", "duplicate_drain", "own_mic", "offline"])
 async def test_device_faults_do_not_replay_or_transcribe_playback(plugin, tmp_path, fault):
-    pytest.importorskip("opuslib_next")
     from avibe_device.codec import Codec
     from avibe_device.pairing import Pairing
     from avibe_device.server import create_app
@@ -480,7 +479,6 @@ async def test_device_faults_do_not_replay_or_transcribe_playback(plugin, tmp_pa
 @pytest.mark.asyncio
 async def test_repeated_stop_releases_listener_preserves_pairing_and_host(plugin, controller, tmp_path, short_device_dir):
     tmp_path = short_device_dir
-    pytest.importorskip("opuslib_next")
     from avibe_device.cli import serve
     from avibe_device.pairing import Pairing
 
@@ -542,7 +540,6 @@ async def test_repeated_stop_releases_listener_preserves_pairing_and_host(plugin
 
 @pytest.mark.asyncio
 async def test_legacy_device_and_inactivity_fail_closed(plugin, tmp_path):
-    pytest.importorskip("opuslib_next")
     from avibe_device.pairing import Pairing
     from avibe_device.server import AUDIO, create_app
 
@@ -567,7 +564,6 @@ async def test_legacy_device_and_inactivity_fail_closed(plugin, tmp_path):
 @pytest.mark.asyncio
 async def test_plugin_process_crash_leaves_host_chat_available(plugin, controller, tmp_path, short_device_dir):
     tmp_path = short_device_dir
-    pytest.importorskip("opuslib_next")
     from avibe_device.pairing import Pairing
 
     pairing = Pairing(tmp_path / "plugin")
@@ -819,7 +815,6 @@ def test_ota_window_rejects_invalid_provisioning_material(plugin, tmp_path, inva
 
 @pytest.mark.asyncio
 async def test_abort_cancels_pending_voice_capability(plugin, tmp_path):
-    pytest.importorskip("opuslib_next")
     from avibe_device.codec import Codec
     from avibe_device.pairing import Pairing
     from avibe_device.server import create_app

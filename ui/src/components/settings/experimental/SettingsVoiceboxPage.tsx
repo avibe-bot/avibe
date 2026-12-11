@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, Navigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, BookOpen, ChevronDown, ChevronRight, Cpu } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Check, ChevronDown, ChevronRight, Cpu, Download, Loader2, MonitorX, RefreshCw } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Badge } from '@/components/ui/badge';
@@ -15,35 +15,71 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { CopyButton } from '@/components/ui/copy-button';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { SETTINGS_LANDING_PATH } from '@/lib/adminNavigation';
-import { CompactSelect, SettingsPanel, SettingsRow } from '../SettingsPrimitives';
+import { CompactSelect, SettingsPanel, SettingsRow, ToggleSwitch } from '../SettingsPrimitives';
 import { SettingsPageShell } from '../SettingsPageShell';
-import { VoiceboxApiError, voiceboxApi, type VoiceboxBot, type VoiceboxStatus } from './voiceboxApi';
+import {
+  VoiceboxApiError, voiceboxApi, type VoiceboxBot, type VoiceboxInstallJob, type VoiceboxInstallStep, type VoiceboxStatus,
+} from './voiceboxApi';
 
 export const EXPERIMENTAL_PATH = '/settings/experimental';
 export const VOICEBOX_PATH = `${EXPERIMENTAL_PATH}/voicebox`;
-const GUIDE = 'https://github.com/avibe-bot/avibe/blob/master/packaging/avibe-device/README.md';
 const DIGITS = 6;
 
 type Installed = Extract<VoiceboxStatus, { installed: true }>;
 
-/** The row on the Experimental list. It only navigates; Owners only (the caller decides). */
+/** The row on the Experimental list, with the voice hardware switch. Owners only (the caller
+ *  decides). Off stops the connection point and hides the page; the plugin and pairings stay. */
 export function VoiceboxExperimentRow() {
   const { t } = useTranslation();
+  const [status, setStatus] = useState<VoiceboxStatus | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let live = true;
+    voiceboxApi.get().then((next) => { if (live) setStatus(next); }, () => { if (live) setFailed(true); });
+    return () => { live = false; };
+  }, []);
+  const unsupported = status?.plugin.state === 'unsupported';
+  const enabled = Boolean(status?.enabled) && !unsupported;
+  const toggle = () => {
+    if (!status || saving) return;
+    setSaving(true);
+    setFailed(false);
+    voiceboxApi.setEnabled(!status.enabled)
+      .then(setStatus, () => setFailed(true))
+      .finally(() => setSaving(false));
+  };
   return (
-    <Link
-      to={VOICEBOX_PATH}
-      data-experiment="voicebox"
-      className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 hover:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:px-5"
-    >
+    <div data-experiment="voicebox" className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5">
       <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
         <Cpu aria-hidden className="size-4 text-mint-ink" />
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-1">
-        <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.voicebox.title')}</span>
-        <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.voicebox.summary')}</span>
+        <span className="flex flex-wrap items-center gap-2 text-[14px] font-semibold text-foreground">
+          {t('settings.experimental.voicebox.title')}
+          {enabled && <Badge variant="success" className="font-mono">{t('settings.experimental.voicebox.switch.on')}</Badge>}
+        </span>
+        <span className="text-[12px] leading-relaxed text-muted">
+          {unsupported ? t('settings.experimental.voicebox.switch.unsupported') : t('settings.experimental.voicebox.summary')}
+        </span>
+        {failed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.voicebox.switch.failed')}</span>}
       </span>
-      <ChevronRight aria-hidden className="size-4 shrink-0 text-muted" />
-    </Link>
+      <ToggleSwitch
+        enabled={enabled}
+        disabled={status === null || saving || unsupported}
+        onClick={toggle}
+        label={t('settings.experimental.voicebox.switch.label')}
+      />
+      {enabled && (
+        <Link
+          to={VOICEBOX_PATH}
+          aria-label={t('settings.experimental.voicebox.switch.open')}
+          className="grid size-8 place-items-center rounded-md text-muted hover:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <ChevronRight aria-hidden className="size-4" />
+        </Link>
+      )}
+    </div>
   );
 }
 
@@ -56,6 +92,8 @@ const ERROR_KEYS = {
   stop_listener_first: 'settings.experimental.voicebox.errors.stopListenerFirst',
   plugin_unsupported: 'settings.experimental.voicebox.errors.pluginUnsupported',
   state_unavailable: 'settings.experimental.voicebox.errors.stateUnavailable',
+  voice_hardware_off: 'settings.experimental.voicebox.errors.switchedOff',
+  plugin_not_installed: 'settings.experimental.voicebox.errors.pluginNotInstalled',
 } as const;
 type ErrorKey = (typeof ERROR_KEYS)[keyof typeof ERROR_KEYS] | 'settings.experimental.voicebox.errors.generic';
 
@@ -204,7 +242,7 @@ function PairPanel({ status, busy, run }: {
   const bind = async () => {
     setCodeError(null);
     try {
-      await run(() => voiceboxApi.bind(code, bot));
+      await run(() => voiceboxApi.bind(code, bot, status.model));
     } catch (error) {
       const failed = error instanceof VoiceboxApiError ? error.code : '';
       if (failed === 'wrong_or_expired' || failed === 'too_many_attempts') {
@@ -241,7 +279,7 @@ function PairPanel({ status, busy, run }: {
         ) : (
           <div className="flex flex-col gap-3 px-5 py-4">
             <p className="text-xs leading-relaxed text-muted">{t('settings.experimental.voicebox.pair.turnOnNote')}</p>
-            <Button variant="brand" className="min-h-11 w-fit" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('start')).catch(() => undefined); }}>
+            <Button variant="brand" className="min-h-11 w-fit" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('start', status.model)).catch(() => undefined); }}>
               {t('settings.experimental.voicebox.pair.turnOn')}
             </Button>
           </div>
@@ -254,7 +292,7 @@ function PairPanel({ status, busy, run }: {
         {status.running && (
           <div className="flex flex-wrap items-center gap-3 px-5 py-4">
             <p className="text-xs leading-relaxed text-muted">{t('settings.experimental.voicebox.pair.onNote')}</p>
-            <Button variant="secondary" className="ml-auto min-h-11" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('stop')).catch(() => undefined); }}>
+            <Button variant="secondary" className="ml-auto min-h-11" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('stop', status.model)).catch(() => undefined); }}>
               {t('settings.experimental.voicebox.pair.turnOff')}
             </Button>
           </div>
@@ -278,7 +316,7 @@ function DevicePanel({ status, busy, run }: {
     <>
       <SettingsPanel title={t('settings.experimental.voicebox.paired.title')}>
         <SettingsRow
-          title={t('settings.experimental.voicebox.paired.deviceName')}
+          title={status.models.find((model) => model.id === binding.model)?.name ?? t('settings.experimental.voicebox.paired.deviceName')}
           description={t('settings.experimental.voicebox.paired.recordNote')}
           meta={binding.device_id}
         />
@@ -297,7 +335,7 @@ function DevicePanel({ status, busy, run }: {
               bots={status.bots.some((bot) => bot.id === binding.bot) ? status.bots : [...status.bots, { id: binding.bot, name: botName }]}
               value={binding.bot}
               disabled={busy || status.running}
-              onChange={(next) => { void run(() => voiceboxApi.target(next)).catch(() => undefined); }}
+              onChange={(next) => { void run(() => voiceboxApi.target(next, status.model)).catch(() => undefined); }}
             />
           )}
         />
@@ -311,8 +349,8 @@ function DevicePanel({ status, busy, run }: {
         />
         <div className="flex flex-wrap items-center gap-3 px-5 py-4">
           {status.running
-            ? <Button variant="secondary" className="min-h-11" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('stop')).catch(() => undefined); }}>{t('settings.experimental.voicebox.paired.stop')}</Button>
-            : <Button variant="brand" className="min-h-11" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('start')).catch(() => undefined); }}>{t('settings.experimental.voicebox.paired.turnOn')}</Button>}
+            ? <Button variant="secondary" className="min-h-11" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('stop', status.model)).catch(() => undefined); }}>{t('settings.experimental.voicebox.paired.stop')}</Button>
+            : <Button variant="brand" className="min-h-11" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('start', status.model)).catch(() => undefined); }}>{t('settings.experimental.voicebox.paired.turnOn')}</Button>}
           <Button
             variant="destructive-soft"
             className="ml-auto min-h-11"
@@ -343,37 +381,204 @@ function DevicePanel({ status, busy, run }: {
           // Bound to the binding the dialog was opened for; a changed binding fails, never another.
           const target = confirming;
           setConfirming(null);
-          if (target) await run(() => voiceboxApi.unpair(target)).catch(() => undefined);
+          if (target) await run(() => voiceboxApi.unpair(target, status.model)).catch(() => undefined);
         }}
       />
     </>
   );
 }
 
-function InstallPanel({ reason, busy, onCheck }: { reason: 'missing' | 'outdated' | null; busy: boolean; onCheck: () => void }) {
+const INSTALL_ERRORS = {
+  offline: 'settings.experimental.voicebox.install.errors.offline',
+  verify_failed: 'settings.experimental.voicebox.install.errors.verifyFailed',
+  disk_full: 'settings.experimental.voicebox.install.errors.diskFull',
+  no_write_access: 'settings.experimental.voicebox.install.errors.noWriteAccess',
+  signature_rejected: 'settings.experimental.voicebox.install.errors.signatureRejected',
+  unavailable: 'settings.experimental.voicebox.install.errors.unavailable',
+  busy: 'settings.experimental.voicebox.install.errors.busy',
+} as const;
+type InstallErrorKey = (typeof INSTALL_ERRORS)[keyof typeof INSTALL_ERRORS] | 'settings.experimental.voicebox.install.errors.failed';
+const installErrorKey = (code: string | null): InstallErrorKey =>
+  (INSTALL_ERRORS as Record<string, InstallErrorKey>)[code ?? ''] ?? 'settings.experimental.voicebox.install.errors.failed';
+
+const STEP_KEYS = {
+  download: 'settings.experimental.voicebox.install.steps.download',
+  verify: 'settings.experimental.voicebox.install.steps.verify',
+  enable: 'settings.experimental.voicebox.install.steps.enable',
+} as const;
+
+function InstallSteps({ steps, current, failed }: { steps: VoiceboxInstallStep[]; current: number; failed: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <ol className="flex flex-col gap-2.5">
+      {steps.map((step, index) => {
+        const done = index < current;
+        const active = index === current && !failed;
+        const broken = index === current && failed;
+        return (
+          <li key={step} className="flex items-center gap-2.5 text-[13px]">
+            <span
+              className={clsx(
+                'grid size-5 shrink-0 place-items-center rounded-full border',
+                done && 'border-mint/50 bg-mint/15 text-mint-ink',
+                active && 'border-mint/50 text-mint-ink',
+                broken && 'border-destructive/40 bg-destructive/10 text-destructive-ink',
+                !done && !active && !broken && 'border-edge text-muted',
+              )}
+            >
+              {done ? <Check aria-hidden className="size-3" />
+                : active ? <Loader2 aria-hidden className="size-3 animate-spin" />
+                  : broken ? <AlertTriangle aria-hidden className="size-3" />
+                    : <span className="text-[10px]">{index + 1}</span>}
+            </span>
+            <span className={clsx(done || active ? 'text-foreground' : broken ? 'text-destructive-ink' : 'text-muted')}>
+              {t(STEP_KEYS[step])}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** Installs the selected model's plugin on the computer running Avibe, on this page: a press, the
+ *  steps as they happen, one plain reason when it fails, and a retry. Success re-reads status, which
+ *  shows pairing next. */
+function InstallPanel({ status, onInstalled }: { status: VoiceboxStatus; onInstalled: () => void }) {
+  const { t } = useTranslation();
+  const [job, setJob] = useState<VoiceboxInstallJob | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const live = useRef(true);
+  useEffect(() => () => { live.current = false; }, []);
+  const shipped = status.plugin.source === 'shipped';
+  const steps: VoiceboxInstallStep[] = shipped ? ['verify', 'enable'] : ['download', 'verify', 'enable'];
+  const installing = job?.status === 'running';
+  const failed = error !== null;
+  const current = Math.max(0, job?.step ? steps.indexOf(job.step) : 0);
+  const modelName = status.models.find((model) => model.id === status.model)?.name ?? status.model;
+
+  const start = async () => {
+    setError(null);
+    try {
+      let next = await voiceboxApi.installPlugin(status.model);
+      if (live.current) setJob(next);
+      while (live.current && next.status === 'running') {
+        await new Promise((resolve) => window.setTimeout(resolve, 400));
+        next = await voiceboxApi.pluginJob(next.job_id);
+        if (live.current) setJob(next);
+      }
+      if (!live.current) return;
+      if (next.status === 'succeeded') onInstalled();
+      else setError(next.error ?? 'failed');
+    } catch (failure) {
+      if (live.current) setError(failure instanceof VoiceboxApiError ? failure.code : 'failed');
+    }
+  };
+
+  return (
+    <SettingsPanel
+      variant="preference"
+      title={t(failed ? 'settings.experimental.voicebox.install.failedTitle' : 'settings.experimental.voicebox.install.title')}
+      description={t('settings.experimental.voicebox.install.description', { model: modelName })}
+    >
+      <div className="flex w-full flex-col gap-4">
+        {installing && (
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between text-[12px] text-muted">
+              <span>{t('settings.experimental.voicebox.install.running', { step: t(STEP_KEYS[steps[current]]) })}</span>
+              <span className="font-mono">{t('settings.experimental.voicebox.install.progress', { done: current + 1, total: steps.length })}</span>
+            </div>
+            <div
+              className="h-1.5 w-full overflow-hidden rounded-full bg-field"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={steps.length}
+              aria-valuenow={current + 1}
+            >
+              <div className="h-full rounded-full bg-mint transition-[width]" style={{ width: `${((current + 1) / steps.length) * 100}%` }} />
+            </div>
+          </div>
+        )}
+        {failed && (
+          <div role="alert" className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive/8 px-3.5 py-3 text-[12px] leading-relaxed text-destructive-ink">
+            <AlertTriangle aria-hidden className="mt-0.5 size-4 shrink-0" />
+            <span>{t(installErrorKey(error))}</span>
+          </div>
+        )}
+        {(installing || failed) && <InstallSteps steps={steps} current={current} failed={failed} />}
+        <div className="flex flex-wrap items-center gap-3">
+          <Button variant="brand" className="min-h-11" disabled={installing} onClick={() => { void start(); }}>
+            {installing ? <Loader2 aria-hidden className="animate-spin" /> : failed ? <RefreshCw aria-hidden /> : <Download aria-hidden />}
+            {t(installing ? 'settings.experimental.voicebox.install.installing'
+              : failed ? 'settings.experimental.voicebox.install.retry' : 'settings.experimental.voicebox.install.action')}
+          </Button>
+        </div>
+        <p className="text-[11px] leading-relaxed text-muted">
+          {shipped
+            ? t('settings.experimental.voicebox.install.whereShipped', { host: status.host_name })
+            : t('settings.experimental.voicebox.install.whereDownload', {
+              host: status.host_name,
+              size: Math.max(1, Math.round((status.plugin.download_size ?? 0) / (1024 * 1024))),
+            })}
+        </p>
+      </div>
+    </SettingsPanel>
+  );
+}
+
+function SwitchPanel({ busy, run }: { busy: boolean; run: (action: () => Promise<VoiceboxStatus>) => Promise<boolean> }) {
   const { t } = useTranslation();
   return (
     <SettingsPanel
       variant="preference"
-      title={t(reason === 'outdated' ? 'settings.experimental.voicebox.install.outdatedTitle' : 'settings.experimental.voicebox.install.title')}
-      description={t(reason === 'outdated' ? 'settings.experimental.voicebox.install.outdatedDescription' : 'settings.experimental.voicebox.install.description')}
+      title={t('settings.experimental.voicebox.switch.title')}
+      description={t('settings.experimental.voicebox.switch.description')}
+      actions={(
+        <ToggleSwitch
+          enabled={false}
+          disabled={busy}
+          onClick={() => { void run(() => voiceboxApi.setEnabled(true)).catch(() => undefined); }}
+          label={t('settings.experimental.voicebox.switch.label')}
+        />
+      )}
+    />
+  );
+}
+
+function UnsupportedPanel() {
+  const { t } = useTranslation();
+  return (
+    <SettingsPanel
+      variant="preference"
+      title={t('settings.experimental.voicebox.unsupported.title')}
+      description={t('settings.experimental.voicebox.unsupported.description')}
     >
-      <div className="flex flex-col items-start gap-4">
-        <Button asChild variant="brand" className="min-h-11">
-          <a href={GUIDE} target="_blank" rel="noreferrer" aria-label={t('settings.experimental.voicebox.install.guideAria')}>
-            <BookOpen aria-hidden />
-            {t('settings.experimental.voicebox.install.guide')}
-          </a>
-        </Button>
-        <Button variant="secondary" className="min-h-11" disabled={busy} onClick={onCheck}>
-          {t('settings.experimental.voicebox.install.checkAgain')}
-        </Button>
-        <p className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-[11px] leading-relaxed text-muted">
-          {t('settings.experimental.voicebox.install.diagnostic')}
-          <code className="rounded-sm bg-field px-1.5 py-0.5 font-mono text-[11px] text-foreground">{t('settings.experimental.voicebox.install.diagnosticCommand')}</code>
-        </p>
+      <div className="flex items-center gap-2.5 rounded-lg border border-edge bg-field px-3.5 py-3 text-[12px] text-muted">
+        <MonitorX aria-hidden className="size-4 shrink-0" />
+        {t('settings.experimental.voicebox.unsupported.hint')}
       </div>
     </SettingsPanel>
+  );
+}
+
+/** "Hardware model": an ordinary dropdown, even with one model; the page below follows it. */
+function ModelPicker({ status, busy, onChange }: { status: VoiceboxStatus; busy: boolean; onChange: (model: string) => void }) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+      <label htmlFor="voice-hardware-model" className="text-[13px] font-medium text-foreground">
+        {t('settings.experimental.voicebox.model.label')}
+      </label>
+      <CompactSelect
+        id="voice-hardware-model"
+        className="w-full sm:w-64"
+        value={status.model}
+        disabled={busy}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        {status.models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+      </CompactSelect>
+    </div>
   );
 }
 
@@ -393,7 +598,7 @@ function ResetPanel({ status, busy, run }: {
     >
       <div className="flex flex-wrap items-center gap-3 px-5 py-4">
         {status.running && (
-          <Button variant="secondary" className="min-h-11" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('stop')).catch(() => undefined); }}>
+          <Button variant="secondary" className="min-h-11" disabled={busy} onClick={() => { void run(() => voiceboxApi.setListener('stop', status.model)).catch(() => undefined); }}>
             {t('settings.experimental.voicebox.pair.turnOff')}
           </Button>
         )}
@@ -411,7 +616,7 @@ function ResetPanel({ status, busy, run }: {
         destructive
         onConfirm={async () => {
           setConfirming(false);
-          await run(() => voiceboxApi.reset()).catch(() => undefined);
+          await run(() => voiceboxApi.reset(status.model)).catch(() => undefined);
         }}
       />
     </SettingsPanel>
@@ -440,10 +645,11 @@ const VoiceboxOwnerPage: React.FC = () => {
     () => { if (live.current) setLoadFailed(true); },
   ).finally(() => { if (live.current) setBusy(false); }), []);
 
-  const load = useCallback(() => {
+  const model = status?.model;
+  const load = useCallback((next?: string) => {
     setBusy(true);
-    return apply(voiceboxApi.get());
-  }, [apply]);
+    return apply(voiceboxApi.get(next ?? model));
+  }, [apply, model]);
 
   useEffect(() => {
     live.current = true;
@@ -486,7 +692,17 @@ const VoiceboxOwnerPage: React.FC = () => {
         subtitle={t('settings.experimental.voicebox.subtitle')}
       >
         {loadFailed && !status && <p role="alert" className="text-[12px] text-destructive">{t('settings.experimental.voicebox.errors.loadFailed')}</p>}
-        {status && !status.installed && <InstallPanel reason={status.reason} busy={busy} onCheck={() => { void load(); }} />}
+        {status && status.models.length > 0 && (
+          <ModelPicker status={status} busy={busy} onChange={(next) => { void load(next); }} />
+        )}
+        {status && !status.enabled && <SwitchPanel busy={busy} run={run} />}
+        {status?.enabled && status.plugin.state === 'unsupported' && <UnsupportedPanel />}
+        {status?.enabled && !status.installed && status.plugin.state === 'missing' && (
+          <InstallPanel key={status.model} status={status} onInstalled={() => { void load(); }} />
+        )}
+        {status?.enabled && !status.installed && status.plugin.state === 'installed' && (
+          <p role="alert" className="text-[12px] text-destructive">{t('settings.experimental.voicebox.errors.pluginUnsupported')}</p>
+        )}
         {status?.installed && status.state_unavailable && <ResetPanel status={status} busy={busy} run={run} />}
         {status?.installed && !status.state_unavailable && !status.binding && <PairPanel status={status} busy={busy} run={run} />}
         {status?.installed && !status.state_unavailable && status.binding && (
