@@ -919,16 +919,31 @@ def _bot_session_repairs(
 ) -> dict[str, Any]:
     """The in-place rewrites a Bot's existing Session row needs, or ``MainSessionInvariantError``.
 
-    Two rewrites keep data where it is: the released ``ses_main`` shape (the built-in Vibey Agent in the old
-    ``~/.avibe/main/owner`` workdir) moves to the main Bot's Agent and directory, and a Bot set again after its Agent
-    was renamed follows the Agent's current name. Any other difference is corruption, refused as before.
+    A released main Session follows its dedicated Bot Agent, a renamed Agent keeps its Session, and a Bot's own
+    directory follows a relocated home. The other identity and placement checks must still all pass before a write.
     """
     if row.get("status") == "archived":
         raise MainSessionArchivedError()
     repairs: dict[str, Any] = {}
     agent_id, agent_name = row.get("agent_id"), row.get("agent_name")
     row_workdir = row.get("workdir")
-    if session_id == MAIN_SESSION_ID and agent_id != agent["id"] and row_workdir == _legacy_main_session_workdir():
+    legacy_agent_id = session_id == MAIN_SESSION_ID and agent_id != agent["id"]
+    old_layout = legacy_agent_id and row_workdir == _legacy_main_session_workdir()
+    if row_workdir != workdir and isinstance(row_workdir, str):
+        from core.bots import bot_handle_for_session_id, is_valid_handle
+        from storage.bot_session_paths import current_home_spellings, is_redirected, under_former_home
+
+        handle = bot_handle_for_session_id(session_id)
+        home = paths.get_vibe_remote_dir()
+        directory = home / "bots" / handle if is_valid_handle(handle) else None
+        if (directory is not None and str(directory) == workdir and not is_redirected(directory.parent)
+                and not is_redirected(directory)):
+            homes = current_home_spellings(home)
+            if agent_id == agent["id"] and under_former_home(row_workdir, ("bots", handle), homes):
+                repairs["workdir"] = row_workdir = workdir
+            elif legacy_agent_id:
+                old_layout = old_layout or under_former_home(row_workdir, LEGACY_MAIN_SESSION_WORKDIR_PARTS, homes)
+    if old_layout:
         legacy_agent = conn.execute(select(agents).where(agents.c.id == agent_id).limit(1)).mappings().first()
         from core.vibe_agents import VibeAgentStore, is_builtin_default_agent
 
@@ -962,6 +977,11 @@ def _bot_session_repairs(
     return repairs
 
 
+def _apply_bot_session_repairs(conn: Connection, session_id: str, repairs: dict[str, Any]) -> None:
+    """Apply validated changes while the calling transaction still holds its writer reservation."""
+    conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(**repairs, updated_at=_utc_now_iso()))
+
+
 def ensure_bot_session(
     conn: Connection,
     *,
@@ -985,18 +1005,11 @@ def ensure_bot_session(
         if row is not None:
             repairs = _bot_session_repairs(conn, row, session_id=session_id, agent=agent, workdir=workdir)
             if repairs:
-                # Identity and placement only: the Session keeps its model, effort, and route settings.
-                reserve_write_lock(conn)
-                conn.execute(
-                    update(agent_sessions)
-                    .where(agent_sessions.c.id == session_id)
-                    .values(
-                        agent_id=agent["id"],
-                        agent_name=agent["name"],
-                        workdir=workdir,
-                        updated_at=_utc_now_iso(),
-                    )
-                )
+                if not attempt:
+                    # Re-read and validate under the lock; never repair a newer identity from a stale snapshot.
+                    reserve_write_lock(conn)
+                    continue
+                _apply_bot_session_repairs(conn, session_id, repairs)
             return get_session(conn, session_id, authorization_context=context)
         if attempt:
             break

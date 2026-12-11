@@ -1240,6 +1240,29 @@ class Controller:
     def is_im_transport_ready(self, platform: str) -> bool:
         return self.im_client.is_transport_ready(platform)
 
+    @staticmethod
+    def _repair_existing_bot_sessions() -> None:
+        # Import and run off-loop: an optional storage pass is never a readiness dependency.
+        try:
+            if not current_process_owns_service_instance():
+                return
+            from storage.bot_session_maintenance import repair_existing_bot_sessions
+
+            repair_existing_bot_sessions()
+        except Exception as exc:
+            logger.warning("Bot Session maintenance unavailable (%s)", type(exc).__name__)
+
+    def _schedule_bot_session_maintenance(self) -> None:
+        try:
+            from vibe.runtime import service_instance_lock_attached_to_process
+
+            if service_instance_lock_attached_to_process() and getattr(self, "_bot_session_maintenance", None) is None:
+                self._bot_session_maintenance = asyncio.get_running_loop().run_in_executor(
+                    None, self._repair_existing_bot_sessions
+                )
+        except Exception as exc:
+            logger.warning("Bot Session maintenance not scheduled (%s)", type(exc).__name__)
+
     async def _on_runtime_ready(self) -> None:
         """Start aggregate services, and announce readiness once they are started.
 
@@ -1288,6 +1311,7 @@ class Controller:
         # embedded and test paths that run a controller are unaffected.
         readiness_started_at = time.monotonic()
         self._publish_readiness_unless_im_runtime_failed()
+        self._schedule_bot_session_maintenance()
         try:
             self._log_startup_phase("ready", readiness_started_at)
         except Exception:
