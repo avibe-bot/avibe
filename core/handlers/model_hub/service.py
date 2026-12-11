@@ -9805,12 +9805,14 @@ class ModelHubService:
         if backend not in MODEL_HUB_BACKENDS or not model_id:
             return False
         config = await asyncio.to_thread(self.store.load)
-        if self._agent(config, backend).mode == "direct":
+        agent = self._agent(config, backend)
+        if agent.mode == "direct":
             return False
+        requested_model = self._menu_model_for_selection(agent, model_id.strip())
         resolved_backend = cast(BackendName, backend)
         unavailable_source_ids = await asyncio.to_thread(self._unavailable_native_sources, config, resolved_backend)
         route = resolve_model_hub_turn(
-            config, resolved_backend, model_id, now=self.now(), unavailable_source_ids=unavailable_source_ids,
+            config, resolved_backend, requested_model, now=self.now(), unavailable_source_ids=unavailable_source_ids,
             live_recovery=self.recovery_annotations(config),
         )
         return (

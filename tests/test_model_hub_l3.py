@@ -9783,6 +9783,20 @@ def test_failure_notice_route_check_does_not_halt_unaffected_routes(tmp_path: Pa
     assert not service.adapter.invocations
 
 
+@pytest.mark.parametrize("selection, waits", [
+    ("shared-model", True),
+    ("openai/shared-model", True),
+    (" openai/shared-model ", True),
+    ("openai/missing-model", False),
+])
+def test_failure_notice_route_check_matches_opencode_launch_selection(tmp_path: Path, selection: str, waits: bool) -> None:
+    cooling = _source("src_primary01", "Primary", status="cooldown", retry_at=(NOW + timedelta(minutes=5)).isoformat())
+    service = _service(tmp_path, sources=[cooling])
+
+    assert asyncio.run(service.route_waits_for_recovery("opencode", selection)) is waits
+    assert not service.adapter.invocations
+
+
 def test_failure_notice_route_check_reads_native_readiness_off_loop(tmp_path: Path) -> None:
     """A waiting route check must not parse native config on the controller loop."""
     native = _source("src_nativecli1", "Native CLI", channel="native_cli")
