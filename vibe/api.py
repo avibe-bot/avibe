@@ -10948,10 +10948,12 @@ def _get_or_publish_avault_agent_lock_manager(
 
 
 def _reset_avault_agent_after_binary_change(*, reason: str, lock_manager: Any | None = None) -> int:
-    from vibe.avault_agent import _socket_is_connectable
+    from vibe.avault_agent import RESET_DEFERRED, _socket_is_connectable, _socket_path_has_untrusted_symlink
 
     owner_manager, test_double_manager = _get_or_publish_avault_agent_lock_manager(lock_manager=lock_manager)
     socket_path = owner_manager.socket_path
+    if _socket_path_has_untrusted_symlink(socket_path):
+        return 0
     reaped = 0
     try:
         with owner_manager.lifecycle_lock(create_parent=False):
@@ -10974,17 +10976,21 @@ def _reset_avault_agent_after_binary_change(*, reason: str, lock_manager: Any | 
                     had_agent = True
                 except FileNotFoundError:
                     continue
+            try:
+                reset_reaped = owner_manager.reset()
+                if reset_reaped is RESET_DEFERRED:
+                    # Inconclusive owner probe or untrusted symlink: abort before removing
+                    # the socket or expiring resident grants.
+                    return 0
+                if isinstance(reset_reaped, int):
+                    reaped += reset_reaped
+            except Exception:  # noqa: BLE001
+                logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
             if test_double_manager is not None:
                 try:
                     test_double_manager.reset()
                 except Exception:  # noqa: BLE001
                     logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
-            try:
-                reset_reaped = owner_manager.reset()
-                if isinstance(reset_reaped, int):
-                    reaped += reset_reaped
-            except Exception:  # noqa: BLE001
-                logger.warning("%s: failed to reset resident avault agent after binary change", reason, exc_info=True)
             try:
                 _quarantine_resident_agent_socket(socket_path)
             except Exception:  # noqa: BLE001
@@ -11019,13 +11025,13 @@ def reap_superseded_avault_agents(*, reason: str = "service_startup") -> int:
     """
     if os.name == "nt":
         return 0
-    from vibe.avault_agent import _probe_socket_owner_pid
+    from vibe.avault_agent import _probe_socket_owner_pid, _socket_path_has_untrusted_symlink
 
     owner_manager, _ = _get_or_publish_avault_agent_lock_manager()
     socket_path = owner_manager.socket_path
-    # Without an existing run directory, lifecycle_lock(create_parent=False) acquires no
-    # cross-process flock; skip the startup sweep rather than racing a first-time spawn.
-    if not socket_path.parent.is_dir() or socket_path.is_symlink():
+    # Without an existing, non-symlink run directory, lifecycle_lock(create_parent=False)
+    # cannot hold a trusted cross-process flock; skip the startup sweep cleanly.
+    if _socket_path_has_untrusted_symlink(socket_path) or not socket_path.parent.is_dir():
         return 0
     try:
         with owner_manager.lifecycle_lock(create_parent=False):
@@ -12471,13 +12477,17 @@ _UNCONDITIONAL_RESET = object()
 
 def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any = _UNCONDITIONAL_RESET) -> None:
     from storage import vault_service
+    from vibe.avault_agent import RESET_DEFERRED, AvaultAgentError
 
     manager = _avault_agent_manager()
     with _avault_agent_lock(manager, create_parent=False):
         if expected_identity is not _UNCONDITIONAL_RESET and hasattr(manager, "recorded_identity"):
             if manager.recorded_identity() != expected_identity:
                 return
-        manager.reset()
+        if manager.reset() is RESET_DEFERRED:
+            raise AvaultAgentError(
+                "resident avault agent owner could not be attested; refusing destructive reset"
+            )
         _quarantine_resident_agent_socket(manager.socket_path)
         engine = _vault_engine()
         with engine.begin() as conn:

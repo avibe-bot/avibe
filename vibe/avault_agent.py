@@ -39,6 +39,7 @@ MAX_AGENT_FRAME_BYTES = 1024 * 1024
 DEFAULT_AGENT_SOCKET_TIMEOUT = 20.0
 DEFAULT_AGENT_START_TIMEOUT = 5.0
 DEFAULT_AGENT_IDLE_TIMEOUT_SECS = 3600
+RESET_DEFERRED = object()
 
 
 # Error-frame ``code`` avault 0.1.8+ sets when macOS Keychain has not yet
@@ -307,6 +308,9 @@ class AvaultAgentManager:
                     self._file_lock_depth -= 1
                 return
             parent = self.socket_path.parent
+            if _socket_path_has_untrusted_symlink(self.socket_path):
+                yield
+                return
             if create_parent:
                 parent.mkdir(parents=True, exist_ok=True)
             elif not parent.is_dir():
@@ -359,10 +363,12 @@ class AvaultAgentManager:
             self._wait_for_socket_locked()
             self._record_binary_identity_locked()
 
-    def reset(self) -> int:
+    def reset(self) -> Any:
         with self.lifecycle_lock(create_parent=False):
             self._terminate_process_locked()
             reaped = self._reap_superseded_agents_locked(keep_live_owner=False)
+            if reaped is RESET_DEFERRED:
+                return RESET_DEFERRED
             self._spawned_binary = None
             self._spawned_store_args = None
             self._spawned_identity = None
@@ -379,17 +385,19 @@ class AvaultAgentManager:
         ``--socket`` path matches ``self.socket_path`` are ever targeted.
         """
         with self.lifecycle_lock(create_parent=False):
-            return self._reap_superseded_agents_locked(keep_live_owner=keep_live_owner)
+            reaped = self._reap_superseded_agents_locked(keep_live_owner=keep_live_owner)
+            return reaped if isinstance(reaped, int) else 0
 
-    def _reap_superseded_agents_locked(self, *, keep_live_owner: bool) -> int:
+    def _reap_superseded_agents_locked(self, *, keep_live_owner: bool) -> Any:
         if os.name == "nt":
             return 0
-        # If the socket parent directory does not exist yet, lifecycle_lock(create_parent=False)
-        # holds no cross-process flock; skip scanning so we can never race a first-time spawn.
-        if not self.socket_path.parent.is_dir():
-            return 0
-        # Never follow or reap through a symlinked socket entry (could alias another home).
-        if self.socket_path.is_symlink():
+        # Never follow or reap through an untrusted symlink in Avibe-owned path components
+        # (such as `.avibe`, `.avibe/run`, or `avault.sock` aliasing another home).
+        if _socket_path_has_untrusted_symlink(self.socket_path):
+            return RESET_DEFERRED
+        # Require an actually held interprocess flock before scanning or signaling processes
+        # so an initially absent run/ directory cannot race with a concurrent first spawn.
+        if fcntl is not None and self._file_lock_fd is None:
             return 0
         keep_pids: set[int] = set()
         reaped = 0
@@ -399,7 +407,7 @@ class AvaultAgentManager:
         except FileNotFoundError:
             socket_exists = False
         except OSError:
-            return 0
+            return RESET_DEFERRED
         if keep_live_owner:
             if self._process is not None and self._process.poll() is None:
                 if type(self._process.pid) is int and self._process.pid > 1:
@@ -411,13 +419,14 @@ class AvaultAgentManager:
                 elif connected_or_ambiguous:
                     # Socket appears live or ambiguous but peer PID could not be attested;
                     # fail closed so we never kill an active agent we could not identify.
-                    return 0
+                    return RESET_DEFERRED
         else:
             if socket_exists:
                 live_pid, connected_or_ambiguous = _probe_socket_owner_pid(self.socket_path)
                 if connected_or_ambiguous and live_pid is None:
-                    # Do not turn an inconclusive owner probe into an unrestricted sweep.
-                    return 0
+                    # Do not turn an inconclusive owner probe into an unrestricted sweep or
+                    # destructive cleanup; propagate deferred status to callers.
+                    return RESET_DEFERRED
                 if live_pid is not None:
                     if _terminate_verified_agent_pid(live_pid, socket_path=self.socket_path):
                         reaped += 1
@@ -718,7 +727,7 @@ def _probe_socket_owner_pid(path: Path) -> tuple[int | None, bool]:
             sock.settimeout(0.2)
             sock.connect(str(path))
             pid = _socket_peer_pid(sock)
-            if type(pid) is int and pid > 1 and pid != os.getpid():
+            if type(pid) is int and pid > 1:
                 return pid, True
             return None, True
     except (FileNotFoundError, ConnectionRefusedError):
@@ -727,19 +736,59 @@ def _probe_socket_owner_pid(path: Path) -> tuple[int | None, bool]:
         return None, True
 
 
+def _socket_path_has_untrusted_symlink(socket_path: Path) -> bool:
+    """Return True if the socket entry or Avibe-owned directories below home are symlinks.
+
+    Always rejects symlinks on ``socket_path`` itself and its immediate parent directory
+    (typically ``run/``), plus every Avibe-owned component below ``paths.get_vibe_remote_dir()``
+    (or ``socket_path.parent.parent`` when parent is ``run``) so an alias like ``homeA/run ->
+    homeB/run`` can never redirect locking, cleanup, or reaping into another home.
+    """
+    candidates: list[Path] = [socket_path, socket_path.parent]
+    if socket_path.parent.name == "run":
+        candidates.append(socket_path.parent.parent)
+    try:
+        vibe_home = paths.get_vibe_remote_dir()
+        rel = socket_path.relative_to(vibe_home)
+        cur = vibe_home
+        candidates.append(cur)
+        for part in rel.parts:
+            cur = cur / part
+            candidates.append(cur)
+    except ValueError:
+        pass
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            if candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _canonical_socket_entry(path_str: str) -> tuple[str, str] | None:
     """Return ``(canonical_parent, basename)`` for an absolute socket path without following
-    a symlink on the final socket entry itself.
+    a symlink on the final socket entry or accepting parent-traversal (``..``) components.
 
-    Relative paths are rejected because their resolution depends on the candidate process's cwd.
+    Relative paths and ``..`` segments are rejected so lexical collapsing can never alias a
+    symlinked parent component onto this home's socket path.
     """
     if not path_str or not os.path.isabs(path_str):
+        return None
+    parts = Path(path_str).parts
+    if ".." in parts:
         return None
     normalized = os.path.normpath(path_str)
     parent, name = os.path.split(normalized)
     if not parent or not name or name in {".", ".."}:
         return None
     try:
+        if Path(parent).is_symlink():
+            return None
         real_parent = os.path.realpath(parent)
     except OSError:
         return None
@@ -764,7 +813,7 @@ def _cmdline_matches_avault_agent_socket(cmdline: list[str] | tuple[str, ...] | 
     """Return True only for an ``avault`` binary invoked as ``agent`` on absolute ``socket_path``."""
     if not cmdline or not isinstance(cmdline[0], str):
         return False
-    if socket_path.is_symlink():
+    if _socket_path_has_untrusted_symlink(socket_path):
         return False
     exe_name = Path(cmdline[0]).name.lower()
     if exe_name not in {"avault", "avault.exe"}:
@@ -856,7 +905,7 @@ def _terminate_verified_agent_pid(
 def _reap_matching_agent_processes(socket_path: Path, *, keep_pids: set[int]) -> int:
     if os.name == "nt":
         return 0
-    if socket_path.is_symlink():
+    if _socket_path_has_untrusted_symlink(socket_path):
         return 0
     try:
         import psutil

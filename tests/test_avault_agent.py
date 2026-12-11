@@ -771,6 +771,22 @@ def test_cmdline_matches_avault_agent_socket_enforces_binary_and_exact_socket(tm
         alias,
     )
 
+    # Symlink at run/ directory aliasing another home's run/ must also never match.
+    alias_run_dir = tmp_path / "home_a" / "run"
+    alias_run_dir.parent.mkdir(parents=True, exist_ok=True)
+    alias_run_dir.symlink_to(other.parent)
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", str(other)],
+        alias_run_dir / "avault.sock",
+    )
+
+    # Parent traversal (`..`) in candidate `--socket` must be rejected before normalization.
+    traversal_arg = str(tmp_path / "other" / ".." / "run" / "avault.sock")
+    assert not _cmdline_matches_avault_agent_socket(
+        ["/Users/x/.local/bin/avault", "agent", "--socket", traversal_arg],
+        target,
+    )
+
     # Kernel-reported executable image checks (including upgraded/deleted Linux binaries).
     assert _exe_matches_avault("/Users/x/.local/bin/avault")
     assert _exe_matches_avault("/home/u/.local/bin/avault (deleted)")
@@ -854,8 +870,11 @@ def test_reap_superseded_agents_preserves_attested_live_owner_and_reaps_orphans(
         monkeypatch.setattr(avault_agent_mod, "_socket_peer_pid", lambda _sock: None)
         assert manager.reap_superseded_agents(keep_live_owner=True) == 0
         assert terminated == []
-        assert manager.reset() == 0
+        sidecar = socket_path.with_name(f"{socket_path.name}.binary.json")
+        sidecar.write_text('{"binary":"/old/avault"}', encoding="utf-8")
+        assert manager.reset() is avault_agent_mod.RESET_DEFERRED
         assert terminated == []
+        assert sidecar.exists(), "deferred reset must not unlink binary identity sidecar"
 
         # On explicit reset() with attested peer PID 2001, terminate 2001 + verified orphans 1001 & 1002 only.
         terminated.clear()
