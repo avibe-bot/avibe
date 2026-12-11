@@ -18,15 +18,15 @@ on:
         type: string
         default: ""
       model:
-        description: "OpenAI model (default: gpt-5.6-sol)"
+        description: "Release notes model override (otherwise the repository setting applies)"
         required: false
         type: string
-        default: "gpt-5.6-sol"
+        default: ""
       max_commits:
-        description: "Max commits to summarize"
+        description: "Optional commit cap (only gh-v notes may be partial)"
         required: false
         type: string
-        default: "200"
+        default: ""
       unverified_job:
         description: "RC only: the one full-backstop job that never got a runner (exact job name)"
         required: false
@@ -75,8 +75,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN_SHA: ${{ inputs.dry_run_sha }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
-          OPENAI_MODEL: ${{ github.event.inputs.model }}
-          MAX_COMMITS: ${{ github.event.inputs.max_commits }}
         shell: bash
         run: |
           set -euo pipefail
@@ -107,14 +105,6 @@ jobs:
             fi
             printf 'DRY RUN for %s at %s: nothing was tagged, uploaded or released.\n' "$TAG" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ -n "$OPENAI_MODEL" ] && [[ ! "$OPENAI_MODEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::Refusing invalid OpenAI model input: must match ^[A-Za-z0-9._-]+$" >&2
-            exit 1
-          fi
-          if [ -n "$MAX_COMMITS" ] && [[ ! "$MAX_COMMITS" =~ ^[0-9]+$ ]]; then
-            echo "::error::Refusing invalid max_commits input: must be digits only" >&2
-            exit 1
-          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: Checkout release gate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -136,6 +126,15 @@ jobs:
           else
             python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
           fi
+      - name: Probe release notes provider (no publish)
+        if: inputs.dry_run_sha != ''
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          # Actions may display env values before the script runs; never pass userinfo to that log.
+          RELEASE_NOTES_API_BASE_URL: ${{ contains(vars.RELEASE_NOTES_API_BASE_URL, '@') && 'invalid-api-base' || vars.RELEASE_NOTES_API_BASE_URL }}
+          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL }}
+          RELEASE_NOTES_MANUAL_MODEL: ${{ inputs.model }}
+        run: python3 -I scripts/release_notes.py probe
 
   resolve-show-runtime-ref:
     needs: release-backstop
@@ -699,254 +698,51 @@ jobs:
           echo "prev=$PREV" >> "$GITHUB_OUTPUT"
 
       - name: Collect commits
-        id: commits
         env:
           TAG: ${{ steps.tag.outputs.tag }}
           PREV: ${{ steps.prev.outputs.prev }}
-          MAX_COMMITS: ${{ github.event.inputs.max_commits }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          # workflow_dispatch input is string, keep it robust.
-          if [ -z "$MAX_COMMITS" ]; then
-            MAX_COMMITS="200"
-          elif [[ ! "$MAX_COMMITS" =~ ^[0-9]+$ ]]; then
-            echo "::error::Refusing invalid max_commits input: must be digits only" >&2
-            exit 1
-          fi
+          RANGE="${PREV:+$PREV..}$TAG"
+          git log --encoding=UTF-8 --format='%H%x00%s' -z "$RANGE" -- > commits.txt
 
-          if [ -z "$PREV" ]; then
-            RANGE="$TAG"
-            echo "No previous tag found. Summarizing commits reachable by $TAG (limited)."
-            git log --no-merges --pretty=format:'- %h %s' "$TAG" -n "$MAX_COMMITS" > commits.txt
-          else
-            RANGE="$PREV..$TAG"
-            git log --no-merges --pretty=format:'- %h %s' "$RANGE" -n "$MAX_COMMITS" > commits.txt
-          fi
+          # PR context is optional and bounded; every commit is still sent.
+          tr '\0' '\n' < commits.txt \
+            | perl -ne 'while (/\(#(\d+)\)|^Merge pull request #(\d+)/g) { print (($1 // $2) . "\n") }' \
+            | sort -u > prs.txt
+          : > prs_summary.txt
+          head -n 80 prs.txt | while read -r pr; do
+            gh api -H "Accept: application/vnd.github+json" "repos/${REPO}/pulls/${pr}" \
+              --jq '"#\(.number) " + (.title + " [" + ([.labels[].name] | join(", ")) + "] intent: " + (.body // "")[0:600] | gsub("[\r\n]"; " ") | .[0:1000])' \
+              >> prs_summary.txt || true
+          done
 
-          echo "range=$RANGE" >> "$GITHUB_OUTPUT"
-
-          COUNT=$(wc -l < commits.txt | tr -d ' ')
-          echo "commit_count=$COUNT" >> "$GITHUB_OUTPUT"
-
-          # Best-effort: extract PR numbers.
-          # - Squash merge style: "... (#123)"
-          # - Merge commit style: "Merge pull request #123 from ..."
-          : > prs.txt
-          perl -ne 'while (/\(#(\d+)\)/g) { print "$1\n" }' commits.txt >> prs.txt || true
-
-          if [ -n "$RANGE" ]; then
-            git log --first-parent --merges --pretty=format:'%s' "$RANGE" \
-              | perl -ne 'while (/Merge pull request #(\d+)/g) { print "$1\n" }' \
-              >> prs.txt || true
-          fi
-
-          sort -u prs.txt -o prs.txt || true
-
-          PR_COUNT=$(wc -l < prs.txt | tr -d ' ')
-          echo "pr_count=$PR_COUNT" >> "$GITHUB_OUTPUT"
-
-          echo "Commit count: $COUNT"
-          echo "PR references found: $PR_COUNT"
-          if [ "$COUNT" = "0" ]; then
-            echo "No commits found in range $RANGE" >&2
-          fi
+      - name: Checkout release notes tooling for older tags
+        if: needs.release-backstop.outputs.source_sha != github.sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: release-notes-tooling
+          sparse-checkout: scripts/release_notes.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Generate release notes (OpenAI)
         id: notes
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENAI_MODEL: ${{ github.event.inputs.model || 'gpt-5.6-sol' }}
+          # Actions may display env values before the script runs; never pass userinfo to that log.
+          RELEASE_NOTES_API_BASE_URL: ${{ contains(vars.RELEASE_NOTES_API_BASE_URL, '@') && 'invalid-api-base' || vars.RELEASE_NOTES_API_BASE_URL }}
+          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL }}
+          RELEASE_NOTES_MANUAL_MODEL: ${{ inputs.model }}
+          MAX_COMMITS: ${{ inputs.max_commits }}
           TAG: ${{ steps.tag.outputs.tag }}
-          RANGE: ${{ steps.commits.outputs.range }}
-          COMMIT_COUNT: ${{ steps.commits.outputs.commit_count }}
-          PR_COUNT: ${{ steps.commits.outputs.pr_count }}
+          PREV: ${{ steps.prev.outputs.prev }}
           REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          if [[ ! "$TAG" =~ ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$ ]]; then
-            echo "::error::Refusing invalid release tag: must match ^(gh-)?v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$" >&2
-            exit 1
-          fi
-          if [[ ! "$OPENAI_MODEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::Refusing invalid OpenAI model input: must match ^[A-Za-z0-9._-]+$" >&2
-            exit 1
-          fi
-
-          if [[ "$RANGE" == *".."* ]]; then
-            COMPARE_PATH="${RANGE/../...}"
-            COMPARE_URL="https://github.com/${REPO}/compare/${COMPARE_PATH}"
-          else
-            COMPARE_URL="https://github.com/${REPO}/commits/${TAG}"
-          fi
-
-          # Always pass full commits as primary source; PRs supplement context.
-          COMMITS=$(cat commits.txt 2>/dev/null || true)
-
-          fallback_or_fail() {
-            local reason="$1"
-            if [[ "$TAG" != gh-v* ]]; then
-              rm -f release.md
-              echo "::error::${reason}; refusing to publish fallback notes for non-RC tag ${TAG}." >&2
-              exit 1
-            fi
-            echo "::warning::${reason}; writing fallback release notes from commit subjects."
-            {
-              printf 'Fallback release notes: automated release notes could not be generated this time; changes included in this release are listed below.\n'
-              if [ -n "$COMMITS" ]; then
-                printf '\n%s\n' "$(LC_ALL=C sed 's/<!--/\&lt;!--/g' <<<"$COMMITS")"
-              else
-                printf '\nNo commits found in %s.\n' "$RANGE"
-              fi
-              printf '\nFull Changelog: %s\n' "$COMPARE_URL"
-            } > release.md
-            exit 0
-          }
-
-          if [ -z "${OPENAI_API_KEY:-}" ]; then
-            fallback_or_fail "Missing OPENAI_API_KEY secret"
-          fi
-
-          if ! command -v jq >/dev/null 2>&1; then
-            fallback_or_fail "jq is required for OpenAI release notes but not installed on runner"
-          fi
-
-          # Best-effort PR enrichment: fetch PR title + labels + a short body
-          # excerpt ("intent") so the model understands WHY each change shipped,
-          # not just the one-line title. The excerpt is newline-flattened and
-          # length-capped to keep the prompt bounded.
-          PRS_SUMMARY=""
-          if [ -s prs.txt ] && command -v gh >/dev/null 2>&1; then
-            : > prs_summary.txt
-            # Hard limit to avoid rate/time blowups
-            head -n 80 prs.txt | while read -r pr; do
-              [ -z "$pr" ] && continue
-              gh api -H "Accept: application/vnd.github+json" "repos/${REPO}/pulls/${pr}" \
-                --jq '"- #\(.number) \(.title) (@\(.user.login))"
-                  + (if (.labels|length) > 0 then " [" + ([.labels[].name]|join(", ")) + "]" else "" end)
-                  + ((.body // "") | gsub("\r";"") | gsub("\n";" ") | gsub("  +";" ") | .[0:600] | if . == "" then "" else "\n  intent: " + . end)' \
-                >> prs_summary.txt || true
-            done
-            if [ -s prs_summary.txt ]; then
-              PRS_SUMMARY=$(cat prs_summary.txt)
-            fi
-          fi
-
-          cat > prompt.txt <<PROMPT
-          You are writing the GitHub Release Notes (Markdown) for ${REPO} ${TAG}.
-
-          ## What this product is (frame the highlights in these terms)
-          Avibe is a local-first "Agent OS": one install turns a machine into the runtime an AI agent lives in, operated through a Web workbench and IM surfaces (Slack, Discord, Telegram, Feishu/Lark, WeChat), routing across multiple agent backends (Claude Code, Codex, OpenCode). The readers are developers and power users running their own Avibe — write for someone deciding whether this upgrade is worth installing.
-
-          ## How to read the input
-          - Commits are the PRIMARY source of truth for WHAT shipped. PR titles, labels, and the "intent:" excerpts explain WHY — use them to understand and group, never to invent.
-          - SYNTHESIZE THEMES, do not transcribe. Many commits usually serve one user-facing change (e.g. a dozen "fix(im): ..." commits hardening one capability = ONE highlight about that capability, not a dozen bullets). Find the few themes that actually matter to a user and lead with the biggest.
-          - Do NOT hallucinate. Use only the provided data. When unsure whether something is user-facing, put it in Changes, not Highlights.
-
-          ## Highlights (the part people actually read)
-          Write a ## Highlights section (2-4 bullets) that answers "why should I upgrade?":
-          - Lead with the single most impactful change.
-          - Each bullet states the concrete, user-visible behavior AND why it matters. Action-oriented: "You can now ...", "X now works without ...", "Fixed a case where ...".
-          - Translate significant-but-technical work into the user benefit (what they can now do, or what no longer breaks).
-          - Keep internal refactors, CI, and dependency bumps OUT of Highlights.
-          - Omit Highlights entirely only if the release is purely internal housekeeping.
-
-          ## Changes
-          Group the remaining items under ### Added / ### Changed / ### Fixed / ### Security / ### Breaking (omit empty groups).
-          - One line per bullet, start with a verb, reference the PR number when available.
-          - Collapse minor/internal items (deps, CI, refactor) into a single "Internal" bullet, or omit them.
-
-          ## Format
-          - Output MUST be bilingual, in EXACTLY this order:
-            1) English release notes
-            2) a single Markdown horizontal rule: ---
-            3) Chinese release notes
-          - The Chinese version must read like a human engineer wrote it, NOT a machine translation: natural and concise, no translationese, no filler buzzwords, at most one em-dash per section. Convey the same meaning rather than mirroring the English word for word.
-          - End each language section with a final line: **Full Changelog**: ${COMPARE_URL}
-
-          Context: ${REPO} ${RANGE}
-          PROMPT
-
-          if [ -n "$PRS_SUMMARY" ]; then
-            printf '\nPull Requests:\n%s\n' "$PRS_SUMMARY" >> prompt.txt
-          fi
-          printf '\nCommits (%s):\n%s\n' "$COMMIT_COUNT" "$COMMITS" >> prompt.txt
-
-          if ! jq -n \
-            --arg model "$OPENAI_MODEL" \
-            --rawfile prompt prompt.txt \
-            '{
-              model: $model,
-              messages: [
-                {role: "system", content: "You are a senior developer-relations writer for a developer tool. You read commit logs and PR intent, synthesize them into the few themes that matter to users, and write release notes developers actually want to read: lead with impact, be specific and concrete, never invent changes. When asked for Chinese, you write natural, idiomatic Chinese — never machine-translated."},
-                {role: "user", content: $prompt}
-              ]
-            }' > request.json; then
-            fallback_or_fail "Failed to build OpenAI release notes request"
-          fi
-
-          rm -f response.json
-          CURL_EXIT=0
-          HTTP_CODE=$(curl -sS -w '%{http_code}' \
-            --connect-timeout 30 \
-            --max-time 300 \
-            --retry 2 \
-            --retry-delay 10 \
-            --retry-max-time 660 \
-            -H "Authorization: Bearer ${OPENAI_API_KEY}" \
-            -H "Content-Type: application/json" \
-            -d @request.json \
-            -o response.json \
-            https://api.openai.com/v1/chat/completions) || CURL_EXIT=$?
-
-          if [ "$CURL_EXIT" -ne 0 ]; then
-            echo "OpenAI API request failed (curl exit $CURL_EXIT, HTTP ${HTTP_CODE:-unknown})" >&2
-            fallback_or_fail "OpenAI API request failed (curl exit $CURL_EXIT, HTTP ${HTTP_CODE:-unknown})"
-          fi
-
-          if [ "$HTTP_CODE" != "200" ]; then
-            ERROR_CODE=""
-            if [ -s response.json ]; then
-              ERROR_CODE=$(jq -r -s 'if length == 1 and (.[0] | type == "object") and ((.[0].error | type) == "object") and ((.[0].error.code | type) == "string") and (.[0].error.code | test("^[A-Za-z0-9._-]+$")) then .[0].error.code else empty end' response.json 2>/dev/null || true)
-            fi
-            if [ -n "$ERROR_CODE" ]; then
-              echo "OpenAI API returned HTTP $HTTP_CODE (code: $ERROR_CODE)" >&2
-              fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE (code: $ERROR_CODE)"
-            else
-              echo "OpenAI API returned HTTP $HTTP_CODE" >&2
-              fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE"
-            fi
-          fi
-
-          if [ ! -s response.json ] || ! jq -e -s 'length == 1 and (.[0] | type == "object")' response.json >/dev/null 2>&1; then
-            echo "OpenAI API returned HTTP $HTTP_CODE with malformed JSON" >&2
-            fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE with malformed JSON"
-          fi
-
-          if jq -e '.error != null and .error != false' response.json >/dev/null 2>&1; then
-            ERROR_CODE=$(jq -r 'if ((.error | type) == "object") and ((.error.code | type) == "string") and (.error.code | test("^[A-Za-z0-9._-]+$")) then .error.code else empty end' response.json 2>/dev/null || true)
-            if [ -n "$ERROR_CODE" ]; then
-              echo "OpenAI API returned HTTP $HTTP_CODE error (code: $ERROR_CODE)" >&2
-              fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE error (code: $ERROR_CODE)"
-            else
-              echo "OpenAI API returned HTTP $HTTP_CODE error" >&2
-              fallback_or_fail "OpenAI API returned HTTP $HTTP_CODE error"
-            fi
-          fi
-
-          if ! jq -r '(.choices | if type == "array" then .[0] else null end | if type == "object" then .message else null end | if type == "object" then .content else null end) | if type == "string" then . else empty end' response.json > release.md 2>/dev/null; then
-            echo "Failed to parse OpenAI release notes response (HTTP $HTTP_CODE)" >&2
-            fallback_or_fail "Failed to parse OpenAI release notes response (HTTP $HTTP_CODE)"
-          fi
-
-          if [ ! -s release.md ] || ! grep -q '[^[:space:]]' release.md; then
-            echo "Release notes generation produced empty output (HTTP $HTTP_CODE)" >&2
-            fallback_or_fail "OpenAI API produced empty release notes (HTTP $HTTP_CODE)"
-          fi
-
-          if ! grep -qF "$COMPARE_URL" release.md; then
-            printf "\n\nFull Changelog: %s\n" "$COMPARE_URL" >> release.md
-          fi
+          NOTES_SCRIPT: ${{ needs.release-backstop.outputs.source_sha == github.sha && 'scripts/release_notes.py' || 'release-notes-tooling/scripts/release_notes.py' }}
+        run: python3 -I "$NOTES_SCRIPT" generate
 
       - name: Preserve silent-update marker (tag annotation or existing release body)
         shell: bash
