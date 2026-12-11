@@ -36,7 +36,13 @@ const MemoAgentGraphCanvas = memo(AgentGraphCanvas);
 const MemoAgentGraphMobileList = memo(AgentGraphMobileList);
 const MemoAgentGraphOrphanStrip = memo(AgentGraphOrphanStrip);
 const MemoAgentGraphDetail = memo(AgentGraphDetail);
-const MemoAgentGraphTriggerDetail = memo(AgentGraphTriggerDetail);
+const MemoAgentGraphTriggerDetail = memo(function MemoAgentGraphTriggerDetail({
+  clockMinute: _clockMinute,
+  ...props
+}: React.ComponentProps<typeof AgentGraphTriggerDetail> & { clockMinute: number }) {
+  void _clockMinute;
+  return <AgentGraphTriggerDetail {...props} />;
+});
 const MemoAgentGraphSearch = memo(AgentGraphSearch);
 
 const CLOCK_ICON = <Clock className="size-3 text-muted" />;
@@ -202,7 +208,9 @@ export const AgentGraphTab: React.FC = () => {
   // goes on the graph-area grid so the measurement tracks it (mobile ⇒ undefined).
   const [graphAreaRef, fillHeight] = useGraphFillHeight(isDesktop);
 
-  const [graph, setGraph] = useState<GraphPayload | null>(null);
+  const [graphState, setGraphState] = useState<{ payload: GraphPayload; renderedAt: number } | null>(null);
+  const graph = graphState?.payload ?? null;
+  const [triggerClockMinute, setTriggerClockMinute] = useState(() => Math.floor(Date.now() / 60_000));
   // Session-less orphan processes (contract A3) — surfaced in a strip above the
   // graph, not as nodes. Sourced from the running-agents snapshot, so they are
   // filter-independent like the badge.
@@ -275,6 +283,7 @@ export const AgentGraphTab: React.FC = () => {
     seqAtRequest: number;
   } | null>(null);
   const pendingLocateRef = useLatestRef(pendingLocate);
+  const selectedTriggerIdRef = useLatestRef(selectedTriggerId);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -332,11 +341,19 @@ export const AgentGraphTab: React.FC = () => {
         // Ignore a stale response: a slower earlier request must not clobber a
         // newer one issued after a filter change.
         if (!mountedRef.current || seq !== seqRef.current) return;
+        const now = Date.now();
         fetchCompletedSeqRef.current += 1;
         if (pendingLocateRef.current) {
           setLocateFetchSeq(fetchCompletedSeqRef.current);
         }
-        setGraph((prev) => reconcileGraphPayload(prev, result));
+        if (selectedTriggerIdRef.current) {
+          setTriggerClockMinute(Math.floor(now / 60_000));
+        }
+        setGraphState((prev) => {
+          if (!prev) return { payload: result, renderedAt: now };
+          const reconciled = reconcileGraphPayload(prev.payload, result, prev.renderedAt, now);
+          return reconciled === prev.payload ? prev : { payload: reconciled, renderedAt: now };
+        });
         // The graph just changed (filter/SSE/poll); the search index may now be
         // out of date. Mark it stale so the next search-box focus refetches —
         // the current copy stays usable so an open dropdown doesn't blank out.
@@ -371,7 +388,7 @@ export const AgentGraphTab: React.FC = () => {
         }
       }
     },
-    [api, windowSel, projectSel, mode, showBackground, pendingLocateRef],
+    [api, windowSel, projectSel, mode, showBackground, pendingLocateRef, selectedTriggerIdRef],
   );
   const fetchGraphRef = useLatestRef(fetchGraph);
   const handleForegroundRefresh = useCallback(() => {
@@ -845,6 +862,7 @@ export const AgentGraphTab: React.FC = () => {
           ) : selectedTrigger ? (
             <div className={panelBoxClass} style={panelBoxStyle}>
               <MemoAgentGraphTriggerDetail
+                clockMinute={triggerClockMinute}
                 trigger={selectedTrigger}
                 edges={edges}
                 nodesById={nodesById}

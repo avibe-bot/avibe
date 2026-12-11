@@ -187,4 +187,52 @@ describe('AgentGraphTab scale & render isolation', () => {
     });
     expect(api.connectWorkbenchEvents).toHaveBeenCalledTimes(1);
   });
+
+  it('refreshes inactive graph nodes when a poll crosses a relative-time bucket while staying quiet within the same bucket', async () => {
+    const startMs = Date.UTC(2026, 11, 11, 12, 1, 0);
+    vi.setSystemTime(startMs);
+    const inactiveAt = new Date(startMs - 60_000).toISOString(); // 1 minute ago
+    const makeInactiveGraph = (): AgentGraphResult => ({
+      ok: true,
+      window: '24h',
+      nodes: [
+        {
+          ...makeGraph(1).nodes[0],
+          session_id: 'ses_inactive',
+          status: 'succeeded',
+          live: false,
+          last_active_at: inactiveAt,
+          run_counts: { total: 1, running: 0 },
+        },
+      ],
+      trigger_nodes: [],
+      edges: [],
+      counts: { active: 0, queued: 0, total: 1 },
+      truncated: false,
+    });
+    api.getAgentsGraph.mockImplementation(() => Promise.resolve(makeInactiveGraph()));
+
+    render(
+      <MemoryRouter>
+        <AgentGraphTab />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId('graph-canvas').textContent).toBe('1');
+
+    // Within the same 1-minute bucket (+15 s), unchanged polls cause ZERO canvas renders.
+    counters.canvasRenders = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(counters.canvasRenders).toBe(0);
+
+    // Crossing the 1-minute → 2-minute rounding boundary (+45 s → total +60 s) refreshes the node on poll.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(45_000);
+    });
+    expect(counters.canvasRenders).toBe(1);
+  });
 });

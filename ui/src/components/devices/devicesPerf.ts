@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import type { Device, DeviceActivity, DirectPreference, OptimizeState, UnlinkedHealth } from './types';
+import type { Device, DeviceActivity, OptimizeState, UnlinkedHealth } from './types';
 
 /**
  * Fast structural equality for JSON-shaped API payloads so identical 30 s
@@ -142,15 +142,12 @@ export function computeDevicesTimeDisplayKey(
 }
 
 /**
- * Compute a compact key for time-dependent labels in `ConnectionPageView`
- * (`preference.reverted.at` and `returnedToAutomatic.at`), which depend only
- * on the local calendar day ("Today" / "Yesterday" / date).
+ * Calendar-day key for time-dependent labels in `ConnectionPageView` and its
+ * child dialogs (`preference.reverted.at`, `returnedToAutomatic.at`, and
+ * `RenameDialogs` device `lastActiveAt` dates). Constant all day (zero
+ * intra-day renders) and flips once at local midnight so "Today" → "Yesterday"
+ * transitions never go stale.
  */
-export function computeConnectionTimeDisplayKey(
-  preference: DirectPreference | undefined,
-  returnedToAutomaticAt: string | undefined,
-  now: number,
-): string {
-  if (!preference?.reverted && !returnedToAutomaticAt) return '';
+export function computeConnectionTimeDisplayKey(now: number): string {
   return localDayKey(now);
 }

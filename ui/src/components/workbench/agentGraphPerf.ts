@@ -58,27 +58,80 @@ function reconcileListByKey<T>(
   return allSame ? (prev as T[]) : out;
 }
 
-const nodeKey = (n: AgentGraphNode): string => n.session_id;
 const triggerKey = (tr: AgentGraphTriggerNode): string => tr.definition_id;
 const edgeKey = (e: AgentGraphEdge): string => `${e.kind}:${e.from}->${e.to}`;
 const orphanKey = (o: RunningAgent): string =>
   `${o.backend}:${o.composite_key ?? ''}:${o.base_session_id ?? ''}:${o.pid ?? ''}:${o.state}`;
 
 /**
+ * Bucket matching `formatRelativeTime` so inactive graph nodes only break
+ * structural equality on a poll when their visible relative-time label changes.
+ */
+export function relativeTimeBucket(iso: string | null | undefined, now: number): string {
+  if (!iso) return '';
+  const then = Date.parse(iso);
+  if (!Number.isFinite(then)) return iso;
+  const diffSec = Math.round((now - then) / 1000);
+  if (diffSec < 60) return 'now';
+  const mins = Math.round(diffSec / 60);
+  if (mins < 60) return `m:${mins}`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `h:${hours}`;
+  const days = Math.round(hours / 24);
+  if (days < 7) return `d:${days}`;
+  return iso.slice(0, 10);
+}
+
+function reconcileNodes(
+  prev: readonly AgentGraphNode[] | undefined,
+  next: readonly AgentGraphNode[],
+  prevNow: number,
+  nextNow: number,
+): AgentGraphNode[] {
+  if (!prev) return next as AgentGraphNode[];
+  if (prev.length === 0 && next.length === 0) return prev as AgentGraphNode[];
+  const prevByKey = new Map<string, AgentGraphNode>();
+  for (let i = 0; i < prev.length; i += 1) {
+    prevByKey.set(prev[i].session_id, prev[i]);
+  }
+  let allSame = prev.length === next.length;
+  const out = new Array<AgentGraphNode>(next.length);
+  for (let i = 0; i < next.length; i += 1) {
+    const candidate = next[i];
+    const existing = prevByKey.get(candidate.session_id);
+    const ts = candidate.last_active_at ?? candidate.created_at;
+    const relativeTimeStable =
+      candidate.live ||
+      relativeTimeBucket(ts, prevNow) === relativeTimeBucket(ts, nextNow);
+    if (existing !== undefined && relativeTimeStable && isJsonEqual(existing, candidate)) {
+      out[i] = existing;
+      if (allSame && prev[i] !== existing) allSame = false;
+    } else {
+      out[i] = candidate;
+      allSame = false;
+    }
+  }
+  return allSame ? (prev as AgentGraphNode[]) : out;
+}
+
+/**
  * Reconcile a fresh `/api/agents-graph` response against the previous payload.
  * Unchanged nodes, triggers, and edges retain object identity; a completely
- * unchanged payload returns `prev` by reference so `setGraph` bails out.
+ * unchanged payload (whose inactive-node relative-time buckets have not moved)
+ * returns `prev` by reference so `setGraph` bails out.
  */
 export function reconcileGraphPayload(
   prev: GraphPayload | null,
   next: GraphPayload,
+  prevNow = 0,
+  nextNow = 0,
 ): GraphPayload {
   if (!prev) return next;
   const nextNodes = next.nodes ?? [];
   const nextTriggers = next.trigger_nodes ?? [];
   const nextEdges = next.edges ?? [];
 
-  const nodes = reconcileListByKey(prev.nodes, nextNodes, nodeKey);
+  const nodes = reconcileNodes(prev.nodes, nextNodes, prevNow, nextNow);
   const trigger_nodes = reconcileListByKey(prev.trigger_nodes, nextTriggers, triggerKey);
   const edges = reconcileListByKey(prev.edges, nextEdges, edgeKey);
   const countsSame = isJsonEqual(prev.counts, next.counts);

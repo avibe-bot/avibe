@@ -144,4 +144,48 @@ describe('ConnectionPage scale & render isolation', () => {
     expect(counters.settingChangeRefs.size).toBe(1);
     expect(counters.tunnelRefs.size).toBe(1);
   });
+
+  it('updates open Rename cleanup device dates across local midnight even when server payloads are unchanged', async () => {
+    const startLocal = new Date(2026, 11, 11, 23, 58, 0).getTime();
+    vi.setSystemTime(startLocal);
+    const activeAt = new Date(startLocal - 120_000).toISOString(); // today 23:56
+    const addressWithRetired = (): AddressState => ({
+      ...makeAddress(),
+      retired: [
+        {
+          hostname: 'old-app.avibe.bot',
+          devices: [
+            { id: 'dev_old', name: 'Old Phone', kind: 'iphone', lastActiveAt: activeAt, cleanup: 'unconfirmed' },
+          ],
+        },
+      ],
+    });
+    vi.spyOn(devicesApi, 'address').mockImplementation(() => Promise.resolve(addressWithRetired()));
+
+    const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: true, is_instance_owner: true };
+    render(
+      <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities }}>
+        <MemoryRouter initialEntries={['/settings/remote-access/connection']}>
+          <Routes>
+            <Route path="/settings/remote-access/connection" element={<ConnectionPage />} />
+          </Routes>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Open the retired-name cleanup dialog (no preference.reverted or returnedToAutomatic present).
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('devices.rename.showCleanup') }));
+    expect(screen.getByText(/今天 23:56/)).toBeTruthy();
+
+    // Advance past local midnight (23:58 → 00:01): cleanup device date rolls over to Yesterday.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3 * 60_000);
+    });
+    expect(screen.getByText(/昨天 23:56/)).toBeTruthy();
+  });
 });

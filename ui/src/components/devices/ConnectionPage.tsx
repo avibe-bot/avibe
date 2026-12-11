@@ -879,11 +879,7 @@ export function ConnectionPage() {
     openLinkInNewContext(`${window.location.origin}${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`, 'noopener,noreferrer');
   }, []);
 
-  const returnedToAutomaticAt = shown?.returnedToAutomatic?.at;
-  const timeDisplayKey = useMemo(
-    () => computeConnectionTimeDisplayKey(preference, returnedToAutomaticAt, now),
-    [now, preference, returnedToAutomaticAt],
-  );
+  const timeDisplayKey = useMemo(() => computeConnectionTimeDisplayKey(now), [now]);
 
   return (
     <MemoConnectionPageView
