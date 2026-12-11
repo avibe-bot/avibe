@@ -145,7 +145,6 @@
       "avibe/localized-user-text": 1
     },
     "src/components/settings/models/SettingsModelsPage.tsx": {
-      "react-hooks/preserve-manual-memoization": 1,
       "react-hooks/refs": 9,
       "react-hooks/set-state-in-effect": 4
     },
@@ -153,7 +152,7 @@
       "react-hooks/refs": 1
     },
     "src/components/settings/models/SourceDetailPanel.tsx": {
-      "avibe/localized-user-text": 6
+      "avibe/localized-user-text": 4
     },
     "src/components/settings/models/SourceOrderDrawer.tsx": {
       "avibe/localized-user-text": 2,
@@ -170,7 +169,7 @@
       "avibe/localized-user-text": 1
     },
     "src/components/settings/models/UsageTab.tsx": {
-      "avibe/localized-user-text": 5,
+      "avibe/localized-user-text": 3,
       "react-hooks/set-state-in-effect": 5
     },
     "src/components/settings/models/WebFetchOrder.tsx": {
@@ -379,10 +378,10 @@
       "react-hooks/set-state-in-effect": 4
     },
     "src/components/workbench/AppsFileBrowserPage.tsx": {
-      "avibe/localized-user-text": 4,
+      "avibe/localized-user-text": 3,
       "no-useless-assignment": 1,
       "react-hooks/immutability": 1,
-      "react-hooks/preserve-manual-memoization": 9,
+      "react-hooks/preserve-manual-memoization": 6,
       "react-hooks/set-state-in-effect": 4
     },
     "src/components/workbench/ArchiveSessionDialog.tsx": {

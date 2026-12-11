@@ -84,6 +84,24 @@ import { AGENT_BACKENDS, getBackendUiMeta } from '@/lib/agentBackends';
 
 const CHAIN_READ_CONCURRENCY = 6;
 const EVENT_PAGE = 20;
+const EMPTY_SOURCES: Source[] = [];
+const EMPTY_AGENTS: AgentSupply[] = [];
+const EMPTY_CHAINS: ModelChainIndex = {};
+const MODEL_HUB_BACKENDS = AGENT_BACKENDS.map((backend) => backend.id).filter(isModelHubBackend);
+
+const MemoSourcesCard = React.memo(SourcesCard);
+const MemoGatewayModule = React.memo(GatewayModule);
+const MemoSupplyGraph = React.memo(SupplyGraph);
+const MemoSupplyLegend = React.memo(SupplyLegend);
+const MemoQuotaTab = React.memo(QuotaTab);
+const MemoRecentSwitchesCard = React.memo(RecentSwitchesCard);
+
+function useMountOnOpen(open: boolean): boolean {
+  const [mounted, setMounted] = React.useState(open);
+  if (open && !mounted) setMounted(true);
+  return mounted || open;
+}
+
 type ModelsTranslate = (key: string, options?: Record<string, unknown>) => string;
 
 const useModelsTranslation = () => {
@@ -194,7 +212,7 @@ type AuthorizedSurfaceLanding = {
 export const RuntimePill: React.FC<{
   read: RegionRead<RuntimeDependency>;
   starting: boolean;
-}> = ({ read, starting }) => {
+}> = React.memo(function RuntimePill({ read, starting }) {
   const { t } = useModelsTranslation();
   const runtime = foldRegionRead<RuntimeDependency, RuntimeDependency | null>(read, {
     loading: () => null,
@@ -233,14 +251,19 @@ export const RuntimePill: React.FC<{
     (health === 'down' || health === 'degraded' || unread) && 'model-hub-runtime-pill--error',
   );
   return <span className={className}><span className="model-hub-runtime-dot" />{(starting || health === 'installing') && <LoaderCircle className="animate-spin" />}{t(`settings.models.shell.${key}`)}</span>;
-};
+});
 
-const RuntimeClosedState: React.FC<{
+const RuntimeClosedState = React.memo(function RuntimeClosedState({
+  read,
+  runtime,
+  starting,
+  onRetry,
+}: {
   read: RegionRead<RuntimeDependency>;
   runtime: RuntimeDependency | null;
   starting: boolean;
   onRetry?: () => void;
-}> = ({ read, runtime, starting, onRetry }) => {
+}) {
   const { t } = useModelsTranslation();
   const health = runtime?.status.health ?? null;
   const key = starting
@@ -269,9 +292,19 @@ const RuntimeClosedState: React.FC<{
       {onRetry && <Button variant="secondary" size="sm" className="mt-4" disabled={busy} onClick={onRetry}>{t('settings.models.gateway.retry')}</Button>}
     </section>
   );
-};
+});
 
-const ModelHubShell: React.FC<{ status?: React.ReactNode; actions?: React.ReactNode; children: React.ReactNode; rootRef?: React.Ref<HTMLDivElement> }> = ({ status, actions, children, rootRef }) => {
+const ModelHubShell = React.memo(function ModelHubShell({
+  status,
+  actions,
+  children,
+  rootRef,
+}: {
+  status?: React.ReactNode;
+  actions?: React.ReactNode;
+  children: React.ReactNode;
+  rootRef?: React.Ref<HTMLDivElement>;
+}) {
   const { t } = useModelsTranslation();
   return (
     <div ref={rootRef} className="model-hub-shell">
@@ -292,7 +325,7 @@ const ModelHubShell: React.FC<{ status?: React.ReactNode; actions?: React.ReactN
       {children}
     </div>
   );
-};
+});
 
 /** The service refreshes each Source at most this often; polling faster buys nothing. */
 const QUOTA_POLL_MS = 5 * 60_000;
@@ -333,7 +366,7 @@ const focusQuotaOpener = (opener: HTMLElement) =>
 
 type HubTab = 'sources' | 'tools' | 'quota' | 'usage' | 'logs';
 
-const HubTabs: React.FC<{ tab: HubTab; onChange: (tab: HubTab) => void }> = ({ tab, onChange }) => {
+const HubTabs = React.memo(function HubTabs({ tab, onChange }: { tab: HubTab; onChange: (tab: HubTab) => void }) {
   const { t } = useModelsTranslation();
   // On a phone the strip is wider than the screen and scrolls sideways. Its open
   // edges fade while there is more that way, so a cut-off tab reads as「more」
@@ -372,18 +405,18 @@ const HubTabs: React.FC<{ tab: HubTab; onChange: (tab: HubTab) => void }> = ({ t
       ))}
     </div>
   );
-};
+});
 
 /** Installed but switched off in Settings · Backends. A payload without the
  *  fact reads as on, and the built-in Vibey has no switch. */
 const isSwitchedOff = (agent: AgentSupply): boolean =>
   getBackendUiMeta(agent.backend).capabilities.supports_cli && agent.backend_enabled === false;
 
-const TakeoverPill: React.FC<{ count: number }> = ({ count }) => {
+const TakeoverPill = React.memo(function TakeoverPill({ count }: { count: number }) {
   const { t } = useModelsTranslation();
   if (count === 0) return null;
   return <span className="model-hub-takeover-pill"><span className="model-hub-runtime-dot" />{t('settings.models.takeover.pill', { count })}</span>;
-};
+});
 
 export const SettingsModelsPage: React.FC<{
   windowed?: boolean;
@@ -503,17 +536,17 @@ export const SettingsModelsPage: React.FC<{
   // while that mode holds and clears once the backend has moved on.
   const [switchFailureModes, setSwitchFailureModes] = React.useState<ReadonlyMap<string, AgentMode>>(() => new Map());
   const switchFailures = React.useMemo<ReadonlySet<string>>(() => new Set(switchFailureModes.keys()), [switchFailureModes]);
-  const markSwitchFailed = (backend: string, mode: AgentMode) => {
+  const markSwitchFailed = React.useCallback((backend: string, mode: AgentMode) => {
     setSwitchFailureModes((previous) => new Map(previous).set(backend, mode));
-  };
-  const clearSwitchFailure = (backend: string) => {
+  }, []);
+  const clearSwitchFailure = React.useCallback((backend: string) => {
     setSwitchFailureModes((previous) => {
       if (!previous.has(backend)) return previous;
       const next = new Map(previous);
       next.delete(backend);
       return next;
     });
-  };
+  }, []);
   const [agentWriteRegistry] = React.useState(() => createPendingWrites(setAgentWrites));
   const [sourceIntentAuthority] = React.useState(createIntentAuthority);
   const [sourceCollectionReads] = React.useState(() => createSourceCollectionReadAuthority(modelsApi));
@@ -535,24 +568,24 @@ export const SettingsModelsPage: React.FC<{
   }, []);
 
   const sources = foldRegionRead<Source[], Source[]>(sourcesRead, {
-    loading: () => [],
+    loading: () => EMPTY_SOURCES,
     ready: (data) => data,
-    unread: () => [],
+    unread: () => EMPTY_SOURCES,
     degraded: (staleData) => staleData,
   });
   const agents = foldRegionRead<AgentSupply[], AgentSupply[]>(supplyRead, {
-    loading: () => [],
+    loading: () => EMPTY_AGENTS,
     ready: (data) => data,
-    unread: () => [],
+    unread: () => EMPTY_AGENTS,
     degraded: (staleData) => staleData,
   });
   const chains = foldRegionRead<ModelChainIndex, ModelChainIndex>(chainsRead, {
-    loading: () => ({}),
+    loading: () => EMPTY_CHAINS,
     ready: (data) => data,
-    unread: () => ({}),
-    degraded: () => ({}),
+    unread: () => EMPTY_CHAINS,
+    degraded: () => EMPTY_CHAINS,
   });
-  const runtime = freshRuntimeProjection(runtimeRead);
+  const runtime = React.useMemo(() => freshRuntimeProjection(runtimeRead), [runtimeRead]);
   const retainedRuntime = foldRegionRead<RuntimeDependency, RuntimeDependency | null>(runtimeRead, {
     loading: () => null,
     ready: (data) => data,
@@ -677,9 +710,19 @@ export const SettingsModelsPage: React.FC<{
     });
     if (freshSupply) {
       refreshAllAgentChains(freshSupply);
-      setSwitchFailureModes((previous) => new Map(
-        [...previous].filter(([backend, mode]) => freshSupply.some((agent) => agent.backend === backend && agent.mode === mode)),
-      ));
+      setSwitchFailureModes((previous) => {
+        if (previous.size === 0) return previous;
+        let changed = false;
+        const next = new Map<string, AgentMode>();
+        for (const [backend, mode] of previous) {
+          if (freshSupply.some((agent) => agent.backend === backend && agent.mode === mode)) {
+            next.set(backend, mode);
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : previous;
+      });
     }
   }, [refreshAllAgentChains, supplyRead]);
 
@@ -1045,7 +1088,7 @@ export const SettingsModelsPage: React.FC<{
     await agentSaved(echoed);
     if (aliveRef.current) showToast(t('settings.models.gateway.catalog.saved') as string, 'success');
   }, [agentSaved, showToast, t]);
-  const switchToDirect = (agent: AgentSupply) => {
+  const switchToDirect = React.useCallback((agent: AgentSupply) => {
     clearSwitchFailure(agent.backend);
     void agentWriteRegistry.track(agent.backend, async () => {
       try {
@@ -1067,15 +1110,15 @@ export const SettingsModelsPage: React.FC<{
         }
       }
     });
-  };
-  const enterGateway = async (backend: AgentBackend) => {
+  }, [agentCollectionReads, agentSaved, agentWriteRegistry, clearSwitchFailure, markSwitchFailed]);
+  const enterGateway = React.useCallback(async (backend: AgentBackend) => {
     const echoed = await modelsApi.setAgentMode(backend, 'hub');
     clearSwitchFailure(backend);
     await agentSaved(echoed);
-  };
+  }, [agentSaved, clearSwitchFailure]);
   // Migration is optional: declining it still switches the backend it was
   // offered for, which keeps its native login beside the gateway.
-  const declineMigration = (backend: AgentBackend) => {
+  const declineMigration = React.useCallback((backend: AgentBackend) => {
     void agentWriteRegistry.track(backend, async () => {
       try {
         await enterGateway(backend);
@@ -1083,8 +1126,8 @@ export const SettingsModelsPage: React.FC<{
         markSwitchFailed(backend, 'direct');
       }
     });
-  };
-  const switchToGateway = (agent: AgentSupply) => {
+  }, [agentWriteRegistry, enterGateway, markSwitchFailed]);
+  const switchToGateway = React.useCallback((agent: AgentSupply) => {
     if (agentWrites.has(agent.backend)) return;
     setAdoptAgent(agent);
     clearSwitchFailure(agent.backend);
@@ -1108,7 +1151,7 @@ export const SettingsModelsPage: React.FC<{
         if (aliveRef.current) setAdoptAgent(null);
       }
     });
-  };
+  }, [agentCollectionReads, agentWriteRegistry, agentWrites, clearSwitchFailure, enterGateway, markSwitchFailed]);
   const loadOlderEvents = React.useCallback(async () => {
     const cursor = feedTailCursor(feed);
     if (!cursor) return;
@@ -1161,26 +1204,35 @@ export const SettingsModelsPage: React.FC<{
   // A newer region observation (including a Source entity echo) does not settle
   // a retained M6 failure. Compose its Retry into the receiving view without
   // changing the actual read authority or discarding newly observed data.
-  const sourcesDisplayRead = routeCommitStatus?.failed.has('sources')
-    ? failRegionRead(sourcesRead)
-    : sourcesRead;
-  const supplyDisplayRead = routeCommitStatus?.failed.has('agents')
-    ? failRegionRead(supplyRead)
-    : supplyRead;
-  const installedAgents = agents.filter(
-    (agent) => isModelHubBackend(agent.backend) && (!getBackendUiMeta(agent.backend).capabilities.supports_cli || agent.cli_present),
+  const routeCommitFailedSources = routeCommitStatus?.failed.has('sources') === true;
+  const routeCommitFailedAgents = routeCommitStatus?.failed.has('agents') === true;
+  const sourcesDisplayRead = React.useMemo(
+    () => (routeCommitFailedSources ? failRegionRead(sourcesRead) : sourcesRead),
+    [routeCommitFailedSources, sourcesRead],
+  );
+  const supplyDisplayRead = React.useMemo(
+    () => (routeCommitFailedAgents ? failRegionRead(supplyRead) : supplyRead),
+    [routeCommitFailedAgents, supplyRead],
+  );
+  const installedAgents = React.useMemo(
+    () => agents.filter(
+      (agent) => isModelHubBackend(agent.backend) && (!getBackendUiMeta(agent.backend).capabilities.supports_cli || agent.cli_present),
+    ),
+    [agents],
   );
   // Installed but switched off in Settings · Backends: still part of the page,
   // drawn as a folded off row with no routes, wires or "in use" attribution.
-  const switchedOffAgents = installedAgents.filter(isSwitchedOff);
-  const liveAgents = installedAgents.filter((agent) => !isSwitchedOff(agent));
-  const hubBackends = liveAgents.filter(agentUsesHubRuntime).map((agent) => agent.backend);
-  const activeBackends = attributableBackends(
-    supplyRead.kind === 'ready',
-    hubBackends,
-    new Set(switchedOffAgents.map((agent) => agent.backend)),
-    AGENT_BACKENDS.map((backend) => backend.id).filter(isModelHubBackend),
-  );
+  const switchedOffAgents = React.useMemo(() => installedAgents.filter(isSwitchedOff), [installedAgents]);
+  const liveAgents = React.useMemo(() => installedAgents.filter((agent) => !isSwitchedOff(agent)), [installedAgents]);
+  const activeBackends = React.useMemo(() => {
+    const hubBackends = liveAgents.filter(agentUsesHubRuntime).map((agent) => agent.backend);
+    return attributableBackends(
+      supplyRead.kind === 'ready',
+      hubBackends,
+      new Set(switchedOffAgents.map((agent) => agent.backend)),
+      MODEL_HUB_BACKENDS,
+    );
+  }, [liveAgents, supplyRead.kind, switchedOffAgents]);
   // Before the first model provider (a search service supplies none), the Providers
   // card's add button is the page's one way forward.
   const sourcesReady = sourcesRead.kind === 'ready';
@@ -1192,12 +1244,19 @@ export const SettingsModelsPage: React.FC<{
     && !runtimeRunning
     && runtimeHealth !== 'installing'
     && retainedRuntime?.manifest.resolution !== 'unsupported';
-  const installedSupplyRead = foldRegionRead<AgentSupply[], RegionRead<AgentSupply[]>>(supplyDisplayRead, {
-    loading: () => loadingRegion(),
-    ready: () => readyRegion(liveAgents),
-    unread: (retryable) => unreadRegion(retryable),
-    degraded: (_staleData, cause, retryable) => degradedRegion(liveAgents, cause, retryable),
-  });
+  const installedSupplyRead = React.useMemo(
+    () => foldRegionRead<AgentSupply[], RegionRead<AgentSupply[]>>(supplyDisplayRead, {
+      loading: () => loadingRegion(),
+      ready: () => readyRegion(liveAgents),
+      unread: (retryable) => unreadRegion(retryable),
+      degraded: (_staleData, cause, retryable) => degradedRegion(liveAgents, cause, retryable),
+    }),
+    [liveAgents, supplyDisplayRead],
+  );
+  const sourceById = React.useMemo(
+    () => new Map(sources.map((source) => [source.id, source])),
+    [sources],
+  );
   type SourceDetailSelection = {
     sourceId: string;
     returnFocus: () => HTMLElement | null;
@@ -1262,7 +1321,7 @@ export const SettingsModelsPage: React.FC<{
   }, [selectSource, showToast, t]);
   // A built-in search service has no Source row: the hosted read below names it
   // (only an old read's Exa resolves without it), so that read is not gated on it.
-  const rowSource = sources.find((source) => source.id === selectedSourceId);
+  const rowSource = selectedSourceId === null ? undefined : sourceById.get(selectedSourceId);
   const earlySource = rowSource ?? builtinSearchSource(selectedSourceId);
   // Read while the tab is open, or while a Source's detail shows its capability
   // chips, and again when that Source changes: an edit can change its identity,
@@ -1278,17 +1337,20 @@ export const SettingsModelsPage: React.FC<{
   const hostedStatus = foldRegionRead(hostedTools.read, {
     loading: () => null, unread: () => null, ready: (data) => data, degraded: (data) => data,
   });
-  const searchTool = webSearchTool(hostedStatus);
-  const builtinSource = rowSource ? null : builtinSearchSource(selectedSourceId, searchTool);
-  const selectedSource = rowSource ?? (builtinSource
-    ? { ...builtinSource, display_name: t(`settings.models.searchServices.vendorName.${builtinSource.vendor}`, { defaultValue: builtinSource.display_name }) as string }
-    : null);
-  const fetchTool = webFetchTool(hostedStatus);
-  const openSearchServices = (opener: HTMLButtonElement) => {
+  const searchTool = React.useMemo(() => webSearchTool(hostedStatus), [hostedStatus]);
+  const selectedSource = React.useMemo(() => {
+    if (rowSource) return rowSource;
+    const builtinSource = builtinSearchSource(selectedSourceId, searchTool);
+    return builtinSource
+      ? { ...builtinSource, display_name: t(`settings.models.searchServices.vendorName.${builtinSource.vendor}`, { defaultValue: builtinSource.display_name }) as string }
+      : null;
+  }, [rowSource, searchTool, selectedSourceId, t]);
+  const fetchTool = React.useMemo(() => webFetchTool(hostedStatus), [hostedStatus]);
+  const openSearchServices = React.useCallback((opener: HTMLButtonElement) => {
     apiKeyTriggerRef.current = opener;
     setSearchServiceOpen(true);
-  };
-  const openSearchSource = (sourceId: string) => selectSource({
+  }, []);
+  const openSearchSource = React.useCallback((sourceId: string) => selectSource({
     sourceId,
     serviceView: true,
     // Source selection refreshes the Tools read and can remount its rows. Resolve
@@ -1296,7 +1358,7 @@ export const SettingsModelsPage: React.FC<{
     returnFocus: () => [...(pageRef.current?.querySelectorAll<HTMLButtonElement>('[data-search-source]') ?? [])]
       .find((button) => button.dataset.searchSource === sourceId)
       ?? pageRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? null,
-  });
+  }), [selectSource]);
   // A committed Source change (a model added, removed or refetched, or its
   // identity) can drop that Source's evidence on the server, so the
   // hosted-tools report follows it once the Sources settle.
@@ -1305,17 +1367,24 @@ export const SettingsModelsPage: React.FC<{
     void hostedTools.refresh();
   }, [presentSourceMutation, hostedTools.refresh]);
   const sourceDetailOpen = selectedSourceId !== null && subscriptionVendor === null;
-  const orderAgent = agents.find((agent) => agent.backend === orderBackend && agent.mode === 'hub') ?? null;
-  const menuAgent = agents.find((agent) => agent.backend === menuBackend && agent.mode === 'hub') ?? null;
-  const currentRouteAgent = routeTarget
-    ? installedAgents.find((agent) => agent.backend === routeTarget.agent.backend) ?? null
-    : null;
-  const routeSelection = routeTarget ? {
+  const orderAgent = React.useMemo(
+    () => (orderBackend ? agents.find((agent) => agent.backend === orderBackend && agent.mode === 'hub') ?? null : null),
+    [agents, orderBackend],
+  );
+  const menuAgent = React.useMemo(
+    () => (menuBackend ? agents.find((agent) => agent.backend === menuBackend && agent.mode === 'hub') ?? null : null),
+    [agents, menuBackend],
+  );
+  const currentRouteAgent = React.useMemo(
+    () => (routeTarget ? installedAgents.find((agent) => agent.backend === routeTarget.agent.backend) ?? null : null),
+    [installedAgents, routeTarget],
+  );
+  const routeSelection = React.useMemo(() => (routeTarget ? {
     agent: currentRouteAgent ?? routeTarget.agent,
     modelId: routeTarget.modelId,
     read: chains[modelChainKey(routeTarget.agent.backend, routeTarget.modelId)],
     available: supplyRead.kind !== 'ready' || currentRouteAgent !== null,
-  } : null;
+  } : null), [chains, currentRouteAgent, routeTarget, supplyRead.kind]);
   // Focus moves to the route's destination only after the commit that closed the
   // dialog asking for it. A close that comes from an effect or a promise renders
   // later than a frame can fire, and a frame that fires first focuses into a dialog
@@ -1627,6 +1696,105 @@ export const SettingsModelsPage: React.FC<{
     else openSubscriptionPicker();
   }, [closeSubscriptionPicker, openSubscriptionPicker, subscriptionPickerOpen]);
 
+  const handleQuotaRefresh = React.useCallback(() => refreshQuotaAndSources(), [refreshQuotaAndSources]);
+  const handleQuotaRefreshAccount = React.useCallback((sourceId: string) => {
+    void refreshQuotaAndSources(false, sourceId);
+  }, [refreshQuotaAndSources]);
+  const handleQuotaRequestReauth = React.useCallback((sourceId: string) => {
+    const target = sourceById.get(sourceId);
+    if (target && canReauth(target)) {
+      quotaReauthOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setQuotaReauthSource(target);
+      return;
+    }
+    // Not a Source this page can sign in again: show it instead.
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    selectSource({ sourceId, returnFocus: () => opener });
+  }, [selectSource, sourceById]);
+
+  const handleToolsSave = React.useCallback(
+    (tool: Parameters<typeof hostedTools.save>[0], body: Parameters<typeof hostedTools.save>[1]) => {
+      void hostedTools.save(tool, body);
+    },
+    [hostedTools.save],
+  );
+  const handleToolsClear = React.useCallback(
+    (tool: Parameters<typeof hostedTools.clear>[0], body: Parameters<typeof hostedTools.clear>[1]) => {
+      void hostedTools.clear(tool, body);
+    },
+    [hostedTools.clear],
+  );
+  const handleToolsRetry = React.useCallback(() => { void hostedTools.refresh(); }, [hostedTools.refresh]);
+  const handleToolsRetryService = React.useCallback((sourceId: string) => {
+    void hostedTools.retryService(sourceId);
+  }, [hostedTools.retryService]);
+  const handleToolsRetryFetch = React.useCallback((sourceId: string) => {
+    void hostedTools.retryFetch(sourceId);
+  }, [hostedTools.retryFetch]);
+
+  const handleSourcesRetry = React.useCallback(() => {
+    if (routeCommitFailedSources) retryRouteCommit();
+    else void retrySources();
+  }, [retryRouteCommit, retrySources, routeCommitFailedSources]);
+  const handleOpenSourceFromCard = React.useCallback((source: Source, opener: HTMLButtonElement) => {
+    selectSource({ sourceId: source.id, returnFocus: () => opener });
+  }, [selectSource]);
+  const handleAddApiKeyFromCard = React.useCallback((opener: HTMLButtonElement) => {
+    apiKeyTriggerRef.current = opener;
+    setApiKeyOpen(true);
+  }, []);
+
+  const handleGatewayRetry = React.useCallback(() => {
+    if (routeCommitFailedAgents) retryRouteCommit();
+    else void retrySupply();
+  }, [retryRouteCommit, retrySupply, routeCommitFailedAgents]);
+  const handleOpenModels = React.useCallback((agent: AgentSupply) => {
+    catalogOriginRef.current = null;
+    setCatalogFocus(null);
+    setMenuBackend(agent.backend);
+  }, []);
+  const handleAddModels = React.useCallback((agent: AgentSupply) => {
+    setAddBackend(agent.backend);
+  }, []);
+  const handleOpenOrder = React.useCallback((agent: AgentSupply) => {
+    setOrderBackend(agent.backend);
+  }, []);
+  const handleOpenRoute = React.useCallback((agent: AgentSupply, modelId: string, opener: HTMLElement | null) => {
+    setRouteTarget({ agent, modelId, opener });
+  }, []);
+  const handleProbeSettled = React.useCallback((agent: AgentSupply) => {
+    void refreshAgentChains(agent);
+  }, [refreshAgentChains]);
+
+  const handleSourceDetailManageSource = React.useCallback(() => setServiceDetailView(false), []);
+  const handleSourceDetailOpenUsage = React.useCallback(() => {
+    selectSource(null);
+    setTab('usage');
+  }, [selectSource]);
+  const handleSourceDetailRefreshQuota = React.useCallback(() => refreshQuotaAndSources(true), [refreshQuotaAndSources]);
+  const handleSourceDetailSaveFetch = React.useCallback(
+    (body: Parameters<typeof hostedTools.save>[1]) => { void hostedTools.save('web_fetch', body); },
+    [hostedTools.save],
+  );
+  const handleSourceDetailSaveSearch = React.useCallback(
+    (body: Parameters<typeof hostedTools.save>[1]) => { void hostedTools.save('web_search', body); },
+    [hostedTools.save],
+  );
+  const selectedSourceIdForDetail = selectedSource?.id ?? null;
+  const handleSourceDetailClearHostedRefusal = React.useCallback(
+    (tool: Parameters<typeof hostedTools.clear>[0], modelId: string) => {
+      if (selectedSourceIdForDetail) void hostedTools.clear(tool, { source_id: selectedSourceIdForDetail, model_id: modelId });
+    },
+    [hostedTools.clear, selectedSourceIdForDetail],
+  );
+  const selectedSourceTrackMutation = React.useMemo(
+    () => (selectedSourceIdForDetail ? trackSourceMutation(selectedSourceIdForDetail) : null),
+    [selectedSourceIdForDetail, trackSourceMutation],
+  );
+
+  const mountSourceDetailDialog = useMountOnOpen(sourceDetailOpen);
+  const mountApiKeyDialog = useMountOnOpen(apiKeyOpen);
+
   return (
     <ModelHubShell
       rootRef={pageRef}
@@ -1669,31 +1837,21 @@ export const SettingsModelsPage: React.FC<{
                       they name, so deleting the last Source may not remove the only
                       route to either record. */}
                   <HubTabs tab={tab} onChange={setTab} />
-                  {tab === 'quota' ? <QuotaTab
+                  {tab === 'quota' ? <MemoQuotaTab
                       quota={quotaRead}
                       refreshing={refreshingQuota}
-                      onRefresh={() => refreshQuotaAndSources()}
+                      onRefresh={handleQuotaRefresh}
                       refreshingSourceId={refreshingQuotaSource}
-                      onRefreshAccount={(sourceId) => void refreshQuotaAndSources(false, sourceId)}
+                      onRefreshAccount={handleQuotaRefreshAccount}
                       resetCardPhases={resetCardPhases}
                       onResetCardIntent={onResetCardIntent}
                       canUseResetCards={capabilities.can_use_model_hub_reset_cards}
                       onRetry={retryQuota}
-                      onRequestReauth={(sourceId) => {
-                        const target = sources.find((source) => source.id === sourceId);
-                        if (target && canReauth(target)) {
-                          quotaReauthOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-                          setQuotaReauthSource(target);
-                          return;
-                        }
-                        // Not a Source this page can sign in again: show it instead.
-                        const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-                        selectSource({ sourceId, returnFocus: () => opener });
-                      }}
+                      onRequestReauth={handleQuotaRequestReauth}
                     />
-                    : tab === 'tools' ? <ToolsTab read={hostedTools.read} sources={sources} pending={hostedTools.pending} onSave={(tool, body) => void hostedTools.save(tool, body)} onClear={(tool, body) => void hostedTools.clear(tool, body)} onRetry={() => void hostedTools.refresh()} onAddService={openSearchServices} onOpenService={openSearchSource} onRetryService={(sourceId) => void hostedTools.retryService(sourceId)} onRetryFetch={(sourceId) => void hostedTools.retryFetch(sourceId)} />
+                    : tab === 'tools' ? <ToolsTab read={hostedTools.read} sources={sources} pending={hostedTools.pending} onSave={handleToolsSave} onClear={handleToolsClear} onRetry={handleToolsRetry} onAddService={openSearchServices} onOpenService={openSearchSource} onRetryService={handleToolsRetryService} onRetryFetch={handleToolsRetryFetch} />
                     : tab === 'usage' ? <UsageTab usage={usageRead} windowKey={usageWindow} onWindowChange={setUsageWindow} onRetry={retryUsage} />
-                    : tab === 'logs' ? <RecentSwitchesCard events={eventsRead} sources={sourcesRead} onRetry={retryEvents} loadingMore={loadingEvents} onLoadMore={loadOlderEvents} />
+                    : tab === 'logs' ? <MemoRecentSwitchesCard events={eventsRead} sources={sourcesRead} onRetry={retryEvents} loadingMore={loadingEvents} onLoadMore={loadOlderEvents} />
                     : <div className="model-hub-overview">
                     <div className="model-hub-overview-body">
                       <div ref={overviewRef} className="model-hub-overview-grid relative flex flex-col gap-4">
@@ -1702,7 +1860,7 @@ export const SettingsModelsPage: React.FC<{
                           onOpenChange={(open) => { if (!open) closeSubscriptionPicker(); }}
                         >
                           <PopoverAnchor virtualRef={subscriptionAnchorRef} />
-                          <SourcesCard read={sourcesDisplayRead} searchTool={searchTool} activeBackends={activeBackends} retryRef={sourcesRetryRef} retryDisabled={routeCommitStatus?.pending === true} readFailureCopy={routeCommitStatus?.failed.has('sources') ? t('settings.models.routeDialog.impact.refreshFail') : undefined} onRetry={() => routeCommitStatus?.failed.has('sources') ? retryRouteCommit() : void retrySources()} onOpenSource={(source, opener) => selectSource({ sourceId: source.id, returnFocus: () => opener })} onAddApiKey={(opener) => { apiKeyTriggerRef.current = opener; setApiKeyOpen(true); }} onAddSubscription={toggleSubscriptionPicker} subscriptionPickerOpen={subscriptionPickerOpen} subscriptionTriggerRef={subscriptionTriggerRef} />
+                          <MemoSourcesCard read={sourcesDisplayRead} searchTool={searchTool} activeBackends={activeBackends} retryRef={sourcesRetryRef} retryDisabled={routeCommitStatus?.pending === true} readFailureCopy={routeCommitFailedSources ? t('settings.models.routeDialog.impact.refreshFail') : undefined} onRetry={handleSourcesRetry} onOpenSource={handleOpenSourceFromCard} onAddApiKey={handleAddApiKeyFromCard} onAddSubscription={toggleSubscriptionPicker} subscriptionPickerOpen={subscriptionPickerOpen} subscriptionTriggerRef={subscriptionTriggerRef} />
                           <PopoverContent
                             role="menu"
                             aria-label={t('settings.models.upstream.addSubscription')}
@@ -1773,14 +1931,15 @@ export const SettingsModelsPage: React.FC<{
                           </PopoverContent>
                         </Popover>
                         <div className="hidden xl:block" aria-hidden="true" />
-                        <GatewayModule supply={installedSupplyRead} switchedOff={switchedOffAgents} noProviders={noModelProviders} retryRef={supplyRetryRef} retryDisabled={routeCommitStatus?.pending === true} readFailureCopy={routeCommitStatus?.failed.has('agents') ? t('settings.models.routeDialog.impact.refreshFail') : undefined} sources={sources} chains={chains} runtime={runtime} runtimeSnapshot={retainedRuntime} onRetry={() => routeCommitStatus?.failed.has('agents') ? retryRouteCommit() : void retrySupply()} pendingBackends={agentWrites} switchFailures={switchFailures} connectingBackend={adoptAgent?.backend ?? null} onConnectHub={switchToGateway} onSwitchDirect={switchToDirect} onOpenModels={(agent) => { catalogOriginRef.current = null; setCatalogFocus(null); setMenuBackend(agent.backend); }} onAddModels={(agent) => setAddBackend(agent.backend)} onOpenOrder={(agent) => setOrderBackend(agent.backend)} onOpenRoute={(agent, modelId, opener) => setRouteTarget({ agent, modelId, opener })} onProbeSettled={(agent) => void refreshAgentChains(agent)} onOpenAgent={openAgentDefinition} />
-                        <SupplyGraph containerRef={overviewRef} relations={supplyRelations} />
+                        <MemoGatewayModule supply={installedSupplyRead} switchedOff={switchedOffAgents} noProviders={noModelProviders} retryRef={supplyRetryRef} retryDisabled={routeCommitStatus?.pending === true} readFailureCopy={routeCommitFailedAgents ? t('settings.models.routeDialog.impact.refreshFail') : undefined} sources={sources} chains={chains} runtime={runtime} runtimeSnapshot={retainedRuntime} onRetry={handleGatewayRetry} pendingBackends={agentWrites} switchFailures={switchFailures} connectingBackend={adoptAgent?.backend ?? null} onConnectHub={switchToGateway} onSwitchDirect={switchToDirect} onOpenModels={handleOpenModels} onAddModels={handleAddModels} onOpenOrder={handleOpenOrder} onOpenRoute={handleOpenRoute} onProbeSettled={handleProbeSettled} onOpenAgent={openAgentDefinition} />
+                        <MemoSupplyGraph containerRef={overviewRef} relations={supplyRelations} />
                       </div>
-                      <SupplyLegend relations={supplyRelations} />
+                      <MemoSupplyLegend relations={supplyRelations} />
                     </div>
                   </div>}
                 </div>}
       {runtimeConfigurationVisible && <>
+      {mountSourceDetailDialog && (
       <Dialog open={sourceDetailOpen} onOpenChange={(open) => { if (!open) selectSource(null); }}>
         <DialogContent
           mobileSheetHeight="tall"
@@ -1815,37 +1974,38 @@ export const SettingsModelsPage: React.FC<{
         >
           <DialogTitle className="sr-only">{selectedSource?.display_name ?? t('settings.models.sourceDetail.gone')}</DialogTitle>
           <DialogDescription className="sr-only">{t('settings.models.sourceDetail.footnote')}</DialogDescription>
-          {selectedSource
+          {selectedSource && selectedSourceTrackMutation
             ? <SourceDetailPanel
                 key={selectedSource.id}
                 source={selectedSource}
                 serviceView={serviceDetailView}
-                onManageSource={() => setServiceDetailView(false)}
-                onOpenUsage={() => { selectSource(null); setTab('usage'); }}
-                onRefreshQuota={() => refreshQuotaAndSources(true)}
-                onSaveFetch={(body) => void hostedTools.save('web_fetch', body)}
-                onRetryFetch={(sourceId) => void hostedTools.retryFetch(sourceId)}
-                onSaveSearch={(body) => void hostedTools.save('web_search', body)}
-                onRetryService={(sourceId) => void hostedTools.retryService(sourceId)}
+                onManageSource={handleSourceDetailManageSource}
+                onOpenUsage={handleSourceDetailOpenUsage}
+                onRefreshQuota={handleSourceDetailRefreshQuota}
+                onSaveFetch={handleSourceDetailSaveFetch}
+                onRetryFetch={handleToolsRetryFetch}
+                onSaveSearch={handleSourceDetailSaveSearch}
+                onRetryService={handleToolsRetryService}
                 hostedTools={hostedTools.read}
-                onRetryHostedTools={() => void hostedTools.refresh()}
+                onRetryHostedTools={handleToolsRetry}
                 hostedPending={hostedTools.pending}
                 // A chip clears its own (Source, model); the answer is the hosted-tools read, which owns that evidence.
-                onClearHostedRefusal={(tool, modelId) => void hostedTools.clear(tool, { source_id: selectedSource.id, model_id: modelId })}
+                onClearHostedRefusal={handleSourceDetailClearHostedRefusal}
                 activeBackends={activeBackends}
                 headingRef={sourceDetailHeadingRef}
-                trackMutation={trackSourceMutation(selectedSource.id)}
+                trackMutation={selectedSourceTrackMutation}
                 onReauth={setReauthSource}
                 onMutationCommitted={presentSourceMutationAndTools}
               />
             : <section className="grid min-h-0 flex-1 place-items-center px-5 py-12 text-center text-[12px] text-muted">{t('settings.models.sourceDetail.gone')}</section>}
         </DialogContent>
       </Dialog>
+      )}
       {searchServiceOpen && searchServicesActive(searchTool) && searchTool && <AddSearchServiceDialog onEnableService={(sourceId) => { void hostedTools.save('web_search', { services: { [sourceId]: { enabled: true } } }); setSearchServiceOpen(false); }} tool={searchTool} fetchTool={fetchTool} pending={hostedTools.pending.has('web_search')} sourceReads={sourceCollectionReads} onClose={() => setSearchServiceOpen(false)} onAdded={(created) => void sourceAdded(created)} onViewOrder={() => { setSearchServiceOpen(false); setTab('tools'); }} onOpenSource={(sourceId) => {
         setSearchServiceOpen(false);
         selectSource({ sourceId, returnFocus: () => apiKeyTriggerRef.current, serviceView: true });
       }} />}
-      <AddApiKeyDialog open={apiKeyOpen} sourceReads={sourceCollectionReads} onClose={() => setApiKeyOpen(false)} onAdded={(created) => void sourceAdded(created)} />
+      {mountApiKeyDialog && <AddApiKeyDialog open={apiKeyOpen} sourceReads={sourceCollectionReads} onClose={() => setApiKeyOpen(false)} onAdded={(created) => void sourceAdded(created)} />}
       {subscriptionVendor && (
         <OAuthConnectDialog
           open
@@ -1911,6 +2071,7 @@ export const SettingsModelsPage: React.FC<{
           }}
         />
       )}
+      {routeSelection && (
       <RouteChainDialog
         selection={routeSelection}
         covered={orderBackend !== null}
@@ -1973,6 +2134,7 @@ export const SettingsModelsPage: React.FC<{
           })();
         }}
       />
+      )}
       </>}
       {migrationOpen && (
         <MigrationDialog
