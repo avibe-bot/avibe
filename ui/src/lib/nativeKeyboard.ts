@@ -121,7 +121,7 @@ function applySafariScrollPadding(
 function revealComposerInViewport(
   target: HTMLElement,
   overrideRef: { current: ScrollPaddingOverride | null },
-  options: { smooth: boolean; preservePadding?: boolean; pressingInside?: boolean },
+  options: { smooth: boolean },
 ): void {
   if (!target.isConnected) {
     releaseScrollPadding(overrideRef);
@@ -129,25 +129,7 @@ function revealComposerInViewport(
   }
   const focused = document.activeElement;
   if (!isTextField(focused) || !target.contains(focused)) {
-    if (!options.preservePadding) {
-      releaseScrollPadding(overrideRef);
-      return;
-    }
-    // Preserve padding undisturbed while a press is active inside the composer;
-    // once released onto a non-editable composer button (e.g. voice stop),
-    // reconcile existing padding against viewport geometry so closing the
-    // keyboard releases the temporary bottom space right away.
-    if (!options.pressingInside && overrideRef.current) {
-      const viewport = window.visualViewport;
-      const visibleBottom = (viewport?.offsetTop ?? 0) + viewportHeight(viewport);
-      const containerRect = overrideRef.current.container.getBoundingClientRect();
-      const keyboardOverlap = Math.max(0, Math.round(containerRect.bottom - visibleBottom));
-      applySafariScrollPadding(
-        overrideRef.current.container,
-        keyboardOverlap > 0 ? keyboardOverlap + COMPOSER_BOTTOM_GAP : 0,
-        overrideRef,
-      );
-    }
+    releaseScrollPadding(overrideRef);
     return;
   }
 
@@ -351,7 +333,6 @@ export function useKeepComposerAboveKeyboard(
     const viewport = window.visualViewport;
     const paddingOverride: { current: ScrollPaddingOverride | null } = { current: null };
     let tracking = false;
-    let pressingInside = false;
     let raf = 0;
     let secondRaf = 0;
     let settleTimer = 0;
@@ -367,16 +348,9 @@ export function useKeepComposerAboveKeyboard(
       settleTimer = 0;
     };
 
-    const staysInsideComposer = (node: EventTarget | null): boolean =>
-      node instanceof Element && target.contains(node);
-
     const runReveal = (smooth: boolean) => {
       if (!target.isConnected) return;
-      revealComposerInViewport(target, paddingOverride, {
-        smooth,
-        preservePadding: pressingInside || staysInsideComposer(document.activeElement),
-        pressingInside,
-      });
+      revealComposerInViewport(target, paddingOverride, { smooth });
     };
 
     const scheduleImmediate = (smooth: boolean) => {
@@ -454,45 +428,22 @@ export function useKeepComposerAboveKeyboard(
       releaseScrollPadding(paddingOverride);
     };
 
-    const scheduleBlurRelease = () => {
-      window.clearTimeout(blurTimer);
-      blurTimer = window.setTimeout(() => {
-        blurTimer = 0;
-        if (pressingInside || staysInsideComposer(document.activeElement)) return;
-        stopTracking();
-      }, 120);
-    };
-
-    const onPressStart = () => {
-      if (!tracking) return;
-      pressingInside = true;
-      window.clearTimeout(blurTimer);
-      blurTimer = 0;
-    };
-
-    const onPressEnd = () => {
-      if (!pressingInside) return;
-      pressingInside = false;
-      if (!staysInsideComposer(document.activeElement)) {
-        scheduleBlurRelease();
-      } else if (!isTextField(document.activeElement)) {
-        runReveal(false);
-      }
-    };
-
     const onFocusIn = (event: FocusEvent) => {
       if (isTextField(event.target instanceof Element ? event.target : null)) {
         startTracking();
-      } else if (tracking && staysInsideComposer(event.target)) {
-        window.clearTimeout(blurTimer);
-        blurTimer = 0;
       }
     };
 
     const onFocusOut = (event: FocusEvent) => {
-      if (staysInsideComposer(event.relatedTarget)) return;
-      if (pressingInside) return;
-      scheduleBlurRelease();
+      const next = event.relatedTarget instanceof Element ? event.relatedTarget : null;
+      if (next && target.contains(next) && isTextField(next)) return;
+      window.clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        blurTimer = 0;
+        const active = document.activeElement;
+        if (isTextField(active) && target.contains(active)) return;
+        stopTracking();
+      }, 120);
     };
 
     triggerRef.current = () => {
@@ -502,12 +453,6 @@ export function useKeepComposerAboveKeyboard(
       }
     };
 
-    target.addEventListener('pointerdown', onPressStart, true);
-    target.addEventListener('touchstart', onPressStart, true);
-    window.addEventListener('pointerup', onPressEnd, true);
-    window.addEventListener('pointercancel', onPressEnd, true);
-    window.addEventListener('touchend', onPressEnd, true);
-    window.addEventListener('touchcancel', onPressEnd, true);
     target.addEventListener('focusin', onFocusIn);
     target.addEventListener('focusout', onFocusOut);
 
@@ -517,14 +462,7 @@ export function useKeepComposerAboveKeyboard(
 
     return () => {
       triggerRef.current = () => undefined;
-      pressingInside = false;
       window.clearTimeout(blurTimer);
-      target.removeEventListener('pointerdown', onPressStart, true);
-      target.removeEventListener('touchstart', onPressStart, true);
-      window.removeEventListener('pointerup', onPressEnd, true);
-      window.removeEventListener('pointercancel', onPressEnd, true);
-      window.removeEventListener('touchend', onPressEnd, true);
-      window.removeEventListener('touchcancel', onPressEnd, true);
       target.removeEventListener('focusin', onFocusIn);
       target.removeEventListener('focusout', onFocusOut);
       stopTracking();

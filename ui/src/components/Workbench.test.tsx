@@ -509,10 +509,9 @@ describe('the soft keyboard (ui/design: home/home/z-keyboard-phone)', () => {
     }
   });
 
-  it('keeps the held height across focus moves and WebKit presses inside the composer', async () => {
+  it('keeps the held height when focus moves to a control inside the composer and releases outside', async () => {
     viewport.desktop = false;
     Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
-    vi.useFakeTimers();
     vi.resetModules();
     try {
       const { HomeLayout } = await import('./home/HomeLayout');
@@ -538,39 +537,10 @@ describe('the soft keyboard (ui/design: home/home/z-keyboard-phone)', () => {
       fireEvent.focusOut(draft, { relatedTarget: sendBtn });
       expect(page.style.minHeight).toBe('700px');
 
-      // iOS WebKit press on Send: pointerdown inside composer, then focusout with
-      // relatedTarget === null before click lands -> still held until tap settles.
-      fireEvent.pointerDown(sendBtn);
-      fireEvent.focusOut(draft, { relatedTarget: null });
-      expect(page.style.minHeight).toBe('700px');
-      fireEvent.pointerUp(window);
-      expect(page.style.minHeight).toBe('700px');
-
-      // After the tap settles with focus outside the composer, height releases.
-      act(() => { vi.advanceTimersByTime(200); });
-      expect(page.style.minHeight).toBe('');
-
-      // Refocus, press inside composer, then tap outside -> releases immediately on outside press.
-      fireEvent.focusIn(draft);
-      expect(page.style.minHeight).toBe('700px');
-      fireEvent.pointerDown(sendBtn);
-      fireEvent.focusOut(draft, { relatedTarget: null });
-      fireEvent.pointerUp(window);
-      fireEvent.pointerDown(outsideBtn);
-      expect(page.style.minHeight).toBe('');
-
-      // Pointer release followed by programmatic focus inside composer (e.g. voice finish)
-      // clears the settle timer without leaving press state stuck: a later keyboard blur
-      // releases minHeight immediately.
-      fireEvent.focusIn(draft);
-      expect(page.style.minHeight).toBe('700px');
-      fireEvent.pointerDown(sendBtn);
-      fireEvent.pointerUp(window);
-      fireEvent.focusIn(sendBtn);
+      // Moving focus outside [data-composer-root] releases held height immediately.
       fireEvent.focusOut(sendBtn, { relatedTarget: outsideBtn });
       expect(page.style.minHeight).toBe('');
     } finally {
-      vi.useRealTimers();
       Reflect.deleteProperty(navigator, 'maxTouchPoints');
       vi.resetModules();
     }
