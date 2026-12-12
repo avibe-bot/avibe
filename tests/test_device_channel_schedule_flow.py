@@ -1,6 +1,7 @@
 """The CLI and native route share a lease and recheck authority inside the releasing transaction."""
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -561,7 +562,7 @@ def test_archive_during_prepare_prevents_release(paired_flow):
 
 
 @pytest.fixture
-def existing_private_flow(tmp_path, monkeypatch, request, tagged_device_seed):
+def existing_private_flow(tmp_path, monkeypatch, request, tagged_device_seed, layout):
     import shutil
     from config import paths
     from config.v2_config import V2Config
@@ -580,16 +581,45 @@ def existing_private_flow(tmp_path, monkeypatch, request, tagged_device_seed):
     assert original.is_file() and not original.samefile(seed / 'state/mobile/mobile.sqlite3')
     with started_pair(monkeypatch, V2Config.default(), test_root=tmp_path) as source:
         assert source.existing_store().path == original and original.is_file()
+    if layout == 'restored-empty':
+        from core.private_fs import ensure_private_directory
+
+        # Restore the whole paired home so its registry and private seals move together.
+        restored_home = tmp_path / 'restored-private'
+        # copytree preserves POSIX modes. Windows children inherit the destination ACL.
+        ensure_private_directory(restored_home)
+        shutil.copytree(home, restored_home, dirs_exist_ok=True)
+        monkeypatch.setenv('AVIBE_HOME', str(restored_home))
+        assert not paths.get_sqlite_state_path().samefile(registry)
+        restored = mobile_store_path()
+        assert not restored.samefile(original)
+        original = restored
     return _started_flow(monkeypatch, request), original
 
 
-@pytest.mark.parametrize('layout', ['original-empty', 'absent', 'foreign', 'generation-name', 'named-in-main'])
-def test_poll_only_reports_empty_for_verified_original(existing_private_flow, layout, monkeypatch):
+@pytest.mark.parametrize('layout', [
+    'original-empty',
+    'restored-empty',
+    'absent',
+    'foreign-private',
+    pytest.param('foreign-nonprivate', marks=pytest.mark.skipif(os.name == 'nt', reason='POSIX mode check')),
+    'generation-name',
+    'named-in-main',
+])
+def test_poll_only_reports_empty_for_verified_store(existing_private_flow, layout, monkeypatch):
     import sqlite3
     from pathlib import Path
-    from urllib.parse import unquote, urlsplit
+    from stat import S_IMODE
+    from urllib.parse import parse_qsl, urlsplit
+    from urllib.request import url2pathname
+
+    from storage.device_cutover import SealedMobileStore
+
     (_, _, _, post), path = existing_private_flow
+    verified_empty = layout in ('original-empty', 'restored-empty')
+    expects_read = verified_empty or layout == 'foreign-private'
     displaced = path.with_name('device-' + 'a'*32 + '.sqlite3')
+    saved = path.with_name('saved-original.sqlite3')
     if layout in ('generation-name', 'named-in-main'):
         # Even the original bytes and inode at a generation-looking name are not authority.
         path.rename(displaced)
@@ -598,31 +628,61 @@ def test_poll_only_reports_empty_for_verified_original(existing_private_flow, la
             with get_cached_sqlite_engine().begin() as db:
                 db.exec_driver_sql('INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?)',
                                    ('fixture.untrusted.private_filename', json.dumps(displaced.name), '0'))
-    elif layout != 'original-empty':
-        path.rename(path.with_name('saved-original.sqlite3'))
-    if layout == 'foreign':
-        path.write_bytes(b'foreign data; do not open')
+    elif not verified_empty:
+        path.rename(saved)
+    if layout in ('foreign-private', 'foreign-nonprivate'):
+        path.write_bytes(b'foreign fixture data')
+        if os.name != 'nt':
+            mode = 0o600 if layout == 'foreign-private' else 0o644
+            path.chmod(mode)
+            assert S_IMODE(path.stat().st_mode) == mode
+
+    entries = set(path.parent.iterdir())
+    stored = {p: (p.read_bytes(), p.stat().st_mode) for p in (path, saved, displaced) if p in entries}
+    private_opens = []
     connect = sqlite3.connect
+    transaction = SealedMobileStore.transaction
+
+    def checked_transaction(store, **options):
+        assert verified_empty and store.path == path
+        assert options.get('read_only') is True and not options.get('exclusive')
+        return transaction(store, **options)
+
     def checked_connect(database, *args, **kwargs):
         name = str(database)
-        target = Path(unquote(urlsplit(name).path) if name.startswith('file:') else name)
-        if layout != 'original-empty' and target.parent == path.parent:
-            pytest.fail('private SQLite open without a verified original')
+        uri = urlsplit(name) if name.startswith('file:') else None
+        target = Path(url2pathname(uri.path) if uri else name)
+        if target.is_relative_to(path.parent):
+            mode = parse_qsl(uri.query) if uri is not None and kwargs.get('uri') is True else []
+            private_opens.append((target, mode))
+            # Only a verified store can proceed past the read-only seal probe
+            # to the existing-file queue inspection guarded above.
+            allowed = mode == [('mode', 'ro')] or (verified_empty and mode == [('mode', 'rw')])
+            if not (expects_read and target == path and allowed):
+                pytest.fail('unexpected private SQLite open during poll')
         return connect(database, *args, **kwargs)
-    monkeypatch.setattr(sqlite3, 'connect', checked_connect)
-    response = post(routes.CLAIM_PATH, {'wait_seconds':0,'allow_create':True,'exclude':[]})
-    if layout == 'original-empty':
-        assert (response.status_code, response.json()) == (200, {'device_channel': 1, 'requests':[]})
+
+    with monkeypatch.context() as guard:
+        guard.setattr(sqlite3, 'connect', checked_connect)
+        guard.setattr(SealedMobileStore, 'transaction', checked_transaction)
+        response = post(routes.CLAIM_PATH, {'wait_seconds':0,'allow_create':True,'exclude':[]})
+
+    if verified_empty:
+        assert private_opens and private_opens[0] == (path, [('mode', 'ro')])
+    elif expects_read:
+        assert private_opens and all(entry == (path, [('mode', 'ro')]) for entry in private_opens)
+    else:
+        assert private_opens == []
+    assert set(path.parent.iterdir()) == entries
+    assert {p: (p.read_bytes(), p.stat().st_mode) for p in stored} == stored
+    if verified_empty:
+        assert response.status_code == 200
+        assert response.json() == {'device_channel': 1, 'requests': []}
         with paired_store().transaction(read_only=True) as db:
             assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='channel_requests'").fetchone()
     else:
-        assert (response.status_code, response.json()) == (503, {'device_channel': 1, 'ok':False, 'code':'private_storage_unavailable'})
-        if layout == 'foreign':
-            assert path.read_bytes() == b'foreign data; do not open'
-        else:
-            assert not path.exists()
-        if layout in ('generation-name', 'named-in-main'):
-            assert displaced.is_file() and not any(displaced.parent.glob(displaced.name + '-*'))
+        assert response.status_code == 503
+        assert response.json() == {'device_channel': 1, 'ok': False, 'code': 'private_storage_unavailable'}
 
 
 @pytest.mark.parametrize('wake,expected', [('allowed', 200), ('stale', 503), ('veto', 503), ('retired', 403)])
