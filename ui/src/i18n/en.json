@@ -7219,6 +7219,7 @@
       "setupDone": "Passkey set up. Choose View or copy value again.",
       "errors": {
         "popupBlocked": "Allow popups for this site so passkey verification can open.",
+        "binaryValue": "This value is binary data and cannot be viewed or copied as text.",
         "reboxUnavailable": "Update Avibe to view or copy Standard values.",
         "sandboxUnavailable": "Update Avibe to view or copy Standard values.",
         "expired": "Verification timed out. Try again.",

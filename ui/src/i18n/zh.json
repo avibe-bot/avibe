@@ -7219,6 +7219,7 @@
       "setupDone": "通行密钥已设置。请再次选择「查看或复制值」。",
       "errors": {
         "popupBlocked": "请允许此站点打开弹窗以完成通行密钥验证。",
+        "binaryValue": "这个值是二进制数据，无法以文本查看或复制。",
         "reboxUnavailable": "请更新 Avibe 后再查看或复制标准档的值。",
         "sandboxUnavailable": "请更新 Avibe 后再查看或复制标准档的值。",
         "expired": "验证已超时，请重试。",

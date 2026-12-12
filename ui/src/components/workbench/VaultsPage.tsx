@@ -1150,6 +1150,7 @@ export const VaultsPage: React.FC = () => {
         const messageByReason: Partial<Record<StandardRevealFailure, string>> = {
           popup_blocked: t('vaults.standardReveal.errors.popupBlocked'),
           browser_fallback: t('vaults.reveal.browserFallback'),
+          binary_value: t('vaults.standardReveal.errors.binaryValue'),
           rebox_unavailable: t('vaults.standardReveal.errors.reboxUnavailable'),
           sandbox_unavailable: t('vaults.standardReveal.errors.sandboxUnavailable'),
           expired: t('vaults.standardReveal.errors.expired'),

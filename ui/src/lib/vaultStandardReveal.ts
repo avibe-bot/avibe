@@ -27,6 +27,7 @@ export type StandardRevealFailure =
   | 'cancelled'
   | 'popup_blocked'
   | 'browser_fallback'
+  | 'binary_value'
   | 'rebox_unavailable'
   | 'sandbox_unavailable'
   | 'unavailable'
@@ -224,7 +225,10 @@ export async function revealStandardSecret(
       defaultField: done.default_field,
       items: revealed,
     };
-  } catch {
+  } catch (error) {
+    if (errorCode(error) === 'non_utf8_value') {
+      return { ok: false, reason: 'binary_value' };
+    }
     return { ok: false, reason: 'failed' };
   } finally {
     keypair.destroy();

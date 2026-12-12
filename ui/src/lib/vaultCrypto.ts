@@ -722,7 +722,16 @@ export async function generateStandardRevealKeypair(): Promise<StandardRevealKey
       );
       const plainBytes = new Uint8Array(plainBuf);
       try {
-        return decoder.decode(plainBytes);
+        try {
+          return decoder.decode(plainBytes);
+        } catch (decodeErr) {
+          if (decodeErr instanceof TypeError) {
+            throw Object.assign(new Error('standard reveal value is not valid UTF-8 text'), {
+              code: 'non_utf8_value',
+            });
+          }
+          throw decodeErr;
+        }
       } finally {
         plainBytes.fill(0);
       }

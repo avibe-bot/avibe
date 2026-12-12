@@ -279,4 +279,38 @@ describe('revealStandardSecret', () => {
       revealStandardSecret(api, async () => oldSandbox, 'PHONE_PROXY_PASSWORD', 'win_1'),
     ).resolves.toEqual({ ok: false, reason: 'sandbox_unavailable' });
   });
+
+  it('reports binary_value when a Standard secret contains non-UTF-8 bytes', async () => {
+    const api = {
+      createVaultStandardRevealChallenge: vi.fn(async (_name: string, payload: { recipient_public_key: string }) => ({
+        ok: true,
+        context: await makeContextFor(payload.recipient_public_key),
+      })),
+      completeVaultStandardReveal: vi.fn(async (_name: string, payload: { recipient_public_key: string }) => {
+        const ctx = await standardRevealBlindBoxContext(
+          'stdrev_test_01',
+          'PHONE_PROXY_PASSWORD',
+          base64ToBytes(payload.recipient_public_key),
+        );
+        const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0x00, 0x80]);
+        const blind_box = await sealBlindBox(invalidUtf8, payload.recipient_public_key, ctx);
+        return {
+          ok: true,
+          request_id: 'stdrev_test_01',
+          secret: 'PHONE_PROXY_PASSWORD',
+          default_field: 'value',
+          items: [{ field: 'value', name: 'PHONE_PROXY_PASSWORD', blind_box }],
+        };
+      }),
+    };
+    const sandbox = {
+      authorizeStandardReveal: vi.fn(async ({ context }: { context: StandardRevealContext }) => ({
+        challengeId: context.challengeId,
+        assertion: VALID_ASSERTION,
+      })),
+    };
+    await expect(
+      revealStandardSecret(api, async () => sandbox, 'PHONE_PROXY_PASSWORD', 'win_1'),
+    ).resolves.toEqual({ ok: false, reason: 'binary_value' });
+  });
 });

@@ -174,6 +174,26 @@ describe('VaultStandardRevealDialog', () => {
     });
     expect(writeText).toHaveBeenCalledWith('demo-user');
   });
+
+  it('keeps prototype-named fields masked initially and preserves multiline whitespace on Show', () => {
+    const multiline = '  line1\n  line2  ';
+    render(
+      <VaultStandardRevealDialog
+        open
+        onClose={vi.fn()}
+        secretName="EDGE_SECRET"
+        defaultField="constructor"
+        items={[{ field: 'constructor', name: 'EDGE_SECRET', value: multiline }]}
+      />,
+    );
+
+    const box = screen.getByTestId('standard-reveal-value-constructor');
+    expect(box.textContent).toBe('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'vaults.standardReveal.show' }));
+    expect(box.textContent).toBe(multiline);
+    expect(box.className).toContain('whitespace-pre-wrap');
+  });
 });
 
 describe('VaultStandardRevealSetupDialog', () => {

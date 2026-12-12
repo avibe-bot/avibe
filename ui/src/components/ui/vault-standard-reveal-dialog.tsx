@@ -34,7 +34,7 @@ function VaultStandardRevealDialogBody({
 }: Omit<VaultStandardRevealDialogProps, 'open'>) {
   const { t } = useTranslation();
   const [secondsLeft, setSecondsLeft] = useState(AUTO_CLEAR_SECONDS);
-  const [revealedFields, setRevealedFields] = useState<Record<string, boolean>>({});
+  const [revealedFields, setRevealedFields] = useState<Set<string>>(() => new Set());
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [hasCopied, setHasCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -54,7 +54,7 @@ function VaultStandardRevealDialogBody({
 
   const handleClose = useCallback(() => {
     clearCopyTimer();
-    setRevealedFields({});
+    setRevealedFields(new Set());
     setCopiedField(null);
     setHasCopied(false);
     setCopyError(false);
@@ -117,7 +117,12 @@ function VaultStandardRevealDialogBody({
   }, []);
 
   const toggleReveal = useCallback((field: string) => {
-    setRevealedFields((prev) => ({ ...prev, [field]: !prev[field] }));
+    setRevealedFields((prev) => {
+      const next = new Set(prev);
+      if (next.has(field)) next.delete(field);
+      else next.add(field);
+      return next;
+    });
   }, []);
 
   const multiField = items.length > 1;
@@ -151,7 +156,7 @@ function VaultStandardRevealDialogBody({
         <div className="max-h-[46vh] overflow-y-auto rounded-xl border border-edge bg-card">
           <div className="divide-y divide-border">
             {items.map((item) => {
-              const revealed = Boolean(revealedFields[item.field]);
+              const revealed = revealedFields.has(item.field);
               const copied = copiedField === item.field;
               const isDefault = multiField && item.field === defaultField;
               const fieldLabel = isDefault
@@ -171,7 +176,7 @@ function VaultStandardRevealDialogBody({
                   <div
                     className={cn(
                       'rounded-lg border border-edge bg-field px-3 py-2 font-mono text-sm text-foreground',
-                      revealed ? 'break-all select-all' : 'flex items-center gap-1.5 py-3 select-none',
+                      revealed ? 'whitespace-pre-wrap break-all select-all' : 'flex items-center gap-1.5 py-3 select-none',
                     )}
                     data-testid={`standard-reveal-value-${item.field}`}
                   >
