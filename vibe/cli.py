@@ -16,6 +16,7 @@ import select as select_module
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -11408,14 +11409,30 @@ class _AgentRunOutputBridge:
 
     @staticmethod
     def _open_fifo_writer(path: Path, stop_event: threading.Event) -> int | None:
+        flags = os.O_WRONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
         while not stop_event.is_set():
             try:
-                return os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                fd = os.open(path, flags)
             except OSError as exc:
                 if exc.errno in {errno.ENXIO, errno.ENOENT}:
                     time.sleep(0.01)
                     continue
-                return
+                return None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISFIFO(st.st_mode):
+                    os.close(fd)
+                    return None
+                if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                    os.close(fd)
+                    return None
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return None
+            return fd
         return None
 
     @staticmethod
@@ -11459,6 +11476,9 @@ class _AgentRunOutputBridge:
         return b""
 
 
+_SHELL_READONLY_ENV_NAMES = frozenset({"UID", "EUID", "PPID", "BASHOPTS", "SHELLOPTS", "BASH_VERSINFO"})
+
+
 def _is_shell_env_name(name: str) -> bool:
     if not name or not (name[0] == "_" or "A" <= name[0] <= "Z" or "a" <= name[0] <= "z"):
         return False
@@ -11469,7 +11489,7 @@ def _shell_env_exports(env: Mapping[str, str], *, exclude: set[str] | None = Non
     excluded = exclude or set()
     lines: list[str] = []
     for name, value in env.items():
-        if name in excluded:
+        if name in excluded or name in _SHELL_READONLY_ENV_NAMES:
             continue
         if not _is_shell_env_name(name) or "\x00" in value:
             continue
@@ -11495,6 +11515,7 @@ def _agent_run_command(
     """
 
     shell = shutil.which("sh") or "/bin/sh"
+    cat_binary = shlex.quote(shutil.which("cat") or "/bin/cat")
     env_binary = shlex.quote(shutil.which("env") or "/usr/bin/env")
     grep_binary = shlex.quote(shutil.which("grep") or "/usr/bin/grep")
     sed_binary = shlex.quote(shutil.which("sed") or "/usr/bin/sed")
@@ -11505,17 +11526,28 @@ def _agent_run_command(
         if not has_path_separator and (resolved := shutil.which(executable)):
             child_argv[0] = resolved
     if stdout_path and stderr_path and stdin_path and env_path and keep_env_path:
+        # Read the env FIFO through cat rather than `. "$env_file"`: macOS /bin/sh
+        # (bash 3.2) checks fstat().st_size on `.` and silently reads 0 bytes from
+        # a FIFO, dropping the entire caller environment after the unset loop.
         return [
             shell,
             "-c",
             (
-                'stdout_fifo=$1; stderr_fifo=$2; stdin_fifo=$3; env_file=$4; keep_env_file=$5; cwd=$6; shift 6; '
-                'exec <"$stdin_fifo" >"$stdout_fifo" 2>"$stderr_fifo"; '
-                f'for name in $({env_binary} | {sed_binary} "s/=.*//"); do '
-                'case "$name" in ""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*|[0123456789]*) continue;; esac; '
-                f'if ! {grep_binary} -Fqx "$name" "$keep_env_file"; then unset "$name"; fi; '
+                '__avibe_vr_out=$1; __avibe_vr_err=$2; __avibe_vr_in=$3; '
+                '__avibe_vr_env=$4; __avibe_vr_keep=$5; __avibe_vr_cwd=$6; shift 6; '
+                'exec <"$__avibe_vr_in" >"$__avibe_vr_out" 2>"$__avibe_vr_err"; '
+                f'for __avibe_vr_name in $({env_binary} | {sed_binary} "s/=.*//"); do '
+                'case "$__avibe_vr_name" in ""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*|[0123456789]*) continue;; esac; '
+                f'if ! {grep_binary} -Fqx "$__avibe_vr_name" "$__avibe_vr_keep"; then unset "$__avibe_vr_name"; fi; '
                 'done; '
-                '. "$env_file"; cd "$cwd" || exit 125; exec "$@"'
+                '[ ! -L "$__avibe_vr_env" ] && [ -p "$__avibe_vr_env" ] || exit 125; '
+                f'__avibe_vr_script=$({cat_binary} "$__avibe_vr_env") || exit 125; '
+                'set -- "$__avibe_vr_cwd" "$__avibe_vr_script" "$@"; '
+                'unset __avibe_vr_out __avibe_vr_err __avibe_vr_in __avibe_vr_env __avibe_vr_keep __avibe_vr_cwd __avibe_vr_name __avibe_vr_script; '
+                'eval "$2" || exit 125; '
+                'cd "$1" || exit 125; '
+                'shift 2; '
+                'exec "$@"'
             ),
             "avibe-vault-run",
             stdout_path,
