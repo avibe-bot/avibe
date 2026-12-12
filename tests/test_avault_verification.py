@@ -63,7 +63,7 @@ def test_shipped_digest_table_covers_all_releases_and_pinned_avault_version():
         sha, size = pin
         assert len(sha) == 64
         assert size > 0
-        assert av.lookup_verified_avault_version(target, sha) == api.AVAULT_VERSION
+        assert table.by_target_digest[target][sha] == (api.AVAULT_VERSION, size)
 
 
 def test_planted_lookalike_is_never_executed_across_status_capabilities_and_channel_verifier(tmp_path, monkeypatch):

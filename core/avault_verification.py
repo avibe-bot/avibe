@@ -236,14 +236,6 @@ def supported_avault_versions() -> tuple[str, ...]:
     return _load_digest_table().versions
 
 
-def lookup_verified_avault_version(target: str, sha256: str) -> str | None:
-    """Return the code-authenticated release version for ``(target, sha256)``, or ``None``."""
-    if not target or not isinstance(sha256, str) or len(sha256) != 64:
-        return None
-    entry = _load_digest_table().by_target_digest.get(target, {}).get(sha256.lower())
-    return entry[0] if entry is not None else None
-
-
 def expected_avault_binary_digest(version: str, target: str) -> tuple[str, int] | None:
     """Return ``(sha256, size)`` for the given ``(version, target)`` in the code-owned table."""
     return _load_digest_table().releases.get(version, {}).get(target)
