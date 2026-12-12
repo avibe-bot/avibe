@@ -1,4 +1,4 @@
-# Information Cocoon Script Hook Schemas & Test Runner
+# Information cocoon script hooks: schemas, samples, and test runner
 
 This directory holds machine-readable JSON Schemas, synthetic sample payloads, and a standalone runner for testing Avibe [Information cocoon](https://docs.avibe.bot/concepts/source-filter) script hooks offline—no Avibe service or live session required.
 
@@ -31,7 +31,7 @@ python3 run_hook.py /path/to/after_read.py after_read --variant image
 
 - **Not a sandbox.** `run_hook.py` runs your script directly with your user privileges; scripts can have side effects (reading/writing files, making network calls). Only run trusted development copies, and keep tests pointed outside your live hooks directory.
 - **Process environment:** working directory is the script's parent folder; I/O is UTF-8 (`PYTHONIOENCODING=utf-8`, `PYTHONUTF8=1`); environment contains `PATH`, `HOME`, and a temporary `AVIBE_HOME`. `AVIBE_GATEWAY_URL` and `AVIBE_GATEWAY_KEY` are forwarded **only** if you explicitly export them in your shell.
-- **Protocol bounds enforced:** `stdout` must be a single UTF-8 JSON object within 4 MiB (`4,194,304` bytes), and the process must finish within 600 seconds. `stderr` is discarded by the helper.
+- **Protocol bounds enforced:** `stdout` must be a single UTF-8 JSON object within 4 MB (`4,194,304` bytes), and the process must finish within 600 seconds. `stderr` is discarded by the helper.
 
 ## Schema strictness vs. Avibe runtime
 
@@ -40,4 +40,4 @@ Each schema targets **canonical, lossless responses** and is intentionally stric
 - **Bounds and truncation:** the schemas reject oversize fields or more than 50 search results in a hook's response, whereas the runtime truncates long strings and keeps only the first 50 search results a script writes. (These are hook-write limits: `after_search` may receive more or longer fields from a gateway executor than a hook can write back.)
 - **Unusable optional values:** the schemas reject malformed optional fields and invalid `error.code` values, whereas the runtime drops unusable optional fields or codes.
 - **Before-hook replacements:** when a `before_*` hook returns `replace` with an `args` object, the runtime forwards it into the normal tool check, where a refusal becomes a failed call seen by the corresponding `after_*` hook. Non-object `args` fail the hook outright (`replace needs an args object`).
-- **Web fetch `content`:** page content length is enforced separately at runtime by a 48,000-byte framed record budget rather than a fixed character limit in the schema.
+- **Web fetch `content`:** page content length is enforced separately at runtime by a 48,000-byte budget per fetch result (the runtime's framed record budget) rather than a fixed character limit in the schema.

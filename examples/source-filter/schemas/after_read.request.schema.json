@@ -6,15 +6,7 @@
   "properties": {
     "v": {"const": 1},
     "hook": {"const": "after_read"},
-    "args": {
-      "type": "object",
-      "required": ["path"],
-      "properties": {
-        "path": {"type": "string"},
-        "offset": {"type": "integer", "minimum": 1},
-        "limit": {"type": "integer", "minimum": 1}
-      }
-    },
+    "args": {"type": "object", "$comment": "Local tools echo the original arguments, even if the arguments caused the error."},
     "tool": {"const": "read"},
     "origin": {"const": "tool"},
     "output": {
@@ -51,5 +43,19 @@
       "additionalProperties": false
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "if": {"properties": {"output": {"properties": {"is_error": {"const": false}}}}},
+  "then": {
+    "properties": {
+      "args": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+          "path": {"type": "string"},
+          "offset": {"type": ["integer", "null"], "minimum": 1},
+          "limit": {"type": ["integer", "null"], "minimum": 1}
+        }
+      }
+    }
+  }
 }

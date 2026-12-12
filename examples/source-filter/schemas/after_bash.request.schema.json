@@ -6,11 +6,7 @@
   "properties": {
     "v": {"const": 1},
     "hook": {"const": "after_bash"},
-    "args": {
-      "type": "object",
-      "required": ["command"],
-      "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}, "watch": {"type": "boolean"}}
-    },
+    "args": {"type": "object", "$comment": "Local tools echo the original arguments, even if the arguments caused the error."},
     "tool": {"enum": ["bash", "powershell"]},
     "origin": {"const": "tool"},
     "output": {
@@ -47,5 +43,19 @@
       "additionalProperties": false
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "if": {"properties": {"output": {"properties": {"is_error": {"const": false}}}}},
+  "then": {
+    "properties": {
+      "args": {
+        "type": "object",
+        "required": ["command"],
+        "properties": {
+          "command": {"type": "string"},
+          "timeout": {"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 2147483.647},
+          "watch": {"type": ["boolean", "null"]}
+        }
+      }
+    }
+  }
 }

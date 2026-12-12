@@ -6,15 +6,20 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+from unittest.mock import AsyncMock
 
 from jsonschema import Draft202012Validator
 import pytest
 
+from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import IMAGE_MIME_TYPES
-from core.agent_core.tools.base import ToolResult
+from core.agent_core.tools.base import ToolContext, ToolResult
+from core.agent_core.tools.bash import BashTool
+from core.agent_core.tools.read import ReadTool
 from core.handlers.model_hub import source_filter as engine
 from core.handlers.model_hub.hosted_executor import parse_call
 from modules.agents.vibey import source_filter as local
+from tests.agent_core.fakes import FakeJobHost
 
 ROOT = Path(__file__).resolve().parents[1] / "examples" / "source-filter"
 RUNNER = runpy.run_path(str(ROOT / "run_hook.py"))
@@ -65,6 +70,25 @@ def test_published_examples(hook):
                 RUNNER["validate"](echo, schema(hook))
                 check_engine(hook, echo)
     assert not required
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool,args", [
+    (ReadTool(), {"path": "notes.md", "offset": 0}),
+    (BashTool(FakeJobHost()), {"command": 42}),
+])
+async def test_local_error_requests_keep_invalid_arguments(tmp_path, tool, args):
+    hooks = engine.SourceFilterHooks()
+    hooks.run = AsyncMock(return_value=engine.HookAnswer(None))
+    wrapped, = local.filter_local_tools([tool], hooks, lambda key, **kwargs: key)
+    ctx = ToolContext("session", "call", None, str(tmp_path), {}, CancelToken())
+    await wrapped.execute(args, ctx)
+    name, request = hooks.run.await_args.args
+    assert request["args"] == args and request["output"]["is_error"]
+    validator = Draft202012Validator(schema(name, "request"))
+    validator.validate(request)
+    request["output"]["is_error"] = False
+    assert not validator.is_valid(request)
 
 
 def assert_rejected(hook, bad):
