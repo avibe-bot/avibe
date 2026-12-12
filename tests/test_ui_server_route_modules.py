@@ -63,6 +63,11 @@ EXPECTED_MODEL_HUB_ROUTES = {
     ("GET", "/api/settings/experimental/source-filter"),
     ("PUT", "/api/settings/experimental/source-filter"),
     ("GET", "/api/settings/experimental/source-filter/sessions"),
+    ("GET", "/api/settings/experimental/source-filter/log"),
+    ("GET", "/api/settings/experimental/source-filter/log/by-call"),
+    ("GET", "/api/settings/experimental/source-filter/log/{entry_id}"),
+    ("DELETE", "/api/settings/experimental/source-filter/log/{entry_id}"),
+    ("DELETE", "/api/settings/experimental/source-filter/log"),
     ("PUT", "/api/models/hosted-tools/{tool}"),
     ("POST", "/api/models/hosted-tools/{tool}/clear"),
     ("POST", "/api/models/hosted-tools/web_search/services/{source_id}/retry"),
@@ -275,7 +280,7 @@ def test_extracted_route_modules_registered_completely_without_duplicates_before
     registered_pairs = set(api_counts)
     missing = ALL_EXTRACTED_ROUTES - registered_pairs
     assert not missing, f"Missing extracted routes: {sorted(missing)}"
-    assert len(EXPECTED_MODEL_HUB_ROUTES) == 54
+    assert len(EXPECTED_MODEL_HUB_ROUTES) == 59
     assert len(EXPECTED_WORKSPACE_ROUTES) == 28
     assert len(EXPECTED_FILES_ROUTES) == 15
     assert len(EXPECTED_HARNESS_ROUTES) == 12
@@ -283,7 +288,7 @@ def test_extracted_route_modules_registered_completely_without_duplicates_before
     assert len(EXPECTED_AGENTS_BOTS_ROUTES) == 15
     assert len(EXPECTED_WEB_PUSH_ROUTES) == 18
     assert len(EXPECTED_ASR_ROUTES) == 8
-    assert len(ALL_EXTRACTED_ROUTES) == 185
+    assert len(ALL_EXTRACTED_ROUTES) == 190
 
     spa_indices = [idx for idx, _m, path, _ep in rows if path == "/{path:path}"]
     assert spa_indices, "SPA catch-all route /{path:path} must exist"

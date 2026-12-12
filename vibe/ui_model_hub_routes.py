@@ -567,6 +567,79 @@ async def model_hub_source_filter_sessions(starlette_request: FastAPIRequest):
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
 
 
+def _rewrite_log_response(starlette_request: FastAPIRequest, action: str, entry_id: str | None = None):
+    """Run SQLite and potentially large detail serialization on the Web worker pool."""
+    from core.handlers.model_hub import ModelHubError
+    from storage import source_filter_log as log
+
+    params = starlette_request.query_params
+    query = dict(params)
+    try:
+        if len(query) != len(params.multi_items()) or not all(query.values()):
+            raise ValueError
+        if action == "list":
+            limit = int(query.pop("limit", "50"))
+            if not 1 <= limit <= 200 or set(query) - {"outcome", "session_id", "tool", "cursor"}:
+                raise ValueError
+            cursor = None
+            if "cursor" in query:
+                stamp, _, key = query.pop("cursor").partition("|")
+                if not key:
+                    raise ValueError
+                cursor = (log.timestamp(stamp), key)
+            return _model_hub_success(**log.list_entries(limit=limit, cursor=cursor, **query))
+        if action == "by-call":
+            session_id = query.pop("session_id", None)
+            ref, tool, at = query.pop("call_ref", None), query.pop("tool", None), query.pop("at", None)
+            if query or not session_id or bool(tool) != bool(at) or not (ref or at):
+                raise ValueError
+            return _model_hub_success(**log.by_call(session_id, ref, tool, log.timestamp(at) if at else None))
+        if query:
+            raise ValueError  # In particular never silently turn a filtered DELETE into clear-all.
+        if action == "delete":
+            if request.has_body:
+                raise ValueError
+            deleted = log.delete(entry_id)
+            if deleted or entry_id is None:
+                return _model_hub_success(deleted=deleted)
+        elif action == "detail" and entry_id:
+            entry = log.detail(entry_id)
+            if entry is not None:
+                return _model_hub_success(entry=entry)
+        return _model_hub_error(ModelHubError("not_found_error", status=404))
+    except (ValueError, OverflowError):
+        return _model_hub_error(ModelHubError("invalid_parameter", status=400))
+    except log.LogUnavailable:
+        return _model_hub_error(ModelHubError("source_filter_log_unavailable", status=503))
+
+
+async def _dispatch_rewrite_log(starlette_request: FastAPIRequest, action: str, entry_id: str | None = None):
+    async def handler():
+        return await asyncio.to_thread(_rewrite_log_response, starlette_request, action, entry_id)
+
+    return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
+
+
+async def rewrite_log_list(starlette_request: FastAPIRequest):
+    return await _dispatch_rewrite_log(starlette_request, "list")
+
+
+async def rewrite_log_by_call(starlette_request: FastAPIRequest):
+    return await _dispatch_rewrite_log(starlette_request, "by-call")
+
+
+async def rewrite_log_detail(entry_id: str, starlette_request: FastAPIRequest):
+    return await _dispatch_rewrite_log(starlette_request, "detail", entry_id)
+
+
+async def rewrite_log_delete(entry_id: str, starlette_request: FastAPIRequest):
+    return await _dispatch_rewrite_log(starlette_request, "delete", entry_id)
+
+
+async def rewrite_log_clear(starlette_request: FastAPIRequest):
+    return await _dispatch_rewrite_log(starlette_request, "delete")
+
+
 async def model_hub_hosted_tool_put(tool: str, starlette_request: FastAPIRequest):
     async def handler():
         from core.handlers.model_hub import ModelHubError
@@ -896,6 +969,12 @@ def register_model_hub_routes(app) -> None:
     app.get("/api/settings/experimental/source-filter/sessions", include_in_schema=False)(
         model_hub_source_filter_sessions
     )
+    log = "/api/settings/experimental/source-filter/log"
+    app.get(log, include_in_schema=False)(rewrite_log_list)
+    app.get(log + "/by-call", include_in_schema=False)(rewrite_log_by_call)
+    app.get(log + "/{entry_id}", include_in_schema=False)(rewrite_log_detail)
+    app.delete(log + "/{entry_id}", include_in_schema=False)(rewrite_log_delete)
+    app.delete(log, include_in_schema=False)(rewrite_log_clear)
     app.put("/api/models/hosted-tools/{tool}", include_in_schema=False)(model_hub_hosted_tool_put)
     app.post("/api/models/hosted-tools/{tool}/clear", include_in_schema=False)(model_hub_hosted_tool_clear)
     app.post("/api/models/hosted-tools/web_search/services/{source_id}/retry", include_in_schema=False)(

@@ -34,6 +34,7 @@ SITES = {
     ('storage/mobile_read_proof.py', '_registry', 'sqlite', "path.as_uri() + ('?mode=rw' if writer else '?mode=ro')"),
     # Private store and owned backup/initialization destinations, NOT the live main.
     ('storage/mobile_store.py', 'transaction', 'sqlite', "self.path.absolute().as_uri() + '?mode=rw'"),
+    ('storage/source_filter_log.py', '_transaction', 'sqlite', "path.absolute().as_uri() + '?mode=rw'"),
     ('storage/backups.py', '_create_sqlite_migration_backup_locked', 'sqlite', 'temp_db'),
     ('storage/backups.py', '_restore_sqlite_backup_locked', 'sqlite', 'staged'),
     ('vibe/device_cutover_handoff.py', '_marker_writer', 'bound', 'sqlite3.connect'),
