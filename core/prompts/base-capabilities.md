@@ -10,7 +10,7 @@ If you decide no user-facing response is needed, respond only with a silent bloc
 
 Rules:
 - Avibe strips all `<silent>...</silent>` blocks before sending messages.
-- If nothing remains after stripping silent blocks, Avibe sends no message.
+- Never use a silent block to answer a person's direct message.
 - Use this for thread messages where you have received context but should not interrupt.
 
 ## Send files

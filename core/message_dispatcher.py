@@ -19,6 +19,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 from urllib.parse import urljoin
+from sqlalchemy import literal_column, select
+from sqlalchemy.engine import Engine
+
 from modules.agents.catalog import AGENT_BACKENDS
 
 from config.platform_registry import get_platform_descriptor
@@ -83,10 +86,57 @@ from storage.background import (
     TERMINAL_RUN_STATUSES,
     normalize_run_status,
 )
+from storage.session_delegations import turn_took_person_input
 from vibe.i18n import t as i18n_t
 from vibe.message_types import TRANSCRIPT_COPY_KEY
 
 logger = logging.getLogger(__name__)
+
+async def should_retry_silent_reply(context: MessageContext, engine: Engine, turn_id: str, text: str) -> bool:
+    """Apply the delivery rule before a backend with empty-response recovery commits its final."""
+    from core.agent_input import is_voice_input
+    from storage import message_deliveries as deliveries
+    from storage.models import MESSAGE_TURN_ID_SQL, messages
+
+    if context.platform != "avibe" and (context.platform_specific or {}).get("is_dm") is not True:
+        return False
+    # Message kind is available on the start context before native acceptance
+    # drops the Delivery snapshots. Accepted Messages retain their provenance.
+    if context.message_kind != "original" or strip_silent_blocks(text).strip():
+        return False
+
+    def requires_reply() -> bool:
+        with engine.connect() as conn:
+            # As in Run result privacy, classify native steers before reading accepted inputs.
+            if deliveries.turn_has_unresolved_steer(conn, turn_id) or not turn_took_person_input(conn, turn_id):
+                return False
+            # A reply superseded by a steer is already committed before its emit
+            # runs. Check that row too, so delivery timing cannot cause a retry.
+            if deliveries.turn_last_reply(conn, turn_id) or conn.execute(
+                select(messages.c.id).where(
+                    literal_column(f"({MESSAGE_TURN_ID_SQL})") == turn_id,
+                    messages.c.type.in_(("result", "output")),
+                    messages.c.context_seq.is_not(None),
+                ).limit(1)
+            ).first():
+                return False
+            # Privacy counts any person; requiring a reply here is narrower. Every
+            # accepted input must be typed human text, so a mixed Turn may stay silent.
+            for delivery in deliveries.deliveries_for_turn(conn, turn_id):
+                if delivery["turn_id"] != turn_id or delivery["state"] != "accepted":
+                    continue
+                payload = deliveries.execution_delivery_payload(conn, delivery)
+                if (
+                    payload["author"] != "user"
+                    or payload["message_kind"] not in {"original", "unknown"}
+                    or not payload["text"].strip()
+                    or is_voice_input(payload["metadata"])
+                ):
+                    return False
+            return True
+
+    return await asyncio.to_thread(requires_reply)
+
 
 # The types the presentation policy decides by name; any other is shown as narration.
 _PRESENTED_TYPES = frozenset({"result", "output", "notify", "system", "assistant", "toolcall"})

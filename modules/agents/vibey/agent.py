@@ -105,6 +105,7 @@ from core.message_output import MessageOutput, terminal_output_for
 from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, relative_to as _relative_to, source_link
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.message_dispatcher import should_retry_silent_reply
 from core.reply_enhancer import strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
@@ -1343,8 +1344,16 @@ class VibeyAgent(BaseAgent):
         The bash rule names ``rg`` only when the command environment's PATH finds it.
         """
         suite = self._tools()
+
+        async def retry_silent_reply(message: AssistantMessage) -> bool:
+            turn_id = (request.context.platform_specific or {}).get("turn_token")
+            return bool(turn_id) and await should_retry_silent_reply(
+                request.context, self._engine, turn_id, render_text(message),
+            )
+
         agent = Agent(
             session_id=session_id,
+            retry_silent_reply=retry_silent_reply,
             models=router,
             tools=(),
             hooks=(),
