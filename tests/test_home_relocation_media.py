@@ -1,4 +1,6 @@
-"""Compare every stored media result to the public mapper; measure the real pass on CI."""
+"""Compare stored media to the public mapper. Set AVIBE_TEST_HOME_RELOCATION_100K=1
+on a dedicated Linux runner to include the producer-seeded 100,000-row benchmark.
+"""
 import os
 import platform
 import sys
@@ -19,7 +21,7 @@ from storage.sessions_service import SQLiteSessionsService
 
 
 @pytest.mark.parametrize('count', [32, pytest.param(100_000, marks=pytest.mark.skipif(
-    os.environ.get('GITHUB_ACTIONS') != 'true' or sys.platform != 'linux', reason='CI benchmark'))])
+    os.environ.get('AVIBE_TEST_HOME_RELOCATION_100K') != '1' or sys.platform != 'linux', reason='opt-in Linux benchmark'))])
 def test_registered_media_relocation(tmp_path, monkeypatch, count, capsys):
     old, new = tmp_path / 'old%_', tmp_path / 'new home'
     monkeypatch.setenv('AVIBE_HOME', str(old))

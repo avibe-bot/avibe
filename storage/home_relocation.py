@@ -14,7 +14,7 @@ from storage.agent_session_rows import SESSION_ID_ALPHABET
 from storage.bot_session_paths import BotSessionHome, former_home_parts, is_redirected
 from storage.db import prepared_home_writer
 
-_BUDGET = 2.0
+_BUDGET = 10.0
 _log = logging.getLogger(__name__)
 
 

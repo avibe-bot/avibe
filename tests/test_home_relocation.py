@@ -3,8 +3,8 @@ from contextlib import closing
 import json
 import shutil
 import sqlite3
-from threading import Event, Timer
-
+from threading import Event, Thread, Timer
+from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
@@ -153,6 +153,69 @@ def test_failure_retries_without_partial_database_or_lost_config(stopped, monkey
     assert json.loads(cfgfile.read_bytes())['unrelated'] == {'preserve': ['everywhere']}
 
 
+def test_config_lock_defers_done_and_latest_default_reaches_controller(stopped, monkeypatch):
+    from config.v2_config import config_file_lock
+
+    old, cfg = stopped
+    note_service_home()
+    sid = standalone('config race', str(old / 'project'))
+    new = move(old, monkeypatch)
+    path = paths.get_config_path()
+    chosen = str(new.parent / 'chosen elsewhere')
+    entered, release = Event(), Event()
+
+    def edit_config():
+        with config_file_lock(path):
+            doc = json.loads(path.read_bytes())
+            doc['runtime']['default_cwd'] = chosen
+            path.write_text(json.dumps(doc))
+            entered.set()
+            release.wait(5)
+
+    writer = Thread(target=edit_config)
+    writer.start()
+    try:
+        assert entered.wait(5)
+        before = path.read_bytes()
+        relocation.relocate_home_stores(cfg)
+        assert saved(sid)['workdir'] == str(new / 'project')
+        assert not record(new)['former'][0]['stores_done']
+    finally:
+        release.set()
+        writer.join()
+    relocation.relocate_home_stores(cfg)
+    assert cfg.runtime.default_cwd == chosen and path.read_bytes() == before
+    assert record(new)['former'][0]['stores_done']
+
+
+def test_missing_former_scope_falls_back_without_recreating_it(stopped, monkeypatch):
+    from core.services.agent_run_target import _resolve_workdir
+
+    old, _ = stopped
+    note_service_home()
+    new = move(old, monkeypatch)
+    controller = SimpleNamespace(config=SimpleNamespace(claude=SimpleNamespace(cwd=str(new / 'project'))))
+    assert _resolve_workdir(str(old / 'project'), controller=controller, platform='avibe', settings_key='',
+                            session_key='', source='scope') == str(new / 'project')
+    with pytest.raises(FileNotFoundError):
+        standalone('cannot recreate', str(old / 'project'))
+    assert not old.exists()
+
+
+def test_record_only_note_preserves_store_progress_across_moves(stopped, monkeypatch):
+    old, cfg = stopped
+    note_service_home()
+    new = move(old, monkeypatch)
+    relocation.relocate_home_stores(cfg)
+    done = record(new)
+    last = new.rename(new.with_name('last'))
+    monkeypatch.setenv('AVIBE_HOME', str(last))
+    note_service_home()
+    assert done['content_checked'] and record(last)['content_checked']
+    assert record(last)['former'] == [*done['former'], {'path': str(new), 'spelling': 'both', 'stores_done': False}]
+    assert all(e['stores_done'] for e in done['former'])
+
+
 def test_linked_database_and_unnoted_copy_never_mutated(stopped, monkeypatch):
     old, cfg = stopped
     note_service_home()
@@ -172,6 +235,47 @@ def test_linked_database_and_unnoted_copy_never_mutated(stopped, monkeypatch):
     relocation.relocate_home_stores(cfg)
     assert db.read_bytes() == initial and not record(new)['content_checked']
     assert not record(new)['former'][0]['stores_done']
+
+
+def test_unmoved_home_does_not_adopt_external_workdirs_or_media(stopped):
+    from storage import media_service
+
+    home, cfg = stopped
+    foreign = home.with_name('unrelated')
+    own = standalone('own workspace')
+    external = foreign / 'show' / own
+    sid = standalone('another row', str(external))
+    bot_lookalike = standalone('ordinary in bots', str(foreign / 'bots/writer'))
+    image = foreign / 'attachments' / sid / '0123456789abcdef.png'
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            token = media_service.register(conn, scope_id=None, session_id=sid, kind='image', source='user_upload',
+                                           local_path=str(image))
+        note_service_home()
+        relocation.relocate_home_stores(cfg)
+        assert record(home)['content_checked'] and record(home)['former'] == []
+        assert saved(sid)['workdir'] == str(external)
+        assert saved(bot_lookalike)['workdir'] == str(foreign / 'bots/writer')
+        with engine.connect() as conn:
+            assert media_service.get_by_token(conn, token)['local_path'] == str(image)
+    finally:
+        engine.dispose()
+
+
+def test_recordless_discovery_with_inaccessible_former_root(stopped, monkeypatch):
+    old, cfg = stopped
+    sid = standalone('own workspace')
+    new = move(old, monkeypatch)
+    stat = home_record.os.stat
+    def deny(path, *args, **kwargs):
+        if str(path) == str(old):
+            raise PermissionError()
+        return stat(path, *args, **kwargs)
+    monkeypatch.setattr(home_record.os, 'stat', deny)
+    relocation.relocate_home_stores(cfg)
+    assert saved(sid)['workdir'] == str(new / 'show' / sid)
+    assert record(new)['former'] == [{'path': str(old), 'spelling': 'both', 'stores_done': True}]
 
 
 def test_inaccessible_former_account_is_not_current_home(stopped, monkeypatch):
