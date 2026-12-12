@@ -32,78 +32,43 @@ def _read_object(path: Path) -> dict:
     return value
 
 
-def _codex_oauth_identity(tokens: dict) -> str | None:
-    """Unverified, local names for inventory isolation only (never an auth grant)."""
-    from vibe.codex_config import _id_token_claims
-
-    selected = tokens.get("account_id")
-    token = tokens.get("id_token")
-    if not isinstance(selected, str) or not selected or selected.strip() != selected:
-        return None
-    if not isinstance(token, str) or token.count(".") != 2:
-        return None
-    try:
-        claims = _id_token_claims(token).get("https://api.openai.com/auth")
-    except RecursionError:
-        return None
-    if not isinstance(claims, dict) or claims.get("chatgpt_account_id") != selected:
-        return None
-    # Both user spellings name the same kind of identifier; membership IDs
-    # have their own namespace and are meaningful only in the matched workspace.
-    users = [claims[k] for k in ("chatgpt_user_id", "user_id") if k in claims]
-    if users and any(user != users[0] for user in users):
-        return None
-    person = users[0] if users else claims.get("chatgpt_account_user_id")
-    if not isinstance(person, str) or not person or person.strip() != person:
-        return None
-    return _key("codex-chatgpt-person-v1", selected, "user" if users else "membership", person)
-
-
-def _codex_scope():
-    from vibe.codex_config import get_codex_home
+def _codex_scope() -> NativeScope:
+    """Name the local CLI setup, not a verified provider account or entitlement."""
+    from vibe.codex_config import codex_credential_identity, get_codex_home
 
     try:
         import tomllib
     except ImportError:
         import tomli as tomllib
+
     home = get_codex_home()
-    native = tomllib.loads((read_native_file(home / "config.toml", 1024 * 1024) or b"").decode())
-    # Positive scope: the default first-party provider and a file credential.
-    # Don't reproduce the CLI's gateway/profile/auth precedence in a picker.
-    if native.keys() - {"cli_auth_credentials_store", "model", "model_reasoning_effort", "model_provider", "projects"}:
-        return None
-    if native.get("model_provider", "openai") != "openai" or native.get("cli_auth_credentials_store", "file") != "file":
-        return None
-    if any(
-        os.environ.get(k)
-        for k in (
-            "CODEX_ACCESS_TOKEN",
-            "CODEX_PROFILE",
-            "OPENAI_BASE_URL",
-            "OPENAI_API_BASE",
-            "CHATGPT_BASE_URL",
-            "OPENAI_ORGANIZATION",
-            "OPENAI_ORG_ID",
-            "OPENAI_PROJECT_ID",
-        )
-    ):
-        return None
-    data = _read_object(home / "auth.json")
-    mode = data.get("auth_mode")
-    tokens = data.get("tokens")
-    keys = {key for key in (data.get("OPENAI_API_KEY"), os.getenv("CODEX_API_KEY"), os.getenv("OPENAI_API_KEY")) if key}
-    if keys:
-        if len(keys) != 1 or tokens or mode not in (None, "apikey"):
-            return None
-        key = keys.pop()
-        if not isinstance(key, str) or not key.strip():
-            return None
-        identity = _key("codex-first-party-file-v2", str(home), "api", key)
-        return NativeScope(identity, identity, "api")
-    if mode in (None, "chatgpt") and isinstance(tokens, dict) and tokens.get("access_token"):
-        identity = _codex_oauth_identity(tokens)
-        return NativeScope(identity, _key(data), "chatgpt") if identity else None
-    return None
+    raw = read_native_file(home / "config.toml", 1024 * 1024) or b""
+    native = tomllib.loads(raw.decode())
+    auth = _read_object(home / "auth.json")
+    profile = os.getenv("CODEX_PROFILE") or native.get("profile")
+    selected = native.get("profiles", {}).get(profile, {})
+    provider_id = selected.get("model_provider", native.get("model_provider", "openai"))
+    provider = native.get("model_providers", {}).get(provider_id, {})
+    env_key = provider.get("env_key")
+    names = (
+        "CODEX_PROFILE", "CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY",
+        "OPENAI_BASE_URL", "OPENAI_API_BASE", "CHATGPT_BASE_URL",
+        "OPENAI_ORGANIZATION", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID",
+        env_key, *provider.get("env_http_headers", {}).values(),
+    )
+    env = {name: os.getenv(name) for name in names if isinstance(name, str) and name}
+    # A relay may authenticate with its own key or headers, independent of an
+    # unrelated first-party login on disk. Only key auth narrows the CLI list.
+    api_key = env.get(env_key) or provider.get("experimental_bearer_token")
+    if provider_id == "openai" or provider.get("requires_openai_auth"):
+        api_key = api_key or env["CODEX_API_KEY"] or env["OPENAI_API_KEY"]
+        if auth.get("auth_mode") in (None, "apikey"):
+            api_key = api_key or auth.get("OPENAI_API_KEY")
+    identity = _key(
+        "codex-direct-v1", str(home), hashlib.sha256(raw).hexdigest(),
+        codex_credential_identity(home, auth=auth, config=native), env,
+    )
+    return NativeScope(identity, _key(auth), "api" if api_key else "native")
 
 
 def claude_picker_environment(settings):
@@ -178,11 +143,11 @@ def inventory_scope(backend: str, config, *, cwd: str | None = None) -> NativeSc
         else:
             return None
         return NativeScope(value, value, backend) if value else None
-    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+    except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
         return None
 
 
 def inventory_identity(backend: str, config, *, cwd: str | None = None) -> str | None:
-    """Return the current trusted scope, not a cached identity or a 'default'."""
+    """Return the current native setup's cache key, never a cached identity or a 'default'."""
     scope = inventory_scope(backend, config, cwd=cwd)
     return scope.identity if scope else None

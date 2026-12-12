@@ -1,4 +1,4 @@
-"""A picker may use an observed inventory only for an unambiguous native authority."""
+"""A Direct picker uses only the last observation for the current native setup."""
 
 import json
 
@@ -28,7 +28,7 @@ def codex(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("change", ["openai_base_url", "chatgpt_base_url", "access-token", "mixed-mode"])
-def test_unknown_codex_authority_never_selects_previous_inventory(codex, tmp_path, monkeypatch, change):
+def test_changed_codex_setup_never_selects_previous_inventory(codex, tmp_path, monkeypatch, change):
     if change == "access-token":
         monkeypatch.setenv("CODEX_ACCESS_TOKEN", "other-fixture")
     elif change == "mixed-mode":
@@ -46,16 +46,34 @@ def test_unknown_codex_authority_never_selects_previous_inventory(codex, tmp_pat
             print(f'{change}="https://example.invalid"', file=f)
     identity = inventory_identity("codex", codex)
     assert read_menu("codex", identity, fallback=(PickerModel("public"),)).models == (PickerModel("public"),)
-    assert identity is None
+    assert identity is not None
 
 
-@pytest.mark.parametrize("field", ["chatgpt_user_id", "user_id", "chatgpt_account_user_id"])
-def test_codex_oauth_is_scoped_to_person_and_workspace(codex, tmp_path, field):
+def test_codex_profile_binds_provider_environment(codex, tmp_path, monkeypatch):
+    from core.handlers.direct_inventory_identity import inventory_scope
+
+    (tmp_path / "config.toml").write_text(
+        'profile="relay"\n[profiles.relay]\nmodel_provider="custom"\n'
+        '[model_providers.custom]\nenv_key="RELAY_KEY"\nenv_http_headers={Tenant="TENANT_ID"}\n'
+    )
+    monkeypatch.setenv("RELAY_KEY", "fixture-first")
+    first = inventory_scope("codex", codex)
+    assert first and first.mode == "api"
+    monkeypatch.setenv("RELAY_KEY", "fixture-second")
+    second = inventory_identity("codex", codex)
+    assert second and second != first.identity
+    monkeypatch.setenv("TENANT_ID", "other")
+    third = inventory_identity("codex", codex)
+    assert third and third not in (first.identity, second)
+    assert "fixture" not in repr(first)
+
+
+def test_codex_oauth_renewal_keeps_menu_but_switching_account_does_not(codex, tmp_path):
     import base64
     from vibe import api
 
-    def login(workspace, claims, revision):
-        payload = json.dumps({"https://api.openai.com/auth": claims}).encode()
+    def login(workspace, revision):
+        payload = json.dumps({"sub": workspace, "iat": revision}).encode()
         encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
         (tmp_path / "auth.json").write_text(
             json.dumps(
@@ -71,21 +89,18 @@ def test_codex_oauth_is_scoped_to_person_and_workspace(codex, tmp_path, field):
         )
         return inventory_identity("codex", codex)
 
-    shared = {"chatgpt_account_id": "shared-workspace"}
-    first = login("shared-workspace", {**shared, field: "fixture-person-a"}, "r1")
+    first = login("account-a", "r1")
     assert first and len(first) == 64
     publish_inventory("codex", first, [PickerModel("first-private")])
-    assert login("shared-workspace", {**shared, field: "fixture-person-a"}, "r2") == first
-    second = login("shared-workspace", {**shared, field: "fixture-person-b"}, "r3")
+    assert login("account-a", "r2") == first
+    assert api.codex_models(schedule_refresh=False)["models"] == ["first-private"]
+    second = login("account-b", "r3")
     assert second and second != first
     assert "first-private" not in api.codex_models(schedule_refresh=False)["models"]
     publish_inventory("codex", second, [PickerModel("second-private")])
     assert api.codex_models(schedule_refresh=False)["models"] == ["second-private"]
-    assert login("shared-workspace", {**shared, field: "fixture-person-a"}, "r4") == first
+    assert login("account-a", "r4") == first
     assert api.codex_models(schedule_refresh=False)["models"] == ["first-private"]
-    for claims in (shared, {field: "fixture-person-a"}, {"chatgpt_account_id": "wrong", field: "fixture-person-a"}):
-        assert login("shared-workspace", claims, "r5") is None
-        assert "first-private" not in api.codex_models(schedule_refresh=False)["models"]
 
 
 def test_existing_codex_picker_reads_scoped_ids_and_efforts(codex):

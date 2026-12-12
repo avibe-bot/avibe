@@ -73,6 +73,7 @@ REASONING_EFFORT_VOCABULARY: Final[tuple[str, ...]] = (
     "xhigh",
     "max",
     "ultra",
+    "persistent",
 )
 PROTOCOL_REASONING_EFFORT_DEFAULTS: Final[dict[str, tuple[str, ...]]] = {
     "openai_responses": ("minimal", "low", "medium", "high", "xhigh"),
@@ -108,6 +109,7 @@ _REASONING_LABELS = {
     "xhigh": "Extra High",
     "max": "Max",
     "ultra": "Ultra",
+    "persistent": "Persistent",
 }
 
 # A custom model needs Codex's agent/runtime shape, but it must not inherit

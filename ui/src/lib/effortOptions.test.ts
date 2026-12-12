@@ -127,11 +127,12 @@ describe('effort options', () => {
   });
 
   it('orders selected efforts by the unified vocabulary, unknowns last', () => {
-    expect(sortEffortsByVocabulary(['ultra', 'low', 'custom-b', 'none', 'max', 'custom-a'])).toEqual([
+    expect(sortEffortsByVocabulary(['persistent', 'ultra', 'low', 'custom-b', 'none', 'max', 'custom-a'])).toEqual([
       'none',
       'low',
       'max',
       'ultra',
+      'persistent',
       'custom-a',
       'custom-b',
     ]);
@@ -141,7 +142,7 @@ describe('effort options', () => {
     // Same set the OpenCode provider form offers and the save path accepts
     // (`vibe/opencode_config.py:_VALID_REASONING_VARIANTS` minus `none`).
     expect(EFFORT_BY_BACKEND.opencode).toEqual(
-      [...REASONING_EFFORTS].filter((effort) => effort !== 'ultra' && effort !== 'none'),
+      [...REASONING_EFFORTS].filter((effort) => !['none', 'ultra', 'persistent'].includes(effort)),
     );
     for (const efforts of Object.values(EFFORT_BY_BACKEND)) expect(efforts).not.toContain('none');
   });

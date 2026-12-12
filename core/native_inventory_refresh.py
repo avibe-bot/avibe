@@ -15,7 +15,7 @@ from config.v2_compat import runtime_agent_cli_path
 from config.v2_config import V2Config, is_model_hub_enabled
 from core.backend_restart import NativeCredentialLease, finish_native_operation
 from core.handlers.direct_inventory_identity import NativeScope, inventory_scope
-from core.handlers.direct_model_menu import publish_inventory, read_inventory
+from core.handlers.direct_model_menu import publish_inventory
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, default_cli_for_backend
 from modules.agents.direct_inventory import InventoryNotReady, discover
 
@@ -147,20 +147,15 @@ class NativeInventoryRefresh:
                     ),
                     timeout=18,
                 )
+                # Follow withdrawals too, but never replace a working Codex menu
+                # with a reply that has no visible, eligible models.
+                if backend == "codex" and not rows:
+                    raise ValueError("empty Codex inventory")
 
                 def commit_if_current():
                     if _source(V2Config.load(persist_migrations=False), backend, cwd) != source:
                         return False
-                    identity = source.scope.identity
-                    if backend == "codex":
-                        # A successful model-list command can silently fall back
-                        # to its bundled table after a refresh failure. Without
-                        # authoritative withdrawal evidence, never replace an
-                        # account's last good reply with a subset or a union.
-                        previous = read_inventory(backend, identity)
-                        if not {r.id for r in previous.models}.issubset({r.id for r in rows}):
-                            raise ValueError("Codex withdrawal not confirmed")
-                    publish_inventory(backend, identity, rows)
+                    publish_inventory(backend, source.scope.identity, rows)
                     return True
 
                 if not await finish_native_operation(asyncio.to_thread(commit_if_current)):
