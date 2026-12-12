@@ -112,7 +112,7 @@ export const ToolRewriteProvider: React.FC<{
   const [liveConfig, setLiveConfig] = useState<{ base: unknown; value: unknown } | null>(null);
 
   useEffect(() => {
-    if (enabled !== undefined) return;
+    if (enabled !== undefined || typeof api?.onConfigChanged !== 'function') return;
     return api.onConfigChanged((nextConfig) => {
       setLiveConfig({ base: bootstrapConfig, value: nextConfig });
     });

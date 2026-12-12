@@ -160,6 +160,74 @@ describe('SettingsSourceFilterLogPage', () => {
     });
   });
 
+  it('discards stale load-more pagination responses when the outcome filter changes', async () => {
+    let resolveLoadMore: ((value: Response) => void) | null = null;
+    let loadMoreSignal: AbortSignal | undefined;
+
+    apiFetch.mockImplementation((path: string, init?: RequestInit) => {
+      if (path === '/api/settings/experimental/source-filter') {
+        return Promise.resolve(jsonResponse({ ok: true, enabled: true, mode: 'simple', dir: '', hooks: {}, scope: 'all', session_ids: [], selected_sessions: [] }));
+      }
+      if (path.includes('cursor=page2')) {
+        loadMoreSignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          resolveLoadMore = resolve;
+        });
+      }
+      if (path.includes('outcome=failed_blocked')) {
+        return Promise.resolve(jsonResponse({
+          ok: true,
+          contract_version: 1,
+          entries: [SAMPLE_ENTRIES[1]],
+          next_cursor: null,
+          count: 1,
+          bytes: 512,
+          max_entries: 200,
+          max_days: 7,
+        }));
+      }
+      if (path.startsWith('/api/settings/experimental/source-filter/log/log_')) {
+        const id = path.endsWith('log_2') ? 'log_2' : 'log_1';
+        return Promise.resolve(jsonResponse({ ok: true, contract_version: 1, entry: SAMPLE_DETAILS[id] }));
+      }
+      return Promise.resolve(jsonResponse({
+        ok: true,
+        contract_version: 1,
+        entries: [SAMPLE_ENTRIES[0]],
+        next_cursor: 'page2',
+        count: 2,
+        bytes: 4096,
+        max_entries: 200,
+        max_days: 7,
+      }));
+    });
+
+    await renderLogPage('/settings/experimental/source-filter/log', 'en');
+    const loadMoreBtn = await screen.findByRole('button', { name: 'Load more' });
+    fireEvent.click(loadMoreBtn);
+    await waitFor(() => expect(resolveLoadMore).not.toBeNull());
+
+    // Switch filter before the load-more request resolves.
+    fireEvent.click(screen.getByRole('tab', { name: 'Blocked' }));
+    await screen.findByText('Command');
+    expect(loadMoreSignal?.aborted).toBe(true);
+
+    // Resolving the aborted stale request must not overwrite the Blocked list.
+    resolveLoadMore!(jsonResponse({
+      ok: true,
+      contract_version: 1,
+      entries: [SAMPLE_ENTRIES[0]],
+      next_cursor: null,
+      count: 2,
+      bytes: 4096,
+      max_entries: 200,
+      max_days: 7,
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByText('Command')).toBeTruthy();
+    expect(screen.queryByText('Web fetch')).toBeNull();
+  });
+
   it('surfaces a friendly message when the log store returns 503 unavailable', async () => {
     apiFetch.mockImplementation(async (path: string) => {
       if (path === '/api/settings/experimental/source-filter') {

@@ -6,7 +6,7 @@
 // compare). Phone renders list on /log and detail on /log/:entryId.
 // Entry bodies (original_text / rewritten_text) are held only for the open entry
 // and never cached across pages or persisted locally.
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -81,7 +81,9 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
     summary: { count: number; bytes: number; maxDays: number };
     error: 'unavailable' | 'failed' | null;
   } | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingMoreFilter, setLoadingMoreFilter] = useState<OutcomeFilter | null>(null);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
+  const loadingMore = loadingMoreFilter === filter;
 
   const [sessionTitles, setSessionTitles] = useState<Record<string, string>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -127,6 +129,8 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
     const controller = new AbortController();
     void sourceFilterLogApi
       .list({
@@ -157,30 +161,41 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
           error,
         }));
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      loadMoreControllerRef.current?.abort();
+      loadMoreControllerRef.current = null;
+    };
   }, [filter]);
 
   const handleLoadMore = () => {
     if (!nextCursor || loadingMore) return;
-    setLoadingMore(true);
+    loadMoreControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreControllerRef.current = controller;
+    const targetFilter = filter;
+    setLoadingMoreFilter(targetFilter);
     void sourceFilterLogApi
       .list({
-        outcome: filter === 'all' ? undefined : (filter as RewriteLogOutcome),
+        outcome: targetFilter === 'all' ? undefined : (targetFilter as RewriteLogOutcome),
         limit: 50,
         cursor: nextCursor,
+        signal: controller.signal,
       })
       .then((page) => {
+        if (controller.signal.aborted) return;
         setListState((prev) => ({
-          filter,
-          entries: prev?.filter === filter ? [...prev.entries, ...page.entries] : page.entries,
+          filter: targetFilter,
+          entries: prev?.filter === targetFilter ? [...prev.entries, ...page.entries] : page.entries,
           nextCursor: page.next_cursor,
           summary: { count: page.count, bytes: page.bytes, maxDays: page.max_days },
           error: null,
         }));
-        setLoadingMore(false);
+        setLoadingMoreFilter((prev) => (prev === targetFilter ? null : prev));
       })
       .catch(() => {
-        setLoadingMore(false);
+        if (controller.signal.aborted) return;
+        setLoadingMoreFilter((prev) => (prev === targetFilter ? null : prev));
       });
   };
 
