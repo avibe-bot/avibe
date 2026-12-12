@@ -152,7 +152,7 @@ struct HealthConsentView: View {
 
 struct HealthConsentHost: ViewModifier {
     @ObservedObject var health: HealthSyncCoordinator
-    var pageColorScheme: (String) -> PageColorScheme? = { _ in nil }
+    var pageColorScheme: @MainActor (String) -> PageColorScheme? = { _ in nil }
     @State private var presentedConsentID: UUID?
 
     func body(content: Content) -> some View {

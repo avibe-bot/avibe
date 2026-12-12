@@ -556,7 +556,7 @@ final class AppModel: ObservableObject {
     private var pendingPushOpened: PendingPushOpened?
     private var pendingPushOpenedExpiryTask: Task<Void, Never>?
 
-    private lazy var sessionCoordinator = MobileSessionCoordinator(
+    private lazy var sessionCoordinator: MobileSessionCoordinator = MobileSessionCoordinator(
         defaults: defaults,
         controlPlane: controlPlane,
         websiteDataStore: websiteDataStore,
@@ -606,13 +606,7 @@ final class AppModel: ObservableObject {
                 outside: liveOrigins,
                 accountID: accountID
             )
-            if let self, self.sessionCoordinator.settledAccountID == accountID {
-                var liveInstanceIDs = Set(self.sessionCoordinator.currentInstances.map(\.id))
-                if let openInstanceID = self.route.runtime?.instance.id {
-                    liveInstanceIDs.insert(openInstanceID)
-                }
-                self.instancePageColorSchemes.prune(keeping: liveInstanceIDs)
-            }
+            self?.pruneRememberedPageColorSchemes(forAccountID: accountID)
             // And, once two answers a day apart agree, what such an
             // address left in the account's WebKit store.
             await self?.departedInstanceData.reconcile(live: liveOrigins, accountID: accountID)
@@ -4967,6 +4961,17 @@ final class AppModel: ObservableObject {
             return runtimePageColorScheme
         }
         return effectivePageColorScheme(forInstanceID: instanceID)
+    }
+
+    private func pruneRememberedPageColorSchemes(forAccountID accountID: String) {
+        guard sessionCoordinator.settledAccountID == accountID else {
+            return
+        }
+        var liveInstanceIDs = Set(sessionCoordinator.currentInstances.map(\.id))
+        if let openInstanceID = route.runtime?.instance.id {
+            liveInstanceIDs.insert(openInstanceID)
+        }
+        instancePageColorSchemes.prune(keeping: liveInstanceIDs)
     }
 
     private func prepareForAccountTransition() -> [
