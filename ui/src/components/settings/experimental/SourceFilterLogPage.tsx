@@ -213,6 +213,10 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   const activeDetailId = isDesktop
     ? (selectedId ?? entryId ?? entries[0]?.id ?? null)
     : (entryId ?? null);
+  const activeDetailIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeDetailIdRef.current = activeDetailId;
+  }, [activeDetailId]);
 
   useEffect(() => {
     if (!activeDetailId) return;
@@ -254,25 +258,19 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
     setDeletingOne(true);
     try {
       await sourceFilterLogApi.deleteOne(deletedId);
-      const remaining = entries.filter((item) => item.id !== deletedId);
       setListState((prev) => (prev ? {
         ...prev,
-        entries: remaining,
+        entries: prev.entries.filter((item) => item.id !== deletedId),
         summary: { ...prev.summary, count: Math.max(0, prev.summary.count - 1) },
       } : prev));
-      setDetailState(null);
-      if (isDesktop) {
-        const nextId = remaining[0]?.id ?? null;
-        setSelectedId(nextId);
-        if (entryId) {
-          navigate(nextId ? `${LOG_BASE_PATH}/${encodeURIComponent(nextId)}` : LOG_BASE_PATH, { replace: true });
-        }
-      } else {
+      setDetailState((prev) => (prev?.id === deletedId ? null : prev));
+      setSelectedId((prev) => (prev === deletedId ? null : prev));
+      if (activeDetailIdRef.current === deletedId && (entryId === deletedId || !isDesktop)) {
         navigate(LOG_BASE_PATH, { replace: true });
       }
     } catch {
-      if (activeDetailId) {
-        setDetailState({ id: activeDetailId, entry: detail, error: 'failed' });
+      if (activeDetailIdRef.current === deletedId) {
+        setDetailState({ id: deletedId, entry: detail, error: 'failed' });
       }
     } finally {
       setDeletingOne(false);
@@ -283,20 +281,20 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
     setClearingAll(true);
     try {
       await sourceFilterLogApi.clearAll();
-      setListState({
-        filter,
+      setListState((prev) => ({
+        filter: prev?.filter ?? filter,
         entries: [],
         nextCursor: null,
-        summary: { count: 0, bytes: 0, maxDays: summary.maxDays },
+        summary: { count: 0, bytes: 0, maxDays: prev?.summary.maxDays ?? summary.maxDays },
         error: null,
-      });
+      }));
       setSelectedId(null);
       setDetailState(null);
       setClearConfirmOpen(false);
       if (entryId) navigate(LOG_BASE_PATH, { replace: true });
     } catch {
       setListState((prev) => ({
-        filter,
+        filter: prev?.filter ?? filter,
         entries: prev?.entries ?? [],
         nextCursor: prev?.nextCursor ?? null,
         summary: prev?.summary ?? { count: 0, bytes: 0, maxDays: 7 },
