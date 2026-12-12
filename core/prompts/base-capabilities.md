@@ -11,7 +11,7 @@ If you decide no user-facing response is needed, respond only with a silent bloc
 Rules:
 - Avibe strips silent blocks and sends nothing if nothing remains.
 - Never answer a message a person wrote to you with a silent block.
-- Harness inputs and overheard threads may get a silent block.
+- A silent block is fine for a Harness input that needs no reply, and for a thread message not addressed to you that only gives you context.
 
 ## Send files
 You can send a local file to the user by using a Markdown link with the `file://` protocol:
