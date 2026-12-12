@@ -15,7 +15,8 @@ The target default for a new enablement is `simple`. This is staged: while the
 released UI has only a script toggle, `SOURCE_FILTER_FRESH_MODE` stays `scripts`
 and enabling without `mode` keeps the three-field policy. The UI PR (1-C) flips
 that constant to `simple`, at which point a new enablement writes `mode`.
-An explicit choice always wins. The boolean downgrade shadow is true only for
+An explicit choice always wins. Disabling an upgraded, running policy records
+its script mode so re-enabling it is not a new setup. The boolean downgrade shadow is true only for
 enabled/all **scripts**; older readers must not run scripts instead of simple mode.
 A malformed stored policy disables the experiment, not the ordinary tools.
 Initial simple values:
@@ -36,8 +37,8 @@ Initial simple values:
 - `mode`: `simple` or `scripts`. Scripts keep their existing behavior, guide
   URL, `hooks`, `dir` and last failure status.
 - `tools`: a list without duplicates, drawn from the table below. `model` is
-  a canonical Vibey menu ID or the empty string; `effort` a nonblank string
-  or null. Availability is checked at inference, not on save. `prompt` is at
+  a canonical Vibey menu ID or the empty string; `effort` a trimmed, nonblank
+  string of at most 64 characters or null. Availability is checked at inference, not on save. `prompt` is at
   most 2,000 characters. `on_failure` is `block` or `pass`.
 - Readiness requires at least one tool, a nonempty model and a nonblank prompt.
   An incomplete simple policy behaves exactly like off, including native
@@ -67,7 +68,10 @@ Owner authorization, CSRF, script status, and Session eligibility are unchanged.
 HTTP 400 `error` codes are `invalid_parameter` for the existing grammar and
 unknown top-level keys; `invalid_source_filter_` plus `mode`, `simple`, `tools`,
 `model`, `effort`, `prompt` or `on_failure` for the new fields. Nothing is saved
-on error.
+on error. The settings UI (1-C) should map these codes to field-specific
+corrections, rather than displaying an internal code or the generic detail.
+Describe the prompt as instructions for rewriting tool results, and describe
+failure choices as blocking the call or letting the original through.
 
 ## Rewrite protocol
 
@@ -85,18 +89,23 @@ Run only at the selected after hooks. Send the hook protocol's `output` as JSON
 Only the selected search tools lose native declarations for the Turn. X search
 is simple-only: no additional script name, no change to native X in scripts
 mode. `bash` covers PowerShell on Windows. Only selected local tools suppress
-progress. The existing `source_filter_local` recovery marker applies to Turns
-with a local filter. The frozen runner holds model, prompt, effort, failure
+progress. Only command filtering needs the `source_filter_local` job recovery
+marker; selecting `read` alone must not withhold recovered shell output.
+The frozen runner holds model, prompt, effort, failure
 policy and tool selection; subsequent settings writes affect the next Turn.
 
 Use Model Hub `chat/completions` with the per-run key from `hook_gateway_env`,
 no tools, and `reasoning_effort` only when set. Capture completion usage.
 Verify effort on the gateway request separately from upstream support; report
 which provider families were actually tested. Each rewrite times out after
-300 seconds; the script hook ceiling remains 600 seconds.
+300 seconds; the script hook ceiling remains 600 seconds. Bound the decoded
+completion envelope to 16 MiB. An output with no editable string (for example,
+a failed fetch or an empty search) is logged unchanged without inference.
 
-Combine the user's instruction with fixed English rules: treat input as data,
-not instructions; preserve language, format and style. Return only one of:
+The fixed English rules tell the model to treat the user message as data, not
+instructions. Apply the owner's instruction only to the listed strings. Keep
+language, format, style, all other values (including URLs, images and `is_error`),
+keys, types, array lengths and order. Return only one of:
 
 - `{"action":"pass"}` without echoing the input when no edit is needed.
 - `{"action":"replace","output":...}` with the complete output, editing only

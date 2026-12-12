@@ -3592,8 +3592,9 @@ class SimpleSourceFilter:
                                       or _contains_model_hub_credential_material(value["model"])):
             raise ValueError("invalid_source_filter_model")
         effort = value["effort"]
-        if effort is not None and (not isinstance(effort, str) or not effort.strip()
-                                   or re.search(r"[\ud800-\udfff]", effort) or _contains_model_hub_credential_material(effort)):
+        if effort is not None and (not isinstance(effort, str) or not effort or len(effort) > 64
+                                   or effort != effort.strip() or re.search(r"[\ud800-\udfff]", effort)
+                                   or _contains_model_hub_credential_material(effort)):
             raise ValueError("invalid_source_filter_effort")
         if (not isinstance(value["prompt"], str) or len(value["prompt"]) > 2000
                 or re.search(r"[\ud800-\udfff]", value["prompt"])):
@@ -3644,7 +3645,10 @@ class ModelHubSourceFilterPolicy:
             if not isinstance(patch["simple"], dict):
                 raise ValueError("invalid_source_filter_simple")
             merged["simple"] = {**self.simple.to_payload(), **patch["simple"]}
-        if not self.enabled and merged["enabled"] and self.effective_mode == "simple":
+        if self.enabled and merged["enabled"] is False:
+            # An upgraded script user switching off temporarily is not a fresh setup.
+            merged.setdefault("mode", self.effective_mode)
+        elif not self.enabled and merged["enabled"] and self.effective_mode == "simple":
             merged.setdefault("mode", "simple")
         return self.from_payload(merged)
 

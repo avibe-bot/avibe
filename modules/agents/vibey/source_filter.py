@@ -15,7 +15,6 @@ from typing import Any, Mapping, Sequence
 from core.agent_core.messages import UserMessage, message_from_dict, message_to_dict, text
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.handlers.model_hub.source_filter import PROTOCOL_VERSION, REASON_MAX_CHARS, HookFailed, Say, SourceFilterHooks
-
 from core.handlers.model_hub.source_filter_rewrite import RewriteFailed, RewriteRunner
 from core.tool_activity import step_id
 
@@ -23,6 +22,11 @@ LocalFilter = SourceFilterHooks | RewriteRunner
 logger = logging.getLogger(__name__)
 LOCAL_TOOL_HOOKS = {"read": "after_read", "bash": "after_bash", "powershell": "after_bash"}
 RECOVERY_MARKER = "source_filter_local"
+
+
+def filters_jobs(hooks: LocalFilter | None) -> bool:
+    """Only commands create recoverable jobs. A read-only policy cannot withhold their output."""
+    return hooks is not None and (not isinstance(hooks, RewriteRunner) or "bash" in hooks.config.tools)
 
 
 def interrupted_local_result(result: ToolResult, say: Say) -> ToolResult:
