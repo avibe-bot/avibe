@@ -1031,10 +1031,12 @@ const CHIP = '[data-transcript-key^="activity:"]';
 const PILL = ':scope > div > button';
 const GROUP_CARD = 'button.flex-col > span.relative';
 
-test('the execution-process label travels between its pill and panel without jumping or doubling', async ({ page }) => {
+type PrePauseProbe = 'none' | 'keyframes' | 'state' | 'clock' | 'fonts-imgs';
+
+async function runLabelTravelCase(page: Page, label: string, probe: PrePauseProbe) {
   await open(page, 'delay=0&activity=1&records=1&count=392');
   for (const expanded of [false, true]) {
-    const diag = await page.evaluate(async (control) => {
+    const diag = await page.evaluate(async ({ control, probeKind }) => {
       const transcript = document.querySelector('[data-testid="chat-transcript"]')!;
       const button = [...transcript.querySelectorAll<HTMLElement>(control)].at(-1)!;
       button.click();
@@ -1056,6 +1058,23 @@ test('the execution-process label travels between its pill and panel without jum
         return value;
       };
       const item = (labelMove.effect as KeyframeEffect).target!.closest('[data-transcript-key]')!;
+      let probeSink = 0;
+      if (probeKind === 'keyframes') {
+        for (const a of animations) {
+          const effect = a.effect as KeyframeEffect;
+          probeSink += effect.getKeyframes().length + Number(effect.getTiming().duration ?? 0);
+        }
+      } else if (probeKind === 'state') {
+        for (const a of animations) {
+          probeSink += (a.playState === 'running' ? 1 : 0) + (a.pending ? 2 : 0);
+        }
+      } else if (probeKind === 'clock') {
+        probeSink += Number(document.timeline?.currentTime ?? 0) + performance.now();
+      } else if (probeKind === 'fonts-imgs') {
+        const imgs = [...transcript.querySelectorAll('img')];
+        probeSink += (document.fonts?.size ?? 0) + (document.fonts?.status === 'loaded' ? 1 : 0)
+          + imgs.filter((img) => img.complete && img.naturalWidth > 0).length;
+      }
       const describeEl = (el: Element | null) => {
         if (!el) return 'null';
         const shared = el.getAttribute('data-transcript-shared');
@@ -1064,55 +1083,25 @@ test('the execution-process label travels between its pill and panel without jum
         const isFrame = el.hasAttribute('data-transcript-summary-frame');
         return `${el.tagName.toLowerCase()}${shared ? `[shared=${shared}]` : ''}${inSummary ? '(summary)' : ''}${isReveal ? '[reveal]' : ''}${isFrame ? '[frame]' : ''}`;
       };
-      const imgs = [...transcript.querySelectorAll('img')];
-      const env = {
-        fontsStatus: document.fonts?.status ?? 'none',
-        fontsSize: document.fonts?.size ?? 0,
-        imgsTotal: imgs.length,
-        imgsIncomplete: imgs.filter((img) => !img.complete || img.naturalWidth === 0).length,
-        timelineNow: document.timeline?.currentTime ?? null,
-        perfNow: performance.now(),
-        dpr: window.devicePixelRatio,
-        viewport: [window.innerWidth, window.innerHeight],
-        labelMoveDuration: duration,
-        labelMoveStartTime: labelMove.startTime,
-        labelMovePlayState: labelMove.playState,
-        labelMovePending: labelMove.pending,
-        labelMoveCurrentTime: labelMove.currentTime,
-      };
-      const initialAnimations = saved.map(({ animation, time, start: began }, i) => {
-        const effect = animation.effect as KeyframeEffect;
-        const kfs = effect.getKeyframes().map((kf) => ({
-          offset: kf.offset,
-          opacity: kf.opacity,
-          translate: kf.translate,
-          scale: kf.scale,
-          clipPath: kf.clipPath ? '<clip>' : undefined,
-        }));
-        return {
-          i,
-          target: describeEl(effect.target),
-          playState: animation.playState,
-          pending: animation.pending,
-          startTime: began,
-          currentTime: time,
-          duration: effect.getTiming().duration,
-          keyframes: kfs,
-        };
-      });
+      let samples: Array<{
+        index: number;
+        elapsed: number;
+        copies: [number, number];
+        title: [number, number] | null;
+        detail: unknown;
+      }>;
       try {
         animations.forEach((animation) => animation.pause());
         // Seek the real effects on one shared clock. Do not seek to their end (which would finish them).
         // This tests rendered interpolation, not just the presence of keyframes or a favorable rAF sample.
-        const samples = Array.from({ length: 41 }, (_, index) => {
+        samples = Array.from({ length: 41 }, (_, index) => {
           const elapsed = duration * Math.min(index / 40, 0.999);
           saved.forEach(({ animation, start: began }) => { animation.currentTime = start + elapsed - Number(began); });
-          const allParts = ['icon', 'label'].map((key) => [...item.querySelectorAll(`[data-transcript-shared="${key}"]`)]);
-          const parts = allParts.map((nodes) => nodes.filter((part) => opacity(part) > 0.05));
+          const parts = ['icon', 'label'].map((key) => [...item.querySelectorAll(`[data-transcript-shared="${key}"]`)].filter((part) => opacity(part) > 0.05));
           const box = parts[1].length === 1 ? parts[1][0].getBoundingClientRect() : null;
           const copies: [number, number] = [Math.max(...parts.map((nodes) => nodes.length)), Math.min(...parts.map((nodes) => nodes.length))];
           const detail = copies[0] !== 1 || copies[1] !== 1
-            ? allParts.flatMap((nodes) => nodes.map((node) => {
+            ? ['icon', 'label'].flatMap((key) => [...item.querySelectorAll(`[data-transcript-shared="${key}"]`)].map((node) => {
               const cs = getComputedStyle(node);
               const rect = node.getBoundingClientRect();
               const nodeAnims = node.getAnimations().filter((a) => a.id === 'transcript-disclose').map((a) => ({
@@ -1138,27 +1127,61 @@ test('the execution-process label travels between its pill and panel without jum
             detail,
           };
         });
-        return { env, initialAnimations, samples };
       } finally {
-        saved.forEach(({ animation, time, start }) => {
+        saved.forEach(({ animation, time, start: began }) => {
           animation.currentTime = time;
           animation.play();
-          animation.startTime = start;
+          animation.startTime = began;
         });
       }
-    }, `${CHIP} button[aria-expanded="${expanded}"]`);
+      // Everything below is read AFTER sampling so it cannot perturb the pre-pause state.
+      const imgs = [...transcript.querySelectorAll('img')];
+      const afterEnv = {
+        readAfterSampling: true,
+        probeKind,
+        probeSink: Number(probeSink.toFixed(1)),
+        duration,
+        labelMoveStartCaptured: start,
+        fontsStatus: document.fonts?.status ?? 'none',
+        fontsSize: document.fonts?.size ?? 0,
+        imgsTotal: imgs.length,
+        imgsIncomplete: imgs.filter((img) => !img.complete || img.naturalWidth === 0).length,
+        timelineNow: document.timeline?.currentTime ?? null,
+        perfNow: Number(performance.now().toFixed(1)),
+      };
+      const animDump = saved.map(({ animation, time, start: began }, i) => {
+        const effect = animation.effect as KeyframeEffect;
+        const kfs = effect.getKeyframes().map((kf) => ({
+          offset: kf.offset,
+          opacity: kf.opacity,
+          translate: kf.translate,
+          scale: kf.scale,
+          clipPath: kf.clipPath ? '<clip>' : undefined,
+        }));
+        return {
+          i,
+          target: describeEl(effect.target),
+          capturedTime: time,
+          capturedStart: began,
+          afterPlayState: animation.playState,
+          afterPending: animation.pending,
+          afterStart: animation.startTime,
+          dur: effect.getTiming().duration,
+          kfs,
+        };
+      });
+      return { afterEnv, animDump, samples };
+    }, { control: `${CHIP} button[aria-expanded="${expanded}"]`, probeKind: probe });
     const { samples } = diag;
     const bad = samples.filter(({ copies }) => copies[0] !== 1 || copies[1] !== 1);
-    if (bad.length > 0) {
-      console.log(`[motion:1034 diag] expanded=${expanded} (${expanded ? 'closing' : 'opening'}) badSamples=${bad.length}/${samples.length}`);
-      console.log(`[motion:1034 env] ${JSON.stringify(diag.env)}`);
-      diag.initialAnimations.forEach((a) => {
-        console.log(`[motion:1034 anim[${a.i}]] target=${a.target} state=${a.playState} pending=${a.pending} st=${a.startTime} ct=${a.currentTime} dur=${a.duration} kfs=${JSON.stringify(a.keyframes)}`);
-      });
-      bad.slice(0, 8).forEach((s) => {
-        console.log(`[motion:1034 bad[${s.index}]] frac=${s.index}/40 elapsed=${s.elapsed}ms copies=${JSON.stringify(s.copies)} detail=${JSON.stringify(s.detail)}`);
-      });
-    }
+    const dir = expanded ? 'closing' : 'opening';
+    console.log(`[${label}] dir=${dir} bad=${bad.length}/${samples.length} env=${JSON.stringify(diag.afterEnv)}`);
+    diag.animDump.forEach((a) => {
+      console.log(`[${label}] dir=${dir} anim[${a.i}] target=${a.target} capStart=${a.capturedStart} capTime=${a.capturedTime} afterState=${a.afterPlayState} afterPending=${a.afterPending} afterStart=${a.afterStart} dur=${a.dur} kfs=${JSON.stringify(a.kfs)}`);
+    });
+    bad.slice(0, 8).forEach((s) => {
+      console.log(`[${label}] dir=${dir} bad[${s.index}] frac=${s.index}/40 elapsed=${s.elapsed}ms copies=${JSON.stringify(s.copies)} detail=${JSON.stringify(s.detail)}`);
+    });
     expectNoDoubledLabel(samples);
     const places = samples.map(({ title }) => title!);
     const apart = (a: [number, number], b: [number, number]) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]);
@@ -1167,6 +1190,26 @@ test('the execution-process label travels between its pill and panel without jum
     expect(places.filter((place) => apart(place, start) > 1 && apart(place, end) > 1).length).toBeGreaterThanOrEqual(1);
     await expect.poll(() => transcript(page).evaluate((el) => el.getAnimations({ subtree: true }).some((animation) => animation.id === 'transcript-disclose' && animation.playState === 'running'))).toBe(false);
   }
+}
+
+test('the execution-process label travels between its pill and panel without jumping or doubling', async ({ page }) => {
+  await runLabelTravelCase(page, 'orig', 'none');
+});
+
+test('diag (a): execution-process label with pre-pause getKeyframes + getTiming', async ({ page }) => {
+  await runLabelTravelCase(page, 'probe-a-keyframes', 'keyframes');
+});
+
+test('diag (b): execution-process label with pre-pause playState + pending', async ({ page }) => {
+  await runLabelTravelCase(page, 'probe-b-state', 'state');
+});
+
+test('diag (c): execution-process label with pre-pause timeline + performance.now', async ({ page }) => {
+  await runLabelTravelCase(page, 'probe-c-clock', 'clock');
+});
+
+test('diag (d): execution-process label with pre-pause fonts + images', async ({ page }) => {
+  await runLabelTravelCase(page, 'probe-d-fonts-imgs', 'fonts-imgs');
 });
 
 test('an execution-process chip opens to its panel as the rows below make room, and closes back into its pill', async ({ page }) => {
