@@ -34,11 +34,14 @@ a model and a service is unreadable. Model counters never include it.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
+import os
 import queue
 import threading
+import time as time_mod
 from concurrent.futures import Executor
 from concurrent.futures import Future as CFuture
 from dataclasses import dataclass, replace
@@ -1060,6 +1063,35 @@ def _row_price(
     return prices.price(keyed_model_labels.get((row["source_id"], row["model_id"]), row["model_id"]))
 
 
+def _cached_row_price(
+    row: Mapping,
+    prices: PriceTable,
+    keyed_model_labels: Mapping[tuple[str, str], str],
+    price_cache: dict[tuple[str, str], Optional[ModelPrice]],
+) -> Optional[ModelPrice]:
+    key = (row["source_id"], row["model_id"])
+    if key not in price_cache:
+        price_cache[key] = prices.price(keyed_model_labels.get(key, key[1]))
+    return price_cache[key]
+
+
+def _local_tz_signature() -> tuple[tuple[str, str], int, int, int, Optional[str]]:
+    return (time_mod.tzname, time_mod.timezone, time_mod.altzone, time_mod.daylight, os.environ.get("TZ"))
+
+
+def _clone_row(row: dict) -> dict:
+    """Shallow-copy a normalized row and its mutable nested hourly containers."""
+
+    cloned = dict(row)
+    hours = row.get("hours")
+    if isinstance(hours, list):
+        cloned["hours"] = [dict(item) for item in hours]
+    expired = row.get("hourly_expired_totals")
+    if isinstance(expired, dict):
+        cloned["hourly_expired_totals"] = dict(expired)
+    return cloned
+
+
 def _bucket_rows(
     rows: Sequence[dict],
     prices: Optional[PriceTable],
@@ -1080,6 +1112,7 @@ def _bucket_rows(
     costs: dict[tuple[str, str], Cost] = {}
     services: dict[tuple[str, str, str], dict] = {}
     service_costs: dict[tuple[str, str, str], ServiceCost] = {}
+    price_cache: dict[tuple[str, str], Optional[ModelPrice]] = {}
     for row in rows:
         if _is_service(row):
             key = (row["source_id"], row["service_id"], row.get("tool", "web_search"))
@@ -1106,7 +1139,9 @@ def _bucket_rows(
         _accumulate(target, row)
         _count_fast(target, row)
         if prices is not None:
-            costs.setdefault(key, Cost()).add(row_cost(row, _row_price(row, prices, keyed_model_labels)))
+            costs.setdefault(key, Cost()).add(
+                row_cost(row, _cached_row_price(row, prices, keyed_model_labels, price_cache))
+            )
     service_rows = [
         _service_fields(services[key], service_costs.get(key), degraded=degraded)
         for key in sorted(services)
@@ -1512,6 +1547,11 @@ class BoundedUsageLedger:
         # Readers take the durable lock before this short state lock so a commit
         # cannot be observed both on disk and in the overlay.
         self._inflight: Optional[tuple[UsageCall | ServiceUsageCall, ...]] = None
+        # Content-validated read cache protected by `self._lock`. Kept only for
+        # clean (non-degraded) reads; callers that mutate rows clone them first.
+        self._cached_raw_sig: Optional[tuple[int, bytes]] = None
+        self._cached_tz: Optional[tuple[tuple[str, str], int, int, int, Optional[str]]] = None
+        self._cached_read: Optional[_LedgerRead] = None
 
     def _within_capacity(
         self, rows: list[dict], *, measured: datetime, utc_owner_days: bool = False,
@@ -1531,8 +1571,27 @@ class BoundedUsageLedger:
         )[-self.max_rows :]
 
     def _read(self) -> _LedgerRead:
-        if not self.path.exists():
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            self._cached_raw_sig = None
+            self._cached_tz = None
+            self._cached_read = None
             return _LedgerRead([], False)
+        except OSError as exc:
+            self._cached_raw_sig = None
+            self._cached_tz = None
+            self._cached_read = None
+            logger.warning("Model Hub usage ledger %s is unreadable: %s", self.path, exc)
+            return _LedgerRead([], True)
+        raw_sig = (len(raw), hashlib.sha256(raw).digest())
+        tz_sig = _local_tz_signature()
+        if (
+            self._cached_read is not None
+            and self._cached_raw_sig == raw_sig
+            and self._cached_tz == tz_sig
+        ):
+            return self._cached_read
         # Degrading to empty keeps a broken optional-feature file from failing
         # startup, but the next write replaces that file — so this is the last
         # moment its history is recoverable, and saying nothing would erase it
@@ -1544,11 +1603,17 @@ class BoundedUsageLedger:
         # route and then stop metering entirely — the loud-failure outcome this
         # degradation exists to prevent.
         try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError) as exc:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError) as exc:
+            self._cached_raw_sig = None
+            self._cached_tz = None
+            self._cached_read = None
             logger.warning("Model Hub usage ledger %s is unreadable: %s", self.path, exc)
             return _LedgerRead([], True)
         if not isinstance(payload, list):
+            self._cached_raw_sig = None
+            self._cached_tz = None
+            self._cached_read = None
             logger.warning("Model Hub usage ledger %s is not a list of rows", self.path)
             return _LedgerRead([], True)
         rows: dict[tuple[str, str, str, int], dict] = {}
@@ -1596,7 +1661,16 @@ class BoundedUsageLedger:
                 self.path,
                 _row_key(row),
             )
-        return _LedgerRead(sorted(held, key=_row_key), degraded)
+        result = _LedgerRead(sorted(held, key=_row_key), degraded)
+        if not degraded:
+            self._cached_raw_sig = raw_sig
+            self._cached_tz = tz_sig
+            self._cached_read = result
+        else:
+            self._cached_raw_sig = None
+            self._cached_tz = None
+            self._cached_read = None
+        return result
 
     def buffer_many(
         self, calls: Sequence["UsageCall | ServiceUsageCall"],
@@ -1645,8 +1719,10 @@ class BoundedUsageLedger:
             with self._buffer_lock:
                 inflight = self._inflight
                 buffered = tuple(self._buffer.values())
+            if not inflight and not buffered:
+                return read
             measured = _aware(self._now())
-            rows = {_row_key(row): row for row in read.rows}
+            rows = {_row_key(row): _clone_row(row) for row in read.rows}
             for calls in (inflight or (), buffered):
                 if self._fold_calls(rows, calls, persisted_at=measured, degraded=read.degraded):
                     held = self._prepare_rows(self._retained(list(rows.values()), measured), measured=measured)
@@ -1698,6 +1774,9 @@ class BoundedUsageLedger:
         return retained
 
     def _write(self, rows: list[dict], *, measured: datetime) -> None:
+        self._cached_raw_sig = None
+        self._cached_tz = None
+        self._cached_read = None
         retained = self._prepare_rows(rows, measured=measured)
         write_state_document(self.path, [_persistable_row(row) for row in sorted(retained, key=_row_key)])
 
@@ -1791,7 +1870,7 @@ class BoundedUsageLedger:
         persisted_at: datetime,
     ) -> None:
         read = self._read()
-        rows = {_row_key(row): row for row in read.rows}
+        rows = {_row_key(row): _clone_row(row) for row in read.rows}
         if not self._fold_calls(rows, calls, persisted_at=persisted_at, degraded=read.degraded):
             return
         retained = self._retained(list(rows.values()), persisted_at)
@@ -1865,6 +1944,8 @@ class BoundedUsageLedger:
         # all means reading a file this ledger did not write. That is worth saying
         # once, unlike eviction on the write path, which is retention working as
         # designed and happens constantly.
+        if len(placed) <= self.max_rows:
+            return placed, read.degraded
         held = self._within_capacity(placed, measured=_aware(now))
         if len(held) < len(placed):
             logger.warning(
@@ -1880,7 +1961,7 @@ class BoundedUsageLedger:
         """Return the rows inside the trailing local-day window, oldest first."""
 
         rows, _degraded = self._window_rows(days=days, now=now)
-        return rows
+        return [_clone_row(row) for row in rows]
 
     def daily_costs(
         self,
@@ -1905,12 +1986,13 @@ class BoundedUsageLedger:
         _labels, keyed_model_labels = _keyed_identities(identities)
         rows, degraded = self._window_rows(days=days, now=now)
         costs: dict[str, dict[str, Cost]] = {}
+        price_cache: dict[tuple[str, str], Optional[ModelPrice]] = {}
         for row in rows:
             source_id = keyed_sources.get(row["source_id"])
             if source_id is None or _is_service(row):
                 # A search request is not a model call a plan's quota covers.
                 continue
-            cost = row_cost(row, _row_price(row, prices, keyed_model_labels))
+            cost = row_cost(row, _cached_row_price(row, prices, keyed_model_labels, price_cache))
             costs.setdefault(source_id, {}).setdefault(row["day"], Cost()).add(cost)
         if degraded:
             # Rows of unknown size were lost, so every Source's value is a floor:
@@ -2078,6 +2160,7 @@ class BoundedUsageLedger:
         sources: dict[str, dict] = {}
         services: dict[tuple[str, str, str], dict] = {}
         by_day: dict[str, dict] = {}
+        price_cache: dict[tuple[str, str], Optional[ModelPrice]] = {}
         for row in rows:
             if _is_service(row):
                 entry = keyed_catalog.get(row["service_id"])
@@ -2110,11 +2193,12 @@ class BoundedUsageLedger:
                 continue
             _accumulate(totals, row)
             _count_fast(totals, row)
-            cost = (
+            row_price = (
                 None
                 if prices is None
-                else row_cost(row, _row_price(row, prices, keyed_model_labels))
+                else _cached_row_price(row, prices, keyed_model_labels, price_cache)
             )
+            cost = None if prices is None else row_cost(row, row_price)
             priced(totals, cost)
 
             source = sources.setdefault(
@@ -2146,7 +2230,7 @@ class BoundedUsageLedger:
             _count_fast(model, row)
             priced(model, cost)
             if prices is not None:
-                model["priced"] = _row_price(row, prices, keyed_model_labels) is not None
+                model["priced"] = row_price is not None
 
             day = by_day.setdefault(row["day"], {"day": row["day"], **_empty_totals()})
             _accumulate(day, row)
@@ -2236,14 +2320,13 @@ class BoundedUsageLedger:
         )
         _source_labels, keyed_model_labels = _keyed_identities(identities)
         keyed_catalog = _keyed_catalog(service_catalog)
-        by_day = {
-            row["day"]: []
-            for row in rows
-            if from_day.isoformat() <= row["day"] <= today.isoformat()
-        }
+        from_day_iso = from_day.isoformat()
+        to_day_iso = today.isoformat()
+        by_day: dict[str, list[dict]] = {}
         for row in rows:
-            if row["day"] in by_day:
-                by_day[row["day"]].append(row)
+            day_str = row["day"]
+            if from_day_iso <= day_str <= to_day_iso:
+                by_day.setdefault(day_str, []).append(row)
         buckets = []
         for index in range(bounded_days):
             bucket_day = from_day + timedelta(days=index)
