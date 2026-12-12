@@ -10348,6 +10348,8 @@ class SessionTurnManager:
         """Coalesce overlapping requests without stopping work admitted after their cut."""
         if (pending := self._conversation_reset_receipts.get(session_id)) is not None:
             return await asyncio.shield(pending)
+        if session_id in self._resetting_conversations:
+            return {"ok": False, "session_id": session_id, "code": "session_reset_busy"}
         pending = asyncio.get_running_loop().create_future()
         self._conversation_reset_receipts[session_id] = pending
         receipt: dict[str, Any] = {"ok": False, "session_id": session_id, "code": "session_reset_busy"}

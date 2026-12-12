@@ -2154,6 +2154,13 @@ def create_app(
         asyncio.create_task(_runner(), name="vault-request-notification")
         return {"ok": True, "queued": True}
 
+    @app.post("/internal/restore-points")
+    async def _restore_points(request: Request) -> Any:
+        from core.handlers.restore_points import handle
+
+        data = await request.json()
+        return await handle(manager, data) if isinstance(data, dict) else {"ok": False, "code": "invalid_payload"}
+
     @app.post("/internal/bots/reset-conversation/{session_id}")
     async def _reset_bot_conversation(session_id: str, language: str = "en") -> Any:
         # The Web adapter owns browser authorization; this is private controller
