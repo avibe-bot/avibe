@@ -602,6 +602,15 @@ const isEditableTarget = (target: EventTarget | null): boolean => (
   target instanceof HTMLTextAreaElement || (target instanceof HTMLElement && target.isContentEditable)
 );
 
+/** Keep focus on the editor/textarea while pressing a composer action button so
+ *  the press does not blur the input and collapse HomeLayout before click lands.
+ *  Handled on mousedown (not pointerdown/touchstart): canceling pointerdown on
+ *  touch suppresses WebKit's synthesized click, whereas mousedown.preventDefault()
+ *  blocks focus transfer without blocking tap activation. */
+const keepInputFocusOnMouseDown = (event: React.MouseEvent<HTMLButtonElement>) => {
+  if (event.button === 0 && !event.currentTarget.disabled) event.preventDefault();
+};
+
 // The chat-style input row: an auto-growing textarea + a Send/Stop icon button,
 // plus (when ``sessionId`` is set) attachment upload and voice input on the left.
 // Shared by the chat view (ChatPage) and the Workbench home so both use one input
@@ -2393,6 +2402,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           type="button"
           variant="ghost"
           size="icon"
+          onMouseDown={keepInputFocusOnMouseDown}
           onClick={() => fileInputRef.current?.click()}
           disabled={disabled}
           aria-label={t('chat.compose.attach')}
@@ -2410,6 +2420,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           type="button"
           variant="ghost"
           size="icon"
+          onMouseDown={keepInputFocusOnMouseDown}
           onPointerDown={() => {
             if (!appRecordsEveryTake()) {
               const loadedRuntime = getLoadedVoiceRuntime();
@@ -2462,6 +2473,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           type="button"
           variant="default"
           size="icon"
+          onMouseDown={keepInputFocusOnMouseDown}
           onClick={stopRecording}
           aria-label={t('chat.compose.stopRecording')}
           title={voiceShortcutAvailable ? voiceShortcutHint : t('chat.compose.stopRecording')}
@@ -2487,6 +2499,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           type="button"
           variant="ghost"
           size="icon"
+          onMouseDown={keepInputFocusOnMouseDown}
           onClick={() => void retryVoiceSession(voiceRetainedSession)}
           aria-label={t('chat.compose.voiceRetry')}
           title={t('chat.compose.voiceRetry')}
@@ -2500,6 +2513,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           type="button"
           variant="ghost"
           size="icon"
+          onMouseDown={keepInputFocusOnMouseDown}
           onClick={() => void copyReadyVoiceTranscript(voiceRetainedSession)}
           aria-label={t('chat.compose.voiceCopyTranscript')}
           title={t('chat.compose.voiceCopyTranscript')}
@@ -2661,6 +2675,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       type="button"
       variant="destructive-soft"
       size="icon"
+      onMouseDown={keepInputFocusOnMouseDown}
       onClick={() => {
         if (recording) abortRecording();
         else if (voiceRetainedSession) discardVoiceSession(voiceRetainedSession);
@@ -2692,6 +2707,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
                 type="button"
                 variant={onStop ? 'accent' : 'default'}
                 size="icon"
+                onMouseDown={keepInputFocusOnMouseDown}
                 onClick={submit}
                 disabled={!canSubmitNow}
                 aria-label={t(busySendsNow ? 'chat.compose.send' : 'chat.compose.queueSend')}
@@ -2716,6 +2732,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
                 type="button"
                 variant="destructive-soft"
                 size="icon"
+                onMouseDown={keepInputFocusOnMouseDown}
                 onClick={onStop}
                 disabled={!stopArmed}
                 aria-label={t('chat.compose.stop')}
@@ -2731,6 +2748,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             type="button"
             variant="default"
             size="icon"
+            onMouseDown={keepInputFocusOnMouseDown}
             onClick={submit}
             disabled={!canSubmitNow}
             aria-label={t('chat.compose.send')}

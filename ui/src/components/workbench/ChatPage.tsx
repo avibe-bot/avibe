@@ -6739,9 +6739,10 @@ export const Transcript = memo(function Transcript({
 
   // Every write here is made only when something actually moved: a scroll write
   // that changes nothing still interrupts a touch on iOS.
-  const restoreScrollPosition = useCallback(() => {
+  const restoreScrollPosition = useCallback((options?: { fromScroll?: boolean }) => {
     const el = scrollRef.current;
     if (!el || suppressAnchorRef.current || jumpTarget || unreadJumpTarget) return;
+    const fromScroll = options?.fromScroll === true;
     const bottomGap = el.scrollHeight - el.clientHeight - el.scrollTop;
     const drop = lastScrollTopRef.current - el.scrollTop;
     // A browser can move the scroller before it delivers the corresponding
@@ -6799,7 +6800,7 @@ export const Transcript = memo(function Transcript({
       // on screen without anything above it changing size (lib/layoutBox).
       const currentTop = topInContent(target.el, content.getBoundingClientRect().top, content);
       const delta = currentTop - target.top;
-      if (Math.abs(delta) < 0.5) return;
+      if (fromScroll ? Math.abs(delta) <= 1 : Math.abs(delta) < 0.5) return;
       const before = el.scrollTop;
       el.scrollTop += delta;
       const applied = el.scrollTop - before;
@@ -7086,7 +7087,7 @@ export const Transcript = memo(function Transcript({
     // mid-fling). Compensate it against the anchor it moved before the anchor
     // moves on with the reader: re-capturing first would take the shift for
     // where the reader is.
-    if (!pinnedRef.current) restoreScrollPosition();
+    if (!pinnedRef.current) restoreScrollPosition({ fromScroll: true });
     const top = Math.max(0, el.scrollTop);
     lastScrollTopRef.current = top;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
