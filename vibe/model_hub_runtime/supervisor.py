@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import os
 import signal
 import socket
 import stat
@@ -14,6 +15,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, TypeVar
+
+import psutil
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -71,6 +74,33 @@ _STARTUP_POLL_INTERVAL_SECONDS = 0.05
 # isolated engine group running; the next start reaps it by identity. The marker
 # is recorded before the spawn, so an engine is findable before its pid is known.
 _ENGINE_PROCESS_RECORD = "engine-process.json"
+
+
+def _possible_engine(process: psutil.Process) -> bool:
+    """Negative OS evidence only. An image/name never authorizes a signal."""
+    try:
+        if hasattr(os, 'getuid'):
+            uid = process.uids()
+            if os.getuid() not in (uid.real, uid.effective, uid.saved):
+                return False
+        elif process.username() != psutil.Process(os.getpid()).username():
+            return False
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        return False
+    except (psutil.Error, OSError):
+        pass
+    try:
+        native = process._proc  # native image, not an argv[0] fallback
+        try:
+            image = native.exe()
+        except (PermissionError, psutil.AccessDenied):
+            image = None
+        name = os.path.basename(image.removesuffix(' (deleted)')) if image else native.name()
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        return False
+    except (AttributeError, psutil.Error, OSError, NotImplementedError):
+        return True
+    return not name or name.casefold() in {'cli-proxy-api', 'cli-proxy-api.exe'}
 
 
 @dataclass(frozen=True)
@@ -959,6 +989,49 @@ class EngineSupervisor:
         with self._lock:
             self._require_stopped_locked()
 
+    def restored_processes(self, witness: str | None, *, retire: bool) -> None:
+        """Foreign witnesses permit a liveness check, never a signal. Only the
+        committed repair may retire B's copy of the record, preserving its bytes."""
+        from core.process_isolation import inspect_process_identity, probe_process_liveness, processes_carrying_marker
+        from vibe.model_hub_runtime.journal import JournalError, flush_directory
+
+        with self._lock:
+            path = self._engine_record_path
+            for local in (self.state_store.root, path):
+                try:
+                    info = local.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise JournalError('engine_managed_path_unsafe')
+            records = self._load_engine_records_locked()
+            if records is None:
+                raise JournalError('previous_engine_alive')
+            markers = {r.worker_fingerprint for r in records}
+            if witness:
+                markers.add(witness)
+            for record in records:
+                if record.identity:
+                    live = inspect_process_identity(record.identity.pid)
+                    if ((live is None and probe_process_liveness(record.identity.pid) != 'gone') or
+                            (live is not None and not live.marker_readable)):
+                        try:
+                            if _possible_engine(psutil.Process(record.identity.pid)):
+                                raise JournalError('previous_engine_alive')
+                        except (psutil.NoSuchProcess, ProcessLookupError):
+                            pass
+                        except (psutil.Error, OSError) as exc:
+                            raise JournalError('previous_engine_alive') from exc
+            try:
+                alive = any(processes_carrying_marker(fp, unreadable_may_match=_possible_engine) for fp in markers)
+            except (psutil.Error, OSError) as exc:
+                raise JournalError('previous_engine_alive') from exc
+            if alive:
+                raise JournalError('previous_engine_alive')
+            if retire and records:
+                path.rename(path.with_name(f'{path.name}.restored-{time.time_ns()}'))
+                flush_directory(path.parent)
+
     def recover_processes(self, witness: str | None) -> None:
         with self._lock:
             if witness is not None:
@@ -1062,6 +1135,16 @@ class EngineSupervisor:
         records stay for the next attempt.
         """
 
+        if self.lifecycle is not None and not self.lifecycle.recovered and self._engine_record_path.exists():
+            from vibe.model_hub_runtime.home_repair import SETTLING
+            from vibe.model_hub_runtime.journal import JournalError
+
+            try:
+                state = self.lifecycle.journal.load()
+            except JournalError:
+                return False
+            if state and state['blocked'] == SETTLING:
+                return False
         records = self._load_engine_records_locked()
         if records is None:
             return False

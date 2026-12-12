@@ -317,7 +317,7 @@ class EngineRuntimeManager(ManagedRuntimeManager):
     def stage_manifest(
         self, raw: bytes, *, generation=None, envelope: bytes | None = None,
         minimum: str | None = None, force: bool = False, expected_target=None,
-        on_resolved=None, validate_candidate=None,
+        on_resolved=None, validate_candidate=None, restore_journal=None,
     ) -> dict[str, Any]:
         """Materialize exact verified files, not execution selection or its hint.
 
@@ -340,7 +340,7 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             reason = validate_candidate(binary) if validate_candidate else None
             if reason:
                 return reason
-            value = store.load() or store.empty()
+            value = (store.load() or store.empty()) if restore_journal is None else None
             digest = store.retain_bytes(raw, kind="manifest")
             envelope_digest = store.retain_bytes(envelope, kind="envelope") if envelope is not None else (
                 generation.envelope_sha256 if generation is not None else None
@@ -356,7 +356,11 @@ class EngineRuntimeManager(ManagedRuntimeManager):
                     generation.min_avibe_version if generation is not None else None
                 ), "envelope_sha256": envelope_digest,
             }, self.runtime_dir)
-            if staged.document() in value["staged"] or staged.document() in (value["active"], value["previous"]):
+            if restore_journal is not None:
+                # Recheck the original evidence inside the installer fence. A
+                # restored role is not durable until the files below are flushed.
+                value = restore_journal(staged)
+            elif staged.document() in value["staged"] or staged.document() in (value["active"], value["previous"]):
                 # These immutable bytes were flushed BEFORE their durable role
                 # was published, and ensure has just reverified their integrity.
                 # Reopening a running Windows image for writes is forbidden.
@@ -369,7 +373,10 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             for directory in sorted((p for p in install_dir.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
                 flush_directory(directory)
             directory = install_dir
-            while directory != self.runtime_dir:
+            # The verified binary path is physical even when the selected Home
+            # is an alias. Stop at the same physical root, not its spelling.
+            runtime_root = self.runtime_dir.resolve(strict=True)
+            while directory != runtime_root:
                 flush_directory(directory)
                 flush_directory(directory.parent)
                 directory = directory.parent

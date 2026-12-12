@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from core.os_errors import local_os_errno
+from vibe.model_hub_runtime.home_repair import RecordedMove, SETTLING, check_runtime_root, mapped
 from vibe.model_hub_runtime.journal import JournalError, read_document, write_document, write_durable
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -63,6 +64,9 @@ class EngineGeneration:
             elif generation.envelope_sha256 is not None or generation.min_avibe_version is not None:
                 raise ValueError("bundled provenance")
             install = Path(generation.install_dir)
+            check_runtime_root(runtime_dir)
+            if not install.is_relative_to(runtime_dir / "versions") and mapped(install, runtime_dir) is not None:
+                raise RecordedMove("engine_home_recovery_pending")
             root = (runtime_dir / "versions").resolve()
             if not install.is_absolute() or root not in install.resolve().parents:
                 raise ValueError("install outside managed versions")
@@ -70,6 +74,8 @@ class EngineGeneration:
             if Path(generation.bin_path).is_absolute() or install.resolve() not in binary.resolve().parents:
                 raise ValueError("binary outside generation")
             return generation
+        except RecordedMove:
+            raise
         except (TypeError, ValueError, OSError, RuntimeError) as exc:
             raise JournalError("engine_journal_invalid_generation") from exc
 
@@ -91,8 +97,19 @@ class EngineJournal:
             "preflight": None, "blocked": None,
         }
 
-    def load(self) -> dict[str, Any] | None:
+    def load(self, *, repairing: bool = False) -> dict[str, Any] | None:
         value = read_document(self.path)
+        translated = False
+
+        def generation(item):
+            nonlocal translated
+            if repairing and isinstance(item, dict) and isinstance(item.get("install_dir"), str):
+                target = mapped(Path(item["install_dir"]), self.runtime_dir)
+                if target is None:
+                    raise JournalError("engine_move_not_recorded")
+                item["install_dir"] = str(target)
+                translated = True
+            EngineGeneration.read(item, self.runtime_dir)
         if value is None:
             return None
         if set(value) != set(self.empty()) or type(value["schema_version"]) is not int or value["schema_version"] != 1:
@@ -101,11 +118,11 @@ class EngineJournal:
             raise JournalError("engine_journal_invalid")
         for role in ("active", "previous"):
             if value[role] is not None:
-                EngineGeneration.read(value[role], self.runtime_dir)
+                generation(value[role])
         if not isinstance(value["staged"], list):
             raise JournalError("engine_journal_invalid")
         for item in value["staged"]:
-            EngineGeneration.read(item, self.runtime_dir)
+            generation(item)
         for field in ("quarantine", "interrupted"):
             if not isinstance(value[field], dict):
                 raise JournalError("engine_journal_invalid")
@@ -131,7 +148,7 @@ class EngineJournal:
                 raise JournalError("engine_journal_invalid_intent")
             for role in ("old", "candidate"):
                 if pending[role] is not None:
-                    EngineGeneration.read(pending[role], self.runtime_dir)
+                    generation(pending[role])
             if pending["candidate"] is None:
                 raise JournalError("engine_journal_invalid_intent")
         launch = value["launch"]
@@ -142,7 +159,7 @@ class EngineJournal:
 
             if not is_valid_worker_fingerprint(launch["fingerprint"]):
                 raise JournalError("engine_journal_invalid_launch")
-            EngineGeneration.read(launch["generation"], self.runtime_dir)
+            generation(launch["generation"])
         preflight = value["preflight"]
         if preflight is not None:
             from core.process_isolation import is_valid_worker_fingerprint
@@ -151,12 +168,28 @@ class EngineJournal:
                 raise JournalError("engine_journal_invalid_preflight")
             if not isinstance(preflight["root"], str):
                 raise JournalError("engine_journal_invalid_preflight")
+            generation(preflight["generation"])
             root = Path(preflight["root"])
+            if repairing:
+                root = mapped(root, self.runtime_dir)
+                if root is None or root.parent != self.runtime_dir.resolve(strict=True):
+                    raise JournalError("engine_journal_invalid_preflight")
+                preflight["root"] = str(root)
             if not root.is_absolute() or root.parent.resolve() != self.runtime_dir.resolve() or (
                 not root.name.startswith("engine-preflight-") or root.is_symlink()
             ) or not is_valid_worker_fingerprint(preflight["fingerprint"]):
                 raise JournalError("engine_journal_invalid_preflight")
-            EngineGeneration.read(preflight["generation"], self.runtime_dir)
+        if repairing:
+            if not translated:
+                raise JournalError("engine_move_not_recorded")
+            for field in ("quarantine", "interrupted"):
+                entries = value[field]
+                for key in list(entries):
+                    if key.startswith("install:"):
+                        target = mapped(Path(key.removeprefix("install:")), self.runtime_dir)
+                        if target is None or self.runtime_dir.resolve(strict=True) / "versions" not in target.parents or f"install:{target}" in entries:
+                            raise JournalError("engine_journal_invalid_generation")
+                        entries[f"install:{target}"] = entries.pop(key)
         return value
 
     def save(self, value: dict[str, Any]) -> None:
@@ -256,6 +289,7 @@ class EngineLifecycle:
     @contextmanager
     def mutation(self):
         with self._owner_lock:
+            check_runtime_root(self.manager.runtime_dir)
             lock = self.manager._acquire_mutation_lock()
             if lock is None:
                 raise JournalError("engine_owner_busy")
@@ -291,8 +325,11 @@ class EngineLifecycle:
             self._status.update(state="recovering", last_result=None, reason="engine_journal_unavailable")
             raise
 
-    def _manifest(self, generation: EngineGeneration):
-        raw = self.journal.provenance(generation.manifest_sha256, kind="manifest")
+    def _manifest(self, generation: EngineGeneration, raw=None):
+        if raw is None:
+            raw = self.journal.provenance(generation.manifest_sha256, kind="manifest")
+        elif hashlib.sha256(raw).hexdigest() != generation.manifest_sha256:
+            raise JournalError("engine_generation_identity_invalid")
         manifest = self.manager._parse_manifest(raw, loaded_from="lifecycle:verified")
         archive = self.manager._manifest_archive_for_platform(manifest) if manifest else None
         if manifest is None or archive is None or (
@@ -323,17 +360,17 @@ class EngineLifecycle:
         value["quarantine"][self._failure_key(generation, value)] = reason
         value["staged"] = [g for g in value["staged"] if not self._quarantined(g, value)]
 
-    def authorize(self, generation: EngineGeneration, *, value: dict[str, Any], verify_installed: bool = True) -> None:
+    def authorize(self, generation: EngineGeneration, *, value: dict[str, Any], verify_installed: bool = True, manifest_bytes=None) -> None:
         """Re-authorize one retained identity without reviving old channel memory."""
         from packaging.version import Version
 
         from core.model_hub_engine_channel import ResolutionAction, authenticate, avibe_version_qualifies
 
-        manifest, archive = self._manifest(generation)
+        manifest, archive = self._manifest(generation, manifest_bytes)
         if self._quarantined(generation.document(), value):
             raise JournalError("engine_quarantined")
         if generation.origin == "bundled":
-            if self.journal.provenance(generation.manifest_sha256, kind="manifest") != self.manager.bundled_manifest_bytes():
+            if manifest.digest != hashlib.sha256(self.manager.bundled_manifest_bytes()).hexdigest():
                 raise JournalError("engine_package_changed")
         else:
             raw = self.journal.provenance(generation.envelope_sha256, kind="envelope")
@@ -439,10 +476,25 @@ class EngineLifecycle:
 
     def recover(self) -> dict[str, Any]:
         """Local only, before admission; a damaged journal is never initialized."""
+        from vibe.model_hub_runtime.home_repair import repair
+
+        with self._preflight_lock, self._owner_lock:
+            try:
+                return self._recover_local()
+            except RecordedMove:
+                repair(self)
+            return self._recover_local()
+
+    def _recover_local(self) -> dict[str, Any]:
         with self._preflight_lock, self.mutation():
             self.recovered = False
             self.running_release = None
             value = self._load() or self.journal.empty()
+            restoring = value["blocked"] == SETTLING
+            if restoring:
+                from vibe.model_hub_runtime.home_repair import settle_processes
+
+                settle_processes(self, value)
             self._recover_preflight(value)
             launch = value["launch"]
             self.supervisor.recover_processes(launch["fingerprint"] if launch else None)
@@ -474,7 +526,12 @@ class EngineLifecycle:
             # Only an interrupted transaction's explicit run intent may resume.
             # A launch witness is ownership evidence, NOT a request to turn a
             # deliberately stopped engine back on.
-            if pending and pending["run_intent"] and target is not None:
+            run = pending and pending["run_intent"]
+            if restoring and target is not None:
+                from core.handlers.model_hub.service import V2ModelHubConfigStore
+
+                run = run or (selected is not None and V2ModelHubConfigStore().load().enabled)
+            if run and target is not None:
                 self._activate_locked(target, value=value, run_intent=True, reason="recovery")
             self.project_legacy(self._load())
             self.publish_status()
@@ -604,13 +661,28 @@ class EngineLifecycle:
         """Stop without racing an owner transaction that captured run intent."""
         with self._owner_lock:
             with self.mutation():
-                value = self._load()
+                try:
+                    value = self._load()
+                except RecordedMove:
+                    # A stop revokes demand; it is not permission to repair
+                    # or to signal any process named by the copied journal.
+                    from vibe.model_hub_runtime.home_repair import check_tree
+
+                    check_tree(self.manager.runtime_dir)
+                    self.journal.load(repairing=True)
+                    original = read_document(self.journal.path)
+                    if original['pending'] and original['pending']['run_intent']:
+                        original['pending']['run_intent'] = False
+                        self._save(original)
+                    return
                 if value is not None and value["pending"] is not None:
                     # An explicit stop is a fresh user decision. Do not let a
                     # previously captured withdrawal intent restart a fallback
                     # after this transaction has completed.
                     value["pending"]["run_intent"] = False
                     self._save(value)
+                if value and value['blocked'] == SETTLING:
+                    return
                 self.supervisor.disable()
 
     def _recover_preflight(self, value: dict[str, Any]) -> None:
