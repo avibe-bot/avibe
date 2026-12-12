@@ -41,6 +41,8 @@ SITES = {
     ('storage/device_cutover.py', '_private_input', 'cutover-rw', 'path'),
     ('storage/device_cutover.py', '_capture', 'cutover-rw', 'target'),
     ('storage/device_cutover.py', 'mobile_store', 'cutover-rw', 'staged'),
+    # Static relocation report: the creator opens only a mode=ro&immutable=1 snapshot.
+    ('storage/home_relocation_report.py', '_inspect', 'engine', "'sqlite://'"),
     # Dynamic URI choices: require the inspected read-only or in-memory expression.
     ('storage/migration_space.py', 'plan_space', 'sqlite', "f'{source.as_uri()}?mode=ro' if coordinated else ':memory:'"),
     ('storage/device_legacy_cut.py', 'readonly', 'sqlite', "path.as_uri() + '?mode=ro' + ('&immutable=1' if immutable else '')"),
