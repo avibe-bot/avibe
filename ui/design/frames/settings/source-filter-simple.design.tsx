@@ -45,7 +45,7 @@ const HOOKS_ON: SourceFilterStatus['hooks'] = {
 };
 
 const SES_COMPETITOR: SourceFilterSessionEntry = {
-  id: 'ses_c0m8p2r4x1k',
+  id: 'sesc0m8p2r4x1k',
   title: '竞品调研',
   backend: 'vibey',
   agent_name: 'vibey',
@@ -61,7 +61,7 @@ const SES_COMPETITOR: SourceFilterSessionEntry = {
 };
 
 const SES_WEEKLY: SourceFilterSessionEntry = {
-  id: 'ses_w7k3n9v5b2m',
+  id: 'sesw7k3n9v5b2m',
   title: '行业周报',
   backend: 'vibey',
   agent_name: 'vibey',
@@ -281,7 +281,7 @@ const chipReply = agentSays(
 );
 
 const sessionChipChatFixtures = chatFixtures({
-  session: { id: 'ses_c0m8p2r4x1k', title: '竞品调研' },
+  session: { id: 'sesc0m8p2r4x1k', title: '竞品调研' },
   ui: { show_agent_activity: true },
   messages: [chipAsk, chipReply],
   activity: [
@@ -299,7 +299,7 @@ const sessionChipChatFixtures = chatFixtures({
     sessionsByProject: {
       ...demoSessions,
       proj_avibe: [
-        session('ses_c0m8p2r4x1k', 'proj_avibe', '竞品调研'),
+        session('sesc0m8p2r4x1k', 'proj_avibe', '竞品调研'),
         ...(demoSessions.proj_avibe ?? []),
       ],
     },
@@ -409,7 +409,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 会话工具卡片下的「已改写 · 查看对照」入口',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: sessionChipChatFixtures,
     render: () => withChatProviders(
       <PhoneConversation
@@ -527,7 +527,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 900,
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: sessionChipChatFixtures,
     render: () => withChatProviders(
       <DesktopScreen

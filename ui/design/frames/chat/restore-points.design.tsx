@@ -23,8 +23,8 @@ const sidebarExtra = {
   sessionsByProject: {
     ...demoSessions,
     proj_avibe: [
-      session('ses_c0m8p2r4x1k', 'proj_avibe', '竞品调研'),
-      session('ses_q4n7v2m9k3p', 'proj_avibe', '定价对比整理', { agent_status: 'running' }),
+      session('sesc0m8p2r4x1k', 'proj_avibe', '竞品调研'),
+      session('sesq4n7v2m9k3p', 'proj_avibe', '定价对比整理', { agent_status: 'running' }),
       ...(demoSessions.proj_avibe ?? []),
     ],
   },
@@ -148,19 +148,19 @@ const BOT_CONVERSATION_MESSAGES = [
 ];
 
 const activeChatFixtures = chatFixtures({
-  session: { id: 'ses_c0m8p2r4x1k', title: '竞品调研' },
+  session: { id: 'sesc0m8p2r4x1k', title: '竞品调研' },
   messages: ACTIVE_CONVERSATION_MESSAGES,
   extra: sidebarExtra,
 });
 
 const afterReturnChatFixtures = chatFixtures({
-  session: { id: 'ses_c0m8p2r4x1k', title: '竞品调研' },
+  session: { id: 'sesc0m8p2r4x1k', title: '竞品调研' },
   messages: AFTER_RETURN_MESSAGES,
   extra: sidebarExtra,
 });
 
 const busyChatFixtures = chatFixtures({
-  session: { id: 'ses_q4n7v2m9k3p', title: '定价对比整理', agent_status: 'running' },
+  session: { id: 'sesq4n7v2m9k3p', title: '定价对比整理', agent_status: 'running' },
   messages: ACTIVE_CONVERSATION_MESSAGES,
   turnState: runningTurn,
   extra: sidebarExtra,
@@ -182,7 +182,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 存档点列表（当前标记 + 手动/自动）',
     ...phone(1060),
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k/restore-points',
+    route: '/chat/sesc0m8p2r4x1k/restore-points',
     fixtures: baseFixtures,
     render: () => <RestorePointsPage sessionTitle="竞品调研" points={SESSION_POINTS} />,
   },
@@ -191,7 +191,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 回到存档点确认（默认勾选自动保存当前存档）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k/restore-points',
+    route: '/chat/sesc0m8p2r4x1k/restore-points',
     fixtures: baseFixtures,
     render: () => (
       <RestorePointConfirmSheet
@@ -208,7 +208,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 回到存档点确认（取消勾选自动保存：警告色 + 危险按钮）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k/restore-points',
+    route: '/chat/sesc0m8p2r4x1k/restore-points',
     fixtures: baseFixtures,
     render: () => (
       <RestorePointConfirmSheet
@@ -225,7 +225,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 回到存档点确认（当前状态已经保存过，无勾选框）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k/restore-points',
+    route: '/chat/sesc0m8p2r4x1k/restore-points',
     fixtures: baseFixtures,
     render: () => (
       <RestorePointConfirmSheet
@@ -242,7 +242,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 存档点列表（会话运行中，禁用回到这里）',
     ...phone(1120),
     status: 'proposed',
-    route: '/chat/ses_q4n7v2m9k3p/restore-points',
+    route: '/chat/sesq4n7v2m9k3p/restore-points',
     fixtures: baseFixtures,
     render: () => (
       <RestorePointsPage
@@ -257,7 +257,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 回到存档点后的会话页（无残留分割线 + 底部轻提示）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: afterReturnChatFixtures,
     render: () => withChatProviders(
       <PhoneConversation
@@ -293,7 +293,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 900,
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: activeChatFixtures,
     render: () => withChatProviders(
       <DesktopScreen
@@ -307,7 +307,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 900,
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: activeChatFixtures,
     render: () => withChatProviders(
       <DesktopScreen
@@ -331,7 +331,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 900,
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: activeChatFixtures,
     render: () => withChatProviders(
       <DesktopScreen
@@ -355,7 +355,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 900,
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: activeChatFixtures,
     render: () => withChatProviders(
       <DesktopScreen
@@ -379,7 +379,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 900,
     status: 'proposed',
-    route: '/chat/ses_q4n7v2m9k3p',
+    route: '/chat/sesq4n7v2m9k3p',
     fixtures: busyChatFixtures,
     render: () => withChatProviders(
       <DesktopScreen
@@ -398,7 +398,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 900,
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: afterReturnChatFixtures,
     render: () => withChatProviders(
       <DesktopScreen

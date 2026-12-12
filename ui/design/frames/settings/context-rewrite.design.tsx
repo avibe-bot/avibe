@@ -33,7 +33,7 @@ const phone = (height = IPHONE_17_PRO.height) => ({ ...IPHONE_17_PRO, height });
 
 const SESSION_CANDIDATES: readonly ContextSessionCandidate[] = [
   {
-    id: 'ses_c0m8p2r4x1k',
+    id: 'sesc0m8p2r4x1k',
     title: '竞品调研',
     scopeLabel: '市场研究',
     lastActive: '8 分钟前',
@@ -41,7 +41,7 @@ const SESSION_CANDIDATES: readonly ContextSessionCandidate[] = [
     edited: true,
   },
   {
-    id: 'ses_q4n7v2m9k3p',
+    id: 'sesq4n7v2m9k3p',
     title: '定价对比整理',
     scopeLabel: '市场研究',
     lastActive: '刚刚',
@@ -49,7 +49,7 @@ const SESSION_CANDIDATES: readonly ContextSessionCandidate[] = [
     running: true,
   },
   {
-    id: 'ses_w7k3n9v5b2m',
+    id: 'sesw7k3n9v5b2m',
     title: '行业周报',
     scopeLabel: '市场研究',
     lastActive: '2 小时前',
@@ -338,7 +338,7 @@ const editedReply2 = agentSays(
 );
 
 const editedConversationFixtures = chatFixtures({
-  session: { id: 'ses_c0m8p2r4x1k', title: '竞品调研' },
+  session: { id: 'sesc0m8p2r4x1k', title: '竞品调研' },
   ui: { show_agent_activity: true },
   messages: [editedAsk1, editedReply1, editedAsk2, editedReply2],
   activity: [
@@ -353,7 +353,7 @@ const editedConversationFixtures = chatFixtures({
     sessionsByProject: {
       ...demoSessions,
       proj_avibe: [
-        session('ses_c0m8p2r4x1k', 'proj_avibe', '竞品调研'),
+        session('sesc0m8p2r4x1k', 'proj_avibe', '竞品调研'),
         ...(demoSessions.proj_avibe ?? []),
       ],
     },
@@ -366,13 +366,13 @@ const mobileProjectsBadgeFixtures = workbenchFixtures(
     projects: demoProjects,
     bots: demoBots,
     expandedProjects: ['proj_avibe'],
-    unreadBySession: { ses_c0m8p2r4x1k: 2 },
+    unreadBySession: { sesc0m8p2r4x1k: 2 },
     sessionsByProject: {
       ...demoSessions,
       proj_avibe: [
-        session('ses_c0m8p2r4x1k', 'proj_avibe', '竞品调研', { pinned: true }),
-        session('ses_q4n7v2m9k3p', 'proj_avibe', '定价对比整理', { agent_status: 'running' }),
-        session('ses_w7k3n9v5b2m', 'proj_avibe', '行业周报'),
+        session('sesc0m8p2r4x1k', 'proj_avibe', '竞品调研', { pinned: true }),
+        session('sesq4n7v2m9k3p', 'proj_avibe', '定价对比整理', { agent_status: 'running' }),
+        session('sesw7k3n9v5b2m', 'proj_avibe', '行业周报'),
       ],
     },
   },
@@ -405,7 +405,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 完整块列表与待保存修改',
     ...phone(2080),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextRewritePage
@@ -423,7 +423,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 展开 Avibe 内置规则（17 块只读）',
     ...phone(1580),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextRewritePage
@@ -440,7 +440,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 费用提示（改动靠后）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextRewritePage
@@ -459,7 +459,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 费用提示（改动靠中）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextRewritePage
@@ -478,7 +478,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 费用提示（改动系统提示词）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextRewritePage
@@ -497,7 +497,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 编辑用户消息抽屉',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextEditMessageSheet
@@ -512,7 +512,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 编辑助手回复抽屉（含去掉推理记录提示）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextEditMessageSheet
@@ -527,7 +527,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 编辑来自文件的系统提示词（AGENTS.md）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextEditSystemSheet
@@ -544,7 +544,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 锁定的内置规则只读抽屉（快捷回复）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextEditSystemSheet
@@ -562,7 +562,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 插入消息抽屉（含第一条必须是用户消息提示）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextInsertSheet
@@ -579,7 +579,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 工具调用 + 结果操作菜单',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: () => (
       <ContextToolPairSheet
@@ -603,7 +603,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 上下文改写 · 会话运行中只读态',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_q4n7v2m9k3p',
+    route: '/settings/experimental/source-filter/context/sesq4n7v2m9k3p',
     fixtures: baseFixtures,
     render: () => (
       <ContextRewritePage
@@ -620,7 +620,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 会话页 · 上下文已改写（所见即所得）',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: editedConversationFixtures,
     render: () => withChatProviders(
       <PhoneConversation overlay={<EditedConversationOverlay />} />,
@@ -647,7 +647,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 1000,
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
@@ -678,7 +678,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 980,
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
@@ -705,7 +705,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 1120,
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
@@ -732,7 +732,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 980,
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
@@ -762,7 +762,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 980,
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
@@ -791,7 +791,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 980,
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
@@ -819,7 +819,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 980,
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
@@ -856,7 +856,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 980,
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
+    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
@@ -887,7 +887,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 920,
     status: 'proposed',
-    route: '/settings/experimental/source-filter/context/ses_q4n7v2m9k3p',
+    route: '/settings/experimental/source-filter/context/sesq4n7v2m9k3p',
     fixtures: baseFixtures,
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
@@ -926,7 +926,7 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 900,
     status: 'proposed',
-    route: '/chat/ses_c0m8p2r4x1k',
+    route: '/chat/sesc0m8p2r4x1k',
     fixtures: editedConversationFixtures,
     render: () => withChatProviders(
       <DesktopScreen page={<DesktopEditedConversationPage />} />,
