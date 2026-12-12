@@ -235,3 +235,47 @@ describe('Composer leaves the page where it is while typing on a soft keyboard',
   });
 });
 
+describe('Composer action buttons keep input focus during press without blocking touch click', () => {
+  it('prevents mousedown focus theft on enabled Send, Queue-send, and Attach without canceling pointerdown', async () => {
+    const { Composer, providers } = await load({ touch: true });
+    const onSend = vi.fn(async () => undefined);
+    const { rerender } = render(
+      providers(<Composer sessionId="ses-1" initialDraft="hello" onSend={onSend} {...mentionSearch} />),
+    );
+
+    const sendBtn = screen.getByLabelText(en.chat.compose.send);
+    const attachBtn = screen.getByLabelText(en.chat.compose.attach);
+
+    const sendMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    sendBtn.dispatchEvent(sendMouseDown);
+    expect(sendMouseDown.defaultPrevented).toBe(true);
+
+    // Must not cancel pointerdown (WebKit drops synthesized touch clicks when pointerdown is prevented).
+    const sendPointerDown = new Event('pointerdown', { bubbles: true, cancelable: true });
+    sendBtn.dispatchEvent(sendPointerDown);
+    expect(sendPointerDown.defaultPrevented).toBe(false);
+
+    const attachMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    attachBtn.dispatchEvent(attachMouseDown);
+    expect(attachMouseDown.defaultPrevented).toBe(true);
+
+    // Queue-send button while busy preserves focus too.
+    rerender(providers(<Composer sessionId="ses-1" busy initialDraft="hello" onSend={onSend} {...mentionSearch} />));
+    const queueBtn = screen.getByLabelText(en.chat.compose.queueSend);
+    const queueMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    queueBtn.dispatchEvent(queueMouseDown);
+    expect(queueMouseDown.defaultPrevented).toBe(true);
+  });
+
+  it('does not prevent mousedown when Send is disabled', async () => {
+    const { Composer, providers } = await load({ touch: true });
+    render(providers(<Composer sessionId="ses-1" onSend={vi.fn()} {...mentionSearch} />));
+
+    const sendBtn = screen.getByLabelText(en.chat.compose.send) as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(true);
+    const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    sendBtn.dispatchEvent(mouseDown);
+    expect(mouseDown.defaultPrevented).toBe(false);
+  });
+});
+
