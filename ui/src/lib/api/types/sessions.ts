@@ -1,0 +1,459 @@
+import type { InboxCategory } from '../../notificationPreferences';
+import type { WorkbenchEventConnectionState } from '../../workbenchEventConnection';
+import type { VibeAgentBrief } from './botsAgents';
+import type { HarnessRunStatus } from './harness';
+import type { SessionSpeed, TunnelQualitySnapshot } from './settings';
+
+// Workbench project — a scope row with platform='avibe' / scope_type='project'.
+// ``folder_path`` mirrors ``scope_settings.workdir`` and is what Agent runs
+// pick up as their cwd.
+// A project's default Agent route (backend + agent + model + effort), stored on
+// the project and inherited by new sessions created under it. ``null`` (or an
+// absent field) means "no project default" → fall back to the global default.
+export type ProjectDefaultAgent = {
+  agent_backend: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  agent_variant: string | null;
+  model: string | null;
+  reasoning_effort: string | null;
+};
+
+export type WorkbenchProject = {
+  id: string;
+  scope_id: string;
+  display_name: string;
+  description?: string;
+  folder_path: string;
+  created_at: string;
+  last_active_at: string | null;
+  archived: boolean;
+  default_agent?: ProjectDefaultAgent | null;
+  metadata?: Record<string, unknown>;
+  capabilities: {
+    can_chat: boolean;
+    has_folder: boolean;
+  };
+};
+
+export type ProjectSessionsPage = {
+  sessions: WorkbenchSession[];
+  next_before_id: string | null;
+};
+
+export type WorkbenchProjectsBootstrap = {
+  projects: WorkbenchProject[];
+  sessions: Record<string, ProjectSessionsPage | undefined>;
+};
+
+// Workbench session — a row in ``agent_sessions`` created via /api/sessions.
+// ``project_id`` is the short ``proj_<hex>`` suffix of ``scope_id``.
+export type WorkbenchSession = {
+  id: string;
+  scope_id: string | null;
+  project_id: string | null;
+  title: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  /** Live display name or preserved historical snapshot for configured assistants. */
+  agent_display_name?: string | null;
+  agent_backend: string | null;
+  agent_variant: string | null;
+  model: string | null;
+  reasoning_effort: string | null;
+  /** Optional because payloads cached by an older client predate the field. */
+  speed?: SessionSpeed;
+  status: string;
+  /** Storage projection, not a user preference: ``foreground`` = an ordinary chat,
+   *  ``background`` = hidden and undelivered, ``system`` = a row the RUNTIME owns
+   *  (kept out of session lists, still an Inbox destination — today the
+   *  workspace-notifications session, which accepts no turn, see
+   *  ``sessionReadOnlyReason``). Optional because payloads cached by an older client
+   *  predate the field; the server always sends it. */
+  visibility?: 'foreground' | 'background' | 'system';
+  pinned: boolean;
+  /** Live agent-runtime status driving the sidebar dot: idle (gray) /
+   *  running (green) / failed (red). Distinct from the lifecycle ``status``. */
+  agent_status: 'idle' | 'running' | 'failed';
+  workdir: string | null;
+  native_session_id: string | null;
+  created_at: string;
+  updated_at: string;
+  last_active_at: string | null;
+  metadata: Record<string, unknown>;
+};
+
+export type WorkbenchSessionReadResult = {
+  status: number;
+  session: WorkbenchSession | null;
+  /** Project-level chat grant; omitted when the payload has no usable flag. */
+  capabilities?: { can_chat: boolean };
+};
+
+
+export type WorkbenchSessionCreate = {
+  project_id: string;
+  // Optional: when omitted the server resolves the current default Agent.
+  agent_backend?: string;
+  agent_id?: string;
+  agent_name?: string;
+  agent_variant?: string;
+  model?: string;
+  reasoning_effort?: string;
+  speed?: 'fast';
+  title?: string;
+  metadata?: Record<string, unknown>;
+};
+
+export type WorkbenchSessionUpdate = {
+  title: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  // Session execution snapshot, not a scope/default route selector.
+  agent_backend: string;
+  agent_variant: string;
+  model: string | null;
+  reasoning_effort: string | null;
+  speed: SessionSpeed;
+  pinned: boolean;
+};
+
+// One Vibe Agent row from ``/agents`` (brief view used in list rendering).
+// ``source`` distinguishes system-builtin agents from user-created ones —
+// system agents lock the ``backend`` field and refuse delete, but their
+// model / effort / system_prompt / enabled state are still editable.
+
+export type WorkbenchEventEnvelope<T = unknown> = {
+  type: string;
+  data: T;
+  ts?: number;
+};
+
+export type WorkbenchEventHandlers = {
+  /**
+   * A stream is live and reaching this consumer, and any gap before now is
+   * over. Every gap ends here, on either of the two legs a stream is carried
+   * over: the browser socket breaking (an error, a page that came back to a
+   * stream that could not prove it survived, a heartbeat that stopped arriving)
+   * is recovered by reconnecting, and this fires once the new subscription
+   * exists; the UI server's controller bridge dropping and coming back is
+   * recovered in place, and this fires when it does. Nothing replays either
+   * gap, so this is also the one place to re-read whatever this consumer keeps
+   * live off the stream — including the window between its own first read and
+   * this subscription.
+   *
+   * Consumers must not re-derive when a gap happened. Neither the reactivation
+   * edge nor `onEventBridgeStatus` is that signal: a returning page whose stream
+   * never broke has missed nothing, and a bridge report is a level rather than
+   * an edge. Both verdicts are made in one place, and a consumer recomputing
+   * them will drift from it.
+   *
+   * It carries no payload, deliberately. Which leg came back, and whether any
+   * handshake stands behind this edge at all -- a page returning onto a stream
+   * that could not prove it survived says to catch up now, rather than wait for
+   * a replacement several backoff windows away -- are distinctions a catch-up
+   * cannot branch on without silently skipping the gaps it does not recognise.
+   * So there is nothing here to branch on. `onEventBridgeStatus` stays the level
+   * a bridge indicator renders from, and is not a second catch-up trigger: every
+   * bridge recovery arrives here too, so refetching from both would charge each
+   * one twice.
+   */
+  onConnected?: () => void;
+  onProjectsChanged?: () => void;
+  /** The Owner's Bots changed (created, set, edited, reordered, removed): refetch
+   *  ``GET /api/bots``. ``handle`` is a hint, not a filter. */
+  onBotsChanged?: (data: { handle?: string }) => void;
+  /** This account's notification switches changed, on this device or another.
+   *  The server sends it only to the account's own streams; it is taken as a
+   *  nudge to re-read, so the read path stays the one place a record is adopted. */
+  onNotificationPreferencesChanged?: () => void;
+  onConnectionState?: (state: WorkbenchEventConnectionState) => void;
+  onEventBridgeStatus?: (data: { connected: boolean }) => void;
+  onAuthorizationChanged?: (data: {
+    project_ids?: string[];
+    resource_kinds?: string[];
+    instance_authorization_revision?: number;
+  }) => void;
+  onMessageNew?: (data: WorkbenchMessage) => void;
+  onMessageUpdated?: (data: WorkbenchMessage) => void;
+  // ``visibility`` (contract A6): the backend carries the session's current
+  // foreground/background on visibility/scope changes so the Inbox can drop /
+  // restore the card live. Absent on pre-M1 backends ⇒ consumers no-op.
+  onSessionActivity?: (data: {
+    session_id: string;
+    scope_id: string | null;
+    event: string;
+    title?: string | null;
+    visibility?: 'foreground' | 'background';
+    pinned?: boolean;
+    // Client-synthesized marker (never on a real backend event): a foreground
+    // restore, so the projects tree grows its window to bring the row back.
+    restored?: boolean;
+  }) => void;
+  onInboxUnreadChanged?: (data: {
+    session_id?: string;
+    scope_id?: string | null;
+    delta?: number;
+    unread_counts: Record<string, number>;
+    unread_by_session?: Record<string, number>;
+  }) => void;
+  // A session's inbox card changed — new agent reply, or the user replied.
+  // Carries the recomputed per-session row so consumers upsert + re-sort in
+  // place without a refetch (the realtime "bump to top" signal).
+  onInboxSessionUpdated?: (data: InboxSession) => void;
+  // Session-level turn lifecycle (the controller is the authority): a turn for
+  // this session started / settled. Drives the Chat working indicator + Stop
+  // button without the browser having to infer turn end from message rows.
+  onTurnStart?: (data: { session_id: string }) => void;
+  onTurnEnd?: (data: { session_id: string }) => void;
+  // A session's live agent-runtime status changed (idle/running/failed) — the
+  // sidebar dot recolors from this without a refetch. Same controller→browser
+  // bus as turn.start/turn.end; published only when the value actually moves.
+  onSessionStatus?: (data: { session_id: string; agent_status: 'idle' | 'running' | 'failed' }) => void;
+  // The send-while-busy queue for a session changed (enqueue / flush / remove).
+  onQueueUpdated?: (data: { session_id: string }) => void;
+  // A Task / Watch definition was created, edited, enabled, paused or removed.
+  // Instance-scoped like the two below, and `definition_type` is a hint, not a
+  // filter: below runtime management the server reduces the frame to `{}`, so a
+  // consumer that reads the field must still refetch when it is absent.
+  onDefinitionsUpdated?: (data: { definition_type?: string }) => void;
+  onRunsUpdated?: (data: {
+    run_id: string;
+    status: HarnessRunStatus;
+    run_type?: string;
+    session_id?: string;
+    definition_id?: string;
+    updated_at?: string;
+    cancel_requested?: boolean;
+  }) => void;
+  onVaultsUpdated?: (data: {
+    scope: string;
+    request_id?: string;
+    request_status?: string;
+    grant_id?: string;
+    grant_status?: string;
+    secret_name?: string;
+  }) => void;
+  onDeviceRequestsUpdated?: (data: Record<string, unknown>) => void;
+  onRemoteAccessQuality?: (data: TunnelQualitySnapshot) => void;
+  onAny?: (event: WorkbenchEventEnvelope) => void;
+  onError?: (err: Event) => void;
+};
+
+// One row from the platform-agnostic ``messages`` table.
+export type WorkbenchMessage = {
+  id: string;
+  scope_id: string | null;
+  session_id: string | null;
+  platform: string;
+  author: 'user' | 'agent' | 'system' | string;
+  // First-class message type: 'user' | 'harness' | 'assistant' | 'tool_call' |
+  // 'notify' | 'result'. Distinct from the coarse author — the chat renders
+  // 'notify' as a terminal status marker, and the inbox previews 'result' only.
+  type: 'user' | 'harness' | 'assistant' | 'tool_call' | 'notify' | 'result' | string;
+  // Origin of the message, distinct from the coarse ``author`` role: a
+  // harness-triggered prompt uses author/type='harness'. Drives the transcript's
+  // "Scheduled task" / "Watch" provenance tag.
+  source: 'user' | 'agent' | 'harness' | string | null;
+  author_id: string | null;
+  author_name: string | null;
+  /** Read-side author lifecycle state (e.g. ``'removed'`` when the configured assistant was deleted). */
+  author_display_state?: string | null;
+  // Read-side display name for a human sender on an Organization instance,
+  // resolved from author_id. Absent on a personal instance and whenever the
+  // sender cannot be resolved; never carries the underlying email address.
+  sender_label?: string | null;
+  // Read-side provenance for an agent-callback ("自动触发") harness message (A9a):
+  // the session that triggered the run, resolved from the run's source_actor.
+  // Present only on agent_run harness messages; enables the source-session chip
+  // + /chat/<source_session_id> deep-link.
+  source_session_id?: string | null;
+  source_session_title?: string | null;
+  source_session_agent_name?: string | null;
+  native_message_id: string | null;
+  parent_native_message_id: string | null;
+  // Server-owned read projection. Durable Message rows never carry this field.
+  projection?: 'claimed_delivery' | null;
+  // Queue/bootstrap include unaccepted steers as well as editable queued rows.
+  // Durable transcript Messages do not carry Delivery state.
+  state?: string;
+  // Server-owned queued Delivery recovery projection, not Message metadata.
+  requires_explicit_retry?: boolean;
+  retry_reason?: string | null;
+  text: string;
+  content: Record<string, unknown>;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+  delivered_at: string | null;
+  read_at: string | null;
+};
+
+// One highlighted message-content hit from GET /api/search/messages, split by
+// the server so the UI never has to locate the match: ``prefix`` + ``match`` +
+// ``suffix`` reconstruct a window of the message text, with ``match`` the part
+// to highlight (empty when the snippet is just leading context).
+export type MessageSnippet = {
+  prefix: string;
+  match: string;
+  suffix: string;
+};
+
+// A single matching message within a session group. The row chip derives its
+// role from author/type/source so harness prompts remain distinct from both
+// human input and agent output.
+export type MessageSearchMatch = {
+  id: string;
+  author: string;
+  source: string | null;
+  type: 'user' | 'harness' | 'result' | string;
+  created_at: string;
+  snippet: MessageSnippet;
+};
+
+// Matches grouped by their session, with enough session/project context to
+// render a group header and (in P3/P4) navigate into the chat at the match.
+export type MessageSearchSession = {
+  session_id: string;
+  title: string | null;
+  project_id: string | null;
+  project_name: string | null;
+  // True when the session is archived (only possible with includeArchived) —
+  // the group is marked in the results and the chat opens read-only.
+  archived: boolean;
+  matches: MessageSearchMatch[];
+};
+
+export type MessageSearchResult = {
+  sessions: MessageSearchSession[];
+  total: number;
+  session_count: number;
+};
+
+// Union item for the background-work banner. Backend activities (from the
+// process-local SessionActivityRegistry) and live-derived harness items
+// (watches / scheduled tasks / delegated agent runs) share this shape. The
+// legacy fields stay for backward compatibility; `item_kind` / `label` /
+// `since` / `schedule_type` are the unified fields the banner renders and
+// routes on. `item_kind` is optional so a pre-union payload degrades to a
+// backend activity.
+export type SessionActivityItemKind = 'backend_activity' | 'watch' | 'task' | 'agent_run';
+
+export type SessionActivityState = {
+  id: string;
+  backend: string;
+  runtime_key: string;
+  session_id: string | null;
+  kind: string;
+  status: string;
+  description: string | null;
+  started_at: string;
+  updated_at: string;
+  item_kind?: SessionActivityItemKind;
+  label?: string | null;
+  since?: string;
+  schedule_type?: 'at' | 'cron' | null;
+  // A historical final-callback route returns here; false is not a promise to report.
+  returns_here?: boolean | null;
+};
+
+export type ModelRecoveryState = {
+  request_id: string;
+  phase: 'waiting' | 'attempting';
+  attempt_count: number;
+  started_at: string;
+  window_end: string;
+  source_id: string | null;
+  reason: string | null;
+  next_eligible_at: string | null;
+};
+
+export type SessionRuntimeState = {
+  in_flight: boolean | null;
+  foreground: 'idle' | 'running' | 'unknown';
+  native_turn_started: boolean;
+  pending_input_count: number;
+  background_activities: SessionActivityState[];
+  pending_activity_output_count: number;
+  connection: 'connected' | 'reconnecting' | 'disconnected' | 'unknown';
+  backend?: string;
+  recovered_agent_status?: boolean;
+  model_recovery?: ModelRecoveryState[];
+};
+
+export type WorkbenchSessionBootstrap = {
+  session: WorkbenchSession;
+  capabilities: { can_chat: boolean };
+  agents: VibeAgentBrief[];
+  default_agent_name: string | null;
+  config: {
+    ui?: {
+      chat_message_font_size?: unknown;
+      show_agent_activity?: unknown;
+      show_tool_calls?: unknown;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  } | null;
+  messages: WorkbenchMessage[];
+  next_after_id: string | null;
+  next_before_id?: string | null;
+  queued: WorkbenchMessage[];
+  draft: { text: string; updated_at: string | null };
+  turn_state: SessionRuntimeState;
+  unread_count?: number;
+  first_unread_message_id?: string | null;
+};
+
+// One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
+// Aggregated per session at query time: ``preview_text`` is the session's latest
+// agent ``result`` (aligned with the avibe chat, which only shows results),
+// ``last_activity_at`` is the most recent message of *any* author (the sort
+// key), and ``replied`` is true when the session is awaiting the agent — the
+// user's latest message is newer than the agent's latest reply, so it stays set
+// for the whole agent turn (even mid-stream) and clears only once the agent
+// replies.
+export type InboxSession = {
+  session_id: string;
+  scope_id: string | null;
+  project_id: string | null;
+  project_name: string | null;
+  title: string | null;
+  last_activity_at: string;
+  last_message_author: string | null;
+  replied: boolean;
+  preview_text: string;
+  preview_at: string | null;
+  unread_count: number;
+  unread: boolean;
+  /** Bot conversation or ordinary Session, by the server's Bot registry. */
+  category?: InboxCategory;
+};
+
+export type InboxFeedResult = {
+  sessions: InboxSession[];
+  next_cursor: string | null;
+  unread_by_session: Record<string, number>;
+  unread_total: number;
+  unread_sessions: number;
+  /** ``unread_total`` split by category. The page splits its own live map the
+   *  same way (``lib/notificationPreferences``); these serve readers without one,
+   *  such as the push worker. */
+  unread_by_category?: Record<InboxCategory, number>;
+  /** Unread in the caller's loud categories: the worker's and the desktop app's badge. */
+  badge_total?: number;
+};
+
+// =============================================================================
+// Harness (scheduled tasks / watches / runs)
+// =============================================================================
+
+// Server-resolved view of a task/watch's bound session, for the cards. A
+// workbench session carries a title; an IM session resolves to its platform +
+// channel display name.
+//
+// ``session_is_workbench`` chooses the icon and which label to show.
+// ``session_openable`` — and only it — decides whether the label is a link:
+// ``/chat/<id>`` opens IM-bound sessions too, so linking on "is workbench" hid
+// working destinations behind a bare id. One predicate answers it for every
+// surface (``storage/agent_session_rows.py::session_openable_in_chat``).

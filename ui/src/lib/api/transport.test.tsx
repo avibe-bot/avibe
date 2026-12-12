@@ -1,0 +1,259 @@
+/* @vitest-environment jsdom */
+
+import type { TFunction } from 'i18next';
+import { cleanup, render, waitFor } from '@testing-library/react';
+import { useEffect } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const apiFetch = vi.hoisted(() => vi.fn());
+const showToast = vi.hoisted(() => vi.fn());
+const currentT = vi.hoisted(() => ({
+  fn: ((key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key) as TFunction,
+}));
+
+vi.mock('../apiFetch', () => ({ apiFetch }));
+vi.mock('../../context/ToastContext', () => ({ useToast: () => ({ showToast }) }));
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({ t: currentT.fn }),
+}));
+
+import {
+  ApiError as ReExportedApiError,
+  ApiProvider,
+  INBOX_READ_CACHE_TTL_MS as REEXPORTED_INBOX_TTL,
+  useApi,
+} from '../../context/ApiContext';
+import { createBotsAgentsApi } from './domains/botsAgentsApi';
+import { createHarnessApi } from './domains/harnessApi';
+import { createModelsApi } from './domains/modelsApi';
+import { createProjectsApi } from './domains/projectsApi';
+import { createSessionsApi } from './domains/sessionsApi';
+import { createSettingsApi } from './domains/settingsApi';
+import { createShowPagesApi } from './domains/showPagesApi';
+import { createSystemApi } from './domains/systemApi';
+import { createVaultApi } from './domains/vaultApi';
+import { ApiError, createApiTransport, INBOX_READ_CACHE_TTL_MS } from './transport';
+
+const jsonResponse = (body: unknown, status = 200, statusText = '') =>
+  new Response(JSON.stringify(body), {
+    status,
+    statusText,
+    headers: { 'Content-Type': 'application/json' },
+  });
+
+let consoleError: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+  apiFetch.mockReset();
+  showToast.mockReset();
+  consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  currentT.fn = ((key: string, options?: { defaultValue?: string }) =>
+    options?.defaultValue ?? key) as TFunction;
+});
+
+afterEach(() => {
+  cleanup();
+  consoleError.mockRestore();
+});
+
+describe('createApiTransport', () => {
+  it('constructs ApiError with status, code, and error name and handles expected vs unexpected codes', async () => {
+    const tRef = {
+      current: ((key: string, options?: { defaultValue?: string }) =>
+        key === 'errors.rate_limited' ? 'Localized rate limit' : (options?.defaultValue ?? key)) as TFunction,
+    };
+    const transport = createApiTransport({ showToast, tRef });
+
+    // Expected code: rejects with ApiError, neither toasts nor logs.
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse({ ok: false, error: { code: 'show_page_not_found', message: 'missing' } }, 404),
+    );
+    let caughtExpected: unknown = null;
+    try {
+      await transport.getJson('/api/show-pages/ses-1', { expectedCodes: ['show_page_not_found'] });
+    } catch (err) {
+      caughtExpected = err;
+    }
+    expect(caughtExpected).toBeInstanceOf(ApiError);
+    expect(caughtExpected).toMatchObject({
+      name: 'ApiError',
+      status: 404,
+      code: 'show_page_not_found',
+      message: 'missing',
+    });
+    expect(showToast).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
+
+    // Unexpected code: localizes through tRef, logs once, and toasts once.
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse({ ok: false, error: 'rate_limited', message: 'slow down' }, 429),
+    );
+    await expect(transport.getJson('/api/test')).rejects.toMatchObject({
+      status: 429,
+      code: 'rate_limited',
+      message: 'Localized rate limit',
+    });
+    expect(showToast).toHaveBeenCalledExactlyOnceWith('Localized rate limit', 'error');
+    expect(consoleError).toHaveBeenCalledTimes(1);
+
+    // Non-JSON response falls back to statusText and code: null.
+    showToast.mockClear();
+    apiFetch.mockResolvedValueOnce(new Response('bad gateway', { status: 502, statusText: 'Bad Gateway' }));
+    await expect(transport.getJson('/api/health')).rejects.toMatchObject({
+      status: 502,
+      code: null,
+      message: '/api/health: Bad Gateway (502)',
+    });
+    expect(showToast).toHaveBeenCalledExactlyOnceWith('/api/health: Bad Gateway (502)', 'error');
+  });
+
+  it('converges archived session conflicts across subscribers without masking ApiError', async () => {
+    const clearDrafts = vi.fn();
+    const transport = createApiTransport({
+      showToast,
+      tRef: { current: currentT.fn },
+      onClearSessionDraftCaches: clearDrafts,
+    });
+    const badSubscriber = vi.fn(() => {
+      throw new Error('subscriber crash');
+    });
+    const goodSubscriber = vi.fn();
+    transport.onSessionArchived(badSubscriber);
+    const unsub = transport.onSessionArchived(goodSubscriber);
+
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse({ ok: false, code: 'session_archived', message: 'Archived' }, 409),
+    );
+    await expect(transport.postJson('/api/sessions/ses_42/messages', { text: 'hi' })).rejects.toMatchObject({
+      status: 409,
+      code: 'session_archived',
+    });
+    expect(clearDrafts).toHaveBeenCalledExactlyOnceWith('ses_42');
+    expect(badSubscriber).toHaveBeenCalledExactlyOnceWith('ses_42');
+    expect(goodSubscriber).toHaveBeenCalledExactlyOnceWith('ses_42');
+
+    unsub();
+    goodSubscriber.mockClear();
+    transport.convergeSessionArchived('ses_99');
+    expect(goodSubscriber).not.toHaveBeenCalled();
+  });
+
+  it('isolates handleError: false reads from the shared cache and invalidates cache on mutations', async () => {
+    const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
+
+    // Silent failing read must NOT poison a subsequent interactive cached read.
+    apiFetch.mockResolvedValueOnce(jsonResponse({ ok: false, error: 'boom' }, 500));
+    const silentBody = await transport.getCachedJson('/api/items', 5_000, { handleError: false });
+    expect(silentBody).toEqual({ ok: false, error: 'boom' });
+    expect(showToast).not.toHaveBeenCalled();
+
+    // Interactive cached read hits network fresh and coalesces duplicate reads.
+    apiFetch.mockResolvedValueOnce(jsonResponse({ items: [1] }));
+    const [first, second] = await Promise.all([
+      transport.getCachedJson('/api/items', 5_000),
+      transport.getCachedJson('/api/items', 5_000),
+    ]);
+    expect(first).toEqual({ items: [1] });
+    expect(second).toEqual({ items: [1] });
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+
+    // Successful mutation clears read cache so next read fetches fresh data.
+    apiFetch.mockResolvedValueOnce(jsonResponse({ ok: true }));
+    await transport.postJson('/api/items', { name: 'new' });
+    apiFetch.mockResolvedValueOnce(jsonResponse({ items: [1, 2] }));
+    await expect(transport.getCachedJson('/api/items', 5_000)).resolves.toEqual({ items: [1, 2] });
+    expect(apiFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('rejects non-2xx silently in readHarnessDefinitionJson when handleError is false', async () => {
+    const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
+    apiFetch.mockResolvedValueOnce(jsonResponse({ ok: false, code: 'db_busy', message: 'busy' }, 503));
+
+    await expect(
+      transport.readHarnessDefinitionJson('/api/harness/tasks/t1', { handleError: false }),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'db_busy',
+      message: 'busy',
+    });
+    expect(showToast).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it('clears session read cache strictly according to the requested scope', async () => {
+    const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
+    apiFetch.mockImplementation(async (path: string) => jsonResponse({ path }));
+
+    await transport.getCachedJson('/api/sessions/ses_1', 60_000);
+    await transport.getCachedJson('/api/sessions/ses_1/queue', 60_000);
+    await transport.getCachedJson('/api/sessions', 60_000);
+    await transport.getCachedJson('/api/inbox', 60_000);
+    expect(apiFetch).toHaveBeenCalledTimes(4);
+
+    // 'session' clears only /api/sessions/ses_1*
+    transport.clearSessionReadCache('ses_1', 'session');
+    await transport.getCachedJson('/api/sessions/ses_1', 60_000);
+    await transport.getCachedJson('/api/sessions', 60_000);
+    await transport.getCachedJson('/api/inbox', 60_000);
+    expect(apiFetch).toHaveBeenCalledTimes(5);
+
+    // 'session-and-projects' clears /api/sessions* but leaves /api/inbox
+    transport.clearSessionReadCache('ses_1', 'session-and-projects');
+    await transport.getCachedJson('/api/sessions', 60_000);
+    await transport.getCachedJson('/api/inbox', 60_000);
+    expect(apiFetch).toHaveBeenCalledTimes(6);
+
+    // 'all' clears /api/inbox too
+    transport.clearSessionReadCache('ses_1', 'all');
+    await transport.getCachedJson('/api/inbox', 60_000);
+    expect(apiFetch).toHaveBeenCalledTimes(7);
+  });
+});
+
+describe('ApiContext facade parity and identity stability', () => {
+  it('re-exports transport primitives and assembles all domain factories with zero key collisions', async () => {
+    expect(ReExportedApiError).toBe(ApiError);
+    expect(REEXPORTED_INBOX_TTL).toBe(INBOX_READ_CACHE_TTL_MS);
+
+    const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
+    const domains = [
+      createSettingsApi(transport),
+      createSystemApi({ transport, readAuthSession: vi.fn() }),
+      createShowPagesApi(transport),
+      createModelsApi(transport),
+      createProjectsApi(transport),
+      createSessionsApi({ transport, emitLocalSessionActivity: vi.fn() }).api,
+      createBotsAgentsApi(transport),
+      createVaultApi(transport),
+      createHarnessApi(transport),
+    ];
+
+    const seen = new Set<string>(['connectWorkbenchEvents']);
+    const duplicates: string[] = [];
+    for (const domain of domains) {
+      for (const key of Object.keys(domain)) {
+        if (seen.has(key)) duplicates.push(key);
+        seen.add(key);
+      }
+    }
+    expect(duplicates).toEqual([]);
+
+    const observed: Array<ReturnType<typeof useApi>> = [];
+    const Probe = () => {
+      const api = useApi();
+      useEffect(() => {
+        observed.push(api);
+      }, [api]);
+      return null;
+    };
+
+    const { rerender } = render(<ApiProvider><Probe /></ApiProvider>);
+    await waitFor(() => expect(observed.length).toBe(1));
+    expect(Object.keys(observed[0]).sort()).toEqual([...seen].sort());
+
+    // Simulate a language switch replacing `t`: ApiProvider context value identity MUST stay stable.
+    currentT.fn = ((key: string) => `zh:${key}`) as TFunction;
+    rerender(<ApiProvider><Probe /></ApiProvider>);
+    expect(observed.length).toBe(1);
+  });
+});

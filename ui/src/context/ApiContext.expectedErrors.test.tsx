@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { useEffect } from 'react';
 import { cleanup, render, waitFor } from '@testing-library/react';
@@ -66,7 +66,14 @@ const mountApi = async () => {
   return capturedApi!;
 };
 
-const apiContextSource = () => readFileSync(join(__dirname, 'ApiContext.tsx'), 'utf8');
+const showPagesApiSource = () => readFileSync(join(__dirname, '../lib/api/domains/showPagesApi.ts'), 'utf8');
+const allApiSources = () => {
+  const domainsDir = join(__dirname, '../lib/api/domains');
+  const domainFiles = readdirSync(domainsDir)
+    .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts'))
+    .map((file) => readFileSync(join(domainsDir, file), 'utf8'));
+  return [readFileSync(join(__dirname, 'ApiContext.tsx'), 'utf8'), ...domainFiles].join('\n');
+};
 
 describe('ApiProvider expected error codes', () => {
   it('marks push-triggered Inbox reads as non-renewing without changing interactive reads', async () => {
@@ -138,8 +145,11 @@ describe('ApiProvider expected error codes', () => {
     // mistake an error body for a payload) yet is neither toasted nor logged, while any
     // other failure of the very same read still reaches the user. That pairing is what
     // stops the shared owner from quietly becoming "these reads never report anything".
-    const reads = [...apiContextSource().matchAll(/(\w+): \(sessionId\) => readShowPageJson\(/g)]
-      .map(([, name]) => name);
+    const reads = [
+      ...showPagesApiSource().matchAll(
+        /(\w+):\s*\(sessionId(?::\s*string)?\)(?::\s*Promise<[^>]+>)?\s*=>\s*(?:transport\.)?readShowPageJson(?:<[^>]+>)?\(/g,
+      ),
+    ].map(([, name]) => name);
     expect(reads.length).toBeGreaterThan(1);
 
     const api = await mountApi();
@@ -167,7 +177,7 @@ describe('ApiProvider expected error codes', () => {
     // written against raw `getJson` is a violation by construction, whatever it is named.
     // The list read (`/api/show-pages`, no session segment) cannot report a missing page
     // and is excluded by the same shape.
-    const violations = [...apiContextSource().matchAll(/^.*\bgetJson\(`\/api\/show-pages\/\$\{.*$/gm)]
+    const violations = [...allApiSources().matchAll(/^.*\bgetJson(?:<[^>]+>)?\(`\/api\/show-pages\/\$\{.*$/gm)]
       .map(([line]) => line.trim());
 
     expect(violations).toEqual([]);

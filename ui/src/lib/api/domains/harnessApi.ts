@@ -1,0 +1,141 @@
+import type { ApiTransport } from '../transport';
+import type {
+  HarnessBootstrapParams,
+  HarnessBootstrapResult,
+  HarnessCountsResult,
+  HarnessDefinitionsParams,
+  HarnessRun,
+  HarnessRunsParams,
+  HarnessRunsResult,
+  HarnessTask,
+  HarnessTasksResult,
+  HarnessWatch,
+  HarnessWatchesResult,
+} from '../types';
+
+export function createHarnessApi(transport: ApiTransport) {
+  const {
+    readHarnessDefinitionJson,
+    getCachedJson,
+    deleteJson,
+    patchJson,
+  } = transport;
+
+  return {
+    getHarnessCounts: (): Promise<HarnessCountsResult> =>
+      getCachedJson<HarnessCountsResult>('/api/harness/counts'),
+    getHarnessBootstrap: (params?: HarnessBootstrapParams): Promise<HarnessBootstrapResult> => {
+      const search = new URLSearchParams();
+      if (params?.tab) search.set('tab', params.tab);
+      if (params?.status) search.set('status', params.status);
+      if (params?.run_type) search.set('run_type', params.run_type);
+      if (params?.exclude_run_type?.length) search.set('exclude_run_type', params.exclude_run_type.join(','));
+      if (params?.query) search.set('query', params.query);
+      if (params?.session_id) search.set('session_id', params.session_id);
+      if (params?.page) search.set('page', String(params.page));
+      if (params?.limit) search.set('limit', String(params.limit));
+      const qs = search.toString();
+      return getCachedJson<HarnessBootstrapResult>(
+        qs ? `/api/harness/bootstrap?${qs}` : '/api/harness/bootstrap',
+      );
+    },
+    listHarnessTasks: (
+      params?: HarnessDefinitionsParams,
+      opts?: { handleError?: boolean },
+    ): Promise<HarnessTasksResult> => {
+      const search = new URLSearchParams();
+      if (params?.status) search.set('status', params.status);
+      if (params?.query) search.set('query', params.query);
+      if (params?.page) search.set('page', String(params.page));
+      if (params?.limit) search.set('limit', String(params.limit));
+      const qs = search.toString();
+      return getCachedJson<HarnessTasksResult>(
+        qs ? `/api/harness/tasks?${qs}` : '/api/harness/tasks',
+        undefined,
+        opts,
+      );
+    },
+    getHarnessTask: (
+      taskId: string,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; task: HarnessTask }> =>
+      readHarnessDefinitionJson<{ ok: boolean; task: HarnessTask }>(
+        `/api/harness/tasks/${encodeURIComponent(taskId)}`,
+        opts,
+      ),
+    setHarnessTaskEnabled: (
+      taskId: string,
+      enabled: boolean,
+    ): Promise<{ ok: boolean; task?: HarnessTask }> =>
+      patchJson<{ ok: boolean; task?: HarnessTask }>(
+        `/api/harness/tasks/${encodeURIComponent(taskId)}`,
+        { enabled },
+      ),
+    deleteHarnessTask: (taskId: string): Promise<{ ok: boolean; id?: string }> =>
+      deleteJson<{ ok: boolean; id?: string }>(
+        `/api/harness/tasks/${encodeURIComponent(taskId)}`,
+      ),
+    listHarnessWatches: (
+      params?: HarnessDefinitionsParams,
+      opts?: { handleError?: boolean },
+    ): Promise<HarnessWatchesResult> => {
+      const search = new URLSearchParams();
+      if (params?.status) search.set('status', params.status);
+      if (params?.query) search.set('query', params.query);
+      if (params?.page) search.set('page', String(params.page));
+      if (params?.limit) search.set('limit', String(params.limit));
+      const qs = search.toString();
+      return getCachedJson<HarnessWatchesResult>(
+        qs ? `/api/harness/watches?${qs}` : '/api/harness/watches',
+        undefined,
+        opts,
+      );
+    },
+    getHarnessWatch: (
+      watchId: string,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; watch: HarnessWatch }> =>
+      readHarnessDefinitionJson<{ ok: boolean; watch: HarnessWatch }>(
+        `/api/harness/watches/${encodeURIComponent(watchId)}`,
+        opts,
+      ),
+    setHarnessWatchEnabled: (
+      watchId: string,
+      enabled: boolean,
+    ): Promise<{ ok: boolean; watch?: HarnessWatch }> =>
+      patchJson<{ ok: boolean; watch?: HarnessWatch }>(
+        `/api/harness/watches/${encodeURIComponent(watchId)}`,
+        { enabled },
+      ),
+    deleteHarnessWatch: (watchId: string): Promise<{ ok: boolean; id?: string }> =>
+      deleteJson<{ ok: boolean; id?: string }>(
+        `/api/harness/watches/${encodeURIComponent(watchId)}`,
+      ),
+    listHarnessRuns: (
+      params?: HarnessRunsParams,
+      opts?: { handleError?: boolean },
+    ): Promise<HarnessRunsResult> => {
+      const search = new URLSearchParams();
+      if (params?.status) search.set('status', params.status);
+      if (params?.runType) search.set('run_type', params.runType);
+      if (params?.excludeRunType?.length) search.set('exclude_run_type', params.excludeRunType.join(','));
+      if (params?.agentName) search.set('agent_name', params.agentName);
+      if (params?.definitionId) search.set('definition_id', params.definitionId);
+      if (params?.query) search.set('query', params.query);
+      if (params?.page) search.set('page', String(params.page));
+      if (params?.limit) search.set('limit', String(params.limit));
+      const qs = search.toString();
+      return getCachedJson<HarnessRunsResult>(
+        qs ? `/api/harness/runs?${qs}` : '/api/harness/runs',
+        undefined,
+        opts,
+      );
+    },
+    getHarnessRun: (runId: string): Promise<{ ok: boolean; run: HarnessRun }> =>
+      getCachedJson<{ ok: boolean; run: HarnessRun }>(
+        `/api/harness/runs/${encodeURIComponent(runId)}`,
+      ),
+  };
+}
+
+export type HarnessApi = ReturnType<typeof createHarnessApi>;
