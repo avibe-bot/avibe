@@ -22,10 +22,13 @@ counted, so a total can say how much it does not cover.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import re
+import threading
+import time
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -346,6 +349,9 @@ class SourcePlan:
     renewal_day: Optional[int] = None
 
 
+_MISSING: Final = object()
+
+
 class PriceTable:
     """One consistent view of prices, fees, and per-Source plan settings."""
 
@@ -357,6 +363,7 @@ class PriceTable:
         overrides: Mapping[str, Any],
         price_table_date: Optional[str],
         pending: bool = False,
+        _parsed_prices: Optional[dict[str, dict[str, Optional[ModelPrice]]]] = None,
     ):
         self.price_table_date = price_table_date
         # No models.dev table yet, and a first fetch is running that should land.
@@ -366,10 +373,13 @@ class PriceTable:
         # Every price is parsed here, when the table is built, which is never on the
         # controller loop (at startup, then on the usage writer's thread), so a
         # lookup on the loop is a dictionary read however large the catalog is.
-        self._prices: dict[str, dict[str, Optional[ModelPrice]]] = {
-            vendor: {key: model_price(cost, fast_cost=fast_cost) for key, (cost, fast_cost) in costs.items()}
-            for vendor, costs in _first_party_costs(catalog, vendor_map).items()
-        }
+        if _parsed_prices is not None:
+            self._prices = _parsed_prices
+        else:
+            self._prices = {
+                vendor: {key: model_price(cost, fast_cost=fast_cost) for key, (cost, fast_cost) in costs.items()}
+                for vendor, costs in _first_party_costs(catalog, vendor_map).items()
+            }
         self._vendor_map = vendor_map
         self._model_overrides: dict[str, tuple[Optional[str], Optional[ModelPrice]]] = {}
         models = overrides.get("models")
@@ -411,9 +421,12 @@ class PriceTable:
 
     def price(self, model_id: str) -> Optional[ModelPrice]:
         key = normalize_model_id(model_id)
-        if key not in self._memo:
-            self._memo[key] = self._resolve(key, hops=0)
-        return self._memo[key]
+        cached = self._memo.get(key, _MISSING)
+        if cached is _MISSING:
+            resolved = self._resolve(key, hops=0)
+            self._memo[key] = resolved
+            return resolved
+        return cached  # type: ignore[return-value]
 
     def price_key(self, model_id: str) -> Optional[str]:
         """The concrete table/override key used by ``price(model_id)``."""
@@ -637,20 +650,163 @@ def _parse_int(digits: str) -> int | float:
         return math.inf
 
 
-def _read_overrides(path: Path) -> dict[str, Any]:
+_PRICE_CACHE_LOCK: Final = threading.Lock()
+_PRICE_CACHE_MAX_ENTRIES: Final = 4
+_PARSED_CATALOG_CACHE: dict[
+    tuple[Any, ...],
+    tuple[dict[str, dict[str, Optional[ModelPrice]]], Mapping[str, Any], Optional[float]],
+] = {}
+_PRICE_TABLE_CACHE: dict[tuple[Any, ...], PriceTable] = {}
+
+
+def _stat_stamp(path: Path) -> Optional[tuple[int, int, int, int, int]]:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+
+
+def _parse_overrides_bytes(path: Path, raw: bytes) -> tuple[dict[str, Any], bool]:
     try:
         # An integer too long for the parser's digit limit becomes an out-of-range
         # number, so only its entry is rejected rather than the whole file.
-        payload = json.loads(path.read_text(encoding="utf-8"), parse_int=_parse_int)
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError, RecursionError) as exc:
+        payload = json.loads(raw.decode("utf-8"), parse_int=_parse_int)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         logger.warning("Model Hub price override file %s is unreadable: %s", path, exc)
-        return {}
+        return {}, False
     if not isinstance(payload, dict):
         logger.warning("Model Hub price override file %s is not an object", path)
+        return {}, False
+    return payload, True
+
+
+def _read_overrides_raw(path: Path) -> tuple[Optional[bytes], bool]:
+    """Return ``(raw_bytes_or_none, ok)``. Missing file is ``(None, True)``; I/O error is ``(None, False)``."""
+
+    try:
+        return path.read_bytes(), True
+    except FileNotFoundError:
+        return None, True
+    except OSError as exc:
+        logger.warning("Model Hub price override file %s is unreadable: %s", path, exc)
+        return None, False
+
+
+def _read_overrides(path: Path) -> dict[str, Any]:
+    raw, ok = _read_overrides_raw(path)
+    if not ok or raw is None:
         return {}
+    payload, _valid = _parse_overrides_bytes(path, raw)
     return payload
+
+
+def _cache_put(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], value: Any) -> None:
+    if key in cache:
+        cache[key] = value
+        return
+    if len(cache) >= _PRICE_CACHE_MAX_ENTRIES:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
+def _uses_default_models_dev_loaders(models_dev_catalog: Any) -> bool:
+    return (
+        getattr(models_dev_catalog.load_models_dev_catalog_with_date, "__module__", None)
+        == "vibe.models_dev_catalog"
+        and getattr(models_dev_catalog.load_models_dev_catalog_with_date, "__qualname__", None)
+        == "load_models_dev_catalog_with_date"
+        and getattr(models_dev_catalog.load_model_vendor_map, "__module__", None)
+        == "vibe.models_dev_catalog"
+        and getattr(models_dev_catalog.load_model_vendor_map, "__qualname__", None)
+        == "load_model_vendor_map"
+    )
+
+
+def _load_cached_price_table(state_dir: Path, models_dev_catalog: Any) -> Optional[PriceTable]:
+    """Serve the built PriceTable from memory while models.dev, vendor map, and overrides are unchanged."""
+
+    catalog_path = models_dev_catalog._cache_path()
+    catalog_stamp = _stat_stamp(catalog_path)
+    if catalog_stamp is None:
+        return None
+    vendor_map_path = models_dev_catalog._vendor_map_path()
+    vendor_map_stamp = _stat_stamp(vendor_map_path)
+    if vendor_map_stamp is None:
+        return None
+    catalog_key = (
+        str(catalog_path),
+        catalog_stamp,
+        str(vendor_map_path),
+        vendor_map_stamp,
+        models_dev_catalog._models_dev_url(),
+    )
+
+    with _PRICE_CACHE_LOCK:
+        cached_catalog = _PARSED_CATALOG_CACHE.get(catalog_key)
+
+    if cached_catalog is not None:
+        parsed_prices, vendor_map, fetched_at = cached_catalog
+        age = time.time() - fetched_at if fetched_at is not None else None
+        if age is None or not 0 <= age < models_dev_catalog.MODELS_DEV_CACHE_TTL_SECONDS:
+            models_dev_catalog._refresh_in_background()
+    else:
+        try:
+            catalog, fetched_at, fetching = models_dev_catalog.load_models_dev_catalog_with_date()
+        except Exception as exc:  # noqa: BLE001 - an optional valuation never fails a read
+            logger.info("Model Hub pricing has no models.dev catalog: %s", type(exc).__name__)
+            catalog, fetched_at, fetching = {}, None, False
+        try:
+            vendor_map = models_dev_catalog.load_model_vendor_map()
+        except Exception:  # noqa: BLE001
+            vendor_map = {}
+        if not isinstance(catalog, Mapping) or not catalog or not isinstance(vendor_map, Mapping):
+            return PriceTable(
+                catalog=catalog if isinstance(catalog, Mapping) else {},
+                vendor_map=vendor_map if isinstance(vendor_map, Mapping) else {},
+                overrides=_read_overrides(state_dir / PRICE_OVERRIDE_FILENAME),
+                price_table_date=_local_day(fetched_at) if isinstance(catalog, Mapping) and catalog else None,
+                pending=fetching is True and not (isinstance(catalog, Mapping) and catalog),
+            )
+        parsed_prices = {
+            vendor: {key: model_price(cost, fast_cost=fast_cost) for key, (cost, fast_cost) in costs.items()}
+            for vendor, costs in _first_party_costs(catalog, vendor_map).items()
+        }
+        with _PRICE_CACHE_LOCK:
+            _cache_put(_PARSED_CATALOG_CACHE, catalog_key, (parsed_prices, vendor_map, fetched_at))
+
+    override_path = state_dir / PRICE_OVERRIDE_FILENAME
+    overrides_raw, overrides_readable = _read_overrides_raw(override_path)
+    overrides_sig = (
+        None
+        if overrides_raw is None
+        else (len(overrides_raw), hashlib.sha256(overrides_raw).digest())
+    )
+    price_table_date = _local_day(fetched_at)
+    table_key = (catalog_key, str(override_path), overrides_sig, price_table_date)
+    if overrides_readable:
+        with _PRICE_CACHE_LOCK:
+            cached_table = _PRICE_TABLE_CACHE.get(table_key)
+            if cached_table is not None:
+                return cached_table
+
+    overrides: dict[str, Any] = {}
+    overrides_valid = overrides_readable
+    if overrides_readable and overrides_raw is not None:
+        overrides, overrides_valid = _parse_overrides_bytes(override_path, overrides_raw)
+
+    table = PriceTable(
+        catalog={},
+        vendor_map=vendor_map,
+        overrides=overrides,
+        price_table_date=price_table_date,
+        pending=False,
+        _parsed_prices=parsed_prices,
+    )
+    if overrides_valid:
+        with _PRICE_CACHE_LOCK:
+            _cache_put(_PRICE_TABLE_CACHE, table_key, table)
+    return table
 
 
 def load_price_table(
@@ -666,7 +822,16 @@ def load_price_table(
     prices are being fetched rather than that there are none.
     """
 
-    if catalog_loader is None or vendor_map_loader is None:
+    if catalog_loader is None and vendor_map_loader is None:
+        from vibe import models_dev_catalog
+
+        if _uses_default_models_dev_loaders(models_dev_catalog):
+            cached = _load_cached_price_table(state_dir, models_dev_catalog)
+            if cached is not None:
+                return cached
+        catalog_loader = models_dev_catalog.load_models_dev_catalog_with_date
+        vendor_map_loader = models_dev_catalog.load_model_vendor_map
+    elif catalog_loader is None or vendor_map_loader is None:
         from vibe import models_dev_catalog
 
         catalog_loader = catalog_loader or models_dev_catalog.load_models_dev_catalog_with_date

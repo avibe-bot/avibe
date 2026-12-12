@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Collection, Final, Iterable, Literal, Mapping, NamedTuple, Optional, Protocol, cast
+from typing import Any, Awaitable, Callable, Collection, Final, Iterable, Literal, Mapping, NamedTuple, Optional, Protocol, Sequence, cast
 from urllib.parse import urlsplit
 
 from sqlalchemy import func, literal_column, select
@@ -1831,7 +1831,10 @@ class ModelHubService:
         )
         self._card_presses: list[card_action.Press] = []
         self.quota = SubscriptionQuotaCache(
-            self._fetch_subscription_quota, now=lambda: self.now(), monotonic=lambda: self.monotonic()
+            self._fetch_subscription_quota,
+            now=lambda: self.now(),
+            monotonic=lambda: self.monotonic(),
+            cache_path=events.path.parent / "model_hub_quota_cache.json",
         )
         # A cached copy only: the picker read must not wait on the network.
         self.models_dev_catalog: Callable[[], Mapping[str, Any]] = models_dev_catalog or (
@@ -3224,6 +3227,7 @@ class ModelHubService:
             rollback_on_sync_failure=False,
         )
         self.quota.forget(source_id)
+        await self.quota.flush_persisted()
 
     async def _discard_unbound_hub_flow(self, flow: OAuthFlowState) -> None:
         if flow.credential_ref:
@@ -4091,6 +4095,7 @@ class ModelHubService:
                 committed = True
                 await run_owned_in_thread(record_listing, source, discovered)
                 self.quota.forget(source.id)
+                await self.quota.flush_persisted()
                 self._record_reasoning_tier_overrides(source, overrides)
                 self._complete_reauth_flow(
                     flow_id,
@@ -4238,6 +4243,7 @@ class ModelHubService:
             fence_test=source.id,
         )
         self.quota.forget(source.id)
+        await self.quota.flush_persisted()
         return config
 
     async def _materialize_failed_hub_reauth(
@@ -9496,9 +9502,10 @@ class ModelHubService:
             raise SubscriptionQuotaError("unavailable")
         return await reader(source_id, vendor, credential_ref)
 
-    def _quota_sources(self) -> list[QuotaSourceRef]:
+    def _quota_sources_and_identities(self) -> tuple[list[QuotaSourceRef], list[SourceIdentity]]:
         config = self.store.load()
-        refs = []
+        refs: list[QuotaSourceRef] = []
+        identities: list[SourceIdentity] = []
         for source in config.sources:
             if source.kind != "subscription" or source.supply_channel != "hub" or not source.credential_ref:
                 continue
@@ -9521,6 +9528,17 @@ class ModelHubService:
                     account_label=payload.get("account_label"),
                 )
             )
+            identities.append(
+                SourceIdentity(
+                    source_id=source.id,
+                    label=source.display_name,
+                    model_ids=[model.id for model in source.models],
+                )
+            )
+        return refs, identities
+
+    def _quota_sources(self) -> list[QuotaSourceRef]:
+        refs, _identities = self._quota_sources_and_identities()
         return refs
 
     async def use_reset_card(self, source_id: object, payload: object) -> dict:
@@ -9549,7 +9567,11 @@ class ModelHubService:
         without waiting for another account's reading.
         """
 
-        sources = await asyncio.to_thread(self._quota_sources)
+        if "_quota_sources" in self.__dict__:
+            sources = await asyncio.to_thread(self._quota_sources)
+            identities: Optional[list[SourceIdentity]] = None
+        else:
+            sources, identities = await asyncio.to_thread(self._quota_sources_and_identities)
         # A reset-card use whose outcome is unknown is answered only here, by the
         # user's own refresh: once that account's wait is over, its Sources get a
         # reading begun since (shared by concurrent refreshes, held back by a
@@ -9564,7 +9586,9 @@ class ModelHubService:
         if force:
             await self._resume_accounts_with_quota(summary)
         try:
-            summary["value"] = await asyncio.to_thread(self._quota_values, summary["sources"])
+            summary["value"] = await asyncio.to_thread(
+                self._quota_values, summary["sources"], identities=identities
+            )
         except Exception:  # noqa: BLE001 - the valuation is optional; the windows are not
             logger.warning("Model Hub quota valuation failed", exc_info=True)
             for source in summary["sources"]:
@@ -9631,18 +9655,24 @@ class ModelHubService:
                 to_source=source.id, to_label=source.display_name, now=now,
             )
 
-    def _quota_values(self, sources: list[dict[str, Any]]) -> dict[str, Any]:
-        config = self.store.load()
-        wanted = {source["source_id"] for source in sources}
-        identities = [
-            SourceIdentity(
-                source_id=source.id,
-                label=source.display_name,
-                model_ids=[model.id for model in source.models],
-            )
-            for source in config.sources
-            if source.id in wanted
-        ]
+    def _quota_values(
+        self,
+        sources: list[dict[str, Any]],
+        *,
+        identities: Optional[Sequence[SourceIdentity]] = None,
+    ) -> dict[str, Any]:
+        if identities is None:
+            config = self.store.load()
+            wanted = {source["source_id"] for source in sources}
+            identities = [
+                SourceIdentity(
+                    source_id=source.id,
+                    label=source.display_name,
+                    model_ids=[model.id for model in source.models],
+                )
+                for source in config.sources
+                if source.id in wanted
+            ]
         prices = self.price_table()
         now = self.now()
         return quota_values(
@@ -10236,6 +10266,7 @@ class ModelHubService:
         if persisted:
             # A blocked grant must not keep reporting the windows it had while usable.
             self.quota.forget(source.id)
+            await self.quota.flush_persisted()
         if persisted and emit_event:
             await run_owned_in_thread(
                 self._record_event, agent=backend,
