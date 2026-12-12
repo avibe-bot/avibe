@@ -288,8 +288,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
     }
   };
 
-  const handleConfirmClearAll = async () => {
-    setClearingAll(true);
+  const retirePendingLogRequests = () => {
     listEpochRef.current += 1;
     listControllerRef.current?.abort();
     listControllerRef.current = null;
@@ -298,16 +297,14 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
     detailControllerRef.current?.abort();
     detailControllerRef.current = null;
     setLoadingMoreFilter(null);
+  };
+
+  const handleConfirmClearAll = async () => {
+    setClearingAll(true);
+    retirePendingLogRequests();
     try {
       await sourceFilterLogApi.clearAll();
-      listEpochRef.current += 1;
-      listControllerRef.current?.abort();
-      listControllerRef.current = null;
-      loadMoreControllerRef.current?.abort();
-      loadMoreControllerRef.current = null;
-      detailControllerRef.current?.abort();
-      detailControllerRef.current = null;
-      setLoadingMoreFilter(null);
+      retirePendingLogRequests();
       setListState((prev) => ({
         filter: prev?.filter ?? filter,
         entries: [],
