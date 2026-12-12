@@ -4547,21 +4547,49 @@ final class AppModel: ObservableObject {
                 return outcome
             },
             openRequest: { [weak self] requestID in
-                guard let self, isCurrent() else { return false }
+                guard let self else { return .notOpened(.linkUnavailable) }
+                if self.route.coversRuntime || self.route == .loading {
+                    return .notOpened(.covered)
+                }
+                guard isCurrent() else { return .notOpened(.linkUnavailable) }
                 if self.systemScheduleConfirmation?.request.requestID == requestID,
                    self.systemScheduleConfirmation?.request.instanceID == context.instanceID
                 {
-                    return true
+                    return .opened
                 }
-                return await self.deviceRequests.claimExact(
+                if self.pendingSystemSchedule != nil || self.healthSync?.consentInProgress == true {
+                    return .notOpened(.busy)
+                }
+                guard self.systemScheduleCoordinator.managementOwner(accountID: context.accountID) != nil else {
+                    return .notOpened(.linkUnavailable)
+                }
+                let outcome = await self.deviceRequests.claimExactDetailed(
                     requestID: requestID,
                     instanceID: context.instanceID,
                     allowedOperations: [.alarmCreate, .reminderCreate],
                     target: (context.accountID, context.origin),
                     stillWanted: isCurrent,
                     awaitPresentation: true,
-                    throttled: true
+                    throttled: true,
+                    userInitiated: true
                 )
+                if case .notOpened(.retryLater) = outcome {
+                    if self.route.coversRuntime || self.route == .loading {
+                        return .notOpened(.covered)
+                    }
+                    if !isCurrent() {
+                        return .notOpened(.linkUnavailable)
+                    }
+                    if self.systemScheduleConfirmation?.request.requestID == requestID,
+                       self.systemScheduleConfirmation?.request.instanceID == context.instanceID
+                    {
+                        return .opened
+                    }
+                    if self.pendingSystemSchedule != nil || self.healthSync?.consentInProgress == true {
+                        return .notOpened(.busy)
+                    }
+                }
+                return outcome
             }
         )
     }

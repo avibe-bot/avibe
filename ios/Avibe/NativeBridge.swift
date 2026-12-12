@@ -1356,12 +1356,12 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             return
         }
         Task { @MainActor [weak self] in
-            let opened = await admission.openRequest(requestID)
+            let outcome = await admission.openRequest(requestID)
             guard let self else {
                 replyHandler(nil, nil)
                 return
             }
-            self.reply(replyHandler, result: ["opened": opened])
+            self.reply(replyHandler, result: outcome.jsonObject)
         }
     }
 

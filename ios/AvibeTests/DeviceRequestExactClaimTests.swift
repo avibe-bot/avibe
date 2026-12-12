@@ -25,6 +25,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
     private var currentAccountID: String? = "account-1"
     private var clock = Date(timeIntervalSince1970: 1_000_000)
     private var monotonicClock: TimeInterval = 1_000
+    private var listedOriginOverride: ((_ accountID: String, _ instanceID: String) -> DeviceListedOrigin)?
     /// What the instance still holds, by request ID: the lease it would hand out.
     private var held: [String: (operation: String, lease: String)] = [:]
 
@@ -59,6 +60,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         exactAllows = true
         currentAccountID = "account-1"
         monotonicClock = 1_000
+        listedOriginOverride = nil
         held = [pending: ("alarm.create", "lease-1")]
         // The instance: it answers a claim naming a request with that request
         // if it still holds it, honours `exclude` and `allow_create`, and
@@ -118,6 +120,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             exactPresentable: { [weak self] _, _ in self?.exactAllows ?? false },
             manifestBody: { ["capabilities": ["alarm": "authorized"]] },
             listedOrigin: { [weak self, origin, origin2] accountID, instanceID in
+                if let override = self?.listedOriginOverride { return override(accountID, instanceID) }
                 guard let current = self?.currentAccountID, accountID == current else { return .confirmedAbsent }
                 switch instanceID {
                 case "instance-1": return .confirmed(origin)
@@ -311,6 +314,7 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             exactPresentable: { _, operation in asked.append(operation); return operation == .reminderCreate },
             manifestBody: { [:] },
             listedOrigin: { [weak self, origin, origin2] accountID, instanceID in
+                if let override = self?.listedOriginOverride { return override(accountID, instanceID) }
                 guard let current = self?.currentAccountID, accountID == current else { return .confirmedAbsent }
                 switch instanceID {
                 case "instance-1": return .confirmed(origin)
@@ -642,6 +646,386 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertEqual(catchUp?.body?["exclude"] as? [String], ["lease-1"])
     }
 
+    func testPollClaimDeferredThenExplicitOpenRequestReopensCard() async throws {
+        open = "instance-1"
+        held = [pending: ("reminder.create", "lease-1")]
+        channel.respond = { [weak self] request in
+            guard let self else { return DeviceChannelResponse(status: 503, body: nil, retryAfter: nil) }
+            switch request.path {
+            case .manifest:
+                return DeviceChannelResponse(
+                    status: 200,
+                    body: ["device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(3)],
+                    retryAfter: nil
+                )
+            case .progress:
+                return DeviceChannelResponse(status: 200, body: ["ok": true], retryAfter: nil)
+            case .claim:
+                let body = request.body ?? [:]
+                let exclude = body["exclude"] as? [String] ?? []
+                let allowCreate = body["allow_create"] as? Bool ?? false
+                let requestedID = body["request_id"] as? String ?? self.pending
+                guard let have = self.held[requestedID],
+                      !exclude.contains(have.lease),
+                      allowCreate || !have.operation.hasSuffix(".create")
+                else {
+                    return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+                }
+                return DeviceChannelResponse(status: 200, body: [
+                    "requests": [self.claimBody(id: requestedID, operation: have.operation, lease: have.lease)],
+                ], retryAfter: nil)
+            default:
+                return DeviceChannelResponse(status: 200, body: ["ok": true], retryAfter: nil)
+            }
+        }
+        let handler = PresentationScriptedHandler()
+        handler.mode = .deferLease
+        let loop = makeLoop(handler)
+        defer { open = nil; loop.refresh() }
+
+        let parkedPoll = channel.pause { request in
+            request.path == .claim
+                && request.body?["request_id"] == nil
+                && (request.body?["exclude"] as? [String] ?? []).contains("lease-1")
+        }
+        loop.refresh()
+        try await eventually { handler.finished == 1 }
+
+        handler.mode = .presentAndHold
+        let exactBefore = claims(origin).filter { ($0.body?["request_id"] as? String) == pending }.count
+        let reopened = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        let exactAfter = claims(origin).filter { ($0.body?["request_id"] as? String) == pending }.count
+        XCTAssertEqual(exactAfter - exactBefore, 1, "explicit Inbox openRequest must send an exact claim")
+        XCTAssertEqual(reopened, .opened, "explicit Inbox openRequest after deferral must raise the confirmation card")
+
+        handler.release()
+        try await eventually { handler.finished == 2 }
+        await parkedPoll.deliver()
+    }
+
+    func testExplicitOpenRequestAfterPollDetachedOrDisconnectStillSendsAndOpensCard() async throws {
+        open = "instance-1"
+        held = [pending: ("reminder.create", "lease-1")]
+        var failNextParkedPoll: Result<DeviceChannelResponse, Error>?
+        channel.respond = { [weak self] request in
+            guard let self else { return DeviceChannelResponse(status: 503, body: nil, retryAfter: nil) }
+            switch request.path {
+            case .manifest:
+                return DeviceChannelResponse(
+                    status: 200,
+                    body: ["device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(3)],
+                    retryAfter: nil
+                )
+            case .progress:
+                return DeviceChannelResponse(status: 200, body: ["ok": true], retryAfter: nil)
+            case .claim:
+                let body = request.body ?? [:]
+                let exclude = body["exclude"] as? [String] ?? []
+                let allowCreate = body["allow_create"] as? Bool ?? false
+                if body["request_id"] == nil, exclude.contains("lease-1"), let failure = failNextParkedPoll {
+                    failNextParkedPoll = nil
+                    return try failure.get()
+                }
+                let requestedID = body["request_id"] as? String ?? self.pending
+                guard let have = self.held[requestedID],
+                      !exclude.contains(have.lease),
+                      allowCreate || !have.operation.hasSuffix(".create")
+                else {
+                    return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+                }
+                return DeviceChannelResponse(status: 200, body: [
+                    "requests": [self.claimBody(id: requestedID, operation: have.operation, lease: have.lease)],
+                ], retryAfter: nil)
+            default:
+                return DeviceChannelResponse(status: 200, body: ["ok": true], retryAfter: nil)
+            }
+        }
+        let handler = PresentationScriptedHandler()
+        handler.mode = .deferLease
+        let loop = makeLoop(handler)
+        defer { open = nil; loop.refresh() }
+
+        // 1. Cold-start poll claims the reminder; user defers it; the parked poll is then
+        // detached with 409 poll_detached, raising the background backoff floor.
+        let detachedPoll = channel.pause { request in
+            request.path == .claim
+                && request.body?["request_id"] == nil
+                && (request.body?["exclude"] as? [String] ?? []).contains("lease-1")
+        }
+        loop.refresh()
+        try await eventually { handler.finished == 1 }
+
+        failNextParkedPoll = .success(DeviceChannelResponse(
+            status: 409,
+            body: ["ok": false, "code": "poll_detached", "device_channel": 1],
+            retryAfter: nil
+        ))
+        await detachedPoll.deliver()
+        try await eventually { loop.failureCount(of: "instance-1") >= 1 }
+
+        // Non-user-initiated exact claims still honour the background floor.
+        let nonUserBefore = claims(origin).filter { ($0.body?["request_id"] as? String) == pending }.count
+        let nonUserBlocked = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true
+        )
+        let nonUserAfter = claims(origin).filter { ($0.body?["request_id"] as? String) == pending }.count
+        XCTAssertEqual(nonUserAfter - nonUserBefore, 0, "non-user-initiated exact claim still respects notBefore")
+        XCTAssertEqual(nonUserBlocked, .notOpened(.retryLater))
+
+        // Explicit user-initiated Inbox tap bypasses the floor, sends once, and raises the card.
+        handler.mode = .presentAndHold
+        let exactBeforeDetached = claims(origin).filter { ($0.body?["request_id"] as? String) == pending }.count
+        let openedAfterDetached = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        let exactAfterDetached = claims(origin).filter { ($0.body?["request_id"] as? String) == pending }.count
+        XCTAssertEqual(exactAfterDetached - exactBeforeDetached, 1, "explicit Inbox tap must still send after parked poll 409 poll_detached")
+        XCTAssertEqual(openedAfterDetached, .opened, "explicit Inbox tap must raise the card despite background backoff floor")
+        handler.release()
+        try await eventually { handler.finished == 2 }
+
+        // 2. A dropped long poll (transport disconnect) raises the background floor again;
+        // the next explicit tap must still send and raise the card without waiting out the floor.
+        let droppedPoll = channel.pause { request in
+            request.path == .claim
+                && request.body?["request_id"] == nil
+                && (request.body?["exclude"] as? [String] ?? []).contains("lease-1")
+        }
+        failNextParkedPoll = .failure(URLError(.networkConnectionLost))
+        await droppedPoll.deliver()
+        try await eventually { loop.failureCount(of: "instance-1") >= 1 }
+
+        let exactBeforeDrop = claims(origin).filter { ($0.body?["request_id"] as? String) == pending }.count
+        let openedAfterDrop = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        let exactAfterDrop = claims(origin).filter { ($0.body?["request_id"] as? String) == pending }.count
+        XCTAssertEqual(exactAfterDrop - exactBeforeDrop, 1, "explicit Inbox tap must still send after a dropped long poll")
+        XCTAssertEqual(openedAfterDrop, .opened, "explicit Inbox tap must raise the card despite disconnect backoff floor")
+        handler.release()
+        try await eventually { handler.finished == 3 }
+    }
+
+    func testExplicitOpenRequestReturnsNotPendingWhenExpiredOrAnsweredElsewhere() async throws {
+        let handler = PresentationScriptedHandler()
+        let loop = makeLoop(handler)
+
+        // 1. Answered elsewhere or expired on the instance -> empty 200 -> not_pending.
+        held = [:]
+        let answeredOutcome = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(answeredOutcome, .notOpened(.notPending))
+        XCTAssertEqual(claims(origin).count, 1)
+
+        // Repeat tap within miss cooldown stays not_pending without sending another request.
+        let cachedOutcome = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(cachedOutcome, .notOpened(.notPending))
+        XCTAssertEqual(claims(origin).count, 1)
+
+        // 2. Overdue leased request returned by the instance so the App settles it locally
+        // as expired without presenting -> not_pending (not retry_later).
+        held = [other: ("reminder.create", "lease-2")]
+        handler.mode = .settleExpiredWithoutPresenting
+        let expiredOutcome = await loop.claimExactDetailed(
+            requestID: other, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(expiredOutcome, .notOpened(.notPending))
+        try await eventually { handler.finished == 1 }
+    }
+
+    func testExplicitOpenRequestWithTwoPendingRequestsDefersReopensAndReportsBusy() async throws {
+        held = [
+            pending: ("reminder.create", "lease-1"),
+            other: ("alarm.create", "lease-2"),
+        ]
+        let handler = PresentationScriptedHandler()
+        let loop = makeLoop(handler)
+
+        // 1. First request is presented and deferred ("Later").
+        handler.mode = .deferLease
+        let firstInitial = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(firstInitial, .opened)
+        try await eventually { handler.finished == 1 }
+
+        // 2. Tap on the second pending request while the first is deferred -> opens the second.
+        handler.mode = .presentAndHold
+        let secondOpened = await loop.claimExactDetailed(
+            requestID: other, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(secondOpened, .opened)
+
+        // 3. While the second card is actually showing (exactAllows == false), tapping the first
+        // reports busy and does not arm miss cooldown.
+        exactAllows = false
+        let firstWhileSecondShown = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(firstWhileSecondShown, .notOpened(.busy))
+
+        // 4. Dismiss/defer the second card -> both requests remain openable one at a time.
+        handler.release()
+        try await eventually { handler.finished == 2 }
+        exactAllows = true
+
+        handler.mode = .deferLease
+        let firstReopened = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(firstReopened, .opened)
+        try await eventually { handler.finished == 3 }
+
+        handler.mode = .presentAndHold
+        let secondReopened = await loop.claimExactDetailed(
+            requestID: other, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(secondReopened, .opened)
+        handler.release()
+        try await eventually { handler.finished == 4 }
+    }
+
+    func testExplicitOpenRequestFloorBypassSendsOnceKeepsGuardsAndHonoursRetryAfterForBackgroundPoll() async throws {
+        held = [pending: ("reminder.create", "lease-1")]
+        let baseRespond = channel.respond
+        var nextClaimStatus: DeviceChannelResponse?
+        channel.respond = { request in
+            if request.path == .claim, let forced = nextClaimStatus {
+                nextClaimStatus = nil
+                return forced
+            }
+            return try baseRespond(request)
+        }
+        let handler = PresentationScriptedHandler()
+        handler.mode = .presentAndHold
+        let loop = makeLoop(handler)
+
+        // 1. Background catch-up receives 503 Retry-After: 30, setting a 30 s floor.
+        nextClaimStatus = DeviceChannelResponse(status: 503, body: nil, retryAfter: 30)
+        await loop.activated()
+        let afterBackground503 = claims(origin).count
+
+        // 2. Explicit tap under that floor sends exactly ONE exact claim. Its own 503
+        // with Retry-After: 45 returns retry_later and keeps the floor active for background polls.
+        nextClaimStatus = DeviceChannelResponse(status: 503, body: nil, retryAfter: 45)
+        let tapFailed = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(tapFailed, .notOpened(.retryLater))
+        XCTAssertEqual(claims(origin).count, afterBackground503 + 1, "explicit tap sends exactly one exact claim")
+
+        // Background non-user-initiated exact claim still honours the 45 s Retry-After floor.
+        let backgroundBlocked = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: false
+        )
+        XCTAssertEqual(backgroundBlocked, .notOpened(.retryLater))
+        XCTAssertEqual(claims(origin).count, afterBackground503 + 1)
+
+        // 3. Next explicit tap still sends through the floor, succeeds with 200 -> opened,
+        // and clears the floor so a subsequent non-user-initiated claim can send too.
+        let tapSucceeded = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(tapSucceeded, .opened)
+        XCTAssertEqual(claims(origin).count, afterBackground503 + 2)
+        handler.release()
+        try await eventually { handler.finished == 1 }
+
+        // 4. Listed-origin guards (#5200) and 426 updateRequired stop still block userInitiated taps
+        // with link_unavailable and send ZERO requests.
+        let beforeGuards = claims(origin).count
+        listedOriginOverride = { _, _ in .unconfirmed }
+        let unconfirmed = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(unconfirmed, .notOpened(.linkUnavailable))
+        XCTAssertEqual(claims(origin).count, beforeGuards)
+
+        listedOriginOverride = { _, _ in .confirmedAbsent }
+        let absent = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(absent, .notOpened(.linkUnavailable))
+        XCTAssertEqual(claims(origin).count, beforeGuards)
+        XCTAssertTrue(loop.isStopped("instance-1"))
+
+        // Reconcile address-changed stop, then trigger 426 updateRequired stop.
+        listedOriginOverride = nil
+        nextClaimStatus = DeviceChannelResponse(status: 426, body: nil, retryAfter: nil)
+        let updateReq = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(updateReq, .notOpened(.linkUnavailable))
+        XCTAssertEqual(claims(origin).count, beforeGuards + 1)
+        let after426 = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(after426, .notOpened(.linkUnavailable))
+        XCTAssertEqual(claims(origin).count, beforeGuards + 1, "426 stop must block subsequent explicit taps")
+    }
+
     // MARK: Helpers
 
     private func eventually(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
@@ -671,6 +1055,7 @@ private final class PresentationScriptedHandler: DeviceRequestHandling {
         case failWithoutPresenting
         case presentAndHold
         case hangWithoutPresenting
+        case settleExpiredWithoutPresenting
     }
 
     let operations: Set<DeviceRequestOperation> = Set(DeviceRequestOperation.allCases)
@@ -695,6 +1080,8 @@ private final class PresentationScriptedHandler: DeviceRequestHandling {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 continuation = cont
             }
+        case .settleExpiredWithoutPresenting:
+            _ = await reporter.settle(claim, receipt: ["state": "expired"])
         }
         onBeforeReturn?()
         finished += 1
