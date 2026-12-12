@@ -1,0 +1,506 @@
+import { selectApiErrorFields } from '../../../context/apiErrorParse';
+import type { TurnActivityGroupWire } from '../../agentActivity';
+import type { AgentGraphVisibility } from '../../agentGraph';
+import { apiFetch } from '../../apiFetch';
+import { chatChromeFromBootstrap } from '../../chatSnapshots';
+import {
+  beginLocalStoreRead,
+  forgetLocalStoreSession,
+  recordLocalStorePage,
+  recordLocalStoreSession,
+  type LocalStorePageRequest,
+} from '../../localStore';
+import { visibilityActivityEvents } from '../../sessionVisibilityEvents';
+import {
+  createSessionDraftsController,
+  sessionDraftServerState,
+} from '../sessionDrafts';
+import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
+import type {
+  InboxFeedResult,
+  MessageSearchResult,
+  SessionRuntimeState,
+  WorkbenchEventHandlers,
+  WorkbenchMessage,
+  WorkbenchSession,
+  WorkbenchSessionBootstrap,
+  WorkbenchSessionCreate,
+  WorkbenchSessionReadResult,
+  WorkbenchSessionUpdate,
+} from '../types';
+
+type SessionActivityPayload = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
+
+/** GET /api/sessions/:id carries capabilities as a sibling of the row fields. */
+function sessionCanChatFromPayload(
+  payload: { capabilities?: { can_chat?: unknown } } | null,
+): { can_chat: boolean } | undefined {
+  return payload?.capabilities && typeof payload.capabilities.can_chat === 'boolean'
+    ? { can_chat: payload.capabilities.can_chat }
+    : undefined;
+}
+
+function sessionRowFromPayload(payload: WorkbenchSession & { capabilities?: unknown }): WorkbenchSession {
+  if (!payload || typeof payload !== 'object') return payload;
+  const { capabilities: _capabilities, ...row } = payload;
+  return row;
+}
+
+export type SessionsApiDeps = {
+  transport: ApiTransport;
+  emitLocalSessionActivity: (data: SessionActivityPayload) => void;
+};
+
+export function createSessionsApi(deps: SessionsApiDeps) {
+  const { transport } = deps;
+  const {
+    getJson,
+    getCachedJson,
+    requestJson,
+    postJson,
+    deleteJson,
+    patchJson,
+    handleApiError,
+    forgetRefusedSession,
+    localStoreTicketFor,
+    clearReadCacheMatching,
+    deleteReadCacheKey,
+    onSessionArchived,
+    convergeSessionArchived,
+  } = transport;
+
+  const drafts = createSessionDraftsController(transport);
+
+  const api = {
+    listSessions: (params?: {
+      projectId?: string;
+      status?: 'active' | 'archived' | 'all';
+      limit?: number;
+      beforeId?: string;
+      q?: string;
+      cache?: boolean;
+    }): Promise<{ sessions: WorkbenchSession[]; next_before_id: string | null }> => {
+      const search = new URLSearchParams();
+      if (params?.projectId) search.set('project_id', params.projectId);
+      if (params?.status) search.set('status', params.status);
+      if (params?.limit) search.set('limit', String(params.limit));
+      if (params?.beforeId) search.set('before_id', params.beforeId);
+      if (params?.q) search.set('q', params.q);
+      const qs = search.toString();
+      const path = qs ? `/api/sessions?${qs}` : '/api/sessions';
+      return params?.cache === false ? getJson(path) : getCachedJson(path);
+    },
+    createSession: (payload: WorkbenchSessionCreate): Promise<WorkbenchSession> =>
+      postJson('/api/sessions', payload),
+    forkSession: (sessionId: string): Promise<WorkbenchSession> =>
+      postJson(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {}),
+    getSession: async (
+      sessionId: string,
+      params?: { cache?: boolean; handleError?: boolean },
+    ): Promise<WorkbenchSession> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}`;
+      const startedAt = Date.now();
+      const read = params?.handleError === false
+        ? apiFetch(path).then((res) => {
+          if (res.status === 403 || res.status === 404) void forgetLocalStoreSession(sessionId);
+          return res.json();
+        })
+        : params?.cache === false
+          ? getJson(path)
+          : getCachedJson(path);
+      const ticket = localStoreTicketFor(
+        sessionId,
+        path,
+        startedAt,
+        params?.handleError !== false && params?.cache !== false,
+      );
+      const row = sessionRowFromPayload(await read.catch((error) => {
+        forgetRefusedSession(sessionId, error);
+        throw error;
+      }));
+      if (ticket) void recordLocalStoreSession(ticket, row);
+      return row;
+    },
+    getMainSession: async (): Promise<WorkbenchSessionReadResult> => {
+      const res = await apiFetch('/api/sessions/main');
+      const payload = await res.json().catch(() => null);
+      const sessionPayload = payload && typeof payload === 'object' && 'session' in payload
+        ? (payload as { session?: unknown }).session
+        : payload;
+      if (!(res.ok && sessionPayload && typeof sessionPayload === 'object' && typeof (sessionPayload as { id?: unknown }).id === 'string')) {
+        return { status: res.status, session: null };
+      }
+      return {
+        status: res.status,
+        session: sessionRowFromPayload(sessionPayload as WorkbenchSession & { capabilities?: unknown }),
+        capabilities: sessionCanChatFromPayload(payload),
+      };
+    },
+    ensureDesktopMiniSession: async (): Promise<WorkbenchSession> => {
+      // No global toast: the pet shows its own copy. Errors still reject, with the code.
+      const res = await apiFetch('/api/desktop-mini/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const payload = await res.json().catch(() => null);
+      if (!res.ok || !payload || typeof payload.id !== 'string') {
+        const parsed = selectApiErrorFields(payload, `Request failed: /api/desktop-mini/session (${res.status})`);
+        throw new ApiError(parsed?.fallback ?? `Request failed (${res.status})`, res.status, parsed?.code ?? null);
+      }
+      clearReadCacheMatching((path) => path.startsWith('/api/sessions') || path.startsWith('/api/workbench/projects-bootstrap'));
+      return sessionRowFromPayload(payload);
+    },
+    getSessionResult: async (sessionId: string): Promise<WorkbenchSessionReadResult> => {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+      const payload = await res.json().catch(() => null);
+      if (res.status === 403 || res.status === 404) void forgetLocalStoreSession(sessionId);
+      if (!(res.ok && payload && typeof payload.id === 'string')) {
+        return { status: res.status, session: null };
+      }
+      return {
+        status: res.status,
+        session: sessionRowFromPayload(payload),
+        capabilities: sessionCanChatFromPayload(payload),
+      };
+    },
+    getSessionBootstrap: async (sessionId: string): Promise<WorkbenchSessionBootstrap> => {
+      const read = drafts.persistence.beginRead(sessionId);
+      const stored = beginLocalStoreRead(sessionId);
+      try {
+        const payload = await getJson<WorkbenchSessionBootstrap>(
+          `/api/sessions/${encodeURIComponent(sessionId)}/bootstrap`,
+        ).catch((error) => {
+          forgetRefusedSession(sessionId, error);
+          throw error;
+        });
+        void recordLocalStorePage(
+          stored,
+          { kind: 'tail' },
+          payload,
+          payload?.session,
+          payload ? chatChromeFromBootstrap(payload) : undefined,
+        );
+        if (payload?.session?.status === 'archived') {
+          drafts.clearSessionDraftCaches(sessionId);
+          return payload;
+        }
+        const server = sessionDraftServerState(payload?.draft);
+        const text = drafts.persistence.reconcileRead(sessionId, read, server);
+        void drafts.persistence.retry(
+          sessionId,
+          (draft) => drafts.writeSessionDraft(sessionId, draft),
+        );
+        return text === server.text
+          ? payload
+          : { ...payload, draft: { ...(payload.draft ?? {}), text } };
+      } catch (error) {
+        drafts.persistence.releaseRead(sessionId, read);
+        throw error;
+      }
+    },
+    updateSession: async (
+      sessionId: string,
+      payload: Partial<WorkbenchSessionUpdate>,
+    ): Promise<WorkbenchSession> => {
+      const { payloadJson } = await requestJson<WorkbenchSession>(
+        `/api/sessions/${encodeURIComponent(sessionId)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        `PATCH /api/sessions/${sessionId}`,
+      );
+      return payloadJson;
+    },
+    archiveSession: async (sessionId: string): Promise<WorkbenchSession> => {
+      const payload = await deleteJson<WorkbenchSession>(
+        `/api/sessions/${encodeURIComponent(sessionId)}`,
+      );
+      drafts.clearSessionDraftCaches(sessionId);
+      return payload;
+    },
+    convergeSessionArchived,
+    onSessionArchived,
+    getArchivePreview: (
+      sessionId: string,
+    ): Promise<{ tasks: number; watches: number; runs: number; queued: number }> =>
+      getJson(`/api/sessions/${encodeURIComponent(sessionId)}/archive-preview`),
+    listSessionMessages: (
+      sessionId: string,
+      params?: {
+        afterId?: string;
+        beforeId?: string;
+        aroundId?: string;
+        aroundNativeId?: string;
+        aroundNativePlatform?: string;
+        aroundTurnId?: string;
+        aroundRunId?: string;
+        limit?: number;
+        tail?: boolean;
+        cache?: boolean;
+      },
+    ): Promise<{
+      messages: WorkbenchMessage[];
+      next_after_id: string | null;
+      next_before_id?: string | null;
+      anchor_id?: string | null;
+    }> => {
+      const search = new URLSearchParams();
+      if (params?.afterId) search.set('after_id', params.afterId);
+      if (params?.beforeId) search.set('before_id', params.beforeId);
+      if (params?.aroundId) search.set('around_id', params.aroundId);
+      if (params?.aroundNativeId) search.set('around_native_id', params.aroundNativeId);
+      if (params?.aroundNativePlatform) search.set('around_native_platform', params.aroundNativePlatform);
+      if (params?.aroundTurnId) search.set('around_turn_id', params.aroundTurnId);
+      if (params?.aroundRunId) search.set('around_run_id', params.aroundRunId);
+      if (params?.limit) search.set('limit', String(params.limit));
+      if (params?.tail) search.set('tail', '1');
+      const qs = search.toString();
+      const base = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
+      const path = qs ? `${base}?${qs}` : base;
+      const startedAt = Date.now();
+      const read = params?.cache === false
+        ? getJson<{
+          messages: WorkbenchMessage[];
+          next_after_id: string | null;
+          next_before_id?: string | null;
+          anchor_id?: string | null;
+        }>(path)
+        : getCachedJson<{
+          messages: WorkbenchMessage[];
+          next_after_id: string | null;
+          next_before_id?: string | null;
+          anchor_id?: string | null;
+        }>(path);
+      const kind: LocalStorePageRequest['kind'] | null =
+        params?.aroundId || params?.aroundNativeId || params?.aroundTurnId || params?.aroundRunId
+          ? 'around'
+          : params?.tail ? 'tail' : params?.beforeId ? 'before' : null;
+      if (kind) {
+        const ticket = localStoreTicketFor(sessionId, path, startedAt, params?.cache !== false);
+        read.then((answer) => {
+          if (ticket) void recordLocalStorePage(ticket, { kind }, answer);
+        }, (error) => forgetRefusedSession(sessionId, error));
+      }
+      return read;
+    },
+    getSessionActivity: (sessionId: string): Promise<{ groups: TurnActivityGroupWire[] }> =>
+      getJson(`/api/sessions/${encodeURIComponent(sessionId)}/activity`),
+    getSessionActivityGroup: (sessionId: string, groupId: string): Promise<TurnActivityGroupWire> =>
+      getJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/activity?group_id=${encodeURIComponent(groupId)}`,
+      ),
+    searchMessages: (
+      q: string,
+      opts?: { limit?: number; includeArchived?: boolean },
+    ): Promise<MessageSearchResult> => {
+      const search = new URLSearchParams();
+      search.set('q', q);
+      if (opts?.limit) search.set('limit', String(opts.limit));
+      if (opts?.includeArchived) search.set('include_archived', '1');
+      return getJson(`/api/search/messages?${search.toString()}`);
+    },
+    findSessionMessages: (
+      sessionId: string,
+      q: string,
+      opts?: { includeHarness?: boolean; signal?: AbortSignal },
+    ): Promise<{ matches: Array<{ message_id: string; count: number }>; total: number }> => {
+      const search = new URLSearchParams();
+      search.set('q', q);
+      if (opts?.includeHarness === false) search.set('include_harness', '0');
+      return getJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages/find?${search.toString()}`,
+        { handleError: false, signal: opts?.signal },
+      );
+    },
+    sendSessionMessage: (
+      sessionId: string,
+      payload: {
+        text?: string;
+        content?: Record<string, unknown>;
+        metadata?: Record<string, unknown>;
+        author_id?: string;
+        author_name?: string;
+        retry_for?: string;
+      },
+    ): Promise<WorkbenchMessage> =>
+      postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload),
+    markSessionRead: (
+      sessionId: string,
+      untilMessageId?: string,
+      opts?: { handleError?: boolean },
+    ): Promise<{
+      updated: number;
+      unread_counts: Record<string, number>;
+      unread_by_session?: Record<string, number>;
+    }> =>
+      postJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/mark-read`,
+        untilMessageId ? { until_message_id: untilMessageId } : {},
+        opts,
+      ),
+    cancelSession: async (sessionId: string): Promise<{
+      ok: boolean;
+      status?: string;
+      code?: string;
+      detail?: string;
+      recovered_agent_status?: boolean;
+    }> => {
+      const { res, payloadJson } = await requestJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/cancel`,
+        { method: 'POST' },
+        `/api/sessions/${sessionId}/cancel`,
+        { handleError: false },
+      );
+      return { ok: res.ok, ...payloadJson };
+    },
+    listSessionQueue: (
+      sessionId: string,
+      options?: { cache?: boolean },
+    ): Promise<{ queued: WorkbenchMessage[] }> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue`;
+      return options?.cache === false ? getJson(path) : getCachedJson(path);
+    },
+    removeQueuedMessage: (
+      sessionId: string,
+      messageId: string,
+    ): Promise<{ removed: boolean }> =>
+      deleteJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(messageId)}`,
+      ),
+    sendQueuedNow: async (
+      sessionId: string,
+      messageId: string,
+    ): Promise<{ ok: boolean; status?: string; reason?: string; code?: string; detail?: string }> => {
+      const { res, payloadJson } = await requestJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(messageId)}/send-now`,
+        { method: 'POST' },
+        `/api/sessions/${sessionId}/queue/${messageId}/send-now`,
+        { handleError: false },
+      );
+      return { ok: res.ok, ...payloadJson };
+    },
+    getTurnState: async (
+      sessionId: string,
+      options?: { handleError?: boolean },
+    ): Promise<SessionRuntimeState> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/turn-state`;
+      const res = await apiFetch(path);
+      if (res.status === 504) {
+        deleteReadCacheKey(path);
+        return {
+          in_flight: null,
+          foreground: 'unknown',
+          native_turn_started: false,
+          pending_input_count: 0,
+          background_activities: [],
+          pending_activity_output_count: 0,
+          connection: 'unknown',
+        };
+      }
+      if (!res.ok) {
+        if (options?.handleError === false) {
+          throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
+        }
+        await handleApiError(res, path);
+      }
+      return res.json();
+    },
+    getCachedSessionDraft: (sessionId: string): string | null =>
+      drafts.persistence.peek(sessionId),
+    cacheSessionDraft: (sessionId: string, text: string): void => {
+      drafts.recheckSealedReader();
+      drafts.persistence.cache(sessionId, text);
+    },
+    getSessionDraft: async (sessionId: string): Promise<{ text: string }> => {
+      const read = drafts.persistence.beginRead(sessionId);
+      try {
+        const payload = await getJson(`/api/sessions/${encodeURIComponent(sessionId)}/draft`);
+        const server = sessionDraftServerState(payload);
+        const text = drafts.persistence.reconcileRead(sessionId, read, server);
+        void drafts.persistence.retry(
+          sessionId,
+          (draft) => drafts.writeSessionDraft(sessionId, draft),
+        );
+        return { text };
+      } catch (error) {
+        drafts.persistence.releaseRead(sessionId, read);
+        throw error;
+      }
+    },
+    setSessionDraft: (sessionId: string, text: string): Promise<{ ok: boolean }> =>
+      drafts.persistence.save(
+        sessionId,
+        text,
+        (draft) => drafts.writeSessionDraft(sessionId, draft),
+      ),
+    reconcileSessionDraftAfterSend: (
+      sessionId: string,
+      draft: { text: string; updated_at: string | null },
+    ): Promise<void> => drafts.rebaseAndRetrySessionDraft(sessionId, sessionDraftServerState(draft)),
+    recoverSessionDraftAfterRejectedSend: async (sessionId: string): Promise<void> => {
+      drafts.persistence.markRejectedSend(sessionId);
+      const server = await drafts.readSessionDraftServer(sessionId);
+      if (!server) return;
+      await drafts.rebaseAndRetrySessionDraft(sessionId, server);
+    },
+    listInbox: (params?: {
+      platform?: string;
+      unreadOnly?: boolean;
+      limit?: number;
+      before?: string;
+      onlySession?: string;
+      cache?: boolean;
+      handleError?: boolean;
+      backgroundPush?: boolean;
+    }): Promise<InboxFeedResult> => {
+      const search = new URLSearchParams();
+      if (params?.platform) search.set('platform', params.platform);
+      if (params?.unreadOnly) search.set('unread_only', '1');
+      if (params?.limit) search.set('limit', String(params.limit));
+      if (params?.before) search.set('before', params.before);
+      if (params?.onlySession) search.set('session', params.onlySession);
+      const qs = search.toString();
+      const path = qs ? `/api/inbox?${qs}` : '/api/inbox';
+      if (params?.backgroundPush) {
+        return apiFetch(path, { headers: { 'X-Avibe-Background-Push': '1' } }).then(async (response) => {
+          if (!response.ok) throw new Error(`Background Inbox refresh failed (${response.status})`);
+          return response.json();
+        });
+      }
+      const options = { handleError: params?.handleError };
+      return params?.cache === false
+        ? getJson<InboxFeedResult>(path, options)
+        : getCachedJson<InboxFeedResult>(path, INBOX_READ_CACHE_TTL_MS, options);
+    },
+    setSessionVisibility: async (
+      sessionId: string,
+      visibility: AgentGraphVisibility,
+    ): Promise<WorkbenchSession> => {
+      const session = await patchJson<WorkbenchSession>(
+        `/api/sessions/${encodeURIComponent(sessionId)}`,
+        { visibility },
+      );
+      for (const event of visibilityActivityEvents({
+        sessionId,
+        scopeId: session.scope_id,
+        title: session.title,
+        visibility,
+      })) {
+        deps.emitLocalSessionActivity(event);
+      }
+      return session;
+    },
+  };
+
+  return {
+    api,
+    clearSessionDraftCaches: drafts.clearSessionDraftCaches,
+    syncSessionDrafts: drafts.syncSessionDrafts,
+    mountDraftSignOutLifecycle: drafts.mountDraftSignOutLifecycle,
+  };
+}
+
+export type SessionsApi = ReturnType<typeof createSessionsApi>['api'];

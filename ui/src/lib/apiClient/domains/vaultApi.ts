@@ -1,0 +1,376 @@
+import { apiFetch } from '../../apiFetch';
+import type { BlindBox } from '../../vaultCrypto';
+import type { PolicyDowngradeContext } from '../../vaultPolicyWire';
+import type { StandardRevealContext } from '../../vaultStandardRevealWire';
+import { ApiError, type ApiTransport } from '../transport';
+import type {
+  AvaultAuthorizationStatus,
+  PendingDeviceRequest,
+  SigningAddresses,
+  SystemCredentialsHealth,
+  VaultAccessFulfillmentPayload,
+  VaultAgentBindingsBatchResult,
+  VaultAuditEvent,
+  VaultCapabilities,
+  VaultCreatePayload,
+  VaultFieldValuePayload,
+  VaultFieldsBatchPayload,
+  VaultGrant,
+  VaultGrantDuration,
+  VaultMetadataUpdatePayload,
+  VaultRequest,
+  VaultRevealContextResult,
+  VaultSandboxRootMetadataResult,
+  VaultSecret,
+  VaultSettings,
+  VaultSettingsResult,
+  VaultTotpCodeResult,
+  VaultVmkResult,
+  VaultWebAuthnAuthz,
+  VaultWebAuthnRegistrationOptions,
+  VaultWebAuthnRegistrationPayload,
+} from '../types';
+
+export function createVaultApi(transport: ApiTransport) {
+  const {
+    getJson,
+    getCachedJson,
+    requestJson,
+    postJson,
+    deleteJson,
+    patchJson,
+  } = transport;
+
+  return {
+    getVaultVmk: (): Promise<VaultVmkResult> =>
+      getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false }),
+    listVaultSecrets: (
+      opts?: { cache?: boolean },
+    ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities }> =>
+      getCachedJson('/api/vault/secrets', 1500, opts),
+    getVaultPubkey: (): Promise<{ ok: boolean; public_key: string; fingerprint: string }> =>
+      getCachedJson('/api/vault/pubkey', 1500),
+    getVaultAgentPubkey: (): Promise<{ ok: boolean; public_key: string; fingerprint: string }> =>
+      getCachedJson('/api/vault/agent/pubkey', 1500),
+    getAvaultAuthorization: async (): Promise<AvaultAuthorizationStatus> => {
+      // Polled while an attempt runs: a failed read rejects quietly, so the caller keeps
+      // its last status and keeps polling instead of taking an error body for a status.
+      const path = '/api/vault/avault-authorization';
+      const res = await apiFetch(path);
+      if (!res.ok) throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
+      return res.json();
+    },
+    authorizeAvault: (): Promise<AvaultAuthorizationStatus> =>
+      postJson<AvaultAuthorizationStatus>('/api/vault/avault-authorization', {}),
+    getSystemCredentialsHealth: async (): Promise<SystemCredentialsHealth | null> => {
+      const path = '/api/health';
+      const res = await apiFetch(path);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const health = data?.system_credentials;
+      if (
+        !data?.ok ||
+        !health ||
+        (health.state !== 'ok' && health.state !== 'needs_mac_approval' && health.state !== 'needs_reentry') ||
+        !Array.isArray(health.affected_platforms)
+      ) {
+        return null;
+      }
+      return {
+        state: health.state,
+        affected_platforms: health.affected_platforms.filter((id: unknown): id is string => typeof id === 'string'),
+      };
+    },
+    getVaultSandboxRootMetadata: (): Promise<VaultSandboxRootMetadataResult> =>
+      getCachedJson<VaultSandboxRootMetadataResult>(
+        '/api/vault/sandbox/root-metadata',
+        1500,
+        { handleError: false },
+      ),
+    createVaultAgentBindingsBatch: (payload: {
+      request_id: string;
+      grant_duration?: VaultGrantDuration;
+    }): Promise<VaultAgentBindingsBatchResult> =>
+      postJson<VaultAgentBindingsBatchResult>(
+        '/api/vault/agent-bindings:batch',
+        payload,
+        { handleError: false },
+      ),
+    getVaultSettings: (): Promise<VaultSettingsResult> =>
+      getJson<VaultSettingsResult>('/api/vault/settings', { handleError: false }),
+    saveVaultSettings: (payload: Partial<VaultSettings>): Promise<VaultSettingsResult> =>
+      patchJson<VaultSettingsResult>('/api/vault/settings', payload, { handleError: false }),
+    createVaultRevealContext: (
+      name: string,
+      payload?: { session_label?: string; field?: string },
+    ): Promise<VaultRevealContextResult> =>
+      postJson<VaultRevealContextResult>(
+        `/api/vault/secrets/${encodeURIComponent(name)}/reveal-context`,
+        payload ?? {},
+        { handleError: false },
+      ),
+    generateVaultTotpCode: (
+      name: string,
+      payload?: { field?: string; min_ttl_secs?: number },
+    ): Promise<VaultTotpCodeResult> =>
+      postJson<VaultTotpCodeResult>(
+        `/api/vault/secrets/${encodeURIComponent(name)}/totp`,
+        payload ?? {},
+        { handleError: false },
+      ),
+    deriveSigningAddresses: (
+      publicKey: string,
+    ): Promise<{ ok: boolean; addresses?: SigningAddresses; code?: string; message?: string }> =>
+      postJson(
+        '/api/vault/signing-addresses',
+        { public_key: publicKey },
+        { handleError: false },
+      ),
+    createVaultAuthzWebAuthnOptions: (): Promise<VaultWebAuthnRegistrationOptions> =>
+      postJson<VaultWebAuthnRegistrationOptions>(
+        '/api/vault/authz/factors/webauthn/options',
+        {},
+      ),
+    registerVaultAuthzWebAuthnFactor: (
+      payload: VaultWebAuthnRegistrationPayload,
+    ): Promise<{ ok: boolean; factor?: Record<string, unknown>; code?: string; message?: string }> =>
+      postJson('/api/vault/authz/factors/webauthn', payload),
+    createVaultSecret: (
+      payload: VaultCreatePayload,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; secret?: VaultSecret; reconciliation?: unknown; code?: string; message?: string }> =>
+      postJson('/api/vault/secrets', payload, opts),
+    getVaultHdReconciliation: (
+      name: string,
+    ): Promise<{ ok: boolean; reconciliation?: unknown; code?: string; message?: string }> =>
+      getJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/hd-reconciliation`,
+        { handleError: false },
+      ),
+    updateVaultSecret: (
+      name: string,
+      payload: VaultMetadataUpdatePayload,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }> =>
+      patchJson(`/api/vault/secrets/${encodeURIComponent(name)}`, payload, opts),
+    enableVaultHdAccount: (
+      name: string,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }> =>
+      postJson(`/api/vault/secrets/${encodeURIComponent(name)}/accounts`, {}, opts),
+    updateVaultHdAccount: (
+      name: string,
+      account: number,
+      payload: { name?: string | null; always_ask?: boolean },
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }> =>
+      patchJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/accounts/${account}`,
+        payload,
+        opts,
+      ),
+    createVaultSigningPolicyChallenge: (
+      name: string,
+      payload: { always_ask: false; account?: number },
+    ): Promise<{ ok: boolean; context?: PolicyDowngradeContext; code?: string; message?: string }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/signing-policy/challenge`,
+        payload,
+        { handleError: false },
+      ),
+    completeVaultSigningPolicyDowngrade: (
+      name: string,
+      payload: { context: PolicyDowngradeContext; authorization: VaultWebAuthnAuthz },
+    ): Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/signing-policy`,
+        payload,
+        { handleError: false },
+      ),
+    createVaultStandardRevealChallenge: (
+      name: string,
+      payload: { recipient_public_key: string; fields?: string[] },
+    ): Promise<{ ok: boolean; context?: StandardRevealContext; code?: string; message?: string }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/standard-reveal/challenge`,
+        payload,
+        { handleError: false },
+      ),
+    completeVaultStandardReveal: (
+      name: string,
+      payload: { context: StandardRevealContext; recipient_public_key: string; authorization: VaultWebAuthnAuthz },
+    ): Promise<{
+      ok: boolean;
+      request_id?: string;
+      secret?: string;
+      default_field?: string;
+      items?: Array<{ field: string; name: string; blind_box: BlindBox }>;
+      code?: string;
+      message?: string;
+    }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/standard-reveal`,
+        payload,
+        { handleError: false },
+      ),
+    prepareVaultBitcoinAddressTypes: (
+      name: string,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/bitcoin-address-types`,
+        {},
+        opts,
+      ),
+    completeVaultSetup: (payload: {
+      wrap_meta: string;
+      authz_factor_registration: VaultWebAuthnRegistrationPayload;
+    }): Promise<{ ok: boolean; exists?: boolean; wrap_meta?: string; code?: string; message?: string }> =>
+      postJson('/api/vault/setup', payload, { handleError: false }),
+    updateVaultSecretField: async (
+      name: string,
+      field: string,
+      payload: VaultFieldValuePayload,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }> => {
+      const path = `/api/vault/secrets/${encodeURIComponent(name)}/fields/${encodeURIComponent(field)}`;
+      const { payloadJson } = await requestJson<{
+        ok: boolean;
+        secret?: VaultSecret;
+        code?: string;
+        message?: string;
+      }>(
+        path,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        path,
+        opts,
+      );
+      return payloadJson;
+    },
+    updateVaultSecretFields: async (
+      name: string,
+      payload: VaultFieldsBatchPayload,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }> => {
+      const path = `/api/vault/secrets/${encodeURIComponent(name)}/fields`;
+      const { payloadJson } = await requestJson<{
+        ok: boolean;
+        secret?: VaultSecret;
+        code?: string;
+        message?: string;
+      }>(
+        path,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        path,
+        opts,
+      );
+      return payloadJson;
+    },
+    deleteVaultSecretField: (
+      name: string,
+      field: string,
+      payload: { expected_updated_at: string },
+    ): Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }> =>
+      deleteJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/fields/${encodeURIComponent(field)}`,
+        payload,
+        { handleError: false },
+      ),
+    deleteVaultSecret: (
+      name: string,
+    ): Promise<{ ok: boolean; removed?: boolean; code?: string; message?: string }> =>
+      deleteJson(`/api/vault/secrets/${encodeURIComponent(name)}`),
+    getVaultProvisionRequest: (
+      name: string,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; request: VaultRequest | null; ambiguous?: boolean }> =>
+      getCachedJson(`/api/vault/provision-requests/${encodeURIComponent(name)}`, 1500, opts),
+    getVaultProvisionRequestById: (
+      requestId: string,
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; request: VaultRequest | null }> =>
+      getCachedJson(`/api/vault/provision-requests/by-id/${encodeURIComponent(requestId)}`, 1500, opts),
+    getVaultRequest: (
+      requestId: string,
+      opts?: { signal?: AbortSignal },
+    ): Promise<{ ok?: boolean; request?: VaultRequest; code?: string; message?: string }> =>
+      getJson(`/api/vault/requests/${encodeURIComponent(requestId)}`, {
+        handleError: false,
+        signal: opts?.signal,
+      }),
+    getVaultRequests: (
+      params?: { status?: string; type?: string; limit?: number; session?: string },
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; requests: VaultRequest[] }> => {
+      const search = new URLSearchParams();
+      if (params?.status) search.set('status', params.status);
+      if (params?.type) search.set('type', params.type);
+      if (params?.limit) search.set('limit', String(params.limit));
+      if (params?.session) search.set('session', params.session);
+      const qs = search.toString();
+      return getCachedJson(qs ? `/api/vault/requests?${qs}` : '/api/vault/requests', 1500, opts);
+    },
+    getPendingDeviceRequests: (
+      opts?: { handleError?: boolean },
+    ): Promise<{ requests: PendingDeviceRequest[] }> =>
+      getCachedJson('/api/devices/requests/pending', 1500, opts),
+    denyVaultRequest: (
+      requestId: string,
+    ): Promise<{ ok: boolean; request?: VaultRequest; code?: string; message?: string }> =>
+      postJson(`/api/vault/requests/${encodeURIComponent(requestId)}/deny`, {}),
+    approveVaultDeleteRequest: (
+      requestId: string,
+    ): Promise<{ ok: boolean; request?: VaultRequest; removed?: boolean; name?: string; code?: string; message?: string }> =>
+      postJson(`/api/vault/requests/${encodeURIComponent(requestId)}/approve-delete`, {}),
+    fulfillVaultAccessRequest: (
+      requestId: string,
+      payload: VaultAccessFulfillmentPayload,
+    ): Promise<{ ok: boolean; request_id?: string; grant?: VaultGrant; result?: { type: string; grant?: VaultGrant }; code?: string; message?: string }> =>
+      postJson(`/api/vault/requests/${encodeURIComponent(requestId)}/fulfill-access`, payload),
+    getVaultGrants: (
+      params?: { status?: string; sessionId?: string },
+      opts?: { handleError?: boolean },
+    ): Promise<{ ok: boolean; grants: VaultGrant[] }> => {
+      const search = new URLSearchParams();
+      if (params?.status) search.set('status', params.status);
+      if (params?.sessionId) search.set('session_id', params.sessionId);
+      const qs = search.toString();
+      return getCachedJson(qs ? `/api/vault/grants?${qs}` : '/api/vault/grants', 1500, opts);
+    },
+    createVaultGrant: (
+      payload: Record<string, unknown>,
+    ): Promise<{ ok: boolean; grant: VaultGrant; code?: string; message?: string }> =>
+      postJson('/api/vault/grants', payload),
+    revokeVaultGrant: (
+      grantId: string,
+    ): Promise<{ ok: boolean; grant?: VaultGrant; code?: string; message?: string }> =>
+      deleteJson(`/api/vault/grants/${encodeURIComponent(grantId)}`),
+    signVaultDigest: (
+      payload: Record<string, unknown>,
+    ): Promise<{ ok: boolean; signature?: Record<string, unknown>; request?: VaultRequest; code?: string; message?: string }> =>
+      postJson('/api/vault/sign', payload),
+    pinVaultPubkey: (
+      payload: Record<string, unknown>,
+    ): Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }> =>
+      postJson('/api/vault/pubkey-pin', payload),
+    getVaultAudit: (
+      params?: { secret?: string; limit?: number },
+    ): Promise<{ ok: boolean; events: VaultAuditEvent[] }> => {
+      const search = new URLSearchParams();
+      if (params?.secret) search.set('secret', params.secret);
+      if (params?.limit) search.set('limit', String(params.limit));
+      const qs = search.toString();
+      return getCachedJson(qs ? `/api/vault/audit?${qs}` : '/api/vault/audit', 1500);
+    },
+  };
+}
+
+export type VaultApi = ReturnType<typeof createVaultApi>;

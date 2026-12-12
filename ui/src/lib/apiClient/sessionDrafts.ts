@@ -1,0 +1,198 @@
+import { apiFetch } from '../apiFetch';
+import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
+import { onPageReactivated } from '../pageActivity';
+import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
+import {
+  SessionDraftPersistence,
+  type SessionDraftSaveResult,
+  type SessionDraftServerState,
+  type SessionDraftWrite,
+} from '../sessionDraftPersistence';
+import { normalizeSessionInfo } from '../sessionInfo';
+import { SIGN_OUT_GENERATION_KEY } from '../signOutGeneration';
+import { forgetSessionUnacknowledgedSends } from '../unacknowledgedSends';
+import type { ApiTransport } from './transport';
+
+const SESSION_DRAFT_WRITE_TIMEOUT_MS = 12_000;
+const SESSION_DRAFT_RECONCILE_TIMEOUT_MS = 5_000;
+const RESEAL_RECHECK_MIN_MS = 1000;
+
+export function sessionDraftServerState(payload: unknown): SessionDraftServerState {
+  const row = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+  return {
+    text: typeof row?.text === 'string' ? row.text : '',
+    updatedAt: typeof row?.updated_at === 'string' && row.updated_at ? row.updated_at : null,
+  };
+}
+
+export function createSessionDraftsController(transport: ApiTransport) {
+  const sessionDraftPersistence = new SessionDraftPersistence();
+  let recheckSealedReader = () => {};
+
+  const clearSessionDraftCaches = (sessionId: string) => {
+    sessionDraftPersistence.clearSession(sessionId);
+    sessionDraftAttachmentsCache.clear(sessionId);
+    forgetSessionUnacknowledgedSends(sessionId);
+  };
+
+  const readSessionDraftServer = async (
+    sessionId: string,
+    timeoutMs = SESSION_DRAFT_RECONCILE_TIMEOUT_MS,
+  ): Promise<SessionDraftServerState | null> => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await apiFetch(
+        `/api/sessions/${encodeURIComponent(sessionId)}/draft`,
+        { signal: controller.signal },
+      );
+      if (!res.ok) return null;
+      return sessionDraftServerState(await res.json().catch(() => null));
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  };
+
+  const writeSessionDraft = async (
+    sessionId: string,
+    draft: SessionDraftWrite,
+  ): Promise<SessionDraftSaveResult> => {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, SESSION_DRAFT_WRITE_TIMEOUT_MS);
+    try {
+      const { res, payloadJson } = await transport.requestJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/draft`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: draft.text,
+            expected_updated_at: draft.expectedUpdatedAt,
+          }),
+          signal: controller.signal,
+        },
+        `/api/sessions/${sessionId}/draft`,
+        { handleError: false },
+      );
+      const hasServerDraft = payloadJson?.draft && typeof payloadJson.draft === 'object';
+      const server = sessionDraftServerState(payloadJson?.draft);
+      if (res.status === 409 && payloadJson?.code === 'draft_conflict') {
+        return { ok: false, conflict: true, server };
+      }
+      return res.ok
+        ? { ok: true, ...(hasServerDraft ? { server } : {}) }
+        : { ok: false };
+    } catch (error) {
+      if (!timedOut) throw error;
+      // The request may have committed before its response stalled. Reconcile
+      // once before releasing queued successors so they inherit the actual
+      // cloud revision instead of manufacturing a conflict from uncertainty.
+      const server = await readSessionDraftServer(sessionId);
+      if (!server) return { ok: false };
+      if (server.text === draft.text) return { ok: true, server };
+      return server.updatedAt !== draft.expectedUpdatedAt
+        ? { ok: false, conflict: true, server }
+        : {
+            ok: false,
+            server,
+            retryConflictIfServerText: draft.text,
+          };
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  };
+
+  const rebaseAndRetrySessionDraft = async (
+    sessionId: string,
+    server: SessionDraftServerState,
+  ): Promise<void> => {
+    sessionDraftPersistence.rebase(sessionId, server);
+    await sessionDraftPersistence.retry(
+      sessionId,
+      (draft) => writeSessionDraft(sessionId, draft),
+    );
+  };
+
+  const syncSessionDrafts = () => {
+    void sessionDraftPersistence.retryAll(writeSessionDraft);
+  };
+
+  const mountDraftSignOutLifecycle = () => {
+    let discards = 0;
+    let sealedByOtherTab = false;
+    let checking = false;
+    let lastCheckAt = 0;
+    const discardDrafts = () => {
+      discards += 1;
+      sealedByOtherTab = false;
+      sessionDraftPersistence.discardAll();
+      sessionDraftAttachmentsCache.discardAll();
+      transport.clearReadCache();
+    };
+    // A plain read of who the instance says the reader is. It must not go through
+    // ``readAuthSession``: that forgets a revoked reader, which tells every other
+    // tab to read again, and so on without end.
+    const recheckReader = () => {
+      if (!sealedByOtherTab || checking || Date.now() - lastCheckAt < RESEAL_RECHECK_MIN_MS) return;
+      checking = true;
+      lastCheckAt = Date.now();
+      const seen = discards;
+      void apiFetch('/api/session')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload) => {
+          if (seen !== discards || !sealedByOtherTab || !payload) return;
+          const session = normalizeSessionInfo(payload);
+          if (session.remote && session.authenticated && session.authorization_state === 'current') {
+            sealedByOtherTab = false;
+            sessionDraftPersistence.reopen();
+            sessionDraftAttachmentsCache.reopen();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => { checking = false; });
+    };
+    recheckSealedReader = recheckReader;
+    const stopForget = subscribeLocalSnapshotForget(discardDrafts);
+    const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
+      if (!next) return;
+      sessionDraftPersistence.reopen();
+      sessionDraftAttachmentsCache.reopen();
+    });
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
+      discardDrafts();
+      sealedByOtherTab = true;
+      checking = false;
+      lastCheckAt = 0;
+      recheckReader();
+    };
+    const stopReactivation = onPageReactivated(() => recheckReader());
+    window.addEventListener('storage', onStorage);
+    return () => {
+      stopForget();
+      stopPrincipal();
+      stopReactivation();
+      recheckSealedReader = () => {};
+      window.removeEventListener('storage', onStorage);
+    };
+  };
+
+  return {
+    persistence: sessionDraftPersistence,
+    clearSessionDraftCaches,
+    readSessionDraftServer,
+    writeSessionDraft,
+    rebaseAndRetrySessionDraft,
+    syncSessionDrafts,
+    recheckSealedReader: () => recheckSealedReader(),
+    mountDraftSignOutLifecycle,
+  };
+}
+
+export type SessionDraftsController = ReturnType<typeof createSessionDraftsController>;
