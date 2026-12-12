@@ -1,0 +1,854 @@
+import { HealthRequestCard } from '../health/HealthRequest';
+import { readHealthRequest } from '../../lib/healthRequests';
+import { Fragment, memo, useLayoutEffect, useMemo, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Link, useNavigate } from 'react-router-dom';
+import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
+import clsx from 'clsx';
+import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
+import { useBots } from '../../context/BotsContext';
+import type { BotAvatar as BotAvatarSpec } from '../../lib/bots';
+import { BotAvatar } from '../ui/bot-avatar';
+import { VoiceMark } from '../voice/VoiceMark';
+import { isVoiceMessage } from '../../lib/voiceMessage';
+import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
+import { isConversationResetNotice, isMidTurnReplyMessage, offersContinueOnVibey } from '../../lib/chatMessageTypes';
+import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
+import { readMessageAttachments } from '../../lib/messageAttachments';
+import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
+import { formatLocalClockTime, formatLocalDateTime } from '../../lib/relativeTime';
+import { resultFooterParts } from '../../lib/resultFooter';
+import { chatTriggerLink, harnessChipLabelKey, isVaultCallback, turnCarryLabelKey, vaultCallbackStatusKey } from '../../lib/chatTrigger';
+import { AnnotationMessage } from './AnnotationMessage';
+import { FailureDetails } from './FailureDetails';
+import { FailureRetry, type FailureRetryOptions } from './FailureRetry';
+import { FailureResetConversation } from './FailureResetConversation';
+import { WorkspaceNoticeActions } from './WorkspaceNoticeActions';
+import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
+import { FailureNextStep } from './FailureNextStep';
+import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
+import { RoleAvatar } from './RoleAvatar';
+import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
+import { SenderHead } from './SenderHead';
+import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
+import { useDisclosure } from '../../lib/motion';
+import { CHAT_FIND_ACTIVE_MARK_CLASS, CHAT_FIND_PASSIVE_MARK_CLASS, splitTextForFind } from '../../lib/chatFind';
+import { Button } from '../ui/button';
+import { ChatImage } from '../ui/chat-image';
+import { FileCard } from '../ui/file-card';
+import { Markdown } from '../ui/markdown';
+import { SessionMentionChip } from '../ui/session-mention-chip';
+import { VaultRequestCard } from '../ui/vault-request-card';
+import { BackendAvatar } from '../visual';
+import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
+import { bindCitations, remapCitations } from '../../lib/citations';
+import { QuickReplies } from './QuickReplies';
+import { isConfiguredAssistantId } from '@/lib/agentBackends';
+
+/**
+ * A Harness group in the transcript: its head, and while it is open its members on the rail and the bar
+ * that closes it, each a transcript item of its own. Closed, the members fold back while the head still
+ * draws as open, then the layout lets go of them in one commit (lib/motion useDisclosure).
+ */
+export function HarnessGroupItem({
+  groupKey,
+  members,
+  open,
+  onToggle,
+  renderRow,
+}: {
+  groupKey: string;
+  members: { message: WorkbenchMessage; index: number }[];
+  open: boolean;
+  onToggle: () => void;
+  renderRow: (message: WorkbenchMessage, index: number) => React.ReactNode;
+}) {
+  const { present, closing } = useDisclosure(open);
+  return (
+    <>
+      <HarnessGroup
+        groupKey={groupKey}
+        members={members.map(({ message }) => message)}
+        expanded={open}
+        closing={closing}
+        onToggle={onToggle}
+      />
+      {present && members.map(({ message, index }) => (
+        <div
+          key={message.id}
+          ref={registerRevealNode}
+          data-transcript-row=""
+          {...{ [ITEM_KEY_ATTRIBUTE]: `harness-member:${message.id}`, [REVEAL_ATTRIBUTE]: '' }}
+          aria-hidden={closing || undefined}
+          className={clsx(HARNESS_GROUP_RAIL, 'flex flex-col gap-3', closing && 'motion-disclose-leaving')}
+        >
+          {renderRow(message, index)}
+        </div>
+      ))}
+      {present && <HarnessGroupCollapse groupKey={groupKey} count={members.length} onCollapse={onToggle} closing={closing} />}
+    </>
+  );
+}
+
+const formatForkSourceLabel = (sourceSessionId: string, sourceTitle: string | null): string => {
+  if (sourceTitle) return sourceTitle;
+  if (sourceSessionId.length <= 14) return sourceSessionId;
+  return `${sourceSessionId.slice(0, 8)}...${sourceSessionId.slice(-4)}`;
+};
+
+export const ForkSourceBanner: React.FC<{ sourceSessionId: string; sourceTitle: string | null }> = ({
+  sourceSessionId,
+  sourceTitle,
+}) => {
+  const { t } = useTranslation();
+  const sourceLabel = formatForkSourceLabel(sourceSessionId, sourceTitle);
+  return (
+    <div className="flex w-full justify-center">
+      <Link
+        to={`/chat/${encodeURIComponent(sourceSessionId)}`}
+        className="inline-flex max-w-full items-center gap-2 rounded-full border border-cyan/30 bg-cyan/[0.08] px-3 py-1.5 text-[12px] text-cyan-ink transition-colors hover:border-cyan/50 hover:bg-cyan/[0.12]"
+      >
+        <GitFork className="size-3.5 shrink-0" />
+        <span className="shrink-0">{t('chat.forkedFromPrefix')}</span>
+        <span className="min-w-0 truncate font-semibold text-foreground">{sourceLabel}</span>
+      </Link>
+    </div>
+  );
+};
+
+// Shown while a turn is in flight but the reply hasn't landed yet — a left
+// agent bubble with three dots that fade in sequence (``.vr-typing-dot``
+// keyframes in index.css), so the user gets immediate feedback a reply is
+// coming (feedback #1).
+export const ThinkingBubble: React.FC<{
+  session: WorkbenchSession;
+  agentDisplayName: string | null;
+  agentBackend?: string | null;
+  onShowActivity?: () => void;
+  statusLabel?: string | null;
+  /** Told as the bubble goes, while it is still on screen, so it can fade where a reply grows. */
+  onDepart?: (node: HTMLElement, kind: DepartureKind) => void;
+}> = ({ session, agentDisplayName, agentBackend = null, onShowActivity, statusLabel, onDepart }) => {
+  const { t } = useTranslation();
+  const rootRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = rootRef.current;
+    if (!node || !onDepart) return undefined;
+    return () => onDepart(node, 'working');
+  }, [onDepart]);
+  const { botForSession, displayName: botDisplayName } = useBots();
+  const replyBot = botForSession(session.id);
+  const dots = (
+    <div className="flex items-center gap-1 py-0.5">
+      <span className="vr-typing-dot size-1.5 rounded-full bg-mint" />
+      <span className="vr-typing-dot size-1.5 rounded-full bg-mint [animation-delay:0.2s]" />
+      <span className="vr-typing-dot size-1.5 rounded-full bg-mint [animation-delay:0.4s]" />
+    </div>
+  );
+  return (
+    <div ref={rootRef} {...{ [WORKING_ATTRIBUTE]: '' }} className="flex w-full justify-start">
+      <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
+        <div {...{ [HEAD_ATTRIBUTE]: '' }} className="flex items-center gap-2 px-0.5">
+          {replyBot ? (
+            <BotAvatar avatar={replyBot.avatar} name={botDisplayName(replyBot)} size={24} />
+          ) : (
+            <RoleAvatar tone="mint"><BackendAvatar backend={agentBackend ?? session.agent_backend ?? ''} /></RoleAvatar>
+          )}
+          <span className="text-[11px] font-medium text-muted">
+            {statusLabel
+              || (replyBot ? botDisplayName(replyBot) : null)
+              || agentDisplayName
+              || (session.agent_display_name && !isConfiguredAssistantId(session.agent_display_name)
+                ? session.agent_display_name
+                : null)
+              || (session.agent_name && !isConfiguredAssistantId(session.agent_name)
+                ? session.agent_name
+                : isConfiguredAssistantId(session.agent_name)
+                  ? t('common.removedAssistant')
+                  : null)
+              || t('chat.thinking')}
+          </span>
+        </div>
+        {onShowActivity ? (
+          <button
+            type="button"
+            onClick={onShowActivity}
+            aria-label={t('chat.agentActivity.enable')}
+            title={t('chat.agentActivity.enable')}
+            className="w-fit cursor-pointer rounded-2xl rounded-tl-md border border-mint/25 bg-mint/[0.09] px-3.5 py-2.5 transition-colors hover:border-mint/45 hover:bg-mint/[0.14]"
+          >
+            {dots}
+          </button>
+        ) : (
+          <div className="w-fit rounded-2xl rounded-tl-md border border-mint/25 bg-mint/[0.09] px-3.5 py-2.5">
+            {dots}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export type MessageRowProps = {
+  message: WorkbenchMessage;
+  sessionWorkdir?: string | null;
+  sessionAgentDisplayName?: string | null;
+  sessionAgentName?: string | null;
+  sessionAgentBackend?: string | null;
+  replyBotName?: string | null;
+  replyBotAvatar?: BotAvatarSpec | null;
+  sourceBotName?: string | null;
+  agentDisplayName?: string | null;
+  /** The backend the replies come from, resolved through an inherited default. */
+  agentBackend?: string | null;
+  messageFontSize?: number;
+  onQuickReply?: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
+  onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  onResetConversation?: () => void;
+  retryDisabled?: boolean;
+  vaultRequests?: VaultRequest[];
+  onVaultRequestResolved?: () => void;
+  onOpenLocalFile?: (target: LocalFileLinkTarget) => void | Promise<void>;
+  // Archived session: the row still renders in full — including the quick-reply
+  // group and which option was chosen, which is part of the transcript — but the
+  // group is frozen, so an old quick reply can no longer POST a doomed message.
+  readOnly?: boolean;
+  // When true, this row was the deep-link jump target — wrap it in a brief mint
+  // fade (``msg-highlight``). Drives the only visual difference for the matched
+  // message; included in the memo's shallow compare so the highlight on/off
+  // re-renders just this row.
+  highlighted?: boolean;
+  /** Active in-conversation Find query highlighted inside this row's rendered text. */
+  findQuery?: string;
+  /** Zero-based occurrence index inside this row that is the active match. */
+  findActiveOccurrence?: number | null;
+  // A Harness row's prompt is open. Held by the Transcript rather than the row,
+  // because whether the reader is reading it decides whether a group may fold it.
+  harnessOpen?: boolean;
+  onHarnessOpenChange?: (messageId: string, open: boolean) => void;
+  // A message the reader sent that the server has not answered yet: the bubble
+  // is drawn as sending until the server's row takes its place.
+  pending?: boolean;
+  // How the row enters: the handover fade when it replaces a skeleton.
+  enterClassName?: string;
+  // Told as a sending row goes without the server's row taking its place (the
+  // send failed), while it is still on screen, so it can sink back the way it came.
+  onDepart?: (node: HTMLElement, kind: DepartureKind) => void;
+  /** Exact previously measured height (px) while this far-off-screen settled row's
+   *  inner body is offloaded; null/undefined renders the full row body. */
+  offloadedHeight?: number | null;
+};
+
+// Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
+// permanently mounted while allowing far-off-screen settled user/agent/system
+// rows to offload their heavy Markdown/hook subtrees behind an exact-height
+// placeholder (`data-offloaded-body`). Receives ONLY primitive session/bot
+// fields and never subscribes directly to `useBots()`.
+export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
+  const {
+    message,
+    highlighted,
+    pending = false,
+    enterClassName,
+    onDepart,
+    offloadedHeight = null,
+  } = props;
+  // A sending row that goes is a send withdrawn: it leaves the way it came. Told
+  // whenever it stops sending; the transcript keeps only a row that left the page.
+  const sendingRowRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = sendingRowRef.current;
+    if (!pending || !node || !onDepart) return undefined;
+    return () => onDepart(node, 'withdrawn');
+  }, [pending, onDepart]);
+
+  const row = chatRowKind(message);
+  const rowClass = (extra: string) => clsx('flex w-full', extra, highlighted && 'msg-highlight', enterClassName);
+
+  if (row.kind === 'user') {
+    return (
+      <div
+        ref={sendingRowRef}
+        data-message-id={message.id}
+        {...{ [SIDE_ATTRIBUTE]: 'end' }}
+        className={rowClass('justify-end')}
+        aria-busy={pending || undefined}
+      >
+        {offloadedHeight != null ? (
+          <div
+            data-offloaded-body=""
+            aria-hidden="true"
+            className="w-full shrink-0"
+            style={{ height: offloadedHeight, minHeight: offloadedHeight }}
+          />
+        ) : (
+          <MessageRowInner {...props} omitOuterWrapper />
+        )}
+      </div>
+    );
+  }
+
+  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {
+    return (
+      <div data-message-id={message.id} className={rowClass('justify-start')}>
+        {offloadedHeight != null ? (
+          <div
+            data-offloaded-body=""
+            aria-hidden="true"
+            className="w-full shrink-0"
+            style={{ height: offloadedHeight, minHeight: offloadedHeight }}
+          />
+        ) : (
+          <MessageRowInner {...props} omitOuterWrapper />
+        )}
+      </div>
+    );
+  }
+
+  return <MessageRowInner {...props} omitOuterWrapper={false} />;
+});
+
+const MessageRowInner = memo(function MessageRowInner({
+  message,
+  sessionWorkdir,
+  sessionAgentDisplayName,
+  sessionAgentName,
+  sessionAgentBackend,
+  replyBotName = null,
+  replyBotAvatar = null,
+  sourceBotName = null,
+  agentDisplayName,
+  agentBackend = null,
+  messageFontSize,
+  onQuickReply,
+  onFailureRetry,
+  onResetConversation,
+  retryDisabled,
+  vaultRequests,
+  onVaultRequestResolved,
+  onOpenLocalFile,
+  readOnly,
+  highlighted,
+  findQuery,
+  findActiveOccurrence = null,
+  harnessOpen = false,
+  onHarnessOpenChange,
+  pending = false,
+  enterClassName,
+  omitOuterWrapper,
+}: MessageRowProps & { omitOuterWrapper: boolean }) {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  // Read here rather than threaded down as a prop: context reaches through the
+  // row's memo, so a personal↔organization change repaints the transcript
+  // without the page having to re-create every row's props.
+  const { instanceKind } = useInstanceAuthorization();
+  // Harness rows are collapsed by default; the Transcript holds which are open.
+  const expanded = harnessOpen;
+  // A Harness row's body while it is open, and for the moment it takes to leave once closed.
+  const harnessBody = useDisclosure(expanded);
+
+  // Deep-link jump target dressing applied to every row's outer wrapper:
+  //  - ``data-message-id`` lets the transcript locate the row to scroll to.
+  //  - ``msg-highlight`` paints the brief mint fade.
+  // Each branch composes this onto its own ``justify-*`` so alignment is kept.
+  const rowClass = (extra: string) => clsx('flex w-full', extra, highlighted && 'msg-highlight', enterClassName);
+
+  // Which card family draws this row — one decision, made once, in a pure mapper
+  // (``chatRowKind``) so the ordering between the families is testable without
+  // mounting the page. Everything below reads the answer; nothing re-derives it.
+  const row = chatRowKind(message);
+  const isNotify = row.kind === 'notify';
+  // A notice addressed to the owner draws the Agent's bubble; authorship below
+  // still withholds the Agent-only Markdown affordances from it.
+  const isAgent = row.kind === 'agent' || row.kind === 'agentNotice';
+  const isBoundary = row.kind === 'boundary';
+  // ...and, separately, who wrote it. Only the agent's own words may carry the
+  // agent-authored Markdown affordances, and its reverse annotation is still its
+  // own words even though a different card draws it.
+  const agentAuthored = isAgentAuthored(message);
+  const isHarness = row.kind === 'harness';
+  const isUser = row.kind === 'user';
+  const isVaultNotification = isNotify && isVaultCallback(message);
+  // Trigger-message provenance click-through (contract A9a/A9b): agent-callback
+  // rows link to the source session's chat; task/watch rows to the Harness view.
+  const triggerLink = isHarness ? chatTriggerLink(message, t('chat.source.agentFallback')) : null;
+  const turnCarryKey = isHarness ? turnCarryLabelKey(message) : null;
+  const vaultStatusKey = isVaultCallback(message) ? vaultCallbackStatusKey(message) : null;
+  const messageFontStyle = { fontSize: `${normalizeChatMessageFontSize(messageFontSize)}px` };
+  const resultPresentation = useMemo(() => resultFooterParts(message), [message]);
+
+  // A citation names the links the backend wrote, as ranges in the body it
+  // stored — so it is verified against that stored body, `message.text`, and
+  // only then carried onto the body this row actually renders. The footer strip
+  // above is a real edit with real coordinates, which is what makes that
+  // possible without guessing whether the rendered body is "a prefix of" the
+  // stored one. Read here rather than inside the renderer: only the agent's own
+  // reply may draw a badge, and only this row knows who wrote it.
+  const citationBinding = useMemo(() => {
+    if (!agentAuthored) return null;
+    const stored = (message.content as { citations?: unknown[] } | null)?.citations;
+    return remapCitations(bindCitations(stored, message.text), resultPresentation.edits);
+  }, [agentAuthored, message.content, message.text, resultPresentation]);
+
+  // User-uploaded attachments ride in ``content.attachments`` (agent-reply media
+  // is rewritten inline into the text instead, handled by the Markdown renderer).
+  // Read through the same boundary the queue strip uses, so an attachment that
+  // was recognisable while queued is still the same file once delivered: an IM
+  // inbound records a media token rather than a URL, and reading ``url`` directly
+  // dropped those rows from the transcript entirely.
+  const messageAttachments = readMessageAttachments(message.content);
+  const attachmentsNode = messageAttachments.length > 0 ? (
+    <div className="mt-2 flex flex-col gap-2">
+      {messageAttachments.map((att, i) => {
+        // Nothing to point at — no URL and no token to mint one from. Existing
+        // behaviour: the transcript says nothing rather than offering a dead card.
+        if (!att.url) return null;
+        // ``att.image`` is already "an image AND served from our own media proxy";
+        // anything else falls back to a click-through FileCard so the row can't
+        // auto-fetch a remote host.
+        // Server-supplied pixel size (added at upload time) reserves the box so a
+        // freshly-loaded attachment never shifts the transcript.
+        return att.image ? (
+          <ChatImage key={i} src={att.url} alt={att.name} width={att.width} height={att.height} />
+        ) : (
+          <FileCard key={i} href={att.url}>
+            {att.name || 'file'}
+          </FileCard>
+        );
+      })}
+    </div>
+  ) : null;
+
+  // Agent quick-reply buttons: the options AND the chosen answer both live on
+  // THIS message's ``content`` (parsed server-side; the chosen answer recorded on
+  // the same message is the single source of truth for the lock — no correlating
+  // a separate user reply). IM channels render native buttons from the same parse.
+  const qr = agentAuthored
+    ? (message.content as { quick_replies?: unknown; quick_reply_chosen?: unknown } | null)
+    : null;
+  const quickReplyOptions = Array.isArray(qr?.quick_replies)
+    ? qr!.quick_replies.filter((x): x is string => typeof x === 'string' && x.length > 0)
+    : [];
+  const quickReplyChosen = typeof qr?.quick_reply_chosen === 'string' ? qr.quick_reply_chosen : null;
+  const quickRepliesNode =
+    quickReplyOptions.length > 0 && onQuickReply ? (
+      <QuickReplies
+        options={quickReplyOptions}
+        chosen={quickReplyChosen}
+        // Archived: keep the record (which options were offered, which was
+        // chosen) but lock the group so no click can start a rejected send.
+        readOnly={readOnly}
+        onChoose={(choice) => onQuickReply(message.id, choice)}
+      />
+    ) : null;
+  // Unlike a `$<NAME>` marker in the reply text, attached requests are live
+  // pending state, not authored transcript content. Archive expires that state,
+  // so a stale tab must withdraw the card instead of preserving a false action.
+  const vaultRequestsNode = !readOnly && vaultRequests?.length && onVaultRequestResolved ? (
+    <div className="flex w-full flex-col gap-2 pt-1">
+      {vaultRequests.map((request) => (
+        <VaultRequestCard key={request.id} request={request} onResolved={onVaultRequestResolved} />
+      ))}
+    </div>
+  ) : null;
+
+  // Agent / system replies AND the user's own messages render as markdown (users
+  // routinely type lists / code / **emphasis** and expect it formatted). Only
+  // Every message body renders as Markdown — including the expanded harness row
+  // (scheduled task / watch / webhook prompt), which used to stay verbatim.
+  // Harness prompts and the user's own messages keep soft breaks so their
+  // original line breaks stay visible (a harness prompt often mixes authored
+  // Markdown with line-oriented waiter output); agent/system replies are
+  // authored Markdown and must not get stray hard breaks.
+  const bodyNode = resultPresentation.body ? (
+    <Markdown
+      content={resultPresentation.body}
+      // An annotation the user typed is the user's own words (rule 05), so it
+      // keeps their line breaks exactly as the ordinary user bubble does.
+      softBreaks={isUser || isHarness || (row.kind === 'annotation' && row.annotation.direction === 'user')}
+      references={(message.content as { references?: MentionReference[] } | null)?.references}
+      agentMentions={agentAuthored || isHarness}
+      // Only the agent's own words may render `$<NAME>` as an interactive secret-input card;
+      // user/harness/system bubbles with the marker stay plain text (no false "agent asked"
+      // card). Keyed to authorship, not to the card family, so the agent's reverse annotation
+      // keeps the card it had before that row had its own type.
+      secretRequests={agentAuthored}
+      // A numbered source badge asserts that the ANSWER cited that page, so only
+      // the agent's own reply may draw one — and only where the sidecar still
+      // describes this exact text. Otherwise the link still renders, as the plain
+      // domain the backend wrote.
+      citations={citationBinding}
+      localFileWorkdir={agentAuthored ? sessionWorkdir : undefined}
+      onOpenLocalFile={agentAuthored ? onOpenLocalFile : undefined}
+      // …and on an archived transcript the card is locked: archiving EXPIRED the
+      // session's provision requests, so an enabled Provide button would tell the
+      // reader an agent is waiting for this secret when none is.
+      readOnly={readOnly}
+      findQuery={findQuery}
+      findActiveOccurrence={findActiveOccurrence}
+      className="vr-markdown--inherit-size"
+    />
+  ) : !resultPresentation.footer && drawsEmptyBodyPlaceholder(row, messageAttachments.length > 0) ? (
+    <div className="text-[13px] text-muted">—</div>
+  ) : null;
+
+  // Timestamp is metadata, not content: hidden by default, revealed while the
+  // pointer is over the message OR focus moves into it (a keyboard user tabbing
+  // to a link/button inside; doesn't add a tab stop on its own). The column
+  // carries a NAMED group (``group/message``) so this reveal can't collide with
+  // the unnamed ``group-hover`` ChatImage uses for its own overlay button.
+  // Coarse pointers (touch) have no hover, so keep it always visible there.
+  // Keep the reveal immediate: scrolling moves rows beneath a stationary pointer,
+  // and an opacity transition would keep restyling and painting after each crossing.
+  const time = (
+    <span
+      className="inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 px-1 font-mono text-[10px] text-muted opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 pointer-coarse:opacity-100"
+    >
+      <span className="whitespace-nowrap">{formatLocalDateTime(message.created_at)}</span>
+      {resultPresentation.footer ? <span className="min-w-0 break-words">{resultPresentation.footer}</span> : null}
+    </span>
+  );
+
+  // ----- Annotation: the Show Page card, sided by direction (ui/design: chat/annotation/default)
+  if (row.kind === 'annotation') {
+    return (
+      <AnnotationMessage
+        messageId={message.id}
+        view={row.annotation}
+        body={bodyNode}
+        attachments={attachmentsNode}
+        time={time}
+        bodyStyle={messageFontStyle}
+        rowClass={rowClass}
+      />
+    );
+  }
+
+  const healthRequest = isNotify && message.author === 'harness' ? readHealthRequest(message.metadata?.mobile_request) : null;
+  if (healthRequest) {
+    return <div data-message-id={message.id} className={rowClass('justify-start')}>
+      <div className="group/message flex w-full flex-col gap-1">
+        <HealthRequestCard key={healthRequest.id} request={healthRequest} readOnly={readOnly} />
+        {time}
+      </div>
+    </div>;
+  }
+
+  // ----- Conversation reset: quiet centered divider line in place -----
+  if (isConversationResetNotice(message)) {
+    const resetTime = formatLocalClockTime(message.created_at);
+    return (
+      <div
+        data-message-id={message.id}
+        data-conversation-reset=""
+        role="separator"
+        className={rowClass('my-2 items-center gap-3')}
+      >
+        <span className="h-px flex-1 bg-border" aria-hidden="true" />
+        <span className="inline-flex shrink-0 items-center gap-2 text-[11px] text-muted">
+          <span>{t('bots.conversation.resetDivider')}</span>
+          {resetTime && (
+            <time dateTime={message.created_at} className="tabular-nums">
+              {resetTime}
+            </time>
+          )}
+        </span>
+        <span className="h-px flex-1 bg-border" aria-hidden="true" />
+      </div>
+    );
+  }
+
+  // ----- Notify: compact gold pill, left-aligned (a status marker) -----
+  if (isNotify) {
+    // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
+    const failureSource = workspaceNoticeSource(message);
+    return (
+      <div data-message-id={message.id} className={rowClass('justify-start')}>
+        <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
+          <div className="inline-flex w-fit max-w-full items-start gap-1.5 rounded-2xl rounded-tl-md border border-gold/30 bg-gold/[0.08] px-3 py-1.5 text-[12px] text-gold-ink">
+            <Bell className="mt-px size-3 shrink-0" />
+            <span className="flex min-w-0 flex-col">
+              <span className="min-w-0 break-words">
+                <span className="font-semibold">{t(isVaultNotification ? 'chat.source.vault' : 'chat.notifyLabel')}</span>
+                {vaultStatusKey && (
+                  <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
+                )}
+                {resultPresentation.body && (
+                  <span className="font-normal text-gold-ink/80">
+                    {' · '}
+                    {findQuery
+                      ? splitTextForFind(resultPresentation.body, findQuery, findActiveOccurrence).map((part, idx) =>
+                          part.kind === 'plain' ? (
+                            <Fragment key={idx}>{part.text}</Fragment>
+                          ) : (
+                            <mark
+                              key={idx}
+                              data-chat-find-mark={part.kind}
+                              className={
+                                part.kind === 'active'
+                                  ? CHAT_FIND_ACTIVE_MARK_CLASS
+                                  : CHAT_FIND_PASSIVE_MARK_CLASS
+                              }
+                            >
+                              {part.text}
+                            </mark>
+                          ),
+                        )
+                      : resultPresentation.body}
+                  </span>
+                )}
+              </span>
+              <FailureDetails message={message} />
+            </span>
+          </div>
+          {failureSource ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* The Models step a failure names (no retry from it here: Retry is the workspace action's). */}
+              <FailureNextStep message={message} readOnly={readOnly} />
+              <WorkspaceNoticeActions message={message} source={failureSource} />
+            </div>
+          ) : (
+          <div className="flex flex-wrap items-center gap-1.5 empty:hidden">
+            <FailureNextStep
+              message={message}
+              readOnly={readOnly}
+              disabled={retryDisabled}
+              onRetry={onFailureRetry}
+            />
+            {onFailureRetry && !offersContinueOnVibey(message) && (
+              <FailureRetry
+                message={message}
+                readOnly={readOnly}
+                disabled={retryDisabled}
+                onRetry={onFailureRetry}
+              />
+            )}
+            {onResetConversation && (
+              <FailureResetConversation
+                message={message}
+                readOnly={readOnly}
+                onReset={onResetConversation}
+              />
+            )}
+          </div>
+          )}
+          {time}
+        </div>
+      </div>
+    );
+  }
+
+  // ----- User: right-aligned neutral bubble (kept distinct from agent mint) ---
+  if (isUser) {
+    // On an Organization instance the bubble gets a head naming who wrote it
+    // (ui/design: chat/conversation/organization) — which also carries the time, so the hover stamp
+    // underneath would just repeat it. A personal instance keeps the row
+    // exactly as it was: one owner, nothing to attribute.
+    const senderHead =
+      instanceKind === 'organization' ? (
+        <SenderHead
+          authorId={message.author_id}
+          label={message.sender_label}
+          createdAt={message.created_at}
+        />
+      ) : null;
+    const userInner = (
+      <div className="group/message flex max-w-[min(92%,860px)] flex-col items-end gap-1">
+        {senderHead}
+        <div
+          className={clsx(USER_BUBBLE, 'transition-opacity duration-200', pending && 'opacity-60')}
+          style={messageFontStyle}
+        >
+          {bodyNode}
+          {attachmentsNode}
+        </div>
+        {/* A spoken message says so under its bubble (ui/design: mobile/main-bot-voice/i-conversation). */}
+        {isVoiceMessage(message.metadata) ? (
+          <div className="flex items-center gap-1.5">
+            {senderHead ? null : time}
+            <VoiceMark />
+          </div>
+        ) : senderHead ? null : time}
+      </div>
+    );
+    if (omitOuterWrapper) return userInner;
+    return (
+      <div data-message-id={message.id} {...{ [SIDE_ATTRIBUTE]: 'end' }} className={rowClass('justify-end')} aria-busy={pending || undefined}>
+        {userInner}
+      </div>
+    );
+  }
+
+  // ----- Harness: avatar+type header, then a narrow chip that expands -----
+  if (isHarness) {
+    const harnessRefs = (message.content as { references?: MentionReference[] } | null)?.references;
+    const collapsedPreview = message.text?.trim()
+      ? formatMentionsPlainText(message.text.trim(), harnessRefs, t('workbench.untitledSession'))
+      : '—';
+    return (
+      <div data-message-id={message.id} className={rowClass('justify-start')}>
+        <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
+          <div className="flex max-w-full min-w-0 items-center gap-2 px-0.5">
+            <RoleAvatar tone="cyan"><Clock /></RoleAvatar>
+            {/* Label and source title read as one phrase ("From · <title>"), so they
+                sit in a tight cluster; the parent gap only spaces avatar ↔ cluster. */}
+            <span className="flex min-w-0 items-center gap-1">
+              {triggerLink?.kind === 'harness' ? (
+                // A9b: task/watch label deep-links to the Harness filtered view.
+                <button
+                  type="button"
+                  onClick={() => navigate(triggerLink.to)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-ink hover:underline"
+                >
+                  {t(harnessChipLabelKey(message))}
+                  <ArrowUpRight className="size-3 shrink-0" />
+                </button>
+              ) : (
+                <span className="shrink-0 text-[11px] font-medium text-cyan-ink">
+                  {t(harnessChipLabelKey(message))}
+                </span>
+              )}
+              {vaultStatusKey && (
+                <>
+                  <span className="shrink-0 text-[11px] text-muted">·</span>
+                  <span className="shrink-0 text-[11px] text-muted">{t(vaultStatusKey)}</span>
+                </>
+              )}
+              {triggerLink?.kind === 'source' && message.source_session_id && (
+                // A9a: agent-callback shows the SOURCE session using the shared Session chip
+                // (live current title + one-click link to its chat, never a bare id suffix).
+                <>
+                  <span className="shrink-0 text-[11px] text-muted">·</span>
+                  <SessionMentionChip
+                    sessionId={message.source_session_id}
+                    title={sourceBotName ?? (message.source_session_title ?? null)}
+                    className="min-w-0"
+                  />
+                </>
+              )}
+            </span>
+          </div>
+          {turnCarryKey && (
+            // A message carried over from a Turn that failed or was stopped says so, once.
+            <span className="px-0.5 text-[11px] text-muted">{t(turnCarryKey)}</span>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={() => onHarnessOpenChange?.(message.id, !expanded)}
+            aria-expanded={expanded}
+            className="h-auto max-w-[min(100%,360px)] justify-start gap-2 rounded-xl rounded-tl-md border border-dashed border-cyan/40 bg-cyan/[0.05] px-3 py-1.5 hover:bg-cyan/[0.10]"
+          >
+            <span className="min-w-0 truncate text-[12px] text-muted">
+              {expanded ? t('chat.collapse') : collapsedPreview}
+            </span>
+            <ChevronDown className={clsx('size-3.5 shrink-0 text-muted transition-transform', expanded && 'rotate-180')} />
+          </Button>
+          {harnessBody.present && (
+            // What opening the row shows (lib/transcriptMotion reveals it), and leaves in place once closed.
+            <div
+              ref={registerRevealNode}
+              {...{ [REVEAL_ATTRIBUTE]: '' }}
+              aria-hidden={harnessBody.closing || undefined}
+              className={clsx('w-fit max-w-full rounded-2xl rounded-tl-md border border-cyan/25 bg-cyan/[0.08] px-3.5 py-2.5 text-[13px] leading-relaxed', harnessBody.closing && 'motion-disclose-leaving')}
+            >
+              {bodyNode}
+              {attachmentsNode}
+            </div>
+          )}
+          {time}
+        </div>
+      </div>
+    );
+  }
+
+  // ----- Agent / boundary / system: left-aligned bubble with identity header -----
+  const agentIdentity = isAgent || isBoundary;
+  const isRemovedAuthor = message.author_display_state === 'removed';
+  const safeSessionSnapshot =
+    sessionAgentDisplayName && !isConfiguredAssistantId(sessionAgentDisplayName)
+      ? sessionAgentDisplayName
+      : null;
+  const safeAuthorName =
+    message.author_name && !isConfiguredAssistantId(message.author_name)
+      ? message.author_name
+      : null;
+  const fallbackAgentLabel = isRemovedAuthor
+    ? (safeAuthorName || t('common.removedAssistant'))
+    : (
+        safeSessionSnapshot
+        || safeAuthorName
+        || (sessionAgentName && !isConfiguredAssistantId(sessionAgentName)
+          ? sessionAgentName
+          : isConfiguredAssistantId(sessionAgentName) || isConfiguredAssistantId(agentBackend) || isConfiguredAssistantId(sessionAgentBackend)
+            ? t('common.removedAssistant')
+            : null)
+      );
+  const name = agentIdentity
+    ? replyBotName
+      || (isRemovedAuthor
+        ? (safeAuthorName || agentDisplayName || t('common.removedAssistant'))
+        : (agentDisplayName || fallbackAgentLabel))
+    : safeAuthorName;
+  // Temporary RC indicator: small plain muted tag beside the Bot name above the
+  // bubble for stored mid-Turn reply tool results (metadata.output_id starting "reply:").
+  const showMidTurnReplyTag = isAgent && isMidTurnReplyMessage(message);
+  const agentInner = (
+    <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
+      {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
+      <div {...{ [HEAD_ATTRIBUTE]: '' }} className="flex items-center gap-2 px-0.5">
+        {agentIdentity && replyBotName ? (
+          <BotAvatar avatar={replyBotAvatar} name={replyBotName} size={24} />
+        ) : (
+          <RoleAvatar tone={isAgent ? 'mint' : 'muted'}>{agentIdentity ? <BackendAvatar backend={agentBackend ?? sessionAgentBackend ?? ''} /> : <Info />}</RoleAvatar>
+        )}
+        {name && <span className="text-[11px] font-medium text-muted">{name}</span>}
+        {showMidTurnReplyTag && (
+          <span
+            data-mid-turn-reply-tag=""
+            className="rounded border border-border/80 bg-foreground/[0.03] px-1.5 py-px text-[10px] leading-tight text-muted"
+          >
+            {t('chat.midTurnReplyTag')}
+          </span>
+        )}
+      </div>
+      {bodyNode || attachmentsNode ? (
+        <div className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE} style={messageFontStyle}>
+          {bodyNode}
+          {attachmentsNode}
+        </div>
+      ) : null}
+      {quickRepliesNode}
+      {vaultRequestsNode}
+      {time}
+    </div>
+  );
+  if (omitOuterWrapper) return agentInner;
+  return (
+    <div data-message-id={message.id} className={rowClass('justify-start')}>
+      {agentInner}
+    </div>
+  );
+});
+
+export const ChatMissing: React.FC<{ onBack: () => void }> = ({ onBack }) => {
+  const { t } = useTranslation();
+  return (
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 py-8">
+      <button
+        type="button"
+        onClick={onBack}
+        className="inline-flex items-center gap-1.5 text-[12px] text-cyan-ink hover:underline"
+      >
+        <ArrowLeft className="size-3.5" />
+        {t('chat.back')}
+      </button>
+      <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+        {t('chat.missingSessionId')}
+      </div>
+    </div>
+  );
+};

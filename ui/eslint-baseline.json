@@ -383,13 +383,24 @@
     "src/components/workbench/ArchiveSessionDialog.tsx": {
       "react-hooks/set-state-in-effect": 1
     },
+    "src/components/workbench/ChatHeaderAndCompose.tsx": {
+      "react-hooks/set-state-in-effect": 1
+    },
+    "src/components/workbench/ChatMessageRow.tsx": {
+      "avibe/localized-user-text": 7
+    },
     "src/components/workbench/ChatPage.tsx": {
       "@typescript-eslint/no-explicit-any": 1,
-      "avibe/localized-user-text": 11,
       "react-hooks/immutability": 1,
       "react-hooks/preserve-manual-memoization": 7,
       "react-hooks/refs": 6,
-      "react-hooks/set-state-in-effect": 11
+      "react-hooks/set-state-in-effect": 9
+    },
+    "src/components/workbench/ChatQueueAndActivity.tsx": {
+      "avibe/localized-user-text": 4
+    },
+    "src/components/workbench/ChatTranscript.tsx": {
+      "react-hooks/set-state-in-effect": 1
     },
     "src/components/workbench/Composer.tsx": {
       "avibe/localized-user-text": 1,
