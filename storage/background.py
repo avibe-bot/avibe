@@ -27,6 +27,7 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
+    union_all,
     update,
 )
 
@@ -101,6 +102,10 @@ def _json_dumps(value: Any) -> str:
 def _json_loads(value: Optional[str], default: Any) -> Any:
     if not value:
         return default
+    if value == "{}":
+        return {}
+    if value == "[]":
+        return []
     try:
         return json.loads(value)
     except Exception:
@@ -1618,6 +1623,18 @@ def definition_status_total(counts: dict[str, int], status: Optional[str]) -> in
     if not states:
         return int(counts.get("total", 0))
     return sum(int(counts.get(state, 0)) for state in states)
+
+
+def definition_counts_from_rows(rows: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """Derive per-lifecycle-state counts from an already-loaded live definition list."""
+
+    counts = {key: 0 for key in DEFINITION_STATUS_COUNTS}
+    for row in rows:
+        state = row.get("lifecycle_state")
+        if state in counts:
+            counts[state] += 1
+        counts["total"] += 1
+    return counts
 
 
 @dataclass(frozen=True)
@@ -4034,23 +4051,31 @@ class SQLiteBackgroundTaskStore:
     ) -> list[dict[str, Any]]:
         # Keep the primary resident/live SELECT first without correlated
         # subqueries so SQLite scans ``ix_run_definitions_resident`` in index
-        # order; resolve in-flight state once afterward when enrichment runs.
+        # order when ``include_retired=False``; for ``include_retired=True``
+        # ``ix_run_definitions_live`` is not ordered by ``(created_at, id)``,
+        # so sorting in Python avoids copying tens of megabytes of wide rows
+        # into a SQLite temp B-tree.
         stmt = self._definitions_query(
             definition_type,
             include_retired=include_retired,
             columns=(run_definitions,),
-        ).order_by(run_definitions.c.created_at, run_definitions.c.id)
+        )
+        if not include_retired:
+            stmt = stmt.order_by(run_definitions.c.created_at, run_definitions.c.id)
         with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
             raw_rows = list(conn.execute(stmt).mappings())
             if not raw_rows:
                 return []
             if not enrich:
                 rows = [converter(row) for row in raw_rows]
+                if include_retired:
+                    rows.sort(key=lambda item: (item.get("created_at") or "", item.get("id") or ""))
                 if not self._include_private_metadata:
                     from storage.message_deliveries import public_message_metadata
 
                     for row in rows:
-                        row["metadata"] = public_message_metadata(row.get("metadata") or {})
+                        meta = row.get("metadata")
+                        row["metadata"] = public_message_metadata(meta) if meta else {}
                 return rows
             in_flight_set = _in_flight_definition_id_set(
                 conn, (row["id"] for row in raw_rows)
@@ -4067,6 +4092,8 @@ class SQLiteBackgroundTaskStore:
                     deleted_at=row["deleted_at"],
                 )
                 rows.append(item)
+            if include_retired:
+                rows.sort(key=lambda item: (item.get("created_at") or "", item.get("id") or ""))
             return self._enrich_definitions(rows, conn, definition_type=definition_type)
 
     def _list_definitions_page(
@@ -5622,6 +5649,24 @@ class SQLiteBackgroundTaskStore:
         with self.engine.connect() as conn:
             return [self._run_from_row(row) for row in conn.execute(stmt).mappings()]
 
+    @staticmethod
+    def _distinct_statuses_for_run_type(conn: Any, run_type: str) -> list[str]:
+        """Loose index skip-scan for distinct raw statuses of one ``run_type``."""
+
+        rows = conn.execute(
+            text(
+                "WITH RECURSIVE st(v) AS ("
+                "  SELECT min(status) FROM agent_runs WHERE run_type = :rt AND status IS NOT NULL"
+                "  UNION ALL"
+                "  SELECT (SELECT min(status) FROM agent_runs WHERE run_type = :rt AND status > st.v)"
+                "  FROM st WHERE st.v IS NOT NULL"
+                ") "
+                "SELECT v FROM st WHERE v IS NOT NULL"
+            ),
+            {"rt": run_type},
+        ).all()
+        return [value for (value,) in rows if value is not None]
+
     def list_runs_page(
         self,
         *,
@@ -5638,6 +5683,122 @@ class SQLiteBackgroundTaskStore:
         page_request: PageRequest | None,
         newest_first: bool = True,
     ) -> PageResult[dict[str, Any]]:
+        status = status or None
+        run_type = run_type or None
+        excluded = [value for value in (exclude_run_type or []) if value]
+        if run_type and run_type in excluded:
+            return page_result_from_limit_plus_one([], page_request)
+
+        order_by = (
+            (agent_runs.c.created_at.desc(), agent_runs.c.id.desc())
+            if newest_first
+            else (agent_runs.c.created_at, agent_runs.c.id)
+        )
+        # SQLite cannot preserve ``created_at`` index order across ``status IN (a, b)``
+        # or across ``run_type = ?`` without a ``status`` equality (since
+        # ``ix_agent_runs_type_status_created`` is ``(run_type, status, created_at)``),
+        # causing multi-second full scans + wide-row temp B-trees on large ledgers.
+        # Taking ``LIMIT (offset + limit + 1)`` per concrete status arm lets every
+        # arm early-exit in index order and merges at most a handful of small slices.
+        can_use_status_union = (
+            page_request is not None
+            and (page_request.offset + page_request.limit + 1) <= 2000
+            and not agent_name
+            and not agent_backend
+            and not session_id
+            and not definition_id
+            and not query
+            and (run_type is not None or status is not None)
+        )
+        if can_use_status_union:
+            assert page_request is not None
+            top_k = page_request.offset + page_request.limit + 1
+            with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
+                if run_type is not None:
+                    raw_statuses = (
+                        _status_query_values(status)
+                        if status
+                        else self._distinct_statuses_for_run_type(conn, run_type)
+                    )
+                else:
+                    assert status is not None
+                    raw_statuses = _status_query_values(status)
+                if not raw_statuses:
+                    return page_result_from_limit_plus_one([], page_request)
+                # Use the union top-K path whenever we need multiple status arms
+                # (e.g., status alias pairs like succeeded/completed, or run_type
+                # spanning multiple statuses) or when run_type with a single
+                # discovered status can pin ``status = ?`` onto the composite index.
+                if len(raw_statuses) <= 16 and (len(raw_statuses) > 1 or (run_type is not None and not status)):
+                    if len(raw_statuses) == 1:
+                        arm_stmt = select(agent_runs).where(agent_runs.c.status == raw_statuses[0])
+                        if run_type is not None:
+                            arm_stmt = arm_stmt.where(agent_runs.c.run_type == run_type)
+                        elif excluded:
+                            arm_stmt = arm_stmt.where(
+                                or_(agent_runs.c.run_type.is_(None), agent_runs.c.run_type.notin_(excluded))
+                            )
+                        if created_after:
+                            arm_stmt = arm_stmt.where(agent_runs.c.created_at >= created_after)
+                        if created_before:
+                            arm_stmt = arm_stmt.where(agent_runs.c.created_at <= created_before)
+                        arm_stmt = (
+                            arm_stmt.order_by(*order_by)
+                            .offset(page_request.offset)
+                            .limit(page_request.limit + 1)
+                        )
+                        rows = self._enrich_runs(
+                            [self._run_from_row(row) for row in conn.execute(arm_stmt).mappings()],
+                            conn,
+                        )
+                        return page_result_from_limit_plus_one(rows, page_request)
+
+                    wrapped_arms = []
+                    for raw_status in raw_statuses:
+                        arm = select(agent_runs.c.id, agent_runs.c.created_at).where(
+                            agent_runs.c.status == raw_status
+                        )
+                        if run_type is not None:
+                            arm = arm.where(agent_runs.c.run_type == run_type)
+                        elif excluded:
+                            arm = arm.where(
+                                or_(agent_runs.c.run_type.is_(None), agent_runs.c.run_type.notin_(excluded))
+                            )
+                        if created_after:
+                            arm = arm.where(agent_runs.c.created_at >= created_after)
+                        if created_before:
+                            arm = arm.where(agent_runs.c.created_at <= created_before)
+                        arm_subq = arm.order_by(*order_by).limit(top_k).subquery()
+                        wrapped_arms.append(select(arm_subq.c.id, arm_subq.c.created_at))
+                    merged = union_all(*wrapped_arms).subquery("merged_runs")
+                    merged_order = (
+                        (merged.c.created_at.desc(), merged.c.id.desc())
+                        if newest_first
+                        else (merged.c.created_at, merged.c.id)
+                    )
+                    ordered_ids = [
+                        row[0]
+                        for row in conn.execute(
+                            select(merged.c.id)
+                            .order_by(*merged_order)
+                            .offset(page_request.offset)
+                            .limit(page_request.limit + 1)
+                        ).all()
+                    ]
+                    if not ordered_ids:
+                        return page_result_from_limit_plus_one([], page_request)
+                    by_id = {
+                        row["id"]: self._run_from_row(row)
+                        for row in conn.execute(
+                            select(agent_runs).where(agent_runs.c.id.in_(ordered_ids))
+                        ).mappings()
+                    }
+                    rows = self._enrich_runs(
+                        [by_id[rid] for rid in ordered_ids if rid in by_id],
+                        conn,
+                    )
+                    return page_result_from_limit_plus_one(rows, page_request)
+
         stmt = self._runs_query(
             status=status,
             run_type=run_type,
@@ -5649,11 +5810,7 @@ class SQLiteBackgroundTaskStore:
             created_after=created_after,
             created_before=created_before,
             query=query,
-        )
-        if newest_first:
-            stmt = stmt.order_by(agent_runs.c.created_at.desc(), agent_runs.c.id.desc())
-        else:
-            stmt = stmt.order_by(agent_runs.c.created_at, agent_runs.c.id)
+        ).order_by(*order_by)
         if page_request is not None:
             stmt = stmt.offset(page_request.offset).limit(page_request.limit + 1)
         with self.engine.connect() as conn:
@@ -5791,6 +5948,35 @@ class SQLiteBackgroundTaskStore:
         created_before: Optional[str] = None,
         query: Optional[str] = None,
     ) -> int:
+        status = status or None
+        run_type = run_type or None
+        excluded = [value for value in (exclude_run_type or []) if value]
+        if run_type and run_type in excluded:
+            return 0
+        # When filtering by ``status`` + ``exclude_run_type`` without non-covered
+        # columns, delegating to ``count_runs_by_status`` avoids passing
+        # ``status IN (...)`` into SQL ``WHERE``, which otherwise steers SQLite
+        # onto the non-covering ``ix_background_runs_status`` index with full
+        # table lookups instead of covering ``ix_agent_runs_type_status_created``.
+        # ``status="all"`` collides with the aggregate ``counts["all"]`` key, so
+        # let it fall through to ``_runs_query`` for exact SQL parity.
+        if (
+            excluded
+            and status
+            and normalize_run_status(status) != "all"
+            and run_type is None
+            and not agent_name
+            and not agent_backend
+            and not session_id
+            and not definition_id
+            and not query
+        ):
+            counts = self.count_runs_by_status(
+                exclude_run_type=excluded,
+                created_after=created_after,
+                created_before=created_before,
+            )
+            return int(counts.get(normalize_run_status(status), 0))
         stmt = self._runs_query(
             status=status,
             run_type=run_type,
@@ -5820,6 +6006,42 @@ class SQLiteBackgroundTaskStore:
         created_before: Optional[str] = None,
         query: Optional[str] = None,
     ) -> dict[str, int]:
+        run_type = run_type or None
+        counts = {key: 0 for key in RUN_STATUS_COUNTS}
+        excluded = [value for value in (exclude_run_type or []) if value]
+        if run_type and run_type in excluded:
+            return counts
+        # ``GROUP BY status`` with ``exclude_run_type`` tricks SQLite into
+        # scanning the non-covering ``ix_background_runs_status`` index and
+        # doing a table lookup per row to test ``run_type``. Grouping by
+        # ``(run_type, status)`` lets SQLite satisfy the entire aggregation
+        # from the covering ``ix_agent_runs_type_status_created`` index.
+        use_covering_type_status = (
+            bool(excluded)
+            and run_type is None
+            and not agent_name
+            and not agent_backend
+            and not session_id
+            and not definition_id
+            and not query
+        )
+        if use_covering_type_status:
+            stmt = self._runs_query(
+                exclude_run_type=excluded,
+                created_after=created_after,
+                created_before=created_before,
+                columns=(agent_runs.c.run_type, agent_runs.c.status, func.count()),
+            ).group_by(agent_runs.c.run_type, agent_runs.c.status)
+            with self.engine.connect() as conn:
+                for _raw_type, raw_status, count in conn.execute(stmt).all():
+                    public_status = normalize_run_status(raw_status)
+                    if public_status not in counts:
+                        counts[public_status] = 0
+                    value = int(count or 0)
+                    counts[public_status] += value
+                    counts["all"] += value
+            return counts
+
         stmt = self._runs_query(
             run_type=run_type,
             exclude_run_type=exclude_run_type,
@@ -5832,7 +6054,6 @@ class SQLiteBackgroundTaskStore:
             query=query,
             columns=(agent_runs.c.status, func.count()),
         ).group_by(agent_runs.c.status)
-        counts = {key: 0 for key in RUN_STATUS_COUNTS}
         with self.engine.connect() as conn:
             for raw_status, count in conn.execute(stmt).all():
                 public_status = normalize_run_status(raw_status)
@@ -5854,14 +6075,18 @@ class SQLiteBackgroundTaskStore:
 
         Reading the distinct values closes that by construction. Unfiltered on
         purpose — a facet that narrows to the current filter would delete the
-        option the user needs to switch to — and index-only over
-        ``ix_agent_runs_type_status_created``.
+        option the user needs to switch to — and uses a recursive CTE loose
+        index skip-scan over ``ix_agent_runs_type_status_created`` so it runs in
+        O(K log N) across the distinct types instead of scanning the full index.
         """
-        stmt = (
-            select(agent_runs.c.run_type)
-            .where(agent_runs.c.run_type.is_not(None))
-            .distinct()
-            .order_by(agent_runs.c.run_type)
+        stmt = text(
+            "WITH RECURSIVE rt(v) AS ("
+            "  SELECT min(run_type) FROM agent_runs WHERE run_type IS NOT NULL"
+            "  UNION ALL"
+            "  SELECT (SELECT min(run_type) FROM agent_runs WHERE run_type > rt.v)"
+            "  FROM rt WHERE rt.v IS NOT NULL"
+            ") "
+            "SELECT v FROM rt WHERE v IS NOT NULL"
         )
         with self.engine.connect() as conn:
             return [value for (value,) in conn.execute(stmt).all() if value]
@@ -6177,48 +6402,60 @@ class SQLiteBackgroundTaskStore:
 
         ids = [str(value or "").strip() for value in dict.fromkeys(definition_ids)]
         ids = [value for value in ids if value]
+        if not ids:
+            return {}
         owners: dict[str, dict[str, Any]] = {}
-        for batch in _id_batches(ids):
-            # Filter ``source_kind`` in Python rather than SQL: a SQL equality on
-            # ``agent_runs.source_kind`` lets SQLite drive the join from
-            # ``ix_who_runs_outgoing`` (scanning every scheduler Run in history)
-            # instead of seeking ``run_definitions.id IN (...)`` and joining to
-            # ``agent_runs.id`` by primary key.
-            rows = conn.execute(
-                select(
-                    agent_runs.c.id,
-                    run_definitions.c.id.label("definition_id"),
-                    agent_runs.c.source_kind,
-                    agent_runs.c.status,
-                    agent_runs.c.completed_at,
-                    agent_runs.c.exit_code,
-                    agent_runs.c.error,
-                    agent_runs.c.metadata_json,
+        id_list = func.json_each(_json_dumps(ids)).table_valued("value").alias("def_ids")
+        # Filter ``source_kind`` in Python rather than SQL: a SQL equality on
+        # ``agent_runs.source_kind`` lets SQLite drive the join from
+        # ``ix_who_runs_outgoing`` (scanning every scheduler Run in history)
+        # instead of seeking ``run_definitions.id`` and joining to
+        # ``agent_runs.id`` by primary key.
+        rows = conn.execute(
+            select(
+                agent_runs.c.id,
+                run_definitions.c.id.label("definition_id"),
+                agent_runs.c.source_kind,
+                agent_runs.c.status,
+                agent_runs.c.completed_at,
+                agent_runs.c.exit_code,
+                agent_runs.c.error,
+                agent_runs.c.metadata_json,
+            )
+            .select_from(
+                id_list.join(
+                    run_definitions,
+                    run_definitions.c.id == id_list.c.value,
+                ).join(
+                    agent_runs,
+                    agent_runs.c.id == run_definitions.c.last_run_id,
                 )
-                .select_from(
-                    run_definitions.join(
-                        agent_runs,
-                        agent_runs.c.id == run_definitions.c.last_run_id,
-                    )
-                )
-                .where(run_definitions.c.id.in_(batch))
-                .where(agent_runs.c.definition_id == run_definitions.c.id)
-                .where(func.json_valid(agent_runs.c.metadata_json) == 1)
-                .where(*task_schedule_generation_matches_definition())
-            ).mappings()
-            for row in rows:
-                if row["source_kind"] != "scheduler":
-                    continue
-                definition_id = str(row["definition_id"] or "")
-                metadata = _json_loads(row["metadata_json"], {})
-                owners[definition_id] = {
-                    "id": row["id"],
-                    "status": normalize_run_status(row["status"]),
-                    "completed_at": row["completed_at"],
-                    "exit_code": row["exit_code"],
-                    "error": row["error"],
-                    "timed_out": _definition_timed_out(metadata),
-                }
+            )
+            .where(agent_runs.c.definition_id == run_definitions.c.id)
+            .where(func.json_valid(agent_runs.c.metadata_json) == 1)
+            .where(*task_schedule_generation_matches_definition())
+        ).all()
+        for (
+            run_id,
+            definition_id,
+            source_kind,
+            status,
+            completed_at,
+            exit_code,
+            error,
+            metadata_json,
+        ) in rows:
+            if source_kind != "scheduler":
+                continue
+            metadata = _json_loads(metadata_json, {})
+            owners[str(definition_id or "")] = {
+                "id": run_id,
+                "status": normalize_run_status(status),
+                "completed_at": completed_at,
+                "exit_code": exit_code,
+                "error": error,
+                "timed_out": _definition_timed_out(metadata),
+            }
         return owners
 
     def _definition_counts(
@@ -10799,7 +11036,8 @@ class SQLiteBackgroundTaskStore:
             from storage.message_deliveries import public_message_metadata
 
             for row in rows:
-                row["metadata"] = public_message_metadata(row.get("metadata") or {})
+                meta = row.get("metadata")
+                row["metadata"] = public_message_metadata(meta) if meta else {}
         return rows
 
     @staticmethod
@@ -10812,41 +11050,46 @@ class SQLiteBackgroundTaskStore:
         and a waiter never seen. Absent from this result means the latter.
         """
 
+        ids = [value for value in dict.fromkeys(watch_ids) if value]
+        if not ids:
+            return {}
         runtimes: dict[str, dict[str, Any]] = {}
-        for batch in _id_batches(watch_ids):
-            # A watch has one heartbeat row, ``runtime:<watch id>``: read it by primary
-            # key, so the lookup seeks those rows instead of walking every heartbeat a
-            # watch ever wrote (#2524). Filter ``run_type`` in Python rather than SQL:
-            # adding ``run_type = 'watch_runtime'`` in ``WHERE`` lets SQLite choose
-            # ``ix_agent_runs_type_status_created`` and scan every historical heartbeat
-            # row instead of seeking the primary key.
-            rows = conn.execute(
-                select(
-                    agent_runs.c.definition_id,
-                    agent_runs.c.run_type,
-                    agent_runs.c.status,
-                    agent_runs.c.pid,
-                    agent_runs.c.started_at,
-                    agent_runs.c.updated_at,
-                    agent_runs.c.metadata_json,
-                )
-                .where(agent_runs.c.id.in_([_watch_runtime_run_id(watch_id) for watch_id in batch]))
-            ).mappings()
-            for row in rows:
-                if row["run_type"] != _WATCH_RUNTIME_RUN_TYPE:
-                    continue
-                payload = _json_loads(row["metadata_json"], {})
-                runtime = {
-                    "pid": row["pid"],
-                    "started_at": row["started_at"],
-                    "updated_at": row["updated_at"],
-                    **(payload if isinstance(payload, dict) else {}),
-                }
-                # The heartbeat's metadata was written while the waiter was up and
-                # is never rewritten when it exits, so the row's own status — not
-                # the stored payload — is what says whether it is still alive.
-                runtime["running"] = normalize_run_status(row["status"]) == "running"
-                runtimes[row["definition_id"]] = runtime
+        # A watch has one heartbeat row, ``runtime:<watch id>``: read it by primary
+        # key in one ``json_each`` statement instead of chunked ``IN`` loops or
+        # walking every historical heartbeat (#2524). Filter ``run_type`` in Python
+        # rather than SQL so SQLite never abandons the primary key for
+        # ``ix_agent_runs_type_status_created``.
+        id_list = (
+            func.json_each(_json_dumps([_watch_runtime_run_id(watch_id) for watch_id in ids]))
+            .table_valued("value")
+            .alias("rt_ids")
+        )
+        rows = conn.execute(
+            select(
+                agent_runs.c.definition_id,
+                agent_runs.c.run_type,
+                agent_runs.c.status,
+                agent_runs.c.pid,
+                agent_runs.c.started_at,
+                agent_runs.c.updated_at,
+                agent_runs.c.metadata_json,
+            ).select_from(id_list.join(agent_runs, agent_runs.c.id == id_list.c.value))
+        ).all()
+        for definition_id, run_type, status, pid, started_at, updated_at, metadata_json in rows:
+            if run_type != _WATCH_RUNTIME_RUN_TYPE:
+                continue
+            payload = _json_loads(metadata_json, {})
+            runtime = {
+                "pid": pid,
+                "started_at": started_at,
+                "updated_at": updated_at,
+                **(payload if isinstance(payload, dict) else {}),
+            }
+            # The heartbeat's metadata was written while the waiter was up and
+            # is never rewritten when it exits, so the row's own status — not
+            # the stored payload — is what says whether it is still alive.
+            runtime["running"] = normalize_run_status(status) == "running"
+            runtimes[definition_id] = runtime
         return runtimes
 
     @staticmethod
@@ -10982,7 +11225,8 @@ class SQLiteBackgroundTaskStore:
             from storage.message_deliveries import public_message_metadata
 
             for run in runs:
-                run["metadata"] = public_message_metadata(run.get("metadata") or {})
+                meta = run.get("metadata")
+                run["metadata"] = public_message_metadata(meta) if meta else {}
         return runs
 
     @staticmethod
@@ -11099,14 +11343,30 @@ class SQLiteBackgroundTaskStore:
     def _session_summaries(conn: Any, session_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
         """``_session_summary``'s id branch for many ids at once. Ids with no
         surviving session row are simply absent from the result."""
-        summaries: dict[str, dict[str, Any]] = {}
-        for batch in _id_batches(session_ids):
-            rows = conn.execute(
-                SQLiteBackgroundTaskStore._session_summary_query().where(agent_sessions.c.id.in_(batch))
-            ).mappings()
-            for row in rows:
-                summaries[row["id"]] = SQLiteBackgroundTaskStore._summary_from_session_row(row)
-        return summaries
+        ids = [value for value in dict.fromkeys(session_ids) if value]
+        if not ids:
+            return {}
+        id_list = func.json_each(_json_dumps(ids)).table_valued("value").alias("s_ids")
+        rows = conn.execute(
+            select(
+                agent_sessions.c.id,
+                agent_sessions.c.scope_id,
+                agent_sessions.c.title,
+                scopes.c.platform,
+                scopes.c.scope_type,
+                scopes.c.native_id,
+                scopes.c.display_name,
+                scopes.c.native_type,
+            ).select_from(
+                id_list.join(agent_sessions, agent_sessions.c.id == id_list.c.value).outerjoin(
+                    scopes, scopes.c.id == agent_sessions.c.scope_id
+                )
+            )
+        ).mappings()
+        return {
+            row["id"]: SQLiteBackgroundTaskStore._summary_from_session_row(row)
+            for row in rows
+        }
 
     @staticmethod
     def _summary_from_session_key(conn: Any, key: Optional[str]) -> Optional[dict[str, Any]]:
@@ -11200,21 +11460,22 @@ class SQLiteBackgroundTaskStore:
         ids = [value for value in dict.fromkeys(definition_ids) if value]
         if not ids:
             return {}
+        id_list = func.json_each(_json_dumps(ids)).table_valued("value").alias("d_ids")
         rows = conn.execute(
             select(
                 run_definitions.c.id,
                 run_definitions.c.name,
                 run_definitions.c.definition_type,
                 run_definitions.c.deleted_at,
-            ).where(run_definitions.c.id.in_(ids))
-        ).mappings()
+            ).select_from(id_list.join(run_definitions, run_definitions.c.id == id_list.c.value))
+        ).all()
         return {
-            row["id"]: {
-                "definition_name": row["name"],
-                "definition_kind": _DEFINITION_KINDS.get(row["definition_type"]),
-                "definition_deleted": row["deleted_at"] is not None,
+            definition_id: {
+                "definition_name": name,
+                "definition_kind": _DEFINITION_KINDS.get(definition_type),
+                "definition_deleted": deleted_at is not None,
             }
-            for row in rows
+            for definition_id, name, definition_type, deleted_at in rows
         }
 
     @staticmethod

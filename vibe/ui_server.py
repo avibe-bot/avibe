@@ -19560,13 +19560,78 @@ def inbox_list():
 # lands in a follow-up commit.
 
 
+_HARNESS_READ_READY_LOCK = threading.Lock()
+_HARNESS_READ_READY_INODES: set[tuple[str, int, int]] = set()
+
+
+def _harness_read_only_memo_allowed(resolved_db: Path) -> bool:
+    from core import device_channel_release
+
+    if not device_channel_release.SHIPS_V1:
+        return True
+    from storage.device_migration_target import device_boundary
+    from storage.migrations import _script_directory, alembic_config
+
+    return device_boundary(_script_directory(alembic_config(resolved_db))) is None
+
+
 @contextmanager
-def _harness_store():
+def _harness_store(*, read_only: bool = False):
     # Each request reads current rows; unlike the scheduler it doesn't keep a
     # mirror or need a dedicated data_version connection from the shared pool.
+    # For read-only GET handlers, once a DB inode has passed schema and index
+    # readiness once in this process (and remains admitted in
+    # ``storage.db._checked_sqlite_paths`` with no active device-cut boundary),
+    # open it with ``read_only=True`` so requests skip redundant preflight and
+    # index-inspection connections.
+    from storage import db as storage_db
     from storage.background import SQLiteBackgroundTaskStore
 
-    store = SQLiteBackgroundTaskStore(include_private_metadata=False, track_changes=False, present_harness_agents=True)
+    use_read_only = False
+    memo_allowed = False
+    resolved_db: Path | None = None
+    if read_only:
+        try:
+            resolved_db = storage_db.resolve_sqlite_path(paths.get_sqlite_state_path())
+            memo_allowed = _harness_read_only_memo_allowed(resolved_db)
+            if memo_allowed:
+                st = resolved_db.stat()
+                if st.st_size > 0:
+                    identity = (st.st_dev, st.st_ino)
+                    with storage_db._cached_engine_lock:
+                        admitted = storage_db._checked_sqlite_paths.get(resolved_db) == identity
+                    if admitted:
+                        with _HARNESS_READ_READY_LOCK:
+                            use_read_only = (
+                                str(resolved_db),
+                                st.st_dev,
+                                st.st_ino,
+                            ) in _HARNESS_READ_READY_INODES
+        except Exception:
+            use_read_only = False
+
+    store = SQLiteBackgroundTaskStore(
+        include_private_metadata=False,
+        read_only=use_read_only,
+        track_changes=False,
+        present_harness_agents=True,
+    )
+    if not use_read_only:
+        try:
+            target = resolved_db or storage_db.resolve_sqlite_path(store.db_path)
+            if memo_allowed if read_only else _harness_read_only_memo_allowed(target):
+                st = target.stat()
+                if st.st_size > 0:
+                    identity = (st.st_dev, st.st_ino)
+                    with storage_db._cached_engine_lock:
+                        admitted = storage_db._checked_sqlite_paths.get(target) == identity
+                    if admitted:
+                        with _HARNESS_READ_READY_LOCK:
+                            if len(_HARNESS_READ_READY_INODES) >= 64:
+                                _HARNESS_READ_READY_INODES.clear()
+                            _HARNESS_READ_READY_INODES.add((str(target), st.st_dev, st.st_ino))
+        except Exception:
+            pass
     try:
         yield store
     finally:
@@ -19646,7 +19711,7 @@ def _harness_page_payload_for_status(page_result, *, items_key: str, counts: dic
 
 @app.route("/api/harness/counts", methods=["GET"])
 def harness_counts():
-    with _harness_store() as store:
+    with _harness_store(read_only=True) as store:
         return jsonify(
             {
                 "tasks": store.count_scheduled_tasks(),
@@ -19659,9 +19724,11 @@ def harness_counts():
 @app.route("/api/harness/tasks", methods=["GET"])
 def harness_tasks_list():
     if not _harness_has_list_params():
-        with _harness_store() as store:
+        from storage.background import definition_counts_from_rows
+
+        with _harness_store(read_only=True) as store:
             tasks = store.list_scheduled_tasks()
-            counts = store.count_scheduled_tasks()
+        counts = definition_counts_from_rows(tasks)
         return jsonify(
             {
                 "tasks": tasks,
@@ -19679,7 +19746,7 @@ def harness_tasks_list():
         session_id = _harness_session_filter()
     except ValueError as exc:
         return jsonify({"ok": False, "code": "invalid_pagination", "message": str(exc)}), 400
-    with _harness_store() as store:
+    with _harness_store(read_only=True) as store:
         page_result = store.list_scheduled_tasks_page(
             status=status,
             query=query,
@@ -19730,9 +19797,11 @@ def harness_task_delete(task_id: str):
 @app.route("/api/harness/watches", methods=["GET"])
 def harness_watches_list():
     if not _harness_has_list_params():
-        with _harness_store() as store:
+        from storage.background import definition_counts_from_rows
+
+        with _harness_store(read_only=True) as store:
             watches = store.list_watches()
-            counts = store.count_watches()
+        counts = definition_counts_from_rows(watches)
         return jsonify(
             {
                 "watches": watches,
@@ -19750,7 +19819,7 @@ def harness_watches_list():
         session_id = _harness_session_filter()
     except ValueError as exc:
         return jsonify({"ok": False, "code": "invalid_pagination", "message": str(exc)}), 400
-    with _harness_store() as store:
+    with _harness_store(read_only=True) as store:
         page_result = store.list_watches_page(
             status=status,
             query=query,
@@ -19808,26 +19877,10 @@ def harness_runs_list():
     agent_name = request.args.get("agent_name") or None
     definition_id = request.args.get("definition_id") or None
     query = _harness_query_filter()
+    from storage.background import normalize_run_status
+    from storage.pagination import PageResult
 
-    with _harness_store() as store:
-        page_result = store.list_runs_page(
-            status=status,
-            run_type=run_type,
-            exclude_run_type=exclude_run_type,
-            agent_name=agent_name,
-            definition_id=definition_id,
-            query=query,
-            page_request=page_request,
-            newest_first=True,
-        )
-        total = store.count_runs(
-            status=status,
-            run_type=run_type,
-            exclude_run_type=exclude_run_type,
-            agent_name=agent_name,
-            definition_id=definition_id,
-            query=query,
-        )
+    with _harness_store(read_only=True) as store:
         counts = store.count_runs_by_status(
             run_type=run_type,
             exclude_run_type=exclude_run_type,
@@ -19835,6 +19888,37 @@ def harness_runs_list():
             definition_id=definition_id,
             query=query,
         )
+        if not status:
+            total = counts["all"]
+        elif normalize_run_status(status) == "all":
+            total = store.count_runs(
+                status=status,
+                run_type=run_type,
+                exclude_run_type=exclude_run_type,
+                agent_name=agent_name,
+                definition_id=definition_id,
+                query=query,
+            )
+        else:
+            total = int(counts.get(normalize_run_status(status), 0))
+        if total == 0 or page_request.offset >= total:
+            page_result = PageResult(
+                items=[],
+                page=page_request.page,
+                limit=page_request.limit,
+                has_more=False,
+            )
+        else:
+            page_result = store.list_runs_page(
+                status=status,
+                run_type=run_type,
+                exclude_run_type=exclude_run_type,
+                agent_name=agent_name,
+                definition_id=definition_id,
+                query=query,
+                page_request=page_request,
+                newest_first=True,
+            )
         # The types present in the ledger, so the selector can offer one the UI
         # has no built-in name for instead of stranding those rows under All.
         run_types = store.list_run_types()
