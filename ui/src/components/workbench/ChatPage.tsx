@@ -6760,7 +6760,7 @@ export const Transcript = memo(function Transcript({
       captureAnchor();
     }
     if (pinnedRef.current) {
-      if (bottomGap > (fromScroll ? 1 : 0.5)) {
+      if (bottomGap > 0.5) {
         if (bottomBounceRef.current && !isAtRest()) {
           // The rubber band at the bottom takes a write back (iOS 27): pin
           // the new bottom once it has come to rest.
@@ -7061,7 +7061,7 @@ export const Transcript = memo(function Transcript({
     // details), catch up to the new bottom instead of mistaking the gap for the
     // reader leaving.
     if ((ownWritePending || shrinkClamp) && pinnedRef.current) {
-      restoreScrollPosition({ fromScroll: true });
+      restoreScrollPosition();
       return;
     }
     // iOS finishing a scroll animation of its own can put back the position from
