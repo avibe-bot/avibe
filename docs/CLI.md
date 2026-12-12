@@ -835,8 +835,12 @@ where the model and effort come from (`session` when set on it, `agent` when
 inherited from its Agent), and `turn_running`. `models` lists what it can
 switch to: each model's `reasoning_efforts`, and `fast` (`offered`, or
 `unconfirmed` when the last fast response did not run at the fast tier) on a
-model with a fast tier. The menu is Model Hub's live answer; a Direct Claude
-Code or Codex Agent lists its bundled catalog and offers no fast mode.
+model with a fast tier. In Hub mode the menu is Model Hub's live answer.
+In Direct mode, Codex shows the last non-empty list the local CLI returned
+for the current configuration, including the effort levels each model offers.
+Avibe refreshes it in the background and uses the public catalog until the
+first successful refresh. A relay may not serve every model its CLI lists.
+Direct Claude Code and Codex offer no fast mode.
 `vibe agent models <agent>` lists the same menu for an Agent.
 `changeable: false` with a `reason` says the caller may not change it.
 

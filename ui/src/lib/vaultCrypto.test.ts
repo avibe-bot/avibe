@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Aes256Gcm, CipherSuite, HkdfSha256 } from '@hpke/core';
 import { DhkemX25519HkdfSha256 } from '@hpke/dhkem-x25519';
 
 import vectors from './__fixtures__/p2_core_crypto.json';
+import reboxVector from './__fixtures__/rebox_standard_reveal.json';
 import {
   BLIND_BOX_AAD_DOMAIN,
   BLIND_BOX_SCHEME,
@@ -13,12 +14,14 @@ import {
   blindBoxAgentDeliverOperationHash,
   blindBoxAgentSignOperationHash,
   blindBoxOperationHash,
+  blindBoxStandardRevealOperationHash,
   buildWrapMeta,
   bytesToBase64,
   bytesFromHex,
   bytesToHexString,
   derivePasskeyKek,
   generateSigningKey,
+  generateStandardRevealKeypair,
   importSigningKey,
   keypairImportBlindBoxContext,
   newVmk,
@@ -38,6 +41,7 @@ import {
   SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE,
   SIGN_SCHEME_SCHNORR_SECP256K1_BIP340,
   standardCreateBlindBoxContext,
+  standardRevealBlindBoxContext,
   unwrapProtectedDek,
   unwrapVmk,
   WRAP_META_VERSION,
@@ -627,5 +631,86 @@ describe('vaultCrypto signing key generation', () => {
   it('rejects an invalid private key', () => {
     expect(() => importSigningKey('00'.repeat(32))).toThrow(); // zero scalar
     expect(() => importSigningKey('zz')).toThrow(); // not hex / wrong length
+  });
+});
+
+describe('vaultCrypto Standard-tier reveal re-boxing', () => {
+  it('matches the cross-language avault rebox known-answer vector through the production viewer', async () => {
+    const recipientPub = base64ToBytes(reboxVector.recipient_public_key);
+    const opHash = await blindBoxStandardRevealOperationHash(
+      reboxVector.context.request_id,
+      reboxVector.context.name,
+      recipientPub,
+    );
+    expect(bytesToHexString(opHash)).toBe(reboxVector.operation_hash_hex);
+
+    const ctx = await standardRevealBlindBoxContext(
+      reboxVector.context.request_id,
+      reboxVector.context.name,
+      recipientPub,
+    );
+    expect(blindBoxAadHex(ctx)).toBe(reboxVector.aad_hex);
+
+    const kem = new DhkemX25519HkdfSha256();
+    const skBytes = bytesFromHex(reboxVector.recipient_private_key_hex);
+    const privateKey = await kem.deserializePrivateKey(
+      skBytes.buffer.slice(skBytes.byteOffset, skBytes.byteOffset + skBytes.byteLength) as ArrayBuffer,
+    );
+    const publicKey = await kem.deserializePublicKey(
+      recipientPub.buffer.slice(recipientPub.byteOffset, recipientPub.byteOffset + recipientPub.byteLength) as ArrayBuffer,
+    );
+    const spy = vi.spyOn(DhkemX25519HkdfSha256.prototype, 'generateKeyPair').mockResolvedValueOnce({
+      privateKey,
+      publicKey,
+    });
+    const viewer = await generateStandardRevealKeypair();
+    spy.mockRestore();
+
+    try {
+      expect(viewer.publicKeyB64).toBe(reboxVector.recipient_public_key);
+      const expectedSha = bytesToHexString(
+        new Uint8Array(
+          await globalThis.crypto.subtle.digest(
+            'SHA-256',
+            recipientPub.buffer.slice(recipientPub.byteOffset, recipientPub.byteOffset + recipientPub.byteLength) as ArrayBuffer,
+          ),
+        ),
+      );
+      expect(viewer.publicKeySha256).toBe(expectedSha);
+
+      const expectedPlaintext = new TextDecoder().decode(bytesFromHex(reboxVector.plaintext_hex));
+      const box = reboxVector.box as { scheme: typeof BLIND_BOX_SCHEME; enc: string; ct: string };
+      await expect(
+        viewer.open(box, reboxVector.context.request_id, reboxVector.context.name),
+      ).resolves.toBe(expectedPlaintext);
+
+      await expect(
+        viewer.open(box, 'wrong-request-id', reboxVector.context.name),
+      ).rejects.toThrow();
+    } finally {
+      viewer.destroy();
+    }
+    const rawPrivate = (privateKey as unknown as { key?: Uint8Array }).key;
+    if (rawPrivate instanceof Uint8Array) {
+      expect(rawPrivate.every((b) => b === 0)).toBe(true);
+    }
+  });
+
+  it('preserves a leading U+FEFF character and wipes key material on destroy', async () => {
+    const viewer = await generateStandardRevealKeypair();
+    const requestId = 'stdrev_ephemeral_test';
+    const name = 'PHONE_PROXY_PASSWORD';
+    const recipientPub = base64ToBytes(viewer.publicKeyB64);
+    expect(recipientPub).toHaveLength(32);
+
+    const bomSecret = '\ufeffdemo-bom-pass';
+    const ctx = await standardRevealBlindBoxContext(requestId, name, recipientPub);
+    const box = await sealBlindBox(bomSecret, viewer.publicKeyB64, ctx);
+    const decoded = await viewer.open(box, requestId, name);
+    expect(decoded).toBe(bomSecret);
+    expect(decoded.length).toBe(bomSecret.length);
+
+    viewer.destroy();
+    await expect(viewer.open(box, requestId, name)).rejects.toThrow('destroyed');
   });
 });

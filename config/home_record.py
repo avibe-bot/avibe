@@ -21,17 +21,21 @@ class HomeMove:
     present: str
 
 
-def _home(home: Path | None) -> Path:
+def _home(home: Path | None, *, physical: bool = False, resolved: Path | None = None) -> Path:
+    # Check the original spelling before Path drops '.' components. Never use
+    # normpath's result as a root: link/../home can name a different directory.
     if home is None:
-        # get_vibe_remote_dir resolves explicit selections; keep the spelling
-        # that the service was given as well as its physical root.
-        custom = os.environ.get(paths.AVIBE_HOME_ENV)
-        home = Path(custom) if custom else paths.get_vibe_remote_dir()
-    return home.expanduser().absolute()
+        home = os.environ.get(paths.AVIBE_HOME_ENV) or paths.get_vibe_remote_dir()
+    spelling = os.path.expanduser(os.fspath(home))
+    if not os.path.isabs(spelling):
+        spelling = os.path.join(os.getcwd(), spelling)
+    if physical or os.path.normpath(spelling) != spelling:
+        return resolved if resolved is not None else Path(spelling).resolve(strict=True)
+    return Path(spelling)
 
 
 def _root(value: str) -> bool:
-    return isinstance(value, str) and '\0' not in value and Path(value).is_absolute() and str(Path(value)) == value
+    return isinstance(value, str) and '\0' not in value and Path(value).is_absolute()
 
 
 def _load(path: Path) -> dict:
@@ -45,67 +49,97 @@ def _load(path: Path) -> dict:
     record = json.loads(data)
     if (type(record['version']) is not int or record['version'] != 1
             or not all(_root(record['current'][k]) for k in ('selected', 'physical'))
+            or os.path.normpath(record['current']['physical']) != record['current']['physical']
             or not isinstance(record['content_checked'], bool) or not isinstance(record['former'], list)
             or not all(_root(entry['path']) and entry['spelling'] in ('both', 'selected', 'physical')
                        and isinstance(entry['stores_done'], bool) for entry in record['former'])):
         raise ValueError('invalid home record')
+    # Use only identity evidence from the record itself, never a guessed
+    # spelling or the current contents of an old filesystem location.
+    current = record['current']
+    if os.path.normpath(current['selected']) != current['selected']:
+        current['selected'] = current['physical']
+    record['former'] = [e for e in record['former'] if os.path.normpath(e['path']) == e['path']]
     return record
 
 
-def _different(path: str, present: os.stat_result) -> bool:
-    # ENOENT/ENOTDIR positively identifies a missing former directory. Other
-    # errors (including an unavailable file ID) leave the whole record alone.
+def different_home(path: str, present: os.stat_result) -> bool:
+    # An inaccessible former account cannot be the accessible home we are serving.
+    # Other OS errors (including an unavailable file ID) are not evidence.
     try:
         prior = os.stat(path)
-    except (FileNotFoundError, NotADirectoryError):
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
         return True
     if not prior.st_ino or not present.st_ino:
         raise ValueError('directory identity unavailable')
     return not os.path.samestat(prior, present)
 
 
+def service_home_snapshot() -> tuple[dict, bool]:
+    """Compute the next service record without publishing it or creating directories."""
+    physical = _home(None, physical=True)
+    home = _home(None, resolved=physical)
+    path = physical / _RECORD
+    if not path.parent.resolve().is_relative_to(physical):
+        raise ValueError('state directory outside home')
+    current = {'selected': str(home), 'physical': str(physical)}
+    try:
+        record = _load(path)
+    except FileNotFoundError:
+        record = {'version': 1, 'former': [], 'content_checked': False}
+    else:
+        previous = record['current']
+        if current == previous:
+            return record, False
+        identity = physical.stat()
+        spellings = [(previous['selected'], 'selected'), (previous['physical'], 'physical')]
+        if previous['selected'] == previous['physical']:
+            spellings = [(previous['physical'], 'both')]
+        for prior, spelling in spellings:
+            if different_home(prior, identity):
+                record['former'].append({'path': prior, 'spelling': spelling, 'stores_done': False})
+    record['current'] = current
+    return record, True
+
+
 def note_service_home() -> None:
     """Called only by the service-lock holder, before starting its controller."""
     try:
-        home = _home(None)
-        physical = home.resolve(strict=True)
-        path = physical / _RECORD
-        if not path.parent.resolve().is_relative_to(physical):
-            raise ValueError('state directory outside home')
-        current = {'selected': str(home), 'physical': str(physical)}
-        try:
-            record = _load(path)
-        except FileNotFoundError:
-            record = {'version': 1, 'former': [], 'content_checked': False}
-        else:
-            previous = record['current']
-            if current == previous:
-                return
-            identity = physical.stat()
-            spellings = [(previous['selected'], 'selected'), (previous['physical'], 'physical')]
-            if previous['selected'] == previous['physical']:
-                spellings = [(previous['physical'], 'both')]
-            for prior, spelling in spellings:
-                if _different(prior, identity):
-                    record['former'].append({'path': prior, 'spelling': spelling, 'stores_done': False})
-        record['current'] = current
-        payload = json.dumps(record, separators=(',', ':')).encode('ascii')
-        if len(payload) > _MAX_BYTES:
-            raise ValueError('record too large')
-        write_atomic(path, payload)
+        record, changed = service_home_snapshot()
+        if changed:
+            _publish(Path(record['current']['physical']) / _RECORD, record)
     except Exception as exc:
         logging.getLogger(__name__).warning('Could not note home location (%s)', type(exc).__name__)
 
 
-def _read_here(home: Path | None) -> tuple[dict, tuple[HomeMove, ...]]:
-    selected = _home(home)
-    physical = selected.resolve(strict=True)
-    record = _load(physical / _RECORD)
+def _publish(path: Path, record: dict) -> None:
+    payload = json.dumps(record, separators=(',', ':')).encode('ascii')
+    if len(payload) > _MAX_BYTES:
+        raise ValueError('record too large')
+    write_atomic(path, payload)
+
+
+def current_home_record(home: Path | None = None) -> dict | None:
+    """A validated snapshot belonging to this physical home, not its source copy."""
+    physical = _home(home, physical=True)
+    try:
+        record = _load(physical / _RECORD)
+    except FileNotFoundError:
+        return None
+    return record if Path(record['current']['physical']) == physical else None
+
+
+def publish_service_record(record: dict) -> None:
+    """Only the lock-held start updates the content check and store completion."""
+    home = _home(None, physical=True)
+    path = home / _RECORD
+    if Path(record['current']['physical']) != home or not path.parent.resolve(strict=True).is_relative_to(home):
+        raise ValueError('record belongs to another home')
+    _publish(path, record)
+
+
+def _moves(record: dict) -> tuple[HomeMove, ...]:
     current = record['current']
-    # Without a successful note a copied file still describes its original.
-    # Never use a historical move to direct a reader back into that original.
-    if Path(current['physical']) != physical:
-        return current, ()
     moves = []
     for entry in record['former']:
         kind = entry['spelling']
@@ -114,7 +148,35 @@ def _read_here(home: Path | None) -> tuple[dict, tuple[HomeMove, ...]]:
                 moves.append(HomeMove(entry['path'], current['selected']))
             kind = 'physical'
         moves.append(HomeMove(entry['path'], current[kind]))
-    return current, tuple(moves)
+    return tuple(moves)
+
+
+class HomePathMapper:
+    """One record snapshot, shared by individual readers and bulk updates."""
+
+    def __init__(self, record: dict, selected: Path):
+        self.present = tuple(map(str, (selected, record['current']['selected'], record['current']['physical'])))
+        self.moves = sorted(reversed(_moves(record)), key=lambda m: len(Path(m.former).parts), reverse=True)
+
+    def translate(self, value: str) -> str | None:
+        value = os.path.normpath(value)
+        if os.name == 'posix' and value.startswith('/') and not value.startswith('//'):
+            # Fast path for canonical media paths. Require a full component, even at '/'.
+            if any(value == p or value.startswith(p.rstrip('/') + '/') for p in self.present):
+                return None
+            for m in self.moves:
+                if value == m.former:
+                    return m.present
+                prefix = m.former.rstrip('/') + '/'
+                if value.startswith(prefix):
+                    return os.path.join(m.present, value[len(prefix):])
+            return None
+        path = Path(value)
+        if path.is_absolute() and not any(path.is_relative_to(p) for p in self.present):
+            for m in self.moves:
+                if path.is_relative_to(m.former):
+                    return str(Path(m.present) / path.relative_to(m.former))
+        return None
 
 
 def recorded_home_moves(home: Path | None = None) -> tuple[HomeMove, ...]:
@@ -122,7 +184,8 @@ def recorded_home_moves(home: Path | None = None) -> tuple[HomeMove, ...]:
     both distinct pairs are returned, selected then physical; rebase uses physical.
     """
     try:
-        return _read_here(home)[1]
+        record = current_home_record(home)
+        return _moves(record) if record is not None else ()
     except Exception:
         return ()
 
@@ -130,17 +193,11 @@ def recorded_home_moves(home: Path | None = None) -> tuple[HomeMove, ...]:
 def rebase_into_home(path: str | os.PathLike[str], home: Path | None = None) -> Path | None:
     """Translate a stored absolute path lexically; never inspect its target."""
     try:
-        value = Path(os.path.normpath(path))
-        if not value.is_absolute():
+        record = current_home_record(home)
+        if not record or not record['former']:
             return None
-        selected = _home(home)
-        current, moves = _read_here(selected)
-        if any(value.is_relative_to(root) for root in (selected, current['selected'], current['physical'])):
-            return None
-        # Longest matching root wins; reverse order breaks a tie in favor of
-        # the physical pair when both spellings used to be identical.
-        move = max((m for m in reversed(moves) if value.is_relative_to(m.former)),
-                   key=lambda m: len(Path(m.former).parts), default=None)
-        return None if move is None else Path(move.present) / value.relative_to(move.former)
+        selected = _home(home, resolved=Path(record['current']['physical']))
+        result = HomePathMapper(record, selected).translate(os.fspath(path))
+        return Path(result) if result is not None else None
     except Exception:
         return None

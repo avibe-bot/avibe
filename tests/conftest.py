@@ -902,6 +902,30 @@ def _no_login_shell_lookup(monkeypatch):
         login_path._runtime_path.cache_clear()  # noqa: SLF001
 
 
+@pytest.fixture(autouse=True)
+def _isolate_avault_staging_fallback(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch):
+    """Redirect avault fallback staging roots into per-test tmp_path and clear status cache."""
+    if request.node.get_closest_marker("uses_real_paths"):
+        yield
+        return
+
+    staging_root = tmp_path / "avault-verified-fallback"
+
+    def stub(avault_verification) -> None:
+        avault_verification.clear_avault_verification_cache()
+        monkeypatch.setattr(
+            avault_verification,
+            "_os_staging_fallback_candidates",
+            lambda: [(staging_root, tmp_path)],
+        )
+
+    with _stubbed_for_this_test("core.avault_verification", stub):
+        yield
+    avault_verification = sys.modules.get("core.avault_verification")
+    if avault_verification is not None:
+        avault_verification.clear_avault_verification_cache()
+
+
 def _models_dev_unreachable(_previous: dict) -> dict:
     raise OSError("tests do not fetch models.dev")
 

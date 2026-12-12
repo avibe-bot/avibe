@@ -15,7 +15,7 @@ _REASONING_FALLBACK_OPTIONS = [
     {"value": "high", "label": "High"},
 ]
 
-_REASONING_VARIANT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+_REASONING_VARIANT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
 
 # Explicit Off is a model-declared option, distinct from an unset effort.
 # It remains truthy through the existing routing/default inheritance chain.
@@ -30,6 +30,7 @@ _REASONING_VARIANT_LABELS = {
     "xhigh": "Extra High",
     "max": "Max",
     "ultra": "Ultra",
+    "persistent": "Persistent",
 }
 
 _UTILITY_MODEL_KEYWORDS = ["embedding", "tts", "whisper", "ada", "davinci", "turbo-instruct"]

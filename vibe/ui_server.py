@@ -7200,7 +7200,7 @@ async def vault_desktop_passkey_handoff(starlette_request: FastAPIRequest):
             "authorization_cancelled", "authorization_popup_blocked", "authorization_window_closed",
             "authorization_window_timeout", "passkey_cancelled", "passkey_prf_unavailable",
             "sandbox_ready_timeout", "sandbox_request_timeout", "sandbox_unavailable",
-            "seal_failed", "setup_failed", "setup_popup_blocked", "setup_window_timeout", "unlock_failed",
+            "seal_failed", "setup_failed", "setup_popup_blocked", "setup_window_closed", "setup_window_timeout", "unlock_failed",
         }:
             code = "other"
         logger.info("vault_desktop_passkey_handoff operation=%s stage=%s code=%s", operation, stage, code)
@@ -7324,6 +7324,52 @@ async def vault_signing_policy_post(name: str, starlette_request: FastAPIRequest
                 api.complete_vault_signing_policy_downgrade, name, request.json,
                 origin=_vault_sandbox_webauthn_origin(), user_context=getattr(g, "authorization_context", None),
             ))
+        except ValueError as exc:
+            return _vault_error_response(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/standard-reveal/challenge", include_in_schema=False)
+async def vault_standard_reveal_challenge_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.create_vault_standard_reveal_challenge,
+                    name,
+                    request.json,
+                    origin=_vault_sandbox_webauthn_origin(),
+                    user_context=getattr(g, "authorization_context", None),
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_error_response(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/standard-reveal", include_in_schema=False)
+async def vault_standard_reveal_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.complete_vault_standard_reveal,
+                    name,
+                    request.json,
+                    origin=_vault_sandbox_webauthn_origin(),
+                    user_context=getattr(g, "authorization_context", None),
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
         except ValueError as exc:
             return _vault_error_response(exc)
 

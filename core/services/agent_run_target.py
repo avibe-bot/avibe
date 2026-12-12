@@ -25,6 +25,7 @@ from core.message_context import (
     resolve_context_thread_id,
 )
 from core.services.session_show_workdir import relocated_show_workdir
+from config.workdirs import ensure_workdir
 from config.v2_settings import make_thread_native_id
 from modules.im import MessageContext
 from modules.agents.catalog import AGENT_BACKENDS
@@ -890,13 +891,8 @@ def resolve_default_agent_workdir(
         session_key,
         source,
     )
-    return _ensure_workdir(
-        fallback,
-        platform=platform,
-        settings_key=settings_key,
-        session_key=session_key,
-        source=source,
-    )
+    # This directory is already the process cwd, not a stored placement.
+    return fallback
 
 
 def _ensure_workdir(
@@ -908,7 +904,7 @@ def _ensure_workdir(
     source: str,
 ) -> Optional[str]:
     try:
-        os.makedirs(path, exist_ok=True)
+        ensure_workdir(path, refuse_former=True)
     except OSError as exc:
         logger.warning(
             "Failed to create agent run target workdir=%s platform=%s settings_key=%s session_key=%s source=%s error=%s",

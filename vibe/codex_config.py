@@ -619,7 +619,7 @@ def _extract_chatgpt_account(auth_data: dict) -> Optional[Dict[str, Any]]:
     }
 
 
-def codex_credential_identity(codex_home: Path) -> str:
+def codex_credential_identity(codex_home: Path, *, auth: dict | None = None, config: dict | None = None) -> str:
     """Digest of the credentials a starting app-server adopts from ``codex_home``.
 
     A running app-server keeps its loaded credentials. On a 401 it rereads
@@ -637,8 +637,12 @@ def codex_credential_identity(codex_home: Path) -> str:
     adopted at the next renewal. Avibe's own sign-in renews, and an API key
     Avibe writes pins the file store.
     """
-    auth = _load_auth(codex_home / "auth.json")
-    store = _load_toml(codex_home / "config.toml").get(CREDENTIALS_STORE_KEY)
+    # Picker reads supply the same bounded snapshots they used to identify the provider.
+    if auth is None:
+        auth = _load_auth(codex_home / "auth.json")
+    if config is None:
+        config = _load_toml(codex_home / "config.toml")
+    store = config.get(CREDENTIALS_STORE_KEY)
     api_key = auth.get("OPENAI_API_KEY")
     tokens = auth.get("tokens")
     account_id = None

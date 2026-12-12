@@ -76,24 +76,77 @@ async def test_codex_upgrade_failure_and_account_cutover(tmp_path, monkeypatch):
     await worker._refresh(config, "codex", None)
     before = read_inventory("codex", identity)
     assert [r.id for r in read_menu("codex", identity).models] == ["gpt-6.2-sol", "gpt-6.2-astra"]
-    release([{"slug": "silent-fallback", "visibility": "list"}])
+    # Upgrading can withdraw old models and add new ones in the same reply.
+    replacement = {"slug": "gpt-6.3-astra", "visibility": "list", "supported_reasoning_levels": [{"effort": "persistent"}]}
+    release([replacement])
     await worker._refresh(config, "codex", None)
-    assert read_inventory("codex", identity) == before
+    current = read_inventory("codex", identity)
+    assert [(row.id, row.reasoning_efforts) for row in current.models] == [("gpt-6.3-astra", ("persistent",))]
+    # An API-key list with no eligible rows is a failed read, not a withdrawal.
+    release([{**replacement, "supported_in_api": False}])
+    await worker._refresh(config, "codex", None)
+    assert read_inventory("codex", identity) == current
+    assert worker.attempts["codex", None].failures == 1
     release([], broken=True)
     await worker._refresh(config, "codex", None)
     await worker._refresh(config, "codex", None)
-    assert calls.read_text() == "1111"  # backoff; a reader did not spawn anything
-    assert read_inventory("codex", identity) == before
+    assert calls.read_text() == "11111"  # backoff; a reader did not spawn anything
+    assert read_inventory("codex", identity) == current
     auth.write_text(json.dumps({"OPENAI_API_KEY": "test-account-B"}))
     other = inventory_identity("codex", config)
     assert other and other != identity and read_inventory("codex", other).observed_at is None
     monkeypatch.setenv("CODEX_API_KEY", "test-override-C")
-    assert inventory_identity("codex", config) is None  # competing file and environment credentials
+    assert inventory_identity("codex", config) not in (None, identity, other)
     auth.unlink()
     third = inventory_identity("codex", config)
     assert third and third not in (identity, other)
-    (home / "config.toml").write_text('profile="private"\n[profiles.private]\nmodel_catalog_json="projected.json"')
-    assert inventory_identity("codex", config) is None
+
+
+@pytest.mark.asyncio
+async def test_codex_custom_provider_follows_local_cli_without_login(tmp_path, monkeypatch):
+    from vibe import api
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "1")
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    (tmp_path / "config.toml").write_text(
+        'model_provider="custom"\n[model_providers.custom]\nwire_api="responses"\n'
+        'base_url="https://example.invalid"\nhttp_headers={Tenant="relay"}\n'
+    )
+    calls = tmp_path / "calls"
+    binary = tmp_path / "codex-cli"
+    rows = [
+        {
+            "slug": "gpt-6.3-astra", "visibility": "list", "priority": 1, "supported_in_api": True,
+            "supported_reasoning_levels": [{"effort": "high"}, {"effort": "persistent"}],
+        },
+        {"slug": "relay-only", "visibility": "list", "priority": 2, "supported_in_api": False},
+    ]
+    binary.write_text(
+        f'#!{sys.executable}\nimport sys\nassert sys.argv[1:] == ["debug", "models"]\n'
+        f'with open({str(calls)!r}, "a") as f: f.write("1")\n'
+        f'print({json.dumps({"models": rows})!r})\n'
+    )
+    binary.chmod(0o700)
+    config = V2Config.default()
+    config.agents.codex.enabled = True
+    config.agents.codex.cli_path = str(binary)
+    config.model_hub.agents["codex"].mode = "direct"
+    config.save()
+    worker = NativeInventoryRefresh(SimpleNamespace(agent_service=SimpleNamespace(is_backend_ready=lambda _: True)))
+    assert "relay-only" not in api.codex_models(schedule_refresh=False)["models"]
+    assert not calls.exists()
+    await worker._refresh(config, "codex", None)
+    menu = api.codex_models(schedule_refresh=False)
+    assert menu["models"] == ["gpt-6.3-astra", "relay-only"]
+    assert [e["value"] for e in menu["reasoning_options"]["gpt-6.3-astra"]] == ["__default__", "high", "persistent"]
+    monkeypatch.setenv("CODEX_PROFILE", "other")
+    assert "relay-only" not in api.codex_models(schedule_refresh=False)["models"]
+    config.model_hub.agents["codex"].mode = "hub"
+    await worker._refresh(config, "codex", None)
+    assert calls.read_text() == "1"
 
 
 @pytest.mark.asyncio

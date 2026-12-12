@@ -45,7 +45,7 @@ describe('unified reasoning-effort vocabulary', () => {
     // backend export when that name exists on the branch, and to this same
     // frozen vocabulary while it does not.
     expect([...REASONING_EFFORTS]).toEqual([
-      'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra',
+      'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent',
     ]);
   });
 
@@ -61,6 +61,7 @@ describe('unified reasoning-effort vocabulary', () => {
       // Family defaults are rung-1 over-claim protection, not the catalog
       // superset: an unknown relay must not be handed `ultra`.
       expect(tiers, protocol).not.toContain('ultra');
+      expect(tiers, protocol).not.toContain('persistent');
       expect(tiers, protocol).not.toContain('none');
     }
   });

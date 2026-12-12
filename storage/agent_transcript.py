@@ -1082,6 +1082,7 @@ def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, afte
         snapshot = delivery_store.message_snapshot(
             scope_id=row["scope_id"], session_id=session_id, platform=row["platform"],
             author="user", source="user", message_type="agent_initiated", text=row["content_text"],
+            message_kind=delivery_store.message_kind_from_metadata(metadata),
             content=content, metadata=metadata, author_id=row["author_id"], author_name=row["author_name"],
         )
         delivery_store.insert_delivery(

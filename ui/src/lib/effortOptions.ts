@@ -21,13 +21,12 @@
  * ever named; those render and route unchanged. What this list bounds is
  * ordering, display, and what THIS UI proposes on its own initiative.
  *
- * `ultra` is in the ordered superset because catalog rows for gpt-5.6-sol/terra
- * declare it. Protocol-family defaults and backend fallbacks still omit it: an
- * unknown relay model must not be over-claimed.
+ * Codex models can declare `ultra` and `persistent`. Neither is a protocol
+ * default: an unknown relay model must not be offered an undeclared preset.
  */
 // `none` is a known explicit Off value, not a backend/family default. Only a
 // model that declares it may offer it; recognizing it does not add capability.
-export const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+export const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 

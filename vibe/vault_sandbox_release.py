@@ -57,6 +57,11 @@ CAPABILITIES_BY_PIN_ID = MappingProxyType({
         "hd_input_types": _TYPES,
         "ecdsa_return_types": _TYPES,
     }),
+    "e7308ec7f5805c2128c92994407b8171dd43bd5e952aba908e92103f4c0ca2e0": MappingProxyType({
+        "ordinary_input_types": _TYPES,
+        "hd_input_types": _TYPES,
+        "ecdsa_return_types": _TYPES,
+    }),
 })
 
 # Source-owned registry of reviewed complete pins whose sandbox build supports

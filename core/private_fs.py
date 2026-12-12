@@ -102,6 +102,22 @@ class WindowsSecurity:
     _ACCESS_DENIED_ACE_TYPE = 1
     _OBJECT_INHERIT_ACE = 0x01
     _CONTAINER_INHERIT_ACE = 0x02
+    _INHERIT_ONLY_ACE = 0x08
+    _TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    _FILE_ADD_SUBDIRECTORY = 0x0004
+    _UNTRUSTED_ANCESTOR_WRITE_MASK = (
+        0x0002  # FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0004  # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0010  # FILE_WRITE_EA
+        | 0x0040  # FILE_DELETE_CHILD
+        | 0x0100  # FILE_WRITE_ATTRIBUTES
+        | 0x00010000  # DELETE
+        | 0x00040000  # WRITE_DAC
+        | 0x00080000  # WRITE_OWNER
+        | 0x02000000  # MAXIMUM_ALLOWED
+        | 0x10000000  # GENERIC_ALL
+        | 0x40000000  # GENERIC_WRITE
+    )
 
     def __init__(self) -> None:
         import ctypes
@@ -555,6 +571,61 @@ class WindowsSecurity:
                         return False
         return True
 
+    def path_is_trusted_ancestor(self, path: Path, *, allow_drive_root_subdir_create: bool = False) -> bool:
+        """Whether ``path`` is owned by this user or the OS and denies untrusted modification/replacement.
+
+        Used to validate every directory along a Windows executable staging chain so a
+        shared parent cannot let another account rename or replace an ancestor directory.
+        """
+        with self._named_path_security(path) as (owner, dacl, _descriptor):
+            if not dacl:
+                return False
+            with contextlib.ExitStack() as stack:
+                owner_sids = list(
+                    dict.fromkeys(
+                        (
+                            self.current_user_sid,
+                            self.current_owner_sid,
+                            "SY",
+                            "BA",
+                            self._TRUSTED_INSTALLER_SID,
+                        )
+                    )
+                )
+                trusted_owners = [
+                    self._descriptor_owner(stack.enter_context(self._descriptor_from_sddl(f"O:{sid}")))
+                    for sid in owner_sids
+                ]
+                if not any(self.advapi32.EqualSid(owner, candidate) for candidate in trusted_owners):
+                    return False
+                trusted_ace_sids = [
+                    *trusted_owners,
+                    self._descriptor_owner(stack.enter_context(self._descriptor_from_sddl("O:S-1-3-4"))),
+                ]
+                for ace, size in self._ace_entries(dacl):
+                    header = self.ctypes.string_at(ace, 4)
+                    ace_type, flags = header[0], header[1]
+                    if flags & self._INHERIT_ONLY_ACE:
+                        continue
+                    if ace_type == self._ACCESS_DENIED_ACE_TYPE:
+                        continue
+                    if ace_type != self._ACCESS_ALLOWED_ACE_TYPE or size < 16:
+                        return False
+                    mask = int.from_bytes(self.ctypes.string_at(ace, 8)[4:8], "little")
+                    sid = ace.value + 8
+                    sid_is_trusted = any(
+                        self.advapi32.EqualSid(sid, candidate) for candidate in trusted_ace_sids
+                    )
+                    if _windows_ace_grants_untrusted_mutation(
+                        ace_type,
+                        flags,
+                        mask,
+                        sid_is_trusted=sid_is_trusted,
+                        allow_drive_root_subdir_create=allow_drive_root_subdir_create,
+                    ):
+                        return False
+        return True
+
     def _path_matches(self, path: Path, sddl: str) -> bool:
         try:
             self.validate_path(path, sddl=sddl)
@@ -737,6 +808,40 @@ class WindowsSecurity:
 
 
 _WINDOWS_SECURITY: Optional[WindowsSecurity] = None
+
+
+def _windows_ace_grants_untrusted_mutation(
+    ace_type: int,
+    flags: int,
+    mask: int,
+    *,
+    sid_is_trusted: bool,
+    allow_drive_root_subdir_create: bool = False,
+) -> bool:
+    """Return True if a Windows ACE grants an untrusted principal modification/replacement rights."""
+    if flags & WindowsSecurity._INHERIT_ONLY_ACE:
+        return False
+    if ace_type == WindowsSecurity._ACCESS_DENIED_ACE_TYPE:
+        return False
+    if ace_type != WindowsSecurity._ACCESS_ALLOWED_ACE_TYPE:
+        return True
+    if sid_is_trusted:
+        return False
+    disallowed = WindowsSecurity._UNTRUSTED_ANCESTOR_WRITE_MASK
+    if allow_drive_root_subdir_create:
+        disallowed &= ~WindowsSecurity._FILE_ADD_SUBDIRECTORY
+    return bool(mask & disallowed)
+
+
+def is_trusted_windows_directory_ancestor(path: Path, *, is_drive_root: bool = False) -> bool:
+    """Return True if Windows directory ``path`` cannot be replaced or altered by untrusted accounts."""
+    try:
+        return windows_security().path_is_trusted_ancestor(
+            path,
+            allow_drive_root_subdir_create=is_drive_root,
+        )
+    except (PrivatePathError, OSError, RuntimeError):
+        return False
 
 
 def windows_security() -> WindowsSecurity:

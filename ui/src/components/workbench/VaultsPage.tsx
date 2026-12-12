@@ -46,7 +46,13 @@ import { VaultEnvImportDialog } from '../ui/vault-env-import-dialog';
 import { VaultSecretDialog } from '../ui/vault-secret-dialog';
 import { VaultSettingsDialog } from '../ui/vault-settings-dialog';
 import { VaultTotpRevealDialog } from '../ui/vault-totp-reveal-dialog';
+import { VaultStandardRevealDialog, VaultStandardRevealSetupDialog } from '../ui/vault-standard-reveal-dialog';
 import { useProtectedVault, useVaultSandboxWarm } from '../../lib/useProtectedVault';
+import {
+  revealStandardSecret,
+  type RevealedStandardField,
+  type StandardRevealFailure,
+} from '../../lib/vaultStandardReveal';
 import {
   openVaultsInBrowser,
   readDesktopVaultHandoff,
@@ -60,7 +66,7 @@ import { isTemporaryVaultSecret } from '../../lib/vaultTemporary';
 import { usePreparedRequest } from '../../lib/usePreparedRequest';
 import { vaultEntryIssue } from '../../lib/vaultEntry';
 import { VaultEntryNotice } from '../ui/vault-entry-notice';
-import { openVaultAuthorizationWindow, type VaultAuthorizationWindow } from '../../lib/vaultSandboxClient';
+import { getVaultSandboxClient, openVaultAuthorizationWindow, type VaultAuthorizationWindow } from '../../lib/vaultSandboxClient';
 import { useVaultRequestRefresh } from '../../lib/useVaultRequestRefresh';
 import {
   useInstanceAuthorization,
@@ -122,6 +128,8 @@ const SecretRow: React.FC<{
   onDelete: (secret: VaultSecret) => void;
   /** Opens the secure window showing every field of a protected static secret. */
   onReveal: (secret: VaultSecret) => void;
+  /** Opens the Standard-tier owner view & copy flow (Passkey assertion -> in-memory sheet). */
+  onRevealStandard: (secret: VaultSecret) => void;
   /** Opens the Standard-tier live 2FA code viewer for a TOTP field. */
   onViewTotp: (secret: VaultSecret, field: string) => void;
   totpStandardSupported: boolean;
@@ -136,7 +144,7 @@ const SecretRow: React.FC<{
   revealPreparing: boolean;
   /** Bumps when an in-app passkey step falls back to the browser hand-off so entryIssue recomputes. */
   passkeyHandoff: unknown;
-}> = memo(function SecretRow({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onViewTotp, totpStandardSupported, totpProtectedSupported, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange, revealPreparing, passkeyHandoff: _passkeyHandoff }) {
+}> = memo(function SecretRow({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onRevealStandard, onViewTotp, totpStandardSupported, totpProtectedSupported, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange, revealPreparing, passkeyHandoff: _passkeyHandoff }) {
   const { t } = useTranslation();
   const setMenuOpen = useCallback((open: boolean) => onMenuOpenChange(s.name, open), [onMenuOpenChange, s.name]);
   const isKeypair = s.kind === 'keypair';
@@ -156,13 +164,15 @@ const SecretRow: React.FC<{
   const defaultField = vaultDefaultField(s);
   const hosts = proxyHosts(s);
   const totpFields = isKeypair || isTemporary ? [] : vaultTotpFields(s);
+  const nonTotpFields = isKeypair || isTemporary ? [] : fields.filter((field) => !isVaultTotpField(s, field));
+  const canRevealStandard = canManage && !isProtected && !isKeypair && !isTemporary && nonTotpFields.length > 0;
   const totpSupported = isProtected ? totpProtectedSupported : totpStandardSupported;
   const canViewStandardTotp = canUse && !isProtected && totpStandardSupported && totpFields.length > 0;
   // The sandbox reveal needs its authorization window; a desktop app that cannot host it sends it to the browser.
-  const entryIssue = canReveal ? vaultEntryIssue() : null;
+  const entryIssue = (canReveal || canRevealStandard) ? vaultEntryIssue() : null;
   const revealInBrowser = entryIssue === 'desktop';
   const revealBlocked = !!entryIssue && !revealInBrowser;
-  const hasMenu = canManage || canReveal || canViewStandardTotp;
+  const hasMenu = canManage || canReveal || canRevealStandard || canViewStandardTotp;
   return (
     <li className="flex flex-wrap items-center gap-x-3.5 gap-y-2 rounded-xl border border-edge bg-surface px-4 py-3 md:flex-nowrap shadow-elevation-0">
       <div
@@ -321,6 +331,20 @@ const SecretRow: React.FC<{
                 {revealPreparing ? <Loader2 className="size-4 animate-spin text-muted" /> : <Eye className="size-4 text-muted" />}
                 {t('vaults.reveal.view')}
               </button>
+            ) : canRevealStandard ? (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={revealPreparing || revealBlocked}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onRevealStandard(s);
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+              >
+                {revealPreparing ? <Loader2 className="size-4 animate-spin text-muted" /> : <Eye className="size-4 text-muted" />}
+                {t('vaults.standardReveal.menuAction')}
+              </button>
             ) : null}
             {canViewStandardTotp ? (
               <button
@@ -336,9 +360,8 @@ const SecretRow: React.FC<{
                 {t('vaults.totp.menuView')}
               </button>
             ) : null}
-            {canViewStandardTotp && (canReveal || canManage) ? <div className="my-1 h-px bg-border" /> : null}
+            {canManage && (canReveal || canRevealStandard || canViewStandardTotp) ? <div className="my-1 h-px bg-border" /> : null}
             {canManage ? <>
-            {canReveal ? <div className="my-1 h-px bg-border" /> : null}
             {canEdit ? (
               <button
                 type="button"
@@ -1065,12 +1088,87 @@ export const VaultsPage: React.FC = () => {
     if (!secret || isTemporaryVaultSecret(secret) || secret.protection !== 'protected' || secret.kind === 'keypair') return null;
     return { name: secret.name, fields: vaultFieldNames(secret), version: vaultFieldFingerprint(secret) };
   }, [canUseVaultSecrets, secretsByName, menuSecret, passkeyHandoff]);
+  const menuStandardRevealName = useMemo(() => {
+    if (!canManageVaultSecrets || vaultEntryIssue()) return null;
+    const secret = menuSecret ? secretsByName.get(menuSecret) : undefined;
+    if (!secret || isTemporaryVaultSecret(secret) || secret.protection === 'protected' || secret.kind === 'keypair') return null;
+    const hasNonTotp = vaultFieldNames(secret).some((field) => !isVaultTotpField(secret, field));
+    return hasNonTotp ? secret.name : null;
+  }, [canManageVaultSecrets, secretsByName, menuSecret, passkeyHandoff]);
   const revealContext = usePreparedRequest(menuRevealKey, requestRevealContext, revealContextsIssued, PREPARED_REVEAL);
   const revealContextRef = useLatestRef(revealContext);
   const vaultRef = useLatestRef(vault);
-  const revealSandboxReady = useVaultSandboxWarm(menuRevealKey !== null);
+  const revealSandboxReady = useVaultSandboxWarm(menuRevealKey !== null || menuStandardRevealName !== null);
   // Show and Copy wait for both, so their click never waits on either.
   const revealPreparing = !revealSandboxReady || revealContext.pending;
+  const [standardReveal, setStandardReveal] = useState<{
+    secret: string;
+    description?: string | null;
+    defaultField: string;
+    items: RevealedStandardField[];
+  } | null>(null);
+  const [standardRevealSetup, setStandardRevealSetup] = useState<{
+    secretName: string;
+    busy: boolean;
+    error: string | null;
+  } | null>(null);
+  if (!canManageVaultSecrets && (standardReveal !== null || standardRevealSetup !== null)) {
+    if (standardReveal !== null) setStandardReveal(null);
+    if (standardRevealSetup !== null) setStandardRevealSetup(null);
+  }
+  const revealStandard = useCallback(
+    async (secret: VaultSecret) => {
+      if (vaultRef.current.status === 'needs-setup') {
+        setStandardRevealSetup({ secretName: secret.name, busy: false, error: null });
+        return;
+      }
+      let authorizationWindow: VaultAuthorizationWindow | null = null;
+      try {
+        authorizationWindow = openVaultAuthorizationWindow();
+        const outcome = await revealStandardSecret(
+          api,
+          getVaultSandboxClient,
+          secret.name,
+          authorizationWindow?.id,
+        );
+        if (outcome.ok) {
+          if (document.visibilityState === 'hidden') return;
+          setStandardReveal({
+            secret: outcome.secret,
+            description: secret.description,
+            defaultField: outcome.defaultField,
+            items: outcome.items,
+          });
+          refresh();
+          return;
+        }
+        if (outcome.reason === 'cancelled') return;
+        if (outcome.reason === 'setup_required') {
+          setStandardRevealSetup({ secretName: secret.name, busy: false, error: null });
+          return;
+        }
+        const messageByReason: Partial<Record<StandardRevealFailure, string>> = {
+          popup_blocked: t('vaults.standardReveal.errors.popupBlocked'),
+          browser_fallback: t('vaults.reveal.browserFallback'),
+          binary_value: t('vaults.standardReveal.errors.binaryValue'),
+          rebox_unavailable: t('vaults.standardReveal.errors.reboxUnavailable'),
+          sandbox_unavailable: t('vaults.standardReveal.errors.sandboxUnavailable'),
+          expired: t('vaults.standardReveal.errors.expired'),
+        };
+        showToast(messageByReason[outcome.reason] ?? t('vaults.standardReveal.errors.failed'), 'warning');
+      } catch (err: unknown) {
+        showToast(
+          isVaultPasskeyFallback(err)
+            ? t('vaults.reveal.browserFallback')
+            : t('vaults.standardReveal.errors.failed'),
+          'warning',
+        );
+      } finally {
+        authorizationWindow?.close();
+      }
+    },
+    [api, vaultRef, refresh, showToast, t],
+  );
   const revealSecret = useCallback(
     async (secret: VaultSecret) => {
       let authorizationWindow: VaultAuthorizationWindow | null = null;
@@ -1317,6 +1415,7 @@ export const VaultsPage: React.FC = () => {
                 onEdit={onEdit}
                 onDelete={onDelete}
                 onReveal={revealSecret}
+                onRevealStandard={revealStandard}
                 onViewTotp={onViewTotp}
                 totpStandardSupported={Boolean(vaultCapabilities.totp_standard)}
                 totpProtectedSupported={Boolean(vaultCapabilities.totp_protected)}
@@ -1324,7 +1423,7 @@ export const VaultsPage: React.FC = () => {
                 canUse={canUseVaultSecrets}
                 onOpenWallet={onOpenWallet}
                 menuOpen={s.name === menuSecret}
-                revealPreparing={s.name === menuRevealKey?.name && revealPreparing}
+                revealPreparing={(s.name === menuRevealKey?.name && revealPreparing) || (s.name === menuStandardRevealName && vault.status !== 'needs-setup' && !revealSandboxReady)}
                 onMenuOpenChange={onMenuOpenChange}
                 passkeyHandoff={passkeyHandoff}
               />
@@ -1371,6 +1470,44 @@ export const VaultsPage: React.FC = () => {
           }}
           secretName={totpTarget.secretName}
           field={totpTarget.field}
+        />
+      ) : null}
+      {canManageVaultSecrets && standardReveal ? (
+        <VaultStandardRevealDialog
+          open
+          onClose={() => setStandardReveal(null)}
+          secretName={standardReveal.secret}
+          description={standardReveal.description}
+          defaultField={standardReveal.defaultField}
+          items={standardReveal.items}
+        />
+      ) : null}
+      {canManageVaultSecrets && standardRevealSetup ? (
+        <VaultStandardRevealSetupDialog
+          open
+          secretName={standardRevealSetup.secretName}
+          busy={standardRevealSetup.busy}
+          error={standardRevealSetup.error}
+          onClose={() => setStandardRevealSetup(null)}
+          onStartSetup={() => {
+            setStandardRevealSetup((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
+            void vault.setupPasskey()
+              .then(() => {
+                setStandardRevealSetup(null);
+                showToast(t('vaults.standardReveal.setupDone'), 'success');
+              })
+              .catch((err: unknown) => {
+                setStandardRevealSetup((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        busy: false,
+                        error: vaultErrorMessage(t, err, t('vaults.standardReveal.errors.failed')),
+                      }
+                    : prev,
+                );
+              });
+          }}
         />
       ) : null}
       {canUseVaultSecrets ? (

@@ -117,7 +117,7 @@ def test_catalog_declared_tiers_round_trip_through_the_opencode_overlay(
             assert "variants" not in model
 
 
-def test_family_default_suggestions_never_claim_ultra() -> None:
+def test_family_default_suggestions_omit_client_specific_efforts() -> None:
     """Family defaults are rung-1 guesses about a model nobody has enumerated.
 
     Claiming a tier the upstream does not have turns into a 400 on the next
@@ -125,15 +125,15 @@ def test_family_default_suggestions_never_claim_ultra() -> None:
     the vocabulary itself is the superset.
     """
 
-    assert "ultra" in REASONING_EFFORT_VOCABULARY
+    assert {"ultra", "persistent"} <= set(REASONING_EFFORT_VOCABULARY)
 
     protocol_defaults = backend_model_catalog.PROTOCOL_REASONING_EFFORT_DEFAULTS
     assert protocol_defaults
-    assert all(not {"none", "ultra"}.intersection(efforts) for efforts in protocol_defaults.values())
+    assert all(not {"none", "ultra", "persistent"}.intersection(efforts) for efforts in protocol_defaults.values())
 
     backend_defaults = backend_model_catalog._DEFAULT_REASONING_EFFORTS
     assert backend_defaults
-    assert all("ultra" not in efforts for efforts in backend_defaults.values())
+    assert all(not {"ultra", "persistent"}.intersection(efforts) for efforts in backend_defaults.values())
 
     codex_options = opencode_utils.build_codex_reasoning_options()
     assert "ultra" not in {option["value"] for option in codex_options}

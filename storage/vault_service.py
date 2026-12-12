@@ -36,7 +36,15 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from storage import vault_crypto, vault_webauthn
-from storage import vault_bitcoin, vault_hd, vault_policy, vault_protected_hd, vault_setup, vault_solana
+from storage import (
+    vault_bitcoin,
+    vault_hd,
+    vault_policy,
+    vault_protected_hd,
+    vault_setup,
+    vault_solana,
+    vault_standard_reveal,
+)
 from storage.lock import LockHolderState, MigrationFileLock, probe_lock_holder, remove_unheld_lock
 from storage.models import (
     agent_sessions,
@@ -298,6 +306,15 @@ class SigningPolicyError(VaultServiceError):
     def __init__(self, code: str, message: str, *, status: int = 409):
         super().__init__(message)
         self.code = f"vault_policy_{code}"
+        self.status = status
+
+
+class StandardRevealError(VaultServiceError):
+    """Stable public failure contract for Standard-tier owner view & copy."""
+
+    def __init__(self, code: str, message: str, *, status: int = 409):
+        super().__init__(message)
+        self.code = f"vault_standard_reveal_{code}"
         self.status = status
 
 
@@ -4336,6 +4353,285 @@ def complete_signing_policy_downgrade(
             "challenge_id": context["challengeId"], "factor_id": payload["authorization"]["factor_id"],
         })
         return {"ok": True, "secret": _meta_payload(_require_row(conn, name))}
+
+
+def _require_standard_reveal_entries(
+    row: dict[str, Any],
+    requested_fields: list[str] | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Validate that a secret is an eligible Standard-tier static record and select non-TOTP fields.
+
+    Refuses Protected records, keypairs / HD seeds, temporary secrets, and TOTP fields
+    fail-closed before any challenge is issued and again before ``avault rebox`` is called.
+    """
+    if str(row.get("protection") or "") != "standard":
+        raise StandardRevealError("tier_unsupported", "Only Standard-tier entries use this reveal flow", status=400)
+    if str(row.get("kind") or "") != "static":
+        raise StandardRevealError("kind_unsupported", "Signing keys cannot be revealed", status=400)
+    if _is_temporary(row):
+        raise StandardRevealError("temporary_unsupported", "Temporary entries cannot be revealed", status=400)
+
+    entries = _record_entries(row, strict=True)
+    by_field = {str(entry["field"]): entry for entry in entries}
+    if requested_fields is not None:
+        if (
+            not isinstance(requested_fields, list)
+            or not 1 <= len(requested_fields) <= vault_standard_reveal.MAX_FIELDS
+        ):
+            raise InvalidRequestError("fields must contain 1 to 128 field names")
+        selected_fields: list[str] = []
+        seen: set[str] = set()
+        for raw_field in requested_fields:
+            if not isinstance(raw_field, str) or not raw_field:
+                raise InvalidRequestError("field name must be a nonempty string")
+            if raw_field in seen:
+                raise InvalidRequestError("duplicate field name in reveal request")
+            if raw_field not in by_field:
+                raise FieldNotFoundError(f"unknown field {raw_field!r}")
+            if field_type_for(row, raw_field) == "totp":
+                raise StandardRevealError("totp_not_revealable", "2FA seed fields cannot be revealed here", status=400)
+            seen.add(raw_field)
+            selected_fields.append(raw_field)
+        ordered = [by_field[f] for f in by_field if f in seen]
+        return sorted(selected_fields), ordered
+
+    non_totp = [entry for entry in entries if field_type_for(row, str(entry["field"])) != "totp"]
+    if not non_totp:
+        raise StandardRevealError("totp_not_revealable", "2FA seed entries cannot be revealed here", status=400)
+    return sorted(str(entry["field"]) for entry in non_totp), non_totp
+
+
+def _standard_reveal_factors(conn: Connection, *, rp_id: str) -> list[dict[str, str]]:
+    try:
+        return _signing_policy_factors(conn, rp_id=rp_id)
+    except SigningPolicyError as exc:
+        short = exc.code.removeprefix("vault_policy_")
+        raise StandardRevealError(short, str(exc), status=exc.status) from exc
+
+
+def create_standard_reveal_challenge(
+    conn: Connection,
+    name: str,
+    payload: dict[str, Any],
+    *,
+    rp_id: str,
+    origin: str,
+    user_context: Any = None,
+) -> dict[str, Any]:
+    """Issue a single-use Passkey authorization context for Standard-tier owner view & copy."""
+    if (
+        not isinstance(payload, dict)
+        or set(payload) - {"recipient_public_key", "fields"}
+        or "recipient_public_key" not in payload
+    ):
+        raise InvalidRequestError("standard reveal challenge requires recipient_public_key and optional fields")
+    try:
+        _, _, pubkey_sha256 = vault_standard_reveal.validate_recipient_public_key(payload.get("recipient_public_key"))
+    except vault_standard_reveal.StandardRevealContextError as exc:
+        raise InvalidRequestError(str(exc)) from exc
+    requested_fields = payload.get("fields")
+    if requested_fields is not None and not isinstance(requested_fields, list):
+        raise InvalidRequestError("fields must be a list of field names")
+
+    _reserve_signing_policy_target(conn, name)
+    row = _require_secret_resource_management(conn, _require_row(conn, name), user_context)
+    sorted_fields, _ = _require_standard_reveal_entries(row, requested_fields)
+    factors = _standard_reveal_factors(conn, rp_id=rp_id)
+
+    now = datetime.now(timezone.utc)
+    context = {
+        "v": 1,
+        "purpose": vault_standard_reveal.PURPOSE,
+        "challengeId": _id("vop"),
+        "nonce": vault_webauthn.b64encode(secrets.token_bytes(32)),
+        "expiresAt": (now + timedelta(seconds=vault_standard_reveal.TTL_SECONDS))
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z"),
+        "rpId": rp_id,
+        "origin": origin,
+        "target": {
+            "secretId": str(row["id"]),
+            "name": str(row["name"]),
+            "fields": sorted_fields,
+        },
+        "recipientPublicKeySha256": pubkey_sha256,
+        "factors": factors,
+    }
+    try:
+        digest = vault_webauthn.challenge_hash(vault_standard_reveal.challenge_bytes(context))
+    except vault_standard_reveal.StandardRevealContextError as exc:
+        raise StandardRevealError("context_unsupported", str(exc)) from exc
+    conn.execute(
+        vault_operation_challenges.insert().values(
+            id=context["challengeId"],
+            operation=vault_standard_reveal.OPERATION,
+            secret_name=name,
+            secret_id=row["id"],
+            secret_updated_at=row["updated_at"],
+            challenge_hash=digest,
+            rp_id=rp_id,
+            origin=origin,
+            expires_at=context["expiresAt"],
+            created_at=now.isoformat(),
+        )
+    )
+    return {"ok": True, "context": context}
+
+
+def verify_standard_reveal_authorization(
+    conn: Connection,
+    name: str,
+    payload: dict[str, Any],
+    *,
+    rp_id: str,
+    origin: str,
+    user_context: Any = None,
+) -> dict[str, Any]:
+    """Atomically verify and consume the single-use Passkey assertion and return verified envelopes.
+
+    Does NOT decrypt or invoke ``avault``. Re-checks tier, kind, and non-TOTP field eligibility
+    before consuming the challenge and returning envelopes to the caller for ``avault rebox``.
+    """
+    if not isinstance(payload, dict) or set(payload) != {"context", "authorization", "recipient_public_key"}:
+        raise InvalidRequestError("standard reveal requires context, authorization, and recipient_public_key")
+    try:
+        context = vault_standard_reveal.validate_context(payload["context"])
+        recipient_pubkey_b64, _, pubkey_sha256 = vault_standard_reveal.validate_recipient_public_key(
+            payload["recipient_public_key"]
+        )
+        digest = vault_webauthn.challenge_hash(vault_standard_reveal.challenge_bytes(context))
+    except vault_standard_reveal.StandardRevealContextError as exc:
+        raise InvalidRequestError(str(exc)) from exc
+
+    if pubkey_sha256 != context["recipientPublicKeySha256"]:
+        raise StandardRevealError(
+            "authz_invalid", "Viewer public key does not match the authorized request", status=403
+        )
+
+    authorization = payload.get("authorization")
+    if (
+        not isinstance(authorization, dict)
+        or set(authorization) != {"kind", "challenge_id", "factor_id", "assertion"}
+        or authorization.get("kind") != "webauthn"
+        or authorization.get("challenge_id") != context["challengeId"]
+        or not isinstance(authorization.get("factor_id"), str)
+    ):
+        raise StandardRevealError("authz_invalid", "Invalid standard reveal authorization", status=403)
+
+    _reserve_signing_policy_target(conn, name)
+    with conn.begin_nested():
+        row = _require_secret_resource_management(conn, _require_row(conn, name), user_context)
+        if context["target"]["name"] != name or context["target"]["secretId"] != str(row["id"]):
+            raise StandardRevealError("state_changed", "Secret changed before reveal completed")
+        sorted_fields, entries = _require_standard_reveal_entries(row, context["target"]["fields"])
+        if sorted_fields != context["target"]["fields"]:
+            raise StandardRevealError("state_changed", "Secret fields changed before reveal completed")
+
+        try:
+            challenge = _challenge_row(conn, context["challengeId"], operation=vault_standard_reveal.OPERATION)
+        except InvalidProtectedAuthzError as exc:
+            raise StandardRevealError("authz_invalid", str(exc), status=403) from exc
+        if challenge["consumed_at"] is not None:
+            raise StandardRevealError("authz_used", "This reveal authorization was already used")
+        expires_at = _parse_iso_datetime(challenge["expires_at"])
+        if expires_at is None or expires_at <= datetime.now(timezone.utc):
+            raise StandardRevealError("authz_expired", "This reveal authorization expired")
+        if (
+            challenge["rp_id"] != rp_id
+            or context["rpId"] != rp_id
+            or challenge["origin"] != origin
+            or context["origin"] != origin
+            or challenge["expires_at"] != context["expiresAt"]
+            or challenge["challenge_hash"] != digest
+        ):
+            raise StandardRevealError(
+                "authz_invalid", "Reveal context does not match the issued authorization", status=403
+            )
+        if (
+            challenge["secret_name"] != row["name"]
+            or challenge["secret_id"] != row["id"]
+            or challenge["secret_updated_at"] != row["updated_at"]
+        ):
+            raise StandardRevealError("state_changed", "Secret changed before reveal completed")
+
+        descriptor = next((f for f in context["factors"] if f["factorId"] == authorization["factor_id"]), None)
+        factor = conn.execute(
+            select(vault_auth_factors).where(vault_auth_factors.c.id == authorization["factor_id"])
+        ).mappings().first()
+        assertion = authorization.get("assertion")
+        try:
+            if (
+                descriptor is None
+                or factor is None
+                or factor["kind"] != "webauthn"
+                or factor["disabled_at"] is not None
+                or factor["rp_id"] != rp_id
+                or not isinstance(assertion, dict)
+                or assertion.get("type") != "public-key"
+                or vault_policy.credential_bytes(descriptor["credentialId"])
+                != vault_policy.credential_bytes(factor["credential_id"])
+                or vault_webauthn.b64decode(str(assertion.get("rawId") or ""))
+                != vault_policy.credential_bytes(descriptor["credentialId"])
+            ):
+                raise InvalidProtectedAuthzError("Authorization factor is not in the frozen eligible set")
+            _verify_webauthn_operation_authz(
+                conn,
+                authorization,
+                operation=vault_standard_reveal.OPERATION,
+                required_rp_id=rp_id,
+                required_origin=origin,
+            )
+        except (
+            vault_policy.PolicyContextError,
+            vault_webauthn.WebAuthnVerificationError,
+            InvalidProtectedAuthzError,
+            ProtectedAuthRequiredError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            raise StandardRevealError(
+                "authz_invalid", "Passkey authorization could not be verified", status=403
+            ) from exc
+        if expires_at <= datetime.now(timezone.utc):
+            raise StandardRevealError("authz_expired", "This reveal authorization expired during verification")
+
+        return {
+            "request_id": context["challengeId"],
+            "factor_id": authorization["factor_id"],
+            "secret": str(row["name"]),
+            "default_field": _default_field_name(row),
+            "recipient_public_key": recipient_pubkey_b64,
+            "fields": [str(entry["field"]) for entry in entries],
+            "entries": entries,
+        }
+
+
+def record_standard_reveal_use(
+    conn: Connection,
+    name: str,
+    *,
+    fields: list[str],
+    challenge_id: str,
+    factor_id: str,
+) -> None:
+    """Bump usage counter and write a value-free ``revealed`` audit row after ``avault rebox`` succeeds."""
+    conn.execute(
+        vault_secrets.update()
+        .where(vault_secrets.c.name == name)
+        .values(last_used_at=_now(), use_count=vault_secrets.c.use_count + 1)
+    )
+    audit(
+        conn,
+        "revealed",
+        secret_name=name,
+        delivery={
+            "tier": "standard",
+            "fields": list(fields),
+            "challenge_id": challenge_id,
+            "factor_id": factor_id,
+        },
+        request_id=challenge_id,
+    )
 
 
 def create_webauthn_registration_options(

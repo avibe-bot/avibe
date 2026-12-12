@@ -1,0 +1,65 @@
+{
+  "description": "Public deterministic wire vectors for authorizeStandardReveal (v1). All IDs, keys, and credentials are synthetic.",
+  "domain": "avibe:vault:standard-reveal:v1\n",
+  "vectors": [
+    {
+      "name": "single-field-standard-password",
+      "context": {
+        "v": 1,
+        "purpose": "vault-standard-reveal",
+        "challengeId": "vop_public_std_reveal_single",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        "expiresAt": "2026-12-12T13:32:00.000Z",
+        "rpId": "sandbox.avibe.bot",
+        "origin": "https://sandbox.avibe.bot",
+        "target": {
+          "secretId": "vlt_public_proxy_pass",
+          "name": "PHONE_PROXY_PASSWORD",
+          "fields": [
+            "value"
+          ]
+        },
+        "recipientPublicKeySha256": "1aeb44c4f0f5c20c04e3e5fd6ba8ee4df28c51f022b4e154fbb9bb3aa71353b0",
+        "factors": [
+          {
+            "factorId": "vaf_public_wire_vector",
+            "credentialId": "UFVCTElDLUNSRURFTlRJQUwtSUQtTk9ULUEtUkVBTC1DUkVERU5USUFM"
+          }
+        ]
+      },
+      "context_canonical_json": "{\"challengeId\":\"vop_public_std_reveal_single\",\"expiresAt\":\"2026-12-12T13:32:00.000Z\",\"factors\":[{\"credentialId\":\"UFVCTElDLUNSRURFTlRJQUwtSUQtTk9ULUEtUkVBTC1DUkVERU5USUFM\",\"factorId\":\"vaf_public_wire_vector\"}],\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"origin\":\"https://sandbox.avibe.bot\",\"purpose\":\"vault-standard-reveal\",\"recipientPublicKeySha256\":\"1aeb44c4f0f5c20c04e3e5fd6ba8ee4df28c51f022b4e154fbb9bb3aa71353b0\",\"rpId\":\"sandbox.avibe.bot\",\"target\":{\"fields\":[\"value\"],\"name\":\"PHONE_PROXY_PASSWORD\",\"secretId\":\"vlt_public_proxy_pass\"},\"v\":1}",
+      "challenge_sha256_hex": "89f9738fe3f997946b3964e0794fae9cac90d3c6a9acd42b7aab8bde1c108b02",
+      "challenge_base64url": "iflzj-P5l5RrOWTgeU-unKyQ08aprNQrequL3hwQiwI"
+    },
+    {
+      "name": "multi-field-standard-login",
+      "context": {
+        "v": 1,
+        "purpose": "vault-standard-reveal",
+        "challengeId": "vop_public_std_reveal_multi",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        "expiresAt": "2026-12-12T13:32:00.000Z",
+        "rpId": "sandbox.avibe.bot",
+        "origin": "https://sandbox.avibe.bot",
+        "target": {
+          "secretId": "vlt_public_proxy_login",
+          "name": "PHONE_PROXY_LOGIN",
+          "fields": [
+            "password",
+            "username"
+          ]
+        },
+        "recipientPublicKeySha256": "1aeb44c4f0f5c20c04e3e5fd6ba8ee4df28c51f022b4e154fbb9bb3aa71353b0",
+        "factors": [
+          {
+            "factorId": "vaf_public_wire_vector",
+            "credentialId": "UFVCTElDLUNSRURFTlRJQUwtSUQtTk9ULUEtUkVBTC1DUkVERU5USUFM"
+          }
+        ]
+      },
+      "context_canonical_json": "{\"challengeId\":\"vop_public_std_reveal_multi\",\"expiresAt\":\"2026-12-12T13:32:00.000Z\",\"factors\":[{\"credentialId\":\"UFVCTElDLUNSRURFTlRJQUwtSUQtTk9ULUEtUkVBTC1DUkVERU5USUFM\",\"factorId\":\"vaf_public_wire_vector\"}],\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"origin\":\"https://sandbox.avibe.bot\",\"purpose\":\"vault-standard-reveal\",\"recipientPublicKeySha256\":\"1aeb44c4f0f5c20c04e3e5fd6ba8ee4df28c51f022b4e154fbb9bb3aa71353b0\",\"rpId\":\"sandbox.avibe.bot\",\"target\":{\"fields\":[\"password\",\"username\"],\"name\":\"PHONE_PROXY_LOGIN\",\"secretId\":\"vlt_public_proxy_login\"},\"v\":1}",
+      "challenge_sha256_hex": "2d9ff78ddd2b45cae5c75cbd403555fa94b80bedc1e717d903791769b71b09c1",
+      "challenge_base64url": "LZ_3jd0rRcrlx1y9QDVV-pS4C-3B5xfZA3kXabcbCcE"
+    }
+  ]
+}

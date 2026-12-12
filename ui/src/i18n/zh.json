@@ -4015,6 +4015,7 @@
     "sandbox_browser_required": "请在浏览器中继续此受保护的 Vault 操作，而不是在桌面应用中。",
     "sandbox_reset": "本次受保护保险库操作已取消或重置。请从 Avibe 重试，以重新验证沙箱。",
     "authorization_window_closed": "安全窗口在这一步完成前关闭了，没有批准、签名或显示任何内容。请再试一次。",
+    "setup_window_closed": "设置窗口被关闭了，请再点一次。",
     "sandbox_ready_timeout": "已验证的保险库沙箱未能启动。请检查网络、更新 Avibe 后重试。",
     "avault_authorization_required": "avault 需要在运行 Avibe 的 Mac 上完成一次性的 macOS 钥匙串授权。请选择「授权 avault」，然后在那台 Mac 上回应对话框。",
     "stale_login_session": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请在 Mac 当前桌面的终端运行 `vibe restart`，然后重试。请不要重复重试此操作。",
@@ -6636,7 +6637,8 @@
         "high": "高",
         "xhigh": "极高",
         "max": "最高",
-        "ultra": "Ultra"
+        "ultra": "Ultra",
+        "persistent": "持续工作"
       }
     },
     "compose": {
@@ -7194,6 +7196,35 @@
       "errors": {
         "contextFailed": "无法准备查看，请重试。",
         "unavailable": "此保护档暂不支持查看。"
+      }
+    },
+    "standardReveal": {
+      "menuAction": "查看或复制值",
+      "verifiedBanner": "已验证 · 仅当前内存",
+      "clearsIn": "{{seconds}}s 后自动清除",
+      "subtitleDefault": "标准档 · 关闭即清除",
+      "subtitleWithDesc": "{{description}} · 标准档",
+      "fieldWithDefault": "{{field}} · 默认",
+      "visibleBadge": "已显示",
+      "copy": "复制",
+      "copied": "已复制",
+      "copyFailed": "无法复制到剪贴板。",
+      "copiedHint": "已复制到剪贴板，在下次复制其他内容前会保留。",
+      "memoryHint": "仅在当前浏览器内存中显示，关闭、切到后台或倒计时结束即清除。",
+      "show": "显示",
+      "hide": "隐藏",
+      "close": "关闭",
+      "setupTitle": "先设置通行密钥",
+      "setupBody": "在本设备查看或复制标准档的值之前，需要先设置通行密钥。",
+      "setupAction": "设置通行密钥",
+      "setupDone": "通行密钥已设置。请再次选择「查看或复制值」。",
+      "errors": {
+        "popupBlocked": "请允许此站点打开弹窗以完成通行密钥验证。",
+        "binaryValue": "这个值是二进制数据，无法以文本查看或复制。",
+        "reboxUnavailable": "请更新 Avibe 后再查看或复制标准档的值。",
+        "sandboxUnavailable": "请更新 Avibe 后再查看或复制标准档的值。",
+        "expired": "验证已超时，请重试。",
+        "failed": "暂时无法查看这个值，请重试。"
       }
     },
     "saved": "已更新 {{name}}",

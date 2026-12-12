@@ -17,6 +17,9 @@ SITES = {
     ('storage/db.py', 'try_admitted_sqlite_writer', 'engine', "URL.create('sqlite', database=path.as_uri(), query={'mode': 'rw', 'uri': 'true'})"),
     ('storage/alembic/env.py', 'run_migrations_online', 'engine', 'config.get_section(config.config_ini_section, {})'),
     # Bound DBAPI delegates. Unbound alternatives at the next three sites preserve OFF only.
+    # Post-schema home relocation opens only the existing, bound registry in this home.
+    ('storage/db.py', 'prepared_home_writer', 'bound', 'sqlite3.connect'),
+    ('storage/db.py', 'prepared_home_writer', 'engine', "'sqlite://'"),
     ('storage/db.py', 'open_bound', 'bound', 'dialect.connect'),
     ('storage/device_cutover_admission.py', '_open_registry', 'bound', 'sqlite3.connect'),
     # Empty-move publication reopens the migration-bound, already existing main.
@@ -38,6 +41,8 @@ SITES = {
     ('storage/device_cutover.py', '_private_input', 'cutover-rw', 'path'),
     ('storage/device_cutover.py', '_capture', 'cutover-rw', 'target'),
     ('storage/device_cutover.py', 'mobile_store', 'cutover-rw', 'staged'),
+    # Static relocation report: the creator opens only a mode=ro&immutable=1 snapshot.
+    ('storage/home_relocation_report.py', '_inspect', 'engine', "'sqlite://'"),
     # Dynamic URI choices: require the inspected read-only or in-memory expression.
     ('storage/migration_space.py', 'plan_space', 'sqlite', "f'{source.as_uri()}?mode=ro' if coordinated else ':memory:'"),
     ('storage/device_legacy_cut.py', 'readonly', 'sqlite', "path.as_uri() + '?mode=ro' + ('&immutable=1' if immutable else '')"),

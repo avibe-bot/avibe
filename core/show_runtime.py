@@ -3969,8 +3969,11 @@ class ShowRuntimeManager:
             self._install_reason = "runtime_node_missing"
             return None
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        install_dir = self._archive_install_dir()
-        existing_command = self._archive_runtime_command(install_dir, node)
+        try:
+            existing_command = self._archive_runtime_command(self._archive_install_dir(), node)
+        except OSError:
+            # A stale selection cannot stand in the way of staging its replacement.
+            existing_command = None
         if existing_command and not self._retain_managed_command(existing_command):
             existing_command = None
         archive = self._resolve_prebuilt_archive(offline=offline)
@@ -4240,7 +4243,10 @@ class ShowRuntimeManager:
     ) -> list[str] | None:
         replacement_required = self.force_install if force is None else force
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        existing_command_value = _resolve_executable_path(self._managed_bin_path())
+        try:
+            existing_command_value = _resolve_executable_path(self._managed_bin_path())
+        except OSError:
+            existing_command_value = None
         existing_command = [existing_command_value] if existing_command_value else None
         if existing_command and not self._retain_managed_command(existing_command):
             existing_command = None
@@ -4429,10 +4435,17 @@ class ShowRuntimeManager:
             return legacy
         except (OSError, UnicodeError, ValueError) as exc:
             raise OSError(f"runtime pointer is unreadable: {pointer_path}") from exc
+        return self._provider_install_dir(namespace, payload, provider)
+
+    @staticmethod
+    def _provider_install_dir(namespace: Path, payload: object, provider: str) -> Path:
+        pointer_path = namespace / "current.json"
         try:
+            if not isinstance(payload, dict):
+                raise TypeError
             install_dir = Path(payload["install_dir"]).expanduser().resolve(strict=True)
             versions_dir = (namespace / "versions").resolve(strict=True)
-        except (KeyError, OSError, RuntimeError, TypeError) as exc:
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
             raise OSError(f"runtime pointer is unreadable: {pointer_path}") from exc
         if payload.get("provider") != provider or install_dir.parent != versions_dir:
             raise OSError(f"runtime pointer is not confined: {pointer_path}")

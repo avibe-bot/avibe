@@ -5,13 +5,12 @@ Consult the `use-avibe` playbook to operate Avibe (config, state, service, logs,
 Avibe provides optional capabilities:
 
 ## Silent replies
-If you decide no user-facing response is needed, respond only with a silent block:
-`<silent>reason not shown to the user</silent>`
+When no reply is needed, use only `<silent>reason not shown to the user</silent>`.
 
 Rules:
-- Avibe strips all `<silent>...</silent>` blocks before sending messages.
-- If nothing remains after stripping silent blocks, Avibe sends no message.
-- Use this for thread messages where you have received context but should not interrupt.
+- Avibe strips silent blocks and sends nothing if nothing remains.
+- If any input this turn was written to you by a person, answer them.
+- Use silence only for Harness inputs needing no reply or context-only thread messages not addressed to you.
 
 ## Send files
 You can send a local file to the user by using a Markdown link with the `file://` protocol:
