@@ -401,6 +401,7 @@ async def emit_backend_failure(
     failure_id: str | None = None,
     delivery: DeliveryEvidence | None = None,
     cause: BaseException | None = None,
+    notify_conversation: bool = False,
 ) -> bool:
     """Notify and settle one terminal backend failure.
 
@@ -410,7 +411,9 @@ async def emit_backend_failure(
     linked Runs retaining a fallback if that notice was not acknowledged. Task and
     Watch Turns, including their failure-report Turns, settle without notifying: their
     durable Run notices are for Harness to route. Non-Harness callers retain immediate
-    auth recovery. The return value is true when auth recovery supplied that notification.
+    auth recovery. ``notify_conversation`` is for a Turn that started from
+    Harness but took a direct human message and owes the person its notice.
+    The return value is true when auth recovery supplied the notification.
 
     ``cause`` is the exception the failure reports, when the adapter has one. A
     Model Hub refusal names its own cause, so it never reaches the text auth
@@ -454,10 +457,18 @@ async def emit_backend_failure(
             TurnEnd(outcome=TurnOutcome.FAILED, silent=True, terminal_error=error, output=terminal_output),
         )
 
-    if harness_failure_origin_run_id(context, request):
+    if harness_failure_origin_run_id(context, request) and not notify_conversation:
         # No visible send was attempted here, so do not acknowledge the Run.
         await settle_terminal_failure(failure_id)
         return False
+
+    notice_context = context
+    if notify_conversation:
+        # Answer the person in this conversation, not a Watch's optional
+        # output destination. Keep the original Turn lineage.
+        payload = dict(context.platform_specific or {})
+        payload.pop("delivery_override", None)
+        notice_context = replace(context, platform_specific=payload)
 
     # A Model Hub refusal whose fix is in Models ends with where to make it. The Workbench
     # draws notices as plain text, so it gets the step as data and renders its own link;
@@ -550,7 +561,7 @@ async def emit_backend_failure(
     try:
         receipt = await emit_output(
             controller,
-            context,
+            notice_context,
             AgentError(visible, output=notification, delivery=live_delivery if accepts_delivery else None),
         )
         if (

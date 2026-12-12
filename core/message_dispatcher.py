@@ -94,21 +94,23 @@ logger = logging.getLogger(__name__)
 
 async def should_retry_silent_reply(context: MessageContext, engine: Engine, turn_id: str, text: str) -> bool:
     """Apply the delivery rule before a backend with empty-response recovery commits its final."""
+    if strip_silent_blocks(text).strip():
+        return False
+    return await turn_owes_direct_reply(context, engine, turn_id)
+
+
+async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_id: str) -> bool:
+    """Has this direct Turn accepted typed human input without already replying?"""
     from core.agent_input import is_voice_input
     from storage import message_deliveries as deliveries
     from storage.models import MESSAGE_TURN_ID_SQL, messages
 
     if context.platform != "avibe" and (context.platform_specific or {}).get("is_dm") is not True:
         return False
-    # Message kind is available on the start context before native acceptance
-    # drops the Delivery snapshots. Accepted Messages retain their provenance.
-    if context.message_kind != "original" or strip_silent_blocks(text).strip():
-        return False
 
     def requires_reply() -> bool:
         with engine.connect() as conn:
-            # As in Run result privacy, classify native steers before reading accepted inputs.
-            if deliveries.turn_has_unresolved_steer(conn, turn_id) or not turn_took_person_input(conn, turn_id):
+            if not turn_took_person_input(conn, turn_id):
                 return False
             # A reply superseded by a steer is already committed before its emit
             # runs. Check that row too, so delivery timing cannot cause a retry.
@@ -120,20 +122,20 @@ async def should_retry_silent_reply(context: MessageContext, engine: Engine, tur
                 ).limit(1)
             ).first():
                 return False
-            # Privacy counts any person; requiring a reply here is narrower. Every
-            # accepted input must be typed human text, so a mixed Turn may stay silent.
+            # Like privacy, ownership is existential: a Harness start or steer
+            # does not cancel a reply owed to a person who joined the Turn.
             for delivery in deliveries.deliveries_for_turn(conn, turn_id):
                 if delivery["turn_id"] != turn_id or delivery["state"] != "accepted":
                     continue
                 payload = deliveries.execution_delivery_payload(conn, delivery)
                 if (
-                    payload["author"] != "user"
-                    or payload["message_kind"] not in {"original", "unknown"}
-                    or not payload["text"].strip()
-                    or is_voice_input(payload["metadata"])
+                    payload["author"] == "user"
+                    and payload["message_kind"] == "original"
+                    and payload["text"].strip()
+                    and not is_voice_input(payload["metadata"])
                 ):
-                    return False
-            return True
+                    return True
+            return False
 
     return await asyncio.to_thread(requires_reply)
 

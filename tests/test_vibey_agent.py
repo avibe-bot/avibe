@@ -219,6 +219,7 @@ class _Controller:
         self.terminals: list[dict] = []
         self.terminal_texts: list[Optional[str]] = []
         self.terminal_errors: list[Optional[str]] = []
+        self.terminal_evidence: list[dict] = []
         self.released: list[str] = []
         self.started: list[Optional[str]] = []
         self.native_agents: list[Optional[str]] = []
@@ -279,6 +280,7 @@ class _Controller:
         self.terminals.append({"turn": _turn(context), "is_error": is_error, "settled_by": settled_by})
         self.terminal_texts.append(terminal_evidence.get("result_text"))
         self.terminal_errors.append(terminal_evidence.get("terminal_error"))
+        self.terminal_evidence.append(terminal_evidence)
 
     async def _resolve(
         self, backend, requested_model, *, process_scope=None, turn_id=None, speed=None
@@ -1898,10 +1900,12 @@ async def test_search_history_repair_after_partial_output_does_not_republish_or_
 
 
 @pytest.mark.parametrize("scenario", [
-    "recovery", "exhaustion", "exhaustion-blank", "harness", "mixed", "harness-first", "queued-after-harness", "group",
+    "recovery", "exhaustion", "exhaustion-blank", "harness", "receipt", "mixed", "harness-first",
+    "mixed-reply", "harness-first-reply", "mixed-file", "harness-first-file", "harness-first-forwarded",
+    "queued-after-harness", "group",
 ])
 async def test_silent_only_result_for_accepted_turn_inputs(
-    engine, session, tmp_path, published, continuation_policy, scenario,
+    engine, session, tmp_path, published, continuation_policy, scenario, monkeypatch,
 ):
     """Unlike blank output, silent markup looked like a reply until delivery stripped it."""
     from storage import messages_service
@@ -1909,9 +1913,17 @@ async def test_silent_only_result_for_accepted_turn_inputs(
 
     continuation_policy(initial_delay_s=0)
     silent = Done(assistant("<silent>no visible answer</silent>"))
-    harness_input = "[Harness: watch example]\nCheck changed."
+    harness_input = (
+        "[Harness: read receipt]\nRead." if scenario == "receipt" else "[Harness: watch example]\nCheck changed."
+    )
     human_input = "Please answer"
-    mixed = scenario in {"mixed", "harness-first"}
+    mixed = scenario.startswith(("mixed", "harness-first"))
+    earlier_reply = "Earlier answer" if scenario.endswith("-reply") else None
+    attachment = tmp_path / "answer.txt" if scenario.endswith("-file") else None
+    if attachment is not None:
+        attachment.write_text("An answer.")
+        earlier_reply = f"[Answer file]({attachment.as_uri()})"
+    mixed_exhaustion = mixed and earlier_reply is None and scenario != "harness-first-forwarded"
     if mixed:
         entered, steered = asyncio.Event(), asyncio.Event()
 
@@ -1921,6 +1933,11 @@ async def test_silent_only_result_for_accepted_turn_inputs(
             yield silent
 
         scripts = [answer, [silent]]
+        if earlier_reply is not None:
+            call = ToolCallBlock(id="call_reply", name="reply", arguments={"text": earlier_reply})
+            scripts.insert(1, [Done(assistant("", calls=(call,)))])
+        elif mixed_exhaustion:
+            scripts.append([silent])
     elif scenario == "queued-after-harness":
         async def queue_human(_request, _cancel):
             assert harness.controller.started
@@ -1941,11 +1958,18 @@ async def test_silent_only_result_for_accepted_turn_inputs(
 
     platform = "telegram" if scenario == "group" else "avibe"
     harness = _Harness(engine, tmp_path, platform, scripts)
-    harness_starts = scenario in {"harness", "harness-first", "queued-after-harness"}
+    if earlier_reply is not None:
+        # Use the real reply tool and dispatcher; only enable the Bot feature.
+        monkeypatch.setattr(harness.agent, "_offer_reply", lambda *_: True)
+    harness_starts = scenario.startswith("harness") or scenario in {"receipt", "queued-after-harness"}
     request = (
         harness.request(harness_input, author="harness", message_kind="system") if harness_starts
         else harness.request(human_input, message_kind="original")
     )
+    if harness_starts and scenario != "receipt":
+        request.context.platform_specific.update(task_trigger_kind="watch", task_execution_id="watch-run")
+    if scenario == "harness-first":
+        request.context.platform_specific["delivery_override"] = {"platform": "telegram", "channel_id": "watch-output"}
     turn_id = _turn(request.context)
     if scenario == "group":
         request.context.thread_id = "group-thread"
@@ -1956,9 +1980,8 @@ async def test_silent_only_result_for_accepted_turn_inputs(
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
             native = harness.controller.started[0]
-            delivery, attempt = harness.open_steer(
-                body, turn_id, native, author=author, message_kind="original" if harness_starts else "system",
-            )
+            kind = "forwarded" if scenario == "harness-first-forwarded" else "original" if harness_starts else "system"
+            delivery, attempt = harness.open_steer(body, turn_id, native, author=author, message_kind=kind)
             receipt = await harness.agent.steer_active_turn(
                 SteerRequest(SESSION, turn_id, native, body, attempt_id=attempt),
                 ActiveSteerTarget("runtime", turn_id, request.context, request, harness.agent),
@@ -1983,10 +2006,12 @@ async def test_silent_only_result_for_accepted_turn_inputs(
         assert harness.provider.requests[-2].messages == harness.provider.requests[-1].messages
         assert harness.controller.im_client.sent == ["Recovered answer"]
         assert not harness.rows("notify")
-    elif scenario.startswith("exhaustion"):
+    elif mixed_exhaustion or scenario.startswith("exhaustion"):
+        assert harness.provider.requests[-2].messages == harness.provider.requests[-1].messages
         with engine.begin() as conn:
             message_deliveries.terminalize_turn(
                 conn, turn_id, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
+                evidence=harness.controller.terminal_evidence[-1],
             )
         with engine.connect() as conn:
             [notice] = [
@@ -1994,14 +2019,23 @@ async def test_silent_only_result_for_accepted_turn_inputs(
                 if row["type"] == "notify"
             ]
         assert i18n_t("vibeyAgent.error.emptyResponse", "en") in notice["text"]
+        if scenario == "harness-first":
+            assert all(channel != "watch-output" for channel, _, _ in harness.controller.im_client.routes)
         with engine.begin() as conn:
             retry = reserve_failure_retry(conn, notice)
         assert message_deliveries.is_vibey_resume_payload(message_deliveries.delivery_payload(retry))
+    elif earlier_reply is not None:
+        [reply] = harness.rows("result")
+        if attachment is not None:
+            assert reply["content_text"].startswith("[Answer file](/api/media/")
+        else:
+            assert reply["content_text"] == earlier_reply
+        assert not harness.rows("notify")
     else:
         assert harness.controller.im_client.sent == []
         assert not harness.rows("notify") and not harness.rows("result")
     assert [terminal["is_error"] for terminal in harness.controller.terminals] == (
-        [False, False] if scenario == "queued-after-harness" else [scenario.startswith("exhaustion")]
+        [False, False] if scenario == "queued-after-harness" else [mixed_exhaustion or scenario.startswith("exhaustion")]
     )
 
 

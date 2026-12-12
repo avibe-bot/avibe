@@ -107,10 +107,15 @@ def legacy_admitted_user_id(metadata: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+_ACCEPTED_MESSAGE_KIND_KEY = "_delivery_message_kind"
+
+
 def message_kind_from_metadata(metadata: object) -> str:
     """Translate persisted metadata into the core message vocabulary."""
 
     metadata = metadata if isinstance(metadata, dict) else {}
+    if _ACCEPTED_MESSAGE_KIND_KEY in metadata:
+        return normalize_message_kind(metadata[_ACCEPTED_MESSAGE_KIND_KEY])
     if metadata.get("quick_reply_for"):
         return "quick_reply"
     if any(
@@ -741,7 +746,7 @@ def public_message_metadata(
         if isinstance(value, dict):
             return {
                 key: without_private_fields(item) for key, item in value.items()
-                if key not in {"resource_user_context", "delegated_memory_owner"}
+                if key not in {"resource_user_context", "delegated_memory_owner", _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -1642,6 +1647,14 @@ def _insert_message(
     )
     assert normalized_accepted_at is not None
     assert normalized_created_at is not None
+    # Accepted Deliveries discard their snapshot once the Message exists. Preserve
+    # its host-classified kind so a later Turn decision can distinguish a typed steer
+    # from a forward, quick reply, or edit, without guessing from its body.
+    metadata_json = snapshot["metadata_json"]
+    if snapshot.get("author") == "user" and "message_kind" in snapshot:
+        metadata = _json_object(metadata_json)
+        metadata[_ACCEPTED_MESSAGE_KIND_KEY] = normalize_message_kind(snapshot["message_kind"])
+        metadata_json = _canonical_json(metadata)
     values = {
         "id": message_id,
         "scope_id": snapshot.get("scope_id"),
@@ -1656,7 +1669,7 @@ def _insert_message(
         "parent_native_message_id": snapshot.get("parent_native_message_id"),
         "content_text": snapshot.get("content_text"),
         "content_json": snapshot["content_json"],
-        "metadata_json": snapshot["metadata_json"],
+        "metadata_json": metadata_json,
         "created_at": normalized_created_at,
         "updated_at": normalized_accepted_at,
         "delivered_at": normalized_accepted_at,
@@ -1668,6 +1681,10 @@ def _insert_message(
 
         record_accepted_exchange(conn, message_id=message_id, snapshot=snapshot, at=normalized_accepted_at)
         return
+    # Older materialized Messages did not store the kind. Do not rewrite them
+    # or treat a retried materialization as an identity collision for that alone.
+    if _ACCEPTED_MESSAGE_KIND_KEY not in _json_object(existing["metadata_json"]):
+        values["metadata_json"] = snapshot["metadata_json"]
     immutable = tuple(key for key in values if key not in {"updated_at", "delivered_at"})
     if any(existing[key] != values[key] for key in immutable):
         raise RuntimeError("Delivery Message identity collided with different content")
@@ -2652,6 +2669,23 @@ def _rebind_runs(conn: Connection, run_ids: list[str], delivery_id: str, *, sour
         ))
 
 
+DIRECT_EMPTY_REPLY_KEY = "direct_empty_reply"
+
+
+def _vibey_empty_reply_consumed_input(
+    conn: Connection, turn: Mapping[str, Any], delivery: Mapping[str, Any], provenance: Mapping[str, Any],
+) -> bool:
+    """A transcript Retry already includes this input; do not queue a second copy."""
+    return bool(
+        turn.get("backend") == "vibey"
+        and provenance.get(DIRECT_EMPTY_REPLY_KEY) is True
+        and delivery.get("message_id")
+        and conn.execute(
+            select(messages.c.id).where(messages.c.id == delivery["message_id"], messages.c.context_seq.is_not(None))
+        ).first()
+    )
+
+
 def carry_accepted_inputs(
     conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False,
 ) -> dict[str, Any]:
@@ -2706,6 +2740,8 @@ def carry_accepted_inputs(
         eligible = provider_failed or (
             (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
         )
+        if not late and _vibey_empty_reply_consumed_input(conn, turn, row, provenance):
+            eligible = False
         if envelope is not None and owns_outage_failure and not eligible and reason in {"failed", "failed_user"}:
             outage_runs.update({
                 run_id: {"input": str(prior.get("original_id") or row["id"]), "authority": admitted_authority(envelope[0])}
@@ -2852,7 +2888,10 @@ def runs_carried_from_turn(
         ):
             events = _history(delivery["delivery_history_json"])["events"]
             eligible = provider_failed or (delivery["id"] != turn["initial_delivery_id"] and not source)
-            if eligible and any(_CARRY_ENVELOPE_KEY in event for event in events):
+            if (
+                eligible and any(_CARRY_ENVELOPE_KEY in event for event in events)
+                and not _vibey_empty_reply_consumed_input(conn, turn, delivery, provenance)
+            ):
                 carried.add(str(run["id"]))
     return carried
 

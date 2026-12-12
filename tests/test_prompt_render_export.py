@@ -682,13 +682,15 @@ def test_approved_guidance_changes_preserve_all_other_injection_bytes(monkeypatc
         "mcp-more-notice",
     }
     silent_rules = (
+        "When no reply is needed, use only `<silent>reason not shown to the user</silent>`.\n\n"
         "Rules:\n"
         "- Avibe strips silent blocks and sends nothing if nothing remains.\n"
-        "- Never answer a message a person wrote to you with a silent block.\n"
-        "- A silent block is fine for a Harness input that needs no reply, "
-        "and for a thread message not addressed to you that only gives you context."
+        "- If any input this turn was written to you by a person, answer them.\n"
+        "- Use silence only for Harness inputs needing no reply or context-only thread messages not addressed to you."
     )
     previous_silent_rules = (
+        "If you decide no user-facing response is needed, respond only with a silent block:\n"
+        "`<silent>reason not shown to the user</silent>`\n\n"
         "Rules:\n"
         "- Avibe strips all `<silent>...</silent>` blocks before sending messages.\n"
         "- If nothing remains after stripping silent blocks, Avibe sends no message.\n"
