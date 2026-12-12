@@ -14,12 +14,12 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from datetime import datetime, timezone
 from typing import Any, Optional
 
 from sqlalchemy import select, text
 from sqlalchemy.engine import Connection
 
+from config.json_time import utc_now_iso_z
 from storage.db import try_read_index
 from storage.models import agent_events
 from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
@@ -27,12 +27,6 @@ from storage.skill_catalogs import read_content
 
 
 _TYPED_TAIL_INDEX = "ix_agent_events_session_type_created_id"
-
-
-def _utc_now_iso() -> str:
-    # Fixed-width microseconds keep lexical ordering chronological for the
-    # retention index and preserve sub-second activity ordering.
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _new_event_id() -> str:
@@ -108,7 +102,9 @@ def append(
         body.setdefault("text", text)
     plain = text if text is not None else body.get("text") or None
 
-    now = created_at or _utc_now_iso()
+    # Fixed-width microseconds keep lexical ordering chronological for the
+    # retention index and preserve sub-second activity ordering.
+    now = created_at or utc_now_iso_z(timespec="microseconds")
     payload = {
         "id": _new_event_id(),
         "scope_id": scope_id,

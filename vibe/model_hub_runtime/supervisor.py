@@ -12,7 +12,6 @@ import threading
 import time
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, TypeVar
 
@@ -20,6 +19,7 @@ import psutil
 
 from config import paths
 from config.atomic_io import write_atomic
+from config.json_time import utc_now_iso as _utc_now
 from core.os_errors import local_os_errno
 from core.process_isolation import (
     KILL_SIGNAL,
@@ -1223,10 +1223,6 @@ def _allocate_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         return int(listener.getsockname()[1])
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 _supervisor: EngineSupervisor | None = None

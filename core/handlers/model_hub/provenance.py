@@ -9,11 +9,11 @@ import re
 import secrets
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, Optional
 
 from core.agent_core.ai.errors import redact_provider_text
+from config.json_time import utc_now_iso as _utc_now_iso
 from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig
 from modules.agents.catalog import display_name_for_backend
 from core.os_errors import format_os_errno
@@ -1129,10 +1129,6 @@ class GatewayTurnTerminalizer:
                 request_id=self._request_id,
             )
         self._downstream_canceled = True
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _terminal_reason(decision: ResolutionDecision) -> str:

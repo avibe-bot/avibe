@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 import mimetypes
 import secrets
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -20,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
+from config.json_time import utc_now_iso_z
 import core.media_types  # noqa: F401 — registers audio/video types before guess_type
 from core.live_database_files import require_non_database_file
 from core.mobile_storage_boundary import is_mobile_private_path
@@ -30,10 +30,6 @@ logger = logging.getLogger(__name__)
 #: The ``source`` of a file in the agent's context: an input snapshot, or a generated image a committed transcript row
 #: names. The agent media sweep keeps exactly the files some row registers.
 AGENT_CONTEXT_SOURCE = "agent_context"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _new_token() -> str:
@@ -55,7 +51,7 @@ def _record_session_reference(
         .values(
             token=token,
             session_id=session_id,
-            created_at=created_at or _utc_now_iso(),
+            created_at=created_at or utc_now_iso_z(timespec="seconds"),
         )
         .on_conflict_do_nothing(
             index_elements=[
@@ -160,7 +156,7 @@ def register(
     width_px, height_px = _probe_image_dimensions(kind, ctype, str(local_path))
 
     token = _new_token()
-    created_at = _utc_now_iso()
+    created_at = utc_now_iso_z(timespec="seconds")
     conn.execute(
         media_objects.insert().values(
             token=token,

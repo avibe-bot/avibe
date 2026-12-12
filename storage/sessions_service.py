@@ -13,6 +13,11 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
 from config import paths
+from config.json_time import (
+    json_dumps as _json_dumps,
+    json_loads as _json_loads,
+    utc_now_iso as _utc_now_iso,
+)
 from config.workdirs import ensure_workdir
 from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
@@ -3199,28 +3204,11 @@ def _base_session_anchor(anchor: str) -> str:
     return str(anchor)
 
 
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _json_loads(value: str | None, default: Any) -> Any:
-    if not value:
-        return default
-    try:
-        return json.loads(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def _float(value: Any) -> float:
     try:
         return float(value or 0.0)
     except (TypeError, ValueError):
         return 0.0
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _runtime_default_workdir() -> str | None:

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iter
 from sqlalchemy import and_, exists, literal, or_, select, update
 from sqlalchemy.engine import Connection, Engine
 
+from config.json_time import utc_now_iso as _utc_now_iso
 from core.delivery_target import normalize_message_kind
 from core.agent_input import AgentInputMetadata, harness_hint, harness_source
 from core.backend_failure import backend_failure_notification_output, harness_run_identity
@@ -140,10 +141,6 @@ class TurnLifecycleAdmission:
             return
         self._released = True
         self._state.admission_lock.release()
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _accepted_steer_receipt(delivery: dict[str, Any]) -> SteerResult:

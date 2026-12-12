@@ -28,12 +28,12 @@ import json
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timezone
 from typing import Any, Iterable, Iterator, Literal
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import Connection
 
+from config.json_time import utc_now_iso as _utc_now_iso
 from storage.models import agent_sessions, run_definitions
 
 logger = logging.getLogger(__name__)
@@ -178,10 +178,6 @@ def reclaim_ledger_transaction() -> Iterator[None]:
             )
             del ledger[mark:]
         raise
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _json_object(value: Any) -> dict[str, Any]:

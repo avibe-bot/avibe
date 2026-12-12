@@ -6,7 +6,6 @@ import json
 import logging
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 from uuid import uuid4
@@ -17,6 +16,11 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from config import paths
+from config.json_time import (
+    json_dumps as _json_dumps,
+    json_loads as _json_loads,
+    utc_now_iso as _utc_now_iso,
+)
 from modules.agents.catalog import (
     AGENT_BACKENDS,
     BUILTIN_AGENT_BACKENDS,
@@ -210,10 +214,6 @@ def get_agent_resource_metadata(
     }
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def normalize_agent_name(name: str) -> str:
     normalized = re.sub(r"[^a-z0-9_-]+", "-", str(name or "").strip().lower()).strip("-_")
     if not normalized:
@@ -272,19 +272,6 @@ def recommended_agent_model(backend: str) -> Optional[str]:
     # In-process backends select only a configured Model Hub route. An empty
     # catalog has no recommendation; do not invent an upstream model.
     return RECOMMENDED_AGENT_MODELS.get(validate_agent_backend(backend))
-
-
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _json_loads(value: str | None, default: Any) -> Any:
-    if not value:
-        return default
-    try:
-        return json.loads(value)
-    except (TypeError, ValueError):
-        return default
 
 
 def resolve_resource_access_context(user_context: Any = None):

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -13,6 +12,7 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
+from config.json_time import utc_now_iso_z
 from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 from storage.models import (
     agent_sessions,
@@ -52,10 +52,6 @@ class ProjectAccessIntentResult:
     outcome: str
     error_code: str | None = None
     changed: bool = False
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def project_scope_id(project_id: str) -> str:
@@ -223,7 +219,7 @@ def apply_project_access_intent(
             outcome="applied",
         )
 
-    timestamp = now or _utc_now_iso()
+    timestamp = now or utc_now_iso_z(timespec="seconds")
     policy_revision = (int(current["policy_revision"] or 0) if current else 0) + 1
     statement = sqlite_insert(project_access_policies).values(
         project_id=project_id,

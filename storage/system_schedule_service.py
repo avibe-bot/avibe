@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import and_, func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from config.json_time import utc_now as _utc_now
 from vibe.i18n import t
 
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
@@ -73,10 +74,6 @@ def _ensure_state() -> None:
     from storage.importer import ensure_sqlite_state
 
     ensure_sqlite_state()
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _iso(value: datetime) -> str:

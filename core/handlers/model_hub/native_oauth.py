@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Callable, Mapping, Protocol
+
+from config.json_time import utc_now as _utc_now
 
 from .adapter import OAuthFlowState, RetainedMaterialDisposition
 from .events import contains_credential_material
@@ -49,10 +51,6 @@ class AgentAuthService(Protocol):
         signed_in: bool,
         account_label: str | None,
     ) -> None: ...
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _safe_label_part(value: object, *, email: bool = False) -> str | None:

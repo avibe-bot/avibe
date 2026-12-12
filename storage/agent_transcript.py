@@ -82,6 +82,7 @@ from sqlalchemy import and_, bindparam, func, or_, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 
+from config.json_time import utc_now_iso_z
 from core.agent_core.harness.fork import fork_point, latest_cut
 from core.agent_core.harness.projection import open_tool_calls
 from core.agent_core.harness.runtime import RunTranscript
@@ -399,7 +400,7 @@ class SQLiteTranscriptStore:
                 conn.execute(
                     messages.update()
                     .where(messages.c.id == message_id, messages.c.context_seq.is_(None))
-                    .values(context_seq=seq, content_json=json.dumps({**content, "model": model}), updated_at=_utc_now(),
+                    .values(context_seq=seq, content_json=json.dumps({**content, "model": model}), updated_at=utc_now_iso_z(timespec="microseconds"),
                             **({"metadata_json": json.dumps({**meta, "carry_render": render})} if render else {}))
                 )
             return ContextEntry(
@@ -1549,7 +1550,3 @@ def _epoch(value: Any) -> Optional[float]:
     if instant.tzinfo is None:
         instant = instant.replace(tzinfo=timezone.utc)
     return instant.timestamp()
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")

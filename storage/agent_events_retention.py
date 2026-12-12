@@ -49,6 +49,7 @@ from sqlalchemy import Engine, LargeBinary, cast, delete, exists, func, literal,
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.engine import Connection
 
+from config.json_time import utc_now as _utc_now
 from storage.models import agent_events, agent_sessions, session_turns, skill_usage_daily, state_meta
 from vibe.trace_retention_policy import (
     DEFAULT_RETENTION_DAYS,
@@ -163,10 +164,6 @@ def resolve_policy(config: Any) -> RetentionPolicy:
     if recovered:
         return RetentionPolicy(False, days, True)
     return RetentionPolicy(enabled, days, False)
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _iso(moment: datetime) -> str:

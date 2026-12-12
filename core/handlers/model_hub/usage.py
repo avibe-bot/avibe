@@ -50,6 +50,8 @@ from pathlib import Path
 from time import monotonic
 from typing import Callable, Final, Mapping, Optional, Sequence
 
+from config.json_time import utc_now as _utc_now
+
 from .fast_mode import FAST_SPEED
 from .identifiers import persisted_ledger_key, usage_ledger_key
 from .pricing import Cost, ModelPrice, PriceTable, ServiceCost, context_tier_size, row_cost, service_row_cost
@@ -314,10 +316,6 @@ def _repair_service_counters(row: Mapping) -> Optional[tuple[dict, bool]]:
         broken = True
     counters["reported_usd"] = amount
     return counters, broken
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _carried(moment: datetime) -> Optional[datetime]:
