@@ -193,8 +193,33 @@ is_avibe_launcher() {
         LC_ALL=C grep -qE '^[[:space:]]*sys[.]exit\(main\(\)\)[[:space:]]*$' "$1"
 }
 
+marked_launcher_generation() {
+    # The old home need not exist. Match the direct export written by the
+    # installer, and require its sibling marker to name that same generation.
+    local target="" generation="" marked=""
+    local marker="${1%/*}/.vibe.avibe-generation"
+    [ -L "$1" ] && [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+    target="$(readlink "$1")" || return 1
+    [[ "$target" =~ ^/.*/runtime/install-generations/([^/]+)/bin/vibe$ ]] || return 1
+    case "${BASH_REMATCH[1]}" in .|..) return 1 ;; esac
+    generation="$(physical_path "${target%/bin/vibe}")"
+    marked="$(cat "$marker" 2>/dev/null)" || return 1
+    [ "$generation" = "$marked" ] || return 1
+    printf '%s\n' "$generation"
+}
+
+is_reusable_launcher() {
+    local generation=""
+    if generation="$(marked_launcher_generation "$1")"; then
+        [ -e "$1" ] || return 0
+        # A retained home still owns its live public launcher.
+        path_in_generation_root "$generation" || return 1
+    fi
+    is_avibe_launcher "$1"
+}
+
 launcher_destination_is_available() {
-    { [ ! -e "$1/vibe" ] && [ ! -L "$1/vibe" ]; } || is_avibe_launcher "$1/vibe"
+    { [ ! -e "$1/vibe" ] && [ ! -L "$1/vibe" ]; } || is_reusable_launcher "$1/vibe"
 }
 
 choose_tool_bin_dir() {
@@ -216,7 +241,7 @@ choose_tool_bin_dir() {
         dir="${dir%/}"
         if [ -n "$dir" ] && is_absolute_dir "$dir" &&
             ! is_transient_bin_dir "$dir" && ! is_sbin_dir "$dir" &&
-            [ -w "$dir" ] && is_avibe_launcher "$dir/vibe"; then
+            [ -w "$dir" ] && is_reusable_launcher "$dir/vibe"; then
             IFS="$old_ifs"
             echo "$dir"
             return 0
@@ -510,9 +535,13 @@ uv_tool_install() {
     local stable_bin_dir="${VIBE_TOOL_BIN_DIR:-$HOME/.local/bin}"
     local previous_target=""
     local source_snapshot=""
+    local repair_generation=""
     if ! launcher_destination_is_available "$stable_bin_dir"; then
         warn "Refusing to replace an unrecognized vibe entrypoint in $stable_bin_dir"
         return 1
+    fi
+    if [ -L "$stable_bin_dir/vibe" ] && [ ! -e "$stable_bin_dir/vibe" ]; then
+        repair_generation="$(marked_launcher_generation "$stable_bin_dir/vibe")" || return 1
     fi
     mkdir -p "$generation_tools" "$generation_bin" "$stable_bin_dir"
     # Publish before the source snapshot. Collection in another activation
@@ -526,7 +555,7 @@ uv_tool_install() {
         rm -rf -- "$generation_root"
         return 1
     fi
-    if [ -e "$stable_bin_dir/vibe" ] || [ -L "$stable_bin_dir/vibe" ]; then
+    if [ -z "$repair_generation" ] && [ -e "$stable_bin_dir/vibe" ]; then
         previous_target="$(resolve_binary_path "$stable_bin_dir/vibe" || true)"
         local current_protocol=""
         current_protocol="$(
@@ -582,6 +611,14 @@ uv_tool_install() {
                 break
             fi
         done
+        # Installing takes time. Do not hand a revived or changed link to
+        # activation as if we were still bootstrapping an empty destination.
+        if [ -n "$repair_generation" ] && { [ -e "$stable_bin_dir/vibe" ] ||
+            [ "$(marked_launcher_generation "$stable_bin_dir/vibe")" != "$repair_generation" ]; }; then
+            warn "Refusing to replace a changed vibe entrypoint in $stable_bin_dir"
+            rm -rf -- "$generation_root"
+            return 1
+        fi
         if [ -n "$activation_owner" ]; then
             if ! (
                 cd "$AVIBE_RUNTIME_HOME" || exit 1
@@ -618,6 +655,9 @@ uv_tool_install() {
         fi
         VIBE_TOOL_BIN_DIR="$stable_bin_dir"
         VIBE_BIN_PATH="$stable_bin_dir/vibe"
+        if [ -n "$repair_generation" ]; then
+            success "Repaired dangling vibe launcher: $VIBE_BIN_PATH"
+        fi
         rm -f -- "$generation_root/.avibe-installing" || warn "Could not remove the completed installer marker"
         return 0
     fi
