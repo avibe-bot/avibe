@@ -29,9 +29,9 @@ from vibe.authorization import (
 )
 
 
-def preview_caller() -> dict[str, Any]:
-    """Carry this CLI invocation's authority, not a daemon's or the target Session's."""
-    authority = require_instance_role(None, "owner")
+def preview_caller(context: AuthorizationContext | None = None) -> dict[str, Any]:
+    """Carry the invocation's explicit Web or ambient CLI authority, never the target Session's."""
+    authority = require_instance_role(context, "owner")
     if not authority.is_remote:
         return {"kind": "local"}
     metadata = metadata_with_resource_user_context({}, authority)

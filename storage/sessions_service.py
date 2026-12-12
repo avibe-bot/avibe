@@ -2911,6 +2911,9 @@ def _delete_agent_session_rows(
         )
         if not removed:
             raise RuntimeError(f"claimed Session {session_id} disappeared during teardown")
+        from storage import restore_points
+
+        restore_points.release_session(conn, session_id)
         conn.execute(session_who_lines.delete().where(session_who_lines.c.session_id == session_id))
         deleted += 1
     return deleted

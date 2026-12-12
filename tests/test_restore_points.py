@@ -1,0 +1,438 @@
+"""Restore points own a private copy, not a cut in mutable transcript storage."""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from alembic import command
+import httpx
+import pytest
+from sqlalchemy import select
+
+from core.agent_core.agent.loop import Agent
+from core.agent_core.harness.context import compaction_payload, memo_item
+from core.agent_core.harness.projection import context_view
+from core.agent_core.messages import ImageBlock, ThinkingBlock, ToolCallBlock, ToolResultMessage, UserMessage, text
+from core.handlers import restore_points as service
+from core.internal_server import create_app
+from core.session_turns import SessionTurnManager
+from modules.agents.vibey.media import MediaSnapshots
+from storage import messages_service, migrations, restore_points as store, sqlite_slimming
+from storage.agent_transcript import SQLiteTranscriptStore
+from storage.context_versions import PointError, _PENDING_INPUT, capture, decode
+from storage.models import agent_sessions, messages
+from storage.sessions_service import RECLAIM_PAUSE, _delete_agent_session_rows
+from tests.agent_core.fakes import SELECTION, FakeJobHost, FakeModelRouter, FakeTool, ScriptedProvider, assistant
+from tests.test_payload_blobs import _compact_event_row
+from tests.test_source_filter_log import _client
+from tests.test_vibey_agent import _Harness, _SCOPES, _insert_session, _owner_settled, engine, session  # noqa: F401
+
+
+def test_migration_upgrade_downgrade_and_indexed_eviction(tmp_path):
+    from storage.db import create_sqlite_engine
+
+    path = tmp_path / "vibe.sqlite"
+    previous, current = "20261209_0110", "20261213_0111"
+    migrations.run_migrations(path, revision=previous)
+    assert migrations.preflight_database(path, revision=current).backup_omitted
+    migrations.run_migrations(path, revision=current)
+    config = migrations.alembic_config(path)
+    db = create_sqlite_engine(path)
+    with db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO context_versions VALUES ('v',x'00',1)")
+        conn.exec_driver_sql("INSERT INTO restore_points VALUES ('p','s','v','manual','test','now')")
+        conn.exec_driver_sql("INSERT INTO restore_point_budget VALUES (1,1025,'','')")
+        for query, params in ((store._OLDEST, ("auto_before_edit", "incoming")),
+                              ("SELECT 1 FROM restore_points WHERE version_id=? LIMIT 1", ("v",)),
+                              ("SELECT id FROM context_versions WHERE id>? ORDER BY id LIMIT 64", ("",)),
+                              (store._LIST, ("s", 20)), (store._LABEL_PAGE, ("", 64)),
+                              (str(_PENDING_INPUT), {"sid": "s"})):
+            plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + query, params))
+            assert "SEARCH" in plan and "SCAN " not in plan and "TEMP B-TREE" not in plan
+    command.downgrade(config, previous)
+    with db.connect() as conn:
+        assert not conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE name IN "
+                                        "('restore_points','context_versions','restore_point_budget')").first()
+    command.upgrade(config, current)
+    with db.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE restore_points")
+    command.downgrade(config, previous)
+    db.dispose()
+
+
+def _input(engine, sid, value):
+    with engine.begin() as conn:
+        return messages_service.append(conn, session_id=sid, scope_id=_SCOPES["avibe"], platform="avibe",
+                                       author="user", message_type="user", text=value)["id"]
+
+
+def _capture(engine, sid):
+    with engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        return capture(conn, sid)
+
+
+def _save(engine, sid, *, kind="manual", version=None):
+    version = version or _capture(engine, sid)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        return store.save(conn, sid, version, kind=kind, label="saved")
+
+
+async def test_no_point_dry_tick_matches_master_in_both_modes(engine, session, tmp_path):
+    # Measured on an independent master checkout at 787bff5d18. Includes the
+    # system, tool declaration, messages, cache breakpoints and thread plan.
+    expected = "9508d935c151dba2806b4d981cd795e482e67f088ed550678f3e6151463ba520"
+    transcript = SQLiteTranscriptStore(engine)
+    mid = _input(engine, session, "ordinary input")
+    await transcript.consume_input(session, mid, UserMessage((text("ordinary input"),)))
+    await transcript.append_response(session, assistant("reply"), final=True)
+    probe = Agent(session_id=session, models=FakeModelRouter(ScriptedProvider([])), tools=(FakeTool(),), hooks=(),
+                  store=transcript, jobs=FakeJobHost(), cwd=str(tmp_path), system="ordinary system")
+    for enabled in (False, True):
+        with engine.begin() as conn:
+            store.set_enabled(conn, enabled)
+        preview = await probe.dry_tick(selected=SELECTION)
+        assert hashlib.sha256(preview.wire.body).hexdigest() == expected
+    # Corrupt optional storage must not poison startup or ordinary request projection.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE context_versions")
+    assert migrations.background_tables_ready()
+    assert hashlib.sha256((await probe.dry_tick(selected=SELECTION)).wire.body).hexdigest() == expected
+
+
+async def test_effective_copy_round_trips_exact_dry_wire_and_survives_online_slim(engine, session, tmp_path):
+    transcript = SQLiteTranscriptStore(engine)
+    snapshots = MediaSnapshots(engine, tmp_path / "images")
+    token = await snapshots.snapshot(b"image bytes", "image/png", session_id=session)
+    mid = _input(engine, session, "typed only")
+    await transcript.consume_input(session, mid, UserMessage((text("environment + typed only"), ImageBlock("image/png", token))))
+    calls = (ToolCallBlock("a", "read", {"z": 1, "a": 2}, native_id="native", signature="tool proof"),
+             ToolCallBlock("b", "echo"))
+    signature = "private" * 100
+    response = replace(assistant("", calls=calls), content=(ThinkingBlock("thought", signature),
+                       ThinkingBlock("", "redacted", redacted=True), *calls))
+    reply = await transcript.append_response(session, response, final=False, metadata={
+        "hosted_call_unretained": True, "hosted_render_epoch": 2, "hosted_render_rule": 3,
+        "hosted_render_omitted": ["earlier"],
+    })
+    with pytest.raises(PointError, match="busy"):
+        _capture(engine, session)
+    details = {"skills": [{"name": "fixture"}]}
+    result = await transcript.append_tool_result(session, ToolResultMessage("b", "echo", (text("old"),)), details=details)
+    other = await transcript.append_tool_result(session, ToolResultMessage("a", "read", (text("abc" * 1500),)), details={})
+    await transcript.append_payload(session, "context_edit", {"version": 1, "target_event_id": result.row_id,
+                                    "replacement": {"text": "edited"}, "reason": "fit_tool_result"})
+    await transcript.append_payload(session, "agent_state", {"version": 1, "state": {"hook": 42}})
+    view = context_view(await transcript.load(session))
+    checkpoint = compaction_payload(view, 1, mode="normal", reason="threshold", checkpoint="now", state=["environment"],
+                                    earlier_record=None, tokens_before=4000, threshold=1000, window=32000,
+                                    summarizer=None, usage=None, mind="mind", memo=[memo_item(1, "typed only")], turn_inputs=[1])
+    await transcript.append_payload(session, "compaction", checkpoint)
+    with engine.begin() as conn:
+        _compact_event_row(conn, other.row_id)
+    probe = Agent(session_id=session, models=FakeModelRouter(ScriptedProvider([])), tools=(), hooks=(), store=transcript,
+                  jobs=FakeJobHost(), cwd=str(tmp_path), system="fixture system")
+    # Compare detached previews on both sides: an unbounded live preview
+    # additionally plans an Anthropic continuation, which is Session-owned.
+    baseline = await probe.dry_tick(selected=SELECTION, media_loader=snapshots,
+                                    entries=(await transcript.load_for_preview(session)).entries)
+    assert baseline.wire and signature.encode() in baseline.wire.body
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+    before = context_view((await transcript.load_for_preview(session)).entries)
+    pid = _save(engine, session)
+    with engine.begin() as conn:
+        vid, body = conn.exec_driver_sql("SELECT v.id,v.body FROM context_versions v JOIN restore_points p "
+                                        "ON v.id=p.version_id WHERE p.id=?", (pid,)).one()
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(status="archived"))
+    sqlite_slimming.run_slim(engine, compact=False)
+    with engine.connect() as conn:
+        assert signature not in "".join(conn.scalars(select(messages.c.content_json).where(messages.c.session_id == session)))
+        assert conn.exec_driver_sql("SELECT body FROM context_versions WHERE id=?", (vid,)).scalar_one() == body
+    document, restored = decode(vid, body)
+    assert document["compaction"]["payload"] == checkpoint
+    projected = context_view(restored)
+    assert projected.state == {"hook": 42}
+    assert projected.edited == {result.row_id} and not projected.cleared
+    assert projected.compaction.created_at == before.compaction.created_at is not None
+    assistant_row, _, tool = [entry for entry, _ in projected.units[-1].entries]
+    assert tool.payload["details"] == details
+    assert tool.created_at == before.units[-1].entries[-1][0].created_at is not None
+    msg = assistant_row.message
+    assert msg.hosted_call_unretained and msg.transcript_row_id == reply.row_id
+    assert (msg.hosted_render_epoch, msg.hosted_render_rule, msg.hosted_render_omitted) == (2, 3, ("earlier",))
+    assert document["units"][0][0]["input"] == {"type": "user", "typed": "typed only"}
+    assert document["display"] == [mid] and token in document["media"]
+    group = document["units"][1]
+    assert [item["message"]["tool_call_id"] for item in group[1:]] == ["a", "b"]
+    assert group[-1]["message"]["content"][0]["text"] == "edited"
+    after = await probe.dry_tick(entries=restored, selected=SELECTION, media_loader=snapshots)
+    assert after.request.messages == baseline.request.messages
+    assert after.wire.body == baseline.wire.body
+
+
+async def test_legacy_hosted_omission_preserves_signed_successor_wire(engine, session):
+    from core.agent_core.ai.preview import preview_wire_request
+    from core.agent_core.ai.provider import ModelEndpoint, ModelRequest
+    from core.agent_core.messages import AssistantMessage, HostedAction, HostedRecord, HostedSummary, Origin
+    from tests.agent_core.ai.test_hosted_transform import SOURCE, _hosted
+
+    transcript = SQLiteTranscriptStore(engine)
+    await transcript.consume_input(session, _input(engine, session, "go"), UserMessage((text("go"),)))
+    origin = Origin("anthropic", "anthropic", "claude-opus-5-5")
+    pending = _hosted("pending", "web_search", HostedAction("search", queries=("q",)), HostedRecord(status="pending"))
+    first = await transcript.append_response(session, AssistantMessage(
+        (ThinkingBlock("", "opaque", redacted=True), ToolCallBlock("client", "read"), pending),
+        origin, "tool_use", hosted_summary=HostedSummary(), source_identity="identity",
+    ), final=False)
+    tool = await transcript.append_tool_result(session, ToolResultMessage("client", "read", (text("old"),)), details={})
+    await transcript.append_payload(session, "context_edit", {"version": 1, "target_event_id": tool.row_id,
+                                    "replacement": {"text": "cleared"}, "reason": "clear_old_tool_result"})
+    await transcript.append_response(session, AssistantMessage(
+        (ThinkingBlock("thinking", "signed"), text("next")), origin, "stop", source_identity="identity",
+    ), final=True, metadata={"hosted_render_epoch": 2, "hosted_render_rule": 3, "hosted_render_omitted": [first.row_id]})
+    endpoint = ModelEndpoint("anthropic", "http://model.invalid", origin.model, "", provider="anthropic",
+                             source_id=SOURCE, source_identity="identity", opaque_refused=frozenset({("identity", "hosted")}))
+    request = ModelRequest(endpoint=endpoint, system="same", tools=(), max_tokens=256, cache="none",
+                           messages=context_view(await transcript.load(session)).messages)
+    baseline = await preview_wire_request(request, gateway=True)
+    assert b"(no result)" not in baseline.body and b"signed" in baseline.body
+    version = _capture(engine, session)
+    restored = context_view(decode(version.id, version.body)[1])
+    assert restored.cleared == restored.edited == {tool.row_id}
+    replay = await preview_wire_request(replace(request, messages=restored.messages), gateway=True)
+    assert replay.body == baseline.body
+
+
+def test_caps_dedup_archive_hard_delete_and_gc(engine, session, monkeypatch):
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+        _insert_session(conn, "ses_other", _SCOPES["avibe"])
+        _insert_session(conn, "ses_main", _SCOPES["avibe"])
+    _save(engine, "ses_main")
+    with engine.begin() as conn:
+        bot_point = store.points(conn, "ses_main")[0]
+        assert bot_point["kind"] == "manual"
+        store.remove(conn, "ses_main", bot_point["id"])
+    first = _save(engine, session, kind="auto_before_return")
+    manual = _save(engine, "ses_other")
+    for _ in range(20):
+        _save(engine, session)
+    with pytest.raises(PointError, match="limit"):
+        _save(engine, session)
+    with engine.begin() as conn:
+        assert first not in {p["id"] for p in store.points(conn, session)}
+        assert len(store.points(conn, session)) == 20
+        assert conn.exec_driver_sql("SELECT count(*) FROM context_versions").scalar_one() == 1
+        query = select(agent_sessions.c.id).where(agent_sessions.c.id == session)
+        _delete_agent_session_rows(conn, query, reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None)
+        assert not store.points(conn, session)
+        assert store.points(conn, "ses_other")[0]["id"] == manual
+    _save(engine, "ses_other", kind="auto_before_return")
+    newest = _save(engine, "ses_other", kind="auto_before_edit")
+    with engine.connect() as conn:
+        monkeypatch.setattr(store, "MAX_BYTES", conn.exec_driver_sql("SELECT used FROM restore_point_budget").scalar_one())
+    last = _save(engine, "ses_other")
+    with engine.begin() as conn:
+        assert {p["id"] for p in store.points(conn, "ses_other")} == {manual, newest, last}
+        budget = conn.exec_driver_sql("SELECT used FROM restore_point_budget").scalar_one()
+    monkeypatch.setattr(store, "MAX_BYTES", budget - store.LABEL_BYTES)
+    with pytest.raises(PointError, match="limit"):
+        _save(engine, "ses_other")
+    with engine.begin() as conn:
+        assert {p["id"] for p in store.points(conn, "ses_other")} == {manual, newest, last}
+        store.set_enabled(conn, False)
+        conn.exec_driver_sql("DELETE FROM agent_sessions WHERE id='ses_other'")  # older writer, no release hook
+    store.maintain(engine)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM context_versions").scalar_one() == 0
+        assert conn.exec_driver_sql("SELECT used FROM restore_point_budget").scalar_one() == 0
+
+
+@pytest.fixture
+def manager(engine, session, tmp_path):
+    harness = _Harness(engine, tmp_path, "avibe", [])
+    controller = harness.controller
+    controller.agent_service = SimpleNamespace(agents={"vibey": harness.agent})
+    turns = SessionTurnManager(controller)
+    turns._engine = engine
+    turns._resume_post_terminal = AsyncMock()
+    controller.session_turns = turns
+    return turns
+
+
+async def test_busy_fence_stale_head_and_ipc_authority(engine, session, manager):
+    data = {"session_id": session, "action": "create", "payload": {}, "language": "zh", "caller": {"kind": "local"}}
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+    assert (await service.handle(manager, {**data, "caller": None}))["code"] == "not_owner"
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(agent_backend="codex"))
+    assert (await service.handle(manager, data))["code"] == "not_vibey"
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(agent_backend="vibey"))
+    manager.in_flight[session] = object()
+    assert (await service.handle(manager, data))["code"] == "busy"
+    manager.in_flight.clear()
+    async with manager.controller.agent_service.agents["vibey"]._held(session):
+        assert (await service.handle(manager, data))["code"] == "busy"
+    assert session not in manager._resetting_conversations
+    version = _capture(engine, session)
+    await SQLiteTranscriptStore(engine).consume_input(session, _input(engine, session, "new"), UserMessage((text("new"),)))
+    with pytest.raises(PointError, match="stale_head"):
+        _save(engine, session, version=version)
+    with engine.connect() as conn:
+        assert not store.points(conn, session)
+
+
+def test_local_price_difference_and_private_query_boundary(engine, session):
+    from config import paths
+    from core.handlers.model_hub.pricing import PRICE_OVERRIDE_FILENAME
+    from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
+    from vibe.authorization import instance_owner_context
+
+    (paths.get_state_dir() / PRICE_OVERRIDE_FILENAME).write_text(json.dumps({"models": {
+        "cached": {"input": 5, "output": 4, "cache_read": 1}, "fresh": {"input": 5, "output": 4},
+    }}))
+    with engine.begin() as conn:
+        for model, expected in (("fresh", 0.5), ("cached", 0.4)):
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(model=model, agent_name=""))
+            assert service._estimate(conn, session, 100_000) == expected
+    for table in ("context_versions", "restore_points", "restore_point_budget"):
+        with pytest.raises(ReadOnlyQueryError):
+            run_read_only_query(f"select * from {table}", page_request=None, db_path=paths.get_sqlite_state_path(),
+                                user_context=instance_owner_context())
+
+
+async def test_accepted_input_stays_busy_even_after_its_turn_ends(engine, session, tmp_path):
+    harness = _Harness(engine, tmp_path, "avibe", [])
+    pending = harness.request("interrupt me")
+    harness.controller._native_start(pending.context)
+    with pytest.raises(PointError, match="busy"):
+        _capture(engine, session)
+    _owner_settled(engine, pending)
+    with pytest.raises(PointError, match="busy"):
+        _capture(engine, session)
+
+
+async def test_healthy_point_stays_visible_if_live_media_is_missing(engine, session, manager):
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+
+    _pair_instance()
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+    pid = _save(engine, session)
+    await SQLiteTranscriptStore(engine).consume_input(
+        session, _input(engine, session, "image"), UserMessage((ImageBlock("image/png", "missing"),)),
+    )
+    request = {"session_id": session, "action": "list", "payload": {}, "language": "en",
+               "caller": {"kind": "remote", "resource_user_context": _snapshot("member")}}
+    assert (await service.handle(manager, request))["code"] == "not_owner"
+    request["caller"]["resource_user_context"] = _snapshot("owner")
+    result = await service.handle(manager, request)
+    assert not result["present_is_point"] and result["points"][0]["id"] == pid
+    preview = await service.handle(manager, {**request, "action": "preview-return", "payload": {"point_id": pid}})
+    assert not preview["present_is_point"] and preview["messages_removed"] == 1
+    assert (await service.handle(manager, {**request, "action": "create"}))["code"] == "unavailable"
+
+
+def test_auto_eviction_skips_incoming_point_and_rolls_back_at_batch_limit(engine, session, monkeypatch):
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+        # The same version across 65 labels never frees payload bytes. The 65th
+        # label would require more than a single writer budget.
+        for i in range(4):
+            _insert_session(conn, f"ses_auto{i}", _SCOPES["avibe"])
+    version = _capture(engine, session)
+    with engine.begin() as conn:
+        for i in range(65):
+            store.save(conn, f"ses_auto{i // 20}", version, kind="auto_before_edit", label="auto")
+        conn.exec_driver_sql("UPDATE restore_points SET created_at='2099-01-01'")  # clock moved backwards
+        used = conn.exec_driver_sql("SELECT used FROM restore_point_budget").scalar_one()
+    monkeypatch.setattr(store, "MAX_BYTES", len(version.body) + store.LABEL_BYTES)
+    with pytest.raises(PointError, match="limit"):
+        _save(engine, session)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM restore_points").scalar_one() == 65
+        assert conn.exec_driver_sql("SELECT used FROM restore_point_budget").scalar_one() == used
+    monkeypatch.setattr(store, "MAX_BYTES", used)
+    pid = _save(engine, session, kind="auto_before_edit")
+    with engine.connect() as conn:
+        assert store.points(conn, session)[0]["id"] == pid
+        assert conn.exec_driver_sql("SELECT count(*) FROM restore_points").scalar_one() == 65
+
+
+SETTING = "/api/settings/experimental/restore-points"
+
+
+@pytest.mark.parametrize("role", ["owner", "member"])
+def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_path, manager, monkeypatch, role):
+    from vibe import internal_client
+
+    client, options = _client(tmp_path, role)
+    path = f"/api/sessions/{session}/restore-points"
+    routes = [(client.get, path), (client.post, path), (client.post, path + "/preview-return"),
+              (client.patch, path + "/p"), (client.delete, path + "/p")]
+    if role != "owner":
+        for method, url in [*routes, (client.put, SETTING), (client.get, SETTING)]:
+            response = method(url, **options)
+            assert response.status_code == 403 and response.get_json()["code"] == "not_owner"
+        return
+    assert client.get(SETTING, **options).get_json() == {"enabled": False}
+    ipc = AsyncMock(side_effect=AssertionError("no controller call while off"))
+    monkeypatch.setattr(internal_client, "restore_points", ipc)
+    for method, url in routes:
+        assert method(url, **options).get_json()["code"] == "feature_off"
+    ipc.assert_not_called()
+    assert client.put(SETTING, json={"enabled": True}, **options).get_json() == {"enabled": True}
+    app = create_app(manager.controller)
+
+    async def send(data):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://controller") as ipc:
+            return (await ipc.post("/internal/restore-points", json=data)).json()
+
+    monkeypatch.setattr(internal_client, "restore_points", send)
+    _input(engine, session, "private fixture body")
+    assert client.post(path, content=b"bad body", **options).status_code == 400
+    saved = client.post(path, json={"label": None}, **options).get_json()
+    assert saved["ok"], saved
+    pid = saved["point_id"]
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_other", _SCOPES["avibe"])
+    other = "/api/sessions/ses_other/restore-points"
+    for route, method, body in (("/preview-return", client.post, {"point_id": pid}),
+                                ("/" + pid, client.patch, {"label": "other"}), ("/" + pid, client.delete, {})):
+        refused = method(other + route, json=body, **options)
+        assert refused.status_code == 404 and refused.get_json()["code"] == "not_found"
+    for label in ("line\nbreak", "\x1bcontrol", "\x7f", "nul\0"):
+        assert client.patch(path + "/" + pid, json={"label": label}, **options).status_code == 400
+        assert client.post(path, json={"label": label}, **options).status_code == 400
+    assert client.patch(path + "/" + pid, json={"label": "custom"}, **options).get_json()["ok"]
+    listing = client.get(path, **options).get_json()
+    assert listing["present_is_point"] and listing["points"][0]["label"] == "custom"
+    assert "private fixture" not in json.dumps(listing)
+    _input(engine, session, "second displayed input")
+    preview = client.post(path + "/preview-return", json={"point_id": pid}, **options).get_json()
+    assert not preview["present_is_point"] and preview["messages_removed"] == 1
+    assert "cost_usd" in preview and "tokens" in preview and "private fixture" not in json.dumps(preview)
+    manager.in_flight[session] = object()
+    assert client.post(path + "/preview-return", json={"point_id": pid}, **options).get_json()["busy_reason"] == "busy"
+    manager.in_flight.clear()
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(status="archived"))
+    assert client.get(path, **options).get_json()["points"][0]["id"] == pid
+    for method, url in ((client.post, path), (client.patch, path + "/" + pid), (client.delete, path + "/" + pid)):
+        assert method(url, json={"label": "test"}, **options).get_json()["code"] == "archived"
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(status="active"))
+    assert client.delete(path + "/" + pid, **options).get_json()["ok"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE restore_points")
+    assert migrations.background_tables_ready()
+    app = create_app(manager.controller)
+    assert client.get(path, **options).get_json()["code"] == "unavailable"
+    assert client.get(SETTING, **options).status_code == 200
