@@ -195,4 +195,57 @@ describe('ApiProvider expected error codes', () => {
     expect(caught).toMatchObject({ status: 409, code, message });
     expect(showToast).toHaveBeenCalledExactlyOnceWith(message, 'error');
   });
+
+  it('handles 200, silent 404 not_found, and transient 503 on single-definition Harness GETs', async () => {
+    const api = await mountApi();
+
+    for (const [method, segment, key] of [
+      ['getHarnessTask', 'tasks', 'task'],
+      ['getHarnessWatch', 'watches', 'watch'],
+    ] as const) {
+      const read = api[method] as (
+        id: string,
+        opts?: { handleError?: boolean },
+      ) => Promise<Record<string, unknown>>;
+
+      apiFetch.mockResolvedValueOnce(Response.json({ ok: true, [key]: { id: 'def/1' } }));
+      await expect(read('def/1')).resolves.toEqual({ ok: true, [key]: { id: 'def/1' } });
+      expect(apiFetch).toHaveBeenLastCalledWith(`/api/harness/${segment}/def%2F1`);
+
+      // 404 not_found rejects with ApiError(404) without global toast or console.error
+      // on both interactive initial loads and silent background polls.
+      apiFetch.mockResolvedValueOnce(codedError('not_found', 404));
+      await expect(read('def-1')).rejects.toMatchObject({ status: 404, code: 'not_found' });
+      expect(showToast, `${method} initial 404`).not.toHaveBeenCalled();
+      expect(consoleError, `${method} initial 404`).not.toHaveBeenCalled();
+
+      apiFetch.mockResolvedValueOnce(codedError('not_found', 404));
+      await expect(read('def-1', { handleError: false })).rejects.toMatchObject({
+        status: 404,
+        code: 'not_found',
+      });
+      expect(showToast, `${method} silent 404`).not.toHaveBeenCalled();
+      expect(consoleError, `${method} silent 404`).not.toHaveBeenCalled();
+
+      // Transient 503 on a silent background poll MUST still reject with status 503
+      // (never silently resolve with an error body) while staying quiet.
+      apiFetch.mockResolvedValueOnce(
+        Response.json({ ok: false, error: 'database busy' }, { status: 503 }),
+      );
+      await expect(read('def-1', { handleError: false })).rejects.toMatchObject({ status: 503 });
+      expect(showToast, `${method} silent 503`).not.toHaveBeenCalled();
+      expect(consoleError, `${method} silent 503`).not.toHaveBeenCalled();
+
+      // Interactive initial 503 still surfaces one toast and console.error.
+      apiFetch.mockResolvedValueOnce(
+        Response.json({ ok: false, error: 'database busy' }, { status: 503 }),
+      );
+      await expect(read('def-1')).rejects.toMatchObject({ status: 503 });
+      expect(showToast, `${method} initial 503`).toHaveBeenCalledTimes(1);
+      expect(consoleError, `${method} initial 503`).toHaveBeenCalledTimes(1);
+
+      showToast.mockClear();
+      consoleError.mockClear();
+    }
+  });
 });

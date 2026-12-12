@@ -323,7 +323,12 @@ def test_complete_registered_api_management_inventory():
     # + 1 Standard Vault TOTP code generation route (Member, matching Vault secret use; handler enforces per-secret ACL).
     # + 1 Desktop Vault handoff event (Member namespace, with instance management checked by the handler).
     # + 2 Standard Vault owner view/copy routes (Member floor; service enforces instance management and WebAuthn Passkey verification).
-    assert len(endpoints) == 440
+    # + 2 single-definition Harness GET routes (Member namespace, matching GET /api/harness/tasks, /watches, and /runs/{run_id}).
+    assert len(endpoints) == 442
+    assert ("GET", "/api/harness/tasks/{task_id}") in endpoints
+    assert http_authorization_policy("GET", "/api/harness/tasks/task-1").minimum_role == "member"
+    assert ("GET", "/api/harness/watches/{watch_id}") in endpoints
+    assert http_authorization_policy("GET", "/api/harness/watches/watch-1").minimum_role == "member"
     assert ("POST", "/api/vault/desktop-passkey-handoff") in endpoints
     assert http_authorization_policy("POST", "/api/vault/desktop-passkey-handoff").minimum_role == "member"
     assert ("POST", "/api/vault/secrets/{name}/totp") in endpoints
