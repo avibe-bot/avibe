@@ -100,8 +100,7 @@ async def should_retry_silent_reply(context: MessageContext, engine: Engine, tur
 
 
 async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_id: str) -> bool:
-    """Has this direct Turn accepted typed human input without already replying?"""
-    from core.agent_input import is_voice_input
+    """Has this Turn accepted a direct human message without already replying?"""
     from storage import message_deliveries as deliveries
     from storage.models import MESSAGE_TURN_ID_SQL, messages
 
@@ -130,9 +129,8 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
                 payload = deliveries.execution_delivery_payload(conn, delivery)
                 if (
                     payload["author"] == "user"
-                    and payload["message_kind"] == "original"
+                    and payload["message_kind"] in {"original", "quick_reply", "edited", "unknown"}
                     and payload["text"].strip()
-                    and not is_voice_input(payload["metadata"])
                 ):
                     return True
             return False
