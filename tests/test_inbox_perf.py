@@ -233,6 +233,71 @@ def test_list_inbox_sessions_defers_display_and_turn_subqueries_past_limit(
         engine.dispose()
 
 
+def test_list_inbox_sessions_omits_materialized_hint_before_sqlite_3_35(
+    isolated_state,
+    monkeypatch,
+):
+    """Pre-3.35 SQLite lacks ``AS MATERIALIZED`` syntax; the fallback must omit it
+    from every staged CTE while returning identical rows and preserving single-query execution.
+    """
+    engine = create_sqlite_engine()
+    try:
+        with engine.begin() as conn:
+            scope_p1 = _seed_scope(conn, "p_legacy", "Legacy SQLite")
+            for idx in range(4):
+                sid = f"ses_leg_{idx:02d}"
+                _seed_session(conn, sid, scope_id=scope_p1, title=f"L{idx}")
+                _insert_message(
+                    conn,
+                    msg_id=f"msg_leg_u_{idx:02d}",
+                    scope_id=scope_p1,
+                    session_id=sid,
+                    author="user",
+                    msg_type="user",
+                    text="hi",
+                    created_at=f"2026-06-01T00:{idx:02d}:00.000000Z",
+                )
+                _insert_message(
+                    conn,
+                    msg_id=f"msg_leg_r_{idx:02d}",
+                    scope_id=scope_p1,
+                    session_id=sid,
+                    author="agent",
+                    msg_type="result",
+                    text=f"reply {idx}",
+                    created_at=f"2026-06-01T00:{idx:02d}:30.000000Z",
+                    read_at=None if idx == 2 else f"2026-06-01T00:{idx:02d}:31.000000Z",
+                )
+
+        cursor = "2026-06-01T00:03:30.000000Z|ses_leg_03"
+        with engine.connect() as conn:
+            expected_page1 = messages_service.list_inbox_sessions(conn, platform="avibe", limit=2)
+            expected_page2 = messages_service.list_inbox_sessions(
+                conn, platform="avibe", limit=2, before=cursor
+            )
+
+        monkeypatch.setattr(engine.dialect, "server_version_info", (3, 34, 1))
+        page1, plans1 = _capture_plans(
+            engine,
+            lambda conn: messages_service.list_inbox_sessions(conn, platform="avibe", limit=2),
+        )
+        page2, plans2 = _capture_plans(
+            engine,
+            lambda conn: messages_service.list_inbox_sessions(
+                conn, platform="avibe", limit=2, before=cursor
+            ),
+        )
+
+        assert page1 == expected_page1
+        assert page2 == expected_page2
+        assert len(plans1) == 1
+        assert len(plans2) == 1
+        assert "MATERIALIZED" not in plans1[0][0].upper(), plans1[0][0]
+        assert "MATERIALIZED" not in plans2[0][0].upper(), plans2[0][0]
+    finally:
+        engine.dispose()
+
+
 def test_unread_counts_by_session_filters_excluded_sessions_per_group_and_keeps_orphans(
     isolated_state,
 ):

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 import time
 import uuid
 from datetime import datetime, timezone
@@ -1777,6 +1778,22 @@ def total_unread(
     )
 
 
+def _supports_materialized_cte(conn: Any) -> bool:
+    """True when the connected SQLite library supports ``WITH ... AS MATERIALIZED`` (3.35+)."""
+    dialect = getattr(conn, "dialect", None)
+    if dialect is not None and getattr(dialect, "name", None) != "sqlite":
+        return False
+    version = getattr(dialect, "server_version_info", None)
+    if isinstance(version, tuple) and version:
+        return version >= (3, 35, 0)
+    return sqlite3.sqlite_version_info >= (3, 35, 0)
+
+
+def _staged_cte(stmt: Any, name: str, *, materialized: bool) -> Any:
+    cte = stmt.cte(name)
+    return cte.prefix_with("MATERIALIZED") if materialized else cte
+
+
 def list_inbox_sessions(
     conn: Connection,
     *,
@@ -1878,6 +1895,7 @@ def list_inbox_sessions(
     effective_limit = min(max(int(limit), 1), 100)
     cursor_at, _, cursor_session = before.partition("|") if before else ("", "", "")
     has_cursor = bool(cursor_at and cursor_session)
+    use_materialized = _supports_materialized_cte(conn)
 
     # Archived sessions are hidden everywhere — keep them out of the inbox feed too.
     # Visibility is the ADMISSION list, not "foreground": the runtime's
@@ -1921,7 +1939,9 @@ def list_inbox_sessions(
         ids = func.json_each(json.dumps(list(unread_by_session))).table_valued("value")
         candidates_stmt = candidates_stmt.where(agent_sessions.c.id.in_(select(ids.c.value)))
 
-    candidates_cte = candidates_stmt.cte("inbox_candidates").prefix_with("MATERIALIZED")
+    candidates_cte = _staged_cte(
+        candidates_stmt, "inbox_candidates", materialized=use_materialized
+    )
 
     # Stage 2 (ranking): only sessions with a preview compute last_activity_at
     # (index-only on ix_messages_inbox_activity) and take the top limit + 1 rows.
@@ -1947,7 +1967,9 @@ def list_inbox_sessions(
 
     activity_stmt = select(*ranked_columns).where(*eligible_where)
     if has_cursor:
-        activity_cte = activity_stmt.cte("inbox_activity").prefix_with("MATERIALIZED")
+        activity_cte = _staged_cte(
+            activity_stmt, "inbox_activity", materialized=use_materialized
+        )
         ranked_stmt = (
             select(activity_cte)
             .where(
@@ -1969,7 +1991,7 @@ def list_inbox_sessions(
             )
             .limit(effective_limit + 1)
         )
-    ranked_cte = ranked_stmt.cte("inbox_ranked").prefix_with("MATERIALIZED")
+    ranked_cte = _staged_cte(ranked_stmt, "inbox_ranked", materialized=use_materialized)
 
     # Stage 3 (page enrichment): compute display/turn-state columns that require
     # table reads (messages.author, scopes, last_input_id, unread_count) ONLY for
@@ -2000,11 +2022,12 @@ def list_inbox_sessions(
     elif unread_by_session is None:
         page_input_columns.append(_unread_count_expr(ranked_cte.c.session_id).label("unread_count"))
 
-    page_with_input_cte = (
-        select(*page_input_columns)
-        .select_from(ranked_cte.outerjoin(scopes, scopes.c.id == ranked_cte.c.scope_id))
-        .cte("inbox_page_input")
-        .prefix_with("MATERIALIZED")
+    page_with_input_cte = _staged_cte(
+        select(*page_input_columns).select_from(
+            ranked_cte.outerjoin(scopes, scopes.c.id == ranked_cte.c.scope_id)
+        ),
+        "inbox_page_input",
+        materialized=use_materialized,
     )
 
     # Stage 4 (turn state): resolve the latest input's Turn state once per
@@ -2028,13 +2051,13 @@ def list_inbox_sessions(
             .scalar_subquery(),
         )
     )
-    limited_sessions = (
+    limited_sessions = _staged_cte(
         select(
             page_with_input_cte,
             last_input_turn_state.label("last_input_turn_state"),
-        )
-        .cte("inbox_page")
-        .prefix_with("MATERIALIZED")
+        ),
+        "inbox_page",
+        materialized=use_materialized,
     )
     preview_msg = messages.alias()
     input_msg = messages.alias()
