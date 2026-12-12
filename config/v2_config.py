@@ -3560,6 +3560,50 @@ def _executor_order_kinds_from_payload(
     return None
 
 
+# Flipped to simple by the UI PR (1-C); the released toggle can only configure scripts.
+SOURCE_FILTER_FRESH_MODE = "scripts"
+
+
+@dataclass(frozen=True)
+class SimpleSourceFilter:
+    tools: tuple[str, ...] = ("web_search", "web_fetch")
+    model: str = ""
+    effort: str | None = None
+    prompt: str = field(default="", repr=False)
+    on_failure: str = "block"
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.tools and self.model and self.prompt.strip())
+
+    def to_payload(self) -> dict:
+        return {"tools": list(self.tools), "model": self.model, "effort": self.effort,
+                "prompt": self.prompt, "on_failure": self.on_failure}
+
+    @classmethod
+    def from_payload(cls, value: object) -> "SimpleSourceFilter":
+        if not isinstance(value, dict) or value.keys() != cls().to_payload().keys():
+            raise ValueError("invalid_source_filter_simple")
+        tools = value["tools"]
+        if (not isinstance(tools, list) or any(t not in ("web_search", "web_fetch", "x_search", "read", "bash") for t in tools)
+                or len(set(tools)) != len(tools)):
+            raise ValueError("invalid_source_filter_tools")
+        if value["model"] != "" and (not is_model_hub_model_id(value["model"])
+                                      or _contains_model_hub_credential_material(value["model"])):
+            raise ValueError("invalid_source_filter_model")
+        effort = value["effort"]
+        if effort is not None and (not isinstance(effort, str) or not effort or len(effort) > 64
+                                   or effort != effort.strip() or re.search(r"[\ud800-\udfff]", effort)
+                                   or _contains_model_hub_credential_material(effort)):
+            raise ValueError("invalid_source_filter_effort")
+        if (not isinstance(value["prompt"], str) or len(value["prompt"]) > 2000
+                or re.search(r"[\ud800-\udfff]", value["prompt"])):
+            raise ValueError("invalid_source_filter_prompt")
+        if value["on_failure"] not in ("block", "pass"):
+            raise ValueError("invalid_source_filter_on_failure")
+        return cls(tuple(tools), value["model"], effort, value["prompt"], value["on_failure"])
+
+
 @dataclass(frozen=True)
 class ModelHubSourceFilterPolicy:
     """Turn-scoped experiment settings; the legacy boolean is only a downgrade shadow."""
@@ -3567,10 +3611,21 @@ class ModelHubSourceFilterPolicy:
     enabled: bool = False
     scope: str = "selected"
     session_ids: tuple[str, ...] = ()
+    mode: str | None = None  # None preserves the released three-field policy on unrelated saves.
+    simple: SimpleSourceFilter = field(default_factory=SimpleSourceFilter)
+
+    @property
+    def effective_mode(self) -> str:
+        return self.mode or ("scripts" if self.enabled else SOURCE_FILTER_FRESH_MODE)
+
+    @property
+    def legacy_enabled(self) -> bool:
+        # A boolean-only reader must never launch scripts in place of simple mode.
+        return self.enabled and self.scope == "all" and self.effective_mode == "scripts"
 
     @classmethod
     def from_payload(cls, payload: object) -> "ModelHubSourceFilterPolicy":
-        if not isinstance(payload, dict) or set(payload) != {"enabled", "scope", "session_ids"}:
+        if not isinstance(payload, dict) or set(payload) - {"mode", "simple"} != {"enabled", "scope", "session_ids"}:
             raise ValueError("source_filter_policy must contain enabled, scope and session_ids")
         if not isinstance(payload["enabled"], bool) or payload["scope"] not in ("selected", "all"):
             raise ValueError("invalid source_filter_policy enabled or scope")
@@ -3579,12 +3634,35 @@ class ModelHubSourceFilterPolicy:
             not isinstance(value, str) or not re.fullmatch(r"ses[A-Za-z0-9_-]{1,124}", value) for value in ids
         ):
             raise ValueError("invalid source_filter_policy session_ids")
-        return cls(payload["enabled"], payload["scope"], tuple(dict.fromkeys(ids)))
+        if "mode" in payload and payload["mode"] not in ("scripts", "simple"):
+            raise ValueError("invalid_source_filter_mode")
+        simple = SimpleSourceFilter.from_payload(payload["simple"]) if "simple" in payload else SimpleSourceFilter()
+        return cls(payload["enabled"], payload["scope"], tuple(dict.fromkeys(ids)), payload.get("mode"), simple)
+
+    def updated(self, patch: dict) -> "ModelHubSourceFilterPolicy":
+        merged = {**self.to_payload(), **patch}
+        if "simple" in patch:
+            if not isinstance(patch["simple"], dict):
+                raise ValueError("invalid_source_filter_simple")
+            merged["simple"] = {**self.simple.to_payload(), **patch["simple"]}
+        if self.enabled and merged["enabled"] is False:
+            # An upgraded script user switching off temporarily is not a fresh setup.
+            merged.setdefault("mode", self.effective_mode)
+        elif not self.enabled and merged["enabled"] and self.effective_mode == "simple":
+            merged.setdefault("mode", "simple")
+        return self.from_payload(merged)
 
     def to_payload(self) -> dict:
-        return {"enabled": self.enabled, "scope": self.scope, "session_ids": list(self.session_ids)}
+        out = {"enabled": self.enabled, "scope": self.scope, "session_ids": list(self.session_ids)}
+        if self.mode is not None:
+            out["mode"] = self.mode
+        if self.mode is not None or self.simple != SimpleSourceFilter():
+            out["simple"] = self.simple.to_payload()
+        return out
 
     def includes(self, session_id: str | None) -> bool:
+        if self.effective_mode == "simple" and not self.simple.ready:
+            return False
         return bool(self.enabled and session_id and (self.scope == "all" or session_id in self.session_ids))
 
 
@@ -3661,7 +3739,7 @@ class ModelHubHostedToolConfig:
                 # Never widen a damaged selected policy via the released all-session boolean.
                 logger.warning("Config 'model_hub.hosted_tools.web_search.source_filter_policy' is damaged; it is off")
                 policy = ModelHubSourceFilterPolicy()
-            source_filter = policy.enabled and policy.scope == "all"
+            source_filter = policy.legacy_enabled
         # Only the fields this tool knows are read; another tool's field was ignored above. A field is decided by its
         # presence: the writer omits an unset one, so a present null is damage and goes through the grammar.
         has_order = "executor_order" in known and "executor_order" in payload
@@ -3705,7 +3783,7 @@ class ModelHubHostedToolConfig:
         if not self.prefer_native:
             out["prefer_native"] = False
         policy = self.effective_source_filter
-        if policy.enabled and policy.scope == "all":
+        if policy.legacy_enabled:
             out["source_filter"] = True
         if self.source_filter_policy is not None:
             # Older releases ignore the policy. Selected scope must NEVER leave a global true shadow.

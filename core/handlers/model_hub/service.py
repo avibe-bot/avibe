@@ -36,7 +36,6 @@ from config.v2_config import (
     is_model_hub_model_id,
     model_hub_fixed_menu_ids,
     ModelHubHostedToolConfig,
-    ModelHubSourceFilterPolicy,
     ModelHubMenuConfig,
     ModelHubModelConfig,
     ModelHubRouteConfig,
@@ -179,6 +178,7 @@ from . import hosted_tools as hosted_tools_module
 from .search_services import ServiceCooldowns
 from .source_filter_log import set_sink as set_rewrite_log_sink
 from .source_filter import SOURCE_FILTER_TOOLS, SourceFilterHooks, filtered_call, record_for
+from .source_filter_rewrite import RewriteRunner
 from .search_chain import SearchChain
 from .hosted_tools import (
     ExecutorCandidate,
@@ -7889,8 +7889,13 @@ class ModelHubService:
         turn: TurnHostedTools | None,
         language: str = "en",
     ) -> dict:
-        """Run one proxied call; under the turn's source filter, between the owner's hook scripts."""
+        """Run a proxy call under its Turn's exclusive policy; never run scripts in simple mode."""
 
+        if turn is not None and turn.rewrite is not None:
+            answer = await self._run_hosted_tool(tool, payload, turn=turn, language=language)
+            if tool not in turn.rewrite.config.tools:
+                return answer
+            return await turn.rewrite.hosted(tool, answer, lambda key, **params: i18n_t(key, language, **params))
         if turn is None or not turn.source_filter or tool not in SOURCE_FILTER_TOOLS or tool not in turn.tools:
             return await self._run_hosted_tool(tool, payload, turn=turn, language=language)
         try:
@@ -7936,7 +7941,9 @@ class ModelHubService:
         policy = setting.effective_source_filter
         entries = self._source_filter_entries(policy.session_ids)
         return {
-            **policy.to_payload(), "selected_sessions": entries, "selected_count": len(entries),
+            **policy.to_payload(), "mode": policy.effective_mode, "simple": policy.simple.to_payload(),
+            "simple_ready": policy.simple.ready, "x_search_supported": True,
+            "selected_sessions": entries, "selected_count": len(entries),
             "eligible_count": sum(entry["selectable"] for entry in entries),
             **self._source_filter_hooks.status(),
         }
@@ -7960,16 +7967,17 @@ class ModelHubService:
 
     async def set_source_filter(self, payload: object) -> dict:
         """Merge only supplied fields. Off retains scope/list; the next Turn freezes the result."""
-        if not isinstance(payload, dict) or not payload or set(payload) - {"enabled", "scope", "session_ids"}:
+        if not isinstance(payload, dict) or not payload or set(payload) - {"enabled", "scope", "session_ids", "mode", "simple"}:
             raise ModelHubError("invalid_parameter", status=400)
         async with self._mutation_lock:
             previous = await asyncio.to_thread(self.store.load)
             setting = hosted_tool_setting(previous, "web_search")
             current = setting.effective_source_filter
             try:
-                policy = ModelHubSourceFilterPolicy.from_payload({**current.to_payload(), **payload})
-            except ValueError:
-                raise ModelHubError("invalid_parameter", status=400) from None
+                policy = current.updated(payload)
+            except ValueError as error:
+                code = str(error) if str(error).startswith("invalid_source_filter_") else "invalid_parameter"
+                raise ModelHubError(code, status=400, detail="modelHub.errors.invalid_parameter") from None
             added = tuple(session_id for session_id in policy.session_ids if session_id not in current.session_ids)
             entries = await asyncio.to_thread(self._source_filter_entries, added)
             if any(not entry["selectable"] for entry in entries):
@@ -7977,7 +7985,7 @@ class ModelHubService:
             if policy != current or setting.source_filter_policy is None:
                 config = await asyncio.to_thread(self._clone_config, previous)
                 config.hosted_tools["web_search"] = replace(
-                    setting, source_filter=policy.enabled and policy.scope == "all", source_filter_policy=policy,
+                    setting, source_filter=policy.legacy_enabled, source_filter_policy=policy,
                 )
                 await self._commit_synced(previous, config)
         return await asyncio.to_thread(self.source_filter_status)
@@ -8466,7 +8474,9 @@ class ModelHubService:
         decision = classify_outcome(replace(outcome, stream_started=False))
         return decision.action in {"fallback", "refresh"}
 
-    def freeze_turn_hosted_tools(self, config: ModelHubConfig, *, session_id: str | None = None) -> TurnHostedTools:
+    def freeze_turn_hosted_tools(
+        self, config: ModelHubConfig, *, session_id: str | None = None, turn_id: str | None = None,
+    ) -> TurnHostedTools:
         """First-resolution snapshot; a Session lookup is needed only when the policy includes it."""
         from core.services.sessions import source_filter_session_eligible
 
@@ -8475,8 +8485,11 @@ class ModelHubService:
         if policy.includes(session_id):
             with get_cached_sqlite_engine().connect() as conn:
                 active = source_filter_session_eligible(conn, session_id)
+        rewrite = None
+        if active and session_id and policy.effective_mode == "simple":
+            rewrite = RewriteRunner(policy.simple, session_id, turn_id, self.source_filter_hooks.gateway)
         return freeze_turn_tools(
-            config, evidence=self.hosted_evidence(), spec_for=hosted_tool_spec, source_filter=active,
+            config, evidence=self.hosted_evidence(), spec_for=hosted_tool_spec, source_filter=active, rewrite=rewrite,
         )
 
     def hosted_tools_for_hop(

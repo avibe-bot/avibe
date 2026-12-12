@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Final, Mapping
 
 if TYPE_CHECKING:
     from .hosted_tools import ImageChoice
+    from .source_filter_rewrite import RewriteRunner
 
 IMAGE_TOOL: Final = "image_generate"
 
@@ -40,6 +41,6 @@ class TurnHostedTools:
     images: tuple[ImageChoice, ...] = ()
     # None denotes the released, activation-off turn shape.
     prefer_native: bool | None = None
-    # Settings › Experimental › Source filter: web_search and web_fetch run only through the gateway, between the
-    # owner's hook scripts (``source_filter.py``). The turn's web_search is then never native (``prefer_native``).
+    # Active and no rewrite runner means the released script policy.
     source_filter: bool = False
+    rewrite: RewriteRunner | None = None

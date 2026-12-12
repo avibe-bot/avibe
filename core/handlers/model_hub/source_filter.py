@@ -109,8 +109,8 @@ class HookAnswer:
     response: Optional[dict[str, Any]]
 
 
-def _hook_error_code(error: Mapping[str, Any]) -> Optional[str]:
-    """The ``code`` of a hook's own output error: the owner's script output, not a provider error envelope."""
+def protocol_error_code(error: Mapping[str, Any]) -> Optional[str]:
+    """Read a local hook or Avibe gateway code, never an upstream provider envelope."""
 
     return _code(error["code"]) if "code" in error else None
 
@@ -327,8 +327,9 @@ def output_of(tool: str, answer: Mapping[str, Any]) -> dict[str, Any]:
         {key: value for key, value in source.items() if key in ("url", "title", "snippet", "page_age")}
         for source in record.get("sources") or () if isinstance(source, Mapping)
     ]
+    search = tool in ("web_search", "x_search")
     if record.get("status") == "completed":
-        if tool == "web_search":
+        if search:
             return {"ok": True, "result": {"results": results}}
         return {"ok": True, "result": {
             "url": record.get("requested_url"),
@@ -337,10 +338,10 @@ def output_of(tool: str, answer: Mapping[str, Any]) -> dict[str, Any]:
             "content": record.get("content", ""),
         }}
     failed: dict[str, Any] = {"ok": False, "error": {
-        "code": record.get("error_code") or ("search_failed" if tool == "web_search" else "fetch_unavailable"),
+        "code": record.get("error_code") or ("search_failed" if search else "fetch_unavailable"),
         "message": record.get("error") or "The call failed.",
     }}
-    if tool == "web_search" and results:
+    if search and results:
         # A search that ended early may keep the sources it found; the model reads them, so the hook sees them too.
         failed["result"] = {"results": results}
     return failed
@@ -381,7 +382,7 @@ def search_record(output: Mapping[str, Any], *, attempts: object = None) -> dict
             "error": error["message"][:HOSTED_ERROR_MAX_CHARS],
             "sources": _sources(partial) if isinstance(partial, dict) else [],
         }
-        if (code := _hook_error_code(error)) is not None:
+        if (code := protocol_error_code(error)) is not None:
             record["error_code"] = code
     if isinstance(attempts, list):
         record["attempts"] = attempts
@@ -409,7 +410,7 @@ def fetch_record_for(output: Mapping[str, Any], *, requested_url: str, attempts:
         error = output["error"]
         url = requested_url[:_FETCH_URL_MAX]
         message = error["message"][:_FETCH_ERROR_MAX]
-        raw = {"status": "failed", "error": message, "content": message, "error_code": _hook_error_code(error)}
+        raw = {"status": "failed", "error": message, "content": message, "error_code": protocol_error_code(error)}
     record = fetch_record(raw, requested_url=url)
     if isinstance(attempts, list):
         record["attempts"] = attempts
@@ -432,7 +433,7 @@ def hook_execution(tool: str, hook: str) -> dict[str, Any]:
 
 
 def record_for(tool: str, output: Mapping[str, Any], *, requested_url: str, attempts: object = None) -> dict[str, Any]:
-    if tool == "web_search":
+    if tool in ("web_search", "x_search"):
         return search_record(output, attempts=attempts)
     return fetch_record_for(output, requested_url=requested_url, attempts=attempts)
 

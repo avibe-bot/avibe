@@ -15,10 +15,18 @@ from typing import Any, Mapping, Sequence
 from core.agent_core.messages import UserMessage, message_from_dict, message_to_dict, text
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.handlers.model_hub.source_filter import PROTOCOL_VERSION, REASON_MAX_CHARS, HookFailed, Say, SourceFilterHooks
+from core.handlers.model_hub.source_filter_rewrite import RewriteFailed, RewriteRunner
+from core.tool_activity import step_id
 
+LocalFilter = SourceFilterHooks | RewriteRunner
 logger = logging.getLogger(__name__)
 LOCAL_TOOL_HOOKS = {"read": "after_read", "bash": "after_bash", "powershell": "after_bash"}
 RECOVERY_MARKER = "source_filter_local"
+
+
+def filters_jobs(hooks: LocalFilter | None) -> bool:
+    """Only commands create recoverable jobs. A read-only policy cannot withhold their output."""
+    return hooks is not None and (not isinstance(hooks, RewriteRunner) or "bash" in hooks.config.tools)
 
 
 def interrupted_local_result(result: ToolResult, say: Say) -> ToolResult:
@@ -39,7 +47,7 @@ def _replacement(output: Mapping[str, Any], result: ToolResult) -> ToolResult:
 
 
 class _AfterLocalTool:
-    def __init__(self, tool: Tool, hooks: SourceFilterHooks, say: Say) -> None:
+    def __init__(self, tool: Tool, hooks: LocalFilter, say: Say) -> None:
         self._tool, self._hooks, self._say = tool, hooks, say
 
     @property
@@ -58,9 +66,17 @@ class _AfterLocalTool:
             logger.exception("Local tool execution failed: %s", self.spec.name)
             result = ToolResult((text((str(error) or f"{type(error).__name__}: tool execution failed.")[:500]),), is_error=True)
         hook = LOCAL_TOOL_HOOKS[self.spec.name]
+        output = await asyncio.to_thread(_output, result)
+        if isinstance(self._hooks, RewriteRunner):
+            call_ref = step_id(ctx.call.response_id, ctx.call.tool_call_id) if ctx.call else None
+            try:
+                return await self._hooks.run(hook.removeprefix("after_"), output, result,
+                                             lambda changed: _replacement(changed, result), call_ref=call_ref)
+            except RewriteFailed as error:
+                return replace(result, content=(text(error.message(self._say)),), is_error=True)
         request = {
             "v": PROTOCOL_VERSION, "hook": hook, "tool": self.spec.name,
-            "args": dict(arguments), "origin": "tool", "output": await asyncio.to_thread(_output, result),
+            "args": dict(arguments), "origin": "tool", "output": output,
         }
         try:
             answer = (await self._hooks.run(hook, request)).response
@@ -80,7 +96,11 @@ class _AfterLocalTool:
             )),), is_error=True)
 
 
-def filter_local_tools(tools: Sequence[Tool], hooks: SourceFilterHooks | None, say: Say) -> tuple[Tool, ...]:
-    """Frozen per Turn; lookup of each script still happens only at its after point."""
-    return tuple(_AfterLocalTool(tool, hooks, say) if hooks is not None and tool.spec.name in LOCAL_TOOL_HOOKS else tool
+def filter_local_tools(tools: Sequence[Tool], hooks: LocalFilter | None, say: Say) -> tuple[Tool, ...]:
+    """Leave unticked tools (including their progress callbacks) entirely alone."""
+    selected = LOCAL_TOOL_HOOKS
+    if isinstance(hooks, RewriteRunner):
+        selected = {name: hook for name, hook in LOCAL_TOOL_HOOKS.items()
+                    if hook.removeprefix("after_") in hooks.config.tools}
+    return tuple(_AfterLocalTool(tool, hooks, say) if hooks is not None and tool.spec.name in selected else tool
                  for tool in tools)
