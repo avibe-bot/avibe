@@ -409,11 +409,13 @@ class _Harness:
                 select(messages.c.scope_id).where(messages.c.session_id == self.session_id).limit(1)
             ).scalar() or _SCOPES[self.platform]
 
-    def request(self, body: str, *, author: str = "user", message_kind: str = "unknown") -> AgentRequest:
+    def request(
+        self, body: str, *, author: str = "user", message_kind: str = "unknown", queued_id: str | None = None,
+    ) -> AgentRequest:
         """An input admitted through the real Delivery path, claimed for a new Turn."""
         self._turns += 1
         turn_id = f"turn_{self._turns}_{id(self)}"
-        delivery_id = f"dlv_{turn_id}"
+        delivery_id = queued_id or f"dlv_{turn_id}"
         with self.engine.begin() as conn:
             # The Turn owner settles the previous Turn before it claims the next one.
             conn.execute(
@@ -421,25 +423,12 @@ class _Harness:
                 .where(session_turns.c.session_id == self.session_id, session_turns.c.state != "terminal")
                 .values(state="terminal", terminal_outcome="completed", terminal_at=NOW)
             )
-            delivery = message_deliveries.insert_delivery(
-                conn,
-                delivery_id=delivery_id,
-                session_id=self.session_id,
-                priority="p3",
-                state="reserved",
-                snapshot=message_deliveries.message_snapshot(
-                    scope_id=_SCOPES[self.platform],
-                    session_id=self.session_id,
-                    platform=self.platform,
-                    author=author,
-                    source=author,
-                    message_type=author,
-                    message_kind=message_kind,
-                    text=body,
-                ),
-                dispatch_text=body,
-                now=NOW,
-            )
+            if queued_id:
+                delivery = message_deliveries.get_delivery(conn, delivery_id)
+                assert delivery is not None and delivery["state"] == "queued"
+                message_kind = message_deliveries.delivery_payload(delivery)["message_kind"]
+            else:
+                delivery = self.add_input(conn, delivery_id, body, author=author, message_kind=message_kind)
             message_deliveries.claim_start_batch(
                 conn, turn_id=turn_id, session_id=self.session_id, backend="vibey", deliveries=[delivery], dispatch_text=body
             )
@@ -456,28 +445,28 @@ class _Harness:
             vibe_agent_model="test-model",
         )
 
-    def open_steer(self, body: str, turn_id: str, native_turn_id: str, *, author: str = "user") -> tuple[str, str]:
+    def add_input(self, conn, delivery_id, body, *, author, message_kind, priority="p3", state="reserved"):
+        return message_deliveries.insert_delivery(
+            conn,
+            delivery_id=delivery_id,
+            session_id=self.session_id,
+            priority=priority,
+            state=state,
+            snapshot=message_deliveries.message_snapshot(
+                scope_id=_SCOPES[self.platform], session_id=self.session_id, platform=self.platform,
+                author=author, source=author, message_type=author, message_kind=message_kind, text=body,
+            ),
+            dispatch_text=body,
+            now=NOW,
+        )
+
+    def open_steer(
+        self, body: str, turn_id: str, native_turn_id: str, *, author: str = "user", message_kind: str = "unknown",
+    ) -> tuple[str, str]:
         delivery_id = f"dlv_steer_{body[:8].replace(' ', '_')}"
         attempt_id = f"att_{delivery_id}"
         with self.engine.begin() as conn:
-            delivery = message_deliveries.insert_delivery(
-                conn,
-                delivery_id=delivery_id,
-                session_id=self.session_id,
-                priority="p1",
-                state="reserved",
-                snapshot=message_deliveries.message_snapshot(
-                    scope_id=_SCOPES[self.platform],
-                    session_id=self.session_id,
-                    platform=self.platform,
-                    author=author,
-                    source=author,
-                    message_type=author,
-                    text=body,
-                ),
-                dispatch_text=body,
-                now=NOW,
-            )
+            delivery = self.add_input(conn, delivery_id, body, author=author, message_kind=message_kind, priority="p1")
             assert message_deliveries.open_steer_attempt(
                 conn,
                 delivery_id,
@@ -1908,7 +1897,9 @@ async def test_search_history_repair_after_partial_output_does_not_republish_or_
         assert not any(row.kind == "tool_result" and row.message.tool_call_id == "toolu_unfinished" for row in rows)
 
 
-@pytest.mark.parametrize("scenario", ["recovery", "exhaustion", "exhaustion-blank", "harness", "mixed", "group"])
+@pytest.mark.parametrize("scenario", [
+    "recovery", "exhaustion", "exhaustion-blank", "harness", "mixed", "harness-first", "queued-after-harness", "group",
+])
 async def test_silent_only_result_for_accepted_turn_inputs(
     engine, session, tmp_path, published, continuation_policy, scenario,
 ):
@@ -1919,7 +1910,9 @@ async def test_silent_only_result_for_accepted_turn_inputs(
     continuation_policy(initial_delay_s=0)
     silent = Done(assistant("<silent>no visible answer</silent>"))
     harness_input = "[Harness: watch example]\nCheck changed."
-    if scenario == "mixed":
+    human_input = "Please answer"
+    mixed = scenario in {"mixed", "harness-first"}
+    if mixed:
         entered, steered = asyncio.Event(), asyncio.Event()
 
         async def answer(_request, _cancel):
@@ -1928,6 +1921,16 @@ async def test_silent_only_result_for_accepted_turn_inputs(
             yield silent
 
         scripts = [answer, [silent]]
+    elif scenario == "queued-after-harness":
+        async def queue_human(_request, _cancel):
+            assert harness.controller.started
+            with engine.begin() as conn:
+                harness.add_input(
+                    conn, "dlv_queued_human", human_input, author="user", message_kind="original", state="queued",
+                )
+            yield silent
+
+        scripts = [queue_human, [silent], [Done(assistant("Recovered answer"))]]
     elif scenario == "recovery":
         scripts = [[silent], [Done(assistant("Recovered answer"))]]
     elif scenario.startswith("exhaustion"):
@@ -1938,22 +1941,26 @@ async def test_silent_only_result_for_accepted_turn_inputs(
 
     platform = "telegram" if scenario == "group" else "avibe"
     harness = _Harness(engine, tmp_path, platform, scripts)
+    harness_starts = scenario in {"harness", "harness-first", "queued-after-harness"}
     request = (
-        harness.request(harness_input, author="harness", message_kind="system") if scenario == "harness"
-        else harness.request("Please answer", message_kind="original")
+        harness.request(harness_input, author="harness", message_kind="system") if harness_starts
+        else harness.request(human_input, message_kind="original")
     )
     turn_id = _turn(request.context)
     if scenario == "group":
         request.context.thread_id = "group-thread"
         request.context.platform_specific["is_dm"] = False
-    if scenario == "mixed":
+    if mixed:
+        body, author = (human_input, "user") if harness_starts else (harness_input, "harness")
         running = asyncio.create_task(harness.agent.handle_message(request))
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
             native = harness.controller.started[0]
-            delivery, attempt = harness.open_steer(harness_input, turn_id, native, author="harness")
+            delivery, attempt = harness.open_steer(
+                body, turn_id, native, author=author, message_kind="original" if harness_starts else "system",
+            )
             receipt = await harness.agent.steer_active_turn(
-                SteerRequest(SESSION, turn_id, native, harness_input, attempt_id=attempt),
+                SteerRequest(SESSION, turn_id, native, body, attempt_id=attempt),
                 ActiveSteerTarget("runtime", turn_id, request.context, request, harness.agent),
             )
             assert receipt.outcome is SteerOutcome.ACCEPTED
@@ -1964,9 +1971,16 @@ async def test_silent_only_result_for_accepted_turn_inputs(
     else:
         await harness.agent.handle_message(request)
 
+    if scenario == "queued-after-harness":
+        assert harness.controller.im_client.sent == []
+        assert len(harness.provider.requests) == 1
+        queued = harness.request(human_input, queued_id="dlv_queued_human")
+        assert _turn(queued.context) != turn_id
+        await harness.agent.handle_message(queued)
+
     assert len(harness.provider.requests) == len(scripts)
-    if scenario == "recovery":
-        assert harness.provider.requests[0].messages == harness.provider.requests[1].messages
+    if scenario in {"recovery", "queued-after-harness"}:
+        assert harness.provider.requests[-2].messages == harness.provider.requests[-1].messages
         assert harness.controller.im_client.sent == ["Recovered answer"]
         assert not harness.rows("notify")
     elif scenario.startswith("exhaustion"):
@@ -1986,7 +2000,9 @@ async def test_silent_only_result_for_accepted_turn_inputs(
     else:
         assert harness.controller.im_client.sent == []
         assert not harness.rows("notify") and not harness.rows("result")
-    assert [terminal["is_error"] for terminal in harness.controller.terminals] == [scenario.startswith("exhaustion")]
+    assert [terminal["is_error"] for terminal in harness.controller.terminals] == (
+        [False, False] if scenario == "queued-after-harness" else [scenario.startswith("exhaustion")]
+    )
 
 
 async def test_a_silent_stop_resumes_the_same_transcript_without_a_notice(

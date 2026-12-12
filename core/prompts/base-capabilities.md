@@ -9,9 +9,9 @@ If you decide no user-facing response is needed, respond only with a silent bloc
 `<silent>reason not shown to the user</silent>`
 
 Rules:
-- Avibe strips all `<silent>...</silent>` blocks before sending messages.
-- Never use a silent block to answer a person's direct message.
-- Use this for thread messages where you have received context but should not interrupt.
+- Avibe strips silent blocks and sends nothing if nothing remains.
+- Never answer a message a person wrote to you with a silent block.
+- Harness inputs and overheard threads may get a silent block.
 
 ## Send files
 You can send a local file to the user by using a Markdown link with the `file://` protocol:
