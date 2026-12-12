@@ -35,6 +35,7 @@ from jwt import PyJWKClient
 
 from config import paths
 from config.atomic_io import write_atomic
+from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_file_lock, config_recovery_refusal
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
@@ -435,6 +436,8 @@ def _explicit_cloudflared(config: V2Config | None) -> str | None:
         configured = getattr(config.remote_access.vibe_cloud, "cloudflared_path", "") or ""
     if configured:
         expanded = Path(configured).expanduser()
+        if rebase_into_home(expanded) is not None:
+            return None
         if expanded.exists() and os.access(expanded, os.X_OK):
             return str(expanded)
     return None
@@ -458,8 +461,20 @@ def _resolve_binary(config: V2Config | None = None) -> str | None:
     if managed is not None:
         return str(managed)
     recorded = (_read_state() or {}).get("binary_path")
-    if isinstance(recorded, str) and recorded and Path(recorded).is_file() and os.access(recorded, os.X_OK):
-        return recorded
+    if not isinstance(recorded, str) or not recorded or rebase_into_home(recorded) is not None:
+        return None
+    # The connector record is not a second way to admit a rejected managed binary.
+    try:
+        path = Path(recorded)
+        root = paths.get_runtime_dir() / "cloudflared"
+        resolved = path.resolve()
+        if (Path(os.path.abspath(path)).is_relative_to(root) or resolved.is_relative_to(root.resolve())
+                or rebase_into_home(resolved) is not None):
+            return None
+        if path.is_file() and os.access(recorded, os.X_OK):
+            return recorded
+    except (OSError, RuntimeError, ValueError):
+        return None
     return None
 
 
@@ -1241,6 +1256,8 @@ def _read_text_tail(path: Path, byte_limit: int) -> str | None:
 def _observed_cloudflared_origin_service() -> str | None:
     active = _state_connector("active") or {}
     stderr_path = Path(str(active.get("stderr_path") or _cloudflared_stderr_path()))
+    if rebase_into_home(stderr_path) is not None:
+        return None
     content = _read_text_tail(stderr_path, STATUS_LOG_TAIL_BYTES)
     if content is None:
         return None

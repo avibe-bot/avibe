@@ -24,6 +24,7 @@ _TARGETS = {
 _RELEASE_ROOT = "https://github.com/avibe-bot/avibe/releases"
 _SPEC = ManagedRuntimeSpec(
     runtime_id="direct-transport",
+    require_current_manifest=True,
     manifest_resource="direct_transport_runtime_manifest.json",
     version_field="direct_transport_version",
     default_bin_path="avibe-direct-transport",

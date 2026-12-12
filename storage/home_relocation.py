@@ -178,29 +178,47 @@ def relocate_home_stores(config) -> None:
     deadline = start + _BUDGET
     try:
         record = current_home_record()
-        if record is None or (record['content_checked'] and all(e['stores_done'] for e in record['former'])):
+        if record is None:
             return
-        current = record['current']
-        home = Path(current['physical'])
-        with prepared_home_writer(home, deadline) as conn:
-            if not record['content_checked']:
-                known = {e['path'] for e in record['former']}
-                for root in _discover(conn, home, current['selected'], deadline):
-                    if root not in known:
-                        record['former'].append({'path': root, 'spelling': 'both', 'stores_done': False})
-                record['content_checked'] = True
+        if not record['content_checked'] or not all(e['stores_done'] for e in record['former']):
+            _relocate_stores(config, record, start, deadline)
+        if any(e.get('files_done') is not True for e in record['former']):
+            _check(deadline)
+            from storage.home_relocation_files import relocate_files
+            if relocate_files(record, lambda: _check(deadline)):
+                for entry in record['former']:
+                    entry['files_done'] = True
                 _check(deadline)
                 publish_service_record(record)
-            if all(e['stores_done'] for e in record['former']):
-                return
-            mapper = HomePathMapper(record, Path(current['selected']))
-            bad = _rewrite(conn, mapper, deadline)
-        _check(deadline)
-        _config(config, mapper, deadline)
-        _check(deadline)
-        for e in record['former']:
-            e['stores_done'] = True
-        publish_service_record(record)
-        _log.info('Home store relocation completed in %.3fs (malformed JSON rows: %d)', monotonic() - start, bad)
     except Exception as exc:
         _log.warning('Home store relocation deferred (%s)', type(exc).__name__)
+
+
+def _relocate_stores(config, record, start, deadline):
+    current = record['current']
+    home = Path(current['physical'])
+    with prepared_home_writer(home, deadline) as conn:
+        if not record['content_checked']:
+            known = {e['path'] for e in record['former']}
+            for root in _discover(conn, home, current['selected'], deadline):
+                if root not in known:
+                    record['former'].append({'path': root, 'spelling': 'both', 'stores_done': False})
+            record['content_checked'] = True
+            _check(deadline)
+            publish_service_record(record)
+        if all(e['stores_done'] for e in record['former']):
+            return
+        mapper = HomePathMapper(record, Path(current['selected']))
+        bad = _rewrite(conn, mapper, deadline)
+    _check(deadline)
+    try:
+        _config(config, mapper, deadline)
+    except Exception as exc:
+        # The database committed. Independent files can still make progress.
+        _log.warning('Home store relocation deferred (%s)', type(exc).__name__)
+        return
+    _check(deadline)
+    for e in record['former']:
+        e['stores_done'] = True
+    publish_service_record(record)
+    _log.info('Home store relocation completed in %.3fs (malformed JSON rows: %d)', monotonic() - start, bad)
