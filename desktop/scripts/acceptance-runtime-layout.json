@@ -3,6 +3,7 @@
     "python/bin/python": 2,
     "python/bin/python3": 2,
     "python/bin/python3.12": 2,
+    "python/lib/avibe-voice-codec/libopus.dylib": 6,
     "python/lib/itcl4.3.8/libitcl4.3.8.dylib": 6,
     "python/lib/itcl4.3.8/libtcl9itcl4.3.8.dylib": 6,
     "python/lib/libpython3.12.dylib": 6,

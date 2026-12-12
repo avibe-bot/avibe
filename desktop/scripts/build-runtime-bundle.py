@@ -432,6 +432,48 @@ def _validate_npm_links(npm_source: Path) -> None:
             raise SystemExit(f"Bundled npm link must target a regular file: {link}")
 
 
+# Where the Runtime ships the voice hardware codec; core/voice_codec_runtime.py reads the same place.
+VOICE_CODEC_DIR = PurePosixPath("python/lib/avibe-voice-codec")
+
+
+def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], cache_dir: Path,
+                        payload: Path, work_dir: Path) -> None:
+    """Build libopus from the pinned Xiph source into the Runtime (macOS only).
+
+    It is signed with the rest of the tree, so the hardened-runtime Python's library validation
+    accepts it; the host checks that signature (whole file, same signer as its interpreter) before
+    every load, since library validation alone does not catch altered pages at load time.
+    """
+    if target_config["os"] != "macos":
+        return
+    arch = {"aarch64": "arm64", "x86_64": "x86_64"}[target_config["arch"]]
+    minimum = target_config["voice_codec_minimum_macos"]
+    tree = extract_source(download(source, cache_dir), work_dir / "voice-codec-source")
+    prefix = work_dir / "voice-codec-prefix"
+    flags = f"-arch {arch} -mmacosx-version-min={minimum}"
+    env = {**os.environ, "CFLAGS": f"{flags} -O2", "LDFLAGS": f"{flags} -Wl,-install_name,@rpath/libopus.dylib"}
+    run(["./configure", f"--host={arch.replace('arm64', 'aarch64')}-apple-darwin", "--disable-static",
+         "--enable-shared", "--disable-doc", "--disable-extra-programs", f"--prefix={prefix}"], cwd=tree, env=env)
+    run(["make", f"-j{os.cpu_count() or 2}"], cwd=tree, env=env)
+    run(["make", "install"], cwd=tree, env=env)
+    destination = payload.joinpath(*VOICE_CODEC_DIR.parts)
+    destination.mkdir(parents=True, exist_ok=True)
+    library = destination / "libopus.dylib"
+    shutil.copyfile(prefix / "lib" / "libopus.0.dylib", library)
+    # Like every other Runtime Mach-O it carries a signature before the tree is signed: ad-hoc here,
+    # replaced by the release (or acceptance) identity when the Runtime is signed.
+    run(["codesign", "--force", "--sign", "-", str(library)])
+
+
+def record_voice_codec(payload: Path, version: str) -> None:
+    """Name the shipped codec's version. Its integrity is its code signature (re-signing changes
+    its bytes, so no build-time hash could survive the release or acceptance signer)."""
+    library = payload.joinpath(*VOICE_CODEC_DIR.parts) / "libopus.dylib"
+    if library.is_file():
+        (library.parent / "voice-codec.json").write_text(
+            json.dumps({"opus_version": version}, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def write_inventory(private_python: Path, payload: Path) -> None:
     program = """
 import importlib.metadata
@@ -980,6 +1022,8 @@ def main() -> int:
             work_dir,
             sources["npm_version"],
         )
+        install_voice_codec(target_config, sources["voice_codec"], args.cache, payload, work_dir)
+        record_voice_codec(payload, sources["voice_codec"]["version"])
         write_inventory(private_python, payload)
         # The installed location differs from the build location and commonly
         # contains spaces (Application Support / AppData). Probe that boundary
