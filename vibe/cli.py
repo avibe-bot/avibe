@@ -11293,14 +11293,19 @@ class _AgentRunOutputBridge:
     ) -> None:
         if not hasattr(os, "mkfifo"):
             raise TaskCliError("protected vault run output streaming requires Unix FIFOs", code="unsupported_platform")
+        from core.private_fs import PrivatePathError, ensure_private_directory
+
         runtime_dir = paths.get_runtime_dir()
-        runtime_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            ensure_private_directory(runtime_dir, repair=True)
+        except (OSError, PrivatePathError) as exc:
+            raise TaskCliError("protected vault run stdio streaming requires private runtime directory", code="unsupported_platform") from exc
         self._tmpdir = Path(tempfile.mkdtemp(prefix="vault-run-", dir=str(runtime_dir)))
         self._tmpdir.chmod(0o700)
         self.stdout_path = self._tmpdir / "stdout"
         self.stderr_path = self._tmpdir / "stderr"
         self.stdin_path = self._tmpdir / "stdin"
-        self.env_path = self._tmpdir / "env.sh"
+        self.env_path = self._tmpdir / "env.json"
         self.keep_env_path = self._tmpdir / "keep-env"
         self._keeper_fds: list[int] = []
         try:
@@ -11324,7 +11329,7 @@ class _AgentRunOutputBridge:
         env = os.environ if env is None else env
         self._env_thread = threading.Thread(
             target=self._write_env_fifo,
-            args=(self.env_path, _shell_env_exports(env, exclude=env_exclude).encode("utf-8"), self._env_stop),
+            args=(self.env_path, _bridge_env_payload(env, exclude=env_exclude), self._env_stop),
             daemon=True,
         )
         self._env_thread.start()
@@ -11476,25 +11481,100 @@ class _AgentRunOutputBridge:
         return b""
 
 
-_SHELL_READONLY_ENV_NAMES = frozenset({"UID", "EUID", "PPID", "BASHOPTS", "SHELLOPTS", "BASH_VERSINFO"})
-
-
 def _is_shell_env_name(name: str) -> bool:
     if not name or not (name[0] == "_" or "A" <= name[0] <= "Z" or "a" <= name[0] <= "z"):
         return False
     return all(ch == "_" or "A" <= ch <= "Z" or "a" <= ch <= "z" or "0" <= ch <= "9" for ch in name)
 
 
-def _shell_env_exports(env: Mapping[str, str], *, exclude: set[str] | None = None) -> str:
+def _bridge_env_payload(env: Mapping[str, str], *, exclude: set[str] | None = None) -> bytes:
     excluded = exclude or set()
-    lines: list[str] = []
+    filtered: dict[str, str] = {}
     for name, value in env.items():
-        if name in excluded or name in _SHELL_READONLY_ENV_NAMES:
+        if name in excluded:
             continue
         if not _is_shell_env_name(name) or "\x00" in value:
             continue
-        lines.append(f"export {name}={shlex.quote(value)}\n")
-    return "".join(lines)
+        try:
+            name.encode("utf-8")
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        filtered[name] = value
+    return json.dumps({"v": 1, "env": filtered}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+_AGENT_RUN_TRAMPOLINE = (
+    "import fcntl, json, os, stat, sys\n"
+    "out_p, err_p, in_p, env_p, keep_p, cwd = sys.argv[1:7]\n"
+    "child_argv = sys.argv[7:]\n"
+    "if not child_argv:\n"
+    "    sys.exit(125)\n"
+    "uid = os.geteuid() if hasattr(os, 'geteuid') else None\n"
+    "nf = getattr(os, 'O_NOFOLLOW', 0)\n"
+    "def _open_checked(path, flags, expect_fifo):\n"
+    "    try:\n"
+    "        fd = os.open(path, flags | nf)\n"
+    "    except OSError:\n"
+    "        sys.exit(125)\n"
+    "    try:\n"
+    "        st = os.fstat(fd)\n"
+    "        ok = stat.S_ISFIFO(st.st_mode) if expect_fifo else stat.S_ISREG(st.st_mode)\n"
+    "        if not ok or (uid is not None and st.st_uid != uid):\n"
+    "            os.close(fd)\n"
+    "            sys.exit(125)\n"
+    "        return fd\n"
+    "    except Exception:\n"
+    "        try:\n"
+    "            os.close(fd)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "        sys.exit(125)\n"
+    "def _above_stdio(fd):\n"
+    "    if fd <= 2:\n"
+    "        moved = fcntl.fcntl(fd, fcntl.F_DUPFD, 3)\n"
+    "        os.close(fd)\n"
+    "        return moved\n"
+    "    return fd\n"
+    "in_fd = _above_stdio(_open_checked(in_p, os.O_RDONLY, True))\n"
+    "out_fd = _above_stdio(_open_checked(out_p, os.O_WRONLY, True))\n"
+    "err_fd = _above_stdio(_open_checked(err_p, os.O_WRONLY, True))\n"
+    "os.dup2(in_fd, 0)\n"
+    "os.dup2(out_fd, 1)\n"
+    "os.dup2(err_fd, 2)\n"
+    "for fd in (in_fd, out_fd, err_fd):\n"
+    "    os.close(fd)\n"
+    "keep_fd = _open_checked(keep_p, os.O_RDONLY, False)\n"
+    "with os.fdopen(keep_fd, 'r', encoding='utf-8') as kf:\n"
+    "    keep_names = {line.strip() for line in kf if line.strip()}\n"
+    "kept = {name: os.environ[name] for name in keep_names if name in os.environ}\n"
+    "env_fd = _open_checked(env_p, os.O_RDONLY, True)\n"
+    "with os.fdopen(env_fd, 'rb') as ef:\n"
+    "    raw = ef.read()\n"
+    "try:\n"
+    "    payload = json.loads(raw.decode('utf-8'))\n"
+    "except Exception:\n"
+    "    sys.exit(125)\n"
+    "if not isinstance(payload, dict) or payload.get('v') != 1 or not isinstance(payload.get('env'), dict):\n"
+    "    sys.exit(125)\n"
+    "new_env = {}\n"
+    "for k, v in payload['env'].items():\n"
+    "    if not isinstance(k, str) or not isinstance(v, str) or not k or '=' in k or '\\x00' in k or '\\x00' in v:\n"
+    "        sys.exit(125)\n"
+    "    if k not in keep_names:\n"
+    "        new_env[k] = v\n"
+    "new_env.update(kept)\n"
+    "try:\n"
+    "    os.chdir(cwd)\n"
+    "except OSError:\n"
+    "    sys.exit(125)\n"
+    "try:\n"
+    "    os.execvpe(child_argv[0], child_argv, new_env)\n"
+    "except FileNotFoundError:\n"
+    "    sys.exit(127)\n"
+    "except OSError:\n"
+    "    sys.exit(126)\n"
+)
 
 
 def _agent_run_command(
@@ -11507,18 +11587,15 @@ def _agent_run_command(
     env_path: str | None = None,
     keep_env_path: str | None = None,
 ) -> list[str]:
-    """Preserve the invoking cwd when a resident agent executes the child.
+    """Preserve the invoking cwd and caller environment when a resident agent executes the child.
 
-    The current avault agent frame has no cwd field. Wrap the command in a tiny
-    shell trampoline so the long-lived agent executes the requested argv from
-    the CLI's working directory without shell-interpolating any user argument.
+    The current avault agent frame has no cwd field. Wrap the command in an
+    isolated Python trampoline (`sys.executable -I -B -c ...`) so the
+    long-lived agent executes the requested argv with the caller's environment
+    (streamed as JSON over a private FIFO) and the delivered secret values,
+    without shell parsing, `eval`, or PATH-resolved helper binaries.
     """
 
-    shell = shutil.which("sh") or "/bin/sh"
-    cat_binary = shlex.quote(shutil.which("cat") or "/bin/cat")
-    env_binary = shlex.quote(shutil.which("env") or "/usr/bin/env")
-    grep_binary = shlex.quote(shutil.which("grep") or "/usr/bin/grep")
-    sed_binary = shlex.quote(shutil.which("sed") or "/usr/bin/sed")
     child_argv = list(command_argv)
     if child_argv:
         executable = child_argv[0]
@@ -11526,30 +11603,12 @@ def _agent_run_command(
         if not has_path_separator and (resolved := shutil.which(executable)):
             child_argv[0] = resolved
     if stdout_path and stderr_path and stdin_path and env_path and keep_env_path:
-        # Read the env FIFO through cat rather than `. "$env_file"`: macOS /bin/sh
-        # (bash 3.2) checks fstat().st_size on `.` and silently reads 0 bytes from
-        # a FIFO, dropping the entire caller environment after the unset loop.
         return [
-            shell,
+            sys.executable,
+            "-I",
+            "-B",
             "-c",
-            (
-                '__avibe_vr_out=$1; __avibe_vr_err=$2; __avibe_vr_in=$3; '
-                '__avibe_vr_env=$4; __avibe_vr_keep=$5; __avibe_vr_cwd=$6; shift 6; '
-                'exec <"$__avibe_vr_in" >"$__avibe_vr_out" 2>"$__avibe_vr_err"; '
-                f'for __avibe_vr_name in $({env_binary} | {sed_binary} "s/=.*//"); do '
-                'case "$__avibe_vr_name" in ""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*|[0123456789]*) continue;; esac; '
-                f'if ! {grep_binary} -Fqx "$__avibe_vr_name" "$__avibe_vr_keep"; then unset "$__avibe_vr_name"; fi; '
-                'done; '
-                '[ ! -L "$__avibe_vr_env" ] && [ -p "$__avibe_vr_env" ] || exit 125; '
-                f'__avibe_vr_script=$({cat_binary} "$__avibe_vr_env") || exit 125; '
-                'set -- "$__avibe_vr_cwd" "$__avibe_vr_script" "$@"; '
-                'unset __avibe_vr_out __avibe_vr_err __avibe_vr_in __avibe_vr_env __avibe_vr_keep __avibe_vr_cwd __avibe_vr_name __avibe_vr_script; '
-                'eval "$2" || exit 125; '
-                'cd "$1" || exit 125; '
-                'shift 2; '
-                'exec "$@"'
-            ),
-            "avibe-vault-run",
+            _AGENT_RUN_TRAMPOLINE,
             stdout_path,
             stderr_path,
             stdin_path,
@@ -11559,10 +11618,23 @@ def _agent_run_command(
             *child_argv,
         ]
     return [
-        shell,
+        sys.executable,
+        "-I",
+        "-B",
         "-c",
-        'cd "$1" || exit 125; shift; exec "$@"',
-        "avibe-vault-run",
+        (
+            "import os, sys\n"
+            "try:\n"
+            "    os.chdir(sys.argv[1])\n"
+            "except OSError:\n"
+            "    sys.exit(125)\n"
+            "try:\n"
+            "    os.execvp(sys.argv[2], sys.argv[2:])\n"
+            "except FileNotFoundError:\n"
+            "    sys.exit(127)\n"
+            "except OSError:\n"
+            "    sys.exit(126)\n"
+        ),
         cwd or os.getcwd(),
         *child_argv,
     ]
