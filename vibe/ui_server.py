@@ -19560,7 +19560,19 @@ def inbox_list():
 # lands in a follow-up commit.
 
 
+_HARNESS_READ_READY_LOCK = threading.Lock()
 _HARNESS_READ_READY_INODES: set[tuple[str, int, int]] = set()
+
+
+def _harness_read_only_memo_allowed(resolved_db: Path) -> bool:
+    from core import device_channel_release
+
+    if not device_channel_release.SHIPS_V1:
+        return True
+    from storage.device_migration_target import device_boundary
+    from storage.migrations import _script_directory, alembic_config
+
+    return device_boundary(_script_directory(alembic_config(resolved_db))) is None
 
 
 @contextmanager
@@ -19568,17 +19580,34 @@ def _harness_store(*, read_only: bool = False):
     # Each request reads current rows; unlike the scheduler it doesn't keep a
     # mirror or need a dedicated data_version connection from the shared pool.
     # For read-only GET handlers, once a DB inode has passed schema and index
-    # readiness once in this process, open it with ``read_only=True`` so every
-    # request skips redundant preflight/index-inspection connections.
+    # readiness once in this process (and remains admitted in
+    # ``storage.db._checked_sqlite_paths`` with no active device-cut boundary),
+    # open it with ``read_only=True`` so requests skip redundant preflight and
+    # index-inspection connections.
+    from storage import db as storage_db
     from storage.background import SQLiteBackgroundTaskStore
 
     use_read_only = False
+    memo_allowed = False
+    resolved_db: Path | None = None
     if read_only:
         try:
-            db_path = paths.get_sqlite_state_path()
-            st = db_path.stat()
-            use_read_only = (str(db_path), st.st_dev, st.st_ino) in _HARNESS_READ_READY_INODES
-        except OSError:
+            resolved_db = storage_db.resolve_sqlite_path(paths.get_sqlite_state_path())
+            memo_allowed = _harness_read_only_memo_allowed(resolved_db)
+            if memo_allowed:
+                st = resolved_db.stat()
+                if st.st_size > 0:
+                    identity = (st.st_dev, st.st_ino)
+                    with storage_db._cached_engine_lock:
+                        admitted = storage_db._checked_sqlite_paths.get(resolved_db) == identity
+                    if admitted:
+                        with _HARNESS_READ_READY_LOCK:
+                            use_read_only = (
+                                str(resolved_db),
+                                st.st_dev,
+                                st.st_ino,
+                            ) in _HARNESS_READ_READY_INODES
+        except Exception:
             use_read_only = False
 
     store = SQLiteBackgroundTaskStore(
@@ -19589,11 +19618,19 @@ def _harness_store(*, read_only: bool = False):
     )
     if not use_read_only:
         try:
-            st = store.db_path.stat()
-            if len(_HARNESS_READ_READY_INODES) >= 64:
-                _HARNESS_READ_READY_INODES.clear()
-            _HARNESS_READ_READY_INODES.add((str(store.db_path), st.st_dev, st.st_ino))
-        except OSError:
+            target = resolved_db or storage_db.resolve_sqlite_path(store.db_path)
+            if memo_allowed if read_only else _harness_read_only_memo_allowed(target):
+                st = target.stat()
+                if st.st_size > 0:
+                    identity = (st.st_dev, st.st_ino)
+                    with storage_db._cached_engine_lock:
+                        admitted = storage_db._checked_sqlite_paths.get(target) == identity
+                    if admitted:
+                        with _HARNESS_READ_READY_LOCK:
+                            if len(_HARNESS_READ_READY_INODES) >= 64:
+                                _HARNESS_READ_READY_INODES.clear()
+                            _HARNESS_READ_READY_INODES.add((str(target), st.st_dev, st.st_ino))
+        except Exception:
             pass
     try:
         yield store
@@ -19851,7 +19888,19 @@ def harness_runs_list():
             definition_id=definition_id,
             query=query,
         )
-        total = counts["all"] if not status else int(counts.get(normalize_run_status(status), 0))
+        if not status:
+            total = counts["all"]
+        elif normalize_run_status(status) == "all":
+            total = store.count_runs(
+                status=status,
+                run_type=run_type,
+                exclude_run_type=exclude_run_type,
+                agent_name=agent_name,
+                definition_id=definition_id,
+                query=query,
+            )
+        else:
+            total = int(counts.get(normalize_run_status(status), 0))
         if total == 0 or page_request.offset >= total:
             page_result = PageResult(
                 items=[],

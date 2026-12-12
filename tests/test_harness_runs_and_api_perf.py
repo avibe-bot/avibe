@@ -266,6 +266,12 @@ def test_count_runs_by_status_and_count_runs_use_covering_index_with_exclude_run
                 "WHERE status IN ('succeeded', 'completed') "
                 "AND (run_type IS NULL OR run_type != 'watch_runtime')"
             ).fetchone()[0]
+        # P1-2: literal status="all" must not collide with counts["all"].
+        assert store.count_runs(status="all", exclude_run_type=["watch_runtime"]) == 0
+        # P1-3: empty-string status/run_type normalize to unfiltered.
+        assert store.count_runs(status="", exclude_run_type=["watch_runtime"]) == expected_all
+        assert store.count_runs(run_type="", exclude_run_type=["watch_runtime"]) == expected_all
+        assert store.count_runs_by_status(run_type="", exclude_run_type=["watch_runtime"]) == counts
         assert counts["all"] == expected_all
         assert counts["succeeded"] == expected_succeeded
     finally:
@@ -318,6 +324,10 @@ def test_list_runs_page_status_and_run_type_filters_avoid_full_table_sort_and_ma
                 page_request=PageRequest(page=1, limit=15),
             ),
             dict(run_type="agent_run", page_request=PageRequest(page=99, limit=15)),
+            # P1-3: empty-string filters normalize to unfiltered (matching _runs_query).
+            dict(status="", page_request=PageRequest(page=1, limit=15)),
+            dict(run_type="", page_request=PageRequest(page=1, limit=15)),
+            dict(status="", run_type="", page_request=PageRequest(page=1, limit=15)),
         ]
         for kw in cases:
             got = store.list_runs_page(**kw)
@@ -369,9 +379,13 @@ def test_list_runs_page_status_and_run_type_filters_avoid_full_table_sort_and_ma
 def test_harness_http_endpoints_consolidate_queries_and_preserve_contracts(
     monkeypatch, tmp_path: Path
 ) -> None:
+    from storage import device_migration_target
+    from storage.db import dispose_cached_sqlite_engines
+
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     ensure_sqlite_state()
-    ui_server._HARNESS_READ_READY_INODES.clear()
+    with ui_server._HARNESS_READ_READY_LOCK:
+        ui_server._HARNESS_READ_READY_INODES.clear()
 
     store = SQLiteBackgroundTaskStore()
     try:
@@ -423,13 +437,16 @@ def test_harness_http_endpoints_consolidate_queries_and_preserve_contracts(
     finally:
         store.close()
 
-    # Guard against regression back to duplicate count queries on HTTP routes.
-    def _forbid_count_runs(self, *args, **kwargs):
-        raise AssertionError("GET /api/harness/runs must derive total from count_runs_by_status")
+    # Track count_runs calls and read_only flags on GET routes.
+    orig_count_runs = SQLiteBackgroundTaskStore.count_runs
+    count_runs_calls: list[Any] = []
 
-    monkeypatch.setattr(SQLiteBackgroundTaskStore, "count_runs", _forbid_count_runs)
+    def _spy_count_runs(self, *args, **kwargs):
+        count_runs_calls.append(kwargs.get("status"))
+        return orig_count_runs(self, *args, **kwargs)
 
-    # Track read_only flag passed into SQLiteBackgroundTaskStore on GET routes.
+    monkeypatch.setattr(SQLiteBackgroundTaskStore, "count_runs", _spy_count_runs)
+
     read_only_flags: list[bool] = []
     orig_init = SQLiteBackgroundTaskStore.__init__
 
@@ -441,6 +458,19 @@ def test_harness_http_endpoints_consolidate_queries_and_preserve_contracts(
 
     client = ui_server.app.test_client()
 
+    # P1-1a: when SHIPS_V1 has an active device_boundary, memoization is skipped
+    # so cutover admission is never bypassed.
+    client.get("/api/harness/runs?exclude_run_type=watch_runtime&page=1&limit=2")
+    client.get("/api/harness/runs?exclude_run_type=watch_runtime&page=1&limit=2")
+    assert read_only_flags == [False, False]
+
+    # P1-1b: with no active device_boundary, the second GET reuses
+    # read_only=True, and dispose_cached_sqlite_engines() immediately
+    # invalidates it (preventing stale-inode read_only opens after DB restore).
+    monkeypatch.setattr(device_migration_target, "device_boundary", lambda _script: None)
+    read_only_flags.clear()
+    count_runs_calls.clear()
+
     # 1. GET /api/harness/runs derives total from counts without calling count_runs.
     runs_all = client.get("/api/harness/runs?exclude_run_type=watch_runtime&page=1&limit=2").get_json()
     assert runs_all["total"] == 3
@@ -451,13 +481,30 @@ def test_harness_http_endpoints_consolidate_queries_and_preserve_contracts(
     assert [r["id"] for r in runs_all["runs"]] == ["r-4", "r-2"]
     assert runs_all["run_types"] == ["agent_run", "watch", "watch_runtime"]
 
-    # Second GET on the same verified DB inode must open read_only=True.
     runs_succ = client.get("/api/harness/runs?status=succeeded&exclude_run_type=watch_runtime&page=1&limit=5").get_json()
     assert runs_succ["total"] == 2
     assert [r["id"] for r in runs_succ["runs"]] == ["r-4", "r-1"]
     assert runs_succ["has_more"] is False
-    assert read_only_flags[0] is False
-    assert read_only_flags[1] is True
+    assert count_runs_calls == []
+    assert read_only_flags == [False, True]
+
+    # Disposing cached engines clears storage.db._checked_sqlite_paths, so even
+    # if the same file is replaced in-place / truncated, the next GET re-checks
+    # readiness (read_only=False) rather than opening a broken DB read-only.
+    dispose_cached_sqlite_engines()
+    read_only_flags.clear()
+    res_after_dispose = client.get("/api/harness/runs?status=succeeded&exclude_run_type=watch_runtime&page=1&limit=5")
+    assert res_after_dispose.status_code == 200
+    assert read_only_flags == [False]
+
+    # P1-2: literal status="all" falls back to count_runs so it matches SQL
+    # parity (0 matching rows) instead of colliding with counts["all"].
+    count_runs_calls.clear()
+    runs_literal_all = client.get("/api/harness/runs?status=all&exclude_run_type=watch_runtime&page=1&limit=5").get_json()
+    assert runs_literal_all["total"] == 0
+    assert runs_literal_all["runs"] == []
+    assert runs_literal_all["counts"]["all"] == 3
+    assert count_runs_calls == ["all"]
 
     # Zero-match status / past-end page skips list_runs_page altogether.
     orig_list_runs_page = SQLiteBackgroundTaskStore.list_runs_page
@@ -469,6 +516,7 @@ def test_harness_http_endpoints_consolidate_queries_and_preserve_contracts(
         return orig_list_runs_page(self, *args, **kwargs)
 
     monkeypatch.setattr(SQLiteBackgroundTaskStore, "list_runs_page", _count_list_runs_page)
+    count_runs_calls.clear()
     runs_empty = client.get("/api/harness/runs?status=canceled&exclude_run_type=watch_runtime&page=1&limit=5").get_json()
     assert runs_empty["total"] == 0
     assert runs_empty["runs"] == []
@@ -478,6 +526,7 @@ def test_harness_http_endpoints_consolidate_queries_and_preserve_contracts(
     assert runs_past_end["runs"] == []
     assert runs_past_end["has_more"] is False
     assert list_calls == 0
+    assert count_runs_calls == []
 
     # 2. Unpaginated /api/harness/tasks and /api/harness/watches must not issue
     # redundant count_scheduled_tasks / count_watches queries.

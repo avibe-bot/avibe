@@ -5683,6 +5683,8 @@ class SQLiteBackgroundTaskStore:
         page_request: PageRequest | None,
         newest_first: bool = True,
     ) -> PageResult[dict[str, Any]]:
+        status = status or None
+        run_type = run_type or None
         excluded = [value for value in (exclude_run_type or []) if value]
         if run_type and run_type in excluded:
             return page_result_from_limit_plus_one([], page_request)
@@ -5701,11 +5703,11 @@ class SQLiteBackgroundTaskStore:
         can_use_status_union = (
             page_request is not None
             and (page_request.offset + page_request.limit + 1) <= 2000
-            and agent_name is None
-            and agent_backend is None
-            and session_id is None
-            and definition_id is None
-            and query is None
+            and not agent_name
+            and not agent_backend
+            and not session_id
+            and not definition_id
+            and not query
             and (run_type is not None or status is not None)
         )
         if can_use_status_union:
@@ -5946,6 +5948,8 @@ class SQLiteBackgroundTaskStore:
         created_before: Optional[str] = None,
         query: Optional[str] = None,
     ) -> int:
+        status = status or None
+        run_type = run_type or None
         excluded = [value for value in (exclude_run_type or []) if value]
         if run_type and run_type in excluded:
             return 0
@@ -5954,15 +5958,18 @@ class SQLiteBackgroundTaskStore:
         # ``status IN (...)`` into SQL ``WHERE``, which otherwise steers SQLite
         # onto the non-covering ``ix_background_runs_status`` index with full
         # table lookups instead of covering ``ix_agent_runs_type_status_created``.
+        # ``status="all"`` collides with the aggregate ``counts["all"]`` key, so
+        # let it fall through to ``_runs_query`` for exact SQL parity.
         if (
             excluded
             and status
+            and normalize_run_status(status) != "all"
             and run_type is None
-            and agent_name is None
-            and agent_backend is None
-            and session_id is None
-            and definition_id is None
-            and query is None
+            and not agent_name
+            and not agent_backend
+            and not session_id
+            and not definition_id
+            and not query
         ):
             counts = self.count_runs_by_status(
                 exclude_run_type=excluded,
@@ -5999,6 +6006,7 @@ class SQLiteBackgroundTaskStore:
         created_before: Optional[str] = None,
         query: Optional[str] = None,
     ) -> dict[str, int]:
+        run_type = run_type or None
         counts = {key: 0 for key in RUN_STATUS_COUNTS}
         excluded = [value for value in (exclude_run_type or []) if value]
         if run_type and run_type in excluded:
@@ -6011,11 +6019,11 @@ class SQLiteBackgroundTaskStore:
         use_covering_type_status = (
             bool(excluded)
             and run_type is None
-            and agent_name is None
-            and agent_backend is None
-            and session_id is None
-            and definition_id is None
-            and query is None
+            and not agent_name
+            and not agent_backend
+            and not session_id
+            and not definition_id
+            and not query
         )
         if use_covering_type_status:
             stmt = self._runs_query(
