@@ -29,6 +29,7 @@ from modules.agents.claude_process_reaper import (
     get_claude_client_process,
     stop_claude_process,
 )
+from config.workdirs import ensure_workdir
 from config.v2_config import (
     DEFAULT_STUCK_ACTIVE_IDLE_EVICTION_FLOOR_SECONDS,
     DEFAULT_STUCK_ACTIVE_IDLE_EVICTION_MULTIPLIER,
@@ -1651,7 +1652,7 @@ class SessionHandler(BaseHandler):
         # Ensure working directory exists
         if not os.path.exists(working_path):
             try:
-                os.makedirs(working_path, exist_ok=True)
+                ensure_workdir(working_path)
                 logger.info(f"Created working directory: {working_path}")
             except Exception as e:
                 logger.error(f"Failed to create working directory {working_path}: {e}")

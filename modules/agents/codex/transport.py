@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+from config.workdirs import ensure_workdir
 import signal
 from asyncio.subprocess import Process
 from collections import deque
@@ -190,7 +191,7 @@ class CodexTransport:
         logger.info("Launching Codex app-server: %s (cwd=%s)", " ".join(cmd), self._cwd)
 
         if not os.path.exists(self._cwd):
-            os.makedirs(self._cwd, exist_ok=True)
+            ensure_workdir(self._cwd)
 
         subprocess_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,

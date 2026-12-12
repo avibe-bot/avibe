@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Sequence
 
 from config import paths
+from config.workdirs import ensure_workdir
 from config.v2_config import (
     DEFAULT_CODEX_STUCK_ACTIVE_IDLE_EVICTION_FLOOR_SECONDS,
     DEFAULT_CODEX_STUCK_ACTIVE_IDLE_EVICTION_MULTIPLIER,
@@ -2138,7 +2139,7 @@ class CodexAgent(BaseAgent):
         The directory is created first, so its inode is the one the process
         will run in.
         """
-        os.makedirs(cwd, exist_ok=True)
+        ensure_workdir(cwd)
         codex_config = self.codex_config
         binary = codex_config.binary
         env = dict(self._codex_runtime_environment())

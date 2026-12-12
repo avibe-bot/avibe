@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, Optional
 from urllib.parse import unquote_plus
+from config.workdirs import ensure_workdir
 from modules.agents.catalog import (
     AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
@@ -845,7 +846,7 @@ class AgentAuthService:
                 if not prepare:
                     return path
                 try:
-                    os.makedirs(path, exist_ok=True)
+                    ensure_workdir(path)
                     return path
                 except OSError as exc:
                     logger.warning("Failed to prepare %s Settings probe cwd=%s: %s", backend, path, exc)
@@ -1852,7 +1853,7 @@ class AgentAuthService:
             working_path = os.getcwd()
 
         if not os.path.exists(working_path):
-            os.makedirs(working_path, exist_ok=True)
+            ensure_workdir(working_path)
 
         # Reuse the session-handler env composition so the auth_mode /
         # api_key / base_url overrides apply uniformly. Without this, an
