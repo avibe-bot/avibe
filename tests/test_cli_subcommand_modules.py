@@ -1,6 +1,6 @@
-"""Contract tests for the extracted ``vibe.cli_{show,task,watch,data_runs}`` modules.
+"""Contract tests for the extracted ``vibe.cli_*`` subcommand modules.
 
-Protects four invariants across the four extracted subcommand domains:
+Protects four invariants across all extracted subcommand domains:
 1. Standalone importability with zero circular imports and lazy startup of ``vibe.cli``.
 2. Backwards-compatible ``vibe.cli`` re-exports and exact callable/coroutine parity
    for every extracted ``cmd_*`` handler, ``_SERVICE_COMMANDS`` target, and helper seam.
@@ -30,6 +30,9 @@ EXTRACTED_MODULES = (
     "vibe.cli_task",
     "vibe.cli_watch",
     "vibe.cli_data_runs",
+    "vibe.cli_agent",
+    "vibe.cli_bot_project",
+    "vibe.cli_session",
 )
 
 EXTRACTED_COMMANDS: dict[str, tuple[str, ...]] = {
@@ -73,6 +76,42 @@ EXTRACTED_COMMANDS: dict[str, tuple[str, ...]] = {
         "cmd_runs_show",
         "cmd_runs_cancel",
     ),
+    "vibe.cli_agent": (
+        "cmd_agent_list",
+        "cmd_agent_show",
+        "cmd_agent_default",
+        "cmd_agent_models",
+        "cmd_agent_create",
+        "cmd_agent_update",
+        "cmd_agent_set_enabled",
+        "cmd_agent_remove",
+        "cmd_agent_import",
+        "cmd_agent_run",
+    ),
+    "vibe.cli_bot_project": (
+        "cmd_bot_list",
+        "cmd_bot_show",
+        "cmd_bot_create",
+        "cmd_bot_set",
+        "cmd_bot_update",
+        "cmd_bot_remove",
+        "cmd_project_list",
+        "cmd_project_show",
+        "cmd_project_create",
+        "cmd_project_update",
+        "cmd_model_requests_list",
+        "cmd_model_requests_show",
+        "cmd_model_requests_export",
+    ),
+    "vibe.cli_session": (
+        "cmd_session_list",
+        "cmd_session_get",
+        "cmd_session_send_now",
+        "cmd_session_queue_list",
+        "cmd_session_queue_remove",
+        "cmd_session_models",
+        "cmd_session_update",
+    ),
 }
 
 EXTRACTED_HELPER_SEAMS: dict[str, tuple[str, ...]] = {
@@ -108,6 +147,29 @@ EXTRACTED_HELPER_SEAMS: dict[str, tuple[str, ...]] = {
         "_live_session_runtime_for_run",
         "_runs_cancel",
         "_print_data_retention_human",
+    ),
+    "vibe.cli_agent": (
+        "_agent_models_current",
+        "_catalog_mismatches",
+        "_agent_value_warning_fields",
+        "_new_session_model_overrides",
+        "_validate_run_session_policy",
+        "_resolve_run_cwd",
+        "_reserve_forked_cli_session",
+        "_enqueue_agent_run",
+        "_wait_for_run_result",
+    ),
+    "vibe.cli_session": (
+        "_session_row",
+        "_session_list_payload",
+        "_session_send_now",
+        "_session_queue_remove",
+        "_remote_hub_agent_reader",
+        "_route_menu",
+        "_with_removed_entries",
+        "_menu_entry",
+        "_check_session_route",
+        "_session_update",
     ),
 }
 
@@ -209,6 +271,43 @@ def test_vibe_cli_reexports_and_coroutine_parity(module_name: str, symbol_names:
         ["runs", "list", "--help"],
         ["runs", "show", "--help"],
         ["runs", "cancel", "--help"],
+        ["agent", "--help"],
+        ["agent", "list", "--help"],
+        ["agent", "show", "--help"],
+        ["agent", "default", "--help"],
+        ["agent", "models", "--help"],
+        ["agent", "create", "--help"],
+        ["agent", "update", "--help"],
+        ["agent", "enable", "--help"],
+        ["agent", "disable", "--help"],
+        ["agent", "remove", "--help"],
+        ["agent", "import", "--help"],
+        ["agent", "run", "--help"],
+        ["bot", "--help"],
+        ["bot", "list", "--help"],
+        ["bot", "show", "--help"],
+        ["bot", "create", "--help"],
+        ["bot", "set", "--help"],
+        ["bot", "update", "--help"],
+        ["bot", "remove", "--help"],
+        ["project", "--help"],
+        ["project", "list", "--help"],
+        ["project", "show", "--help"],
+        ["project", "create", "--help"],
+        ["project", "update", "--help"],
+        ["model-requests", "--help"],
+        ["model-requests", "list", "--help"],
+        ["model-requests", "show", "--help"],
+        ["model-requests", "export", "--help"],
+        ["session", "--help"],
+        ["session", "list", "--help"],
+        ["session", "get", "--help"],
+        ["session", "queue", "--help"],
+        ["session", "queue", "list", "--help"],
+        ["session", "queue", "remove", "--help"],
+        ["session", "send-now", "--help"],
+        ["session", "update", "--help"],
+        ["session", "models", "--help"],
     ],
 )
 def test_extracted_subcommand_help_renders(argv: list[str], capsys):
@@ -275,3 +374,96 @@ def test_monkeypatch_seams_preserved_across_extracted_modules(monkeypatch):
 
     monkeypatch.setattr(cli, "_wait_for_watch_startup", _fake_wait)
     assert asyncio.run(cli._wait_for_watch_startup(None, None, "w_1")) == ("ok", None)
+
+
+def test_monkeypatch_seams_preserved_for_agent_bot_project_and_session(monkeypatch, tmp_path):
+    """Patching helpers on ``vibe.cli`` intercepts live execution inside
+    ``vibe.cli_agent``, ``vibe.cli_bot_project``, and ``vibe.cli_session``."""
+    # 1. cli_agent: cmd_agent_list -> cli._agent_store / cli._agent_payload / cli._print_cli_payload
+    agent_payloads: list[dict] = []
+    fake_agent = SimpleNamespace(name="demo", backend="claude", enabled=True, model="m1", reasoning_effort=None)
+    monkeypatch.setattr(cli, "_agent_store", lambda *, read_only=False: SimpleNamespace(list_agents=lambda **kw: [fake_agent]))
+    monkeypatch.setattr(cli, "_agent_payload", lambda agent, *, brief=False: {"name": agent.name, "brief": brief})
+    monkeypatch.setattr(cli, "_print_cli_payload", lambda kind, **fields: agent_payloads.append({"kind": kind, **fields}))
+    assert cli.cmd_agent_list(SimpleNamespace(backend=None, disabled=False, include_disabled=False, page=1, limit=20)) == 0
+    assert agent_payloads[-1]["kind"] == "agents"
+    assert agent_payloads[-1]["agents"] == [{"name": "demo", "brief": True}]
+
+    # 2. cli_agent internal seam: _agent_value_warning_fields -> cli._catalog_mismatches
+    monkeypatch.setattr(cli, "_catalog_mismatches", lambda backend, model, effort: (["patched mismatch"], False))
+    warnings = cli._agent_value_warning_fields(fake_agent)
+    assert warnings["warnings"] == ["patched mismatch"]
+
+    # 3. cli_agent async seam: _wait_for_run_result -> cli.time / cli._cli_run_result_payload
+    recorded_sync_acks: list[str] = []
+    fake_run_store = SimpleNamespace(
+        get_run=lambda run_id: {"id": run_id, "status": "succeeded"},
+        record_sync_return=lambda run_id: recorded_sync_acks.append(run_id),
+    )
+    monkeypatch.setattr(cli, "_cli_run_result_payload", lambda store, run, **kw: {"id": run["id"], "via": "patched"})
+    result = asyncio.run(cli._wait_for_run_result(fake_run_store, "run_42", wait_timeout=5.0))
+    assert result == {"id": "run_42", "via": "patched"}
+    assert recorded_sync_acks == ["run_42"]
+
+    # 4. cli_bot_project: cmd_model_requests_list -> cli.paths / cli._print_cli_payload
+    artifacts_dir = tmp_path / "model_requests"
+    artifacts_dir.mkdir()
+    monkeypatch.setattr(cli.paths, "get_model_request_artifacts_dir", lambda: artifacts_dir)
+    assert cli.cmd_model_requests_list(SimpleNamespace(session_id=None, state=None, page=1, limit=20)) == 0
+    assert agent_payloads[-1]["kind"] == "model_requests"
+    assert agent_payloads[-1]["directory"] == str(artifacts_dir)
+
+    # 5. cli_bot_project: cmd_bot_update error path -> cli._print_task_error
+    bot_errors: list[Exception] = []
+    monkeypatch.setattr(cli, "_print_task_error", lambda exc, **kw: bot_errors.append(exc))
+    assert cli.cmd_bot_update(SimpleNamespace(handle="main", name=None, emoji=None, hue=None, clear_avatar=False)) == 1
+    assert getattr(bot_errors[-1], "code", None) == "no_bot_changes"
+
+    # 6. cli_bot_project: cmd_project_list -> cli._projects_cli_engine seam
+    engine_calls: list[bool] = []
+
+    class _BoomEngine:
+        def connect(self):
+            raise RuntimeError("patched_project_engine")
+
+    monkeypatch.setattr(cli, "_projects_cli_engine", lambda *, read_only=False: (engine_calls.append(read_only), _BoomEngine())[1])
+    assert cli.cmd_project_list(SimpleNamespace(page=1, limit=20)) == 1
+    assert engine_calls == [True]
+    assert "patched_project_engine" in str(bot_errors[-1])
+
+    # 7. cli_session: cmd_session_{send_now,queue_remove,update} -> cli._control_command seam
+    session_ops: list[str] = []
+    monkeypatch.setattr(cli, "_control_command", lambda op, args: (session_ops.append(op), 0)[1])
+    assert cli.cmd_session_send_now(SimpleNamespace()) == 0
+    assert cli.cmd_session_queue_remove(SimpleNamespace()) == 0
+    assert cli.cmd_session_update(SimpleNamespace()) == 0
+    assert session_ops == ["session.send-now", "session.queue.remove", "session.update"]
+
+    # 8. cli_session: _SERVICE_COMMANDS dynamic lookup on vibe.cli
+    service_hits: list[str] = []
+    monkeypatch.setattr(cli, "_session_update", lambda args, inv: (service_hits.append("session.update"), {"ok": True})[1])
+    monkeypatch.setattr(cli, "_session_send_now", lambda args, inv: (service_hits.append("session.send-now"), {"ok": True})[1])
+    monkeypatch.setattr(cli, "_session_queue_remove", lambda args, inv: (service_hits.append("session.queue.remove"), {"ok": True})[1])
+    dummy_inv = cli._ServiceInvocation(caller_env={}, cwd="", stores=None)
+    assert cli._SERVICE_COMMANDS["session.update"](SimpleNamespace(), dummy_inv) == {"ok": True}
+    assert cli._SERVICE_COMMANDS["session.send-now"](SimpleNamespace(), dummy_inv) == {"ok": True}
+    assert cli._SERVICE_COMMANDS["session.queue.remove"](SimpleNamespace(), dummy_inv) == {"ok": True}
+    assert service_hits == ["session.update", "session.send-now", "session.queue.remove"]
+
+    # 9. cli_session internal seams: _menu_entry -> cli._with_removed_entries & _check_session_route -> cli._menu_entry
+    monkeypatch.setattr(cli, "_with_removed_entries", lambda menu: [{"value": "retired-m", "reasoning_efforts": ["high"]}])
+    assert cli._menu_entry({"models": []}, "retired-m") == {"value": "retired-m", "reasoning_efforts": ["high"]}
+
+    monkeypatch.setattr(cli, "_menu_entry", lambda menu, model: {"value": model, "reasoning_efforts": ["low"], "fast": True})
+    writes, notes = cli._check_session_route(
+        {"models": [], "authoritative": True},
+        backend="vibey",
+        current={"model": None, "reasoning_effort": None, "speed": "standard"},
+        model="custom-m",
+        reasoning_effort="low",
+        speed="fast",
+        menu_command="vibe session models",
+        help_command="vibe session update --help",
+    )
+    assert writes == {"model": "custom-m", "reasoning_effort": "low", "speed": "fast"}
+    assert notes == []

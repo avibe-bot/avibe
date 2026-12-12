@@ -4807,263 +4807,47 @@ def _add_json_flag(parser) -> None:
 
 
 def cmd_agent_list(args):
-    try:
-        page_request = _page_request_from_args(args, help_command="vibe agent list --help")
-        store = _agent_store(read_only=True)
-        backend = getattr(args, "backend", None)
-        disabled_only = bool(getattr(args, "disabled", False))
-        include_disabled = disabled_only or bool(getattr(args, "include_disabled", False))
-        agents = store.list_agents(include_disabled=include_disabled)
-        if backend:
-            agents = [agent for agent in agents if agent.backend == backend]
-        if disabled_only:
-            agents = [agent for agent in agents if not agent.enabled]
-        result = page_sequence(agents, page_request)
-        command = ["vibe", "agent", "list"]
-        _add_optional_arg(command, "--backend", backend)
-        if disabled_only:
-            command.append("--disabled")
-        elif include_disabled:
-            command.append("--include-disabled")
-        _print_cli_payload(
-            "agents",
-            agents=[_agent_payload(agent, brief=True) for agent in result.items],
-            **_paginated_fields(result, command=command),
-        )
-        return 0
-    except Exception as exc:
-        _print_task_error(exc, help_command="vibe agent list --help")
-        return 1
+    from vibe.cli_agent import cmd_agent_list as _impl
+
+    return _impl(args)
 
 
 def cmd_agent_show(args):
-    # Reading one Agent is selection-shaped — the row names its backend, model and
-    # instructions — so it answers under use access to that exact resource, the
-    # same ACL ``vibe agent list`` already filters by.
-    from core.vibe_agents import VibeAgentAccessError
+    from vibe.cli_agent import cmd_agent_show as _impl
 
-    try:
-        agent = _agent_store(read_only=True).require_accessible(args.name)
-    except VibeAgentAccessError as exc:
-        _print_task_error(
-            TaskCliError(str(exc), code="agent_access_forbidden", details={"agent": args.name})
-        )
-        return 1
-    except Exception as exc:
-        _print_task_error(TaskCliError(str(exc), code="agent_not_found", details={"agent": args.name}))
-        return 1
-    try:
-        _print_cli_payload("agent", agent=_agent_payload(agent, brief=bool(getattr(args, "brief", False))))
-        return 0
-    except Exception as exc:
-        _print_task_error(TaskCliError(str(exc), code="agent_not_found", details={"agent": args.name}))
-        return 1
+    return _impl(args)
 
 
 def cmd_agent_default(args):
-    from core.vibe_agents import AgentBotLockedError, validate_agent_backend
+    from vibe.cli_agent import cmd_agent_default as _impl
 
-    try:
-        store = _agent_store()
-        if store.get(args.name) is None:
-            try:
-                backend = validate_agent_backend(args.name)
-            except ValueError:
-                backend = None
-            if backend:
-                store.sync_builtin_default_agent(backend=backend, backend_enabled=True)
-        store.set_default_agent_name(args.name)
-        agent = store.require(args.name)
-        _print_cli_payload("default_agent", default_agent_name=agent.name, agent=_agent_payload(agent, brief=True))
-        return 0
-    except AgentBotLockedError as exc:
-        _print_task_error(_agent_lifecycle_cli_error(exc))
-        return 1
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
+    return _impl(args)
 
 
 def _agent_models_current(agent, options: dict) -> dict:
-    """Echo an Agent's currently-set model/effort and whether they remain valid."""
-    by_value = {entry.get("value"): entry for entry in _with_removed_entries(options)}
-    model = agent.model
-    effort = agent.reasoning_effort
-    # An OpenCode Agent may store a bare model id that routes through the configured
-    # default provider; normalize it to the catalog's provider/model key before lookup
-    # so a valid bare-id Agent is not reported as unknown.
-    resolved = model
-    if model and model not in by_value and "/" not in model:
-        default_provider = options.get("default_provider")
-        if default_provider and f"{default_provider}/{model}" in by_value:
-            resolved = f"{default_provider}/{model}"
-    model_known: bool | None = (resolved in by_value) if model else None
-    effort_valid: bool | None = None
-    if effort and model and model_known:
-        effort_valid = effort in (by_value[resolved].get("reasoning_efforts") or [])
-    valid = not (model_known is False or effort_valid is False)
-    return {
-        "model": model,
-        "reasoning_effort": effort,
-        "model_known": model_known,
-        "reasoning_effort_valid": effort_valid,
-        "valid": valid,
-    }
+    from vibe.cli_agent import _agent_models_current as _impl
+
+    return _impl(agent, options)
 
 
 def cmd_agent_models(args):
-    from core.vibe_agents import VibeAgentAccessError, validate_agent_backend
+    from vibe.cli_agent import cmd_agent_models as _impl
 
-    try:
-        name = getattr(args, "name", None)
-        backend_arg = getattr(args, "backend", None)
-        provider = getattr(args, "provider", None)
-        model = getattr(args, "model", None)
-        if bool(name) == bool(backend_arg):
-            raise TaskCliError(
-                "provide exactly one of <name> or --backend",
-                code="invalid_agent_models_target",
-                hint="Pass an Agent name to use its backend, or --backend to query a backend directly.",
-                help_command="vibe agent models --help",
-            )
-        agent = None
-        if name:
-            # Naming an Agent here reads that Agent's own model and effort, so it
-            # follows the same use access as selecting it. The catalog options
-            # below stay open: they describe a backend, not an Agent.
-            try:
-                agent = _agent_store(read_only=True).require_accessible(name)
-            except VibeAgentAccessError as exc:
-                raise TaskCliError(
-                    str(exc), code="agent_access_forbidden", details={"agent": name}
-                ) from exc
-            except Exception as exc:
-                raise TaskCliError(str(exc), code="agent_not_found", details={"agent": name}) from exc
-            backend = agent.backend
-        else:
-            backend = validate_agent_backend(backend_arg)
-        if provider and backend != "opencode":
-            raise TaskCliError(
-                f"--provider is only supported for the opencode backend, not '{backend}'",
-                code="provider_not_supported",
-                hint="Providers are an OpenCode concept; drop --provider for claude/codex.",
-                help_command="vibe agent models --help",
-            )
-        # The Web route picker's menu (Model Hub's live answer, with each model's fast tier) when the service
-        # answers; otherwise the configured or bundled catalog.
-        options = _route_menu(
-            backend,
-            hub_agent_reader=_remote_hub_agent_reader(),
-            provider=provider,
-            help_command="vibe agent models --help",
-        )
-        # `current` validity is checked against the full set; --model only narrows
-        # the displayed list, so an Agent's real model is never hidden from it.
-        current = _agent_models_current(agent, options) if agent else None
-        models = options.get("models", [])
-        providers = options.get("providers")
-        provider_rows = providers if isinstance(providers, list) else []
-        if model:
-            models = [entry for entry in models if entry.get("value") == model]
-            matching_provider_ids = {
-                entry.get("provider") for entry in models if entry.get("provider")
-            }
-            provider_rows = [
-                entry for entry in provider_rows if entry.get("id") in matching_provider_ids
-            ]
-        catalog_rows = [("provider", entry) for entry in provider_rows]
-        catalog_rows.extend(("model", entry) for entry in models)
-        page_request = _page_request_from_args(args, help_command="vibe agent models --help")
-        result = page_sequence(catalog_rows, page_request)
-        page_providers = [entry for kind, entry in result.items if kind == "provider"]
-        page_models = [entry for kind, entry in result.items if kind == "model"]
-        command = ["vibe", "agent", "models"]
-        if name:
-            command.append(name)
-        else:
-            _add_optional_arg(command, "--backend", backend_arg)
-        _add_optional_arg(command, "--provider", provider)
-        _add_optional_arg(command, "--model", model)
-        _print_cli_payload(
-            "agent_models",
-            agent=agent.name if agent else None,
-            backend=backend,
-            current=current,
-            providers=page_providers if providers is not None else None,
-            models=page_models,
-            source=options.get("source"),
-            live=options.get("live", False),
-            notes=options.get("notes"),
-            **_paginated_fields(result, command=command),
-        )
-        return 0
-    except Exception as exc:
-        _print_task_error(exc, help_command="vibe agent models --help")
-        return 1
+    return _impl(args)
 
 
 def _catalog_mismatches(
     backend: str, model: Optional[str], reasoning_effort: Optional[str]
 ) -> tuple[list[str], bool]:
-    """What the backend's model catalog says against ``model`` and ``reasoning_effort``, and whether it is authoritative.
+    from vibe.cli_agent import _catalog_mismatches as _impl
 
-    The catalog is ``api.agent_model_options``, the one ``vibe agent models`` and the Web picker read. Vibey's is the
-    Model Hub menu, authoritative: a model it does not list cannot run, and an effort its model does not list is never
-    sent, so one it cannot load vouches for nothing and is itself a mismatch. claude and codex catalogs are bundled and
-    may lag behind a new release, so a mismatch is advisory. OpenCode's is live (it needs the OpenCode server), so it
-    is not checked here, keeping the commands fast; ``vibe agent models`` is the place for the full OpenCode check.
-    """
-    from vibe import api
-
-    if backend == "opencode" or (not model and not reasoning_effort):
-        return [], False
-    authoritative = not is_native_cli_backend(backend)
-    try:
-        options = api.agent_model_options(backend)
-    except Exception:
-        options = {}
-    if not options.get("ok"):
-        unavailable = f"the {backend} model catalog could not be loaded, so the model and reasoning effort cannot be checked"
-        return ([unavailable] if authoritative else []), authoritative
-    by_value = {entry.get("value"): entry for entry in _with_removed_entries(options)}
-    model_unknown = bool(model) and model not in by_value
-    mismatches: list[str] = []
-    if model_unknown:
-        mismatches.append(
-            f"model '{model}' is not in the {backend} model catalog"
-            if authoritative
-            else f"model '{model}' is not in the {backend} model catalog; it may be a typo or newer than the catalog"
-        )
-    if reasoning_effort:
-        if model and not model_unknown:
-            allowed = set(by_value[model].get("reasoning_efforts") or [])
-            # An authoritative model that lists no efforts takes none.
-            constrained = bool(allowed) or authoritative
-            message = f"reasoning_effort '{reasoning_effort}' is not valid for model '{model}'"
-        else:
-            # model unset or unknown: accept any effort valid for some model of this backend
-            # (Codex efforts are backend-wide; Claude's widest set still lives in some model)
-            allowed = set()
-            for entry in by_value.values():
-                allowed.update(entry.get("reasoning_efforts") or [])
-            constrained = bool(allowed)
-            message = f"reasoning_effort '{reasoning_effort}' is not valid for backend '{backend}'"
-        if constrained and reasoning_effort not in allowed:
-            mismatches.append(message)
-    return mismatches, authoritative
+    return _impl(backend, model, reasoning_effort)
 
 
 def _agent_value_warning_fields(agent) -> dict:
-    """Best-effort, non-fatal warnings when an Agent's model/effort is unknown (``_catalog_mismatches``)."""
-    if agent.backend not in ("claude", "codex", "antigravity"):
-        return {}
-    warnings, _ = _catalog_mismatches(agent.backend, agent.model, agent.reasoning_effort)
-    if not warnings:
-        return {}
-    return {
-        "warnings": warnings,
-        "hint": f"Run `vibe agent models {agent.name}` to list valid models and reasoning efforts.",
-    }
+    from vibe.cli_agent import _agent_value_warning_fields as _impl
+
+    return _impl(agent)
 
 
 def _new_session_model_overrides(
@@ -5077,406 +4861,54 @@ def _new_session_model_overrides(
     speed: Optional[str] = None,
     hub_agent_reader=None,
 ) -> tuple[dict, dict]:
-    """Check the model, effort, and speed a new Session will run on against the menu its Session will have.
+    from vibe.cli_agent import _new_session_model_overrides as _impl
 
-    Return Session writes and response fields. ``model`` and ``reasoning_effort`` are the effective pair, except
-    when a model override inherits an effort: pass that default as ``inherited_reasoning_effort`` so the same
-    model-change rule as ``session update`` can clear it. With a Model Hub reader the menu is the Web route picker's; without
-    one, the Agent's catalog: where it is authoritative (Vibey's Model Hub menu), a pair it does not offer is refused
-    and its reservation released; elsewhere a mismatch is a warning on the run, as ``vibe agent create/update`` gives.
-    """
-    if hub_agent_reader is not None or speed is not None or inherited_reasoning_effort is not None:
-        menu = _route_menu(backend, hub_agent_reader=hub_agent_reader, help_command=help_command)
-        writes, notes = _check_session_route(
-            menu,
-            backend=backend,
-            current={"model": None, "reasoning_effort": inherited_reasoning_effort, "speed": "standard"},
-            model=model,
-            reasoning_effort=reasoning_effort,
-            speed=speed,
-            menu_command=f"vibe agent models {agent_label}",
-            help_command=help_command,
-        )
-        fields = {"warnings": notes, "hint": f"Run `vibe agent models {agent_label}` to list valid models and reasoning efforts."} if notes else {}
-        return writes, fields
-    mismatches, authoritative = _catalog_mismatches(backend, model, reasoning_effort)
-    if not mismatches:
-        return {}, {}
-    hint = f"Run `vibe agent models {agent_label}` to list valid models and reasoning efforts."
-    if authoritative:
-        raise TaskCliError(
-            mismatches[0],
-            code="session_model_unavailable",
-            hint=hint,
-            help_command=help_command,
-            details={"backend": backend, "model": model, "reasoning_effort": reasoning_effort},
-        )
-    return {}, {"warnings": mismatches, "hint": hint}
+    return _impl(
+        backend=backend,
+        agent_label=agent_label,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        help_command=help_command,
+        inherited_reasoning_effort=inherited_reasoning_effort,
+        speed=speed,
+        hub_agent_reader=hub_agent_reader,
+    )
 
 
 def cmd_agent_create(args):
-    from core.vibe_agents import AgentNameValidationError, validate_agent_backend
+    from vibe.cli_agent import cmd_agent_create as _impl
 
-    try:
-        system_prompt = args.system_prompt
-        if args.system_prompt_file:
-            system_prompt = _read_optional_text(args.system_prompt_file, field_name="system_prompt")
-        agent = _agent_store().create(
-            name=args.name,
-            backend=validate_agent_backend(args.backend),
-            description=args.description,
-            model=args.model,
-            reasoning_effort=args.reasoning_effort,
-            system_prompt=system_prompt,
-            metadata=_parse_metadata_json(args.metadata),
-            enabled=not bool(getattr(args, "disabled", False)),
-        )
-        _print_cli_payload("agent", agent=_agent_payload(agent), **_agent_value_warning_fields(agent))
-        return 0
-    except AgentNameValidationError as exc:
-        key = f"error.agentNameValidation.{exc.code}"
-        _print_task_error(
-            TaskCliError(
-                i18n_t(f"{key}.message", agent=exc.agent_name),
-                code=exc.code,
-                hint=i18n_t(f"{key}.hint", agent=exc.agent_name),
-                details={"agent": exc.agent_name},
-            )
-        )
-        return 1
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
+    return _impl(args)
 
 
 def cmd_agent_update(args):
-    from core.vibe_agents import AgentAlwaysEnabledError, AgentArchivedEditError, AgentBotLockedError
+    from vibe.cli_agent import cmd_agent_update as _impl
 
-    try:
-        kwargs: dict[str, object] = {}
-        if args.description is not None:
-            kwargs["description"] = args.description
-        if args.clear_description:
-            kwargs["description"] = None
-        if args.model is not None:
-            kwargs["model"] = args.model
-        if args.clear_model:
-            kwargs["model"] = None
-        if args.reasoning_effort is not None:
-            kwargs["reasoning_effort"] = args.reasoning_effort
-        if args.clear_reasoning_effort:
-            kwargs["reasoning_effort"] = None
-        if args.system_prompt is not None:
-            kwargs["system_prompt"] = args.system_prompt
-        if args.system_prompt_file:
-            kwargs["system_prompt"] = _read_optional_text(args.system_prompt_file, field_name="system_prompt")
-        if args.clear_system_prompt:
-            kwargs["system_prompt"] = None
-        if args.metadata is not None:
-            kwargs["metadata"] = _parse_metadata_json(args.metadata)
-        if getattr(args, "enable", False):
-            kwargs["enabled"] = True
-        if getattr(args, "disable", False):
-            kwargs["enabled"] = False
-        if not kwargs:
-            raise TaskCliError(
-                "no agent fields were changed",
-                code="no_agent_changes",
-                hint="Pass at least one editable field. Agent name and backend are immutable.",
-            )
-        agent = _agent_store().update(args.name, **kwargs)
-        _print_cli_payload("agent", agent=_agent_payload(agent), **_agent_value_warning_fields(agent))
-        return 0
-    except (AgentArchivedEditError, AgentAlwaysEnabledError, AgentBotLockedError) as exc:
-        _print_task_error(_agent_lifecycle_cli_error(exc))
-        return 1
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
+    return _impl(args)
 
 
 def cmd_agent_set_enabled(args, *, enabled: bool):
-    from core.vibe_agents import AgentAlwaysEnabledError, AgentArchivedEditError, AgentBotLockedError
+    from vibe.cli_agent import cmd_agent_set_enabled as _impl
 
-    try:
-        agent = _agent_store().set_enabled(args.name, enabled)
-        _print_cli_payload("agent", agent=_agent_payload(agent))
-        return 0
-    except (AgentArchivedEditError, AgentAlwaysEnabledError, AgentBotLockedError) as exc:
-        _print_task_error(_agent_lifecycle_cli_error(exc))
-        return 1
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
-
-
-def _agent_lifecycle_cli_error(
-    exc: AgentArchivedEditError | AgentAlwaysEnabledError | AgentBotLockedError,
-) -> TaskCliError:
-    key = f"error.agentLifecycle.{exc.code}"
-    return TaskCliError(
-        i18n_t(f"{key}.message", agent=exc.agent_name),
-        code=exc.code,
-        hint=i18n_t(f"{key}.hint", agent=exc.agent_name),
-        details={"agent": exc.agent_name},
-    )
-
-
-def _agent_reference_rewrite_cli_error(exc: AgentReferenceRewriteError) -> TaskCliError:
-    key = f"error.agentLifecycle.{exc.code}"
-    return TaskCliError(
-        i18n_t(f"{key}.message"),
-        code=exc.code,
-        hint=i18n_t(f"{key}.hint"),
-    )
-
-
-def _archive_deleted_bot_session(agent) -> dict:
-    """Archive the Session a deleted Agent's removed Bot left, through the service's own archive lifecycle.
-
-    No Bot can reconnect to it any more. The Agent is already deleted, so nothing here fails the command: the
-    returned payload fields say whether the Session is archived as stored, and how to finish when it is not.
-    """
-    from storage.resource_access_service import resolve_resource_access_context
-    from vibe import api, internal_client
-
-    session_id = api.deleted_bot_session_id(agent)
-    # A Bot's Session is its owner's (``docs/plans/bots.md`` D1): only the owner's deletion archives it.
-    if not session_id or not resolve_resource_access_context(None).is_instance_owner:
-        return {}
-    try:
-        result = asyncio.run(internal_client.archive_session(session_id))
-    except Exception as exc:  # noqa: BLE001 - the Agent is deleted; what is stored says what became of the Session
-        logger.warning("Archiving the Session %s of a deleted Agent had no answer: %s", session_id, exc)
-        result = None
-    body = result.get("body") if isinstance(result, dict) and isinstance(result.get("body"), dict) else {}
-    session = body.get("session") if isinstance(body.get("session"), dict) else {}
-    confirmed = isinstance(result, dict) and result.get("status_code") == 200 and session.get("status") == "archived"
-    stored = True if confirmed else api.session_is_archived(session_id)
-    if not stored:
-        return {
-            "bot_session": {"id": session_id, "archived": stored},
-            "hint": (
-                f"Its Bot's Session {session_id} may have been kept; `DELETE /api/sessions/{session_id}` on the Web "
-                "API archives it while the service runs."
-            ),
-        }
-    fields: dict = {"bot_session": {"id": session_id, "archived": True}}
-    if not confirmed:
-        fields["warnings"] = [
-            f"{session_id} is archived but its reply was lost, so Vault grants it revoked were not released from "
-            "the running agent."
-        ]
-    scopes = session.get("revoked_vault_grant_scopes") or []
-    try:
-        if scopes:
-            api.release_vault_agent_scopes(scopes, reason=f"archive_session:{session_id}")
-    except Exception as exc:  # noqa: BLE001 - the archive committed; the release is cleanup
-        logger.warning("Releasing the Vault grants of the archived Session %s failed: %s", session_id, exc)
-        fields.setdefault("warnings", []).append(
-            f"The Vault grants of {session_id} were revoked but not released from the running agent."
-        )
-    try:
-        # As the Web archive does: a Turn still running in it stops (best effort).
-        asyncio.run(internal_client.cancel_dispatch(session_id))
-    except Exception:  # noqa: BLE001 - best effort, as on the Web
-        logger.debug("Cancelling a running Turn of %s failed", session_id, exc_info=True)
-    return fields
+    return _impl(args, enabled=enabled)
 
 
 def cmd_agent_remove(args):
-    from core.vibe_agents import AgentArchiveError, AgentReferenceRewriteError
+    from vibe.cli_agent import cmd_agent_remove as _impl
 
-    try:
-        store = _agent_store()
-        try:
-            archived = store.archive(args.name)
-        except AgentArchiveError as exc:
-            raise TaskCliError(
-                i18n_t(
-                    f"error.agentArchive.{exc.code}.message",
-                    agent=exc.agent_name,
-                ),
-                code=exc.code,
-                hint=i18n_t(
-                    f"error.agentArchive.{exc.code}.hint",
-                    agent=exc.agent_name,
-                ),
-                details={"agent": args.name},
-            ) from exc
-        except AgentReferenceRewriteError as exc:
-            raise _agent_reference_rewrite_cli_error(exc) from exc
-        if archived is None:
-            raise TaskCliError(f"agent '{args.name}' not found", code="agent_not_found", details={"agent": args.name})
-        bot_session = _archive_deleted_bot_session(archived.agent)
-        _print_cli_payload(
-            "agent",
-            **bot_session,
-            removed_agent=archived.original_name,
-            archived_agent=_agent_payload(archived.agent, brief=True),
-            references=archived.references,
-            default_agent_name=archived.default_agent_name,
-        )
-        return 0
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
+    return _impl(args)
 
 
 def cmd_agent_import(args):
-    from core.vibe_agents import iter_global_agent_files, parse_agent_file
+    from vibe.cli_agent import cmd_agent_import as _impl
 
-    try:
-        candidates = []
-        skipped = []
-        if args.file:
-            if args.name or args.all:
-                raise TaskCliError(
-                    "--name and --all are only valid with --from",
-                    code="invalid_agent_import_filter",
-                    help_command="vibe agent import --help",
-                )
-            if not args.backend:
-                raise TaskCliError(
-                    "--backend is required when importing an arbitrary file",
-                    code="missing_agent_backend",
-                    hint=f"Pass --backend with one of: {', '.join(AGENT_BACKENDS)}.",
-                )
-            candidates.append(parse_agent_file(Path(args.file), backend=args.backend))
-        else:
-            if args.name and args.all:
-                raise TaskCliError(
-                    "use either --name or --all, not both",
-                    code="invalid_agent_import_filter",
-                    help_command="vibe agent import --help",
-                )
-            for path, backend in iter_global_agent_files(args.from_source):
-                try:
-                    candidate = parse_agent_file(path, backend=backend)
-                except Exception as exc:
-                    skipped.append({"source_ref": str(path), "reason": "invalid", "error": str(exc)})
-                    continue
-                if args.name and candidate.name != args.name:
-                    continue
-                candidates.append(candidate)
-            if args.name and not candidates:
-                raise TaskCliError(
-                    f"agent '{args.name}' was not found in {args.from_source} global agents",
-                    code="agent_import_source_not_found",
-                    details={"source": args.from_source, "name": args.name},
-                )
-        result = _agent_store().import_candidates(candidates)
-        _print_cli_payload(
-            "agents",
-            imported=[_agent_payload(agent, brief=True) for agent in result.imported],
-            skipped=skipped + result.skipped,
-        )
-        return 0
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
+    return _impl(args)
 
 
 def _validate_run_session_policy(args, *, help_command: str) -> str:
-    session_id = (getattr(args, "session_id", None) or "").strip()
-    fork_session = (getattr(args, "fork_session", None) or "").strip()
-    fork_self = bool(getattr(args, "fork_self", False))
-    same_scope = bool(getattr(args, "same_scope", False))
-    scope_id = (getattr(args, "scope_id", None) or "").strip()
-    project = (getattr(args, "project", None) or "").strip()
-    visibility = (getattr(args, "visibility", None) or "").strip()
-    close_after = bool(getattr(args, "close_after", False))
-    no_reply = bool(getattr(args, "no_reply", False))
-    if _agent_run_is_async(args) and getattr(args, "wait_timeout", None) is not None:
-        raise TaskCliError(
-            "use --sync with --wait-timeout",
-            code="conflicting_wait_policy",
-            hint="Agent runs are async by default. Pass --sync when the CLI should wait, or remove --wait-timeout.",
-            help_command=help_command,
-        )
-    if no_reply and (not session_id or fork_session or fork_self or bool(getattr(args, "sync_run", False))):
-        raise TaskCliError(
-            "--no-reply requires an existing --session-id or --bot run and cannot be used with --sync",
-            code="invalid_no_reply_policy",
-            hint="Use --no-reply only when messaging an existing Session or Bot asynchronously.",
-            help_command=help_command,
-        )
-    if sum(bool(value) for value in (same_scope, bool(scope_id), bool(project))) > 1:
-        raise TaskCliError(
-            "use only one of --same-scope, --scope-id, or --project",
-            code="conflicting_scope_placement",
-            hint="Use --project to place a new Session in a named Project, or use one of the lower-level scope options.",
-            help_command=help_command,
-        )
-    if fork_self and fork_session:
-        raise TaskCliError(
-            "use either --fork-self or --fork-session, not both",
-            code="conflicting_session_policy",
-            hint="Use --fork-self from inside an Avibe Agent shell, or pass an explicit --fork-session.",
-            help_command=help_command,
-        )
-    if (fork_session or fork_self) and session_id:
-        raise TaskCliError(
-            "use fork without --session-id",
-            code="conflicting_session_policy",
-            hint="Fork creates a new Session from the source Session; --fork-self resolves it from AVIBE_SESSION_ID.",
-            help_command=help_command,
-        )
-    if session_id and (
-        (getattr(args, "model", None) or "").strip()
-        or (getattr(args, "reasoning_effort", None) or "").strip()
-        or getattr(args, "speed", None)
-    ):
-        raise TaskCliError(
-            "--model, --reasoning-effort, and --speed only apply when the run creates a new Session",
-            code="model_override_with_existing_session",
-            hint=(
-                "Switch the existing Session first with `vibe session update --session-id <id> --model ... "
-                "--reasoning-effort ... --speed ...` (`vibe session models` lists the choices), then send the "
-                "message; add --queue when a Turn is running, since a message that joins it keeps its old model."
-            ),
-            help_command=help_command,
-        )
-    if session_id and (same_scope or scope_id or project):
-        raise TaskCliError(
-            "scope placement flags only apply when creating a new Session",
-            code="scope_with_existing_session",
-            hint="An existing --session-id keeps its original scope.",
-            help_command=help_command,
-        )
-    if session_id and visibility:
-        raise TaskCliError(
-            "visibility options only apply when creating or forking a Session",
-            code="visibility_with_existing_session",
-            hint="Use `vibe session update --session-id <id> --visible` or `--hidden` to change an existing Session.",
-            help_command=help_command,
-        )
-    if close_after and session_id:
-        raise TaskCliError(
-            "--close-after requires a new or forked Agent Session",
-            code="close_after_requires_owned_session",
-            hint="Use --close-after with --agent or a fork. Existing Sessions keep their runtime lifecycle.",
-            help_command=help_command,
-        )
-    if fork_session or fork_self:
-        if project:
-            raise TaskCliError(
-                "--project cannot be combined with a fork",
-                code="project_with_fork",
-                hint="Fork the source Session without --project, or start a new Session with --project to place it in that directory.",
-                help_command=help_command,
-            )
-        return "fork"
-    if project and (getattr(args, "cwd", None) or "").strip():
-        raise TaskCliError(
-            "--cwd cannot be combined with --project",
-            code="project_with_cwd",
-            hint="The Project supplies the Session working directory; omit --cwd.",
-            help_command=help_command,
-        )
-    if session_id:
-        return "existing"
-    return "none"
+    from vibe.cli_agent import _validate_run_session_policy as _impl
+
+    return _impl(args, help_command=help_command)
 
 
 def _validate_definition_session_policy(
@@ -5747,45 +5179,17 @@ def _resolve_run_cwd(
     invocation_home: str | None = None,
     help_command: str,
 ) -> Optional[str]:
-    """Working directory for a session this run RESERVES.
+    from vibe.cli_agent import _resolve_run_cwd as _impl
 
-    An explicit ``--cwd`` must exist and always wins for blank session creation.
-    Without it, explicit scope placement snapshots the scope default. A new
-    delegated Session follows the caller shell cwd; a caller-less standalone
-    Session gets its own Show workspace from the reservation service.
-    Existing and forked sessions keep their own cwd, so ``--cwd`` is an error.
-    """
-    project_workdir = str(getattr(args, "_resolved_project_workdir", "") or "")
-    if project_workdir:
-        return project_workdir
-    raw = (getattr(args, "cwd", None) or "").strip()
-    if session_policy in {"existing", "fork"}:
-        if raw:
-            raise TaskCliError(
-                "--cwd only applies when this run creates a blank session",
-                code="cwd_with_existing_session",
-                hint="Existing and forked Sessions keep their own working directory.",
-                help_command=help_command,
-            )
-        return None
-    if raw:
-        expanded = str(_caller_home_path(raw, invocation_home) or os.path.expanduser(raw))
-        if not os.path.isabs(expanded) and invocation_cwd == "":
-            raise TaskCliError("The invocation working directory is unavailable", code="cwd_not_found", help_command=help_command)
-        resolved = os.path.abspath(os.path.join(invocation_cwd or os.getcwd(), expanded))
-        if not os.path.isdir(resolved):
-            raise TaskCliError(
-                f"--cwd directory does not exist: {resolved}",
-                code="cwd_not_found",
-                hint="Point --cwd to an existing directory, or omit it to use the session target's default workdir.",
-                help_command=help_command,
-            )
-        return resolved
-    if scoped_session:
-        return None
-    if invocation_cwd_default and invocation_cwd == "":
-        raise TaskCliError("The invocation working directory is unavailable", code="cwd_not_found", help_command=help_command)
-    return (invocation_cwd or os.getcwd()) if invocation_cwd_default else None
+    return _impl(
+        args,
+        session_policy=session_policy,
+        scoped_session=scoped_session,
+        invocation_cwd_default=invocation_cwd_default,
+        invocation_cwd=invocation_cwd,
+        invocation_home=invocation_home,
+        help_command=help_command,
+    )
 
 
 def _resolve_definition_session_cwd(
@@ -6005,93 +5409,6 @@ def _definition_creation_metadata_from_caller(caller_context) -> dict:
     return _session_creation_metadata_from_caller(caller_context)
 
 
-def _agent_run_source_from_caller(caller_context) -> tuple[str, Optional[str], Optional[str], dict]:
-    if caller_context is None:
-        return "cli", None, None, {}
-    metadata = {"caller_context": caller_context.to_metadata()}
-    return "agent", caller_context.session_id, caller_context.run_id, metadata
-
-
-def _agent_run_is_async(args) -> bool:
-    return not bool(getattr(args, "sync_run", False))
-
-
-def _resolve_failure_notice_route(
-    caller_context,
-    *,
-    target_session_id: Optional[str] = None,
-) -> Optional[str]:
-    """Resolve the internal failure-notice route for a new Agent Run.
-
-    Successful user-facing callbacks are retired. The historical callback
-    flags remain parser-compatible no-ops; a delegated run still sends its caller an
-    immediate notice when it fails, is canceled, or is interrupted. Legacy pending
-    callback rows are drained by the scheduler using their stored route.
-    """
-    caller_session_id = caller_context.session_id if caller_context is not None else None
-    if caller_session_id and target_session_id != caller_session_id:
-        return caller_session_id
-    return None
-
-
-def _reserve_cli_session(
-    *,
-    agent,
-    scope_key: Optional[str],
-    workdir: Optional[str] = None,
-    metadata: Optional[dict] = None,
-    visibility: str = "background",
-    authorization_context=None,
-    model: Optional[str] = None,
-    reasoning_effort: Optional[str] = None,
-) -> str:
-    """Reserve a new Agent Session; ``model`` and ``reasoning_effort`` override the Agent's defaults for it."""
-    # Route through ``core.services.sessions`` so the CLI shares the same
-    # business API as the UI server and the future N3 internal endpoint;
-    # see docs/plans/workbench-dispatch-architecture.md §6 (C2).
-    from core.services import sessions as sessions_service
-
-    if scope_key:
-        target = _parse_validated_scope_id(scope_key, help_command="vibe agent run --help")
-        session_anchor = _session_anchor_with_suffix(target, suffix="run")
-        session_id = sessions_service.reserve_agent_session(
-            scope_key=target.session_scope,
-            agent_backend=agent.backend,
-            session_anchor=session_anchor,
-            agent_id=agent.id,
-            agent_name=agent.name,
-            model=model or agent.model,
-            reasoning_effort=reasoning_effort or agent.reasoning_effort,
-            workdir=workdir,
-            visibility=visibility,
-            metadata={"scope_placement": "explicit", **dict(metadata or {})},
-            require_enabled_agent=True,
-            authorization_context=authorization_context,
-        )
-    else:
-        session_anchor = f"standalone_{uuid4().hex[:12]}"
-        session_id = sessions_service.reserve_standalone_agent_session(
-            agent_backend=agent.backend,
-            session_anchor=session_anchor,
-            agent_id=agent.id,
-            agent_name=agent.name,
-            model=model or agent.model,
-            reasoning_effort=reasoning_effort or agent.reasoning_effort,
-            workdir=workdir,
-            visibility=visibility,
-            metadata=metadata,
-            require_enabled_agent=True,
-            authorization_context=authorization_context,
-        )
-    if not session_id:
-        raise TaskCliError(
-            "failed to reserve a new Agent Session ID",
-            code="session_reservation_failed",
-            help_command="vibe agent run --help",
-        )
-    return session_id
-
-
 def _session_anchor_with_suffix(target, *, suffix: str) -> str:
     from core.scheduled_tasks import session_anchor_for_target
 
@@ -6119,42 +5436,18 @@ def _reserve_forked_cli_session(
     authorization_context=None,
     self_fork: bool = False,
 ):
-    from core.services.session_fork import (
-        SESSION_AGENT_UNAVAILABLE_CODE,
-        SESSION_AGENT_UNAVAILABLE_I18N_KEY,
-        SessionForkError,
-        reserve_forked_session,
-    )
+    from vibe.cli_agent import _reserve_forked_cli_session as _impl
 
-    try:
-        return reserve_forked_session(
-            source_session_id=source_session_id,
-            agent_name=agent_name or None,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            scope_id=scope_key,
-            visibility=visibility,
-            db_path=paths.get_sqlite_state_path(),
-            authorization_context=authorization_context,
-            self_fork=self_fork,
-        )
-    except SessionForkError as exc:
-        if exc.code == SESSION_AGENT_UNAVAILABLE_CODE:
-            key = SESSION_AGENT_UNAVAILABLE_I18N_KEY
-            raise TaskCliError(
-                i18n_t(f"{key}.message"),
-                code=exc.code,
-                hint=i18n_t(f"{key}.hint"),
-                help_command="vibe agent run --help",
-                details={"source_session_id": source_session_id, **exc.details},
-            ) from exc
-        raise TaskCliError(
-            str(exc),
-            code="session_fork_failed",
-            hint="Fork requires a bound source Session and, when overriding --agent, the same backend.",
-            help_command="vibe agent run --help",
-            details={"source_session_id": source_session_id},
-        ) from exc
+    return _impl(
+        source_session_id=source_session_id,
+        agent_name=agent_name,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        scope_key=scope_key,
+        visibility=visibility,
+        authorization_context=authorization_context,
+        self_fork=self_fork,
+    )
 
 
 def _reserve_definition_session(
@@ -6238,145 +5531,40 @@ def _release_cli_session_reservation(session_id: str, *, reason: str) -> bool:
                 )
 
 
-def _bot_cli_payload(bot) -> dict:
-    return {**bot.to_payload(), "directory": str(bot.directory)}
-
-
-def _bot_cli_error(exc: Exception, *, help_command: str) -> int:
-    from core.bots import BotError
-
-    if isinstance(exc, BotError):
-        exc = TaskCliError(str(exc), code=exc.code, help_command=help_command, details=exc.details or None)
-    _print_task_error(exc, help_command=help_command)
-    return 1
-
-
-def _bot_avatar_arg(args, *, help_command: str):
-    """``--emoji`` with ``--hue``, ``--clear-avatar``, or nothing (``...``)."""
-    emoji = (getattr(args, "emoji", None) or "").strip()
-    hue = getattr(args, "hue", None)
-    if getattr(args, "clear_avatar", False):
-        return None
-    if not emoji and hue is None:
-        return ...
-    if not emoji or hue is None:
-        raise TaskCliError(
-            "--emoji and --hue go together",
-            code="bot_avatar_invalid",
-            hint="Pass one emoji and a hue from 0 to 359, for example --emoji '🛡️' --hue 210.",
-            help_command=help_command,
-        )
-    return {"emoji": emoji, "hue": hue}
-
-
 def cmd_bot_list(args):
-    from core.bots import BotService
+    from vibe.cli_bot_project import cmd_bot_list as _impl
 
-    try:
-        page_request = _page_request_from_args(args, help_command="vibe bot list --help")
-        with BotService() as service:
-            service.ensure_main_bot()
-            bots = service.list_bots()
-        result = page_sequence(bots, page_request)
-        _print_cli_payload(
-            "bots",
-            bots=[_bot_cli_payload(bot) for bot in result.items],
-            **_paginated_fields(result, command=["vibe", "bot", "list"]),
-        )
-        return 0
-    except Exception as exc:
-        return _bot_cli_error(exc, help_command="vibe bot list --help")
+    return _impl(args)
 
 
 def cmd_bot_show(args):
-    from core.bots import MAIN_BOT_HANDLE, BotService
+    from vibe.cli_bot_project import cmd_bot_show as _impl
 
-    try:
-        with BotService() as service:
-            bot = service.ensure_main_bot() if args.handle == MAIN_BOT_HANDLE else service.get_bot(args.handle)
-        _print_cli_payload("bot", bot=_bot_cli_payload(bot))
-        return 0
-    except Exception as exc:
-        return _bot_cli_error(exc, help_command="vibe bot show --help")
+    return _impl(args)
 
 
 def cmd_bot_create(args):
-    from core.bots import BotService
+    from vibe.cli_bot_project import cmd_bot_create as _impl
 
-    help_command = "vibe bot create --help"
-    try:
-        avatar = _bot_avatar_arg(args, help_command=help_command)
-        with BotService() as service:
-            bot = service.create_bot(
-                display_name=args.name,
-                handle=args.handle,
-                role=args.role,
-                avatar=None if avatar is ... else avatar,
-                model=args.model,
-                reasoning_effort=args.reasoning_effort,
-            )
-        _print_cli_payload("bot", bot=_bot_cli_payload(bot))
-        return 0
-    except Exception as exc:
-        return _bot_cli_error(exc, help_command=help_command)
+    return _impl(args)
 
 
 def cmd_bot_set(args):
-    from core.bots import BotService
+    from vibe.cli_bot_project import cmd_bot_set as _impl
 
-    help_command = "vibe bot set --help"
-    try:
-        avatar = _bot_avatar_arg(args, help_command=help_command)
-        with BotService() as service:
-            bot = service.set_bot(args.agent, display_name=args.name, avatar=None if avatar is ... else avatar)
-        _print_cli_payload("bot", bot=_bot_cli_payload(bot))
-        return 0
-    except Exception as exc:
-        return _bot_cli_error(exc, help_command=help_command)
+    return _impl(args)
 
 
 def cmd_bot_update(args):
-    from core.bots import BotService
+    from vibe.cli_bot_project import cmd_bot_update as _impl
 
-    help_command = "vibe bot update --help"
-    try:
-        fields: dict = {}
-        if args.name is not None:
-            fields["display_name"] = args.name
-        avatar = _bot_avatar_arg(args, help_command=help_command)
-        if avatar is not ...:
-            fields["avatar"] = avatar
-        if not fields:
-            raise TaskCliError(
-                "no Bot fields were changed",
-                code="no_bot_changes",
-                hint="Pass --name, --emoji with --hue, or --clear-avatar. The handle never changes.",
-                help_command=help_command,
-            )
-        with BotService() as service:
-            bot = service.update_bot(args.handle, **fields)
-        _print_cli_payload("bot", bot=_bot_cli_payload(bot))
-        return 0
-    except Exception as exc:
-        return _bot_cli_error(exc, help_command=help_command)
+    return _impl(args)
 
 
 def cmd_bot_remove(args):
-    from core.bots import BotService
+    from vibe.cli_bot_project import cmd_bot_remove as _impl
 
-    try:
-        with BotService() as service:
-            bot = service.remove_bot(args.handle)
-        _print_cli_payload(
-            "bot_removed",
-            handle=bot.handle,
-            agent_name=bot.agent.name,
-            session_id=bot.session_id,
-            directory=str(bot.directory),
-        )
-        return 0
-    except Exception as exc:
-        return _bot_cli_error(exc, help_command="vibe bot remove --help")
+    return _impl(args)
 
 
 def _bot_examples_text() -> str:
@@ -6411,47 +5599,6 @@ _BOT_RUN_CONFLICTS = (
     ("cwd", "--cwd"),
     ("close_after", "--close-after"),
 )
-def _resolve_bot_run_target(args) -> None:
-    """Resolve ``--bot <handle>`` to its permanent Session (``docs/plans/bots.md`` D4).
-
-    A Bot keeps one conversation on its own model, so flags that pick or shape a Session do not apply.
-    Its Session and directory are prepared here when missing, then the run continues as an ordinary
-    ``--session-id`` run, including delivery, failure notices, and read receipts.
-    """
-    from core.bots import MAIN_BOT_HANDLE, BotError, BotService
-
-    handle = (getattr(args, "bot", None) or "").strip()
-    conflicts = [flag for attr, flag in _BOT_RUN_CONFLICTS if getattr(args, attr, None)]
-    if conflicts:
-        raise TaskCliError(
-            f"--bot cannot be combined with {', '.join(conflicts)}",
-            code="bot_run_conflict",
-            hint=(
-                "A Bot has one permanent Session on its own model. Message it with --bot alone; "
-                "start a fresh worker of an Agent with --agent instead."
-            ),
-            help_command="vibe agent run --help",
-        )
-    try:
-        with BotService() as service:
-            bot = (
-                service.ensure_main_bot()
-                if handle == MAIN_BOT_HANDLE
-                else service.get_bot(handle)
-            )
-            if bot.handle != MAIN_BOT_HANDLE:
-                service.ensure_home(bot)
-    except BotError as exc:
-        raise TaskCliError(
-            str(exc),
-            code=exc.code,
-            hint="List the Bots with `vibe bot list`.",
-            help_command="vibe agent run --help",
-            details={"bot": handle},
-        ) from exc
-    args.session_id = bot.session_id
-
-
 def _projects_cli_engine(*, read_only: bool = False):
     _ensure_cli_sqlite_state()
     from storage.db import create_sqlite_engine
@@ -6459,607 +5606,92 @@ def _projects_cli_engine(*, read_only: bool = False):
     return create_sqlite_engine(paths.get_sqlite_state_path(), read_only=read_only)
 
 
-def _project_cli_payload(project: Mapping[str, Any], *, recent_sessions: Any = None) -> dict[str, Any]:
-    payload = {
-        "id": project.get("id"),
-        "name": project.get("display_name") or project.get("id"),
-        "path": project.get("folder_path") or "",
-        "description": project.get("description") or "",
-        "enabled": not bool(project.get("archived")),
-    }
-    if recent_sessions is not None:
-        payload["recent_sessions"] = recent_sessions
-    return payload
-
-
 def cmd_project_list(args):
-    from core.managed_skills import CATALOG_PAGE_SIZE
-    from core.system_prompt_injection import project_catalog_page
-    from storage import projects_service
+    from vibe.cli_bot_project import cmd_project_list as _impl
 
-    try:
-        page_request = _page_request_from_args(args, help_command="vibe project list --help")
-        with _projects_cli_engine(read_only=True).connect() as conn:
-            projects = projects_service.list_projects(
-                conn, creation_order=True, authorization_context=None
-            )
-        page_size = page_request.limit or CATALOG_PAGE_SIZE
-        items, next_page = project_catalog_page(
-            projects,
-            page_request.page,
-            page_size=page_size,
-        )
-        payload = {
-            "projects": [_project_cli_payload(project) for project in items],
-            "pagination": {
-                "page": page_request.page,
-                "returned": len(items),
-                "has_more": next_page is not None,
-                "next_page": next_page,
-            },
-        }
-        if next_page is not None:
-            payload["next_page"] = next_page
-        _print_cli_payload("projects", **payload)
-        return 0
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
+    return _impl(args)
 
 
 def cmd_project_show(args):
-    from storage import projects_service, workbench_sessions_service
+    from vibe.cli_bot_project import cmd_project_show as _impl
 
-    try:
-        with _projects_cli_engine(read_only=True).connect() as conn:
-            target = projects_service.resolve_project_target(
-                conn, args.name, active_only=False, require_workdir=False
-            )
-            project = projects_service.get_project(conn, target["id"], authorization_context=None)
-            sessions = workbench_sessions_service.list_project_sessions_for_cli(
-                conn,
-                scope_id=project["scope_id"],
-                status="active",
-                limit=10,
-                authorization_context=None,
-            )
-        _print_cli_payload("project", project=_project_cli_payload(project, recent_sessions=sessions))
-        return 0
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
+    return _impl(args)
 
 
 def cmd_project_create(args):
-    from storage import projects_service
+    from vibe.cli_bot_project import cmd_project_create as _impl
 
-    try:
-        name = " ".join(str(args.name or "").split())
-        if not name:
-            raise TaskCliError("project name is required", code="project_name_required")
-        raw_path = getattr(args, "path", None)
-        if raw_path:
-            folder = Path(raw_path).expanduser().resolve()
-            if not folder.is_dir():
-                raise TaskCliError(f"project path is not an existing directory: {folder}", code="project_path_not_found")
-        else:
-            root = Path(os.environ.get("AVIBE_PROJECTS_DIR") or (Path.home() / "Projects")).expanduser().resolve()
-            folder = root / name
-            folder.mkdir(parents=True, exist_ok=False)
-        description = getattr(args, "description", None)
-        with _projects_cli_engine().begin() as conn:
-            project = projects_service.create_project(
-                conn,
-                str(folder),
-                display_name=name,
-                description=description if description is not None else projects_service._UNSET,
-                authorization_context=None,
-            )
-        _print_cli_payload("project", project=_project_cli_payload(project))
-        return 0
-    except FileExistsError as exc:
-        _print_task_error(TaskCliError(f"project path already exists: {exc.filename}", code="project_path_exists"))
-        return 1
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
+    return _impl(args)
 
 
 def cmd_project_update(args):
-    from storage import projects_service
+    from vibe.cli_bot_project import cmd_project_update as _impl
 
-    try:
-        kwargs: dict[str, Any] = {}
-        if getattr(args, "new_name", None) is not None:
-            kwargs["display_name"] = args.new_name
-        if getattr(args, "path", None) is not None:
-            kwargs["folder_path"] = args.path
-        if hasattr(args, "description"):
-            kwargs["description"] = args.description
-        if not kwargs:
-            raise TaskCliError("at least one project field is required", code="project_update_empty")
-        with _projects_cli_engine().begin() as conn:
-            target = projects_service.resolve_project_target(
-                conn, args.name, active_only=False, require_workdir=False
-            )
-            project = projects_service.update_project(conn, target["id"], authorization_context=None, **kwargs)
-        _print_cli_payload("project", project=_project_cli_payload(project))
-        return 0
-    except Exception as exc:
-        _print_task_error(exc)
-        return 1
+    return _impl(args)
 
 
 def cmd_agent_run(args):
-    """DB-free client; admission and enqueue belong to the warm controller."""
-    from core.control_requests import ADMISSION_SECONDS, failure, new_request
-    from vibe import internal_client
+    from vibe.cli_agent import cmd_agent_run as _impl
 
-    legacy_callback_flags = tuple(
-        flag for flag, enabled in (
-            ("--callback", bool(getattr(args, "callback", False))),
-            ("--callback-session-id", bool((getattr(args, "callback_session_id", None) or "").strip())),
-            ("--no-callback", bool(getattr(args, "no_callback", False))),
-        ) if enabled
-    )
-    arguments = dict(vars(args))
-    if arguments.get("message_file") is not None:
-        # /dev/stdin and /dev/fd/N name this process's descriptors, not the
-        # service's. Materialize here, but let service admission (and Bot target
-        # resolution) still precede reporting a file/input error as before.
-        try:
-            arguments["message"] = _resolve_message_input(
-                args, help_command="vibe agent run --help", example_command="vibe agent run --agent default",
-            )
-        except Exception as exc:
-            arguments["message_input_error"] = _task_error_payload(exc, help_command="vibe agent run --help")
-        arguments["message_file"] = None
-    home = _invocation_home(args)
-    if home is not None:
-        arguments["invocation_home"] = home
-    request = new_request("agent.run", arguments)
-    wait = getattr(args, "wait_timeout", None)
-    wait = wait if isinstance(wait, (int, float)) and math.isfinite(wait) else 1800.0
-    timeout = ADMISSION_SECONDS + (max(0, wait) if getattr(args, "sync_run", False) else 0) + 5.0
-    try:
-        response = internal_client.control_request_sync(request.to_payload(), timeout=timeout)
-    except internal_client.InternalServerUnavailable:
-        response = failure("service_unavailable", "Avibe service unavailable; Agent Run not executed")
-    except internal_client.InternalServerTimeout:
-        response = failure(
-            "execution_unknown", "Agent Run may have been enqueued; its result could not be confirmed",
-            execution="execution_unknown",
-        )
-    if response["exit_code"] == 0 and legacy_callback_flags:
-        print(
-            "warning: deprecated Agent Run callback flags are ignored; use explicit reports and read receipts",
-            file=sys.stderr,
-        )
-    stream = sys.stdout if response["exit_code"] == 0 else sys.stderr
-    print(_json_text(response["payload"], stream=stream), file=stream)
-    return response["exit_code"]
+    return _impl(args)
 
 
 def _enqueue_agent_run(
-    args, *, caller_env, invocation_cwd, agent_store, request_store, run_id: str | None = None, hub_agent_reader=None,
+    args,
+    *,
+    caller_env,
+    invocation_cwd,
+    agent_store,
+    request_store,
+    run_id: str | None = None,
+    hub_agent_reader=None,
 ):
-    """Existing enqueue semantics, with request-local inputs and service-owned stores.
+    from vibe.cli_agent import _enqueue_agent_run as _impl
 
-    No process environment, working directory or output stream is changed. The
-    control handler owns admission, result formatting and asynchronous waiting.
-    """
-    from core.scheduled_tasks import (
-        AGENT_RUN_CALLBACK_FAILURE_ONLY,
-        AGENT_RUN_CALLBACK_MODE_METADATA_KEY,
-        AGENT_RUN_CLOSE_AFTER_METADATA_KEY,
-        AGENT_RUN_DELIVERY_QUEUE,
-        AGENT_RUN_DELIVERY_STEER,
-        resolve_session_id_target,
+    return _impl(
+        args,
+        caller_env=caller_env,
+        invocation_cwd=invocation_cwd,
+        agent_store=agent_store,
+        request_store=request_store,
+        run_id=run_id,
+        hub_agent_reader=hub_agent_reader,
     )
-
-    reserved_session_id: Optional[str] = None
-    try:
-        bot_target = bool((getattr(args, "bot", None) or "").strip())
-        if bot_target:
-            _resolve_bot_run_target(args)
-        caller_context = caller_context_from_env(caller_env)
-        visibility = (getattr(args, "visibility", None) or "background").strip()
-        run_async = _agent_run_is_async(args)
-        input_error = getattr(args, "message_input_error", None)
-        if input_error is not None:
-            raise TaskCliError(
-                input_error["error"], code=input_error["code"], hint=input_error.get("hint"),
-                example=input_error.get("example"), help_command=input_error.get("help_command"),
-                details=input_error.get("details"),
-            )
-        message = _resolve_message_input(
-            args,
-            help_command="vibe agent run --help",
-            example_command="vibe agent run --agent default",
-        )
-        session_policy = _validate_run_session_policy(args, help_command="vibe agent run --help")
-        delivery_intent = (
-            AGENT_RUN_DELIVERY_QUEUE
-            if bool(getattr(args, "queue", False))
-            else AGENT_RUN_DELIVERY_STEER
-        )
-        agent_name = (args.agent or "").strip()
-        if session_policy == "none" and not agent_name:
-            raise TaskCliError(
-                "--agent is required when running without an existing --session-id",
-                code="missing_agent",
-                hint="Pass --agent with the Avibe Agent name to run.",
-                help_command="vibe agent run --help",
-            )
-        source_session_id = (args.fork_session or "").strip() or None
-        if bool(getattr(args, "fork_self", False)):
-            source_session_id = _require_caller_session_id(
-                caller_context,
-                purpose="--fork-self",
-                help_command="vibe agent run --help",
-            )
-            setattr(args, "fork_session", source_session_id)
-        session_id = (args.session_id or "").strip() or None
-        session_key = ""
-        scope_key = (
-            _resolve_agent_run_scope_key(
-                args,
-                caller_context=caller_context,
-                source_session_id=source_session_id,
-            )
-            if session_policy != "existing"
-            else None
-        )
-        has_resolved_caller_placement = False
-        if caller_context is not None and session_policy != "existing":
-            try:
-                resolve_session_id_target(caller_context.session_id)
-                has_resolved_caller_placement = True
-            except ValueError:
-                pass
-        run_cwd = _resolve_run_cwd(
-            args,
-            session_policy=session_policy,
-            scoped_session=_has_modern_scope_target(args),
-            invocation_cwd_default=has_resolved_caller_placement and not _has_modern_scope_target(args),
-            invocation_cwd=invocation_cwd,
-            invocation_home=getattr(args, "invocation_home", None),
-            help_command="vibe agent run --help",
-        )
-        agent = agent_store.require_enabled(agent_name) if agent_name else None
-        fork_result = None
-        session_metadata = _session_creation_metadata_from_caller(caller_context)
-        if session_policy in {"existing", "fork"} and session_id:
-            target = resolve_session_id_target(session_id)
-            session_key = target.session_key.to_key()
-            agent = _resolve_agent_for_target(
-                agent_name=agent_name or None,
-                session_id=session_id,
-                session_key=session_key,
-                help_command="vibe agent run --help",
-                agent_store=agent_store,
-            )
-            # The Agent resolved above is the SESSION's -- an explicit --agent
-            # may only restate it -- so admitting the caller to the Session
-            # answers both halves of the turn it is about to queue.
-            _require_cli_turn_authority(session_id, help_command="vibe agent run --help")
-        callback_session_id = _resolve_failure_notice_route(caller_context, target_session_id=session_id)
-        if callback_session_id:
-            try:
-                _validate_callback_session_id(callback_session_id, help_command="vibe agent run --help")
-            except TaskCliError:
-                # The failure notice is a guarantee Avibe adds, not a route the caller asked for: a caller
-                # Session it cannot post to leaves the run without that notice instead of refusing the run.
-                callback_session_id = None
-        close_after = bool(getattr(args, "close_after", False))
-        # The caller's own authority, resolved once. A remote caller reserves
-        # under it; a local caller stays ``None`` and keeps Owner semantics.
-        caller_authorization = caller_resource_user_context(caller_context)
-        # A new Session (blank or a fork) may run on its own model, kept on the Session, which
-        # every later turn reads; it is checked against the Agent's catalog once the Session is reserved (below).
-        model_override = (getattr(args, "model", None) or "").strip() or None
-        effort_override = (getattr(args, "reasoning_effort", None) or "").strip() or None
-        speed_override = getattr(args, "speed", None) or None
-        if speed_override not in (None, *SESSION_SPEED_CHOICES):
-            raise TaskCliError(
-                f"invalid --speed '{speed_override}'",
-                code="invalid_arguments",
-                hint="Pass --speed fast or --speed standard.",
-                help_command="vibe agent run --help",
-            )
-        if session_policy == "none":
-            session_id = _reserve_cli_session(
-                agent=agent,
-                scope_key=scope_key,
-                workdir=run_cwd,
-                metadata=session_metadata,
-                visibility=visibility,
-                authorization_context=caller_authorization,
-                model=model_override,
-                reasoning_effort=effort_override,
-            )
-            reserved_session_id = session_id
-        elif session_policy == "fork":
-            fork_result = _reserve_forked_cli_session(
-                source_session_id=source_session_id or "",
-                agent_name=agent_name or None,
-                model=args.model,
-                reasoning_effort=args.reasoning_effort,
-                scope_key=scope_key,
-                visibility=visibility,
-                authorization_context=caller_authorization,
-                # Only --fork-self, which resolves the source from AVIBE_SESSION_ID, is the Agent's own fork
-                # from inside its live Turn; --fork-session is a user's fork even when it names that Session.
-                self_fork=bool(getattr(args, "fork_self", False)),
-            )
-            session_id = fork_result.session_id
-            reserved_session_id = session_id
-            if agent_name:
-                agent = agent_store.require_enabled(agent_name)
-        if session_id and not session_key:
-            target = resolve_session_id_target(session_id)
-            session_key = target.session_key.to_key()
-            agent = _resolve_agent_for_target(
-                agent_name=agent_name or None,
-                session_id=session_id,
-                session_key=session_key,
-                help_command="vibe agent run --help",
-                agent_store=agent_store,
-            )
-        override_fields: dict = {}
-        route_writes: dict = {}
-        effective_model = fork_result.model if fork_result else model_override or (agent.model if agent else None)
-        effective_effort = (
-            fork_result.reasoning_effort if fork_result else effort_override or (agent.reasoning_effort if agent else None)
-        )
-        if model_override or effort_override or speed_override:
-            # Checked only after the reservation, which admitted the caller to the source Session or the Agent, so a
-            # refusal tells nothing about a Session or Agent the caller cannot reach; a refused pair releases the
-            # reservation (the ``except`` below). The pair is the one the Session will run on: each override over the
-            # default it would otherwise keep, the source Session's for a fork, else the Agent's.
-            inherited_effort = effective_effort if model_override and not effort_override else None
-            route_writes, override_fields = _new_session_model_overrides(
-                backend=agent.backend,
-                agent_label=agent.name,
-                model=effective_model,
-                reasoning_effort=None if inherited_effort else effective_effort,
-                inherited_reasoning_effort=inherited_effort,
-                speed=speed_override,
-                hub_agent_reader=hub_agent_reader,
-                help_command="vibe agent run --help",
-            )
-            effective_effort = route_writes.get("reasoning_effort", effective_effort)
-        if route_writes and session_id:
-            from core.services import sessions as sessions_service
-
-            # Persist the same route decision as session update, including clearing an incompatible inherited effort.
-            from storage.db import get_cached_sqlite_engine
-
-            with get_cached_sqlite_engine().begin() as conn:
-                sessions_service.update_session(
-                    conn,
-                    session_id,
-                    **route_writes,
-                    authorization_context=caller_authorization,
-                )
-        source_kind, source_actor, parent_run_id, provenance_metadata = _agent_run_source_from_caller(caller_context)
-        if fork_result:
-            provenance_metadata = {
-                **provenance_metadata,
-                "session_fork": fork_result.fork.to_metadata(),
-            }
-        from storage.resource_access_service import metadata_with_resource_user_context
-
-        # `caller_context` above is descriptive provenance. Deferred execution
-        # rechecks authority from the stored snapshot instead, so a remote
-        # caller's own identity has to travel with the Run; a local caller keeps
-        # no key and stays local.
-        provenance_metadata = metadata_with_resource_user_context(
-            provenance_metadata, caller_authorization
-        )
-        if close_after:
-            provenance_metadata[AGENT_RUN_CLOSE_AFTER_METADATA_KEY] = True
-        if bool(getattr(args, "no_reply", False)):
-            from core.scheduled_tasks import AGENT_RUN_NO_REPLY_METADATA_KEY
-
-            provenance_metadata[AGENT_RUN_NO_REPLY_METADATA_KEY] = True
-        if callback_session_id:
-            provenance_metadata[AGENT_RUN_CALLBACK_MODE_METADATA_KEY] = AGENT_RUN_CALLBACK_FAILURE_ONLY
-        request = request_store.enqueue_agent_run(
-            agent_name=agent.name if agent else None,
-            agent_id=agent.id if agent else None,
-            agent_backend=agent.backend if agent else None,
-            # An existing Session's run never carries an override (``_validate_run_session_policy``).
-            model=effective_model,
-            reasoning_effort=effective_effort,
-            session_policy=session_policy,
-            session_key=session_key,
-            session_id=session_id,
-            message=message,
-            source_kind=source_kind,
-            source_actor=source_actor,
-            parent_run_id=parent_run_id,
-            callback_session_id=callback_session_id,
-            callback_active=run_async,
-            run_id=run_id,
-            delivery_intent=delivery_intent,
-            metadata=provenance_metadata or None,
-            expected_enabled_agent_id=(agent.id if agent is not None and bool(agent_name) else None),
-        )
-        reserved_session_id = None
-        # One run object: resolved identity and placement, plus an explicit no-reply policy.
-        # The failure-only callback route stays internal.
-        payload = {
-            "run": _present_fields(
-                {
-                    "id": request.id,
-                    "status": "queued",
-                    "run_type": request.request_type,
-                    "agent_name": agent.name if agent else None,
-                    "session_id": session_id,
-                    "scope_id": _scope_id_payload_from_session(session_id),
-                    "visibility": target.visibility if session_id else visibility,
-                    **({"no_reply": True} if bool(getattr(args, "no_reply", False)) else {}),
-                }
-            ),
-        }
-        return _cli_payload("agent_run", **payload, **override_fields), callback_session_id
-    except Exception:
-        if reserved_session_id:
-            _release_cli_session_reservation(
-                reserved_session_id,
-                reason="Agent Run enqueue failed before its Session reservation was adopted",
-            )
-        raise
 
 
 async def _wait_for_run_result(
-    store: TaskExecutionStore, run_id: str, *, wait_timeout: Optional[float],
+    store: TaskExecutionStore,
+    run_id: str,
+    *,
+    wait_timeout: Optional[float],
     on_terminal_read: Callable[[], None] | None = None,
 ) -> dict:
-    from core.scheduled_tasks import TurnInputsPending
-    from storage.background import normalize_run_status
+    from vibe.cli_agent import _wait_for_run_result as _impl
 
-    started = time.monotonic()
-    max_wait = wait_timeout if wait_timeout is not None else 1800.0
-    while True:
-        run = await asyncio.to_thread(store.get_run, run_id)
-        elapsed = time.monotonic() - started
-        if run and normalize_run_status(run.get("status")) in {"succeeded", "failed", "canceled"}:
-            try:
-                # A terminal Run can precede its Turn and an outstanding native
-                # steer receipt. If the CLI's budget expires first, return only
-                # the safe outcome, never a detached copy of terminal output.
-                payload = await asyncio.to_thread(
-                    _cli_run_result_payload, store, run, require_settled=True, wait_for_inputs=elapsed < max_wait,
-                )
-            except TurnInputsPending:
-                await asyncio.sleep(min(0.25, max(0, max_wait - (time.monotonic() - started))))
-                continue
-            if on_terminal_read is not None:
-                on_terminal_read()
-            try:
-                await asyncio.to_thread(store.record_sync_return, run_id)
-            except Exception:
-                # An optional safety-net receipt must never replace the result
-                # the caller waited for. An unacknowledged pair can notify later.
-                logger.warning("Failed to acknowledge sync return for Run %s", run_id, exc_info=True)
-            return payload
-        if elapsed >= max_wait:
-            run = dict(run or {"id": run_id})
-            run["wait_state"] = "detached"
-            run["handoff_reason"] = "wait_limit_reached"
-            run["wait_elapsed_seconds"] = round(elapsed, 3)
-            return _cli_run_result_payload(store, run)
-        await asyncio.sleep(min(0.25, max(0, max_wait - elapsed)))
-
-
-def _model_request_store():
-    from core.agent_core.ai.request_artifacts import RequestArtifactStore
-
-    return RequestArtifactStore(paths.get_model_request_artifacts_dir())
-
-
-def _model_request_summary(meta: dict) -> dict:
-    """One kept model request, by its typed facts: never a body, header value it did not allow, or error message."""
-
-    request = meta.get("request") if isinstance(meta.get("request"), dict) else {}
-    outcome = meta.get("outcome") if isinstance(meta.get("outcome"), dict) else {}
-    return {
-        "id": meta.get("id"),
-        "state": meta.get("state"),
-        "created_at": meta.get("created_at"),
-        "finished_at": meta.get("finished_at"),
-        "session_id": meta.get("session_id"),
-        "turn_id": meta.get("turn_id"),
-        "protocol": request.get("protocol"),
-        "provider": request.get("provider"),
-        "model": request.get("model"),
-        "source_id": request.get("source_id"),
-        "outcome": outcome.get("kind"),
-        "error_kind": outcome.get("error_kind"),
-        "http_status": outcome.get("http_status"),
-        "request_bytes": request.get("body_bytes"),
-        "size_bytes": meta.get("size_bytes"),
-    }
-
-
-def _model_request_error(exc: Exception, *, help_command: str) -> int:
-    from core.agent_core.ai.request_artifacts import ArtifactStoreError
-
-    if isinstance(exc, ArtifactStoreError):
-        exc = TaskCliError(str(exc), code="model_request_unavailable", help_command=help_command)
-    _print_task_error(exc, help_command=help_command)
-    return 1
+    return await _impl(
+        store,
+        run_id,
+        wait_timeout=wait_timeout,
+        on_terminal_read=on_terminal_read,
+    )
 
 
 def cmd_model_requests_list(args):
-    help_command = "vibe model-requests list --help"
-    try:
-        page_request = _page_request_from_args(args, help_command=help_command)
-        store = _model_request_store()
-        entries = store.entries()
-        if getattr(args, "session_id", None):
-            entries = [meta for meta in entries if meta.get("session_id") == args.session_id]
-        if getattr(args, "state", None):
-            entries = [meta for meta in entries if meta.get("state") == args.state]
-        result = page_sequence(entries, page_request)
-        command = ["vibe", "model-requests", "list"]
-        _add_optional_arg(command, "--session-id", getattr(args, "session_id", None))
-        _add_optional_arg(command, "--state", getattr(args, "state", None))
-        _print_cli_payload(
-            "model_requests",
-            directory=str(store.root),
-            model_requests=[_model_request_summary(meta) for meta in result.items],
-            **_paginated_fields(result, command=command),
-        )
-        return 0
-    except Exception as exc:
-        return _model_request_error(exc, help_command=help_command)
+    from vibe.cli_bot_project import cmd_model_requests_list as _impl
+
+    return _impl(args)
 
 
 def cmd_model_requests_show(args):
-    help_command = "vibe model-requests show --help"
-    try:
-        from core.agent_core.ai.request_artifacts import META_FILE, REQUEST_FILE, RESPONSE_FILE
+    from vibe.cli_bot_project import cmd_model_requests_show as _impl
 
-        store = _model_request_store()
-        meta = store.meta(args.request_id)
-        meta["state"] = store.state(meta)
-        directory = store.path(args.request_id)
-        files = {
-            name: (directory / name).stat().st_size
-            for name in (REQUEST_FILE, RESPONSE_FILE, META_FILE)
-            if (directory / name).is_file()
-        }
-        _print_cli_payload("model_request", model_request=meta, directory=str(directory), files=files)
-        return 0
-    except Exception as exc:
-        return _model_request_error(exc, help_command=help_command)
+    return _impl(args)
 
 
 def cmd_model_requests_export(args):
-    help_command = "vibe model-requests export --help"
-    try:
-        store = _model_request_store()
-        target = store.export(args.request_id, Path(args.to))
-        _print_cli_payload(
-            "model_request_export",
-            id=args.request_id,
-            path=str(target),
-            files=sorted(path.name for path in target.iterdir()),
-        )
-        return 0
-    except FileExistsError:
-        error = TaskCliError(
-            f"{Path(args.to).expanduser() / args.request_id} already exists",
-            code="model_request_export_exists",
-            hint="Export into another directory, or remove the earlier export first.",
-            help_command=help_command,
-        )
-        return _model_request_error(error, help_command=help_command)
-    except Exception as exc:
-        return _model_request_error(exc, help_command=help_command)
+    from vibe.cli_bot_project import cmd_model_requests_export as _impl
+
+    return _impl(args)
 
 
 def _runs_list_payload(
@@ -7181,48 +5813,10 @@ def cmd_data_cache(args):
     return _impl(args)
 
 
-# Session commands: list/get are read-only; update changes title, visibility or scope placement.
-# All three use the shared
-# ``core.services.sessions`` business API (same entry the UI server uses) and
-# never surface archived (soft-deleted) sessions.
-# Lean list row: enough to locate a session and tell whether it is busy.
-_SESSION_LIST_FIELDS = (
-    "id",
-    "title",
-    "platform",
-    "project_id",
-    "agent_name",
-    "agent_status",
-    "last_active_at",
-    "status",
-)
-# Detail (``get``) drops the lifecycle ``status`` (archived is never returned, so
-# it is always "active"), the internal resume ``session_anchor`` (Agents resume by
-# id), and ``agent_id`` (``agent_name`` is the Agent's unique key).
-_SESSION_GET_OMIT = ("status", "session_anchor", "agent_id")
-
-
 def _session_row(payload: dict, *, brief: bool) -> dict:
-    if brief:
-        # Storage's lifecycle status stays "active". The lean CLI row instead
-        # exposes the digest/reply projection, when there is one.
-        row = {key: payload.get(key) for key in _SESSION_LIST_FIELDS}
-        row["status"] = payload.get("status_line")
-        return _present_fields(row)
-    return {key: value for key, value in payload.items() if key not in _SESSION_GET_OMIT}
+    from vibe.cli_session import _session_row as _impl
 
-
-def _validate_session_type(platform: str) -> None:
-    from config.platform_registry import PLATFORM_REGISTRY
-
-    if platform not in PLATFORM_REGISTRY:
-        valid = ", ".join(sorted(PLATFORM_REGISTRY))
-        raise TaskCliError(
-            f"unknown --type '{platform}'",
-            code="invalid_session_type",
-            hint=f"Valid platforms: {valid} (avibe = Web/Workbench).",
-            help_command="vibe session list --help",
-        )
+    return _impl(payload, brief=brief)
 
 
 def _open_session_engine(*, read_only: bool = False):
@@ -7240,465 +5834,75 @@ def _session_list_payload(
     caller_env: Optional[Mapping[str, str]] = None,
     engine: Any = None,
 ) -> dict:
-    platform = getattr(args, "type", None)
-    if platform:
-        _validate_session_type(platform)
-    mine_session_id = None
-    if getattr(args, "mine", False):
-        mine_session_id = _default_session_id_from_caller(caller_context_from_env(caller_env))
-        if not mine_session_id:
-            raise TaskCliError(
-                "--mine needs the caller Session from an Avibe Agent shell.",
-                code="missing_caller_session",
-                hint="Run it from an Avibe Agent shell, or omit --mine to list all visible Sessions.",
-                help_command="vibe session list --help",
-            )
-    project_name = getattr(args, "project", None)
-    page_request = _page_request_from_args(args, help_command="vibe session list --help")
-    from core.services import sessions as sessions_service
+    from vibe.cli_session import _session_list_payload as _impl
 
-    owned_engine = engine is None
-    if owned_engine:
-        engine = _open_session_engine(read_only=True)
-    try:
-        with engine.connect() as conn:
-            project_id = None
-            if project_name is not None:
-                from storage import projects_service
-
-                target = projects_service.resolve_project_target(
-                    conn,
-                    project_name,
-                    active_only=True,
-                    require_workdir=False,
-                )
-                project_id = target["id"]
-            result = sessions_service.list_sessions_page(
-                conn,
-                platform=platform,
-                project_id=project_id,
-                mine_session_id=mine_session_id,
-                page=page_request.page,
-                limit=page_request.limit,
-            )
-    finally:
-        if owned_engine:
-            engine.dispose()
-    command = ["vibe", "session", "list"]
-    _add_optional_arg(command, "--type", platform)
-    if getattr(args, "mine", False):
-        command.append("--mine")
-    _add_optional_arg(command, "--project", project_name)
-    return _cli_payload(
-        "agent_sessions",
-        sessions=[_session_row(row, brief=True) for row in result.items],
-        **_paginated_fields(result, command=command),
-    )
+    return _impl(args, caller_env=caller_env, engine=engine)
 
 
 def cmd_session_list(args):
-    try:
-        print(_json_text(_session_list_payload(args), stream=sys.stdout))
-        return 0
-    except Exception as exc:
-        _print_task_error(exc, help_command="vibe session list --help")
-        return 1
+    from vibe.cli_session import cmd_session_list as _impl
+
+    return _impl(args)
 
 
 def cmd_session_get(args):
-    from core.services import sessions as sessions_service
+    from vibe.cli_session import cmd_session_get as _impl
 
-    try:
-        session_id = _resolve_caller_session_id(
-            args,
-            help_command="vibe session get --help",
-        )
-        engine = _open_session_engine(read_only=True)
-        with engine.connect() as conn:
-            payload = sessions_service.get_active_session(conn, session_id)
-    except LookupError:
-        _print_task_error(
-            TaskCliError(
-                f"session '{session_id}' not found",
-                code="session_not_found",
-                details={"session_id": session_id},
-            ),
-            help_command="vibe session get --help",
-        )
-        return 1
-    except Exception as exc:
-        _print_task_error(exc, help_command="vibe session get --help")
-        return 1
-    if getattr(args, "brief", False):
-        _print_cli_payload("agent_session", session=_session_row(payload, brief=True))
-        return 0
-    _print_cli_payload(
-        "agent_session",
-        session=_session_row(payload, brief=False),
-    )
-    return 0
+    return _impl(args)
 
 
 def cmd_session_send_now(args):
-    """Promote a Session's exact FIFO head without adding work."""
+    from vibe.cli_session import cmd_session_send_now as _impl
 
-    return _control_command("session.send-now", args)
+    return _impl(args)
 
 
 def _session_send_now(args, invocation: _ServiceInvocation):
-    from core.services import sessions as sessions_service
+    from vibe.cli_session import _session_send_now as _impl
 
-    session_id = None
-    try:
-        session_id = _resolve_caller_session_id(
-            args,
-            help_command="vibe session send-now --help",
-            caller_env=invocation.caller_env,
-        )
-        with invocation.stores.session_engine.connect() as conn:
-            # Promotion is chat work, so it is authorized before the owner is
-            # asked to act under this request's authority.
-            sessions_service.require_session_chat_access(conn, session_id)
-    except LookupError as exc:
-        raise _session_not_found(session_id) from exc
-    turns = invocation.stores.session_turns
-
-    async def promote() -> dict:
-        from core.internal_server import send_now_status_code
-        from vibe import internal_client
-
-        try:
-            controller_result = await _call_session_owner(
-                turns, lambda owner: owner.send_now(session_id), send_now_status_code
-            )
-        except LookupError as exc:
-            raise _session_not_found(session_id) from exc
-        except internal_client.InternalServerUnavailable as exc:
-            raise TaskCliError(
-                "the live Session controller is unavailable",
-                code="internal_unavailable",
-                hint="Keep the queued messages intact and retry after the Avibe service is reachable.",
-                details={"session_id": session_id, "detail": str(exc)},
-            ) from exc
-        return _session_send_now_payload(session_id, controller_result)
-
-    return promote
-
-
-def _session_not_found(session_id: Optional[str]) -> TaskCliError:
-    return TaskCliError(
-        f"session '{session_id}' not found",
-        code="session_not_found",
-        details={"session_id": session_id},
-    )
-
-
-def _session_send_now_payload(session_id: str, controller_result: dict) -> dict:
-    raw_status_code = controller_result.get("status_code")
-    try:
-        status_code = int(raw_status_code)
-    except (TypeError, ValueError):
-        status_code = 500
-    body = controller_result.get("body")
-    result = dict(body) if isinstance(body, dict) else {}
-    if not 200 <= status_code < 300 or result.get("ok") is False:
-        code = str(result.get("code") or result.get("status") or "send_now_failed")
-        detail = str(result.get("detail") or result.get("message") or code)
-        raise TaskCliError(
-            detail,
-            code=code,
-            hint="The active turn and durable queue were left intact; retry or let the turn finish normally.",
-            details={
-                "session_id": session_id,
-                "controller_status_code": status_code,
-                "controller_response": result,
-            },
-        )
-    return _cli_payload(
-        "session_send_now",
-        session_id=session_id,
-        status=str(result.get("status") or "unknown"),
-        result=result,
-    )
-
-
-def _queued_agent_run_id(row: dict) -> str | None:
-    metadata = row.get("metadata")
-    if not isinstance(metadata, dict):
-        return None
-    provenance = metadata.get("scheduled_provenance")
-    if not isinstance(provenance, dict):
-        return None
-    platform_specific = provenance.get("platform_specific")
-    if not isinstance(platform_specific, dict):
-        return None
-    if str(platform_specific.get("task_trigger_kind") or "").strip() != "agent_run":
-        return None
-    run_id = str(platform_specific.get("task_execution_id") or "").strip()
-    return run_id or None
-
-
-def _session_queue_row(row: dict, *, position: int) -> dict:
-    return {
-        "position": position,
-        "id": str(row.get("id") or ""),
-        "text": str(row.get("text") or ""),
-        "created_at": row.get("created_at"),
-        "author": row.get("author"),
-        "source": row.get("source"),
-        "run_id": _queued_agent_run_id(row),
-        "requires_explicit_retry": row.get("requires_explicit_retry") is True,
-        "retry_reason": row.get("retry_reason"),
-    }
+    return _impl(args, invocation)
 
 
 def cmd_session_queue_list(args):
-    from core.scheduled_tasks import resolve_session_id_target
-    from core.services import sessions as sessions_service
-    from storage import message_deliveries
+    from vibe.cli_session import cmd_session_queue_list as _impl
 
-    session_id = None
-    try:
-        session_id = _resolve_caller_session_id(
-            args,
-            help_command="vibe session queue list --help",
-        )
-        page_request = _page_request_from_args(
-            args,
-            help_command="vibe session queue list --help",
-        )
-        engine = _open_session_engine(read_only=True)
-        with engine.connect() as conn:
-            sessions_service.require_session_chat_access(conn, session_id)
-            target = resolve_session_id_target(session_id, read_only=True)
-            if target.session_key.platform != "avibe":
-                raise TaskCliError(
-                    "queue inspection requires a Web/Workbench Agent Session",
-                    code="session_queue_unsupported_target",
-                    details={
-                        "session_id": session_id,
-                        "platform": target.session_key.platform,
-                    },
-                )
-            result = message_deliveries.list_queued_page(
-                conn,
-                session_id,
-                page_request=page_request,
-            )
-    except LookupError:
-        _print_task_error(
-            TaskCliError(
-                f"session '{session_id}' not found",
-                code="session_not_found",
-                details={"session_id": session_id},
-            ),
-            help_command="vibe session queue list --help",
-        )
-        return 1
-    except Exception as exc:
-        _print_task_error(exc, help_command="vibe session queue list --help")
-        return 1
-
-    _print_cli_payload(
-        "session_queue",
-        session_id=session_id,
-        queued=[
-            _session_queue_row(
-                row,
-                position=page_request.offset + index,
-            )
-            for index, row in enumerate(result.items, start=1)
-        ],
-        **_paginated_fields(
-            result,
-            command=["vibe", "session", "queue", "list", "--session-id", session_id],
-        ),
-    )
-    return 0
+    return _impl(args)
 
 
 def cmd_session_queue_remove(args):
-    return _control_command("session.queue.remove", args)
+    from vibe.cli_session import cmd_session_queue_remove as _impl
+
+    return _impl(args)
 
 
 def _session_queue_remove(args, invocation: _ServiceInvocation):
-    from core.scheduled_tasks import resolve_session_id_target
-    from core.services import sessions as sessions_service
-    from storage import message_deliveries
-    from storage.background import run_update_event_transaction
+    from vibe.cli_session import _session_queue_remove as _impl
 
-    session_id = None
-    message_id = str(getattr(args, "message_id", "") or "").strip()
-    try:
-        session_id = _resolve_caller_session_id(
-            args,
-            help_command="vibe session queue remove --help",
-            caller_env=invocation.caller_env,
-        )
-        with run_update_event_transaction(invocation.stores.session_engine) as conn:
-            from storage.agent_session_rows import reserve_write_lock
-
-            reserve_write_lock(conn)
-            # Inside the writer transaction, before the row is retired: the
-            # refusal and the delete decide on the same committed state.
-            sessions_service.require_session_chat_access(conn, session_id)
-            target = resolve_session_id_target(session_id)
-            if target.session_key.platform != "avibe":
-                raise TaskCliError(
-                    "queue removal requires a Web/Workbench Agent Session",
-                    code="session_queue_unsupported_target",
-                    details={
-                        "session_id": session_id,
-                        "platform": target.session_key.platform,
-                    },
-                )
-            removed = message_deliveries.retire_queued_with_run(
-                conn,
-                session_id,
-                message_id,
-            )
-    except LookupError as exc:
-        raise _session_not_found(session_id) from exc
-
-    payload = _cli_payload(
-        "session_queue_remove",
-        session_id=session_id,
-        message_id=message_id,
-        removed=removed,
-        status="removed" if removed else "not_found",
-    )
-    if not removed:
-        return payload
-
-    async def notify_live_ui() -> dict:
-        # Best-effort and bounded, off the runtime-work executor, before the answer.
-        await asyncio.to_thread(_post_session_queue_updated_to_live_ui, session_id)
-        return payload
-
-    return notify_live_ui
-
-
-#: The one model family each single-vendor native CLI runs; Vibey and OpenCode run every family on their menus.
-_NATIVE_BACKEND_VENDORS = {"claude": "anthropic", "codex": "openai"}
-_VENDOR_FAMILY_LABELS = {"anthropic": "Claude", "openai": "GPT"}
+    return _impl(args, invocation)
 
 
 def _remote_hub_agent_reader():
-    """Model Hub's Agent payload from the running service, the read the Web route picker makes."""
-    from vibe.model_hub_client import ModelHubRemoteService
+    from vibe.cli_session import _remote_hub_agent_reader as _impl
 
-    return ModelHubRemoteService().get_agent_sources
+    return _impl()
 
 
 def _route_menu(backend: str, *, hub_agent_reader, help_command: str, provider: Optional[str] = None) -> dict:
-    from vibe import api
+    from vibe.cli_session import _route_menu as _impl
 
-    menu = api.route_menu_options(backend, hub_agent_reader=hub_agent_reader, provider=provider)
-    if not menu.get("ok"):
-        raise TaskCliError(
-            menu.get("error") or "failed to load model options",
-            code="agent_models_unavailable",
-            details={"backend": backend},
-            help_command=help_command,
-        )
-    return menu
-
-
-def _session_route(payload: dict, agent_store) -> tuple[Any, str, dict]:
-    """A Session's Agent, backend, and effective model/effort/speed, with where each value comes from."""
-    from core.agent_session_context import session_model_settings
-
-    agent_name = (payload.get("agent_name") or "").strip()
-    agent = agent_store.get(agent_name) if agent_name else agent_store.get_default_agent()
-    backend = (payload.get("agent_backend") or "").strip() or (agent.backend if agent else "")
-    # Dispatch's own resolution: an explicitly pinned null is the Session's setting, not inheritance.
-    model, effort, explicit = session_model_settings(
-        payload,
-        fallback_model=agent.model if agent else None,
-        fallback_reasoning_effort=agent.reasoning_effort if agent else None,
-    )
-    current = {
-        "model": model,
-        "reasoning_effort": effort,
-        "speed": "fast" if payload.get("speed") == "fast" else "standard",
-        "from": {
-            name: "session" if name in explicit or payload.get(name) else "agent"
-            for name in ("model", "reasoning_effort")
-        },
-    }
-    return agent, backend, current
-
-
-def _route_applies_from(backend: str) -> str:
-    """When a Session's model, effort, or speed change reaches a Turn that is already running.
-
-    Vibey resolves its route again for every model request, so its running Turn takes the change at the next
-    one. A native CLI is given its model when a Turn starts, so its running Turn keeps what it started with.
-    """
-    return "next_request" if is_builtin_backend(backend) else "next_turn"
-
-
-def _session_turn_running(conn, session_id: str, payload: dict) -> bool:
-    from sqlalchemy import select
-
-    from storage.models import session_turns
-
-    if str(payload.get("agent_status") or "") == "running":
-        return True
-    open_turn = conn.execute(
-        select(session_turns.c.id)
-        .where(session_turns.c.session_id == str(session_id))
-        .where(session_turns.c.state != "terminal")
-        .limit(1)
-    ).first()
-    return open_turn is not None
-
-
-def _bot_session_refusal(conn, session_id: str, caller_env=None) -> Optional[TaskCliError]:
-    """A Bot Session's model is its user's: only the user (no calling Agent Session) or that Bot itself changes it.
-
-    This guards against one Agent changing another's Bot by mistake; it is not a security boundary.
-    """
-    from storage.agent_session_rows import is_bot_session
-
-    if not is_bot_session(conn, session_id):
-        return None
-    caller_session_id = _default_session_id_from_caller(caller_context_from_env(caller_env))
-    if not caller_session_id or caller_session_id == str(session_id):
-        return None
-    return TaskCliError(
-        f"session '{session_id}' is a Bot's Session, and its model, effort, and speed are its user's choice",
-        code="bot_model_is_users",
-        hint=(
-            "Only the user or that Bot itself changes them. Ask the user, or message the Bot with "
-            "`vibe agent run --bot <bot> --message ...`."
-        ),
-        details={"session_id": session_id},
-    )
+    return _impl(backend, hub_agent_reader=hub_agent_reader, help_command=help_command, provider=provider)
 
 
 def _with_removed_entries(menu: dict) -> list[dict]:
-    """A menu's entries plus, for a Direct menu, the rows removed from it.
+    from vibe.cli_session import _with_removed_entries as _impl
 
-    Removing takes a model off menus, not off a Session or Agent already on it, so checks of a stored or
-    requested choice still find it; listing commands show ``menu["models"]`` alone.
-    """
-    from vibe import api
-
-    entries = list(menu.get("models") or [])
-    if menu.get("mode") == "hub" or not menu.get("backend"):
-        return entries
-    try:
-        return entries + api.removed_menu_entries(str(menu["backend"]))
-    except Exception:
-        return entries
+    return _impl(menu)
 
 
 def _menu_entry(menu: dict, model: Optional[str]) -> Optional[dict]:
-    if not model:
-        return None
-    entry = next((entry for entry in menu.get("models") or [] if entry.get("value") == model), None)
-    return entry or next((entry for entry in _with_removed_entries(menu) if entry.get("value") == model), None)
+    from vibe.cli_session import _menu_entry as _impl
+
+    return _impl(menu, model)
 
 
 def _check_session_route(
@@ -7712,294 +5916,36 @@ def _check_session_route(
     menu_command: str,
     help_command: str,
 ) -> tuple[dict, list[str]]:
-    """Check a requested model/effort/speed against a Session's menu; returns the writes and any notes.
+    from vibe.cli_session import _check_session_route as _impl
 
-    Mirrors the Web route picker: a model whose efforts no longer include the current one clears the effort
-    (the Session then uses its Agent's default), and fast stays on across a model without a fast tier, which
-    then runs at the standard tier. A Hub menu and Vibey's are authoritative; a Direct Claude Code or Codex
-    catalog may lag a release, so a same-family value it does not list is a warning.
-    """
-    authoritative = bool(menu.get("authoritative"))
-    notes: list[str] = []
-    writes: dict = {}
-    target_model = current.get("model")
-    if model:
-        expected_vendor = _NATIVE_BACKEND_VENDORS.get(backend)
-        if expected_vendor:
-            from vibe.models_dev_catalog import model_vendor
-
-            vendor = model_vendor(model)
-            if vendor and vendor != expected_vendor:
-                backend_label = display_name_for_backend(backend)
-                family = _VENDOR_FAMILY_LABELS[expected_vendor]
-                raise TaskCliError(
-                    f"a {backend_label} Session runs only {family} models, not '{model}'",
-                    code="model_family_unsupported",
-                    hint=(
-                        f"To use '{model}', start a new Session on an Agent that runs it (a Vibey Agent runs every "
-                        "family) with a brief of the work so far, or switch this Session's Agent in the Web UI."
-                    ),
-                    details={"backend": backend, "model": model},
-                    help_command=help_command,
-                )
-        if _menu_entry(menu, model) is None:
-            message = f"model '{model}' is not on this Session's {backend} menu"
-            if authoritative:
-                raise TaskCliError(
-                    message,
-                    code="session_model_unavailable",
-                    hint=f"Run `{menu_command}` to list the models it can switch to.",
-                    details={"backend": backend, "model": model},
-                    help_command=help_command,
-                )
-            notes.append(f"{message}; it may be a typo or newer than the catalog")
-        writes["model"] = model
-        target_model = model
-    entry = _menu_entry(menu, target_model)
-    allowed = list(entry.get("reasoning_efforts") or []) if entry else None
-    if reasoning_effort:
-        if allowed is not None and reasoning_effort not in allowed and (allowed or authoritative):
-            message = (
-                f"reasoning effort '{reasoning_effort}' is not offered for model '{target_model}'"
-                + (f"; it offers {', '.join(allowed)}" if allowed else "; it takes none")
-            )
-            if authoritative:
-                raise TaskCliError(
-                    message,
-                    code="session_effort_unavailable",
-                    hint=f"Run `{menu_command}` to list each model's efforts.",
-                    details={"model": target_model, "reasoning_effort": reasoning_effort, "allowed": allowed},
-                    help_command=help_command,
-                )
-            notes.append(message)
-        writes["reasoning_effort"] = reasoning_effort
-    elif model and current.get("reasoning_effort") and allowed is not None and current["reasoning_effort"] not in allowed:
-        writes["reasoning_effort"] = None
-        notes.append(
-            f"reasoning effort '{current['reasoning_effort']}' is not offered for '{model}', so it was cleared and the "
-            "Session uses its Agent's default; pass --reasoning-effort to choose one"
-        )
-    if speed == "fast":
-        if not entry or not entry.get("fast"):
-            offered = [item["value"] for item in menu.get("models") or [] if item.get("fast")]
-            raise TaskCliError(
-                f"model '{target_model}' has no fast tier on this Session",
-                code="fast_unavailable",
-                hint=(
-                    f"Fast is offered on: {', '.join(offered)}."
-                    if offered
-                    else "Fast mode needs a Model Hub route to an OpenAI or Anthropic model that has a fast tier."
-                ),
-                details={"model": target_model, "fast_models": offered},
-                help_command=help_command,
-            )
-        if entry.get("fast") == "unconfirmed":
-            notes.append(f"the last fast response on '{target_model}' did not confirm it ran at the fast tier")
-    elif speed is None and model and current.get("speed") == "fast" and not (entry and entry.get("fast")):
-        notes.append(f"'{model}' has no fast tier, so the Session runs at the standard tier until fast is available")
-    if speed:
-        writes["speed"] = "fast" if speed == "fast" else None
-    return writes, notes
+    return _impl(
+        menu,
+        backend=backend,
+        current=current,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        speed=speed,
+        menu_command=menu_command,
+        help_command=help_command,
+    )
 
 
 def cmd_session_models(args):
-    from core.services import sessions as sessions_service
+    from vibe.cli_session import cmd_session_models as _impl
 
-    help_command = "vibe session models --help"
-    session_id = None
-    try:
-        session_id = _resolve_caller_session_id(args, help_command=help_command)
-        engine = _open_session_engine(read_only=True)
-        with engine.connect() as conn:
-            try:
-                payload = sessions_service.get_active_session(conn, session_id)
-            except LookupError as exc:
-                raise _session_not_found(session_id) from exc
-            turn_running = _session_turn_running(conn, session_id, payload)
-            refusal = _bot_session_refusal(conn, session_id)
-        _agent, backend, current = _session_route(payload, _agent_store(read_only=True))
-        current["turn_running"] = turn_running
-        menu = _route_menu(backend, hub_agent_reader=_remote_hub_agent_reader(), help_command=help_command)
-        notes = [
-            "Changes apply from the running Turn's next model request; there is no need to wait for it or stop it."
-            if _route_applies_from(backend) == "next_request"
-            else "Changes apply from the next Turn; a running Turn keeps its model, effort, and speed."
-        ]
-        expected_vendor = _NATIVE_BACKEND_VENDORS.get(backend)
-        if expected_vendor:
-            notes.append(
-                f"A {display_name_for_backend(backend)} Session runs only {_VENDOR_FAMILY_LABELS[expected_vendor]} "
-                "models; another family needs a new Session."
-            )
-        if not menu.get("authoritative"):
-            notes.append("This catalog may lag a release; a same-family model it does not list is accepted with a warning.")
-        result = page_sequence(menu.get("models") or [], _page_request_from_args(args, help_command=help_command))
-        command = ["vibe", "session", "models"]
-        _add_optional_arg(command, "--session-id", getattr(args, "session_id", None))
-        _print_cli_payload(
-            "session_models",
-            session_id=session_id,
-            agent=payload.get("agent_name") or (_agent.name if _agent else None),
-            backend=backend,
-            current=current,
-            changeable=refusal is None,
-            **({"reason": refusal.code, "hint": refusal.hint} if refusal else {}),
-            models=list(result.items),
-            source=menu.get("source"),
-            live=bool(menu.get("live")),
-            notes=notes,
-            **_paginated_fields(result, command=command),
-        )
-        return 0
-    except Exception as exc:
-        _print_task_error(exc, help_command=help_command)
-        return 1
+    return _impl(args)
 
 
 def cmd_session_update(args):
-    return _control_command("session.update", args)
+    from vibe.cli_session import cmd_session_update as _impl
+
+    return _impl(args)
 
 
 def _session_update(args, invocation: _ServiceInvocation):
-    from core.services import sessions as sessions_service
-    from storage.agent_session_rows import reserve_write_lock
-    from storage.workbench_sessions_service import DELIBERATE_TITLE_SOURCES
+    from vibe.cli_session import _session_update as _impl
 
-    session_id = None
-    try:
-        if_untitled = bool(getattr(args, "if_untitled", False))
-        model = (getattr(args, "model", None) or "").strip() or None
-        reasoning_effort = (getattr(args, "reasoning_effort", None) or "").strip() or None
-        speed = getattr(args, "speed", None) or None
-        route_requested = bool(model or reasoning_effort or speed)
-        if if_untitled and (
-            getattr(args, "title", None) is None
-            or getattr(args, "visibility", None) is not None
-            or getattr(args, "scope_id", None) is not None
-            or route_requested
-        ):
-            raise TaskCliError(
-                "--if-untitled applies only to --title",
-                code="invalid_arguments",
-                hint="Pass --title with --if-untitled, and change other fields in a separate call.",
-                help_command="vibe session update --help",
-            )
-        updates = {}
-        if getattr(args, "title", None) is not None:
-            updates["title"] = args.title
-            updates["title_source"] = "agent"
-        if getattr(args, "visibility", None) is not None:
-            updates["visibility"] = args.visibility
-        raw_scope_id = getattr(args, "scope_id", None)
-        if raw_scope_id is not None:
-            cleaned_scope_id = str(raw_scope_id).strip()
-            updates["scope_id"] = (
-                None
-                if cleaned_scope_id.lower() == "none"
-                else _validate_existing_scope_id(
-                    cleaned_scope_id,
-                    help_command="vibe session update --help",
-                ).session_scope
-            )
-        if not updates and not route_requested:
-            raise TaskCliError(
-                "no update field supplied",
-                code="missing_session_update",
-                hint="Pass --title, --visible, --hidden, --scope-id, --model, --reasoning-effort, or --speed.",
-                help_command="vibe session update --help",
-            )
-        session_id = _resolve_caller_session_id(
-            args,
-            help_command="vibe session update --help",
-            caller_env=invocation.caller_env,
-        )
-        route_menu = None
-        route_backend = ""
-        if route_requested:
-            if speed not in (None, *SESSION_SPEED_CHOICES):
-                raise TaskCliError(
-                    f"invalid --speed '{speed}'",
-                    code="invalid_arguments",
-                    hint="Pass --speed fast or --speed standard.",
-                    help_command="vibe session update --help",
-                )
-            # The menu is read before the write transaction, which must stay short;
-            # the write below checks the request again against the row it updates.
-            with invocation.stores.session_engine.connect() as conn:
-                route_session = sessions_service.get_active_session(conn, session_id)
-                refusal = _bot_session_refusal(conn, session_id, invocation.caller_env)
-                if refusal is not None:
-                    raise refusal
-                _agent, route_backend, _current = _session_route(route_session, invocation.stores.agent_store)
-            route_menu = _route_menu(
-                route_backend,
-                hub_agent_reader=invocation.stores.hub_agent_reader,
-                help_command="vibe session update --help",
-            )
-        with invocation.stores.session_engine.begin() as conn:
-            # Hold the write lock from before the read, so a rename committed by the
-            # Web UI cannot land between the --if-untitled check and this write.
-            reserve_write_lock(conn)
-            # Validate first so an archived/missing id is a clean not-found rather
-            # than silently writing a title onto a soft-deleted row.
-            previous_session = sessions_service.get_active_session(conn, session_id)
-            title_source = (previous_session.get("metadata") or {}).get("title_source")
-            updated = not (if_untitled and title_source in DELIBERATE_TITLE_SOURCES)
-            route_fields: dict = {}
-            if route_menu is not None:
-                _agent, backend, current = _session_route(previous_session, invocation.stores.agent_store)
-                if backend != route_backend:
-                    raise TaskCliError(
-                        f"session '{session_id}' moved to another backend while this update was checked",
-                        code="session_route_changed",
-                        hint="Run `vibe session models` again and retry.",
-                        help_command="vibe session update --help",
-                    )
-                writes, notes = _check_session_route(
-                    route_menu,
-                    backend=backend,
-                    current=current,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    speed=speed,
-                    menu_command=f"vibe session models --session-id {session_id}",
-                    help_command="vibe session update --help",
-                )
-                updates.update(writes)
-                route_fields = {
-                    "applies_from": _route_applies_from(backend),
-                    "turn_running": _session_turn_running(conn, session_id, previous_session),
-                }
-                if notes:
-                    route_fields["notes"] = notes
-            payload = (
-                sessions_service.update_session(conn, session_id, **updates)
-                if updated
-                else previous_session
-            )
-    except LookupError as exc:
-        raise _session_not_found(session_id) from exc
-    response = _cli_payload(
-        "agent_session",
-        updated=updated,
-        session=_session_row(payload, brief=False),
-        **route_fields,
-    )
-    if not updated:
-        return response
-
-    async def notify_live_ui() -> dict:
-        # The DB write is committed above; ping a running UI so the rename shows
-        # live (best-effort, bounded, off the executor; never affects the result).
-        await asyncio.to_thread(
-            _post_session_activity_to_live_ui,
-            session_id,
-            previous_scope_id=previous_session.get("scope_id"),
-            previous_visibility=previous_session.get("visibility"),
-        )
-        return response
-
-    return notify_live_ui
+    return _impl(args, invocation)
 
 
 # ----- vault: secret management (design: docs/plans/vaults.md) -----
@@ -19977,9 +17923,9 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "watch.pause": lambda args, invocation: _watch_set_enabled(args.watch_id, False, invocation),
     "watch.resume": lambda args, invocation: _watch_set_enabled(args.watch_id, True, invocation),
     "watch.remove": lambda args, invocation: _watch_remove(args.watch_id, invocation),
-    "session.update": _session_update,
-    "session.send-now": _session_send_now,
-    "session.queue.remove": _session_queue_remove,
+    "session.update": lambda args, invocation: _session_update(args, invocation),
+    "session.send-now": lambda args, invocation: _session_send_now(args, invocation),
+    "session.queue.remove": lambda args, invocation: _session_queue_remove(args, invocation),
     "runs.cancel": lambda args, invocation: _runs_cancel(args, invocation),
 }
 
