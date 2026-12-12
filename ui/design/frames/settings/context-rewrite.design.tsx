@@ -1,5 +1,6 @@
 // Proposed design frames for Information cocoon Part 3 (上下文改写).
 // All fixtures are clean synthetic demo data (no personal names, hosts, keys, or real prompts).
+import { ProjectsPage } from '@/components/workbench/ProjectsPage';
 import type { HostedActivity } from '@/lib/hostedActivity';
 
 import { frames, type FrameSpec } from '../../frame';
@@ -14,17 +15,17 @@ import {
   DesktopContextSessionPicker,
   DesktopEditedConversationPage,
   EditedConversationOverlay,
-  PhoneSidebarBadgeView,
+  PhoneSessionBadgeOverlay,
   type ContextBlock,
   type ContextSessionCandidate,
   type LockedBuiltinRow,
-  type SidebarSessionRowItem,
   type SystemBlockGroup,
 } from '../../kit/cocoon-context';
 import { DesktopScreen } from '../../shell/DesktopScreen';
-import { PhoneConversation } from '../../shell/PhoneScreen';
+import { PhoneConversation, PhoneScreen } from '../../shell/PhoneScreen';
 import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, session } from '../../shell/fixtures';
 import { activityGroup, agentSays, chatFixtures, hostedCall, userSays, withChatProviders } from '../chat/fixtures';
+import { workbenchFixtures } from '../workbench/fixtures';
 import { settingsFixtures, settingsPage } from './fixtures';
 
 const baseFixtures = settingsFixtures();
@@ -359,38 +360,23 @@ const editedConversationFixtures = chatFixtures({
   },
 });
 
-const SIDEBAR_SESSIONS: readonly SidebarSessionRowItem[] = [
+const mobileProjectsBadgeFixtures = workbenchFixtures(
+  {},
   {
-    id: 'ses_c0m8p2r4x1k',
-    title: '竞品调研',
-    project: '市场研究',
-    snippet: '好的，已经按这个口径整理好三家入门档对比表…',
-    time: '01:54',
-    edited: true,
-    active: true,
+    projects: demoProjects,
+    bots: demoBots,
+    expandedProjects: ['proj_avibe'],
+    unreadBySession: { ses_c0m8p2r4x1k: 2 },
+    sessionsByProject: {
+      ...demoSessions,
+      proj_avibe: [
+        session('ses_c0m8p2r4x1k', 'proj_avibe', '竞品调研', { pinned: true }),
+        session('ses_q4n7v2m9k3p', 'proj_avibe', '定价对比整理', { agent_status: 'running' }),
+        session('ses_w7k3n9v5b2m', 'proj_avibe', '行业周报'),
+      ],
+    },
   },
-  {
-    id: 'ses_w7k3n9v5b2m',
-    title: '行业周报',
-    project: '市场研究',
-    snippet: '本周三家接口限流政策没有新增公告。',
-    time: '昨天',
-  },
-  {
-    id: 'ses_q4n7v2m9k3p',
-    title: '定价对比整理',
-    project: '市场研究',
-    snippet: '正在汇总企业版阶梯报价与 SLA 条款…',
-    time: '周四',
-  },
-  {
-    id: 'ses_p9m4r2x6v8t',
-    title: '文档摘要模板',
-    project: '市场研究',
-    snippet: '已按统一格式生成 Markdown 模板。',
-    time: '周三',
-  },
-];
+);
 
 const backgroundList = (
   <ContextRewritePage
@@ -645,9 +631,13 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 会话列表 · 已改写标记',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/sessions',
-    fixtures: baseFixtures,
-    render: () => <PhoneSidebarBadgeView sessions={SIDEBAR_SESSIONS} />,
+    route: '/projects',
+    fixtures: mobileProjectsBadgeFixtures,
+    render: () => (
+      <PhoneScreen overlay={<PhoneSessionBadgeOverlay />}>
+        <ProjectsPage />
+      </PhoneScreen>
+    ),
   },
 
   // ----- Desktop frames (1440×900 / 1440×1000) -----

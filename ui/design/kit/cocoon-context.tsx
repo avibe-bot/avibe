@@ -20,6 +20,7 @@ import {
   MessageSquare,
   MoreHorizontal,
   Pencil,
+  Pin,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -964,55 +965,30 @@ export const EditedConversationOverlay: React.FC<{
   </div>
 );
 
-export type SidebarSessionRowItem = {
-  id: string;
-  title: string;
-  project: string;
-  snippet: string;
-  time: string;
-  edited?: boolean;
-  active?: boolean;
-};
-
-/** 8b. Phone session list showing the small 「已改写」 chip on an edited Session row. */
-export const PhoneSidebarBadgeView: React.FC<{
-  sessions: readonly SidebarSessionRowItem[];
-}> = ({ sessions }) => (
-  <div className="flex h-full min-h-0 flex-col bg-background">
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-4">
-      <h1 className="text-base font-bold text-foreground">会话</h1>
-      <span className="text-xs text-muted">市场研究</span>
-    </header>
-
-    <main className="flex flex-1 flex-col gap-2 px-3 py-3">
-      {sessions.map((row) => (
-        <button
-          key={row.id}
-          type="button"
-          onClick={noop}
-          className={clsx(
-            'flex min-h-16 w-full flex-col gap-1 rounded-xl border px-3.5 py-3 text-left transition-colors',
-            row.active
-              ? 'border-mint/35 bg-mint-soft/70 shadow-elevation-0'
-              : 'border-edge bg-surface shadow-elevation-0 hover:bg-surface-wash',
-          )}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="truncate text-sm font-semibold text-foreground">{row.title}</span>
-              {row.edited && (
-                <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-2xs">
-                  <Pencil className="size-2.5" aria-hidden />
-                  已改写
-                </Badge>
-              )}
-            </div>
-            <span className="shrink-0 text-xs tabular-nums text-muted">{row.time}</span>
-          </div>
-          <p className="truncate text-xs text-muted">{row.snippet}</p>
-        </button>
-      ))}
-    </main>
+/** 8b. Proposed single-line 「已改写」 chip callout overlaid on the shipped mobile ProjectsPage. */
+export const PhoneSessionBadgeOverlay: React.FC = () => (
+  <div className="pointer-events-none fixed inset-x-3.5 bottom-28 z-40 flex flex-col gap-1.5">
+    <div className="pointer-events-auto flex flex-col gap-1.5 rounded-xl border border-gold/40 bg-card/95 p-3 shadow-elevation-2 backdrop-blur-sm">
+      <div className="flex items-center justify-between text-2xs font-medium text-gold-ink">
+        <span>单行会话行新增「已改写」标记</span>
+        <span className="text-muted">与状态点 / 置顶 / 未读共存</span>
+      </div>
+      <div className="flex min-h-11 items-center gap-2 rounded-lg border border-edge bg-surface px-3">
+        <span className="size-1.5 shrink-0 rounded-full bg-mint" aria-hidden />
+        <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">竞品调研</span>
+        <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-3xs">
+          <Pencil className="size-2" aria-hidden />
+          已改写
+        </Badge>
+        <Pin className="size-3 shrink-0 text-muted" aria-hidden />
+        <span className="shrink-0 rounded-full bg-mint px-1.5 py-0.5 font-mono text-2xs font-bold text-primary-foreground">
+          2
+        </span>
+        <span className="grid size-8 shrink-0 place-items-center rounded-md text-muted" aria-hidden>
+          <MoreHorizontal className="size-4" />
+        </span>
+      </div>
+    </div>
   </div>
 );
 
