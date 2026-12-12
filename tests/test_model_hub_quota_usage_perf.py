@@ -30,6 +30,7 @@ from core.handlers.model_hub.quota import (
     QuotaSourceRef,
     SubscriptionQuotaCache,
 )
+from core.handlers.model_hub.service import ModelHubError
 from core.handlers.model_hub.stream_wire import ProtocolUsageReport
 from core.handlers.model_hub.usage import BoundedUsageLedger, UsageCall
 from tests.scenario_harness.model_hub import (
@@ -449,3 +450,282 @@ async def test_quota_summary_loads_config_once_and_persists_forget_across_restar
     svc.quota.forget("src_max")
     await svc.quota.flush_persisted()
     assert "src_max" not in json.loads(cache_file.read_text(encoding="utf-8"))["entries"]
+
+
+async def test_quota_cache_invalidates_same_handle_reauth_via_credential_generation_and_retries_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0: Same-handle OAuth re-authentication bumps `credential_generation`; a persisted
+    snapshot from generation 1 must never be served for generation 2, and a failed cache
+    write restores `_persist_dirty` so the next read retries persistence.
+    """
+
+    cache_path = tmp_path / "model_hub_quota_cache.json"
+    monkeypatch.setattr(quota, "QUOTA_STALE_REFRESH_WAIT_SECONDS", 0.03)
+    clock = [NOW]
+
+    gen1 = QuotaSourceRef("src_claude", "anthropic", "cred_same", "Claude", None, credential_generation="gen_1")
+    gen2 = QuotaSourceRef("src_claude", "anthropic", "cred_same", "Claude", None, credential_generation="gen_2")
+
+    async def fetch_gen1(source_id, vendor, credential_ref):
+        return {"plan": "max_20x", "windows": [WINDOW]}
+
+    c1 = SubscriptionQuotaCache(fetch_gen1, now=lambda: clock[0], cache_path=cache_path)
+    await c1.summary([gen1])
+    stored = json.loads(cache_path.read_text(encoding="utf-8"))["entries"]["src_claude"]
+    assert stored["credential_generation"] == "gen_1"
+
+    # Restart with same credential_ref but new credential_generation and a slow fetch:
+    # must NOT serve gen1's windows via SWR; must wait for gen2's live read.
+    async def fetch_gen2(source_id, vendor, credential_ref):
+        await asyncio.sleep(0.06)
+        return {"plan": "pro", "windows": [UPDATED_WINDOW]}
+
+    c2 = SubscriptionQuotaCache(fetch_gen2, now=lambda: clock[0], cache_path=cache_path)
+    res = await c2.summary([gen2])
+    assert "pending" not in res
+    assert res["sources"][0]["plan"] == "pro"
+    assert res["sources"][0]["windows"] == [UPDATED_WINDOW]
+
+    # A failed disk write on forget/flush must restore _persist_dirty so the next summary retries.
+    fail_once = [True]
+    real_write = quota.write_state_document
+
+    def flaky_write(path, payload, **kwargs):
+        if fail_once[0]:
+            fail_once[0] = False
+            raise OSError("disk temporarily unavailable")
+        real_write(path, payload, **kwargs)
+
+    monkeypatch.setattr(quota, "write_state_document", flaky_write)
+    c2.forget("src_claude")
+    await c2.flush_persisted()
+    # Still on disk because write failed; next summary retries and persists the eviction.
+    assert "src_claude" in json.loads(cache_path.read_text(encoding="utf-8"))["entries"]
+    await c2.summary([])
+    assert "src_claude" not in json.loads(cache_path.read_text(encoding="utf-8"))["entries"]
+
+
+async def test_delete_source_evicts_source_from_memory_and_persisted_quota_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: Deleting a Source cancels any in-flight quota refresh for it and evicts it
+    from both in-memory entries and `model_hub_quota_cache.json`.
+    """
+
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "1")
+    monkeypatch.setattr(quota, "QUOTA_STALE_REFRESH_WAIT_SECONDS", 0.02)
+    source_id = "src_max00001"
+    cfg = config_with_sources([source(source_id, ["claude-opus-5"], kind="subscription")])
+    clock = [NOW]
+    gate = asyncio.Event()
+    gate.set()
+    cancelled = asyncio.Event()
+
+    class DeletingQuotaAdapter(ModelHubScenarioAdapter):
+        async def subscription_quota(self, sid, vendor, credential_ref):
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return {"plan": "max_20x", "windows": [WINDOW]}
+
+    svc = service_for(tmp_path, MemoryModelHubStore(cfg), DeletingQuotaAdapter(), now=lambda: clock[0])
+    svc.price_table = lambda: pricing.PriceTable(
+        catalog={"anthropic": {"models": {"claude-opus-5": {"cost": {"input": 5, "output": 25}}}}},
+        vendor_map={"families": [{"prefix": "claude-", "vendor_id": "anthropic"}]},
+        overrides={},
+        price_table_date="2026-12-12",
+    )
+
+    await svc.quota_summary()
+    cache_file = svc.events.path.parent / "model_hub_quota_cache.json"
+    assert source_id in json.loads(cache_file.read_text(encoding="utf-8"))["entries"]
+
+    # Kick off a slow background SWR refresh, then delete the source.
+    clock[0] += QUOTA_REFRESH_INTERVAL
+    gate.clear()
+    swr = await svc.quota_summary()
+    assert swr["pending"] == [source_id]
+
+    # Confirm the guard plan and delete the source through the real delete_source boundary.
+    with pytest.raises(ModelHubError) as guard:
+        await svc.delete_source(source_id)
+    assert guard.value.status == 409
+    await svc.delete_source(
+        source_id,
+        force=True,
+        confirmed_remove_hops=guard.value.data["would_remove_hops"],
+        confirmed_interruptions=guard.value.data["would_interrupt"],
+    )
+    await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+    assert source_id not in json.loads(cache_file.read_text(encoding="utf-8"))["entries"]
+    assert not svc.quota._tasks
+
+
+async def test_quota_cache_close_drains_active_tasks_before_adapter_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: `ModelHubService.stop()` cancels and drains active background quota tasks
+    before calling `adapter.stop()`.
+    """
+
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "1")
+    monkeypatch.setattr(quota, "QUOTA_STALE_REFRESH_WAIT_SECONDS", 0.02)
+    cfg = config_with_sources([source("src_max", ["claude-opus-5"], kind="subscription")])
+    clock = [NOW]
+    gate = asyncio.Event()
+    gate.set()
+    order: list[str] = []
+
+    class ShutdownAdapter(ModelHubScenarioAdapter):
+        async def subscription_quota(self, source_id, vendor, credential_ref):
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                order.append("quota_cancelled")
+                raise
+            return {"plan": "max_20x", "windows": [WINDOW]}
+
+        async def stop(self):
+            order.append("adapter_stop")
+
+    svc = service_for(tmp_path, MemoryModelHubStore(cfg), ShutdownAdapter(), now=lambda: clock[0])
+    svc.price_table = lambda: pricing.PriceTable(
+        catalog={}, vendor_map={}, overrides={}, price_table_date=None
+    )
+
+    await svc.quota_summary()
+    clock[0] += QUOTA_REFRESH_INTERVAL
+    gate.clear()
+    swr = await svc.quota_summary()
+    assert swr["pending"] == ["src_max"]
+
+    await svc.stop()
+    assert order == ["quota_cancelled", "adapter_stop"]
+    assert not svc.quota._tasks
+
+
+async def test_quota_cache_rejects_symlinks_filters_written_windows_and_forgets_before_load(
+    tmp_path: Path,
+) -> None:
+    """P1 & P2: Reading a symlinked quota cache degrades cleanly without following it;
+    writing strips unexpected keys from windows; calling `forget()` before initial load
+    still flushes eviction on the next `summary()`.
+    """
+
+    cache_path = tmp_path / "model_hub_quota_cache.json"
+    secret_target = tmp_path / "target.json"
+    secret_target.write_text(
+        json.dumps({
+            "version": 1,
+            "entries": {
+                "src_claude": {
+                    "credential_ref": "cred_a",
+                    "credential_generation": None,
+                    "plan": "stolen_plan",
+                    "fetched_at": "2026-12-12T10:00:00Z",
+                    "windows": [WINDOW],
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    cache_path.symlink_to(secret_target)
+
+    async def dirty_fetch(source_id, vendor, credential_ref):
+        return {
+            "plan": "max_20x",
+            "windows": [{**WINDOW, "unexpected_secret": "must-not-persist"}],
+            "reset_cards": RESET_CARDS_OK,
+            "reset_card_account": ACCOUNT_HASH,
+        }
+
+    # Symlink must be rejected on load (does not inherit "stolen_plan"); live fetch runs instead.
+    cache = SubscriptionQuotaCache(dirty_fetch, now=lambda: NOW, cache_path=cache_path)
+    summary = await cache.summary([CLAUDE])
+    assert summary["sources"][0]["plan"] == "max_20x"
+
+    # Replace symlink with a real persisted file via a clean fetch; unexpected window keys are never written.
+    cache_path.unlink()
+    clean_cache = SubscriptionQuotaCache(dirty_fetch, now=lambda: NOW, cache_path=cache_path)
+    await clean_cache.summary([CLAUDE])
+    persisted = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert "must-not-persist" not in json.dumps(persisted)
+    assert persisted["entries"]["src_claude"]["windows"] == []
+
+    # Persist a valid entry, then restart and call `forget()` BEFORE initial load runs.
+    async def valid_fetch(source_id, vendor, credential_ref):
+        return {"plan": "max_20x", "windows": [WINDOW]}
+
+    c_seed = SubscriptionQuotaCache(valid_fetch, now=lambda: NOW, cache_path=cache_path)
+    await c_seed.summary([CLAUDE])
+    assert "src_claude" in json.loads(cache_path.read_text(encoding="utf-8"))["entries"]
+
+    c_forget = SubscriptionQuotaCache(valid_fetch, now=lambda: NOW, cache_path=cache_path)
+    c_forget.forget("src_claude")
+    await c_forget.summary([])
+    assert "src_claude" not in json.loads(cache_path.read_text(encoding="utf-8"))["entries"]
+
+
+def test_load_price_table_does_not_poison_cache_on_vendor_map_error_and_freezes_internals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 & P2: A transient `load_model_vendor_map()` error or empty map must not poison
+    the parsed catalog cache; cached `PriceTable` internals are read-only and `_memo` is bounded.
+    """
+
+    cache_file = tmp_path / "models_dev_catalog.json"
+    _write_models_dev_cache(cache_file, opus_input=5.0, fetched_at=time.time())
+    monkeypatch.setattr(models_dev_catalog, "_cache_path", lambda: cache_file)
+
+    # Keep vendor_file valid and unchanged on disk (same stat stamp across both calls),
+    # and inject a transient OSError on the first read so the catalog_key is identical.
+    vendor_file = tmp_path / "model_vendors.json"
+    vendor_file.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "families": [{"prefix": "claude-", "vendor_id": "anthropic"}],
+            "aggregators": [],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(models_dev_catalog, "_vendor_map_path", lambda: vendor_file)
+
+    fail_once = [True]
+    real_read_text = Path.read_text
+
+    def flaky_vendor_read(self: Path, *args, **kwargs):
+        if self == vendor_file and fail_once[0]:
+            fail_once[0] = False
+            raise OSError("transient read error")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_vendor_read)
+
+    degraded = load_price_table(tmp_path)
+    assert degraded.price("claude-opus-5") is None
+
+    # Next call with the exact same file stat must NOT see a poisoned empty cache entry.
+    recovered = load_price_table(tmp_path)
+    assert recovered.price("claude-opus-5") is not None
+    assert recovered.price("claude-opus-5").input == 5.0
+
+    # Frozen internals cannot be mutated by callers.
+    with pytest.raises(TypeError):
+        recovered._prices["anthropic"] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        recovered._prices["anthropic"]["claude-opus-5"] = None  # type: ignore[index]
+    with pytest.raises(TypeError):
+        recovered._fees["claude_pro"] = 0.0  # type: ignore[index]
+    with pytest.raises(TypeError):
+        recovered._model_overrides["x"] = (None, None)  # type: ignore[index]
+    with pytest.raises(TypeError):
+        recovered._sources["src_x"] = pricing.SourcePlan()  # type: ignore[index]
+
+    # Memoization stays bounded even under arbitrary model ID queries.
+    for idx in range(pricing._MAX_MEMO_ENTRIES + 100):
+        assert recovered.price(f"unlisted-model-{idx}") is None
+    assert len(recovered._memo) <= pricing._MAX_MEMO_ENTRIES
+

@@ -23,7 +23,9 @@ import itertools
 import json
 import logging
 import math
+import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -719,16 +721,67 @@ def _validate_persisted_window(raw: object) -> Optional[dict[str, Any]]:
     return window
 
 
-def _load_persisted_entries(path: Path) -> dict[str, tuple[str, dict[str, Any], datetime]]:
+def _read_cache_bytes(path: Path) -> Optional[bytes]:
+    """Read at most `_MAX_BODY_BYTES + 1` bytes from a regular non-symlink file; None if absent."""
+
+    try:
+        named = path.lstat()
+    except FileNotFoundError:
+        return None
+    reparse_point = getattr(named, "st_file_attributes", 0) & getattr(
+        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+    )
+    if reparse_point or not stat.S_ISREG(named.st_mode):
+        raise OSError("quota cache is not a regular file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(named, opened):
+            raise OSError("quota cache is not the expected regular file")
+        chunks: list[bytes] = []
+        remaining = _MAX_BODY_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _sanitized_persisted_windows(raw_windows: object) -> Optional[list[dict[str, Any]]]:
+    if not isinstance(raw_windows, list) or len(raw_windows) > _MAX_WINDOWS:
+        return None
+    windows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw_window in raw_windows:
+        validated = _validate_persisted_window(raw_window)
+        if validated is None or validated["id"] in seen_ids:
+            return None
+        seen_ids.add(validated["id"])
+        windows.append(validated)
+    return _ordered(windows)
+
+
+def _load_persisted_entries(
+    path: Path,
+) -> dict[str, tuple[str, Optional[str], dict[str, Any], datetime]]:
     """Read credential-free last-good quota snapshots from disk; degrade silently to empty."""
 
     try:
-        with path.open("rb") as handle:
-            raw = handle.read(_MAX_BODY_BYTES + 1)
-    except FileNotFoundError:
-        return {}
+        raw = _read_cache_bytes(path)
     except OSError as exc:
         logger.warning("Model Hub quota cache %s is unreadable: %s", path, type(exc).__name__)
+        return {}
+    if raw is None:
         return {}
     if len(raw) > _MAX_BODY_BYTES:
         logger.warning("Model Hub quota cache %s exceeded size bound; ignoring", path)
@@ -748,7 +801,7 @@ def _load_persisted_entries(path: Path) -> dict[str, tuple[str, dict[str, Any], 
     ):
         logger.warning("Model Hub quota cache %s has an unsupported shape; ignoring", path)
         return {}
-    loaded: dict[str, tuple[str, dict[str, Any], datetime]] = {}
+    loaded: dict[str, tuple[str, Optional[str], dict[str, Any], datetime]] = {}
     for source_id, item in itertools.islice(document["entries"].items(), _MAX_UPSTREAM_ROWS):
         if (
             not isinstance(source_id, str)
@@ -759,28 +812,26 @@ def _load_persisted_entries(path: Path) -> dict[str, tuple[str, dict[str, Any], 
         credential_ref = item.get("credential_ref")
         if not isinstance(credential_ref, str) or not 1 <= len(credential_ref) <= 256:
             continue
+        credential_generation = item.get("credential_generation")
+        if credential_generation is not None and (
+            not isinstance(credential_generation, str) or not 1 <= len(credential_generation) <= 128
+        ):
+            continue
         fetched_at = _moment(item.get("fetched_at"))
         if fetched_at is None:
             continue
         plan = item.get("plan")
         if plan is not None and (not isinstance(plan, str) or not 1 <= len(plan) <= 64):
             continue
-        raw_windows = item.get("windows")
-        if not isinstance(raw_windows, list) or len(raw_windows) > _MAX_WINDOWS:
+        windows = _sanitized_persisted_windows(item.get("windows"))
+        if windows is None:
             continue
-        windows: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        valid_windows = True
-        for raw_window in raw_windows:
-            validated = _validate_persisted_window(raw_window)
-            if validated is None or validated["id"] in seen_ids:
-                valid_windows = False
-                break
-            seen_ids.add(validated["id"])
-            windows.append(validated)
-        if not valid_windows:
-            continue
-        loaded[source_id] = (credential_ref, {"plan": plan, "windows": _ordered(windows)}, fetched_at)
+        loaded[source_id] = (
+            credential_ref,
+            credential_generation,
+            {"plan": plan, "windows": windows},
+            fetched_at,
+        )
     return loaded
 
 
@@ -791,6 +842,7 @@ class QuotaSourceRef:
     credential_ref: str
     display_name: str
     account_label: Optional[str]
+    credential_generation: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -825,6 +877,7 @@ class CardReadingFloor:
 @dataclass
 class _QuotaEntry:
     credential_ref: str
+    credential_generation: Optional[str] = None
     snapshot: Optional[dict[str, Any]] = None
     fetched_at: Optional[datetime] = None
     attempted_at: Optional[datetime] = None
@@ -840,6 +893,13 @@ class _QuotaEntry:
     snapshot_forced: bool = False
     snapshot_started_at: Optional[float] = None
     card_account: Optional[str] = None
+
+
+def _same_grant(entry: _QuotaEntry, source: QuotaSourceRef) -> bool:
+    return (
+        entry.credential_ref == source.credential_ref
+        and entry.credential_generation == source.credential_generation
+    )
 
 
 def _cooldown(now: datetime, retry_after_seconds: Optional[float]) -> datetime:
@@ -882,13 +942,51 @@ class SubscriptionQuotaCache:
         self._last_written_version = 0
         self._persist_dirty = False
         self._forgotten: set[str] = set()
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._closed = False
 
     def tick(self) -> int:
         """A point in the order of vendor readings: every reading started later is numbered above it."""
 
         return next(self._sequence)
 
-    def _load_persisted_sync(self) -> dict[str, tuple[str, dict[str, Any], datetime]]:
+    def _track_task(
+        self,
+        task: asyncio.Task[Any],
+        *,
+        entry: Optional[_QuotaEntry] = None,
+    ) -> asyncio.Task[Any]:
+        self._tasks.add(task)
+
+        def _cleanup(done: asyncio.Task[Any]) -> None:
+            self._tasks.discard(done)
+            if entry is not None and entry.task is done:
+                entry.task = None
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+        return task
+
+    @staticmethod
+    def _cancel_entry_task(entry: Optional[_QuotaEntry]) -> None:
+        if entry is not None and entry.task is not None and not entry.task.done():
+            entry.task.cancel()
+
+    async def close(self) -> None:
+        """Cancel all active background quota tasks and wait for them to finish."""
+
+        self._closed = True
+        active = [task for task in list(self._tasks) if not task.done()]
+        for task in active:
+            task.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
+        self._tasks.clear()
+
+    def _load_persisted_sync(
+        self,
+    ) -> dict[str, tuple[str, Optional[str], dict[str, Any], datetime]]:
         if self._cache_path is None:
             return {}
         with self._io_lock:
@@ -897,7 +995,7 @@ class SubscriptionQuotaCache:
     async def _run_initial_load(self) -> None:
         try:
             loaded = await asyncio.to_thread(self._load_persisted_sync)
-            for source_id, (credential_ref, snapshot, fetched_at) in loaded.items():
+            for source_id, (credential_ref, credential_generation, snapshot, fetched_at) in loaded.items():
                 if source_id in self._forgotten or source_id in self._entries:
                     continue
                 # Persisted snapshots hold only last-good plan/windows; `attempted_at`
@@ -905,6 +1003,7 @@ class SubscriptionQuotaCache:
                 # background and reads fresh reset cards.
                 self._entries[source_id] = _QuotaEntry(
                     credential_ref=credential_ref,
+                    credential_generation=credential_generation,
                     snapshot=snapshot,
                     fetched_at=fetched_at,
                 )
@@ -916,20 +1015,59 @@ class SubscriptionQuotaCache:
         if self._cache_loaded:
             return
         if self._load_task is None or self._load_task.done():
-            self._load_task = asyncio.create_task(self._run_initial_load(), name="model-hub-quota-cache-load")
+            self._load_task = self._track_task(
+                asyncio.create_task(self._run_initial_load(), name="model-hub-quota-cache-load")
+            )
         await asyncio.shield(self._load_task)
 
-    def _write_persisted_sync(self, version: int, payload: dict[str, Any]) -> None:
+    def _write_persisted_sync(self, version: int, payload: dict[str, Any]) -> bool:
         if self._cache_path is None:
-            return
+            return True
         with self._io_lock:
             if version < self._last_written_version:
-                return
+                return True
             try:
                 write_state_document(self._cache_path, payload)
                 self._last_written_version = version
+                return True
             except OSError as exc:
                 logger.warning("Model Hub quota cache write failed: %s", type(exc).__name__)
+                return False
+
+    def _serialize_persisted_entries(self) -> dict[str, dict[str, Any]]:
+        """Serialize only schema-validated, credential-free quota fields."""
+
+        serialized: dict[str, dict[str, Any]] = {}
+        for source_id, entry in self._entries.items():
+            if entry.snapshot is None or entry.fetched_at is None:
+                continue
+            raw_windows = entry.snapshot.get("windows")
+            if not isinstance(raw_windows, list):
+                continue
+            windows: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for raw_window in raw_windows[:_MAX_WINDOWS]:
+                validated = _validate_persisted_window(raw_window)
+                if validated is None or validated["id"] in seen_ids:
+                    continue
+                seen_ids.add(validated["id"])
+                windows.append(validated)
+            raw_plan = entry.snapshot.get("plan")
+            plan = raw_plan if isinstance(raw_plan, str) and 1 <= len(raw_plan) <= 64 else None
+            generation = (
+                entry.credential_generation
+                if isinstance(entry.credential_generation, str)
+                and 1 <= len(entry.credential_generation) <= 128
+                else None
+            )
+            serialized[source_id] = {
+                "credential_ref": entry.credential_ref,
+                "credential_generation": generation,
+                "plan": plan,
+                "windows": _ordered(windows),
+                "fetched_at": _iso(entry.fetched_at),
+            }
+        return serialized
 
     async def _persist_snapshot(self) -> None:
         if self._cache_path is None:
@@ -941,18 +1079,11 @@ class SubscriptionQuotaCache:
         # Never persist reset_cards, card_account, failures, or cooldowns.
         payload: dict[str, Any] = {
             "version": _QUOTA_CACHE_VERSION,
-            "entries": {
-                source_id: {
-                    "credential_ref": entry.credential_ref,
-                    "plan": entry.snapshot["plan"],
-                    "windows": entry.snapshot["windows"],
-                    "fetched_at": _iso(entry.fetched_at),
-                }
-                for source_id, entry in self._entries.items()
-                if entry.snapshot is not None and entry.fetched_at is not None
-            },
+            "entries": self._serialize_persisted_entries(),
         }
-        await asyncio.to_thread(self._write_persisted_sync, version, payload)
+        wrote = await asyncio.to_thread(self._write_persisted_sync, version, payload)
+        if not wrote and self._last_written_version < version:
+            self._persist_dirty = True
 
     async def flush_persisted(self) -> None:
         """Persist the current cache state off the event loop (e.g. after `forget`)."""
@@ -985,6 +1116,7 @@ class SubscriptionQuotaCache:
         for source_id in list(self._entries):
             if source_id not in live:
                 removed = self._entries.pop(source_id)
+                self._cancel_entry_task(removed)
                 if removed.snapshot is not None:
                     pruned = True
         cold_tasks: list[asyncio.Task[None]] = []
@@ -993,7 +1125,7 @@ class SubscriptionQuotaCache:
             existing = self._entries.get(source.source_id)
             had_snapshot = (
                 existing is not None
-                and existing.credential_ref == source.credential_ref
+                and _same_grant(existing, source)
                 and existing.snapshot is not None
             )
             task = self._schedule(source, force=force, answering=answering)
@@ -1009,13 +1141,13 @@ class SubscriptionQuotaCache:
                 # the deadline keeps running and lands in the next read.
                 await asyncio.wait(pending, timeout=QUOTA_READ_DEADLINE_SECONDS)
             elif cold_tasks:
-                started = time.monotonic()
+                started = self._monotonic()
                 await asyncio.wait(cold_tasks, timeout=QUOTA_READ_DEADLINE_SECONDS)
                 if refresh_tasks:
                     still_refreshing = [task for task in refresh_tasks if not task.done()]
                     if still_refreshing:
                         budget = min(QUOTA_STALE_REFRESH_WAIT_SECONDS, QUOTA_READ_DEADLINE_SECONDS)
-                        remaining = budget - (time.monotonic() - started)
+                        remaining = budget - (self._monotonic() - started)
                         if remaining > 0:
                             await asyncio.wait(still_refreshing, timeout=remaining)
             else:
@@ -1046,21 +1178,26 @@ class SubscriptionQuotaCache:
         """Drop a Source's snapshot, failure, and throttle, e.g. after re-authentication.
 
         The credential ref alone is not grant identity: re-authentication can keep it.
-        An in-flight read of the old grant lands on the detached entry and is discarded.
+        An in-flight read of the old grant is cancelled and discarded.
         """
 
         self._forgotten.add(source_id)
         removed = self._entries.pop(source_id, None)
-        if removed is not None and removed.snapshot is not None:
+        self._cancel_entry_task(removed)
+        if not self._cache_loaded or (removed is not None and removed.snapshot is not None):
             self._persist_dirty = True
 
     def _entry(self, source: QuotaSourceRef) -> _QuotaEntry:
         entry = self._entries.get(source.source_id)
-        if entry is None or entry.credential_ref != source.credential_ref:
+        if entry is None or not _same_grant(entry, source):
             # A re-authenticated Source is a different grant; its old windows are not its own.
+            self._cancel_entry_task(entry)
             if entry is not None and entry.snapshot is not None:
                 self._persist_dirty = True
-            entry = _QuotaEntry(credential_ref=source.credential_ref)
+            entry = _QuotaEntry(
+                credential_ref=source.credential_ref,
+                credential_generation=source.credential_generation,
+            )
             self._entries[source.source_id] = entry
         return entry
 
@@ -1117,6 +1254,7 @@ class SubscriptionQuotaCache:
 
         entry = _QuotaEntry(
             credential_ref=source.credential_ref,
+            credential_generation=source.credential_generation,
             snapshot=previous.snapshot,
             fetched_at=previous.fetched_at,
             snapshot_sequence=previous.snapshot_sequence,
@@ -1131,9 +1269,12 @@ class SubscriptionQuotaCache:
         # A reading begins here for the rules that rest on it; its vendor request follows.
         self._forgotten.discard(source.source_id)
         entry.sequence, entry.forced, entry.started_at = self.tick(), forced, self._monotonic()
-        entry.task = asyncio.create_task(
-            self._refresh(source, entry, sequence=entry.sequence, forced=forced, started_at=entry.started_at),
-            name=f"model-hub-quota-{source.source_id}",
+        entry.task = self._track_task(
+            asyncio.create_task(
+                self._refresh(source, entry, sequence=entry.sequence, forced=forced, started_at=entry.started_at),
+                name=f"model-hub-quota-{source.source_id}",
+            ),
+            entry=entry,
         )
         return entry.task
 
@@ -1194,10 +1335,16 @@ class SubscriptionQuotaCache:
         """
 
         previous = self._entries.get(source.source_id)
-        if previous is not None and previous.credential_ref == source.credential_ref:
+        if previous is not None and _same_grant(previous, source):
             entry = self._detach(source, previous)
         else:
-            entry = _QuotaEntry(credential_ref=source.credential_ref)
+            self._cancel_entry_task(previous)
+            if previous is not None and previous.snapshot is not None:
+                self._persist_dirty = True
+            entry = _QuotaEntry(
+                credential_ref=source.credential_ref,
+                credential_generation=source.credential_generation,
+            )
             self._entries[source.source_id] = entry
         await asyncio.shield(self._start(source, entry, forced=True))
         if self._entries.get(source.source_id) is not entry:
@@ -1210,7 +1357,7 @@ class SubscriptionQuotaCache:
         entry = self._entries.get(source.source_id)
         if (
             entry is None
-            or entry.credential_ref != source.credential_ref
+            or not _same_grant(entry, source)
             or entry.snapshot is None
             or entry.snapshot_started_at is None
             or entry.failure is not None
@@ -1229,7 +1376,7 @@ class SubscriptionQuotaCache:
         """The account this Source was last read under. For display only: it decides nothing."""
 
         entry = self._entries.get(source.source_id)
-        if entry is None or entry.credential_ref != source.credential_ref:
+        if entry is None or not _same_grant(entry, source):
             return None
         return entry.card_account
 
@@ -1246,6 +1393,8 @@ class SubscriptionQuotaCache:
         if source.vendor not in QUOTA_VENDORS:
             return {**payload, "state": "unsupported", "error_key": "models.quota.error.unsupported"}
         entry = self._entries.get(source.source_id)
+        if entry is not None and not _same_grant(entry, source):
+            entry = None
         if entry is not None and entry.snapshot is not None:
             payload.update(
                 plan=entry.snapshot["plan"],

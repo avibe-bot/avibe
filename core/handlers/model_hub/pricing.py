@@ -32,6 +32,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Final, Mapping, Optional
 
 from vibe.backend_model_catalog import catalog_model_id
@@ -274,7 +275,7 @@ def normalize_model_id(model_id: str) -> str:
 
 def _first_party(model_id: str, vendor_map: Mapping[str, Any]) -> Optional[str]:
     families = vendor_map.get("families")
-    if not isinstance(families, list):
+    if not isinstance(families, (list, tuple)):
         return None
     matches = [
         item
@@ -301,7 +302,7 @@ def _first_party_costs(
     families = vendor_map.get("families")
     vendors = {
         item["vendor_id"]
-        for item in (families if isinstance(families, list) else ())
+        for item in (families if isinstance(families, (list, tuple)) else ())
         if isinstance(item, Mapping) and isinstance(item.get("vendor_id"), str)
     }
     costs: dict[str, dict[str, object]] = {}
@@ -350,6 +351,24 @@ class SourcePlan:
 
 
 _MISSING: Final = object()
+_MAX_MEMO_ENTRIES: Final = 512
+
+
+def _freeze_prices(
+    prices: Mapping[str, Mapping[str, Optional[ModelPrice]]],
+) -> Mapping[str, Mapping[str, Optional[ModelPrice]]]:
+    return MappingProxyType({vendor: MappingProxyType(dict(models)) for vendor, models in prices.items()})
+
+
+def _freeze_vendor_map(vendor_map: Mapping[str, Any]) -> Mapping[str, Any]:
+    frozen = dict(vendor_map)
+    families = frozen.get("families")
+    if isinstance(families, (list, tuple)):
+        frozen["families"] = tuple(
+            MappingProxyType(dict(item)) if isinstance(item, Mapping) else item
+            for item in families
+        )
+    return MappingProxyType(frozen)
 
 
 class PriceTable:
@@ -363,7 +382,7 @@ class PriceTable:
         overrides: Mapping[str, Any],
         price_table_date: Optional[str],
         pending: bool = False,
-        _parsed_prices: Optional[dict[str, dict[str, Optional[ModelPrice]]]] = None,
+        _parsed_prices: Optional[Mapping[str, Mapping[str, Optional[ModelPrice]]]] = None,
     ):
         self.price_table_date = price_table_date
         # No models.dev table yet, and a first fetch is running that should land.
@@ -376,22 +395,27 @@ class PriceTable:
         if _parsed_prices is not None:
             self._prices = _parsed_prices
         else:
-            self._prices = {
+            self._prices = _freeze_prices({
                 vendor: {key: model_price(cost, fast_cost=fast_cost) for key, (cost, fast_cost) in costs.items()}
                 for vendor, costs in _first_party_costs(catalog, vendor_map).items()
-            }
-        self._vendor_map = vendor_map
-        self._model_overrides: dict[str, tuple[Optional[str], Optional[ModelPrice]]] = {}
+            })
+        self._vendor_map = (
+            vendor_map if isinstance(vendor_map, MappingProxyType) else _freeze_vendor_map(vendor_map)
+        )
+        model_overrides: dict[str, tuple[Optional[str], Optional[ModelPrice]]] = {}
         models = overrides.get("models")
         if isinstance(models, Mapping):
             for key, entry in models.items():
                 if isinstance(key, str) and len(key) <= _MAX_KEY_CHARS and isinstance(entry, Mapping):
                     alias = entry.get("alias")
-                    self._model_overrides[normalize_model_id(key)] = (
+                    model_overrides[normalize_model_id(key)] = (
                         normalize_model_id(alias) if isinstance(alias, str) and alias.strip() else None,
                         model_price(entry),
                     )
-        self._fees = dict(PLAN_FEES_USD)
+        self._model_overrides: Mapping[str, tuple[Optional[str], Optional[ModelPrice]]] = MappingProxyType(
+            model_overrides
+        )
+        fees = dict(PLAN_FEES_USD)
         plans = overrides.get("plans")
         if isinstance(plans, Mapping):
             # Keys are trimmed like a Source's `plan`; an exact key wins over a padded one.
@@ -399,8 +423,9 @@ class PriceTable:
                 key = key.strip() if isinstance(key, str) else None
                 fee = _bounded(entry.get("fee_usd"), _MAX_FEE_USD) if isinstance(entry, Mapping) else None
                 if key and len(key) <= 64 and fee is not None:
-                    self._fees[key] = fee
-        self._sources: dict[str, SourcePlan] = {}
+                    fees[key] = fee
+        self._fees: Mapping[str, float] = MappingProxyType(fees)
+        sources_map: dict[str, SourcePlan] = {}
         sources = overrides.get("sources")
         if isinstance(sources, Mapping):
             for source_id, entry in sources.items():
@@ -409,7 +434,7 @@ class PriceTable:
                 plan = entry.get("plan")
                 plan = plan.strip()[:64] if isinstance(plan, str) else None
                 day = entry.get("renewal_day")
-                self._sources[source_id] = SourcePlan(
+                sources_map[source_id] = SourcePlan(
                     plan=plan or None,
                     renewal_day=(
                         day
@@ -417,6 +442,7 @@ class PriceTable:
                         else None
                     ),
                 )
+        self._sources: Mapping[str, SourcePlan] = MappingProxyType(sources_map)
         self._memo: dict[str, Optional[ModelPrice]] = {}
 
     def price(self, model_id: str) -> Optional[ModelPrice]:
@@ -424,7 +450,8 @@ class PriceTable:
         cached = self._memo.get(key, _MISSING)
         if cached is _MISSING:
             resolved = self._resolve(key, hops=0)
-            self._memo[key] = resolved
+            if len(self._memo) < _MAX_MEMO_ENTRIES:
+                self._memo[key] = resolved
             return resolved
         return cached  # type: ignore[return-value]
 
@@ -654,7 +681,7 @@ _PRICE_CACHE_LOCK: Final = threading.Lock()
 _PRICE_CACHE_MAX_ENTRIES: Final = 4
 _PARSED_CATALOG_CACHE: dict[
     tuple[Any, ...],
-    tuple[dict[str, dict[str, Optional[ModelPrice]]], Mapping[str, Any], Optional[float]],
+    tuple[Mapping[str, Mapping[str, Optional[ModelPrice]]], Mapping[str, Any], Optional[float]],
 ] = {}
 _PRICE_TABLE_CACHE: dict[tuple[Any, ...], PriceTable] = {}
 
@@ -756,22 +783,28 @@ def _load_cached_price_table(state_dir: Path, models_dev_catalog: Any) -> Option
         except Exception as exc:  # noqa: BLE001 - an optional valuation never fails a read
             logger.info("Model Hub pricing has no models.dev catalog: %s", type(exc).__name__)
             catalog, fetched_at, fetching = {}, None, False
+        vendor_map_ok = False
         try:
-            vendor_map = models_dev_catalog.load_model_vendor_map()
+            loaded_vendor_map = models_dev_catalog.load_model_vendor_map()
+            if isinstance(loaded_vendor_map, Mapping) and loaded_vendor_map:
+                vendor_map = _freeze_vendor_map(loaded_vendor_map)
+                vendor_map_ok = True
+            else:
+                vendor_map = {}
         except Exception:  # noqa: BLE001
             vendor_map = {}
-        if not isinstance(catalog, Mapping) or not catalog or not isinstance(vendor_map, Mapping):
+        if not isinstance(catalog, Mapping) or not catalog or not vendor_map_ok:
             return PriceTable(
                 catalog=catalog if isinstance(catalog, Mapping) else {},
-                vendor_map=vendor_map if isinstance(vendor_map, Mapping) else {},
+                vendor_map=vendor_map,
                 overrides=_read_overrides(state_dir / PRICE_OVERRIDE_FILENAME),
                 price_table_date=_local_day(fetched_at) if isinstance(catalog, Mapping) and catalog else None,
                 pending=fetching is True and not (isinstance(catalog, Mapping) and catalog),
             )
-        parsed_prices = {
+        parsed_prices = _freeze_prices({
             vendor: {key: model_price(cost, fast_cost=fast_cost) for key, (cost, fast_cost) in costs.items()}
             for vendor, costs in _first_party_costs(catalog, vendor_map).items()
-        }
+        })
         with _PRICE_CACHE_LOCK:
             _cache_put(_PARSED_CATALOG_CACHE, catalog_key, (parsed_prices, vendor_map, fetched_at))
 

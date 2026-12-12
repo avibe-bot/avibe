@@ -2684,6 +2684,7 @@ class ModelHubService:
         for task in retiring:
             task.cancel()
         await asyncio.gather(*retiring, return_exceptions=True)
+        await self.quota.close()
         async with self._runtime_lifecycle_lock:
             await self.adapter.stop()
 
@@ -4093,9 +4094,9 @@ class ModelHubService:
                     old_revocation_recorded = True
                 await self._commit_synced(previous, config)
                 committed = True
-                await run_owned_in_thread(record_listing, source, discovered)
                 self.quota.forget(source.id)
                 await self.quota.flush_persisted()
+                await run_owned_in_thread(record_listing, source, discovered)
                 self._record_reasoning_tier_overrides(source, overrides)
                 self._complete_reauth_flow(
                     flow_id,
@@ -5783,6 +5784,8 @@ class ModelHubService:
             finally:
                 if not any(item.id == source_id for item in self.store.load().sources):
                     self._drop_search_reenable_trial(source_id)
+                    self.quota.forget(source_id)
+            await self.quota.flush_persisted()
             try:
                 if source.credential_ref:
                     revoke = (
@@ -9526,6 +9529,7 @@ class ModelHubService:
                     credential_ref=source.credential_ref,
                     display_name=source.display_name,
                     account_label=payload.get("account_label"),
+                    credential_generation=source.credential_generation,
                 )
             )
             identities.append(
