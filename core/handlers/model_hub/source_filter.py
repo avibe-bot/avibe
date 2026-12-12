@@ -109,8 +109,8 @@ class HookAnswer:
     response: Optional[dict[str, Any]]
 
 
-def _hook_error_code(error: Mapping[str, Any]) -> Optional[str]:
-    """The ``code`` of a hook's own output error: the owner's script output, not a provider error envelope."""
+def protocol_error_code(error: Mapping[str, Any]) -> Optional[str]:
+    """Read a local hook or Avibe gateway code, never an upstream provider envelope."""
 
     return _code(error["code"]) if "code" in error else None
 
@@ -382,7 +382,7 @@ def search_record(output: Mapping[str, Any], *, attempts: object = None) -> dict
             "error": error["message"][:HOSTED_ERROR_MAX_CHARS],
             "sources": _sources(partial) if isinstance(partial, dict) else [],
         }
-        if (code := _hook_error_code(error)) is not None:
+        if (code := protocol_error_code(error)) is not None:
             record["error_code"] = code
     if isinstance(attempts, list):
         record["attempts"] = attempts
@@ -410,7 +410,7 @@ def fetch_record_for(output: Mapping[str, Any], *, requested_url: str, attempts:
         error = output["error"]
         url = requested_url[:_FETCH_URL_MAX]
         message = error["message"][:_FETCH_ERROR_MAX]
-        raw = {"status": "failed", "error": message, "content": message, "error_code": _hook_error_code(error)}
+        raw = {"status": "failed", "error": message, "content": message, "error_code": protocol_error_code(error)}
     record = fetch_record(raw, requested_url=url)
     if isinstance(attempts, list):
         record["attempts"] = attempts

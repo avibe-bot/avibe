@@ -14,7 +14,7 @@ import aiohttp
 
 from config.v2_config import SimpleSourceFilter
 from core.agent_core.web_fetch import fetch_record_from_dict
-from .source_filter import HookFailed, Say, output_of, record_for
+from .source_filter import HookFailed, Say, output_of, protocol_error_code, record_for
 from .source_filter_log import RewriteLogEntry, RewriteUsage, record_safely
 
 TIMEOUT_SECONDS = 300
@@ -151,7 +151,8 @@ async def _gateway_reply(response: aiohttp.ClientResponse) -> dict:
         raise RewriteFailed(invalid)
     if not ok:
         error = body.get("error")
-        if isinstance(error, dict) and error.get("code") in ("model_unavailable", "mapping_target_unavailable", "engine_down"):
+        code = protocol_error_code(error) if isinstance(error, dict) else None
+        if code in ("model_unavailable", "mapping_target_unavailable", "engine_down"):
             raise RewriteFailed("unavailable")
         raise RewriteFailed("request_failed")
     return body
