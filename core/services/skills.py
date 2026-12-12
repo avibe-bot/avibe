@@ -25,11 +25,17 @@ the project folder.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+import copy
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import re
+import threading
+import time
 from typing import Any, Optional, Sequence
 
 logger = logging.getLogger(__name__)
@@ -82,6 +88,278 @@ def _subprocess_env(askill_path: str) -> dict[str, str]:
     return env
 
 
+_StatSig = tuple[int, int, int, int, int, int]
+_SKILLS_LIST_CACHE_MAX_ENTRIES = 64
+_SKILLS_CACHE_RACY_NS = 50_000_000  # 50 ms (> Linux 4–10 ms coarse timer ticks)
+_SKILLS_CACHE_COARSE_RACY_NS = 2_000_000_000  # 2 s for 1-second-resolution filesystems
+
+
+@dataclass(frozen=True)
+class _SkillsListCacheEntry:
+    fingerprint: Any
+    payload: dict[str, Any]
+
+
+_SKILLS_LIST_CACHE: OrderedDict[tuple[Any, ...], _SkillsListCacheEntry] = OrderedDict()
+_SKILLS_LIST_CACHE_EPOCH = 0
+_SKILLS_LIST_CACHE_LOCK = threading.Lock()
+
+
+def _invalidate_skills_list_cache() -> None:
+    global _SKILLS_LIST_CACHE_EPOCH
+    with _SKILLS_LIST_CACHE_LOCK:
+        _SKILLS_LIST_CACHE_EPOCH += 1
+        _SKILLS_LIST_CACHE.clear()
+
+
+def _stat_sig(path: Path, *, follow_symlinks: bool = True) -> _StatSig | None:
+    try:
+        st = os.stat(path) if follow_symlinks else os.lstat(path)
+    except (ValueError, OSError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _sig_is_cacheable(sig: _StatSig | None, snapshot_ns: int) -> bool:
+    if sig is None:
+        return True
+    ctime_ns = sig[5]
+    window_ns = (
+        _SKILLS_CACHE_COARSE_RACY_NS
+        if ctime_ns % 1_000_000_000 == 0
+        else _SKILLS_CACHE_RACY_NS
+    )
+    return (snapshot_ns - ctime_ns) >= window_ns
+
+
+def _skills_dir_tree_sig(
+    skills_dir: Path,
+    sigs_out: list[_StatSig],
+) -> tuple[_StatSig | None, tuple[Any, ...]]:
+    """Fingerprint a skills directory and each child skill entry (including SKILL.md).
+
+    Used for both canonical ``.agents/skills`` directories and agent-specific /
+    ``--copy`` skill directories (such as ``~/.claude/skills`` or ``$CODEX_HOME/skills``)
+    so editing or deleting a copied/agent-local ``SKILL.md`` invalidates the cache
+    even when the parent ``skills/`` directory's own mtime does not change.
+    """
+    dir_sig = _stat_sig(skills_dir)
+    if dir_sig is None:
+        return None, ()
+    sigs_out.append(dir_sig)
+    entries: list[tuple[str, _StatSig | None, _StatSig | None, _StatSig | None]] = []
+    try:
+        with os.scandir(skills_dir) as it:
+            for entry in it:
+                entry_path = Path(entry.path)
+                lsig = _stat_sig(entry_path, follow_symlinks=False)
+                ssig = _stat_sig(entry_path, follow_symlinks=True)
+                md_sig = _stat_sig(entry_path / "SKILL.md", follow_symlinks=True)
+                for sig in (lsig, ssig, md_sig):
+                    if sig is not None:
+                        sigs_out.append(sig)
+                entries.append((entry.name, lsig, ssig, md_sig))
+    except OSError:
+        return dir_sig, ()
+    entries.sort()
+    return dir_sig, tuple(entries)
+
+
+def _child_skills_tree_sigs(
+    root: Path,
+    *,
+    dot_only: bool,
+    skip_names: frozenset[str],
+    sigs_out: list[_StatSig],
+) -> tuple[tuple[str, tuple[_StatSig | None, tuple[Any, ...]]], ...]:
+    found: list[tuple[str, tuple[_StatSig | None, tuple[Any, ...]]]] = []
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                name = entry.name
+                if name in skip_names:
+                    continue
+                if dot_only and not name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                skills_tree = _skills_dir_tree_sig(Path(entry.path) / "skills", sigs_out)
+                if skills_tree[0] is not None:
+                    found.append((name, skills_tree))
+    except OSError:
+        return ()
+    found.sort()
+    return tuple(found)
+
+
+def _list_scope_from_args(args: list[str]) -> str | None:
+    if args == ["list"]:
+        return "all"
+    if args == ["list", "-g"]:
+        return "global"
+    if args == ["list", "-p"]:
+        return "project"
+    return None
+
+
+def _skills_list_cache_key_and_fingerprint(
+    askill_path: str,
+    args: list[str],
+    cwd: Optional[str],
+) -> tuple[tuple[Any, ...], Any, list[_StatSig]] | None:
+    scope = _list_scope_from_args(args)
+    if scope is None:
+        return None
+    effective_cwd: str | None = None
+    if scope != "global":
+        raw_cwd = cwd if cwd is not None else os.getcwd()
+        effective_cwd = os.path.realpath(os.path.abspath(raw_cwd))
+
+    env_key = (
+        os.environ.get("HOME"),
+        os.environ.get("USERPROFILE"),
+        os.environ.get("XDG_CONFIG_HOME"),
+        os.environ.get("CODEX_HOME"),
+        os.environ.get("CLAUDE_CONFIG_DIR"),
+        os.environ.get("OPENCODE_CONFIG_DIR"),
+    )
+    cache_key = (askill_path, tuple(args), effective_cwd, env_key)
+
+    sigs: list[_StatSig] = []
+    fp_parts: list[Any] = []
+    bin_sig = _stat_sig(Path(askill_path))
+    if bin_sig is not None:
+        sigs.append(bin_sig)
+    fp_parts.append(("bin", bin_sig))
+
+    if scope in {"all", "global"}:
+        home = Path(os.path.expanduser("~"))
+        xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
+        agents_sig = _stat_sig(home / ".agents")
+        lock_sig = _stat_sig(home / ".agents" / ".skill-lock.json")
+        for sig in (agents_sig, lock_sig):
+            if sig is not None:
+                sigs.append(sig)
+        canonical_sig = _skills_dir_tree_sig(home / ".agents" / "skills", sigs)
+        agent_dirs_sig = _child_skills_tree_sigs(
+            home,
+            dot_only=True,
+            skip_names=frozenset({".", "..", ".agents"}),
+            sigs_out=sigs,
+        )
+        xdg_agent_dirs_sig = _child_skills_tree_sigs(
+            xdg,
+            dot_only=False,
+            skip_names=frozenset({".", ".."}),
+            sigs_out=sigs,
+        )
+        extra_skill_dirs = list(
+            dict.fromkeys(
+                [
+                    home / ".gemini" / "antigravity" / "global_skills",
+                    home / ".gemini" / "antigravity-cli" / "skills",
+                    home / ".gemini" / "config" / "skills",
+                    home / ".codeium" / "windsurf" / "skills",
+                    xdg / "opencode" / "skills",
+                    home / ".config" / "opencode" / "skills",
+                    xdg / "goose" / "skills",
+                    xdg / "agents" / "skills",
+                    home / ".config" / "agents" / "skills",
+                    xdg / "crush" / "skills",
+                    home / ".config" / "crush" / "skills",
+                    home / ".pi" / "agent" / "skills",
+                    home / ".augment" / "rules",
+                    *(
+                        Path(raw) / "skills"
+                        for env_var in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG_DIR")
+                        if (raw := os.environ.get(env_var))
+                    ),
+                ]
+            )
+        )
+        extra_sigs: list[tuple[str, tuple[_StatSig | None, tuple[Any, ...]]]] = []
+        for extra_path in extra_skill_dirs:
+            extra_sigs.append((str(extra_path), _skills_dir_tree_sig(extra_path, sigs)))
+
+        detection_dirs = list(
+            dict.fromkeys(
+                [
+                    home / ".gemini" / "antigravity",
+                    home / ".codeium" / "windsurf",
+                    xdg / "opencode",
+                    home / ".config" / "opencode",
+                    xdg / "goose",
+                    xdg / "amp",
+                    home / ".config" / "crush",
+                    home / ".pi" / "agent",
+                    home / ".kimi",
+                    home / ".augment",
+                    Path("/etc/codex"),
+                    *(
+                        Path(raw)
+                        for env_var in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG_DIR")
+                        if (raw := os.environ.get(env_var))
+                    ),
+                ]
+            )
+        )
+        detection_sigs: list[tuple[str, _StatSig | None]] = []
+        for det_dir in detection_dirs:
+            sig = _stat_sig(det_dir)
+            if sig is not None:
+                sigs.append(sig)
+            detection_sigs.append((str(det_dir), sig))
+
+        fp_parts.append(
+            (
+                "global",
+                agents_sig,
+                lock_sig,
+                canonical_sig,
+                agent_dirs_sig,
+                xdg_agent_dirs_sig,
+                tuple(extra_sigs),
+                tuple(detection_sigs),
+            )
+        )
+
+    if scope in {"all", "project"} and effective_cwd is not None:
+        proj = Path(effective_cwd)
+        proj_agents_sig = _stat_sig(proj / ".agents")
+        proj_lock_sig = _stat_sig(proj / "skills-lock.json")
+        proj_dot_lock_sig = _stat_sig(proj / ".agents" / ".skill-lock.json")
+        for sig in (proj_agents_sig, proj_lock_sig, proj_dot_lock_sig):
+            if sig is not None:
+                sigs.append(sig)
+        proj_canonical_sig = _skills_dir_tree_sig(proj / ".agents" / "skills", sigs)
+        proj_agent_dirs_sig = _child_skills_tree_sigs(
+            proj,
+            dot_only=True,
+            skip_names=frozenset({".", "..", ".agents", ".git"}),
+            sigs_out=sigs,
+        )
+        proj_extra_sigs = (
+            ("skills", _skills_dir_tree_sig(proj / "skills", sigs)),
+            (".augment/rules", _skills_dir_tree_sig(proj / ".augment" / "rules", sigs)),
+        )
+        fp_parts.append(
+            (
+                "project",
+                proj_agents_sig,
+                proj_lock_sig,
+                proj_dot_lock_sig,
+                proj_canonical_sig,
+                proj_agent_dirs_sig,
+                proj_extra_sigs,
+            )
+        )
+
+    return cache_key, tuple(fp_parts), sigs
+
+
 async def _run_askill(
     askill_path: str,
     args: list[str],
@@ -104,6 +382,26 @@ async def _run_askill(
         # FileNotFoundError; distinguish it from a missing askill binary so the
         # UI reports the actionable problem (the project path) not "not installed".
         raise SkillsError("project_dir_missing", f"project folder not found: {cwd}")
+
+    use_list_cache = os.name == "posix" and _list_scope_from_args(args) is not None
+    cache_key: tuple[Any, ...] | None = None
+    fp_before: Any = None
+    sigs_before: list[_StatSig] = []
+    snapshot_ns = 0
+    epoch_before = -1
+    if use_list_cache:
+        snapshot_ns = time.time_ns()
+        computed = _skills_list_cache_key_and_fingerprint(askill_path, args, cwd)
+        if computed is not None:
+            cache_key, fp_before, sigs_before = computed
+            with _SKILLS_LIST_CACHE_LOCK:
+                epoch_before = _SKILLS_LIST_CACHE_EPOCH
+                cached = _SKILLS_LIST_CACHE.get(cache_key)
+                if cached is not None and cached.fingerprint == fp_before:
+                    _SKILLS_LIST_CACHE.move_to_end(cache_key)
+                    return copy.deepcopy(cached.payload)
+
+    is_mutation = bool(args and args[0] in {"add", "remove", "update"})
     cmd = [askill_path, *args, "--json"]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -123,6 +421,9 @@ async def _run_askill(
         await proc.communicate()
         logger.info("askill timed out after %ss: %s", timeout, " ".join(args))
         raise SkillsError("askill_timeout", f"askill timed out after {timeout:.0f}s")
+    finally:
+        if is_mutation:
+            _invalidate_skills_list_cache()
 
     text = (out or b"").decode("utf-8", errors="replace").strip()
     if not text:
@@ -136,6 +437,22 @@ async def _run_askill(
         raise SkillsError("askill_bad_json", "could not parse askill output") from exc
     if not isinstance(data, dict):
         raise SkillsError("askill_bad_json", "askill output was not a JSON object")
+
+    if (
+        use_list_cache
+        and cache_key is not None
+        and data.get("ok") is True
+        and all(_sig_is_cacheable(sig, snapshot_ns) for sig in sigs_before)
+    ):
+        computed_after = _skills_list_cache_key_and_fingerprint(askill_path, args, cwd)
+        if computed_after is not None and computed_after[1] == fp_before:
+            entry = _SkillsListCacheEntry(fingerprint=fp_before, payload=copy.deepcopy(data))
+            with _SKILLS_LIST_CACHE_LOCK:
+                if _SKILLS_LIST_CACHE_EPOCH == epoch_before:
+                    _SKILLS_LIST_CACHE[cache_key] = entry
+                    _SKILLS_LIST_CACHE.move_to_end(cache_key)
+                    while len(_SKILLS_LIST_CACHE) > _SKILLS_LIST_CACHE_MAX_ENTRIES:
+                        _SKILLS_LIST_CACHE.popitem(last=False)
     return data
 
 

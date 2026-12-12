@@ -1905,11 +1905,16 @@ def get_agent_backend_catalog() -> dict:
     return {"backends": agent_backend_catalog_payload()}
 
 
-def _apply_session_meta(payloads: list[dict]) -> list[dict]:
+def _apply_session_meta(
+    payloads: list[dict],
+    *,
+    meta: dict[str, dict[str, str | None]] | None = None,
+) -> list[dict]:
     """Attach title / platform / agent to each Show Page payload from agent_sessions."""
-    from storage.sessions_service import read_session_display_meta
+    if meta is None:
+        from storage.sessions_service import read_session_display_meta
 
-    meta = read_session_display_meta([payload["session_id"] for payload in payloads])
+        meta = read_session_display_meta([payload["session_id"] for payload in payloads])
     for payload in payloads:
         info = meta.get(payload["session_id"], {})
         payload["title"] = info.get("title")
@@ -1928,24 +1933,26 @@ def list_show_pages(*, user_context: Any = None) -> dict:
     fall back to the session id when no title is set.
     """
     from core.avibe_cloud import avibe_cloud_connect_guidance, avibe_cloud_url_available
-    from core.show_pages import ShowPageStore, show_page_payload
+    from core.show_pages import ShowPageStore, show_page_payloads
     from storage import resource_access_service
 
     config = V2Config.load()
     context = resource_access_service.resolve_resource_access_context(user_context)
-    store = ShowPageStore()
+    primary_platform = getattr(getattr(config, "platforms", None), "primary", None)
+    store = ShowPageStore(primary_platform=primary_platform)
     try:
         result = store.list_page(page_request=None, user_context=user_context)
-        pages = [show_page_payload(page, config=config) for page in result.items]
+        pages = show_page_payloads(result.items, config=config)
         # §3.2: management and sharing control follow the Instance Member role
         # alone — show_page no longer has a Resource ACL row to consult.
         can_manage = context.has_role("member")
         for payload in pages:
             payload["can_manage"] = can_manage
             payload["can_publish_public"] = can_manage
+        session_meta = store.read_session_display_meta([payload["session_id"] for payload in pages])
     finally:
         store.close()
-    _apply_session_meta(pages)
+    _apply_session_meta(pages, meta=session_meta)
     return {
         "ok": True,
         "count": len(pages),

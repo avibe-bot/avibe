@@ -6,15 +6,18 @@ import os
 import re
 import secrets
 import stat as stat_module
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+import threading
+import time
 from typing import Any
 from urllib.parse import unquote, urljoin, urlsplit
 
-from sqlalchemy import delete, insert, or_, select, update
+from sqlalchemy import and_, delete, insert, or_, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
@@ -29,7 +32,7 @@ from core.show_runtime_failures import (
 )
 from storage.db import get_cached_sqlite_engine, create_sqlite_engine
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
-from storage.models import agent_sessions, show_page_access_entries, show_pages
+from storage.models import agent_sessions, agents, scopes, show_page_access_entries, show_pages
 from storage.pagination import PageRequest, PageResult, page_sequence
 from vibe.i18n import t
 
@@ -761,12 +764,26 @@ def show_page_web_app_manifest(
     }
 
 
+_UNSET = object()
+
+
 class ShowPageStore:
-    def __init__(self, db_path: Path | None = None, *, read_only: bool = False):
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        *,
+        read_only: bool = False,
+        primary_platform: Any = _UNSET,
+    ):
         self.db_path = db_path or paths.get_sqlite_state_path()
         if not read_only:
             if db_path is None:
-                ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
+                resolved_primary = (
+                    resolve_primary_platform_from_config(paths.get_state_dir())
+                    if primary_platform is _UNSET
+                    else primary_platform
+                )
+                ensure_sqlite_state(primary_platform=resolved_primary)
             else:
                 from storage.migrations import run_migrations
 
@@ -1137,9 +1154,69 @@ class ShowPageStore:
                 clauses.append(show_pages.c.offline_at.is_not(None))
             statement = statement.where(or_(*clauses))
         statement = statement.order_by(show_pages.c.updated_at.desc(), show_pages.c.session_id.asc())
-        with self.engine.begin() as conn:
+        with self.engine.connect() as conn:
             rows = conn.execute(statement).mappings().all()
         return page_sequence([_page_from_row(row) for row in rows], page_request)
+
+    def read_session_display_meta(self, session_ids: list[str]) -> dict[str, dict[str, str | None]]:
+        """Read Show Page session display metadata on this store's pooled SQLite engine."""
+        ids = [str(value) for value in session_ids if str(value or "").strip()]
+        if not ids:
+            return {}
+        from storage import assistant_history
+        from storage.sessions_service import _json_loads, session_agent_display_label
+
+        rows = []
+        with self.engine.connect() as conn:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                rows.extend(
+                    conn.execute(
+                        select(
+                            agent_sessions.c.id,
+                            agent_sessions.c.title,
+                            agent_sessions.c.agent_id,
+                            agent_sessions.c.metadata_json,
+                            agent_sessions.c.agent_name,
+                            agent_sessions.c.agent_backend,
+                            agents.c.name.label("catalog_agent_name"),
+                            agents.c.archived_at.label("catalog_agent_archived_at"),
+                            agents.c.metadata_json.label("catalog_agent_metadata_json"),
+                            scopes.c.platform,
+                        )
+                        .select_from(
+                            agent_sessions
+                            .join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
+                            .join(
+                                agents,
+                                or_(
+                                    agents.c.id == agent_sessions.c.agent_id,
+                                    and_(
+                                        agent_sessions.c.agent_id.is_(None),
+                                        agents.c.name == agent_sessions.c.agent_name,
+                                    ),
+                                ),
+                                isouter=True,
+                            )
+                        )
+                        .where(agent_sessions.c.id.in_(chunk))
+                    )
+                    .mappings()
+                    .all()
+                )
+            names = assistant_history.binding_names(conn, rows)
+        meta: dict[str, dict[str, str | None]] = {}
+        for row in rows:
+            title = str(row["title"] or "").strip() or None
+            platform = str(row["platform"] or "").strip() or None
+            if assistant_history.assistant_route(row):
+                label = assistant_history.session_label(row, _json_loads(row["metadata_json"], {}), names)
+                meta[str(row["id"])] = {"title": title, "platform": platform, "agent": label["agent_display_name"]}
+                if "agent_display_state" in label:
+                    meta[str(row["id"])]["agent_display_state"] = label["agent_display_state"]
+            else:
+                meta[str(row["id"])] = {"title": title, "platform": platform, "agent": session_agent_display_label(row)}
+        return meta
 
     @staticmethod
     def _require_resource_access(user_context: Any) -> None:
@@ -1894,18 +1971,116 @@ def _extract_icon_path(page_dir: Path) -> str | None:
 # favicon type so an icon uploaded via POST .../icon (§7.1j, which writes favicon.<ext>)
 # is resolved here regardless of its type.
 _CONVENTIONAL_ICON_EXTS: tuple[str, ...] = ("svg", "ico", "png", "webp", "jpg", "jpeg")
-_CONVENTIONAL_ICON_RELATIVES: tuple[str, ...] = tuple(
-    f"{prefix}favicon.{ext}" for prefix in ("", "public/") for ext in _CONVENTIONAL_ICON_EXTS
+_CONVENTIONAL_ROOT_RELATIVES: tuple[str, ...] = tuple(
+    f"favicon.{ext}" for ext in _CONVENTIONAL_ICON_EXTS
+)
+_CONVENTIONAL_PUBLIC_RELATIVES: tuple[str, ...] = tuple(
+    f"public/favicon.{ext}" for ext in _CONVENTIONAL_ICON_EXTS
+)
+_CONVENTIONAL_ICON_RELATIVES: tuple[str, ...] = (
+    *_CONVENTIONAL_ROOT_RELATIVES,
+    *_CONVENTIONAL_PUBLIC_RELATIVES,
 )
 
+# Bounded, stat-validated icon-version cache. Each entry stores the exact lstat
+# signatures of every workspace entry the resolution depended on (page_dir,
+# index.html, any probed link target/parents, public/, and the winning icon).
+# On POSIX, st_ctime_ns is kernel-maintained and advances on any write, rename,
+# chmod, or utime() — so combined with a racy-stat freshness guard (skipping
+# caching while a probed entry's ctime is within the filesystem's clock tick
+# granularity), even a same-size/same-mtime overwrite is never served stale.
+_StatSig = tuple[int, int, int, int, int, int]
+_ICON_VERSION_CACHE_MAX_ENTRIES = 2048
+_STAT_CACHE_RACY_NS = 50_000_000  # 50 ms (> Linux 4–10 ms coarse timer ticks)
+_STAT_CACHE_COARSE_RACY_NS = 2_000_000_000  # 2 s for 1-second-resolution filesystems
 
-def _resolve_icon_candidate(page_dir: Path, relative: str) -> tuple[Path, str] | None:
+
+@dataclass(frozen=True)
+class _IconVersionCacheEntry:
+    version: str | None
+    probes: tuple[tuple[str, _StatSig | None], ...]
+
+
+_ICON_VERSION_CACHE: OrderedDict[tuple[str, int], _IconVersionCacheEntry] = OrderedDict()
+_ICON_VERSION_CACHE_LOCK = threading.Lock()
+
+
+def _lstat_sig(path: Path | str) -> _StatSig | None:
+    try:
+        st = os.lstat(path)
+    except (ValueError, OSError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _sig_is_cacheable(sig: _StatSig | None, snapshot_ns: int) -> bool:
+    if sig is None:
+        return True
+    if stat_module.S_ISLNK(sig[2]):
+        return False
+    ctime_ns = sig[5]
+    window_ns = (
+        _STAT_CACHE_COARSE_RACY_NS
+        if ctime_ns % 1_000_000_000 == 0
+        else _STAT_CACHE_RACY_NS
+    )
+    return (snapshot_ns - ctime_ns) >= window_ns
+
+
+def _invalidate_icon_version_cache(page_dir: Path) -> None:
+    prefix = str(page_dir)
+    with _ICON_VERSION_CACHE_LOCK:
+        for key in [k for k in _ICON_VERSION_CACHE if k[0] == prefix]:
+            _ICON_VERSION_CACHE.pop(key, None)
+
+
+def _record_probe(
+    probes: list[tuple[str, _StatSig | None]],
+    seen: set[str],
+    path: Path,
+    sig: _StatSig | None = None,
+    *,
+    has_sig: bool = False,
+) -> _StatSig | None:
+    path_str = str(path)
+    resolved_sig = sig if has_sig else _lstat_sig(path_str)
+    if path_str not in seen:
+        seen.add(path_str)
+        probes.append((path_str, resolved_sig))
+    return resolved_sig
+
+
+def _record_relative_probes(
+    page_dir: Path,
+    relative: str,
+    probes: list[tuple[str, _StatSig | None]],
+    seen: set[str],
+) -> _StatSig | None:
+    parts = [part for part in relative.split("/") if part]
+    current = page_dir
+    for parent_part in parts[:-1]:
+        current = current / parent_part
+        _record_probe(probes, seen, current)
+    return _record_probe(probes, seen, page_dir / relative)
+
+
+def _resolve_icon_candidate(
+    page_dir: Path,
+    relative: str,
+    *,
+    resolved_root: Path | None = None,
+) -> tuple[Path, str] | None:
     """Resolve ONE already-policy-safe relative icon path to (abs path, Content-Type),
     or None when it isn't a servable regular file inside the workspace within the size
     cap. Shared by the explicit ``<link>`` href and the conventional-file fallback."""
+    candidate_path = page_dir / relative
     try:
-        candidate = (page_dir / relative).resolve()
-        root = page_dir.resolve()
+        # Fast existence check before calling realpath(): relative has no ``..``
+        # segments (rejected up front), so a missing entry fails in one lstat
+        # instead of two full realpath() traversals.
+        os.lstat(candidate_path)
+        candidate = candidate_path.resolve()
+        root = resolved_root if resolved_root is not None else page_dir.resolve()
         # Realpath must stay inside the workspace (defends against an in-workspace
         # symlink pointing out) and be a regular file of a whitelisted image type.
         if candidate != root and root not in candidate.parents:
@@ -1944,6 +2119,97 @@ def _public_mapped_icon_relative(relative: str) -> str | None:
     return f"public/{relative}"
 
 
+def _resolve_show_page_icon_with_probes(
+    page_dir: Path,
+) -> tuple[tuple[Path, str] | None, tuple[tuple[str, _StatSig | None], ...], bool]:
+    """Resolve a Show Page's icon and record every filesystem entry probed.
+
+    Returns ``(resolved, probes, cacheable)`` where ``cacheable`` is False when a
+    security boundary (such as ``require_non_database_file``) refused a candidate.
+    """
+    probes: list[tuple[str, _StatSig | None]] = []
+    seen: set[str] = set()
+    page_dir_sig = _record_probe(probes, seen, page_dir)
+    if page_dir_sig is None:
+        return None, tuple(probes), True
+
+    index_sig = _record_probe(probes, seen, page_dir / "index.html")
+    link = _extract_icon_path(page_dir) if index_sig is not None else None
+
+    resolved_root: Path | None = None
+
+    def _get_root() -> Path:
+        nonlocal resolved_root
+        if resolved_root is None:
+            resolved_root = page_dir.resolve()
+        return resolved_root
+
+    # A USABLE link wins (it's first, so it's returned before any convention); but an
+    # explicit link that resolves to nothing (missing file / rejected) must not strand
+    # the page icon-less when a conventional favicon exists — fall through to the
+    # conventions after it, so coverage is maximized (Codex §7.1h).
+    #
+    # For the declared link, probe the EXACT on-disk path first, then the Vite publicDir
+    # mapping (``public/<path>``): a fully-compliant ``./icon.png`` can live at
+    # ``public/icon.png`` because Vite serves ``public/*`` at the site root while we
+    # resolve against the workspace root on disk, so the exact path misses even though the
+    # browser loads it fine (owner-reported §7.1j). The mapped candidate still goes through
+    # _resolve_icon_candidate, so whitelist/size/traversal-realpath guards apply to it too.
+    if link:
+        mapped = _public_mapped_icon_relative(link)
+        for relative in ((link, mapped) if mapped else (link,)):
+            candidate_sig = _record_relative_probes(page_dir, relative, probes, seen)
+            if candidate_sig is None:
+                continue
+            try:
+                root = _get_root()
+            except OSError:
+                return None, tuple(probes), False
+            resolved = _resolve_icon_candidate(page_dir, relative, resolved_root=root)
+            if resolved is not None:
+                try:
+                    require_non_database_file(resolved[0])  # Author-selected path, used for both hashing and serving.
+                except OSError:
+                    return None, (), False
+                return resolved, tuple(probes), True
+
+    for relative in _CONVENTIONAL_ROOT_RELATIVES:
+        candidate_path = page_dir / relative
+        candidate_sig = _lstat_sig(candidate_path)
+        if candidate_sig is None:
+            continue
+        # Record every existing higher-priority conventional entry (even if
+        # currently rejected for size/type/symlink) so an in-place change to it
+        # invalidates any lower-priority fallback cached below.
+        _record_probe(probes, seen, candidate_path, candidate_sig, has_sig=True)
+        try:
+            root = _get_root()
+        except OSError:
+            return None, tuple(probes), False
+        resolved = _resolve_icon_candidate(page_dir, relative, resolved_root=root)
+        if resolved is not None:
+            return resolved, tuple(probes), True
+
+    public_dir = page_dir / "public"
+    public_sig = _record_probe(probes, seen, public_dir)
+    if public_sig is not None:
+        for relative in _CONVENTIONAL_PUBLIC_RELATIVES:
+            candidate_path = page_dir / relative
+            candidate_sig = _lstat_sig(candidate_path)
+            if candidate_sig is None:
+                continue
+            _record_probe(probes, seen, candidate_path, candidate_sig, has_sig=True)
+            try:
+                root = _get_root()
+            except OSError:
+                return None, tuple(probes), False
+            resolved = _resolve_icon_candidate(page_dir, relative, resolved_root=root)
+            if resolved is not None:
+                return resolved, tuple(probes), True
+
+    return None, tuple(probes), True
+
+
 def resolve_show_page_icon(session_id: str) -> tuple[Path, str] | None:
     """The absolute path + Content-Type of a Show Page's own icon, or None.
 
@@ -1959,34 +2225,65 @@ def resolve_show_page_icon(session_id: str) -> tuple[Path, str] | None:
     conventions. Returns None for any missing workspace / no icon / policy rejection —
     the caller answers 404 and the frontend uses the letter avatar.
     """
-    page_dir = show_page_dir(session_id)
-    link = _extract_icon_path(page_dir)
-    # A USABLE link wins (it's first, so it's returned before any convention); but an
-    # explicit link that resolves to nothing (missing file / rejected) must not strand
-    # the page icon-less when a conventional favicon exists — fall through to the
-    # conventions after it, so coverage is maximized (Codex §7.1h).
-    #
-    # For the declared link, probe the EXACT on-disk path first, then the Vite publicDir
-    # mapping (``public/<path>``): a fully-compliant ``./icon.png`` can live at
-    # ``public/icon.png`` because Vite serves ``public/*`` at the site root while we
-    # resolve against the workspace root on disk, so the exact path misses even though the
-    # browser loads it fine (owner-reported §7.1j). The mapped candidate still goes through
-    # _resolve_icon_candidate, so whitelist/size/traversal-realpath guards apply to it too.
-    if link:
-        mapped = _public_mapped_icon_relative(link)
-        for relative in ((link, mapped) if mapped else (link,)):
-            resolved = _resolve_icon_candidate(page_dir, relative)
-            if resolved is not None:
-                try:
-                    require_non_database_file(resolved[0])  # Author-selected path, used for both hashing and serving.
-                except OSError:
-                    return None
-                return resolved
-    for relative in _CONVENTIONAL_ICON_RELATIVES:
-        resolved = _resolve_icon_candidate(page_dir, relative)
-        if resolved is not None:
-            return resolved
-    return None
+    resolved, _probes, _cacheable = _resolve_show_page_icon_with_probes(show_page_dir(session_id))
+    return resolved
+
+
+def _show_page_icon_version_for_dir(page_dir: Path) -> str | None:
+    max_bytes = _ICON_MAX_BYTES
+    cache_key = (str(page_dir), max_bytes)
+    use_cache = os.name == "posix"
+    if use_cache:
+        with _ICON_VERSION_CACHE_LOCK:
+            cached = _ICON_VERSION_CACHE.get(cache_key)
+        if cached is not None and all(
+            _lstat_sig(probe_path) == expected_sig
+            for probe_path, expected_sig in cached.probes
+        ):
+            with _ICON_VERSION_CACHE_LOCK:
+                if _ICON_VERSION_CACHE.get(cache_key) is cached:
+                    _ICON_VERSION_CACHE.move_to_end(cache_key)
+            return cached.version
+
+    snapshot_ns = time.time_ns()
+    resolved, probes, cacheable = _resolve_show_page_icon_with_probes(page_dir)
+    if resolved is None:
+        version: str | None = None
+        post_ok = True
+    else:
+        candidate, _content_type = resolved
+        # Read through the safe-read chokepoint (cap=True): bounded to the icon cap and
+        # race-safe (a swap to a symlink / huge file / FIFO after resolve is refused, not
+        # followed / buffered / blocked on) — the token path must be as hardened as the
+        # serving path since it runs for EVERY /api/show-pages + `vibe show list` row.
+        pre_sig = _lstat_sig(candidate)
+        data = _read_workspace_file_safely(candidate, max_bytes, cap=True)
+        if data is None:
+            return None
+        # Hash the icon's CONTENT so the token changes for ANY byte change — including a
+        # regeneration that preserves path, size, AND mtime (`cp -p`/`rsync`-style copies,
+        # deterministic build artifacts), which an mtime+size identity would miss under
+        # `immutable` caching. Content-addressed: identical bytes → identical token (the
+        # icon is unchanged, so the ?v= URL correctly stays a cache hit); different bytes
+        # → different token → new URL → refetch. Icons are small, so hashing is cheap.
+        version = _icon_content_token(data)
+        post_ok = pre_sig is not None and _lstat_sig(candidate) == pre_sig
+
+    if (
+        use_cache
+        and cacheable
+        and post_ok
+        and probes
+        and all(_sig_is_cacheable(sig, snapshot_ns) for _path, sig in probes)
+        and all(_lstat_sig(probe_path) == expected_sig for probe_path, expected_sig in probes)
+    ):
+        entry = _IconVersionCacheEntry(version=version, probes=probes)
+        with _ICON_VERSION_CACHE_LOCK:
+            _ICON_VERSION_CACHE[cache_key] = entry
+            _ICON_VERSION_CACHE.move_to_end(cache_key)
+            while len(_ICON_VERSION_CACHE) > _ICON_VERSION_CACHE_MAX_ENTRIES:
+                _ICON_VERSION_CACHE.popitem(last=False)
+    return version
 
 
 def show_page_icon_version(session_id: str) -> str | None:
@@ -2003,24 +2300,7 @@ def show_page_icon_version(session_id: str) -> str | None:
     session id + workspace — it is validated as a content assertion at read time
     (see :func:`read_show_page_icon`).
     """
-    resolved = resolve_show_page_icon(session_id)
-    if resolved is None:
-        return None
-    candidate, _content_type = resolved
-    # Read through the safe-read chokepoint (cap=True): bounded to the icon cap and
-    # race-safe (a swap to a symlink / huge file / FIFO after resolve is refused, not
-    # followed / buffered / blocked on) — the token path must be as hardened as the
-    # serving path since it runs for EVERY /api/show-pages + `vibe show list` row.
-    data = _read_workspace_file_safely(candidate, _ICON_MAX_BYTES, cap=True)
-    if data is None:
-        return None
-    # Hash the icon's CONTENT so the token changes for ANY byte change — including a
-    # regeneration that preserves path, size, AND mtime (`cp -p`/`rsync`-style copies,
-    # deterministic build artifacts), which an mtime+size identity would miss under
-    # `immutable` caching. Content-addressed: identical bytes → identical token (the
-    # icon is unchanged, so the ?v= URL correctly stays a cache hit); different bytes
-    # → different token → new URL → refetch. Icons are small, so hashing is cheap.
-    return _icon_content_token(data)
+    return _show_page_icon_version_for_dir(show_page_dir(session_id))
 
 
 def _icon_content_token(data: bytes) -> str:
@@ -2192,19 +2472,53 @@ def write_show_page_icon(
     page_dir = show_page_dir(session_id)
     page_dir.mkdir(parents=True, exist_ok=True)
     _write_root_favicon_atomically(page_dir, ext, data)
+    _invalidate_icon_version_cache(page_dir)
     return show_page_icon_version(session_id)
 
 
-def show_page_payload(page: ShowPage, *, config: V2Config | None = None) -> dict[str, Any]:
-    path = show_page_dir(page.session_id)
-    private = private_url(page.session_id, config=config)
-    public = public_url(page.share_id, config=config)
-    url_guidance = avibe_cloud_connect_guidance(config)
+_DEFAULT_SHOW_PAGE_DIR = show_page_dir
+_DEFAULT_SHOW_PAGE_ICON_VERSION = show_page_icon_version
+
+
+def _show_page_payload_from_base(
+    page: ShowPage,
+    *,
+    base: str | None,
+    url_guidance: str | None,
+    show_pages_root: Path | None = None,
+) -> dict[str, Any]:
+    session_id = validate_session_id(page.session_id)
+    if show_pages_root is not None and show_page_dir is _DEFAULT_SHOW_PAGE_DIR:
+        path = show_pages_root / session_id
+    else:
+        path = show_page_dir(page.session_id)
+    if base:
+        base_slash = f"{base}/"
+        if "?" not in base and "#" not in base:
+            private = f"{base_slash}show/{session_id}/"
+            if page.share_id:
+                if _SHARE_ID_PATTERN.fullmatch(page.share_id):
+                    public = f"{base_slash}p/{page.share_id}/"
+                else:
+                    public = urljoin(base_slash, f"p/{page.share_id}/")
+            else:
+                public = None
+        else:
+            private = urljoin(base_slash, f"show/{session_id}/")
+            public = urljoin(base_slash, f"p/{page.share_id}/") if page.share_id else None
+    else:
+        private = None
+        public = None
     active_url = None
     if page.visibility == VISIBILITY_PRIVATE:
         active_url = private
     elif page.visibility == VISIBILITY_PUBLIC:
         active_url = public
+    icon_version = (
+        _show_page_icon_version_for_dir(path)
+        if show_page_icon_version is _DEFAULT_SHOW_PAGE_ICON_VERSION
+        else show_page_icon_version(page.session_id)
+    )
     return {
         "session_id": page.session_id,
         "visibility": page.visibility,
@@ -2214,7 +2528,7 @@ def show_page_payload(page: ShowPage, *, config: V2Config | None = None) -> dict
         # Opaque cache token (not a path): non-null iff a servable icon exists, and
         # it changes when the icon file changes so the frontend's ?v=<token> busts
         # the cache with no update-site enumeration (§7.1f versioned-URL).
-        "icon_version": show_page_icon_version(page.session_id),
+        "icon_version": icon_version,
         "active_url": active_url,
         "private_url": private,
         "public_url": public,
@@ -2226,6 +2540,36 @@ def show_page_payload(page: ShowPage, *, config: V2Config | None = None) -> dict
         "created_at": page.created_at,
         "updated_at": page.updated_at,
     }
+
+
+def show_page_payload(page: ShowPage, *, config: V2Config | None = None) -> dict[str, Any]:
+    base = base_public_url(config)
+    url_guidance = avibe_cloud_connect_guidance(config)
+    return _show_page_payload_from_base(page, base=base, url_guidance=url_guidance)
+
+
+def show_page_payloads(
+    pages: Iterable[ShowPage],
+    *,
+    config: V2Config | None = None,
+) -> list[dict[str, Any]]:
+    """Build Show Page payloads in batch, computing cloud URL/guidance once."""
+    base = base_public_url(config)
+    url_guidance = avibe_cloud_connect_guidance(config)
+    show_pages_root = (
+        paths.get_show_pages_dir()
+        if show_page_dir is _DEFAULT_SHOW_PAGE_DIR
+        else None
+    )
+    return [
+        _show_page_payload_from_base(
+            page,
+            base=base,
+            url_guidance=url_guidance,
+            show_pages_root=show_pages_root,
+        )
+        for page in pages
+    ]
 
 
 def _write_default_runtime_files(page_dir: Path, session_id: str) -> None:
