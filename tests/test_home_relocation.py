@@ -270,6 +270,41 @@ def test_linked_database_and_unnoted_copy_never_mutated(stopped, monkeypatch):
     assert not record(new)['former'][0]['stores_done']
 
 
+@pytest.mark.parametrize('prior', ['fresh', 'v1-selected', 'v1-former'])
+def test_link_before_parent_segment_cannot_adopt_an_unrelated_directory(tmp_path, monkeypatch, prior):
+    first, second = (tmp_path.resolve() / name for name in ('dir1', 'dir2'))
+    (first / 'real_a').mkdir(parents=True)
+    second.mkdir()
+    (second / 'link_to_a').symlink_to(first / 'real_a', target_is_directory=True)
+    selected = second / 'link_to_a/../real_home'
+    home = first / 'real_home'
+    unrelated = second / 'real_home'
+    unrelated.mkdir()
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    ensure_sqlite_state()
+    cfg = V2Config.default()
+    cfg.save()
+    sid = standalone('external', str(unrelated / 'work'))
+    before = saved(sid)
+    assert before['workdir'] == str(unrelated / 'work')
+    assert selected.samefile(home) and not unrelated.samefile(home)
+    monkeypatch.setenv('AVIBE_HOME', str(selected))
+    if prior == 'fresh':
+        note_service_home()
+    else:
+        current = {'physical': str(home), 'selected': str(selected if prior == 'v1-selected' else home)}
+        former = [] if prior == 'v1-selected' else [{'path': str(selected), 'spelling': 'selected', 'stores_done': False}]
+        (home / 'state/home-location.json').write_text(json.dumps({
+            'version': 1, 'current': current, 'former': former, 'content_checked': False}))
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    note_service_home()
+    relocation.relocate_home_stores(cfg)
+    assert saved(sid) == before
+    assert record(home)['content_checked'] and record(home)['former'] == []
+    assert record(home)['current'] == {'selected': str(home), 'physical': str(home)}
+    assert home_record.rebase_into_home(unrelated / 'work') is None
+
+
 def test_unmoved_home_does_not_adopt_external_workdirs_or_media(stopped):
     from storage import media_service
 

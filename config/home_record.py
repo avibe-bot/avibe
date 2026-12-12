@@ -21,19 +21,21 @@ class HomeMove:
     present: str
 
 
-def _home(home: Path | None, *, physical: bool = False) -> Path:
+def _home(home: Path | None, *, physical: bool = False, resolved: Path | None = None) -> Path:
+    # Check the original spelling before Path drops '.' components. Never use
+    # normpath's result as a root: link/../home can name a different directory.
     if home is None:
-        # get_vibe_remote_dir resolves explicit selections; keep the spelling
-        # that the service was given as well as its physical root.
-        custom = os.environ.get(paths.AVIBE_HOME_ENV)
-        home = Path(custom) if custom else paths.get_vibe_remote_dir()
-    absolute = home.expanduser().absolute()
-    # Resolve the actual selection, not the collapsed spelling: a link may precede '..'.
-    return absolute.resolve(strict=True) if physical else Path(os.path.normpath(absolute))
+        home = os.environ.get(paths.AVIBE_HOME_ENV) or paths.get_vibe_remote_dir()
+    spelling = os.path.expanduser(os.fspath(home))
+    if not os.path.isabs(spelling):
+        spelling = os.path.join(os.getcwd(), spelling)
+    if physical or os.path.normpath(spelling) != spelling:
+        return resolved if resolved is not None else Path(spelling).resolve(strict=True)
+    return Path(spelling)
 
 
 def _root(value: str) -> bool:
-    return isinstance(value, str) and '\0' not in value and Path(value).is_absolute() and str(Path(value)) == value
+    return isinstance(value, str) and '\0' not in value and Path(value).is_absolute()
 
 
 def _load(path: Path) -> dict:
@@ -47,14 +49,17 @@ def _load(path: Path) -> dict:
     record = json.loads(data)
     if (type(record['version']) is not int or record['version'] != 1
             or not all(_root(record['current'][k]) for k in ('selected', 'physical'))
+            or os.path.normpath(record['current']['physical']) != record['current']['physical']
             or not isinstance(record['content_checked'], bool) or not isinstance(record['former'], list)
             or not all(_root(entry['path']) and entry['spelling'] in ('both', 'selected', 'physical')
                        and isinstance(entry['stores_done'], bool) for entry in record['former'])):
         raise ValueError('invalid home record')
-    # Earlier v1 records could contain a lexical '..' in selected spellings.
-    record['current']['selected'] = os.path.normpath(record['current']['selected'])
-    for entry in record['former']:
-        entry['path'] = os.path.normpath(entry['path'])
+    # Use only identity evidence from the record itself, never a guessed
+    # spelling or the current contents of an old filesystem location.
+    current = record['current']
+    if os.path.normpath(current['selected']) != current['selected']:
+        current['selected'] = current['physical']
+    record['former'] = [e for e in record['former'] if os.path.normpath(e['path']) == e['path']]
     return record
 
 
@@ -73,8 +78,8 @@ def different_home(path: str, present: os.stat_result) -> bool:
 def note_service_home() -> None:
     """Called only by the service-lock holder, before starting its controller."""
     try:
-        home = _home(None)
         physical = _home(None, physical=True)
+        home = _home(None, resolved=physical)
         path = physical / _RECORD
         if not path.parent.resolve().is_relative_to(physical):
             raise ValueError('state directory outside home')
@@ -181,10 +186,10 @@ def recorded_home_moves(home: Path | None = None) -> tuple[HomeMove, ...]:
 def rebase_into_home(path: str | os.PathLike[str], home: Path | None = None) -> Path | None:
     """Translate a stored absolute path lexically; never inspect its target."""
     try:
-        selected = _home(home)
         record = current_home_record(home)
         if not record or not record['former']:
             return None
+        selected = _home(home, resolved=Path(record['current']['physical']))
         result = HomePathMapper(record, selected).translate(os.fspath(path))
         return Path(result) if result is not None else None
     except Exception:

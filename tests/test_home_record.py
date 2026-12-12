@@ -119,28 +119,23 @@ def test_alternate_spelling_and_then_move(note, tmp_path):
     assert rebase_into_home(b / 'x') is None
 
 
-def test_dot_segments_in_selected_spelling_and_existing_record(note, tmp_path):
+@pytest.mark.parametrize('spelling', ['x/../home', 'x/../link', './link'])
+def test_dotted_selection_follows_only_physical_home(tmp_path, monkeypatch, note, spelling):
     base = tmp_path.resolve()
-    physical, link = base / 'real', base / 'home'
+    physical = base / 'home'
     physical.mkdir()
-    link.symlink_to(physical, target_is_directory=True)
+    (base / 'link').symlink_to(physical, target_is_directory=True)
     (base / 'x').mkdir()
-    selection = base / 'x/../home'
-    note(selection)
-    file = physical / FILE
-    doc = json.loads(file.read_bytes())
-    assert doc['current'] == {'selected': str(link), 'physical': str(physical)}
-    # A v1 writer could have saved the uncollapsed selection. Even if x
-    # disappears, spelling it normally must not manufacture a move.
-    doc['current']['selected'] = str(selection)
-    file.write_text(json.dumps(doc))
+    monkeypatch.setenv('AVIBE_HOME', os.path.join(str(base), spelling))
+    record.note_service_home()
+    doc = json.loads((physical / FILE).read_bytes())
+    assert doc['current'] == {'selected': str(physical), 'physical': str(physical)}
     (base / 'x').rmdir()
-    note(link)
-    assert recorded_home_moves() == ()
     new = physical.rename(base / 'new')
     note(new)
-    assert rebase_into_home(link / 'work') == new / 'work'
-    assert rebase_into_home(selection / 'work') == new / 'work'
+    assert recorded_home_moves() == (HomeMove(str(physical), str(new)),)
+    assert rebase_into_home(physical / 'work') == new / 'work'
+    assert rebase_into_home(base / 'link/work') is None
 
 
 def test_rename_then_select_link_physical_pair_wins(note, tmp_path):
