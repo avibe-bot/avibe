@@ -548,6 +548,12 @@ async def test_delete_source_evicts_source_from_memory_and_persisted_quota_cache
     gate.clear()
     swr = await svc.quota_summary()
     assert swr["pending"] == [source_id]
+    # The adapter signals cancellation before the refresh exits. Observe completion
+    # after the cache's already-registered cleanup callback has run.
+    refresh = svc.quota._entries[source_id].task
+    assert refresh is not None
+    finished = asyncio.Event()
+    refresh.add_done_callback(lambda _: finished.set())
 
     # Confirm the guard plan and delete the source through the real delete_source boundary.
     with pytest.raises(ModelHubError) as guard:
@@ -559,7 +565,9 @@ async def test_delete_source_evicts_source_from_memory_and_persisted_quota_cache
         confirmed_remove_hops=guard.value.data["would_remove_hops"],
         confirmed_interruptions=guard.value.data["would_interrupt"],
     )
-    await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+    await asyncio.wait_for(finished.wait(), timeout=2.0)
+    assert cancelled.is_set() and refresh.cancelled()
+    assert source_id not in svc.quota._entries
     assert source_id not in json.loads(cache_file.read_text(encoding="utf-8"))["entries"]
     assert not svc.quota._tasks
 
