@@ -242,7 +242,9 @@ describe('SettingsSourceFilterPage simple mode', () => {
     await renderSimplePage('zh');
     await screen.findByText('还差：勾选至少一个工具、选择改写模型、写下改写要求');
 
-    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    const clearBtn = screen.getByRole('button', { name: '清空' }) as HTMLButtonElement;
+    await waitFor(() => expect(clearBtn.disabled).toBe(false));
+    fireEvent.click(clearBtn);
     await screen.findByText('清空全部改写记录？');
     fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
 
