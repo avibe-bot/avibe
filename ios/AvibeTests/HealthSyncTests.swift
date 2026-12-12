@@ -516,6 +516,118 @@ final class HealthSyncTests: XCTestCase {
         }
     }
 
+    /// The Health consent sheet follows the instance's resolved Avibe color
+    /// scheme via `.preferredColorScheme` inside the sheet, and falls back to
+    /// iOS when no scheme is known.
+    @MainActor
+    func testHealthConsentSheetFollowsAvibePageColorScheme() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let previous = scene.windows.first { $0.isKeyWindow }
+
+        struct CaseSpec {
+            let name: String
+            let iosStyle: UIUserInterfaceStyle
+            let avibeScheme: PageColorScheme?
+            let expectLight: Bool
+        }
+
+        let cases: [CaseSpec] = [
+            CaseSpec(name: "light-on-ios-dark", iosStyle: .dark, avibeScheme: .light, expectLight: true),
+            CaseSpec(name: "dark-on-ios-light", iosStyle: .light, avibeScheme: .dark, expectLight: false),
+            CaseSpec(name: "nil-on-ios-dark", iosStyle: .dark, avibeScheme: nil, expectLight: false),
+        ]
+
+        for testCase in cases {
+            let fixture = try coordinatorFixture(connectionTimeout: .seconds(90))
+            let window = UIWindow(windowScene: scene)
+            window.overrideUserInterfaceStyle = testCase.iosStyle
+            var requestedInstanceID: String?
+            let host = UIHostingController(
+                rootView: Color(uiColor: .systemGroupedBackground)
+                    .modifier(
+                        HealthConsentHost(
+                            health: fixture.coordinator,
+                            pageColorScheme: { instanceID in
+                                requestedInstanceID = instanceID
+                                return testCase.avibeScheme
+                            }
+                        )
+                    )
+            )
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+                previous?.makeKeyAndVisible()
+            }
+
+            let operation = fixture.connect()
+            try await eventually {
+                guard let sheet = host.presentedViewController else { return false }
+                return sheet.view.window != nil && !sheet.isBeingPresented
+            }
+            let sheet = try XCTUnwrap(host.presentedViewController)
+            sheet.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            sheet.view.layoutIfNeeded()
+
+            XCTAssertFalse(
+                (requestedInstanceID ?? "").isEmpty,
+                "\(testCase.name): expected HealthConsentHost to resolve scheme for the request's instanceID"
+            )
+
+            let bounds = sheet.view.bounds
+            let width = max(1, Int(bounds.width.rounded(.down)))
+            let height = max(1, Int(bounds.height.rounded(.down)))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { _ in
+                XCTAssertTrue(sheet.view.drawHierarchy(in: bounds, afterScreenUpdates: true))
+            }
+            let cgImage = try XCTUnwrap(image.cgImage)
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let context = try XCTUnwrap(CGContext(
+                data: &pixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            // Sample the Form's grouped left gutter across three vertical positions.
+            let sampleX = min(6, width - 1)
+            let sampleYs = [height * 35 / 100, height * 45 / 100, height * 55 / 100]
+            let luminances = sampleYs.map { y -> Int in
+                let offset = (y * width + sampleX) * 4
+                return (Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2])) / 3
+            }
+            let medianLuminance = luminances.sorted()[1]
+            if testCase.expectLight {
+                XCTAssertGreaterThanOrEqual(
+                    medianLuminance,
+                    200,
+                    "\(testCase.name): expected light Health consent sheet background; luminances=\(luminances)"
+                )
+            } else {
+                XCTAssertLessThanOrEqual(
+                    medianLuminance,
+                    60,
+                    "\(testCase.name): expected dark Health consent sheet background; luminances=\(luminances)"
+                )
+            }
+
+            fixture.coordinator.answerConsent(false, afterDismissal: true)
+            let result = await operation.value
+            XCTAssertEqual(result, "declined")
+            try await eventually { host.presentedViewController == nil }
+        }
+    }
+
     @MainActor
     func testUnreturnedConsentDismissalFailsWithoutClaimingUserDeclined() async throws {
         let fixture = try coordinatorFixture(connectionTimeout: .milliseconds(60))

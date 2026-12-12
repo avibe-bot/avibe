@@ -3,6 +3,7 @@ import SwiftUI
 struct HealthConsentView: View {
     let request: HealthConsentRequest
     let answer: (Bool) -> Void
+    var pageColorScheme: PageColorScheme? = nil
     /// The history wording (#4510): only when the instance invites it, that
     /// is for a claim over the device link (`HealthConsentRequest.offersHistory`).
     var history: Bool { request.offersHistory }
@@ -141,14 +142,17 @@ struct HealthConsentView: View {
                         }
                     }
                 }
+                .preferredColorScheme(pageColorScheme?.colorScheme)
             }
         }
+        .preferredColorScheme(pageColorScheme?.colorScheme)
         .interactiveDismissDisabled()
     }
 }
 
 struct HealthConsentHost: ViewModifier {
     @ObservedObject var health: HealthSyncCoordinator
+    var pageColorScheme: @MainActor (String) -> PageColorScheme? = { _ in nil }
     @State private var presentedConsentID: UUID?
 
     func body(content: Content) -> some View {
@@ -159,7 +163,11 @@ struct HealthConsentHost: ViewModifier {
                 if let id = presentedConsentID { health.consentDismissed(id: id) }
                 presentedConsentID = nil
             }) { request in
-                HealthConsentView(request: request, answer: { health.answerConsent($0, afterDismissal: true) })
+                HealthConsentView(
+                    request: request,
+                    answer: { health.answerConsent($0, afterDismissal: true) },
+                    pageColorScheme: pageColorScheme(request.target.instanceID)
+                )
                     .onAppear {
                         presentedConsentID = request.id
                         health.consentAppeared(id: request.id)

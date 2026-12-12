@@ -1014,8 +1014,8 @@ final class NavigationPolicyTests: XCTestCase {
         XCTAssertEqual(ackCount, 0)
     }
 
-    /// The sheets over an instance take its page's scheme; a new runtime has
-    /// reported none yet, so they follow the system again until it does.
+    /// A new runtime clears the live page color scheme while keeping the
+    /// remembered per-instance fallback until the new page reports.
     @MainActor
     func testANewRuntimeForgetsThePreviousPagesColorScheme() async throws {
         let (appModel, _) = try await makeFixtureAppModel(
@@ -1024,12 +1024,37 @@ final class NavigationPolicyTests: XCTestCase {
         try await waitUntil("The restored open") {
             appModel.runtimeIdentity == 1
         }
-        appModel.runtimePageColorScheme = .dark
+        let firstRuntime = try XCTUnwrap(appModel.route.runtime)
+        appModel.recordRuntimePageColorScheme(.dark, for: firstRuntime, runtimeIdentity: 1)
+        XCTAssertEqual(appModel.runtimePageColorScheme, .dark)
+        XCTAssertEqual(appModel.effectiveRuntimePageColorScheme, .dark)
+
         appModel.openSelectedInstance(path: "/")
         try await waitUntil("The second open") {
             appModel.runtimeIdentity == 2
         }
         XCTAssertNil(appModel.runtimePageColorScheme)
+        XCTAssertEqual(appModel.effectiveRuntimePageColorScheme, .dark)
+        XCTAssertEqual(
+            appModel.effectivePageColorScheme(forInstanceID: firstRuntime.instance.id),
+            .dark
+        )
+
+        // A stale report from the retired runtime identity is ignored; a nil
+        // report from the live runtime does not erase the remembered scheme.
+        let secondRuntime = try XCTUnwrap(appModel.route.runtime)
+        appModel.recordRuntimePageColorScheme(.light, for: firstRuntime, runtimeIdentity: 1)
+        XCTAssertNil(appModel.runtimePageColorScheme)
+        XCTAssertEqual(appModel.effectiveRuntimePageColorScheme, .dark)
+
+        appModel.recordRuntimePageColorScheme(nil, for: secondRuntime, runtimeIdentity: 2)
+        XCTAssertNil(appModel.runtimePageColorScheme)
+        XCTAssertEqual(appModel.effectiveRuntimePageColorScheme, .dark)
+
+        // A live report from the reopened page updates both live and remembered.
+        appModel.recordRuntimePageColorScheme(.light, for: secondRuntime, runtimeIdentity: 2)
+        XCTAssertEqual(appModel.runtimePageColorScheme, .light)
+        XCTAssertEqual(appModel.effectiveRuntimePageColorScheme, .light)
     }
 
     /// Settings > Action Button > Shortcut > Avibe runs `OpenMainBotIntent`.

@@ -922,10 +922,17 @@ windows, Show Pages, and iframes do not receive these handlers.
 
 ### Sheet appearance
 
-The instance and account sheets over a live instance take the instance page's
-colour scheme (`AppModel.runtimePageColorScheme`, the scheme the page reports
-for the status bar), and the system's until the page reports one. The sheet's
-controller and its presented container get the matching
+The instance and account sheets over a live instance, the native schedule
+confirmation card (`SystemScheduleConfirmationOverlay`), and the Health consent
+sheet (`HealthConsentView`) take the instance page's colour scheme
+(`AppModel.runtimePageColorScheme`, the scheme the page reports for the status
+bar). Each non-nil report is also remembered per instance ID in `UserDefaults`
+(`InstancePageColorSchemeStore`, `"light"` / `"dark"` only; cleared on sign-out
+or account change and pruned for removed instances) so surfaces opened before
+the page loads—such as a confirmation card from a notification—start in the
+instance's last known Avibe theme rather than flashing iOS's appearance, and
+follow the system only on a first launch before any report has been seen. The
+account sheet's controller and its presented container get the matching
 `overrideUserInterfaceStyle`, so WebKit gives the bundled page that
 `prefers-color-scheme` and the grabber and corners match. Until the bundled
 page paints, the WebView is transparent over the page's own `--background`

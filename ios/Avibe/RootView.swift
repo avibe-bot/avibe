@@ -28,7 +28,10 @@ struct RootView: View {
     var body: some View {
         ZStack(alignment: .top) {
             if let runtime = appModel.route.runtime {
-                BrowserScreen(runtime: runtime)
+                BrowserScreen(
+                    runtime: runtime,
+                    runtimeIdentity: appModel.runtimeIdentity
+                )
                     .id(appModel.runtimeIdentity)
                     .allowsHitTesting(
                         !appModel.route.coversRuntime
@@ -87,6 +90,9 @@ struct RootView: View {
                 SystemScheduleConfirmationOverlay(
                     confirmation: confirmation,
                     now: appModel.currentSystemScheduleDate,
+                    pageColorScheme: appModel.effectivePageColorScheme(
+                        forInstanceID: confirmation.request.instanceID
+                    ),
                     confirm: {
                         appModel.confirmSystemSchedule(id: confirmation.id)
                     },
@@ -120,10 +126,11 @@ struct RootView: View {
                 coordinator: appModel.mobileSessionCoordinator,
                 startScreen: appModel.accountSheetStartScreen,
                 returnToRuntime: appModel.returnToRuntime,
-                // The sheet takes the instance page's appearance (the system's
-                // until the page reports one), so it does not flash or turn
+                // The sheet takes the instance page's appearance (falling back
+                // to the last remembered scheme for this instance, or the
+                // system's on a first launch), so it does not flash or turn
                 // light over a dark page.
-                pageColorScheme: appModel.runtimePageColorScheme
+                pageColorScheme: appModel.effectiveRuntimePageColorScheme
             )
             .ignoresSafeArea(.container, edges: .all)
             .presentationDetents([.large])
@@ -203,18 +210,35 @@ struct SystemScheduleHeroDisplay: Equatable {
     }
 }
 
+extension PageColorScheme {
+    var colorScheme: ColorScheme {
+        switch self {
+        case .light:
+            return .light
+        case .dark:
+            return .dark
+        }
+    }
+}
+
 struct SystemScheduleConfirmationOverlay: View {
     let confirmation: SystemScheduleConfirmation
     let now: Date
+    var pageColorScheme: PageColorScheme? = nil
     let confirm: () -> Void
     let cancel: () -> Void
     let deferConfirmation: () -> Void
 
+    @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AccessibilityFocusState private var titleIsFocused: Bool
     @State private var dragOffset: CGFloat = 0
     private let accessibilityAnnouncer =
         SystemScheduleAccessibilityAnnouncer.live
+
+    private var resolvedColorScheme: ColorScheme {
+        pageColorScheme?.colorScheme ?? systemColorScheme
+    }
 
     private var isAlarm: Bool { confirmation.request.kind == .alarm }
 
@@ -496,6 +520,7 @@ struct SystemScheduleConfirmationOverlay: View {
             .offset(y: max(0, dragOffset))
             .padding(.top, 20)
         }
+        .environment(\.colorScheme, resolvedColorScheme)
         .accessibilityIdentifier("system-schedule-confirmation")
         .accessibilityAddTraits(.isModal)
         .onAppear {
@@ -515,6 +540,7 @@ private struct BrowserScreen: View {
     @EnvironmentObject private var appModel: AppModel
     @Environment(\.colorScheme) private var colorScheme
     let runtime: MobileRuntimeContext
+    let runtimeIdentity: Int
 
     @State private var showsAccountFallback = false
     @State private var pageColorScheme: PageColorScheme?
@@ -610,7 +636,11 @@ private struct BrowserScreen: View {
                         },
                         pageColorSchemeChanged: {
                             pageColorScheme = $0
-                            appModel.runtimePageColorScheme = $0
+                            appModel.recordRuntimePageColorScheme(
+                                $0,
+                                for: runtime,
+                                runtimeIdentity: runtimeIdentity
+                            )
                         },
                         runtimeNavigationChanged: { event in
                             appModel.handleRuntimeNavigation(

@@ -886,6 +886,7 @@ AvibeTests	HealthSyncTests	testGrantRetiredDropsTheEntryAndReadsAgain	NIGHTLY	0.
 AvibeTests	HealthSyncTests	testHealthAuthorizationWaitsForTheActualConsentSheetDismissal	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHealthClaimArgsAreExactlyTheContractsAndTheNameNeverFailsThem	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHealthConsentAppearanceInBothThemes	NIGHTLY	3.2	Health flow the owner walks in an RC
+AvibeTests	HealthSyncTests	testHealthConsentSheetFollowsAvibePageColorScheme	NIGHTLY	4.8	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHealthKitDeliveryConvergesAnUnfinishedRestoration	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHeartExpansionKeepsTheDeviceAndBackfillsOnlyNewMetrics	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHistoryConsentWordingFollowsTheSystemSheet	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -1414,6 +1415,7 @@ AvibeTests	SystemScheduleTests	testCleanupTerminalCommitFailureReachesCreateRece
 AvibeTests	SystemScheduleTests	testColdOpenFailureThenLogoutNeverDeletesPreviouslyCompletedSystemItem	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testConclusiveAbsenceClosesRecoveryWithoutAnotherCreate	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testConcurrentRetryJoinsIssuedCreateWithoutRecoveryLookup	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testConfirmationSheetFollowsAvibePageColorScheme	NIGHTLY	2.4	sheet layout / scrolling / gesture
 AvibeTests	SystemScheduleTests	testConfirmationSheetSizesToContentAndScrollsAtLargestAccessibilitySize	NIGHTLY	1.5	sheet layout / scrolling / gesture
 AvibeTests	SystemScheduleTests	testConfirmedAccountMatchDoesNotDetachThePersistedOwner	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testContextChangeAfterCancelLookupPreventsSystemRemoval	GATING	0.0	class default
@@ -1427,6 +1429,7 @@ AvibeTests	SystemScheduleTests	testExpiredCreatingUnknownRecoveryHandlesEveryExi
 AvibeTests	SystemScheduleTests	testFirstUseAndErasureUseTheSamePolicyWithoutDiscoveringUnknownSystemItems	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testIdentityComesFromCanonicalDespiteMissingInvalidOrWrongPreferences	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testInFlightCreateOwnsLateCompletionAcrossDetachAndCleanup	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testInstancePageColorSchemeStoreAndEffectiveScheme	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	SystemScheduleTests	testInterruptedPreRenameWritePreservesThePreviousLedger	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testLifecycleCleanupPrefersPendingRecordOverNewerTombstone	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testLiveCapabilitiesExposeEverySupportedKindForThisOS	GATING	0.1	class default
