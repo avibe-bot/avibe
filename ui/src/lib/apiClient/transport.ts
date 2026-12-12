@@ -55,7 +55,6 @@ export type ReadCacheEntry = {
 export type ApiTransportDeps = {
   showToast: ApiShowToast;
   tRef: { readonly current: TFunction };
-  onClearSessionDraftCaches?: (sessionId: string) => void;
 };
 
 export type ApiRequestOptions = {
@@ -141,7 +140,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
   const readCache = new Map<string, ReadCacheEntry>();
   const sessionArchivedHandlers = new Set<(sessionId: string) => void>();
   const configChangedHandlers = new Set<(config: unknown) => void>();
-  let clearSessionDraftCachesFn = deps.onClearSessionDraftCaches ?? (() => {});
+  let clearSessionDraftCachesFn: (sessionId: string) => void = () => {};
 
   const setClearSessionDraftCaches = (fn: (sessionId: string) => void) => {
     clearSessionDraftCachesFn = fn;

@@ -112,8 +112,8 @@ describe('createApiTransport', () => {
     const transport = createApiTransport({
       showToast,
       tRef: { current: currentT.fn },
-      onClearSessionDraftCaches: clearDrafts,
     });
+    transport.setClearSessionDraftCaches(clearDrafts);
     const badSubscriber = vi.fn(() => {
       throw new Error('subscriber crash');
     });
