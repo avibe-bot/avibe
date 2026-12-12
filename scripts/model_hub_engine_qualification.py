@@ -74,8 +74,11 @@ EVIDENCE_CLASSES = frozenset({"build", "platform_smoke", "hosted_wire", "release
 HARNESS_FILES = (
     QUALIFICATION_WORKFLOW_PATH,
     RELEASED_E2E_ACTION,
+    "core/avault_verification.py",
+    "core/data/avault_verified_binaries.json",
     "core/model_hub_engine_channel.py",
     "core/model_hub_engine_manifest.py",
+    "core/private_fs.py",
     "scripts/build_model_hub_engine.py",
     "scripts/ci_avault_verifier.py",
     "scripts/ci_loopback_only.sh",
@@ -92,6 +95,35 @@ HARNESS_FILES = (
     "scripts/release_asset_download.py",
     "tests/e2e/test_model_hub_engine_hosted_passthrough.py",
 )
+
+# Frozen harness file lists for reviewed producer revisions pinned before later
+# trust inputs landed. Rehearsal verification uses the revision-specific list for
+# pinned legacy producers while new producers hash HARNESS_FILES in full.
+FROZEN_HARNESS_FILES: dict[str, tuple[str, ...]] = {
+    "275e150316765a3b5f1e467b249ccdca08327832": (
+        QUALIFICATION_WORKFLOW_PATH,
+        RELEASED_E2E_ACTION,
+        "core/model_hub_engine_channel.py",
+        "core/model_hub_engine_manifest.py",
+        "scripts/build_model_hub_engine.py",
+        "scripts/ci_avault_verifier.py",
+        "scripts/ci_loopback_only.sh",
+        "scripts/model_hub_engine_channel.py",
+        "scripts/model_hub_engine_qualification.py",
+        "scripts/model_hub_engine_qualification_origins.py",
+        "scripts/model_hub_engine_release_guard.py",
+        "scripts/model_hub_hosted_wire_gate.py",
+        "scripts/release_asset_download.py",
+        "tests/e2e/test_model_hub_engine_hosted_passthrough.py",
+    ),
+}
+
+
+def harness_files_for_revision(revision: str | None = None) -> tuple[str, ...]:
+    """Return the trusted harness file list for ``revision`` (or current ``HARNESS_FILES``)."""
+    if revision and revision in FROZEN_HARNESS_FILES:
+        return FROZEN_HARNESS_FILES[revision]
+    return HARNESS_FILES
 #: Packages a released wheel provides. A harness directory must hold none of
 #: them, so a test that imports one gets the wheel's, not a checkout's.
 PRODUCT_PACKAGES = ("vibe", "core", "config", "modules", "storage")
@@ -209,11 +241,11 @@ def load_candidate(directory: Path) -> Candidate:
     )
 
 
-def harness_digest(root: Path = REPO_ROOT) -> str:
+def harness_digest(root: Path = REPO_ROOT, *, files: Sequence[str] | None = None) -> str:
     """One digest over the files that decide whether a candidate qualifies."""
 
     digest = hashlib.sha256()
-    for name in sorted(HARNESS_FILES):
+    for name in sorted(HARNESS_FILES if files is None else files):
         path = root / name
         if path.is_symlink() or not path.is_file():
             raise QualificationError(f"the qualification harness is missing {name}")

@@ -125,16 +125,36 @@ def write_index(desired, envelope, *, bucket, roots, verifier, public, assert_cu
 
 def sign_index(desired, roots, avault, bundle):
     """Import the channel's wrapped key into a disposable, signer-only avault home."""
+    from core.avault_verification import (
+        AvaultVerificationError,
+        build_avault_subprocess_env,
+        prepare_verified_avault_launch,
+    )
+
+    try:
+        launch = prepare_verified_avault_launch(candidate_path=avault)
+    except AvaultVerificationError as exc:
+        raise Error(f"channel avault binary could not be verified: {exc}") from exc
     with tempfile.TemporaryDirectory() as home:
-        env = {'HOME': home, 'AVAULT_HOME': home, 'AVAULT_STORE': 'file', 'PATH': os.defpath}
+        env = build_avault_subprocess_env(
+            base_env={'HOME': home, 'AVAULT_HOME': home, 'AVAULT_STORE': 'file', 'PATH': os.defpath},
+            deliver_run=False,
+        )
         def call(args, data):
-            process = subprocess.run([avault, *args], input=data, capture_output=True, env=env, timeout=30)
+            process = subprocess.run(
+                [launch.exec_path, *args],
+                input=data,
+                capture_output=True,
+                cwd=launch.exec_dir,
+                env=env,
+                timeout=30,
+            )
             if process.returncode:
                 raise Error('channel avault operation failed')
             return process.stdout
         call(['key', 'import'], json.dumps(bundle['import']).encode())
         return producer.sign_payload(desired.raw, key_id=roots.roots[0].key_id, key_name='MODEL_HUB_ENGINE_CHANNEL',
-            key_envelope=bundle['envelope'], roots=roots, verifier=producer.avault_verifier(avault),
+            key_envelope=bundle['envelope'], roots=roots, verifier=producer.avault_verifier(launch.exec_path),
             sign=lambda data: json.loads(call(['sign'], data))['signature'])
 
 

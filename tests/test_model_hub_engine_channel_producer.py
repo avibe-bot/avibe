@@ -204,10 +204,31 @@ def test_a_signer_holding_any_other_key_produces_nothing_publishable() -> None:
         ("cat > /dev/null; head -c 100000 /dev/zero; exit 0", "did not complete"),
     ],
 )
-def test_avault_sign_is_bounded_and_only_a_signature_counts(tmp_path, body, outcome) -> None:
+def test_avault_sign_is_bounded_and_only_a_signature_counts(tmp_path, monkeypatch, body, outcome) -> None:
+    from core import avault_verification
+
     script = tmp_path / "avault"
     script.write_text(f"#!/bin/sh\n[ \"$1\" = sign ] || exit 64\n{body}\n")
     script.chmod(0o755)
+
+    # Unverified stand-in script must be rejected before launching.
+    with pytest.raises(ProducerError, match="could not be verified"):
+        producer._avault_sign(str(script), b"{}")
+
+    monkeypatch.setattr(
+        avault_verification,
+        "prepare_verified_avault_launch",
+        lambda **_kw: avault_verification.VerifiedAvaultLaunch(
+            exec_path=str(script),
+            exec_dir=str(tmp_path),
+            source_path=str(script),
+            resolved_source_path=str(script),
+            version="0.1.16",
+            sha256="0" * 64,
+            size=script.stat().st_size,
+            target="linux-x64",
+        ),
+    )
 
     try:
         result = producer._avault_sign(str(script), b"{}")

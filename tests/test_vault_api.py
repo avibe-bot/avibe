@@ -1999,7 +1999,22 @@ def test_one_shot_avault_uses_file_store_for_linux_without_tpm(monkeypatch, tmp_
         seen["kwargs"] = kwargs
         return SimpleNamespace(returncode=0, stdout=b"{}", stderr=b"")
 
-    monkeypatch.setattr(api, "_require_avault_path", lambda: "/tmp/avault")
+    from core.avault_verification import VerifiedAvaultLaunch
+
+    monkeypatch.setattr(
+        api,
+        "_prepare_verified_avault_launch",
+        lambda **_kw: VerifiedAvaultLaunch(
+            exec_path="/tmp/avault",
+            exec_dir="/tmp",
+            source_path="/tmp/avault",
+            resolved_source_path="/tmp/avault",
+            version="0.1.16",
+            sha256="a" * 64,
+            size=10,
+            target="linux-x64",
+        ),
+    )
     monkeypatch.setattr(api, "_command_env_for", lambda path: {"AVAULT_PATH": path})
     monkeypatch.setattr(api.platform, "system", lambda: "Linux")
     monkeypatch.setattr(api, "_AVAULT_LINUX_TPM_DEVICE_PATHS", (tmp_path / "missing-tpm0",))
@@ -2036,7 +2051,22 @@ def test_deliver_run_uses_file_store_for_linux_without_tpm(monkeypatch, tmp_path
         seen["kwargs"] = kwargs
         return FakeProcess()
 
-    monkeypatch.setattr(api, "_require_avault_path", lambda: "/tmp/avault")
+    from core.avault_verification import VerifiedAvaultLaunch
+
+    monkeypatch.setattr(
+        api,
+        "_prepare_verified_avault_launch",
+        lambda **_kw: VerifiedAvaultLaunch(
+            exec_path="/tmp/avault",
+            exec_dir="/tmp",
+            source_path="/tmp/avault",
+            resolved_source_path="/tmp/avault",
+            version="0.1.16",
+            sha256="a" * 64,
+            size=10,
+            target="linux-x64",
+        ),
+    )
     monkeypatch.setattr(api, "_command_env_for", lambda path: {"AVAULT_PATH": path})
     monkeypatch.setattr(api.platform, "system", lambda: "Linux")
     monkeypatch.setattr(api, "_AVAULT_LINUX_TPM_DEVICE_PATHS", (tmp_path / "missing-tpm0",))
@@ -3903,7 +3933,7 @@ def test_install_reset_with_no_local_manager_does_not_deadlock_and_preserves_cur
 
         monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
         monkeypatch.setattr(avault_agent_mod, "default_agent_socket_path", lambda: socket_path)
-        monkeypatch.setattr(api, "_require_avault_path", lambda: str(binary))
+        monkeypatch.setattr(api, "_verified_avault_agent_binary", lambda: str(binary))
         monkeypatch.setattr(api, "_avault_store_args", lambda: [])
 
         done = threading.Event()

@@ -398,9 +398,7 @@ def test_runtime_prepare_downloads_nothing_when_managed_deps_are_current(monkeyp
         "askill_status",
         lambda: {"id": "askill", "installed": True, "version": api.ASKILL_VERSION, "status": "ready", "path": "/x/askill"},
     )
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
-    monkeypatch.setattr(api, "resolve_cli_path", lambda _b: "/usr/local/bin/avault")
-    monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api.AVAULT_VERSION)
+    monkeypatch.setattr(api, "_resolve_avault_uncached", lambda: ("/usr/local/bin/avault", api.AVAULT_VERSION))
 
     askill = cli._ensure_askill_during_prepare()
     avault = cli._ensure_avault_during_prepare()
@@ -429,9 +427,8 @@ def test_runtime_prepare_force_still_reinstalls_current_managed_deps(monkeypatch
     monkeypatch.setattr(api, "refresh_avault_if_stale", lambda: pytest.fail("--force must not settle for a currency check"))
     monkeypatch.setattr(api, "install_askill", lambda: installed.append("askill") or {"ok": True})
     monkeypatch.setattr(api, "install_avault", lambda force=False: installed.append("avault") or {"ok": True, "changed": True})
-    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: "avault")
     monkeypatch.setattr(api, "resolve_cli_path", lambda _b: "/usr/local/bin/askill")
-    monkeypatch.setattr(api, "_probe_avault_version", lambda _path: api.AVAULT_VERSION)
+    monkeypatch.setattr(api, "_resolve_avault_uncached", lambda: ("/usr/local/bin/avault", api.AVAULT_VERSION))
 
     assert cli._ensure_askill_during_prepare(force=True)["ok"] is True
     assert cli._ensure_avault_during_prepare(force=True)["ok"] is True

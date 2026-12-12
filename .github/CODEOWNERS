@@ -57,8 +57,11 @@
 # Imported product modules used by release/signing/publishing jobs
 # empty today, executed on import
 /core/__init__.py @cyhhao
+/core/avault_verification.py @cyhhao
+/core/data/avault_verified_binaries.json @cyhhao
 /core/model_hub_engine_channel.py @cyhhao
 /core/model_hub_engine_manifest.py @cyhhao
+/core/private_fs.py @cyhhao
 /core/web_fetch_worker/ @cyhhao
 /config/__init__.py @cyhhao
 /config/paths.py @cyhhao

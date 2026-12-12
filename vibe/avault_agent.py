@@ -577,6 +577,11 @@ class AvaultAgentManager:
         self._spawned_identity = pre_identity
         self._spawned_store_args = self._store_args()
         self._spawned_fingerprint = None
+        spawn_cwd = (
+            str(Path(binary).parent)
+            if Path(binary).is_absolute() and Path(binary).parent.is_dir()
+            else None
+        )
         try:
             self._process = subprocess.Popen(
                 [
@@ -591,6 +596,7 @@ class AvaultAgentManager:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                cwd=spawn_cwd,
                 env=self._command_env(binary) if self._command_env else None,
                 **isolated_subprocess_kwargs(),
             )

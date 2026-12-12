@@ -303,18 +303,26 @@ def authenticate(raw: bytes, *, roots: TrustRoots, verifier: channel.SignatureVe
 
 
 def _avault_sign(avault: str, request: bytes) -> str:
-    """Ask avault for one DER signature. The key never leaves avault."""
+    """Ask a verified avault binary for one DER signature. The key never leaves avault."""
+    from core.avault_verification import (
+        AvaultVerificationError,
+        build_avault_subprocess_env,
+        prepare_verified_avault_launch,
+    )
 
-    # The signing store is this host's own configuration, so its environment
-    # passes through unchanged; only the output is bounded here.
+    try:
+        launch = prepare_verified_avault_launch(candidate_path=avault)
+        env = build_avault_subprocess_env(base_env=os.environ, deliver_run=False)
+    except AvaultVerificationError as exc:
+        raise ProducerError(f"avault sign binary could not be verified: {exc}") from exc
     try:
         status, output = channel.run_bounded(
-            [avault, "sign"],
+            [launch.exec_path, "sign"],
             stdin=request,
             timeout=_SIGN_TIMEOUT_SECONDS,
             output_limit=_SIGN_OUTPUT_LIMIT,
-            env=os.environ,
-            popen_kwargs={},
+            env=env,
+            popen_kwargs={"cwd": launch.exec_dir},
         )
     except ChannelError as exc:
         raise ProducerError(f"avault sign did not complete: {exc.detail}") from exc
