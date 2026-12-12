@@ -14,6 +14,7 @@ from typing import Any, Callable
 from sqlalchemy import Connection, and_, func, select
 
 from config import paths
+from config.json_time import json_dumps as _json_dumps, utc_now_iso as _utc_now_iso
 from storage.db import create_sqlite_engine
 from storage.migrations import guard_source_checkout_default_state_migration, run_migrations
 from storage.models import (
@@ -129,14 +130,6 @@ class RefreshResult:
     ok: bool
     refresh_state: RefreshState
     error: str | None = None
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def _json_loads(value: str | None, default: Any) -> Any:

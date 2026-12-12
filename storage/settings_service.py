@@ -3,13 +3,17 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import asdict, fields, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from sqlalchemy import Connection, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from config.json_time import (
+    json_dumps as _json_dumps,
+    json_loads as _json_loads,
+    utc_now_iso as _utc_now_iso,
+)
 from config.v2_settings import (
     BindCode,
     ChannelSettings,
@@ -736,19 +740,6 @@ def _routing_from_row(row: dict[str, Any], payload: dict[str, Any]) -> RoutingSe
     return routing
 
 
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _json_loads(value: str | None, default: Any) -> Any:
-    if not value:
-        return default
-    try:
-        return json.loads(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def _json_list(value: Any) -> list[str]:
     return [str(item) for item in value] if isinstance(value, list) else []
 
@@ -763,7 +754,3 @@ def _nullable_bool(value: Any) -> bool | None:
 
 def _nullable_bool_int(value: Any) -> int | None:
     return None if value is None else _bool_int(value)
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()

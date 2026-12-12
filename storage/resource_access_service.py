@@ -15,13 +15,14 @@ from pathlib import Path
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Iterator
 
 from sqlalchemy import select, update
 from sqlalchemy import text as sqlalchemy_text
 from sqlalchemy.engine import Connection
 
+from config.json_time import utc_now_iso_z
 from storage.db import get_cached_sqlite_engine
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import (
@@ -81,7 +82,7 @@ ResourceUserContext = AuthorizationContext
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_now_iso_z(timespec="seconds")
 
 
 def _clean_optional_string(value: Any, *, limit: int = 200) -> str | None:

@@ -55,6 +55,7 @@ from config.v2_settings import (
     routing_to_dict,
 )
 from config.v2_sessions import SessionsStore
+from config.json_time import utc_now_iso_z as _utc_now_iso
 from config.platform_registry import get_platform_descriptor
 from core import latest_version_cache
 from core.live_database_files import require_non_database_file
@@ -3174,10 +3175,6 @@ _VAULT_DAEMON_AGENT_BINDING_KEY = "vault.daemon_agent_binding_key.v1"
 
 def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _parse_vault_daemon_binding_key(raw: object) -> dict[str, str] | None:

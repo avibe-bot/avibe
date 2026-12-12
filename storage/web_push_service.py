@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -13,11 +12,12 @@ from sqlalchemy import case, func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
+from config.json_time import utc_now_iso_z
 from storage.models import state_meta, web_push_subscriptions
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_now_iso_z(timespec="seconds")
 
 
 def _new_id() -> str:

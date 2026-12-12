@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -26,6 +25,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from config import paths
+from config.json_time import utc_now_iso_z
 from config.workdirs import ensure_workdir
 from storage import assistant_history, project_access_service
 from vibe.authorization import (
@@ -133,7 +133,7 @@ class ProjectNotFoundError(LookupError):
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_now_iso_z(timespec="seconds")
 
 
 def _session_payloads(conn, rows, *, include_local_details):

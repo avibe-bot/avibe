@@ -22,6 +22,7 @@ from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
 
+from config.json_time import utc_now_iso_z
 from storage.agent_session_rows import (
     INBOX_SESSION_VISIBILITIES,
     WORKSPACE_NOTICE_SESSION_ID,
@@ -62,9 +63,7 @@ logger = logging.getLogger(__name__)
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace(
-        "+00:00", "Z"
-    )
+    return utc_now_iso_z(timespec="microseconds")
 
 
 def canonical_message_timestamp(value: Any) -> str | None:

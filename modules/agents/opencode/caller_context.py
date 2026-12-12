@@ -12,7 +12,7 @@ native configuration merging; Avibe owns both projections.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -21,6 +21,7 @@ import tempfile
 from typing import Any, Mapping
 
 from config import paths
+from config.json_time import utc_now as _utc_now
 from core.caller_context import caller_context_from_platform_payload
 
 PLUGIN_FILENAME = "avibe-caller-context.js"
@@ -137,10 +138,6 @@ def ensure_plugin_installed() -> PluginInstallResult:
 
 def server_environment() -> dict[str, str]:
     return {"AVIBE_OPENCODE_CALLER_CONTEXT_PATH": str(binding_path())}
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _load_bindings(path: Path) -> dict[str, Any]:

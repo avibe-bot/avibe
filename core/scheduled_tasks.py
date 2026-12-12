@@ -30,6 +30,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from config import paths
 from config.atomic_io import write_atomic
+from config.json_time import json_loads as _json_loads
 from config.platform_registry import PLATFORM_REGISTRY
 from config.v2_config import (
     DEFAULT_HARNESS_RUN_ORPHAN_GRACE_SECONDS,
@@ -258,15 +259,6 @@ def _format_seconds(seconds: float) -> str:
 
     value = float(seconds)
     return str(int(value)) if value.is_integer() else f"{value:g}"
-
-
-def _json_loads(value: str | None, default: Any) -> Any:
-    if not value:
-        return default
-    try:
-        return json.loads(value)
-    except (TypeError, ValueError):
-        return default
 
 
 def normalize_agent_run_delivery_intent(value: Any) -> str:

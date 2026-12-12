@@ -31,10 +31,10 @@ authoritative, so a stale or corrupt blob can never desync the Dock.
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from config.json_time import utc_now_iso as _utc_now_iso
 from core.chat_discovery import get_state_meta, set_state_meta
 from core.show_pages import ShowPageError, ShowPageStore, validate_session_id
 from storage.sessions_service import read_session_display_meta
@@ -91,10 +91,6 @@ class DockError(ValueError):
 
 def _show_id(session_id: str) -> str:
     return f"{SHOW_PREFIX}{session_id}"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _coerce_doc(raw: Any) -> tuple[list[str], list[dict[str, str]]]:

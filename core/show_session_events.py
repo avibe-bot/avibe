@@ -5,13 +5,17 @@ import json
 import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, select, tuple_, update
 
 from config import paths
+from config.json_time import (
+    json_dumps as _json_dumps,
+    json_loads as _json_loads,
+    utc_now_iso as _utc_now_iso,
+)
 from config.v2_config import V2Config
 from core.services import sessions as workbench_sessions_service
 from storage import messages_service
@@ -1418,20 +1422,5 @@ def _annotation_status_for_event(event_type: str, requested: str | None) -> str:
     return requested or "pending"
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
-
-
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _json_loads(value: Any, fallback: Any) -> Any:
-    try:
-        return json.loads(value or "")
-    except Exception:
-        return fallback

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -24,6 +23,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.sql.expression import UnaryExpression
 from sqlalchemy.sql.operators import custom_op
 
+from config.json_time import utc_now_iso_z
 from storage.agent_session_rows import reserve_write_lock
 from storage import project_access_service
 from storage.models import agents, scope_settings, scopes, state_meta
@@ -76,7 +76,7 @@ def _save_project_order(conn: Connection, order: list[str]) -> None:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_now_iso_z(timespec="seconds")
 
 
 def _new_project_id() -> str:

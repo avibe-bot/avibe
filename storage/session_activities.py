@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 
+from config.json_time import json_dumps as _json_dumps, utc_now_iso as _utc_now_iso
 from storage.models import runtime_records
 
 
@@ -24,14 +24,6 @@ ACTIVITY_RECORD_TYPE = "session_activity"
 CONNECTION_RECORD_TYPE = "session_activity_connection"
 ACTIVE_PHASE = "active"
 AWAITING_OUTPUT_PHASE = "awaiting_output"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def _record_key(*parts: str) -> str:

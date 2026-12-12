@@ -32,6 +32,11 @@ from sqlalchemy import (
 )
 
 from config import paths
+from config.json_time import (
+    json_dumps as _json_dumps,
+    json_loads as _json_loads,
+    utc_now_iso as _utc_now_iso,
+)
 from config.platform_registry import PLATFORM_REGISTRY
 from storage.agent_session_rows import (
     INBOX_SESSION_VISIBILITIES,
@@ -93,27 +98,6 @@ def task_schedule_generation(metadata: Any) -> Optional[dict[str, str]]:
     fields = ("run_at", "timezone", "updated_at", "job_id", "retired_at")
     generation = {field: str(raw.get(field) or "").strip() for field in fields}
     return generation if all(generation.values()) else None
-
-
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _json_loads(value: Optional[str], default: Any) -> Any:
-    if not value:
-        return default
-    if value == "{}":
-        return {}
-    if value == "[]":
-        return []
-    try:
-        return json.loads(value)
-    except Exception:
-        return default
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _require_enabled_agent_identity(

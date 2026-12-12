@@ -18,6 +18,10 @@ from sqlalchemy import Connection, func, select
 from config import paths
 from config.atomic_io import read_snapshot
 from config.discovered_chats import DiscoveredChatsStore
+from config.json_time import (
+    json_dumps as _json_dumps,
+    utc_now_iso as _utc_now_iso,
+)
 from config.v2_sessions import (
     SessionState,
     infer_platform_from_thread_ids,
@@ -1012,22 +1016,3 @@ def _read_json_object(path: Path) -> dict[str, Any]:
         logger.warning("Skipping invalid background JSON state %s: %s", path, exc)
         return {}
     return payload if isinstance(payload, dict) else {}
-
-
-def _json_loads(value: str | None, default: Any) -> Any:
-    if not value:
-        return default
-    try:
-        return json.loads(value)
-    except (TypeError, ValueError):
-        return default
-
-
-
-
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
