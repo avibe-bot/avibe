@@ -409,11 +409,12 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-simple-filled',
     title: '桌面 · 信息茧房 · 简单模式（左表单 + 右实时最近改写对照）',
     width: 1440,
-    height: 1000,
+    height: 1120,
     status: 'proposed',
     route: '/settings/experimental/source-filter',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter',
       <DesktopCocoonSimplePage
         checkedTools={['web_search', 'web_fetch', 'bash']}
         modelLabel="DeepSeek V4 Flash"
@@ -423,36 +424,38 @@ const designFrames: FrameSpec[] = frames([
         recentLogs={LOG_ENTRIES}
         selectedLogId="log_01"
         compareRows={SIDE_BY_SIDE_DIFF_ROWS}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-log',
     title: '桌面 · 改写对照记录（左列表 + 右并排改写前/后）',
     width: 1440,
-    height: 900,
+    height: 920,
     status: 'proposed',
     route: '/settings/experimental/source-filter/logs',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/logs',
       <DesktopCocoonLogPage
         summary="最近 200 条 · 3.2 MB · 保留 7 天"
         activeFilter="all"
         entries={LOG_ENTRIES}
         selectedId="log_01"
         compareRows={SIDE_BY_SIDE_DIFF_ROWS}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-log-failed',
     title: '桌面 · 改写对照记录（失败条目：左改写前 + 右原因与放行徽标说明）',
     width: 1440,
-    height: 900,
+    height: 920,
     status: 'proposed',
     route: '/settings/experimental/source-filter/logs',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/logs',
       <DesktopCocoonLogPage
         summary="最近 200 条 · 3.2 MB · 保留 7 天"
         activeFilter="all"
@@ -460,18 +463,19 @@ const designFrames: FrameSpec[] = frames([
         selectedId="log_03"
         failedReason="模型回复不是合法格式，已拦下这次调用；Agent 没有看到原文。"
         rawBeforeText={FAILED_RAW_BEFORE}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-model-picker-open',
     title: '桌面 · 信息茧房 · 改写模型与思考强度浮层展开',
     width: 1440,
-    height: 1000,
+    height: 1120,
     status: 'proposed',
     route: '/settings/experimental/source-filter',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter',
       <DesktopCocoonSimplePage
         checkedTools={['web_search', 'web_fetch', 'bash']}
         modelLabel="DeepSeek V4 Flash"
@@ -486,7 +490,7 @@ const designFrames: FrameSpec[] = frames([
         selectedModelId="deepseek-v4-flash"
         efforts={EFFORT_OPTIONS}
         selectedEffortId="low"
-      />
+      />,
     ),
   },
   {

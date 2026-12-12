@@ -652,7 +652,8 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
         summaryMeta="共 61 个块 · 约 5.2 万 token"
@@ -671,18 +672,19 @@ const designFrames: FrameSpec[] = frames([
           compareOn: true,
           costHint: '这块之后的内容下一轮要重新读；改完需点顶部「保存并生效」才会写入会话。',
         }}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-context-locked',
     title: '桌面 · 上下文编辑器 · 锁定的内置规则只读视图（快捷回复）',
     width: 1440,
-    height: 900,
+    height: 980,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
         summaryMeta="共 61 个块 · 约 5.2 万 token"
@@ -697,18 +699,19 @@ const designFrames: FrameSpec[] = frames([
           text: '## Quick-reply buttons\nAt the very end of the message, add a `---` separator followed by `[button text]` to provide clickable quick replies.',
           tailNote: '… 共 12 行',
         }}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-context-builtin-list',
     title: '桌面 · 上下文编辑器 · 左侧展开 Avibe 内置规则全部 17 块',
     width: 1440,
-    height: 1000,
+    height: 1120,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
         summaryMeta="共 61 个块 · 约 5.2 万 token"
@@ -723,18 +726,19 @@ const designFrames: FrameSpec[] = frames([
           text: '## Tool use & updates\nCall independent read-only tools in parallel when possible. Treat harness notifications as system updates rather than direct user replies.',
           tailNote: '… 共 48 行',
         }}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-context-system-edit',
     title: '桌面 · 上下文编辑器 · 替换项目说明 AGENTS.md（含系统提示词重读费用）',
     width: 1440,
-    height: 900,
+    height: 980,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
         summaryMeta="共 61 个块 · 约 5.2 万 token"
@@ -752,18 +756,19 @@ const designFrames: FrameSpec[] = frames([
           hasReplacement: true,
           costHint: '系统提示词位于上下文最前面，修改后下一轮需要重新读取全部上下文。',
         }}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-context-tool-pair',
     title: '桌面 · 上下文编辑器 · 工具调用（只读）+ 结果（可编辑）',
     width: 1440,
-    height: 900,
+    height: 980,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
         summaryMeta="共 61 个块 · 约 5.2 万 token"
@@ -780,18 +785,19 @@ const designFrames: FrameSpec[] = frames([
           resultText: '# CloudDoc API 定价说明\n文档地址：https://docs.example.test/pricing\n\n免费版每天最多 1000 次请求，超出后返回限流提示。\n新注册团队默认享有试用期 30 天，到期前可随时升级。',
           costHint: '这块之后的内容下一轮要重新读。',
         }}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-context-insert',
     title: '桌面 · 上下文编辑器 · 添加消息模式（含第一条必须是用户消息规则）',
     width: 1440,
-    height: 900,
+    height: 980,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
         summaryMeta="共 61 个块 · 约 5.2 万 token"
@@ -807,18 +813,19 @@ const designFrames: FrameSpec[] = frames([
           isFirstPosition: true,
           text: '接下来按免费版 1000 次/天、试用期 30 天的口径，对比另外两家的入门档。',
         }}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-context-save-confirm',
     title: '桌面 · 上下文编辑器 · 保存并生效确认弹窗',
     width: 1440,
-    height: 900,
+    height: 980,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
         summaryMeta="共 61 个块 · 约 5.2 万 token"
@@ -843,18 +850,19 @@ const designFrames: FrameSpec[] = frames([
           autoPointName: '改写前 · 今天 02:31',
           costLine: '改动位置之后的约 3.1 万 token 下一轮要重新读，约多花 $0.09。',
         }}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-context-stale',
     title: '桌面 · 上下文编辑器 · 保存被拒（会话有新消息，保留未保存修改）',
     width: 1440,
-    height: 900,
+    height: 980,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/ses_c0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
         summaryMeta="共 61 个块 · 约 5.2 万 token"
@@ -873,18 +881,19 @@ const designFrames: FrameSpec[] = frames([
           compareOn: true,
           costHint: '刷新后将合并最新消息并保留你未保存的 3 处修改。',
         }}
-      />
+      />,
     ),
   },
   {
     name: 'desktop-context-running',
     title: '桌面 · 上下文编辑器 · 会话运行中只读态',
     width: 1440,
-    height: 900,
+    height: 920,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/ses_q4n7v2m9k3p',
     fixtures: baseFixtures,
-    render: () => (
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="定价对比整理"
         summaryMeta="共 42 个块 · 约 3.6 万 token"
@@ -898,7 +907,7 @@ const designFrames: FrameSpec[] = frames([
           tokensLabel: '约 180 token',
           text: '查到了：CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。',
         }}
-      />
+      />,
     ),
   },
   {
@@ -909,7 +918,10 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: '/settings/experimental/source-filter/context',
     fixtures: baseFixtures,
-    render: () => <DesktopContextSessionPicker query="" sessions={SESSION_CANDIDATES} />,
+    render: settingsPage(
+      'experimental/source-filter/context',
+      <DesktopContextSessionPicker query="" sessions={SESSION_CANDIDATES} />,
+    ),
   },
   {
     name: 'desktop-conversation-edited',

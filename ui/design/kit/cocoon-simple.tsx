@@ -5,7 +5,6 @@ import React from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
-  Bell,
   BookOpen,
   Check,
   CheckCircle2,
@@ -13,21 +12,9 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsUpDown,
-  Cpu,
   Filter,
-  FlaskConical,
-  Layers,
   ListChecks,
-  MessageSquare,
-  MonitorSmartphone,
-  Package,
-  Plug,
-  Server,
-  Settings,
-  ShieldCheck,
-  Stethoscope,
   TriangleAlert,
-  X,
 } from 'lucide-react';
 import clsx from 'clsx';
 
@@ -112,7 +99,7 @@ const RadioCircle: React.FC<{ selected: boolean }> = ({ selected }) => (
   <span
     aria-hidden
     className={clsx(
-      'mt-0.5 flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-colors',
+      'mt-0.5 flex size-4.5 shrink-0 items-center justify-center rounded-full border transition-colors',
       selected ? 'border-transparent bg-mint' : 'border-border-strong bg-surface-3',
     )}
   >
@@ -169,7 +156,7 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
       <a
         href="#experimental"
         onClick={(e) => e.preventDefault()}
-        className="inline-flex min-h-11 w-fit items-center gap-1.5 text-[12.5px] font-medium text-muted hover:text-foreground"
+        className="inline-flex min-h-11 w-fit items-center gap-1.5 text-xs font-medium text-muted hover:text-foreground"
       >
         <ArrowLeft className="size-3.5" />
         {t('settings.sections.experimental')}
@@ -229,7 +216,7 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
               { id: 'advanced', label: '高级（写脚本）' },
             ]}
           />
-          <p className="mt-2.5 text-[12px] leading-relaxed text-muted">
+          <p className="mt-2.5 text-xs leading-relaxed text-muted">
             简单：勾选工具、写一段改写要求，由你选的模型帮你改写。高级：用你自己的脚本。
           </p>
         </section>
@@ -261,16 +248,16 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
                       <Checkbox presentational checked={checked} className="mt-0.5" />
                       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                         <span className="flex flex-wrap items-baseline gap-1.5">
-                          <span className="text-[13px] font-medium text-foreground">{tool.name}</span>
-                          <span className="font-mono text-[11.5px] text-muted">({tool.id})</span>
+                          <span className="text-sm font-medium text-foreground">{tool.name}</span>
+                          <span className="font-mono text-xs text-muted">({tool.id})</span>
                         </span>
-                        <span className="text-[12px] leading-snug text-muted">{tool.description}</span>
+                        <span className="text-xs leading-snug text-muted">{tool.description}</span>
                       </span>
                     </button>
                   );
                 })}
               </div>
-              <div className="border-t border-border bg-surface-wash/60 px-4 py-2.5 text-[11.5px] leading-relaxed text-muted md:px-5">
+              <div className="border-t border-border bg-surface-wash/60 px-4 py-2.5 text-xs leading-relaxed text-muted md:px-5">
                 图片、网址、错误标记、命令本身和退出码不会被改动。
               </div>
             </SettingsPanel>
@@ -282,17 +269,18 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
                   type="button"
                   onClick={noop}
                   aria-haspopup="dialog"
-                  className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border border-cyan/40 bg-surface-2 px-3.5 py-2.5 text-left text-[13px] shadow-elevation-0 transition-colors hover:bg-cyan/[0.06] sm:w-fit sm:min-w-[280px]"
+                  className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border border-cyan/40 bg-surface-2 px-3.5 py-2.5 text-left text-sm shadow-elevation-0 transition-colors hover:bg-cyan/10 sm:w-fit sm:min-w-72"
                 >
                   <span className="flex min-w-0 items-center gap-1.5 truncate">
                     <span className="truncate font-semibold text-foreground">{modelLabel}</span>
-                    <span className="shrink-0 text-[12px] text-muted before:mr-1.5 before:content-['·']">
+                    <span className="text-muted" aria-hidden>·</span>
+                    <span className="shrink-0 text-xs text-muted">
                       {effortLabel}
                     </span>
                   </span>
                   <ChevronDown className="size-4 shrink-0 text-muted" />
                 </button>
-                <p className="text-[12px] leading-relaxed text-muted">
+                <p className="text-xs leading-relaxed text-muted">
                   选择与会话里相同的模型菜单；越小越快，通常选快的小模型。
                 </p>
               </div>
@@ -307,9 +295,9 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
                   rows={4}
                   placeholder={PROMPT_PLACEHOLDER}
                   aria-label="改写要求"
-                  className="min-h-[104px] resize-none text-[13px] leading-relaxed"
+                  className="min-h-28 resize-none text-sm leading-relaxed"
                 />
-                <div className="flex items-center justify-between gap-2 text-[11.5px] text-muted">
+                <div className="flex items-center justify-between gap-2 text-xs text-muted">
                   <span>对勾选的所有工具统一生效</span>
                   <span className="font-mono tabular-nums">{prompt.length}/2000</span>
                 </div>
@@ -319,7 +307,7 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
                   type="button"
                   aria-expanded={rulesExpanded}
                   onClick={noop}
-                  className="flex min-h-11 w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-[12.5px] font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground md:px-5"
+                  className="flex min-h-11 w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground md:px-5"
                 >
                   <span>系统固定附加的规则</span>
                   <ChevronDown
@@ -330,7 +318,7 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
                   />
                 </button>
                 {rulesExpanded && (
-                  <div className="border-t border-border bg-surface-wash/60 px-4 py-3 text-[12px] leading-relaxed text-muted md:px-5">
+                  <div className="border-t border-border bg-surface-wash/60 px-4 py-3 text-xs leading-relaxed text-muted md:px-5">
                     {FIXED_SYSTEM_RULES}
                   </div>
                 )}
@@ -348,7 +336,7 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
                   className="flex min-h-12 w-full items-start gap-3 border-b border-border px-4 py-3 text-left transition-colors hover:bg-surface-wash md:px-5"
                 >
                   <RadioCircle selected={failPolicy === 'block'} />
-                  <span className="text-[13px] font-medium leading-snug text-foreground">
+                  <span className="text-sm font-medium leading-snug text-foreground">
                     拦下这次调用（默认，Agent 看不到原文）
                   </span>
                 </button>
@@ -360,12 +348,12 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
                   className="flex min-h-12 w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-surface-wash md:px-5"
                 >
                   <RadioCircle selected={failPolicy === 'passthrough'} />
-                  <span className="text-[13px] font-medium leading-snug text-foreground">
+                  <span className="text-sm font-medium leading-snug text-foreground">
                     放行原文
                   </span>
                 </button>
               </div>
-              <div className="border-t border-border bg-surface-wash/60 px-4 py-2.5 text-[11.5px] leading-relaxed text-muted md:px-5">
+              <div className="border-t border-border bg-surface-wash/60 px-4 py-2.5 text-xs leading-relaxed text-muted md:px-5">
                 模型超时、拒绝或改坏格式都算失败。
               </div>
             </SettingsPanel>
@@ -373,13 +361,13 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
             {/* B5. Diff logs summary */}
             <SettingsPanel title="改写对照记录">
               <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between md:px-5">
-                <span className="text-[13px] font-medium text-foreground">{logSummary}</span>
+                <span className="text-sm font-medium text-foreground">{logSummary}</span>
                 <div className="flex items-center gap-2">
                   <Button
                     type="button"
                     variant="outline"
                     disabled={!hasLogs}
-                    className="min-h-11 flex-1 px-4 text-[13px] sm:flex-initial"
+                    className="min-h-11 flex-1 px-4 text-sm sm:flex-initial"
                   >
                     查看对照
                   </Button>
@@ -387,13 +375,13 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
                     type="button"
                     variant="destructive-soft"
                     disabled={!hasLogs}
-                    className="min-h-11 px-4 text-[13px]"
+                    className="min-h-11 px-4 text-sm"
                   >
                     清空
                   </Button>
                 </div>
               </div>
-              <div className="border-t border-border bg-surface-wash/60 px-4 py-2.5 text-[11.5px] leading-relaxed text-muted md:px-5">
+              <div className="border-t border-border bg-surface-wash/60 px-4 py-2.5 text-xs leading-relaxed text-muted md:px-5">
                 只保存在这台机器上，只有你能看；含文件内容和命令输出。
               </div>
             </SettingsPanel>
@@ -401,14 +389,14 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
             {/* B6. Save bar */}
             <section className="flex flex-col gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0 sm:flex-row sm:items-center sm:justify-between md:px-5">
               {saveHint ? (
-                <span className="text-[12.5px] leading-snug text-muted">{saveHint}</span>
+                <span className="text-xs leading-snug text-muted">{saveHint}</span>
               ) : unsavedChanges ? (
-                <span className="inline-flex items-center gap-2 text-[12.5px] font-medium text-gold-ink">
+                <span className="inline-flex items-center gap-2 text-xs font-medium text-gold-ink">
                   <span className="size-2 shrink-0 rounded-full bg-gold" aria-hidden />
                   有未保存的修改
                 </span>
               ) : (
-                <span className="text-[12.5px] text-muted">修改会在保存后生效</span>
+                <span className="text-xs text-muted">修改会在保存后生效</span>
               )}
               <Button
                 type="button"
@@ -421,7 +409,7 @@ export const CocoonSourceFilterPage: React.FC<CocoonSourceFilterPageProps> = ({
             </section>
 
             {/* B7. Footer note */}
-            <p className="px-1 text-[12px] leading-relaxed text-muted">
+            <p className="px-1 text-xs leading-relaxed text-muted">
               改写在每次工具返回后进行，每次约多等 2–50 秒；只在需要的会话里开。
             </p>
           </>
@@ -459,19 +447,19 @@ export const CocoonModelPickerSheet: React.FC<CocoonModelPickerSheetProps> = ({
     <div
       role="dialog"
       aria-label="选择改写模型"
-      className="fixed inset-x-0 bottom-0 z-50 flex max-h-[82dvh] flex-col rounded-t-2xl border-t border-edge bg-card pb-[env(safe-area-inset-bottom)] shadow-elevation-3-up"
+      className="fixed inset-x-0 bottom-0 z-50 flex max-h-5/6 flex-col rounded-t-2xl border-t border-edge bg-card shadow-elevation-3-up"
     >
       <div className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-border-strong" aria-hidden />
 
       <div className="flex flex-col gap-0.5 px-4 pb-3 pt-3">
-        <h2 className="text-[16px] font-bold leading-tight text-foreground">选择改写模型</h2>
-        <p className="text-[12px] leading-snug text-muted">来自模型中心 · 通常选快的小模型</p>
+        <h2 className="text-base font-bold leading-tight text-foreground">选择改写模型</h2>
+        <p className="text-xs leading-snug text-muted">来自模型中心 · 通常选快的小模型</p>
       </div>
 
       {/* Model column matching AgentRoutePickerMenu compact list */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto border-t border-border">
         <div className="flex flex-col gap-0.5 p-2">
-          <div className="px-2 pb-1 pt-0.5 text-[10px] font-bold uppercase tracking-[0.1em] text-muted">
+          <div className="px-2 pb-1 pt-0.5 text-2xs font-bold uppercase tracking-wider text-muted">
             模型
           </div>
           {models.map((item) => {
@@ -483,10 +471,10 @@ export const CocoonModelPickerSheet: React.FC<CocoonModelPickerSheetProps> = ({
                 onClick={noop}
               >
                 <span className="flex min-h-9 min-w-0 flex-1 flex-col justify-center py-0.5">
-                  <span className="whitespace-normal break-words text-[13px] font-semibold leading-snug">
+                  <span className="whitespace-normal break-words text-sm font-semibold leading-snug">
                     <ModelName label={item.label} />
                   </span>
-                  <span className="whitespace-normal break-words font-mono text-[10.5px] leading-snug text-muted">
+                  <span className="whitespace-normal break-words font-mono text-2xs leading-snug text-muted">
                     {item.id}
                   </span>
                 </span>
@@ -498,7 +486,7 @@ export const CocoonModelPickerSheet: React.FC<CocoonModelPickerSheetProps> = ({
 
         {/* Effort radio group matching AgentRoutePickerMenu compact chips (44px tap targets) */}
         <div className="border-t border-border p-3">
-          <div className="pb-2 text-[10px] font-bold uppercase tracking-[0.1em] text-muted">
+          <div className="pb-2 text-2xs font-bold uppercase tracking-wider text-muted">
             思考强度
           </div>
           <div
@@ -516,7 +504,7 @@ export const CocoonModelPickerSheet: React.FC<CocoonModelPickerSheetProps> = ({
                   aria-checked={active}
                   onClick={noop}
                   className={clsx(
-                    'flex min-h-11 flex-1 items-center justify-center whitespace-nowrap rounded-[4px] border px-2 text-[12.5px] transition-colors',
+                    'flex min-h-11 flex-1 items-center justify-center whitespace-nowrap rounded-xs border px-2 text-xs transition-colors',
                     active
                       ? 'border-cyan/40 bg-cyan-soft font-bold text-cyan-ink'
                       : 'border-transparent font-medium text-muted hover:text-foreground',
@@ -535,7 +523,7 @@ export const CocoonModelPickerSheet: React.FC<CocoonModelPickerSheetProps> = ({
         <button
           type="button"
           onClick={noop}
-          className="flex h-12 w-full items-center justify-center rounded-xl border border-edge bg-surface text-[14px] font-semibold text-foreground shadow-elevation-0 transition-colors hover:bg-surface-wash"
+          className="flex h-12 w-full items-center justify-center rounded-xl border border-edge bg-surface text-sm font-semibold text-foreground shadow-elevation-0 transition-colors hover:bg-surface-wash"
         >
           完成
         </button>
@@ -569,18 +557,18 @@ export const CocoonLogListPage: React.FC<CocoonLogListPageProps> = ({
       <button
         type="button"
         onClick={noop}
-        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg pr-2 text-[13px] font-medium text-muted hover:text-foreground"
+        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg pr-2 text-sm font-medium text-muted hover:text-foreground"
       >
         <ArrowLeft className="size-4" />
         返回
       </button>
-      <h1 className="truncate text-[16px] font-bold text-foreground">改写对照记录</h1>
-      <Button type="button" variant="destructive-soft" className="min-h-11 px-3.5 text-[13px]">
+      <h1 className="truncate text-base font-bold text-foreground">改写对照记录</h1>
+      <Button type="button" variant="destructive-soft" className="min-h-11 px-3.5 text-sm">
         清空
       </Button>
     </div>
 
-    <p className="text-[12.5px] leading-relaxed text-muted">{summary}</p>
+    <p className="text-xs leading-relaxed text-muted">{summary}</p>
 
     {/* Filter chips (44px tap targets) */}
     <div role="radiogroup" aria-label="按结果筛选" className="flex flex-wrap gap-2">
@@ -594,7 +582,7 @@ export const CocoonLogListPage: React.FC<CocoonLogListPageProps> = ({
             aria-checked={active}
             onClick={noop}
             className={clsx(
-              'inline-flex min-h-11 items-center rounded-full border px-3.5 text-[12.5px] transition-colors',
+              'inline-flex min-h-11 items-center rounded-full border px-3.5 text-xs transition-colors',
               active
                 ? 'border-mint/40 bg-mint-soft font-semibold text-mint-ink'
                 : 'border-edge bg-field font-medium text-muted hover:bg-field-hover hover:text-foreground',
@@ -618,17 +606,17 @@ export const CocoonLogListPage: React.FC<CocoonLogListPageProps> = ({
               type="button"
               onClick={noop}
               className={clsx(
-                'flex min-h-[72px] w-full items-center gap-3 border-b border-border px-4 py-3 text-left transition-colors last:border-b-0 hover:bg-surface-wash',
-                isFailed && 'bg-destructive/[0.04]',
+                'flex min-h-18 w-full items-center gap-3 border-b border-border px-4 py-3 text-left transition-colors last:border-b-0 hover:bg-surface-wash',
+                isFailed && 'bg-destructive/5',
               )}
             >
               <span className="flex min-w-0 flex-1 flex-col gap-1.5">
                 <span className="flex items-center justify-between gap-2">
                   <span className="flex min-w-0 items-center gap-1.5">
-                    <span className="shrink-0 rounded border border-edge bg-field px-1.5 py-0.5 text-[11px] font-medium text-foreground">
+                    <span className="shrink-0 rounded border border-edge bg-field px-1.5 py-0.5 text-xs font-medium text-foreground">
                       {entry.toolLabel}
                     </span>
-                    <span className="truncate text-[13px] font-medium text-foreground">
+                    <span className="truncate text-sm font-medium text-foreground">
                       「{entry.sessionTitle}」
                     </span>
                   </span>
@@ -636,7 +624,7 @@ export const CocoonLogListPage: React.FC<CocoonLogListPageProps> = ({
                     {outcome.label}
                   </Badge>
                 </span>
-                <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-muted">
+                <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted">
                   <span>{entry.time}</span>
                   <span aria-hidden>·</span>
                   <span>{entry.model}</span>
@@ -679,12 +667,12 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
         <button
           type="button"
           onClick={noop}
-          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg pr-2 text-[13px] font-medium text-muted hover:text-foreground"
+          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg pr-2 text-sm font-medium text-muted hover:text-foreground"
         >
           <ArrowLeft className="size-4" />
           返回
         </button>
-        <h1 className="truncate text-[16px] font-bold text-foreground">改写对照详情</h1>
+        <h1 className="truncate text-base font-bold text-foreground">改写对照详情</h1>
         <span className="w-12 shrink-0" aria-hidden />
       </div>
 
@@ -692,10 +680,10 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
       <section className="flex flex-col gap-3 rounded-xl border border-edge bg-surface p-4 shadow-elevation-0">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="shrink-0 rounded border border-edge bg-field px-2 py-0.5 text-[12px] font-medium text-foreground">
+            <span className="shrink-0 rounded border border-edge bg-field px-2 py-0.5 text-xs font-medium text-foreground">
               {entry.toolLabel}
             </span>
-            <span className="text-[12.5px] tabular-nums text-muted">{entry.time}</span>
+            <span className="text-xs tabular-nums text-muted">{entry.time}</span>
           </div>
           <Badge variant={outcome.variant} className="shrink-0">
             {outcome.label}
@@ -708,16 +696,16 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
           onClick={noop}
           className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border border-edge bg-field px-3 py-2 text-left transition-colors hover:bg-field-hover"
         >
-          <span className="truncate text-[13px] font-medium text-foreground">
+          <span className="truncate text-sm font-medium text-foreground">
             会话「{entry.sessionTitle}」
           </span>
-          <span className="inline-flex shrink-0 items-center gap-0.5 text-[12px] font-medium text-cyan-ink">
+          <span className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-cyan-ink">
             回到会话
             <ChevronRight className="size-3.5" />
           </span>
         </button>
 
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
           <span>{entry.model}</span>
           <span aria-hidden>·</span>
           <span className="tabular-nums">用时 {entry.duration}</span>
@@ -729,7 +717,7 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
           {/* Failure reason */}
           <div
             role="alert"
-            className="flex items-start gap-2.5 rounded-xl border border-destructive/40 bg-destructive/[0.08] px-4 py-3 text-[12.5px] leading-relaxed text-destructive-ink"
+            className="flex items-start gap-2.5 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs leading-relaxed text-destructive-ink"
           >
             <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
             <span>{failedReason}</span>
@@ -737,7 +725,7 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
 
           {/* Original text only */}
           <SettingsPanel title="改写前">
-            <pre className="whitespace-pre-wrap break-words px-4 py-3.5 font-mono text-[12px] leading-relaxed text-foreground">
+            <pre className="whitespace-pre-wrap break-words px-4 py-3.5 font-mono text-xs leading-relaxed text-foreground">
               {rawBeforeText}
             </pre>
           </SettingsPanel>
@@ -762,7 +750,7 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
             aria-label="改写对照内容"
             className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0"
           >
-            <div className="flex flex-col divide-y divide-border/50 font-sans text-[12.5px] leading-[1.6]">
+            <div className="flex flex-col divide-y divide-border/50 font-sans text-xs leading-relaxed">
               {(diffLines ?? []).map((line, index) => {
                 if (line.kind === 'fold') {
                   return (
@@ -770,7 +758,7 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
                       key={index}
                       type="button"
                       onClick={noop}
-                      className="flex min-h-11 w-full items-center justify-center gap-1.5 bg-field px-3 py-2 text-[12px] font-medium text-muted transition-colors hover:bg-field-hover hover:text-foreground"
+                      className="flex min-h-11 w-full items-center justify-center gap-1.5 bg-field px-3 py-2 text-xs font-medium text-muted transition-colors hover:bg-field-hover hover:text-foreground"
                     >
                       <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden />
                       <span>… {line.count} 行没有改动 …</span>
@@ -781,11 +769,11 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
                   return (
                     <div
                       key={index}
-                      className="flex items-start border-l-2 border-destructive bg-destructive/[0.10] pr-3.5 py-2"
+                      className="flex items-start border-l-2 border-destructive bg-destructive/10 pr-3.5 py-2"
                     >
                       <span
                         aria-label="删除"
-                        className="w-7 shrink-0 select-none text-center font-mono text-[13px] font-bold text-destructive-ink"
+                        className="w-7 shrink-0 select-none text-center font-mono text-sm font-bold text-destructive-ink"
                       >
                         −
                       </span>
@@ -799,11 +787,11 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
                   return (
                     <div
                       key={index}
-                      className="flex items-start border-l-2 border-mint bg-mint/[0.12] pr-3.5 py-2"
+                      className="flex items-start border-l-2 border-mint bg-mint/15 pr-3.5 py-2"
                     >
                       <span
                         aria-label="新增"
-                        className="w-7 shrink-0 select-none text-center font-mono text-[13px] font-bold text-mint-ink"
+                        className="w-7 shrink-0 select-none text-center font-mono text-sm font-bold text-mint-ink"
                       >
                         +
                       </span>
@@ -815,7 +803,7 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
                 }
                 return (
                   <div key={index} className="flex items-start pr-3.5 py-2">
-                    <span aria-hidden className="w-7 shrink-0 select-none text-center font-mono text-[12px] text-muted">
+                    <span aria-hidden className="w-7 shrink-0 select-none text-center font-mono text-xs text-muted">
                       {' '}
                     </span>
                     <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-muted">
@@ -831,7 +819,7 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
 
       {/* Footer: retention notice + delete action */}
       <section className="flex flex-col gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0 sm:flex-row sm:items-center sm:justify-between">
-        <span className="text-[12px] text-muted">这条记录会在 7 天后自动删除</span>
+        <span className="text-xs text-muted">这条记录会在 7 天后自动删除</span>
         <Button type="button" variant="destructive-soft" className="min-h-11 w-full px-4 sm:w-auto">
           删除这条
         </Button>
@@ -860,7 +848,7 @@ export const CocoonSessionChipPreview: React.FC<CocoonSessionChipPreviewProps> =
 }) => (
   <div className="flex h-full min-h-0 flex-col bg-background">
     {/* Mobile chat top bar */}
-    <header className="flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b border-border bg-surface px-3 pt-[env(safe-area-inset-top)]">
+    <header className="flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-3">
       <div className="flex min-w-0 items-center gap-1.5">
         <button
           type="button"
@@ -870,9 +858,9 @@ export const CocoonSessionChipPreview: React.FC<CocoonSessionChipPreviewProps> =
         >
           <ChevronLeft className="size-5" />
         </button>
-        <span className="truncate text-[14px] font-semibold text-foreground">{sessionTitle}</span>
+        <span className="truncate text-sm font-semibold text-foreground">{sessionTitle}</span>
       </div>
-      <span className="shrink-0 rounded-full border border-edge bg-field px-2.5 py-1 text-[11px] font-medium text-muted">
+      <span className="shrink-0 rounded-full border border-edge bg-field px-2.5 py-1 text-xs font-medium text-muted">
         Vibey
       </span>
     </header>
@@ -880,18 +868,18 @@ export const CocoonSessionChipPreview: React.FC<CocoonSessionChipPreviewProps> =
     {/* Transcript body */}
     <main className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-3.5 py-4">
       {/* User message */}
-      <div className="ml-auto max-w-[85%] rounded-2xl rounded-tr-sm border border-mint/25 bg-mint-soft px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground">
+      <div className="ml-auto max-w-5/6 rounded-2xl rounded-tr-sm border border-mint/25 bg-mint-soft px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
         {userPrompt}
       </div>
 
       {/* Execution process card containing shipped HostedToolRow + proposed rewrite link */}
       <div className="flex flex-col overflow-hidden rounded-xl border border-mint/25 bg-surface shadow-elevation-0">
-        <div className="flex items-center justify-between gap-2 border-b border-border bg-mint/[0.07] px-3 py-2 text-[12px]">
+        <div className="flex items-center justify-between gap-2 border-b border-border bg-mint/10 px-3 py-2 text-xs">
           <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
             <CheckCircle2 className="size-3.5 shrink-0 text-mint-ink" aria-hidden />
             执行过程 · 2 步
           </span>
-          <span className="text-[11px] tabular-nums text-muted">44.7 秒</span>
+          <span className="text-xs tabular-nums text-muted">44.7 秒</span>
         </div>
 
         <div className="flex flex-col gap-1 p-2">
@@ -901,14 +889,14 @@ export const CocoonSessionChipPreview: React.FC<CocoonSessionChipPreviewProps> =
           {/* Step 2: shipped HostedToolRow + result snippet + proposed rewrite link directly under result */}
           <div className="flex flex-col">
             <HostedToolRow card={fetchCard} />
-            <div className="mx-1.5 mb-1 mt-0.5 overflow-hidden rounded-md border border-edge bg-foreground/[0.03] shadow-elevation-0">
-              <div className="px-3 py-2 text-[12px] leading-relaxed text-muted">
+            <div className="mx-1.5 mb-1 mt-0.5 overflow-hidden rounded-md border border-edge bg-foreground/5 shadow-elevation-0">
+              <div className="px-3 py-2 text-xs leading-relaxed text-muted">
                 {fetchResultSnippet}
               </div>
               <button
                 type="button"
                 onClick={noop}
-                className="flex min-h-11 w-full items-center justify-between gap-2 border-t border-border bg-surface-wash/60 px-3 py-2 text-left text-[12px] transition-colors hover:bg-surface-wash"
+                className="flex min-h-11 w-full items-center justify-between gap-2 border-t border-border bg-surface-wash/60 px-3 py-2 text-left text-xs transition-colors hover:bg-surface-wash"
               >
                 <span className="inline-flex min-w-0 items-center gap-1.5">
                   <Filter className="size-3.5 shrink-0 text-cyan-ink" aria-hidden />
@@ -924,14 +912,14 @@ export const CocoonSessionChipPreview: React.FC<CocoonSessionChipPreviewProps> =
       </div>
 
       {/* Agent reply */}
-      <div className="rounded-2xl border border-edge bg-surface px-3.5 py-3 text-[13.5px] leading-relaxed text-foreground shadow-elevation-0">
+      <div className="rounded-2xl border border-edge bg-surface px-3.5 py-3 text-sm leading-relaxed text-foreground shadow-elevation-0">
         {agentReply}
       </div>
     </main>
 
     {/* Quiet mobile composer bar */}
-    <footer className="shrink-0 border-t border-border bg-surface px-3.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-2.5">
-      <div className="flex h-11 items-center rounded-xl border border-edge bg-field px-3.5 text-[13px] text-muted">
+    <footer className="shrink-0 border-t border-border bg-surface px-3.5 pb-3 pt-2.5">
+      <div className="flex h-11 items-center rounded-xl border border-edge bg-field px-3.5 text-sm text-muted">
         发送消息…
       </div>
     </footer>
@@ -940,89 +928,8 @@ export const CocoonSessionChipPreview: React.FC<CocoonSessionChipPreviewProps> =
 
 /* ============================================================================
  * Desktop views for Part 1 (Simple mode, Master-detail Logs, Popover, Session)
+ * Rendered inside the shipped SettingsLayout via `settingsPage(...)`.
  * ========================================================================== */
-
-const DESKTOP_SETTINGS_RAIL = [
-  { label: '常规', icon: Settings },
-  { label: '通知', icon: Bell },
-  { label: '后端', icon: Server, group: 'AGENT' },
-  { label: '模型', icon: Cpu },
-  { label: '消息', icon: MessageSquare },
-  { label: '设备', icon: MonitorSmartphone, group: '连接' },
-  { label: '通讯平台', icon: Plug },
-  { label: '服务', icon: Layers, group: '系统' },
-  { label: '依赖', icon: Package },
-  { label: '诊断与日志', icon: Stethoscope },
-  { label: '访问', icon: ShieldCheck },
-  { label: '实验性', icon: FlaskConical, active: true },
-] as const;
-
-/** Full-width desktop Settings shell (same header & 196px rail as SettingsLayout, fluid main area like Model Hub). */
-export const DesktopSettingsFluidShell: React.FC<{
-  crumb?: string;
-  children: React.ReactNode;
-}> = ({ crumb = '实验性', children }) => (
-  <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background text-foreground">
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-4">
-      <div className="flex items-center gap-2 text-[13px] font-semibold text-foreground">
-        <Settings className="size-4 text-mint-ink" aria-hidden />
-        <span>设置</span>
-        <span className="text-border-strong">/</span>
-        <span className="font-normal text-muted">{crumb}</span>
-      </div>
-      <button
-        type="button"
-        aria-label="关闭设置"
-        onClick={noop}
-        className="grid size-8 place-items-center rounded-lg text-muted hover:bg-wash hover:text-foreground"
-      >
-        <X className="size-4" />
-      </button>
-    </header>
-
-    <div className="flex min-h-0 flex-1">
-      <nav
-        aria-label="设置导航"
-        className="flex w-[196px] shrink-0 flex-col border-r border-border bg-surface/70 px-2 py-3"
-      >
-        <div className="mb-2 flex min-h-10 items-center gap-2.5 rounded-[9px] px-2.5 text-[13.5px] text-foreground">
-          <ArrowLeft className="size-4 shrink-0" aria-hidden />
-          <span>返回应用</span>
-        </div>
-        <div className="flex flex-1 flex-col gap-0.5 overflow-y-auto">
-          {DESKTOP_SETTINGS_RAIL.map((item) => {
-            const Icon = item.icon;
-            const active = 'active' in item && item.active;
-            return (
-              <React.Fragment key={item.label}>
-                {'group' in item && item.group && (
-                  <div className="px-2 pb-1 pt-2.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-muted">
-                    {item.group}
-                  </div>
-                )}
-                <div
-                  className={clsx(
-                    'flex min-h-[34px] items-center gap-2 rounded-[9px] px-2.5 text-[12.5px]',
-                    active
-                      ? 'bg-mint-soft font-semibold text-foreground'
-                      : 'font-medium text-muted',
-                  )}
-                >
-                  <Icon className={clsx('size-3.5 shrink-0', active ? 'text-mint-ink' : 'text-muted')} />
-                  <span>{item.label}</span>
-                </div>
-              </React.Fragment>
-            );
-          })}
-        </div>
-      </nav>
-
-      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {children}
-      </main>
-    </div>
-  </div>
-);
 
 export type SideBySideDiffRow =
   | { kind: 'context'; text: string }
@@ -1034,11 +941,11 @@ const SideBySideDiffTable: React.FC<{
   compact?: boolean;
 }> = ({ rows, compact = false }) => (
   <div className="overflow-hidden rounded-lg border border-edge bg-surface shadow-elevation-0">
-    <div className="grid grid-cols-2 border-b border-border bg-surface-wash/60 text-[11px] font-semibold text-muted">
+    <div className="grid grid-cols-2 border-b border-border bg-surface-wash/60 text-xs font-semibold text-muted">
       <div className="border-r border-border px-3 py-1.5">改写前</div>
       <div className="px-3 py-1.5">改写后</div>
     </div>
-    <div className={clsx('flex flex-col divide-y divide-border/50', compact ? 'text-[11.5px] leading-[1.55]' : 'text-[12.5px] leading-[1.6]')}>
+    <div className={clsx('flex flex-col divide-y divide-border/50', compact ? 'text-xs leading-relaxed' : 'text-xs leading-relaxed')}>
       {rows.map((row, idx) => {
         if (row.kind === 'fold') {
           return (
@@ -1046,7 +953,7 @@ const SideBySideDiffTable: React.FC<{
               key={idx}
               type="button"
               onClick={noop}
-              className="flex min-h-9 w-full items-center justify-center gap-1.5 bg-field px-3 py-1.5 text-[11.5px] font-medium text-muted hover:bg-field-hover hover:text-foreground"
+              className="flex min-h-9 w-full items-center justify-center gap-1.5 bg-field px-3 py-1.5 text-xs font-medium text-muted hover:bg-field-hover hover:text-foreground"
             >
               <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden />
               <span>… {row.count} 行没有改动 …</span>
@@ -1056,7 +963,7 @@ const SideBySideDiffTable: React.FC<{
         if (row.kind === 'change') {
           return (
             <div key={idx} className="grid grid-cols-2">
-              <div className="flex items-start border-r border-border border-l-2 border-l-destructive bg-destructive/[0.10] py-1.5 pr-2.5">
+              <div className="flex items-start border-r border-border border-l-2 border-l-destructive bg-destructive/10 py-1.5 pr-2.5">
                 <span aria-label="删除" className="w-6 shrink-0 select-none text-center font-mono font-bold text-destructive-ink">
                   −
                 </span>
@@ -1064,7 +971,7 @@ const SideBySideDiffTable: React.FC<{
                   {row.before}
                 </span>
               </div>
-              <div className="flex items-start border-l-2 border-l-mint bg-mint/[0.12] py-1.5 pr-2.5">
+              <div className="flex items-start border-l-2 border-l-mint bg-mint/15 py-1.5 pr-2.5">
                 <span aria-label="新增" className="w-6 shrink-0 select-none text-center font-mono font-bold text-mint-ink">
                   +
                 </span>
@@ -1128,63 +1035,63 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
   const activeLog = recentLogs.find((item) => item.id === selectedLogId) ?? recentLogs[0];
 
   return (
-    <DesktopSettingsFluidShell crumb="实验性 / 信息茧房">
+    <div className="flex flex-col gap-4">
       {/* Compact top control bar: title + master switch + scope + mode */}
-      <div className="shrink-0 border-b border-border bg-surface/60 px-6 py-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
+      <div className="rounded-xl border border-edge bg-surface px-5 py-3.5 shadow-elevation-0">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               onClick={noop}
-              className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted hover:bg-wash hover:text-foreground"
+              className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted hover:bg-wash hover:text-foreground"
             >
               <ArrowLeft className="size-3.5" />
               实验性
             </button>
-            <h1 className="text-[19px] font-bold tracking-[-0.3px] text-foreground">信息茧房</h1>
+            <h1 className="text-lg font-bold tracking-tight text-foreground">信息茧房</h1>
             <ToggleSwitch enabled onClick={noop} label="启用信息茧房" />
             <a
               href="#guide"
               onClick={(e) => e.preventDefault()}
-              className="inline-flex items-center gap-1 text-[12px] font-medium text-cyan-ink hover:underline"
+              className="inline-flex items-center gap-1 text-xs font-medium text-cyan-ink hover:underline"
             >
               <BookOpen className="size-3.5" />
               脚本怎么写
             </a>
           </div>
 
-          <div className="flex items-center gap-3">
-            {/* Compact inline scope control */}
-            <div className="flex items-center gap-2 rounded-lg border border-edge bg-surface px-2.5 py-1 text-[12px] shadow-elevation-0">
-              <span className="text-muted">适用范围</span>
-              <span className="font-medium text-foreground">指定会话（竞品调研、行业周报）</span>
-              <Button type="button" variant="outline" size="xs" className="h-7 px-2.5 text-[11.5px]">
-                <ListChecks className="size-3" />
-                选择会话
-              </Button>
-            </div>
-            <SegmentedRadio<CocoonMode>
-              value="simple"
-              onChange={noop}
-              ariaLabel="信息茧房模式"
-              className="w-fit"
-              options={[
-                { id: 'simple', label: '简单' },
-                { id: 'advanced', label: '高级（写脚本）' },
-              ]}
-            />
+          <SegmentedRadio<CocoonMode>
+            value="simple"
+            onChange={noop}
+            ariaLabel="信息茧房模式"
+            className="w-fit"
+            options={[
+              { id: 'simple', label: '简单' },
+              { id: 'advanced', label: '高级（写脚本）' },
+            ]}
+          />
+        </div>
+
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
+          <p className="text-xs text-muted">
+            简单：勾选工具、写一段改写要求，由你选的模型帮你改写。高级：用你自己的脚本。
+          </p>
+          <div className="flex items-center gap-2 rounded-lg border border-edge bg-field px-2.5 py-1 text-xs">
+            <span className="text-muted">适用范围</span>
+            <span className="font-medium text-foreground">指定会话（竞品调研、行业周报）</span>
+            <Button type="button" variant="outline" size="xs">
+              <ListChecks className="size-3" />
+              选择会话
+            </Button>
           </div>
         </div>
-        <p className="mt-1.5 text-[12px] text-muted">
-          简单：勾选工具、写一段改写要求，由你选的模型帮你改写。高级：用你自己的脚本。
-        </p>
       </div>
 
-      {/* Two-column body: ~55% Left Form | ~45% Right Live Recent Rewrites */}
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,55%)_minmax(0,45%)] divide-x divide-border">
-        {/* Left column: scrollable form + sticky save bar */}
-        <div className="flex min-h-0 flex-col">
-          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-6 py-4">
+      {/* Two-column body: Left (~58%) Form + sticky save bar | Right (~42%) Live Recent Rewrites */}
+      <div className="grid grid-cols-12 items-start gap-4">
+        {/* Left column: form + bottom save bar */}
+        <div className="col-span-7 flex min-w-0 flex-col gap-3">
+          <div className="flex flex-col gap-3">
             {/* B1. Tools (2x2 compact desktop grid) */}
             <SettingsPanel title="经过改写的工具" className="shrink-0">
               <div className="grid grid-cols-2 divide-x divide-y divide-border">
@@ -1202,16 +1109,16 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                       <Checkbox presentational checked={checked} className="mt-0.5" />
                       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                         <span className="flex flex-wrap items-baseline gap-1">
-                          <span className="text-[13px] font-medium text-foreground">{tool.name}</span>
-                          <span className="font-mono text-[11px] text-muted">({tool.id})</span>
+                          <span className="text-sm font-medium text-foreground">{tool.name}</span>
+                          <span className="font-mono text-xs text-muted">({tool.id})</span>
                         </span>
-                        <span className="text-[11.5px] leading-snug text-muted">{tool.description}</span>
+                        <span className="text-xs leading-snug text-muted">{tool.description}</span>
                       </span>
                     </button>
                   );
                 })}
               </div>
-              <div className="border-t border-border bg-surface-wash/60 px-4 py-2 text-[11.5px] text-muted">
+              <div className="border-t border-border bg-surface-wash/60 px-4 py-2 text-xs text-muted">
                 图片、网址、错误标记、命令本身和退出码不会被改动。
               </div>
             </SettingsPanel>
@@ -1225,15 +1132,16 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                     aria-expanded={modelPickerOpen}
                     onClick={noop}
                     className={clsx(
-                      'flex h-10 min-w-[240px] items-center justify-between gap-3 rounded-lg border px-3 text-left text-[13px] shadow-elevation-0 transition-colors',
+                      'flex h-10 min-w-60 items-center justify-between gap-3 rounded-lg border px-3 text-left text-sm shadow-elevation-0 transition-colors',
                       modelPickerOpen
-                        ? 'border-cyan bg-cyan/[0.08]'
-                        : 'border-cyan/40 bg-surface-2 hover:bg-cyan/[0.06]',
+                        ? 'border-cyan bg-cyan/10'
+                        : 'border-cyan/40 bg-surface-2 hover:bg-cyan/10',
                     )}
                   >
                     <span className="flex min-w-0 items-center gap-1.5 truncate">
                       <span className="truncate font-semibold text-foreground">{modelLabel}</span>
-                      <span className="shrink-0 text-[12px] text-muted before:mr-1.5 before:content-['·']">
+                      <span className="text-muted" aria-hidden>·</span>
+                      <span className="shrink-0 text-xs text-muted">
                         {effortLabel}
                       </span>
                     </span>
@@ -1245,10 +1153,10 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                     <div
                       role="dialog"
                       aria-label="选择改写模型"
-                      className="absolute left-0 top-[calc(100%+6px)] z-50 w-[336px] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2"
+                      className="absolute left-0 top-full mt-1.5 z-50 w-84 overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2"
                     >
                       <div className="flex flex-col gap-0.5 p-1.5">
-                        <div className="px-2 pb-1 pt-0.5 text-[10px] font-bold uppercase tracking-[0.1em] text-muted">
+                        <div className="px-2 pb-1 pt-0.5 text-2xs font-bold uppercase tracking-wider text-muted">
                           模型
                         </div>
                         {models.map((item) => {
@@ -1256,10 +1164,10 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                           return (
                             <RouteItem key={item.id} active={active} onClick={noop}>
                               <span className="flex min-w-0 flex-1 flex-col">
-                                <span className="text-[12.5px] font-semibold leading-snug">
+                                <span className="text-xs font-semibold leading-snug">
                                   <ModelName label={item.label} />
                                 </span>
-                                <span className="font-mono text-[10px] leading-snug text-muted">
+                                <span className="font-mono text-2xs leading-snug text-muted">
                                   {item.id}
                                 </span>
                               </span>
@@ -1269,7 +1177,7 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                         })}
                       </div>
                       <div className="border-t border-border p-2.5">
-                        <div className="pb-1.5 text-[10px] font-bold uppercase tracking-[0.1em] text-muted">
+                        <div className="pb-1.5 text-2xs font-bold uppercase tracking-wider text-muted">
                           思考强度
                         </div>
                         <div
@@ -1287,7 +1195,7 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                                 aria-checked={active}
                                 onClick={noop}
                                 className={clsx(
-                                  'flex h-8 flex-1 items-center justify-center rounded-[4px] border text-[12px] transition-colors',
+                                  'flex h-8 flex-1 items-center justify-center rounded-xs border text-xs transition-colors',
                                   active
                                     ? 'border-cyan/40 bg-cyan-soft font-bold text-cyan-ink'
                                     : 'border-transparent font-medium text-muted hover:text-foreground',
@@ -1302,7 +1210,7 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                     </div>
                   )}
                 </div>
-                <span className="min-w-0 flex-1 text-[12px] leading-snug text-muted">
+                <span className="min-w-0 flex-1 text-xs leading-snug text-muted">
                   选择与会话里相同的模型菜单；越小越快，通常选快的小模型。
                 </span>
               </div>
@@ -1317,9 +1225,9 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                   rows={4}
                   placeholder={PROMPT_PLACEHOLDER}
                   aria-label="改写要求"
-                  className="min-h-[104px] resize-none text-[13px] leading-relaxed"
+                  className="min-h-28 resize-none text-sm leading-relaxed"
                 />
-                <div className="flex items-center justify-between text-[11.5px] text-muted">
+                <div className="flex items-center justify-between text-xs text-muted">
                   <span>对勾选的所有工具统一生效</span>
                   <span className="font-mono tabular-nums">{prompt.length}/2000</span>
                 </div>
@@ -1329,7 +1237,7 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                   type="button"
                   aria-expanded="false"
                   onClick={noop}
-                  className="flex h-10 w-full items-center justify-between px-4 text-left text-[12px] font-medium text-muted hover:bg-surface-wash"
+                  className="flex h-10 w-full items-center justify-between px-4 text-left text-xs font-medium text-muted hover:bg-surface-wash"
                 >
                   <span>系统固定附加的规则</span>
                   <ChevronDown className="size-3.5 text-muted" />
@@ -1348,7 +1256,7 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                   className="flex min-h-12 items-start gap-2.5 px-4 py-2.5 text-left hover:bg-surface-wash"
                 >
                   <RadioCircle selected={failPolicy === 'block'} />
-                  <span className="text-[12.5px] font-medium leading-snug text-foreground">
+                  <span className="text-xs font-medium leading-snug text-foreground">
                     拦下这次调用（默认，Agent 看不到原文）
                   </span>
                 </button>
@@ -1360,25 +1268,25 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                   className="flex min-h-12 items-start gap-2.5 px-4 py-2.5 text-left hover:bg-surface-wash"
                 >
                   <RadioCircle selected={failPolicy === 'passthrough'} />
-                  <span className="text-[12.5px] font-medium leading-snug text-foreground">
+                  <span className="text-xs font-medium leading-snug text-foreground">
                     放行原文
                   </span>
                 </button>
               </div>
-              <div className="border-t border-border bg-surface-wash/60 px-4 py-2 text-[11.5px] text-muted">
+              <div className="border-t border-border bg-surface-wash/60 px-4 py-2 text-xs text-muted">
                 模型超时、拒绝或改坏格式都算失败。
               </div>
             </SettingsPanel>
           </div>
 
           {/* Sticky bottom save bar */}
-          <div className="flex shrink-0 items-center justify-between gap-4 border-t border-border bg-surface px-6 py-3">
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-edge bg-surface px-4 py-3 shadow-elevation-0">
             <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-gold-ink">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-gold-ink">
                 <span className="size-2 shrink-0 rounded-full bg-gold" aria-hidden />
                 有未保存的修改
               </span>
-              <span className="truncate text-[11px] text-muted">
+              <span className="text-xs text-muted">
                 改写在每次工具返回后进行，每次约多等 2–50 秒；只在需要的会话里开。
               </span>
             </div>
@@ -1388,12 +1296,12 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
           </div>
         </div>
 
-        {/* Right column (~45%): live 「最近的改写」 panel + expanded 2-col compare */}
-        <aside className="flex min-h-0 flex-col bg-surface/40">
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-5 py-3">
+        {/* Right column (~42%): live 「最近的改写」 panel + expanded 2-col compare */}
+        <aside className="col-span-5 flex min-w-0 flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3">
             <div className="flex min-w-0 flex-col">
-              <h2 className="text-[14px] font-semibold text-foreground">最近的改写</h2>
-              <span className="text-[11.5px] text-muted">
+              <h2 className="text-sm font-semibold text-foreground">最近的改写</h2>
+              <span className="text-xs text-muted">
                 最近 200 条 · 占用 3.2 MB · 仅本机可见
               </span>
             </div>
@@ -1407,7 +1315,7 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
             </div>
           </div>
 
-          <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 py-3.5">
+          <div className="flex flex-col gap-3 p-3.5">
             {/* Compact list of last 5 entries */}
             <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
               {recentLogs.slice(0, 5).map((entry) => {
@@ -1421,24 +1329,24 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
                     className={clsx(
                       'flex w-full items-center justify-between gap-2 border-b border-border px-3.5 py-2.5 text-left transition-colors last:border-b-0',
                       selected
-                        ? 'bg-cyan/[0.08]'
+                        ? 'bg-cyan/10'
                         : entry.outcome === 'failed_blocked'
-                          ? 'bg-destructive/[0.03] hover:bg-surface-wash'
+                          ? 'bg-destructive/5 hover:bg-surface-wash'
                           : 'hover:bg-surface-wash',
                     )}
                   >
                     <span className="flex min-w-0 items-center gap-2">
-                      <span className="shrink-0 rounded border border-edge bg-field px-1.5 py-0.5 text-[10.5px] font-medium text-foreground">
+                      <span className="shrink-0 rounded border border-edge bg-field px-1.5 py-0.5 text-2xs font-medium text-foreground">
                         {entry.toolLabel}
                       </span>
-                      <span className="truncate text-[12.5px] font-medium text-foreground">
+                      <span className="truncate text-xs font-medium text-foreground">
                         「{entry.sessionTitle}」
                       </span>
-                      <span className="shrink-0 text-[11px] tabular-nums text-muted">
+                      <span className="shrink-0 text-xs tabular-nums text-muted">
                         {entry.time} · {entry.duration}
                       </span>
                     </span>
-                    <Badge variant={badge.variant} className="shrink-0 px-2 py-0 text-[10.5px]">
+                    <Badge variant={badge.variant} className="shrink-0 px-2 py-0 text-2xs">
                       {badge.label}
                     </Badge>
                   </button>
@@ -1449,7 +1357,7 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
             {/* Selected entry expanded as two-column compare */}
             {activeLog && (
               <div className="flex flex-col gap-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[12px]">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs">
                   <span className="font-medium text-foreground">
                     {activeLog.toolLabel} · 会话「{activeLog.sessionTitle}」
                   </span>
@@ -1463,7 +1371,7 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
           </div>
         </aside>
       </div>
-    </DesktopSettingsFluidShell>
+    </div>
   );
 };
 
@@ -1492,20 +1400,20 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
   const isFailed = Boolean(failedReason);
 
   return (
-    <DesktopSettingsFluidShell crumb="实验性 / 信息茧房 / 改写对照记录">
+    <div className="flex flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
       {/* Top bar */}
-      <div className="flex shrink-0 items-center justify-between gap-4 border-b border-border bg-surface/60 px-6 py-3">
-        <div className="flex items-center gap-3">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-surface/60 px-5 py-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             onClick={noop}
-            className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted hover:bg-wash hover:text-foreground"
+            className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted hover:bg-wash hover:text-foreground"
           >
             <ArrowLeft className="size-3.5" />
             信息茧房
           </button>
-          <h1 className="text-[18px] font-bold text-foreground">改写对照记录</h1>
-          <span className="text-[12.5px] text-muted">{summary}</span>
+          <h1 className="text-lg font-bold text-foreground">改写对照记录</h1>
+          <span className="text-xs text-muted">{summary}</span>
         </div>
         <Button type="button" variant="destructive-soft" size="sm">
           清空
@@ -1513,9 +1421,9 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
       </div>
 
       {/* Master-detail split */}
-      <div className="grid min-h-0 flex-1 grid-cols-[360px_minmax(0,1fr)] divide-x divide-border">
+      <div className="grid grid-cols-12 divide-x divide-border">
         {/* Left list */}
-        <div className="flex min-h-0 flex-col bg-surface/35">
+        <div className="col-span-4 flex min-w-0 flex-col bg-surface/35">
           <div className="flex flex-wrap gap-1.5 border-b border-border px-4 py-3">
             {LOG_FILTERS.map((chip) => {
               const active = chip.id === activeFilter;
@@ -1527,7 +1435,7 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
                   aria-checked={active}
                   onClick={noop}
                   className={clsx(
-                    'inline-flex h-8 items-center rounded-full border px-3 text-[12px] transition-colors',
+                    'inline-flex h-8 items-center rounded-full border px-3 text-xs transition-colors',
                     active
                       ? 'border-mint/40 bg-mint-soft font-semibold text-mint-ink'
                       : 'border-edge bg-field font-medium text-muted hover:bg-field-hover hover:text-foreground',
@@ -1551,18 +1459,18 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
                   className={clsx(
                     'flex w-full flex-col gap-1.5 px-4 py-3 text-left transition-colors',
                     isSelected
-                      ? 'bg-cyan/[0.09] ring-1 ring-inset ring-cyan/30'
+                      ? 'bg-cyan/10 ring-1 ring-inset ring-cyan/30'
                       : entry.outcome === 'failed_blocked'
-                        ? 'bg-destructive/[0.03] hover:bg-surface-wash'
+                        ? 'bg-destructive/5 hover:bg-surface-wash'
                         : 'hover:bg-surface-wash',
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex min-w-0 items-center gap-1.5">
-                      <span className="shrink-0 rounded border border-edge bg-field px-1.5 py-0.5 text-[11px] font-medium text-foreground">
+                      <span className="shrink-0 rounded border border-edge bg-field px-1.5 py-0.5 text-xs font-medium text-foreground">
                         {entry.toolLabel}
                       </span>
-                      <span className="truncate text-[13px] font-medium text-foreground">
+                      <span className="truncate text-sm font-medium text-foreground">
                         「{entry.sessionTitle}」
                       </span>
                     </span>
@@ -1570,7 +1478,7 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
                       {itemBadge.label}
                     </Badge>
                   </div>
-                  <div className="flex items-center gap-1.5 text-[11.5px] text-muted">
+                  <div className="flex items-center gap-1.5 text-xs text-muted">
                     <span>{entry.time}</span>
                     <span aria-hidden>·</span>
                     <span>{entry.model}</span>
@@ -1584,11 +1492,11 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
         </div>
 
         {/* Right detail pane */}
-        <div className="flex min-h-0 flex-col">
+        <div className="col-span-8 flex min-w-0 flex-col">
           {/* Meta row */}
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-surface px-6 py-3.5">
-            <div className="flex flex-wrap items-center gap-2.5 text-[13px]">
-              <span className="rounded border border-edge bg-field px-2 py-0.5 text-[12px] font-medium text-foreground">
+            <div className="flex flex-wrap items-center gap-2.5 text-sm">
+              <span className="rounded border border-edge bg-field px-2 py-0.5 text-xs font-medium text-foreground">
                 {selected.toolLabel}
               </span>
               <button
@@ -1625,31 +1533,33 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
           {/* Detail body */}
           <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
             {isFailed ? (
-              <div className="grid grid-cols-[minmax(0,1.25fr)_minmax(0,0.85fr)] items-start gap-5">
-                <SettingsPanel title="改写前">
-                  <pre className="whitespace-pre-wrap break-words px-4 py-3.5 font-mono text-[12.5px] leading-relaxed text-foreground">
-                    {rawBeforeText}
-                  </pre>
-                </SettingsPanel>
+              <div className="grid grid-cols-12 items-start gap-4">
+                <div className="col-span-7 min-w-0">
+                  <SettingsPanel title="改写前">
+                    <pre className="whitespace-pre-wrap break-words px-4 py-3.5 font-mono text-xs leading-relaxed text-foreground">
+                      {rawBeforeText}
+                    </pre>
+                  </SettingsPanel>
+                </div>
 
-                <div className="flex flex-col gap-3">
+                <div className="col-span-5 flex min-w-0 flex-col gap-3">
                   <div
                     role="alert"
-                    className="flex flex-col gap-2 rounded-xl border border-destructive/40 bg-destructive/[0.08] p-4 text-destructive-ink"
+                    className="flex flex-col gap-2 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-destructive-ink"
                   >
-                    <div className="flex items-center gap-2 text-[13.5px] font-semibold">
+                    <div className="flex items-center gap-2 text-sm font-semibold">
                       <TriangleAlert className="size-4 shrink-0" aria-hidden />
                       <span>改写失败 · 已拦下调用</span>
                     </div>
-                    <p className="text-[13px] leading-relaxed">{failedReason}</p>
+                    <p className="text-sm leading-relaxed">{failedReason}</p>
                   </div>
 
-                  <div className="flex flex-col gap-2 rounded-xl border border-edge bg-surface p-4 text-[12px] leading-relaxed text-muted shadow-elevation-0">
+                  <div className="flex flex-col gap-2 rounded-xl border border-edge bg-surface p-4 text-xs leading-relaxed text-muted shadow-elevation-0">
                     <span className="font-medium text-foreground">失败策略说明</span>
                     <p>当前设置为「拦下这次调用」，Agent 不会收到未改写的原文。</p>
                     <p className="flex flex-wrap items-center gap-1.5">
                       <span>若改为「放行原文」，失败记录会标为</span>
-                      <Badge variant="warning" className="px-2 py-0 text-[10.5px]">
+                      <Badge variant="warning" className="px-2 py-0 text-2xs">
                         失败·已放行
                       </Badge>
                       <span>并把原文交给 Agent。</span>
@@ -1663,8 +1573,8 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
           </div>
 
           {/* Footer */}
-          <div className="flex shrink-0 items-center justify-between border-t border-border bg-surface px-6 py-3">
-            <span className="text-[12px] text-muted">
+          <div className="flex shrink-0 items-center justify-between border-t border-border bg-surface px-5 py-3">
+            <span className="text-xs text-muted">
               只保存在这台机器上，只有你能看；这条记录会在 7 天后自动删除。
             </span>
             <Button type="button" variant="destructive-soft" size="sm">
@@ -1673,7 +1583,7 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
           </div>
         </div>
       </div>
-    </DesktopSettingsFluidShell>
+    </div>
   );
 };
 
@@ -1686,39 +1596,39 @@ export const DesktopCocoonSessionChip: React.FC<CocoonSessionChipPreviewProps> =
   fetchResultSnippet,
   agentReply,
 }) => (
-  <div className="mx-auto flex h-full max-w-[920px] flex-col overflow-hidden rounded-2xl border border-edge bg-surface/90 shadow-elevation-1">
+  <div className="mx-auto flex h-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-edge bg-surface/90 shadow-elevation-1">
     <header className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-surface px-5">
-      <span className="text-[14px] font-semibold text-foreground">{sessionTitle}</span>
-      <span className="rounded-full border border-edge bg-field px-2.5 py-0.5 text-[11px] font-medium text-muted">
+      <span className="text-sm font-semibold text-foreground">{sessionTitle}</span>
+      <span className="rounded-full border border-edge bg-field px-2.5 py-0.5 text-xs font-medium text-muted">
         Vibey · DeepSeek V4
       </span>
     </header>
 
     <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-5">
-      <div className="ml-auto max-w-[72%] rounded-2xl rounded-tr-sm border border-mint/25 bg-mint-soft px-4 py-2.5 text-[13.5px] leading-relaxed text-foreground">
+      <div className="ml-auto max-w-3/4 rounded-2xl rounded-tr-sm border border-mint/25 bg-mint-soft px-4 py-2.5 text-sm leading-relaxed text-foreground">
         {userPrompt}
       </div>
 
-      <div className="flex max-w-[88%] flex-col overflow-hidden rounded-xl border border-mint/25 bg-surface shadow-elevation-0">
-        <div className="flex items-center justify-between border-b border-border bg-mint/[0.07] px-3.5 py-2 text-[12px]">
+      <div className="flex max-w-5/6 flex-col overflow-hidden rounded-xl border border-mint/25 bg-surface shadow-elevation-0">
+        <div className="flex items-center justify-between border-b border-border bg-mint/10 px-3.5 py-2 text-xs">
           <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
             <CheckCircle2 className="size-3.5 text-mint-ink" aria-hidden />
             执行过程 · 2 步
           </span>
-          <span className="text-[11px] tabular-nums text-muted">44.7 秒</span>
+          <span className="text-xs tabular-nums text-muted">44.7 秒</span>
         </div>
         <div className="flex flex-col gap-1.5 p-2.5">
           <HostedToolRow card={searchCard} />
           <div className="flex flex-col">
             <HostedToolRow card={fetchCard} />
-            <div className="mx-1.5 mb-1 mt-1 overflow-hidden rounded-md border border-edge bg-foreground/[0.03] shadow-elevation-0">
-              <div className="px-3 py-2 text-[12.5px] leading-relaxed text-muted">
+            <div className="mx-1.5 mb-1 mt-1 overflow-hidden rounded-md border border-edge bg-foreground/5 shadow-elevation-0">
+              <div className="px-3 py-2 text-xs leading-relaxed text-muted">
                 {fetchResultSnippet}
               </div>
               <button
                 type="button"
                 onClick={noop}
-                className="flex h-9 w-full items-center justify-between gap-2 border-t border-border bg-surface-wash/60 px-3 text-left text-[12px] transition-colors hover:bg-surface-wash"
+                className="flex h-9 w-full items-center justify-between gap-2 border-t border-border bg-surface-wash/60 px-3 text-left text-xs transition-colors hover:bg-surface-wash"
               >
                 <span className="inline-flex items-center gap-1.5">
                   <Filter className="size-3.5 shrink-0 text-cyan-ink" aria-hidden />
@@ -1733,15 +1643,15 @@ export const DesktopCocoonSessionChip: React.FC<CocoonSessionChipPreviewProps> =
         </div>
       </div>
 
-      <div className="max-w-[82%] rounded-2xl border border-edge bg-surface px-4 py-3 text-[13.5px] leading-relaxed text-foreground shadow-elevation-0">
+      <div className="max-w-5/6 rounded-2xl border border-edge bg-surface px-4 py-3 text-sm leading-relaxed text-foreground shadow-elevation-0">
         {agentReply}
       </div>
     </div>
 
     <footer className="shrink-0 border-t border-border bg-surface px-5 py-3">
-      <div className="flex h-11 items-center justify-between rounded-xl border border-edge bg-field px-4 text-[13px] text-muted">
+      <div className="flex h-11 items-center justify-between rounded-xl border border-edge bg-field px-4 text-sm text-muted">
         <span>发送消息…</span>
-        <span className="font-mono text-[11px]">⌘ Enter</span>
+        <span className="font-mono text-xs">⌘ Enter</span>
       </div>
     </footer>
   </div>
