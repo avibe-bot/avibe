@@ -219,6 +219,7 @@ class _Controller:
         self.terminals: list[dict] = []
         self.terminal_texts: list[Optional[str]] = []
         self.terminal_errors: list[Optional[str]] = []
+        self.terminal_evidence: list[dict] = []
         self.released: list[str] = []
         self.started: list[Optional[str]] = []
         self.native_agents: list[Optional[str]] = []
@@ -279,6 +280,7 @@ class _Controller:
         self.terminals.append({"turn": _turn(context), "is_error": is_error, "settled_by": settled_by})
         self.terminal_texts.append(terminal_evidence.get("result_text"))
         self.terminal_errors.append(terminal_evidence.get("terminal_error"))
+        self.terminal_evidence.append(terminal_evidence)
 
     async def _resolve(
         self, backend, requested_model, *, process_scope=None, turn_id=None, speed=None
@@ -409,11 +411,14 @@ class _Harness:
                 select(messages.c.scope_id).where(messages.c.session_id == self.session_id).limit(1)
             ).scalar() or _SCOPES[self.platform]
 
-    def request(self, body: str) -> AgentRequest:
+    def request(
+        self, body: str, *, author: str = "user", message_kind: str = "unknown", queued_id: str | None = None,
+        metadata: dict | None = None, author_name: str | None = None,
+    ) -> AgentRequest:
         """An input admitted through the real Delivery path, claimed for a new Turn."""
         self._turns += 1
         turn_id = f"turn_{self._turns}_{id(self)}"
-        delivery_id = f"dlv_{turn_id}"
+        delivery_id = queued_id or f"dlv_{turn_id}"
         with self.engine.begin() as conn:
             # The Turn owner settles the previous Turn before it claims the next one.
             conn.execute(
@@ -421,28 +426,22 @@ class _Harness:
                 .where(session_turns.c.session_id == self.session_id, session_turns.c.state != "terminal")
                 .values(state="terminal", terminal_outcome="completed", terminal_at=NOW)
             )
-            delivery = message_deliveries.insert_delivery(
-                conn,
-                delivery_id=delivery_id,
-                session_id=self.session_id,
-                priority="p3",
-                state="reserved",
-                snapshot=message_deliveries.message_snapshot(
-                    scope_id=_SCOPES[self.platform],
-                    session_id=self.session_id,
-                    platform=self.platform,
-                    author="user",
-                    source="user",
-                    message_type="user",
-                    text=body,
-                ),
-                dispatch_text=body,
-                now=NOW,
-            )
+            if queued_id:
+                delivery = message_deliveries.get_delivery(conn, delivery_id)
+                assert delivery is not None and delivery["state"] == "queued"
+                message_kind = message_deliveries.delivery_payload(delivery)["message_kind"]
+            else:
+                delivery = self.add_input(
+                    conn, delivery_id, body, author=author, message_kind=message_kind,
+                    metadata=metadata, author_name=author_name,
+                )
             message_deliveries.claim_start_batch(
                 conn, turn_id=turn_id, session_id=self.session_id, backend="vibey", deliveries=[delivery], dispatch_text=body
             )
         context = _context(self.platform, self.session_id, turn_id=turn_id, delivery_id=delivery_id)
+        context.message_kind = message_kind
+        if metadata is not None:
+            context.platform_specific["message_metadata"] = metadata
         return AgentRequest(
             context=context,
             message=body,
@@ -454,27 +453,34 @@ class _Harness:
             vibe_agent_model="test-model",
         )
 
-    def open_steer(self, body: str, turn_id: str, native_turn_id: str) -> tuple[str, str]:
+    def add_input(
+        self, conn, delivery_id, body, *, author, message_kind, priority="p3", state="reserved",
+        metadata=None, author_name=None,
+    ):
+        return message_deliveries.insert_delivery(
+            conn,
+            delivery_id=delivery_id,
+            session_id=self.session_id,
+            priority=priority,
+            state=state,
+            snapshot=message_deliveries.message_snapshot(
+                scope_id=_SCOPES[self.platform], session_id=self.session_id, platform=self.platform,
+                author=author, source=author, message_type=author, message_kind=message_kind, text=body,
+                metadata=metadata, author_name=author_name,
+            ),
+            dispatch_text=body,
+            now=NOW,
+        )
+
+    def open_steer(
+        self, body: str, turn_id: str, native_turn_id: str, *, author: str = "user", message_kind: str = "unknown",
+        metadata: dict | None = None,
+    ) -> tuple[str, str]:
         delivery_id = f"dlv_steer_{body[:8].replace(' ', '_')}"
         attempt_id = f"att_{delivery_id}"
         with self.engine.begin() as conn:
-            delivery = message_deliveries.insert_delivery(
-                conn,
-                delivery_id=delivery_id,
-                session_id=self.session_id,
-                priority="p1",
-                state="reserved",
-                snapshot=message_deliveries.message_snapshot(
-                    scope_id=_SCOPES[self.platform],
-                    session_id=self.session_id,
-                    platform=self.platform,
-                    author="user",
-                    source="user",
-                    message_type="user",
-                    text=body,
-                ),
-                dispatch_text=body,
-                now=NOW,
+            delivery = self.add_input(
+                conn, delivery_id, body, author=author, message_kind=message_kind, priority="p1", metadata=metadata,
             )
             assert message_deliveries.open_steer_attempt(
                 conn,
@@ -1906,6 +1912,178 @@ async def test_search_history_repair_after_partial_output_does_not_republish_or_
         assert not any(row.kind == "tool_result" and row.message.tool_call_id == "toolu_unfinished" for row in rows)
 
 
+@pytest.mark.parametrize(("scenario", "input_kind"), [
+    *(pytest.param(scenario, "original", id=scenario) for scenario in (
+        "recovery", "exhaustion", "exhaustion-blank", "harness", "receipt", "mixed", "harness-first",
+        "mixed-reply", "harness-first-reply", "mixed-file", "harness-first-file", "harness-first-forwarded",
+        "queued-after-harness", "group", "show-annotation",
+    )),
+    # The old delivery rule handled typed originals only. Prove the new inputs
+    # owe the same reply at start and in both mixed orders, unless already answered.
+    *(pytest.param(scenario, kind, id=f"{kind}-{scenario}")
+      for kind in ("dictated", "quick_reply", "edited")
+      for scenario in (
+          "exhaustion", "direct-reply", "direct-file", "mixed", "harness-first",
+          "mixed-reply", "harness-first-reply", "mixed-file", "harness-first-file",
+      )),
+    pytest.param("exhaustion", "unknown", id="unknown-exhaustion"),
+    pytest.param("direct", "forwarded", id="forwarded-direct"),
+    pytest.param("direct", "system", id="system-direct"),
+])
+async def test_silent_only_result_for_accepted_turn_inputs(
+    engine, session, tmp_path, published, continuation_policy, scenario, input_kind, monkeypatch,
+):
+    """Unlike blank output, silent markup looked like a reply until delivery stripped it."""
+    from storage import messages_service
+    from tests.backend_failure_retry_helpers import reserve_failure_retry
+
+    continuation_policy(initial_delay_s=0)
+    silent = Done(assistant("<silent>no visible answer</silent>"))
+    harness_input = (
+        "[Harness: read receipt]\nRead." if scenario == "receipt" else "[Harness: watch example]\nCheck changed."
+    )
+    human_input = "Please answer"
+    human_kind = "original" if input_kind == "dictated" else input_kind
+    human_metadata = {"input": "voice"} if input_kind == "dictated" else None
+    mixed = scenario.startswith(("mixed", "harness-first"))
+    earlier_reply = "Earlier answer" if scenario.endswith("-reply") else None
+    attachment = tmp_path / "answer.txt" if scenario.endswith("-file") else None
+    if attachment is not None:
+        attachment.write_text("An answer.")
+        earlier_reply = f"[Answer file]({attachment.as_uri()})"
+    mixed_exhaustion = mixed and earlier_reply is None and scenario != "harness-first-forwarded"
+    call = ToolCallBlock(id="call_reply", name="reply", arguments={"text": earlier_reply}) if earlier_reply else None
+    if mixed:
+        entered, steered = asyncio.Event(), asyncio.Event()
+
+        async def answer(_request, _cancel):
+            entered.set()
+            await steered.wait()
+            yield silent
+
+        scripts = [answer, [silent]]
+        if call is not None:
+            scripts.insert(1, [Done(assistant("", calls=(call,)))])
+        elif mixed_exhaustion:
+            scripts.append([silent])
+    elif call is not None:
+        scripts = [[Done(assistant("", calls=(call,)))], [silent]]
+    elif scenario == "queued-after-harness":
+        async def queue_human(_request, _cancel):
+            assert harness.controller.started
+            with engine.begin() as conn:
+                harness.add_input(
+                    conn, "dlv_queued_human", human_input, author="user", message_kind="original", state="queued",
+                )
+            yield silent
+
+        scripts = [queue_human, [silent], [Done(assistant("Recovered answer"))]]
+    elif scenario == "recovery":
+        scripts = [[silent], [Done(assistant("Recovered answer"))]]
+    elif scenario.startswith("exhaustion"):
+        # The existing empty-response policy allows one transcript continuation.
+        scripts = [[silent], [Done(assistant("")) if scenario == "exhaustion-blank" else silent]]
+    else:
+        scripts = [[silent]]
+
+    platform = "telegram" if scenario == "group" else "avibe"
+    harness = _Harness(engine, tmp_path, platform, scripts)
+    if earlier_reply is not None:
+        # Use the real reply tool and dispatcher; only enable the Bot feature.
+        monkeypatch.setattr(harness.agent, "_offer_reply", lambda *_: True)
+    harness_starts = scenario.startswith("harness") or scenario in {"receipt", "queued-after-harness"}
+    show_annotation = scenario == "show-annotation"
+    if show_annotation:
+        from storage.session_delegations import turn_took_person_input
+
+        request = harness.request(
+            "[Harness: show annotation]\nPlease answer", author="harness", message_kind="unknown",
+            author_name="show_annotation",
+        )
+    elif harness_starts:
+        request = harness.request(harness_input, author="harness", message_kind="system")
+    else:
+        request = harness.request(human_input, message_kind=human_kind, metadata=human_metadata)
+    if harness_starts and scenario != "receipt":
+        request.context.platform_specific.update(task_trigger_kind="watch", task_execution_id="watch-run")
+    if scenario == "harness-first":
+        request.context.platform_specific["delivery_override"] = {"platform": "telegram", "channel_id": "watch-output"}
+    turn_id = _turn(request.context)
+    if scenario == "group":
+        request.context.thread_id = "group-thread"
+        request.context.platform_specific["is_dm"] = False
+    if mixed:
+        body, author = (human_input, "user") if harness_starts else (harness_input, "harness")
+        running = asyncio.create_task(harness.agent.handle_message(request))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            native = harness.controller.started[0]
+            kind = "forwarded" if scenario == "harness-first-forwarded" else human_kind if harness_starts else "system"
+            delivery, attempt = harness.open_steer(
+                body, turn_id, native, author=author, message_kind=kind,
+                metadata=human_metadata if harness_starts else None,
+            )
+            receipt = await harness.agent.steer_active_turn(
+                SteerRequest(SESSION, turn_id, native, body, attempt_id=attempt),
+                ActiveSteerTarget("runtime", turn_id, request.context, request, harness.agent),
+            )
+            assert receipt.outcome is SteerOutcome.ACCEPTED
+            harness.accept_steer(delivery, attempt, turn_id)
+        finally:
+            steered.set()
+            await asyncio.wait_for(running, timeout=10)
+    else:
+        await harness.agent.handle_message(request)
+
+    if scenario == "queued-after-harness":
+        assert harness.controller.im_client.sent == []
+        assert len(harness.provider.requests) == 1
+        queued = harness.request(human_input, queued_id="dlv_queued_human")
+        assert _turn(queued.context) != turn_id
+        await harness.agent.handle_message(queued)
+
+    assert len(harness.provider.requests) == len(scripts)
+    if show_annotation:
+        # It counts as a person for the broader privacy policy, but is not a chat input.
+        with engine.connect() as conn:
+            assert turn_took_person_input(conn, turn_id)
+    if scenario in {"recovery", "queued-after-harness"}:
+        assert harness.provider.requests[-2].messages == harness.provider.requests[-1].messages
+        assert harness.controller.im_client.sent == ["Recovered answer"]
+        assert not harness.rows("notify")
+    elif mixed_exhaustion or scenario.startswith("exhaustion"):
+        assert harness.provider.requests[-2].messages == harness.provider.requests[-1].messages
+        with engine.begin() as conn:
+            message_deliveries.terminalize_turn(
+                conn, turn_id, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
+                evidence=harness.controller.terminal_evidence[-1],
+            )
+        with engine.connect() as conn:
+            [notice] = [
+                row for row in messages_service.list_session_messages(conn, session_id=SESSION)["messages"]
+                if row["type"] == "notify"
+            ]
+        assert i18n_t("vibeyAgent.error.emptyResponse", "en") in notice["text"]
+        if scenario == "harness-first":
+            assert all(channel != "watch-output" for channel, _, _ in harness.controller.im_client.routes)
+        with engine.begin() as conn:
+            retry = reserve_failure_retry(conn, notice)
+        assert message_deliveries.is_vibey_resume_payload(message_deliveries.delivery_payload(retry))
+    elif earlier_reply is not None:
+        [reply] = harness.rows("result")
+        if attachment is not None:
+            assert reply["content_text"].startswith("[Answer file](/api/media/")
+        else:
+            assert reply["content_text"] == earlier_reply
+        assert not harness.rows("notify")
+    else:
+        assert harness.controller.im_client.sent == []
+        assert not harness.rows("notify") and not harness.rows("result")
+    assert [terminal["is_error"] for terminal in harness.controller.terminals] == (
+        [False, False] if scenario == "queued-after-harness" else [mixed_exhaustion or scenario.startswith("exhaustion")]
+    )
+
+
 async def test_a_silent_stop_resumes_the_same_transcript_without_a_notice(
     engine, session, tmp_path, published, continuation_policy
 ) -> None:
@@ -2026,7 +2204,13 @@ async def test_transcript_resume_counts_only_this_turns_confirmed_tool_reply(
 
     assert len(harness.provider.requests) == 1
     assert harness.controller.terminals[-1]["is_error"] is not success
-    assert len(harness.rows("error")) == (0 if success else 1)
+    assert not harness.rows("result")
+    notices = harness.rows("notify")
+    if success:
+        assert not notices
+    else:
+        [notice] = notices
+        assert i18n_t("vibeyAgent.error.emptyResponse", "en") in notice["content_text"]
     assert len([row for row in await harness.context_rows() if row.kind == "tool_result"]) == 1
 
 
@@ -3165,7 +3349,7 @@ async def test_a_silent_final_whose_cleanup_fails_shows_the_internal_error(engin
     suite = ToolSuite(jobs=_LeakyJobs(), create_tools=tools, render_recovered=_unused_renderer, find_job=lambda *a: None)
     harness = _Harness(engine, tmp_path, "avibe", scripts, suite=suite)
 
-    await harness.agent.handle_message(harness.request("start it"))
+    await harness.agent.handle_message(harness.request("start it", author="harness", message_kind="system"))
 
     [result] = harness.rows("error")
     assert result["content_text"] == i18n_t("vibeyAgent.error.internal", "en", backend="Vibey")
@@ -3176,7 +3360,13 @@ async def test_a_silent_final_whose_cleanup_fails_shows_the_internal_error(engin
 async def test_a_silent_final_shows_nothing_and_completes(engine, session, tmp_path, published, platform) -> None:
     harness = _Harness(engine, tmp_path, platform, [[Done(assistant("<silent>nothing to add</silent>"))]])
 
-    await harness.agent.handle_message(harness.request("fyi"))
+    request = (
+        harness.request("fyi", author="harness", message_kind="system") if platform == "avibe"
+        else harness.request("fyi", message_kind="original")
+    )
+    if platform == "telegram":
+        request.context.platform_specific["is_dm"] = False
+    await harness.agent.handle_message(request)
 
     # The reply stays in the context as a hidden response: no transcript row, inbox reply, or
     # unread result, as the other backends persist nothing visible for a silent reply.
@@ -3210,7 +3400,7 @@ async def test_a_silent_final_after_narration_shows_no_reply(engine, session, tm
     """Scenario: MESSAGE-DELIVERY-334.
 
     Narration beside tool calls is narration however long it is: its Web bubble stays muted, and a
-    Turn whose final is silent ends with no reply, nothing promoted, and nothing notified.
+    Turn that owes no reply and ends silently promotes nothing and notifies no one.
     """
     pushes = _recorded_pushes(monkeypatch)
     report = "Found it.\nThe cache is shared.\nTwo writers race.\nThe lock went in #12.\nFixed and verified."
@@ -3219,7 +3409,7 @@ async def test_a_silent_final_after_narration_shows_no_reply(engine, session, tm
         engine, tmp_path, "avibe", [[Done(assistant(report, calls=(call,)))], [Done(assistant("<silent>done</silent>"))]]
     )
 
-    await harness.agent.handle_message(harness.request("fix the race"))
+    await harness.agent.handle_message(harness.request("fix the race", author="harness", message_kind="system"))
 
     assert harness.rows("result") == [] and [row["content_text"] for row in harness.rows("interim")] == [report]
     assert [name for name, _ in published if name == "message.updated"] == [] and pushes == []
@@ -3249,10 +3439,13 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
         await steered.wait()
         yield Done(assistant("4.", stop_reason=stop_reason))
 
-    harness = _Harness(engine, tmp_path, "avibe", [answer, [Done(assistant(final))]])
+    scripts = [answer, [Done(assistant(final))]]
+    if stop_reason == "length":
+        scripts.append([Done(assistant("Recovered answer"))])
+    harness = _Harness(engine, tmp_path, "avibe", scripts)
     # The Turn's end, in order with the replies the dispatcher announces.
     harness.controller.session_turns.on_terminal_delivery_complete = lambda _context: published.append(("turn.end", {}))
-    request = harness.request("2+2?")
+    request = harness.request("2+2?", message_kind="original")
     turn_id = _turn(request.context)
     running = asyncio.create_task(harness.agent.handle_message(request))
     await generating.wait()
@@ -3278,9 +3471,13 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
         if name == "turn.end" or (name == "message.new" and payload.get("type") == "result")
     ]
     if stop_reason == "length":
-        assert harness.rows("result") == [] and pushes == [] and sequence == ["turn.end"]
-        assert [row["id"] for row in harness.rows("assistant")][0] == rows[1].row_id
-        assert harness.controller.terminal_texts == [""]
+        # Truncated narration was not a reply; the silent stop after it must retry.
+        [reply_row] = harness.rows("result")
+        assert reply_row["content_text"] == "Recovered answer"
+        assert [push["message_id"] for push in pushes] == [reply_row["id"]]
+        assert sequence == [reply_row["id"], "turn.end"]
+        assert [row["id"] for row in harness.rows("assistant")] == [rows[1].row_id]
+        assert harness.controller.terminal_texts == ["Recovered answer"]
         return
     replies = [rows[1].row_id] if final.startswith("<silent>") else [rows[1].row_id, rows[3].row_id]
     results = {row["id"]: row["content_text"] for row in harness.rows("result")}
@@ -3316,7 +3513,7 @@ async def test_a_silent_final_whose_run_failed_after_its_commit_is_typed_by_its_
         [[Done(assistant("", calls=(call,)))], [Done(assistant("<silent>nothing to add</silent>"))]], suite=suite,
     )
 
-    await harness.agent.handle_message(harness.request("start it"))
+    await harness.agent.handle_message(harness.request("start it", author="harness", message_kind="system"))
 
     # The failure settles through the committed final itself, never a second notice beside it.
     final = (await harness.context_rows())[-1]
@@ -4339,7 +4536,12 @@ async def test_a_final_is_stored_with_its_outcome_semantics(
     retry_script = [Done(message)] if final == "refusal" else [Done(assistant(""))]
     harness = _Harness(engine, tmp_path, "avibe", [[Done(message)], retry_script])
 
-    await harness.agent.handle_message(harness.request("answer me"))
+    # Exercise a committed blank final only where no direct-reply notice is owed.
+    request = (
+        harness.request("answer me", author="harness", message_kind="system") if final == "empty"
+        else harness.request("answer me")
+    )
+    await harness.agent.handle_message(request)
 
     [row] = harness.rows(row_type)
     assert json.loads(row["content_json"])["kind"] == row_type

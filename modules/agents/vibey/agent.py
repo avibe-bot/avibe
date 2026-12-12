@@ -96,7 +96,7 @@ from core.services.agent_steering import (
     SteerResult,
     result as steer_result,
 )
-from core.backend_failure import emit_backend_failure
+from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
 from storage.agent_session_rows import is_bot_session
 from core.citations import CitationBundle, register_citations, register_text_citations
@@ -105,6 +105,7 @@ from core.message_output import MessageOutput, terminal_output_for
 from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, relative_to as _relative_to, source_link
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.message_dispatcher import should_retry_silent_reply, turn_owes_direct_reply
 from core.reply_enhancer import strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
@@ -1343,8 +1344,16 @@ class VibeyAgent(BaseAgent):
         The bash rule names ``rg`` only when the command environment's PATH finds it.
         """
         suite = self._tools()
+
+        async def retry_silent_reply(message: AssistantMessage) -> bool:
+            turn_id = (request.context.platform_specific or {}).get("turn_token")
+            return bool(turn_id) and await should_retry_silent_reply(
+                request.context, self._engine, turn_id, render_text(message),
+            )
+
         agent = Agent(
             session_id=session_id,
+            retry_silent_reply=retry_silent_reply,
             models=router,
             tools=(),
             hooks=(),
@@ -2750,15 +2759,26 @@ class VibeyAgent(BaseAgent):
             # The kind, never the diagnostic, so a failed Turn can be diagnosed from its notice row.
             output = replace(output, metadata={**output.metadata, "error_kind": kind})
         user_copy = refusal or error_text(kind, self._language(), reason=reason)
+        context = request.context
+        turn_id = (context.platform_specific or {}).get("turn_token")
+        # Watch/Task-only failures are routed by Harness as before. An exhausted
+        # empty reply to a person who steered such a Turn also owes them a notice.
+        direct_empty = bool(
+            kind == "empty_response" and turn_id
+            and await turn_owes_direct_reply(context, self._engine, turn_id)
+        )
+        if direct_empty:
+            output = replace(output, metadata={**output.metadata, delivery_store.DIRECT_EMPTY_REPLY_KEY: True})
         await emit_backend_failure(
             self.controller,
-            request.context,
+            context,
             BACKEND,
             user_copy if kind == "refusal" else (diagnostic or (kind or "error")),
             display_text=f"❌ {user_copy}",
             request=request,
             output=output,
             cause=cause,
+            notify_conversation=direct_empty and bool(harness_failure_origin_run_id(context)),
         )
 
     async def _fail_preflight(self, request: AgentRequest, error: BaseException) -> None:

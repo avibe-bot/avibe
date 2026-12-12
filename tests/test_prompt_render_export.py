@@ -681,12 +681,29 @@ def test_approved_guidance_changes_preserve_all_other_injection_bytes(monkeypatc
         "mcp-pagination-prompt",
         "mcp-more-notice",
     }
+    silent_rules = (
+        "When no reply is needed, use only `<silent>reason not shown to the user</silent>`.\n\n"
+        "Rules:\n"
+        "- Avibe strips silent blocks and sends nothing if nothing remains.\n"
+        "- If any input this turn was written to you by a person, answer them.\n"
+        "- Use silence only for Harness inputs needing no reply or context-only thread messages not addressed to you."
+    )
+    previous_silent_rules = (
+        "If you decide no user-facing response is needed, respond only with a silent block:\n"
+        "`<silent>reason not shown to the user</silent>`\n\n"
+        "Rules:\n"
+        "- Avibe strips all `<silent>...</silent>` blocks before sending messages.\n"
+        "- If nothing remains after stripping silent blocks, Avibe sends no message.\n"
+        "- Use this for thread messages where you have received context but should not interrupt."
+    )
     for backend, history, skill_mode in itertools.product(
         ("claude", "codex", "opencode"), ("off", "managed", "self-managed"), ("empty", "manual", "pages"),
     ):
         _environment(monkeypatch, history, skill_mode)
         blocks = render_prompt_context(_inputs(backend, history, skill_mode))["blocks"]
         text = "".join(block["text"] for block in blocks if block["id"] not in changed)
+        assert text.count(silent_rules) == 1
+        text = text.replace(silent_rules, previous_silent_rules)
         assert text.count(_EVIDENCE_LED_PRINCIPLE) == 1
         assert text.count(_HISTORY_AS_MEMORY_GUIDANCE) == 1
         assert text.count(_FOLLOW_THROUGH_PRINCIPLE) == 1
@@ -723,6 +740,7 @@ def test_approved_guidance_changes_preserve_all_other_injection_bytes(monkeypatc
     # two-call Session Title steps that `--if-untitled` replaced, and restoring the
     # retired shared preferences file paragraphs and their section heading, and
     # restoring the Agents roster and untyped mentions the Bots roster replaced,
-    # and restoring the Agent rules that said async runs return through callbacks.
-    # Every other byte/order stays pinned, including all Claude/OpenCode output.
+    # and restoring the Agent rules that said async runs return through callbacks,
+    # and restoring the previous Silent replies rules. Every other byte/order
+    # stays pinned, including all Claude/OpenCode output.
     assert digest == "262c7cbabbbb0bfefa4a69511d805d28f76a3559bd511184006242f831b4836e"
