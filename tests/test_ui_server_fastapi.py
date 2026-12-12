@@ -1148,34 +1148,39 @@ def test_no_route_hand_rolls_the_flat_coded_error_body():
     import ast
     import pathlib
 
-    source = pathlib.Path(ui_server.__file__).read_text()
-    tree = ast.parse(source)
-
-    # Widest spans first so an inner handler overwrites its enclosing route function:
-    # the exemption should name the function that actually authors the body.
-    functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    owner_by_line: dict[int, str] = {}
-    for node in sorted(functions, key=lambda n: (n.end_lineno or n.lineno) - n.lineno, reverse=True):
-        for line in range(node.lineno, (node.end_lineno or node.lineno) + 1):
-            owner_by_line[line] = node.name
+    ui_server_path = pathlib.Path(ui_server.__file__)
+    paths = [ui_server_path, *sorted(ui_server_path.parent.glob("ui_*_routes.py"))]
+    assert len(paths) > 1, "expected sibling ui_*_routes.py modules alongside ui_server.py"
 
     offenders = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "jsonify"):
-            continue
-        if not node.args or not isinstance(node.args[0], ast.Dict):
-            continue
-        payload = node.args[0]
-        if not all(isinstance(key, ast.Constant) for key in payload.keys):
-            continue
-        keys = [key.value for key in payload.keys]
-        if "code" not in keys or "error" not in keys:
-            continue
-        if isinstance(payload.values[keys.index("error")], ast.Dict):
-            continue
-        owner = owner_by_line.get(node.lineno, "<module>")
-        if owner not in _FLAT_CODED_BODY_EXEMPTIONS:
-            offenders.append(f"{owner} (line {node.lineno})")
+    for path in paths:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+
+        # Widest spans first so an inner handler overwrites its enclosing route function:
+        # the exemption should name the function that actually authors the body.
+        functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        owner_by_line: dict[int, str] = {}
+        for node in sorted(functions, key=lambda n: (n.end_lineno or n.lineno) - n.lineno, reverse=True):
+            for line in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+                owner_by_line[line] = node.name
+
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "jsonify"):
+                continue
+            if not node.args or not isinstance(node.args[0], ast.Dict):
+                continue
+            payload = node.args[0]
+            if not all(isinstance(key, ast.Constant) for key in payload.keys):
+                continue
+            keys = [key.value for key in payload.keys]
+            if "code" not in keys or "error" not in keys:
+                continue
+            if isinstance(payload.values[keys.index("error")], ast.Dict):
+                continue
+            owner = owner_by_line.get(node.lineno, "<module>")
+            if owner not in _FLAT_CODED_BODY_EXEMPTIONS:
+                offenders.append(f"{path.name}:{owner} (line {node.lineno})")
 
     assert not offenders, (
         "These responses pair a machine code with a flat string ``error``, which the Web UI's "
