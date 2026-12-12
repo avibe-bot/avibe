@@ -119,6 +119,30 @@ def test_alternate_spelling_and_then_move(note, tmp_path):
     assert rebase_into_home(b / 'x') is None
 
 
+def test_dot_segments_in_selected_spelling_and_existing_record(note, tmp_path):
+    base = tmp_path.resolve()
+    physical, link = base / 'real', base / 'home'
+    physical.mkdir()
+    link.symlink_to(physical, target_is_directory=True)
+    (base / 'x').mkdir()
+    selection = base / 'x/../home'
+    note(selection)
+    file = physical / FILE
+    doc = json.loads(file.read_bytes())
+    assert doc['current'] == {'selected': str(link), 'physical': str(physical)}
+    # A v1 writer could have saved the uncollapsed selection. Even if x
+    # disappears, spelling it normally must not manufacture a move.
+    doc['current']['selected'] = str(selection)
+    file.write_text(json.dumps(doc))
+    (base / 'x').rmdir()
+    note(link)
+    assert recorded_home_moves() == ()
+    new = physical.rename(base / 'new')
+    note(new)
+    assert rebase_into_home(link / 'work') == new / 'work'
+    assert rebase_into_home(selection / 'work') == new / 'work'
+
+
 def test_rename_then_select_link_physical_pair_wins(note, tmp_path):
     a, b, link = (tmp_path.resolve() / n for n in ('a', 'b', 'link'))
     note(a)
@@ -157,7 +181,7 @@ def test_missing_malformed_unreadable_and_cli_never_writes(note, tmp_path, monke
         assert file.read_bytes() == broken
 
 
-@pytest.mark.parametrize('failure', [None, 'read-only', 'replace'])
+@pytest.mark.parametrize('failure', [None, 'read-only', 'replace', 'relocation', 'schema'])
 def test_lock_holder_notes_before_controller_or_scheduling(note, tmp_path, monkeypatch, caplog, failure):
     import main
     from config import paths, atomic_io
@@ -172,7 +196,8 @@ def test_lock_holder_notes_before_controller_or_scheduling(note, tmp_path, monke
     paths.ensure_data_dirs()
     original = (b / FILE).read_bytes()
     events = []
-    expected = () if failure else (HomeMove(str(a), str(b)),)
+    note_failed = failure in ('read-only', 'replace')
+    expected = () if note_failed else (HomeMove(str(a), str(b)),)
     real_replace = atomic_io.replace_snapshot
 
     def replace(source, dest):
@@ -200,11 +225,15 @@ def test_lock_holder_notes_before_controller_or_scheduling(note, tmp_path, monke
     monkeypatch.setattr(main, 'load_config', on_config)
     def prepare(_config):
         events.append('schema')
+        if failure == 'schema':
+            raise RuntimeError('schema failed')
         return SimpleNamespace(imported=False, db_path='', backup_path='')
 
     def relocate(_config):
         assert runtime.current_process_owns_service_instance()
         events.append('relocation')
+        if failure == 'relocation':
+            raise RuntimeError('relocation failed')
 
     monkeypatch.setattr(main, 'prepare_sqlite_state', prepare)
     monkeypatch.setattr(home_relocation, 'relocate_home_stores', relocate)
@@ -223,13 +252,21 @@ def test_lock_holder_notes_before_controller_or_scheduling(note, tmp_path, monke
     try:
         if failure == 'read-only' and os.access(state, os.W_OK):
             pytest.skip('requires directory write permissions to be enforced')
+        if failure == 'schema':
+            with pytest.raises(SystemExit) as error:
+                main.main()
+            assert error.value.code == 1
+            assert events == ['replace', 'config', 'schema']
+            return
         main.main()
     finally:
         state.chmod(0o700)
     assert events == ([] if failure == 'read-only' else ['replace']) + ['config', 'schema', 'relocation', 'controller', 'run']
     warnings = [r for r in caplog.records if r.name == 'config.home_record']
-    assert len(warnings) == int(bool(failure))
-    if failure:
+    assert len(warnings) == int(note_failed)
+    deferred = [r for r in caplog.records if r.levelname == 'WARNING' and 'Home store relocation deferred' in r.getMessage()]
+    assert len(deferred) == int(failure == 'relocation')
+    if note_failed:
         assert (b / FILE).read_bytes() == original
         assert not list(state.glob('.home-location.json.*'))
         monkeypatch.setattr(atomic_io, 'replace_snapshot', real_replace)

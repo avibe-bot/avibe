@@ -21,13 +21,15 @@ class HomeMove:
     present: str
 
 
-def _home(home: Path | None) -> Path:
+def _home(home: Path | None, *, physical: bool = False) -> Path:
     if home is None:
         # get_vibe_remote_dir resolves explicit selections; keep the spelling
         # that the service was given as well as its physical root.
         custom = os.environ.get(paths.AVIBE_HOME_ENV)
         home = Path(custom) if custom else paths.get_vibe_remote_dir()
-    return home.expanduser().absolute()
+    absolute = home.expanduser().absolute()
+    # Resolve the actual selection, not the collapsed spelling: a link may precede '..'.
+    return absolute.resolve(strict=True) if physical else Path(os.path.normpath(absolute))
 
 
 def _root(value: str) -> bool:
@@ -49,6 +51,10 @@ def _load(path: Path) -> dict:
             or not all(_root(entry['path']) and entry['spelling'] in ('both', 'selected', 'physical')
                        and isinstance(entry['stores_done'], bool) for entry in record['former'])):
         raise ValueError('invalid home record')
+    # Earlier v1 records could contain a lexical '..' in selected spellings.
+    record['current']['selected'] = os.path.normpath(record['current']['selected'])
+    for entry in record['former']:
+        entry['path'] = os.path.normpath(entry['path'])
     return record
 
 
@@ -68,7 +74,7 @@ def note_service_home() -> None:
     """Called only by the service-lock holder, before starting its controller."""
     try:
         home = _home(None)
-        physical = home.resolve(strict=True)
+        physical = _home(None, physical=True)
         path = physical / _RECORD
         if not path.parent.resolve().is_relative_to(physical):
             raise ValueError('state directory outside home')
@@ -103,7 +109,7 @@ def _publish(path: Path, record: dict) -> None:
 
 def current_home_record(home: Path | None = None) -> dict | None:
     """A validated snapshot belonging to this physical home, not its source copy."""
-    physical = _home(home).resolve(strict=True)
+    physical = _home(home, physical=True)
     try:
         record = _load(physical / _RECORD)
     except FileNotFoundError:
@@ -113,7 +119,7 @@ def current_home_record(home: Path | None = None) -> dict | None:
 
 def publish_service_record(record: dict) -> None:
     """Only the lock-held start updates the content check and store completion."""
-    home = _home(None).resolve(strict=True)
+    home = _home(None, physical=True)
     path = home / _RECORD
     if Path(record['current']['physical']) != home or not path.parent.resolve(strict=True).is_relative_to(home):
         raise ValueError('record belongs to another home')
@@ -176,7 +182,7 @@ def rebase_into_home(path: str | os.PathLike[str], home: Path | None = None) -> 
     """Translate a stored absolute path lexically; never inspect its target."""
     try:
         selected = _home(home)
-        record = current_home_record(selected)
+        record = current_home_record(home)
         if not record or not record['former']:
             return None
         result = HomePathMapper(record, selected).translate(os.fspath(path))

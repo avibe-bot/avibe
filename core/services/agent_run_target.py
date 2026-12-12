@@ -891,13 +891,8 @@ def resolve_default_agent_workdir(
         session_key,
         source,
     )
-    return _ensure_workdir(
-        fallback,
-        platform=platform,
-        settings_key=settings_key,
-        session_key=session_key,
-        source=source,
-    )
+    # This directory is already the process cwd, not a stored placement.
+    return fallback
 
 
 def _ensure_workdir(

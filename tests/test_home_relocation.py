@@ -83,6 +83,8 @@ def test_discover_only_generated_identity_in_a_recordless_move(stopped, monkeypa
     assert [e['path'] for e in record(new)['former']] == expected
     assert saved(ordinary)['workdir'] == str((old if proof == 'neither' else new) / 'project')
     assert all(e['stores_done'] for e in record(new)['former'])
+    if proof == 'bot':
+        assert saved(bot.session_id)['workdir'] == str(new / 'bots/writer')
     with monkeypatch.context() as patch:
         patch.setattr(relocation, 'prepared_home_writer', lambda *_: pytest.fail('completed home opened a database'))
         relocation.relocate_home_stores(cfg)
@@ -153,6 +155,24 @@ def test_failure_retries_without_partial_database_or_lost_config(stopped, monkey
     assert json.loads(cfgfile.read_bytes())['unrelated'] == {'preserve': ['everywhere']}
 
 
+@pytest.mark.parametrize('raw', [b'{', b'[]', b'{}', b'{"runtime":null}', b'{"runtime":{"default_cwd":null}}',
+                                 b'{"runtime":{"default_cwd":""}}', b'{"runtime":{"default_cwd":"   "}}', None])
+def test_unusable_config_leaves_recovered_default_and_finishes(stopped, monkeypatch, raw):
+    old, cfg = stopped
+    note_service_home()
+    new = move(old, monkeypatch)
+    path = paths.get_config_path()
+    if raw is None:
+        path.unlink()
+    else:
+        path.write_bytes(raw)
+    cfg.runtime.default_cwd = str(new / 'recovered')
+    relocation.relocate_home_stores(cfg)
+    assert cfg.runtime.default_cwd == str(new / 'recovered')
+    assert (path.read_bytes() if path.exists() else None) == raw
+    assert record(new)['former'][0]['stores_done']
+
+
 def test_config_lock_defers_done_and_latest_default_reaches_controller(stopped, monkeypatch):
     from config.v2_config import config_file_lock
 
@@ -200,6 +220,19 @@ def test_missing_former_scope_falls_back_without_recreating_it(stopped, monkeypa
     with pytest.raises(FileNotFoundError):
         standalone('cannot recreate', str(old / 'project'))
     assert not old.exists()
+
+
+def test_process_cwd_is_not_a_stored_candidate(stopped, monkeypatch):
+    from core.services.agent_run_target import _resolve_workdir
+
+    old, _ = stopped
+    note_service_home()
+    move(old, monkeypatch, copy=True)
+    monkeypatch.chdir(old / 'project')
+    controller = SimpleNamespace(config=SimpleNamespace(claude=SimpleNamespace(cwd=str(old / 'default'))))
+    assert _resolve_workdir(str(old / 'scope'), controller=controller, platform='avibe', settings_key='',
+                            session_key='', source='scope') == str(old / 'project')
+    assert not (old / 'default').exists() and not (old / 'scope').exists()
 
 
 def test_record_only_note_preserves_store_progress_across_moves(stopped, monkeypatch):
@@ -263,6 +296,96 @@ def test_unmoved_home_does_not_adopt_external_workdirs_or_media(stopped):
         engine.dispose()
 
 
+def set_stored_workdir(sid, path):
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db, db:
+        assert db.execute('UPDATE agent_sessions SET workdir=? WHERE id=?', (str(path), sid)).rowcount == 1
+
+
+@pytest.mark.parametrize('problem', [OSError('stale mount'), ValueError('directory identity unavailable')])
+def test_undecidable_root_does_not_hide_other_proofs(stopped, monkeypatch, problem):
+    old, cfg = stopped
+    valid, other = standalone('valid'), standalone('uncertain')
+    candidate = old.with_name('uncertain')
+    set_stored_workdir(other, candidate / 'show' / other)
+    new = move(old, monkeypatch)
+    def identity(path, current):
+        if path == str(candidate):
+            raise problem
+        return home_record.different_home(path, current)
+    monkeypatch.setattr(relocation, 'different_home', identity)
+    relocation.relocate_home_stores(cfg)
+    assert record(new)['content_checked']
+    assert record(new)['former'] == [{'path': str(old), 'spelling': 'both', 'stores_done': True}]
+    assert saved(valid)['workdir'] == str(new / 'show' / valid)
+    assert saved(other)['workdir'] == str(candidate / 'show' / other)
+
+
+@pytest.mark.parametrize('case', ['selected', 'root', 'subdir', 'missing', 'redirect'])
+def test_show_requires_a_foreign_home_and_exact_ordinary_workspace(stopped, monkeypatch, case):
+    home, cfg = stopped
+    sid = standalone('show proof')
+    workspace = home / 'show' / sid
+    foreign = home.with_name('foreign')
+    if case == 'selected':
+        foreign.symlink_to(home, target_is_directory=True)
+        monkeypatch.setenv('AVIBE_HOME', str(foreign))
+    elif case == 'root':
+        foreign = home.parents[-1]
+    elif case == 'missing':
+        workspace.rename(home / 'removed')
+    elif case == 'redirect':
+        workspace.symlink_to(workspace.rename(home / 'elsewhere'), target_is_directory=True)
+    stored = foreign / 'show' / sid
+    if case == 'subdir':
+        (workspace / 'sub').mkdir()
+        stored = stored / 'sub'
+    set_stored_workdir(sid, stored)
+    note_service_home()
+    if case in ('root', 'selected'):
+        monkeypatch.setattr(relocation, 'different_home', lambda *_: pytest.fail('not a candidate for identity checks'))
+    relocation.relocate_home_stores(cfg)
+    assert record(home)['content_checked'] and not record(home)['former']
+    assert saved(sid)['workdir'] == str(stored)
+
+
+@pytest.mark.parametrize('damage', ['redirect', 'archived'])
+def test_broken_bot_placement_is_not_proof(stopped, monkeypatch, damage):
+    old, cfg = stopped
+    with BotService() as bots:
+        bots.store.ensure_builtin_default_agents([])
+        bot = bots.create_bot(display_name='Writer')
+        if damage == 'archived':
+            with bots.engine.begin() as conn:
+                conn.execute(agent_sessions.update().where(agent_sessions.c.id == bot.session_id).values(status='archived'))
+    new = move(old, monkeypatch)
+    if damage == 'redirect':
+        elsewhere = (new / 'bots').rename(new / 'elsewhere')
+        (new / 'bots').symlink_to(elsewhere, target_is_directory=True)
+    relocation.relocate_home_stores(cfg)
+    assert record(new)['content_checked'] and not record(new)['former']
+    assert saved(bot.session_id)['workdir'] == str(old / 'bots/writer')
+
+
+@pytest.mark.parametrize('during_discovery', [True, False])
+def test_discovered_root_is_published_pending_only_after_complete_scan(stopped, monkeypatch, during_discovery):
+    old, cfg = stopped
+    sid = standalone('show')
+    new = move(old, monkeypatch)
+    def interrupt(*args):
+        raise RuntimeError('interrupted before commit')
+    with monkeypatch.context() as patch:
+        # Interrupt after discovering a potential root, or after publishing it.
+        patch.setattr(relocation, 'different_home' if during_discovery else '_rewrite', interrupt)
+        relocation.relocate_home_stores(cfg)
+    pending = [{'path': str(old), 'spelling': 'both', 'stores_done': False}]
+    assert record(new)['content_checked'] is not during_discovery
+    assert record(new)['former'] == ([] if during_discovery else pending)
+    assert saved(sid)['workdir'] == str(old / 'show' / sid)
+    relocation.relocate_home_stores(cfg)
+    assert saved(sid)['workdir'] == str(new / 'show' / sid)
+    assert record(new)['former'][0]['stores_done']
+
+
 def test_recordless_discovery_with_inaccessible_former_root(stopped, monkeypatch):
     old, cfg = stopped
     sid = standalone('own workspace')
@@ -293,6 +416,71 @@ def test_inaccessible_former_account_is_not_current_home(stopped, monkeypatch):
     assert recorded_home_moves() == (home_record.HomeMove(str(old), str(new)),)
 
 
+def test_missing_registry_is_not_created(stopped, monkeypatch):
+    old, cfg = stopped
+    note_service_home()
+    new = move(old, monkeypatch)
+    db = paths.get_sqlite_state_path()
+    db.unlink()
+    before = record(new)
+    relocation.relocate_home_stores(cfg)
+    assert not db.exists() and record(new) == before
+
+
+def test_incompatible_epoch_refused_before_yield(stopped):
+    from time import monotonic
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    home, _ = stopped
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db, db:
+        assert db.execute("UPDATE state_meta SET value_json='999' WHERE key='compatibility_epoch'").rowcount == 1
+    with pytest.raises(IncompatibleDatabaseRevisionError, match='unsupported compatibility_epoch'):
+        with relocation.prepared_home_writer(home, monotonic() + 10):
+            pytest.fail('incompatible registry was admitted')
+
+
+def test_writer_held_past_budget_does_not_start_repair(stopped, monkeypatch, caplog):
+    from time import monotonic
+
+    old, cfg = stopped
+    note_service_home()
+    sid = standalone('busy beyond budget', str(old / 'project'))
+    new = move(old, monkeypatch)
+    before = record(new), paths.get_config_path().read_bytes(), saved(sid)
+    monkeypatch.setattr(relocation, '_BUDGET', 0.05)
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+        db.execute('BEGIN IMMEDIATE')
+        start = monotonic()
+        relocation.relocate_home_stores(cfg)
+        elapsed = monotonic() - start
+    assert 0.04 <= elapsed < 1.0
+    assert 'Home store relocation deferred' in caplog.text
+    assert (record(new), paths.get_config_path().read_bytes(), saved(sid)) == before
+
+
+def test_sqlite_interrupts_in_flight_statement_at_deadline(stopped, monkeypatch):
+    import time
+
+    home, _ = stopped
+    # Advance the clock inside the VM, after admission and before the next
+    # Python deadline check. Keep the statement small even without a handler.
+    now = time.monotonic()
+    def advance():
+        nonlocal now
+        now += 2
+        return 0
+    with monkeypatch.context() as patch:
+        patch.setattr(time, 'monotonic', lambda: now)
+        with pytest.raises(sqlite3.OperationalError) as error:
+            with relocation.prepared_home_writer(home, now + 1) as conn:
+                db = conn.connection.driver_connection
+                db.create_function('advance', 0, advance)
+                db.execute('WITH RECURSIVE n(i) AS (SELECT advance() UNION ALL SELECT i+1 FROM n WHERE i<500) '
+                           'SELECT sum(i) FROM n').fetchone()
+                pytest.fail('VM completed after deadline')
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+
+
 def test_busy_registry_waits_for_short_lived_writer(stopped, monkeypatch):
     old, cfg = stopped
     note_service_home()
@@ -309,21 +497,46 @@ def test_busy_registry_waits_for_short_lived_writer(stopped, monkeypatch):
     assert saved(sid)['workdir'] == str(new / 'project')
 
 
-def test_malformed_json_only_skips_its_keys_and_logs_once(stopped, monkeypatch, caplog):
+@pytest.mark.parametrize('constant', [None, 'NaN', 'Infinity', '-Infinity'])
+def test_malformed_json_only_skips_its_keys_and_logs_once(stopped, monkeypatch, caplog, constant):
     old, cfg = stopped
     note_service_home()
     sid = standalone('malformed', str(old / 'project'))
     other = standalone('healthy', str(old / 'other'))
+    raw = '{broken' if constant is None else '{"project_base":' + json.dumps(str(old / 'project')) + ',"n":' + constant + '}'
     with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db, db:
-        db.execute('UPDATE agent_sessions SET metadata_json=? WHERE id=?', ('{broken', sid))
+        db.execute('UPDATE agent_sessions SET metadata_json=? WHERE id=?', (raw, sid))
         db.execute('UPDATE agent_sessions SET metadata_json=? WHERE id=?', ('{ "unrelated" : 1.1000 }', other))
     new = move(old, monkeypatch)
     with caplog.at_level('INFO', logger=relocation.__name__):
         relocation.relocate_home_stores(cfg)
-    assert (saved(sid)['metadata_json'], saved(sid)['workdir']) == ('{broken', str(new / 'project'))
+    assert (saved(sid)['metadata_json'], saved(sid)['workdir']) == (raw, str(new / 'project'))
+    assert V2Config.load().runtime.default_cwd == str(new / 'project')
     assert (saved(other)['metadata_json'], saved(other)['workdir']) == ('{ "unrelated" : 1.1000 }', str(new / 'other'))
     assert record(new)['former'][0]['stores_done']
     assert sum('malformed JSON rows: 1' in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize('moved', [False, True])
+def test_legacy_main_requires_a_foreign_root_and_dedicated_bot(stopped, monkeypatch, moved):
+    home, cfg = stopped
+    with BotService() as bots:
+        bots.store.ensure_builtin_default_agents([])
+        main = bots.ensure_main_bot()
+        legacy = bots.store.get_builtin_default_agent_for_backend('vibey')
+        assert main.agent.id != legacy.id
+        with bots.engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == main.session_id).values(
+                agent_id=legacy.id, agent_name=legacy.name, workdir=str(home / 'main/owner')))
+    if moved:
+        current = move(home, monkeypatch)
+    else:
+        current = home
+        note_service_home()
+    relocation.relocate_home_stores(cfg)
+    assert record(current)['content_checked']
+    assert [e['path'] for e in record(current)['former']] == ([str(home)] if moved else [])
+    assert saved(main.session_id)['workdir'] == str(current / 'main/owner')
 
 
 def test_pre_bot_main_finishes_after_generic_rewrite(stopped, monkeypatch):

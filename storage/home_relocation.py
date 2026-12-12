@@ -23,7 +23,7 @@ def _check(deadline):
         raise TimeoutError('home relocation')
 
 
-def _discover(conn, home, deadline):
+def _discover(conn, home, selected, deadline):
     from core.bots import bot_handle_for_session_id, is_valid_handle
     from storage.bot_session_maintenance import _candidates, _repairs, PAGE_SIZE
     from storage.workbench_sessions_service import MainSessionArchivedError, MainSessionInvariantError
@@ -52,7 +52,7 @@ def _discover(conn, home, deadline):
         if len(candidates) < PAGE_SIZE:
             break
         after = candidates[-1]
-    current = tuple(map(str, (home, bot_home.home, paths.physical_home(bot_home.home))))
+    current = (selected, str(home), str(bot_home.home), str(paths.physical_home(bot_home.home)))
     show = bot_home.home / 'show'
     if not is_redirected(show):
         for sid, stored in conn.exec_driver_sql('SELECT id, workdir FROM agent_sessions WHERE scope_id IS NULL'):
@@ -65,23 +65,43 @@ def _discover(conn, home, deadline):
             if not is_redirected(child) and child.is_dir():
                 found.add(Path(stored).parent.parent)
     identity = home.stat()
-    return sorted(str(root) for root in found if different_home(str(root), identity))
+    roots = []
+    for root in found:
+        _check(deadline)
+        if root == root.parent:
+            continue
+        try:
+            if different_home(str(root), identity):
+                roots.append(str(root))
+        except (OSError, ValueError):
+            # An unavailable file ID or mount is evidence about this candidate only.
+            continue
+    return sorted(roots)
+
+
+def _reject_constant(value):
+    raise ValueError('non-standard JSON constant')
 
 
 def _rewrite_metadata(conn, mapper, deadline, *, tasks):
     table = 'run_definitions' if tasks else 'agent_sessions'
     plain = 'cwd' if tasks else 'workdir'
     malformed = 0
-    for row_id, directory, raw in conn.exec_driver_sql(f'SELECT id, {plain}, metadata_json FROM {table}'):
+    query = f'SELECT id, {plain}, metadata_json, json_valid(metadata_json) FROM {table}'
+    for row_id, directory, raw, valid in conn.exec_driver_sql(query):
         _check(deadline)
         changes, params = [], []
         if isinstance(directory, str) and (new := mapper.translate(directory)) is not None:
             changes.append(f'{plain}=?')
             params.append(new)
+        # Require both parsers to accept the document. In particular, some SQLite
+        # versions reject NaN in json_set and others silently turn it into null.
         try:
-            obj = json.loads(raw) if raw is not None else {}
+            obj = json.loads(raw, parse_constant=_reject_constant) if valid else None
         except (ValueError, TypeError, RecursionError):
             obj = None
+            valid = False
+        if not valid and raw is not None:
             malformed += 1
         if isinstance(obj, dict):
             keys = [('project_base',)] if not tasks else [('session_workdir',), ('session_settings_snapshot', 'workdir')]
@@ -119,15 +139,19 @@ def _config(config, mapper, deadline):
     if not path.resolve().is_relative_to(paths.physical_home(paths.get_vibe_remote_dir())):
         raise ValueError('config outside home')
     with try_config_file_lock(path):
-        doc = json.loads(read_snapshot(path))
-        runtime = doc.get('runtime', {})
-        previous = runtime.get('default_cwd', str(Path.home() / 'work'))
-        if not isinstance(previous, str):
-            raise ValueError('invalid default directory')
+        # A missing or recovered setting is not a failed write. Keep the loader's
+        # choice; only a usable value from the locked snapshot can supersede it.
+        try:
+            doc = json.loads(read_snapshot(path), parse_constant=_reject_constant)
+        except (FileNotFoundError, ValueError, RecursionError):
+            return
+        runtime = doc.get('runtime') if isinstance(doc, dict) else None
+        previous = runtime.get('default_cwd') if isinstance(runtime, dict) else None
+        if not isinstance(previous, str) or not previous.strip():
+            return
         new = mapper.translate(previous)
         if new is not None:
             runtime['default_cwd'] = new
-            doc['runtime'] = runtime
             payload = json.dumps(doc, indent=2)
             _check(deadline)
             write_atomic(path, payload)
@@ -146,7 +170,7 @@ def relocate_home_stores(config) -> None:
         with prepared_home_writer(home, deadline) as conn:
             if not record['content_checked']:
                 known = {e['path'] for e in record['former']}
-                for root in _discover(conn, home, deadline):
+                for root in _discover(conn, home, current['selected'], deadline):
                     if root not in known:
                         record['former'].append({'path': root, 'spelling': 'both', 'stores_done': False})
                 record['content_checked'] = True
