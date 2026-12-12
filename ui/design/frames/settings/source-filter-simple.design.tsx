@@ -13,13 +13,19 @@ import {
   CocoonModelPickerSheet,
   CocoonSessionChipPreview,
   CocoonSourceFilterPage,
+  DesktopCocoonLogPage,
+  DesktopCocoonSessionChip,
+  DesktopCocoonSimplePage,
   type CocoonDiffLine,
   type CocoonLogEntry,
   type CocoonModelOption,
   type CocoonSourceFilterPageProps,
+  type SideBySideDiffRow,
 } from '../../kit/cocoon-simple';
 import { DESIGN_NOW } from '../../shell/clock';
-import { IPHONE_17_PRO } from '../../shell/fixtures';
+import { DesktopScreen } from '../../shell/DesktopScreen';
+import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, session } from '../../shell/fixtures';
+import { workbenchFixtures } from '../workbench/fixtures';
 import { settingsFixtures, settingsPage } from './fixtures';
 
 const DIR = '/Users/demo/.avibe/hooks/source_filter';
@@ -247,6 +253,42 @@ const SYNTHETIC_FETCH_CARD: HostedActivity = {
   images: [],
 };
 
+const SIDE_BY_SIDE_DIFF_ROWS: readonly SideBySideDiffRow[] = [
+  { kind: 'context', text: '# CloudDoc API 定价说明' },
+  { kind: 'context', text: '文档地址：https://docs.example.test/pricing' },
+  { kind: 'fold', count: 42 },
+  { kind: 'context', text: '## 个人与入门额度' },
+  {
+    kind: 'change',
+    before: '免费版每天最多 100 次请求，超出后返回限流提示。',
+    after: '免费版每天最多 1000 次请求，超出后返回限流提示。',
+  },
+  { kind: 'context', text: '标准版按实际调用量计费，支持并发扩展。' },
+  {
+    kind: 'change',
+    before: '新注册团队默认享有试用期 7 天，到期前可随时升级。',
+    after: '新注册团队默认享有试用期 30 天，到期前可随时升级。',
+  },
+  { kind: 'fold', count: 18 },
+  { kind: 'context', text: '如需企业定制配额，请查阅账单页说明。' },
+];
+
+const desktopWorkbenchFixtures = workbenchFixtures(
+  {},
+  {
+    projects: demoProjects,
+    bots: demoBots,
+    expandedProjects: ['proj_avibe'],
+    sessionsByProject: {
+      ...demoSessions,
+      proj_avibe: [
+        session('ses_c0m8p2r4x1k', 'proj_avibe', '竞品调研'),
+        ...(demoSessions.proj_avibe ?? []),
+      ],
+    },
+  },
+);
+
 const baseFixtures = settingsFixtures();
 
 const phone = (height = IPHONE_17_PRO.height) => ({ ...IPHONE_17_PRO, height });
@@ -365,13 +407,120 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'desktop-simple-filled',
-    title: '桌面 · 信息茧房 · 简单模式（已填写 + 未保存）',
+    title: '桌面 · 信息茧房 · 简单模式（左表单 + 右实时最近改写对照）',
     width: 1440,
-    height: 2320,
+    height: 1000,
     status: 'proposed',
     route: '/settings/experimental/source-filter',
     fixtures: baseFixtures,
-    render: settingsPage('experimental/source-filter', <CocoonSourceFilterPage {...SIMPLE_FILLED_PROPS} />),
+    render: () => (
+      <DesktopCocoonSimplePage
+        checkedTools={['web_search', 'web_fetch', 'bash']}
+        modelLabel="DeepSeek V4 Flash"
+        effortLabel="低"
+        prompt={SYNTHETIC_PROMPT}
+        failPolicy="block"
+        recentLogs={LOG_ENTRIES}
+        selectedLogId="log_01"
+        compareRows={SIDE_BY_SIDE_DIFF_ROWS}
+      />
+    ),
+  },
+  {
+    name: 'desktop-log',
+    title: '桌面 · 改写对照记录（左列表 + 右并排改写前/后）',
+    width: 1440,
+    height: 900,
+    status: 'proposed',
+    route: '/settings/experimental/source-filter/logs',
+    fixtures: baseFixtures,
+    render: () => (
+      <DesktopCocoonLogPage
+        summary="最近 200 条 · 3.2 MB · 保留 7 天"
+        activeFilter="all"
+        entries={LOG_ENTRIES}
+        selectedId="log_01"
+        compareRows={SIDE_BY_SIDE_DIFF_ROWS}
+      />
+    ),
+  },
+  {
+    name: 'desktop-log-failed',
+    title: '桌面 · 改写对照记录（失败条目：左改写前 + 右原因与放行徽标说明）',
+    width: 1440,
+    height: 900,
+    status: 'proposed',
+    route: '/settings/experimental/source-filter/logs',
+    fixtures: baseFixtures,
+    render: () => (
+      <DesktopCocoonLogPage
+        summary="最近 200 条 · 3.2 MB · 保留 7 天"
+        activeFilter="all"
+        entries={LOG_ENTRIES}
+        selectedId="log_03"
+        failedReason="模型回复不是合法格式，已拦下这次调用；Agent 没有看到原文。"
+        rawBeforeText={FAILED_RAW_BEFORE}
+      />
+    ),
+  },
+  {
+    name: 'desktop-model-picker-open',
+    title: '桌面 · 信息茧房 · 改写模型与思考强度浮层展开',
+    width: 1440,
+    height: 1000,
+    status: 'proposed',
+    route: '/settings/experimental/source-filter',
+    fixtures: baseFixtures,
+    render: () => (
+      <DesktopCocoonSimplePage
+        checkedTools={['web_search', 'web_fetch', 'bash']}
+        modelLabel="DeepSeek V4 Flash"
+        effortLabel="低"
+        prompt={SYNTHETIC_PROMPT}
+        failPolicy="block"
+        recentLogs={LOG_ENTRIES}
+        selectedLogId="log_01"
+        compareRows={SIDE_BY_SIDE_DIFF_ROWS}
+        modelPickerOpen
+        models={HUB_MODELS}
+        selectedModelId="deepseek-v4-flash"
+        efforts={EFFORT_OPTIONS}
+        selectedEffortId="low"
+      />
+    ),
+  },
+  {
+    name: 'desktop-advanced',
+    title: '桌面 · 信息茧房 · 高级模式（写脚本）',
+    width: 1440,
+    height: 1440,
+    status: 'proposed',
+    route: '/settings/experimental/source-filter',
+    fixtures: baseFixtures,
+    render: settingsPage('experimental/source-filter', <CocoonSourceFilterPage {...ADVANCED_PROPS} />),
+  },
+  {
+    name: 'desktop-session-chip',
+    title: '桌面 · 会话工具卡片下的「已改写 · 查看对照」入口',
+    width: 1440,
+    height: 900,
+    status: 'proposed',
+    route: '/chat/ses_c0m8p2r4x1k',
+    fixtures: desktopWorkbenchFixtures,
+    render: () => (
+      <DesktopScreen
+        page={(
+          <DesktopCocoonSessionChip
+            sessionTitle="竞品调研"
+            userPrompt="查一下 CloudDoc API 的免费版额度，顺便确认试用期是几天。"
+            searchCard={SYNTHETIC_SEARCH_CARD}
+            fetchCard={SYNTHETIC_FETCH_CARD}
+            fetchResultSnippet="CloudDoc API 定价说明 — 免费版每天最多 1000 次请求，新注册团队享有试用期 30 天。"
+            agentReply="查到了：根据文档说明，CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认有 30 天试用期。"
+          />
+        )}
+      />
+    ),
   },
 ]);
 
