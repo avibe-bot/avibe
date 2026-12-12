@@ -3177,6 +3177,253 @@ final class SystemScheduleTests: XCTestCase {
         )
     }
 
+    /// The schedule confirmation card must follow the Avibe page's resolved
+    /// color scheme (light on iOS dark, dark on iOS light) rather than iOS's
+    /// system appearance, and fall back to iOS only when no scheme is known.
+    @MainActor
+    func testConfirmationSheetFollowsAvibePageColorScheme() async throws {
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let viewport = CGSize(width: 402, height: 874)
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKeyAndVisible()
+        }
+
+        let now = try parseVectorDate("2026-12-12T08:00:00.000Z")
+        let fireAt = try parseVectorDate("2026-12-12T08:25:00.000Z")
+        let request = SystemScheduleRequest(
+            requestID: "dreq_0123456789abcdef0123456789abcdef",
+            operationID: "op_theme_test",
+            kind: .alarm,
+            title: "Avibe 闹钟测试",
+            fireAt: fireAt,
+            timeZoneIdentifier: "Asia/Shanghai",
+            instanceID: "inst_theme",
+            sessionID: "ses_1",
+            expiresAt: now.addingTimeInterval(300)
+        )
+        let confirmation = SystemScheduleConfirmation(
+            id: UUID(),
+            request: request,
+            instanceName: "alex",
+            isSubmitting: false,
+            canDefer: true
+        )
+
+        struct ThemeSample {
+            let surface: (r: UInt8, g: UInt8, b: UInt8)
+            let accent: (r: UInt8, g: UInt8, b: UInt8)?
+        }
+
+        func renderSample(
+            iosStyle: UIUserInterfaceStyle,
+            avibeScheme: PageColorScheme?
+        ) async throws -> ThemeSample {
+            window.overrideUserInterfaceStyle = iosStyle
+            let root = ZStack {
+                Color(red: 0, green: 0, blue: 1).ignoresSafeArea()
+                SystemScheduleConfirmationOverlay(
+                    confirmation: confirmation,
+                    now: now,
+                    pageColorScheme: avibeScheme,
+                    confirm: {},
+                    cancel: {},
+                    deferConfirmation: {}
+                )
+            }
+            .environment(\.locale, Locale(identifier: "zh_Hans"))
+
+            let container = UIViewController()
+            let host = UIHostingController(rootView: root)
+            container.addChild(host)
+            container.view.addSubview(host.view)
+            host.view.translatesAutoresizingMaskIntoConstraints = true
+            host.view.autoresizingMask = []
+            host.view.frame = CGRect(origin: .zero, size: viewport)
+            host.didMove(toParent: container)
+            window.rootViewController = container
+            container.view.layoutIfNeeded()
+
+            let currentInsets = host.view.safeAreaInsets
+            host.additionalSafeAreaInsets = UIEdgeInsets(
+                top: max(0, 62 - currentInsets.top),
+                left: 0,
+                bottom: max(0, 34 - currentInsets.bottom),
+                right: 0
+            )
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            host.view.layoutIfNeeded()
+
+            let width = Int(viewport.width)
+            let height = Int(viewport.height)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds, format: format).image { _ in
+                XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true))
+            }
+            let cgImage = try XCTUnwrap(image.cgImage)
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let context = try XCTUnwrap(CGContext(
+                data: &pixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            func rgb(_ x: Int, _ y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+                let offset = (y * width + x) * 4
+                return (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+            }
+
+            // Bottom safe-area bleed is pure `Color(uiColor: .systemBackground)`.
+            let surface = rgb(width / 2, height - 4)
+
+            // Locate solid green pixels inside the confirm button (AvibeStyle.accent:
+            // #10B981 light vs #5BFFA0 dark) in the lower half of the sheet.
+            let safeBottomY = height - Int(host.view.safeAreaInsets.bottom.rounded())
+            var accentSamples: [(r: UInt8, g: UInt8, b: UInt8)] = []
+            for y in stride(from: height / 2, to: safeBottomY, by: 2) {
+                for x in stride(from: width / 2, to: width - 24, by: 2) {
+                    let p = rgb(x, y)
+                    if Int(p.g) - Int(p.r) > 50, Int(p.g) - Int(p.b) > 25 {
+                        accentSamples.append(p)
+                    }
+                }
+            }
+            let accent = accentSamples.isEmpty ? nil : accentSamples[accentSamples.count / 2]
+            return ThemeSample(surface: surface, accent: accent)
+        }
+
+        // 1. Avibe light on iOS dark -> light surface & light mint accent (#10B981).
+        let lightOnDark = try await renderSample(iosStyle: .dark, avibeScheme: .light)
+        XCTAssertGreaterThanOrEqual(
+            min(lightOnDark.surface.r, min(lightOnDark.surface.g, lightOnDark.surface.b)),
+            240,
+            "Avibe light on iOS dark must render a light sheet surface; got \(lightOnDark.surface)"
+        )
+        let lightAccent = try XCTUnwrap(lightOnDark.accent, "Expected confirm button accent fill")
+        XCTAssertLessThan(
+            lightAccent.r,
+            50,
+            "Avibe light on iOS dark must use light AccentColor (#10B981); got \(lightAccent)"
+        )
+        XCTAssertLessThan(
+            lightAccent.g,
+            220,
+            "Avibe light on iOS dark must use light AccentColor (#10B981), not dark (#5BFFA0); got \(lightAccent)"
+        )
+
+        // 2. Avibe dark on iOS light -> dark surface & dark mint accent (#5BFFA0).
+        let darkOnLight = try await renderSample(iosStyle: .light, avibeScheme: .dark)
+        XCTAssertLessThanOrEqual(
+            max(darkOnLight.surface.r, max(darkOnLight.surface.g, darkOnLight.surface.b)),
+            25,
+            "Avibe dark on iOS light must render a dark sheet surface; got \(darkOnLight.surface)"
+        )
+        let darkAccent = try XCTUnwrap(darkOnLight.accent, "Expected confirm button accent fill")
+        XCTAssertGreaterThanOrEqual(
+            darkAccent.g,
+            230,
+            "Avibe dark on iOS light must use dark AccentColor (#5BFFA0); got \(darkAccent)"
+        )
+
+        // 3. Unknown Avibe scheme (nil) follows iOS dark and iOS light.
+        let nilOnDark = try await renderSample(iosStyle: .dark, avibeScheme: nil)
+        XCTAssertLessThanOrEqual(
+            max(nilOnDark.surface.r, max(nilOnDark.surface.g, nilOnDark.surface.b)),
+            25,
+            "Unknown Avibe scheme on iOS dark must follow iOS dark; got \(nilOnDark.surface)"
+        )
+
+        let nilOnLight = try await renderSample(iosStyle: .light, avibeScheme: nil)
+        XCTAssertGreaterThanOrEqual(
+            min(nilOnLight.surface.r, min(nilOnLight.surface.g, nilOnLight.surface.b)),
+            240,
+            "Unknown Avibe scheme on iOS light must follow iOS light; got \(nilOnLight.surface)"
+        )
+    }
+
+    /// The remembered-scheme store persists only the closed `"light"`/`"dark"`
+    /// alphabet per instance ID, ignores `nil` reports so resets never erase
+    /// the last known theme, cleans up on prune/removeAll, and feeds AppModel's
+    /// cold-start fallback before any page reports.
+    @MainActor
+    func testInstancePageColorSchemeStoreAndEffectiveScheme() {
+        let suiteName = "InstancePageColorSchemeStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = InstancePageColorSchemeStore(defaults: defaults)
+        XCTAssertNil(store.scheme(forInstanceID: "inst_a"))
+
+        // Per-instance persistence across store instances.
+        store.record(.dark, forInstanceID: "inst_a")
+        store.record(.light, forInstanceID: "inst_b")
+        XCTAssertEqual(store.scheme(forInstanceID: "inst_a"), .dark)
+        XCTAssertEqual(store.scheme(forInstanceID: "inst_b"), .light)
+        XCTAssertNil(store.scheme(forInstanceID: "inst_c"))
+
+        let reloaded = InstancePageColorSchemeStore(defaults: defaults)
+        XCTAssertEqual(reloaded.scheme(forInstanceID: "inst_a"), .dark)
+        XCTAssertEqual(reloaded.scheme(forInstanceID: "inst_b"), .light)
+
+        // A nil report must not erase the remembered value.
+        store.record(nil, forInstanceID: "inst_a")
+        XCTAssertEqual(store.scheme(forInstanceID: "inst_a"), .dark)
+
+        // Cold-start AppModel (no open runtime, runtimePageColorScheme == nil)
+        // resolves each instance's remembered scheme and nil for unseen ones.
+        let appModel = AppModel(defaults: defaults, startsAtLaunch: false)
+        XCTAssertNil(appModel.runtimePageColorScheme)
+        XCTAssertEqual(appModel.effectivePageColorScheme(forInstanceID: "inst_a"), .dark)
+        XCTAssertEqual(appModel.effectivePageColorScheme(forInstanceID: "inst_b"), .light)
+        XCTAssertNil(appModel.effectivePageColorScheme(forInstanceID: "inst_first_launch"))
+
+        // Closed alphabet: corrupt or unknown values read as nil and are dropped.
+        defaults.set(
+            [
+                "inst_a": "dark",
+                "inst_unknown": "sepia",
+                "inst_empty": "",
+                "inst_number": 42,
+                "": "light",
+            ] as [String: Any],
+            forKey: InstancePageColorSchemeStore.key
+        )
+        XCTAssertEqual(store.scheme(forInstanceID: "inst_a"), .dark)
+        XCTAssertNil(store.scheme(forInstanceID: "inst_unknown"))
+        XCTAssertNil(store.scheme(forInstanceID: "inst_empty"))
+        XCTAssertNil(store.scheme(forInstanceID: "inst_number"))
+        XCTAssertNil(store.scheme(forInstanceID: ""))
+
+        store.record(.light, forInstanceID: "inst_b")
+        let persisted = defaults.dictionary(forKey: InstancePageColorSchemeStore.key) as? [String: String]
+        XCTAssertEqual(persisted, ["inst_a": "dark", "inst_b": "light"])
+
+        // Pruning drops departed instances and removes the key when empty.
+        store.prune(keeping: ["inst_b"])
+        XCTAssertNil(store.scheme(forInstanceID: "inst_a"))
+        XCTAssertEqual(store.scheme(forInstanceID: "inst_b"), .light)
+
+        store.removeAll()
+        XCTAssertNil(store.scheme(forInstanceID: "inst_b"))
+        XCTAssertNil(defaults.object(forKey: InstancePageColorSchemeStore.key))
+    }
+
     /// When a second claimed request arrives for the same operationID, intent,
     /// and owner while the confirmation sheet is already presented on screen,
     /// `requestSystemSchedule` must notify `presented` immediately so a

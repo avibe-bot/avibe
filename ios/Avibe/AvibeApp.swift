@@ -237,7 +237,14 @@ struct AvibeApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
-                .modifier(HealthConsentHost(health: AvibeAppDelegate.healthSync))
+                .modifier(
+                    HealthConsentHost(
+                        health: AvibeAppDelegate.healthSync,
+                        pageColorScheme: {
+                            appModel.effectivePageColorScheme(forInstanceID: $0)
+                        }
+                    )
+                )
                 .environmentObject(appModel)
                 .onOpenURL { url in
                     // The hidden diagnostics switch (VoiceCaptureEndSwitch).

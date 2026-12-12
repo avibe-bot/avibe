@@ -296,14 +296,16 @@ final class AppModel: ObservableObject {
     /// presentation requests never replace its document or change its mode.
     @Published private(set) var accountSheetStartScreen: MobileOnboardingStartScreen = .sheet
     /// The scheme the instance page on screen reports, or `nil` while it is
-    /// unknown. The sheets over it take this appearance, so they match the
-    /// page rather than the system when the two differ.
+    /// unknown. The sheets and confirmation card over it take this appearance,
+    /// falling back to the last scheme remembered for that instance until the
+    /// page reports one.
     @Published var runtimePageColorScheme: PageColorScheme?
     /// Advances each time a runtime opens, so the root builds a new runtime
     /// controller even when the same instance is selected again.
     @Published private(set) var runtimeIdentity = 0 {
-        // A new or retired runtime has reported no scheme yet: its sheets
-        // follow the system until it does.
+        // A new or retired runtime has reported no scheme yet; native surfaces
+        // fall back to the remembered scheme for that instance (or iOS when
+        // none is known yet) until the new page reports.
         didSet { runtimePageColorScheme = nil }
     }
     /// The direct listener's recovery in this stay in the foreground
@@ -340,6 +342,9 @@ final class AppModel: ObservableObject {
     private var runtimeLoadsLiveOnce: MobileRuntimeContext?
     /// This device's path choice per account and instance.
     private let directPathPreferences: DirectPathPreferenceStore
+    /// Last reported page color scheme per instance ID, used while a runtime's
+    /// page has not yet reported (e.g., cold open from a notification).
+    private let instancePageColorSchemes: InstancePageColorSchemeStore
     /// Whether the device has a network: without one, an instance that
     /// cannot be reached says nothing about its path.
     private let networkPath: NetworkPathReading
@@ -551,7 +556,7 @@ final class AppModel: ObservableObject {
     private var pendingPushOpened: PendingPushOpened?
     private var pendingPushOpenedExpiryTask: Task<Void, Never>?
 
-    private lazy var sessionCoordinator = MobileSessionCoordinator(
+    private lazy var sessionCoordinator: MobileSessionCoordinator = MobileSessionCoordinator(
         defaults: defaults,
         controlPlane: controlPlane,
         websiteDataStore: websiteDataStore,
@@ -601,6 +606,7 @@ final class AppModel: ObservableObject {
                 outside: liveOrigins,
                 accountID: accountID
             )
+            self?.pruneRememberedPageColorSchemes(forAccountID: accountID)
             // And, once two answers a day apart agree, what such an
             // address left in the account's WebKit store.
             await self?.departedInstanceData.reconcile(live: liveOrigins, accountID: accountID)
@@ -897,6 +903,7 @@ final class AppModel: ObservableObject {
             ?? DeviceResultFileStore.standard().map { $0 as DeviceResultStoring } ?? DeviceResultUnavailableStore()
         self.defaults = defaults
         self.directPathPreferences = DirectPathPreferenceStore(defaults: defaults)
+        self.instancePageColorSchemes = InstancePageColorSchemeStore(defaults: defaults)
         self.networkPath = networkPath ?? SystemNetworkPath()
         self.healthSync = healthSync
         self.healthCredentials = healthCredentials
@@ -4918,6 +4925,55 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    /// Records the color scheme reported by `runtime`'s primary page. A non-nil
+    /// report also updates the per-instance remembered scheme; a `nil` report
+    /// clears only the live runtime scheme without erasing the remembered value.
+    func recordRuntimePageColorScheme(
+        _ scheme: PageColorScheme?,
+        for runtime: MobileRuntimeContext,
+        runtimeIdentity: Int
+    ) {
+        guard route.runtime == runtime, self.runtimeIdentity == runtimeIdentity else {
+            return
+        }
+        runtimePageColorScheme = scheme
+        instancePageColorSchemes.record(scheme, forInstanceID: runtime.instance.id)
+    }
+
+    /// The Avibe color scheme for native surfaces belonging to `instanceID`:
+    /// the live page's report when that instance is open and has reported one,
+    /// otherwise the last non-nil scheme remembered for `instanceID`, or `nil`
+    /// (follow iOS) when none is known yet.
+    func effectivePageColorScheme(
+        forInstanceID instanceID: String
+    ) -> PageColorScheme? {
+        if route.runtime?.instance.id == instanceID, let runtimePageColorScheme {
+            return runtimePageColorScheme
+        }
+        return instancePageColorSchemes.scheme(forInstanceID: instanceID)
+    }
+
+    /// The Avibe color scheme for native sheets over the open runtime: the
+    /// live page's report, or the last remembered scheme for that instance
+    /// while the page has not yet reported.
+    var effectiveRuntimePageColorScheme: PageColorScheme? {
+        guard let instanceID = route.runtime?.instance.id else {
+            return runtimePageColorScheme
+        }
+        return effectivePageColorScheme(forInstanceID: instanceID)
+    }
+
+    private func pruneRememberedPageColorSchemes(forAccountID accountID: String) {
+        guard sessionCoordinator.settledAccountID == accountID else {
+            return
+        }
+        var liveInstanceIDs = Set(sessionCoordinator.currentInstances.map(\.id))
+        if let openInstanceID = route.runtime?.instance.id {
+            liveInstanceIDs.insert(openInstanceID)
+        }
+        instancePageColorSchemes.prune(keeping: liveInstanceIDs)
+    }
+
     private func prepareForAccountTransition() -> [
         WebsiteDataStoreReleaseBarrier
     ] {
@@ -4927,6 +4983,7 @@ final class AppModel: ObservableObject {
         // An account's pages go with it (each account's data is kept
         // separately and removed when it signs out or changes).
         runtimePageCache.removeAll()
+        instancePageColorSchemes.removeAll()
         runtimeLoadsLiveOnce = nil
         runtimeStartURL = nil
         runtimeInitialLoadReason = nil
@@ -4990,6 +5047,79 @@ extension DirectMeasureLeg {
             maxMs: leg.maxMs.flatMap { $0.isFinite ? Int($0.rounded()) : nil },
             error: leg.error.flatMap { Failure(rawValue: $0.rawValue) }
         )
+    }
+}
+
+/// Remembers the last non-nil page color scheme reported per instance ID so
+/// native surfaces shown before the page loads (such as a schedule confirmation
+/// card opened from a notification) start in the instance's Avibe theme rather
+/// than iOS's appearance. Stores only the closed `"light"` / `"dark"` values.
+final class InstancePageColorSchemeStore {
+    static let key = "avibe.appearance.instancePageColorSchemes.v1"
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+    }
+
+    func scheme(forInstanceID instanceID: String) -> PageColorScheme? {
+        guard !instanceID.isEmpty,
+              let raw = stored()[instanceID]
+        else {
+            return nil
+        }
+        return PageColorScheme(rawValue: raw)
+    }
+
+    func record(_ scheme: PageColorScheme?, forInstanceID instanceID: String) {
+        guard let scheme, !instanceID.isEmpty else {
+            return
+        }
+        var entries = stored()
+        guard entries[instanceID] != scheme.rawValue else {
+            return
+        }
+        entries[instanceID] = scheme.rawValue
+        save(entries)
+    }
+
+    func prune(keeping liveInstanceIDs: Set<String>) {
+        let entries = stored()
+        let kept = entries.filter { liveInstanceIDs.contains($0.key) }
+        guard kept != entries else {
+            return
+        }
+        save(kept)
+    }
+
+    func removeAll() {
+        defaults.removeObject(forKey: Self.key)
+    }
+
+    private func stored() -> [String: String] {
+        guard let raw = defaults.dictionary(forKey: Self.key) else {
+            return [:]
+        }
+        var valid: [String: String] = [:]
+        for (instanceID, value) in raw {
+            guard !instanceID.isEmpty,
+                  let string = value as? String,
+                  let parsed = PageColorScheme(rawValue: string)
+            else {
+                continue
+            }
+            valid[instanceID] = parsed.rawValue
+        }
+        return valid
+    }
+
+    private func save(_ entries: [String: String]) {
+        if entries.isEmpty {
+            defaults.removeObject(forKey: Self.key)
+        } else {
+            defaults.set(entries, forKey: Self.key)
+        }
     }
 }
 
