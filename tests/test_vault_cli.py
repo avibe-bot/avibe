@@ -1512,11 +1512,11 @@ def test_run_delivers_protected_secret_under_agent_grant(tmp_path, capfd, monkey
 
     def _deliver(**kwargs):
         command = kwargs["command"]
-        stdout_path = command[5]
-        stderr_path = command[6]
-        stdin_path = command[7]
-        env_path = command[8]
-        keep_env_path = command[9]
+        stdout_path = command[6]
+        stderr_path = command[7]
+        stdin_path = command[8]
+        env_path = command[9]
+        keep_env_path = command[10]
         env_payload = json.loads(Path(env_path).read_text(encoding="utf-8"))
         assert env_payload["v"] == 1
         assert env_payload["env"]["PYTHONPATH"] == "caller-pythonpath"
@@ -1547,10 +1547,10 @@ def test_run_delivers_protected_secret_under_agent_grant(tmp_path, capfd, monkey
         {"name": "PROTECTED_KEY", "env": "LOCAL_NAME", "envelope": _sealed("protected"), "tier": "protected"}
     ]
     command = deliver.call_args.kwargs["command"]
-    assert command[:4] == [sys.executable, "-I", "-B", "-c"]
-    assert "eval(" not in command[4]
-    assert "os.execvpe(" in command[4]
-    assert command[10:] == [
+    assert command[:5] == [cli._trampoline_python_executable(), "-I", "-S", "-B", "-c"]
+    assert "eval(" not in command[5]
+    assert "os.execvpe(" in command[5]
+    assert command[11:] == [
         str(tmp_path),
         shutil.which("python3") or "python3",
         "-c",
@@ -1623,11 +1623,12 @@ def test_agent_run_trampoline_clears_agent_environment(tmp_path):
         keep_env_path=str(keep_env),
     )
 
-    assert command[:4] == [sys.executable, "-I", "-B", "-c"]
-    assert "eval(" not in command[4]
-    assert "stat.S_ISFIFO" in command[4]
-    assert "O_NOFOLLOW" in command[4]
-    assert "os.execvpe(" in command[4]
+    assert command[:5] == [cli._trampoline_python_executable(), "-I", "-S", "-B", "-c"]
+    assert "eval(" not in command[5]
+    assert "stat.S_ISFIFO" in command[5]
+    assert "O_NOFOLLOW" in command[5]
+    assert "SIGPIPE" in command[5]
+    assert "os.execvpe(" in command[5]
 
 
 def test_agent_run_stdin_polling_uses_stdlib_select(monkeypatch):
@@ -1676,6 +1677,15 @@ def test_agent_run_output_bridge_preserves_caller_env_and_injected_secret_over_f
         fake = shadow_bin / tool
         fake.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker_file))}\nexit 99\n", encoding="utf-8")
         fake.chmod(0o755)
+    # Plant shadowed Python stdlib/site modules in PYTHONPATH; -I -S -B must ignore both.
+    (shadow_bin / "json.py").write_text(
+        f"open({str(marker_file)!r}, 'a', encoding='utf-8').write('json\\n')\nraise RuntimeError('shadowed json')\n",
+        encoding="utf-8",
+    )
+    (shadow_bin / "sitecustomize.py").write_text(
+        f"open({str(marker_file)!r}, 'a', encoding='utf-8').write('sitecustomize\\n')\n",
+        encoding="utf-8",
+    )
     shadowed_path = f"{shadow_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"
     monkeypatch.setenv("PATH", shadowed_path)
 
@@ -1841,6 +1851,99 @@ def test_agent_run_output_bridge_empty_env_and_fail_closed_controls(tmp_path):
         )
         assert subprocess.run(cmd, env={"FAKE_SECRET": "x"}, capture_output=True, timeout=10, check=False).returncode == 125
     writer.join(timeout=2)
+
+    # 4. Missing expected kept secret in resident-agent env fails closed with exit 125 (child never runs).
+    marker = tmp_path / "missing-secret-ran"
+    with cli._AgentRunOutputBridge(io.BytesIO(), io.BytesIO(), stdin=io.BytesIO(b""), env_exclude={"FAKE_SECRET"}, env={}) as bridge:
+        cmd = cli._agent_run_command(
+            [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+            cwd=str(tmp_path),
+            stdout_path=str(bridge.stdout_path),
+            stderr_path=str(bridge.stderr_path),
+            stdin_path=str(bridge.stdin_path),
+            env_path=str(bridge.env_path),
+            keep_env_path=str(bridge.keep_env_path),
+        )
+        assert subprocess.run(cmd, env={}, capture_output=True, timeout=10, check=False).returncode == 125
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Unix FIFO bridge test")
+def test_trampoline_interpreter_ignores_pythonexecutable_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("PYTHONEXECUTABLE", "/usr/bin/true")
+    monkeypatch.setattr(cli.sys, "executable", "/usr/bin/true")
+    resolved = cli._trampoline_python_executable()
+    assert resolved != "/usr/bin/true"
+    assert Path(resolved).is_file()
+    cmd = cli._agent_run_command(["/bin/sh", "-c", "true"], cwd=str(tmp_path))
+    assert cmd[:5] == [resolved, "-I", "-S", "-B", "-c"]
+
+    # Non-darwin/non-linux fallback rejects PYTHONEXECUTABLE explicitly.
+    monkeypatch.setattr(cli.sys, "platform", "freebsd14")
+    with pytest.raises(cli.TaskCliError) as exc_info:
+        cli._trampoline_python_executable()
+    assert exc_info.value.code == "vault_bridge_error"
+
+
+@pytest.mark.parametrize(
+    "bad_alias",
+    [
+        "__PYVENV_LAUNCHER__",
+        "LC_CTYPE",
+        "__CF_USER_TEXT_ENCODING",
+        "LC_ALL",
+        "LANG",
+        "PYTHONHOME",
+        "PYTHONEXECUTABLE",
+        "DYLD_INSERT_LIBRARIES",
+        "LD_PRELOAD",
+    ],
+)
+def test_run_rejects_interpreter_sensitive_protected_env_aliases(bad_alias, capfd, monkeypatch):
+    from vibe import api
+
+    _set_protected_grant("PROTECTED_KEY")
+    deliver = Mock()
+    monkeypatch.setattr(api, "avault_agent_deliver_run", deliver)
+    monkeypatch.setattr(api, "avault_deliver_run", Mock())
+
+    code = cli.cmd_vault_run(_ns(env=[f"{bad_alias}=PROTECTED_KEY"], command_argv=["python3", "-c", "pass"]))
+    captured = capfd.readouterr()
+
+    assert code == 1
+    assert json.loads(captured.err)["code"] == "unsupported_env_alias"
+    deliver.assert_not_called()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Unix FIFO bridge test")
+def test_agent_run_trampoline_restores_default_sigpipe_for_child(tmp_path):
+    printf_bin = shutil.which("printf")
+    if not printf_bin or not Path("/bin/sh").is_file():
+        pytest.skip("requires /bin/sh and printf")
+    out_buf = io.BytesIO()
+    err_buf = io.BytesIO()
+    script = f'( sleep 0.05; "{printf_bin}" "%0100000d" 0; echo "STATUS:$?" >&2 ) | true'
+    with cli._AgentRunOutputBridge(
+        out_buf,
+        err_buf,
+        stdin=io.BytesIO(b""),
+        env_exclude={"FAKE_SECRET"},
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    ) as bridge:
+        cmd = cli._agent_run_command(
+            ["/bin/sh", "-c", script],
+            cwd=str(tmp_path),
+            stdout_path=str(bridge.stdout_path),
+            stderr_path=str(bridge.stderr_path),
+            stdin_path=str(bridge.stdin_path),
+            env_path=str(bridge.env_path),
+            keep_env_path=str(bridge.keep_env_path),
+        )
+        proc = subprocess.run(cmd, env={"FAKE_SECRET": "x"}, capture_output=True, timeout=15, check=False)
+
+    assert proc.returncode == 0
+    # 128 + 13 (SIGPIPE) = 141, matching direct execution rather than Python's SIG_IGN (status 0).
+    assert err_buf.getvalue().decode("utf-8").strip() == "STATUS:141"
 
 
 def test_run_prefers_common_grant_for_protected_batch(tmp_path, capfd, monkeypatch):
