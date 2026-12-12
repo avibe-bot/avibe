@@ -138,6 +138,13 @@ def _inspect(database: Path, report: _Report, deadline: float) -> None:
     path = database.resolve(strict=True)
     if not path.is_file():
         raise ValueError('not a regular file')
+    # Immutable SQLite ignores uncheckpointed pages. Never certify a partial copy.
+    for suffix in ('-wal', '-journal'):
+        try:
+            if path.with_name(path.name + suffix).stat().st_size:
+                raise ValueError('uncheckpointed copy')
+        except FileNotFoundError:
+            pass
     engine = create_engine('sqlite://', poolclass=NullPool, creator=lambda: sqlite3.connect(
         path.as_uri() + '?mode=ro&immutable=1', uri=True, timeout=0))
     with engine.connect() as conn:

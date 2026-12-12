@@ -176,6 +176,7 @@ class ManagedRuntimeSpec:
     replace_target_on_force: bool = False
     replace_invalid_target_on_repair: bool = False
     include_manifest_digest_in_install_fingerprint: bool = False
+    require_current_manifest: bool = False
 
     @property
     def metadata_filename(self) -> str:
@@ -550,6 +551,13 @@ class ManagedRuntimeManager:
             self._set_install_failure(inspection_reason, exc)
             return None
 
+        return self._resolve_pointer(pointer)
+
+    def _resolve_pointer(
+        self, pointer: object, *, relocation_check: Callable[[], None] | None = None,
+    ) -> Path | None:
+        """Admit a selection. Relocation checks bytes but never runs a candidate."""
+        inspection_reason = f"{self.spec.runtime_id}_install_inspection_failed"
         self._install_reason = inspection_reason
         try:
             if not isinstance(pointer, dict):
@@ -630,11 +638,20 @@ class ManagedRuntimeManager:
             ):
                 return None
             if self.spec.binary_artifact:
+                if relocation_check is not None and not os.access(binary, os.X_OK):
+                    return None
                 _require_execute_permission(binary)
 
-            manifest = self._load_manifest(allow_network=False)
+            relocating = relocation_check is not None
+            if relocating:
+                manifest = self._load_manifest(allow_network=False, persist_remote_cache=False)
+            else:
+                manifest = self._load_manifest(allow_network=False)
             selected_is_installed = False
-            if manifest is not None and self._manifest_installable(manifest):
+            # The JS provider checks Node by spawning it. Only its record and
+            # entrypoint checks belong in the service's relocation pass.
+            skip_node_probe = relocating and not self.spec.binary_artifact
+            if manifest is not None and (skip_node_probe or self._manifest_installable(manifest)):
                 archive = self._manifest_archive_for_platform(manifest)
                 selected_is_installed = archive is not None and (
                     runtime_version,
@@ -647,17 +664,27 @@ class ManagedRuntimeManager:
                 )
             if selected_is_installed:
                 self._install_reason = None
-                if self._verified_manifest_binary(install_dir, manifest, archive) != binary:
+                if relocating:
+                    admitted = self._verified_manifest_binary(install_dir, manifest, archive, relocation_check=relocation_check)
+                else:
+                    admitted = self._verified_manifest_binary(install_dir, manifest, archive)
+                if admitted != binary:
                     self._install_failure = _ManagedRuntimeFailure(
                         inspection_reason, self._install_failure.os_errno,
                     )
                     return None
-            elif self.spec.binary_artifact and file_sha256(binary) != binary_sha256:
+            elif self.spec.require_current_manifest or (
+                self.spec.binary_artifact and (
+                    binary_sha256 is None or _selection_digest(binary, relocation_check) != binary_sha256
+                )
+            ):
                 self._install_reason = inspection_reason
                 return None
             self._install_reason = None
             return binary
         except (OSError, RecursionError, RuntimeError, UnicodeError, ValueError) as exc:
+            if relocation_check is not None and isinstance(exc, OSError):
+                raise
             self._set_install_failure(inspection_reason, exc)
             logger.debug("Failed to resolve managed %s runtime", self.spec.runtime_id, exc_info=True)
             return None
@@ -1962,6 +1989,8 @@ class ManagedRuntimeManager:
         install_dir: Path,
         manifest: ManagedRuntimeManifest,
         archive: ManagedRuntimeArchive,
+        *,
+        relocation_check: Callable[[], None] | None = None,
     ) -> Path | None:
         try:
             metadata = json.loads((install_dir / self.spec.metadata_filename).read_text(encoding="utf-8"))
@@ -1970,7 +1999,11 @@ class ManagedRuntimeManager:
             # must not replace a failure from an actual installed candidate.
             return None
         except Exception as exc:  # noqa: BLE001
+            if relocation_check is not None and isinstance(exc, OSError):
+                raise
             self._set_install_failure(self._reason("install_inspection_failed"), exc)
+            return None
+        if not isinstance(metadata, dict):
             return None
         bin_path = metadata.get("bin_path", self.spec.default_bin_path)
         if not isinstance(bin_path, str) or archive_path_is_unsafe(bin_path):
@@ -1986,6 +2019,8 @@ class ManagedRuntimeManager:
         except FileNotFoundError:
             return None
         except (OSError, RuntimeError) as exc:
+            if relocation_check is not None and isinstance(exc, OSError):
+                raise
             self._set_install_failure(self._reason("install_inspection_failed"), exc)
             return None
         self._install_reason = None
@@ -2021,10 +2056,13 @@ class ManagedRuntimeManager:
             and (
                 not self.spec.binary_artifact
                 or expected_binary_sha256 is None
-                or file_sha256(binary) == expected_binary_sha256
+                or _selection_digest(binary, relocation_check) == expected_binary_sha256
             )
         ):
             return None
+        if relocation_check is not None:
+            # Legacy digestless tmux requires a runnable probe for admission.
+            return None if legacy_without_binary_digest else binary
         if not self._binary_matches_manifest(binary, manifest):
             if self._install_reason != self._reason("binary_not_runnable"):
                 self._install_reason = self._reason("binary_not_runnable")
@@ -2563,10 +2601,16 @@ def archive_path_is_unsafe(value: str) -> bool:
     return ".." in posix_path.parts or ".." in windows_path.parts
 
 
-def file_sha256(path: Path) -> str:
+def _selection_digest(path: Path, check: Callable[[], None] | None) -> str:
+    return file_sha256(path) if check is None else file_sha256(path, check=check)
+
+
+def file_sha256(path: Path, *, check: Callable[[], None] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if check is not None:
+                check()
             digest.update(chunk)
     return digest.hexdigest()
 

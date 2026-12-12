@@ -350,7 +350,7 @@ def test_undecidable_root_does_not_hide_other_proofs(stopped, monkeypatch, probl
     monkeypatch.setattr(relocation, 'different_home', identity)
     relocation.relocate_home_stores(cfg)
     assert record(new)['content_checked']
-    assert record(new)['former'] == [{'path': str(old), 'spelling': 'both', 'stores_done': True}]
+    assert record(new)['former'] == [{'path': str(old), 'spelling': 'both', 'stores_done': True, 'files_done': True}]
     assert saved(valid)['workdir'] == str(new / 'show' / valid)
     assert saved(other)['workdir'] == str(candidate / 'show' / other)
 
@@ -433,7 +433,7 @@ def test_recordless_discovery_with_inaccessible_former_root(stopped, monkeypatch
     monkeypatch.setattr(home_record.os, 'stat', deny)
     relocation.relocate_home_stores(cfg)
     assert saved(sid)['workdir'] == str(new / 'show' / sid)
-    assert record(new)['former'] == [{'path': str(old), 'spelling': 'both', 'stores_done': True}]
+    assert record(new)['former'] == [{'path': str(old), 'spelling': 'both', 'stores_done': True, 'files_done': True}]
 
 
 def test_inaccessible_former_account_is_not_current_home(stopped, monkeypatch):

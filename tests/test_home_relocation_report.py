@@ -156,6 +156,20 @@ def test_selected_alias_malformed_metadata_and_foreign_tails(stopped, monkeypatc
     assert output.splitlines()[-1] == 'home-relocation-report: former_roots=0 would_rewrite=0 home_shaped_elsewhere=5'
 
 
+@pytest.mark.parametrize('suffix', ['-wal', '-journal'])
+def test_nonempty_sidecar_cannot_certify_an_immutable_copy(stopped, capsys, suffix):
+    home, _ = stopped
+    path = backup(home)
+    sidecar = path.with_name(path.name + suffix)
+    sidecar.write_bytes(b'uncheckpointed')
+    before = listing(path.parent)
+    assert report.main(['--database', str(path)]) != 0
+    assert capsys.readouterr().out.splitlines()[-1].startswith('home-relocation-incomplete:')
+    assert listing(path.parent) == before
+    sidecar.write_bytes(b'')
+    assert report.main(['--database', str(path)]) == 0
+
+
 def test_budget_interrupts_sqlite_and_never_emits_a_success_line(stopped, monkeypatch, capsys):
     home, _ = stopped
     standalone('partial')
