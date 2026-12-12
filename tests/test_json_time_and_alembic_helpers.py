@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import warnings
 from datetime import datetime, timezone
 
 import pytest
@@ -130,14 +131,16 @@ def test_alembic_helpers_on_in_memory_sqlite_engine_and_connection() -> None:
                 "CREATE TABLE demo ("
                 "id INTEGER PRIMARY KEY, "
                 "title TEXT NOT NULL, "
+                "slug TEXT UNIQUE, "
                 "status TEXT"
                 ")"
             )
         )
         assert table_exists(conn, "demo") is True
         assert table_exists(conn, "missing_table") is False
-        assert column_names(conn, "demo") == {"id", "title", "status"}
+        assert column_names(conn, "demo") == {"id", "title", "slug", "status"}
         assert column_names(conn, "missing_table") == set()
+        # Inline UNIQUE constraint creates sqlite_autoindex_* which must be excluded.
         assert index_names(conn, "demo") == set()
         assert index_names(conn, "missing_table") == set()
 
@@ -146,21 +149,48 @@ def test_alembic_helpers_on_in_memory_sqlite_engine_and_connection() -> None:
         conn.execute(
             sa.text("CREATE INDEX idx_demo_partial ON demo(status) WHERE status IS NOT NULL")
         )
-        assert index_names(conn, "demo") == {
-            "idx_demo_status",
-            "uq_demo_title",
-            "idx_demo_partial",
-        }
+        conn.execute(
+            sa.text("CREATE UNIQUE INDEX uq_demo_lower_title ON demo(lower(title))")
+        )
+        conn.execute(
+            sa.text(
+                "CREATE INDEX idx_demo_expr_partial ON demo(lower(title), status) "
+                "WHERE status IS NOT NULL"
+            )
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", sa.exc.SAWarning)
+            assert index_names(conn, "demo") == {
+                "idx_demo_status",
+                "uq_demo_title",
+                "idx_demo_partial",
+                "uq_demo_lower_title",
+                "idx_demo_expr_partial",
+            }
 
         conn.execute(sa.text("ALTER TABLE demo ADD COLUMN extra TEXT"))
         conn.execute(sa.text("DROP INDEX idx_demo_status"))
-        assert column_names(conn, "demo") == {"id", "title", "status", "extra"}
-        assert index_names(conn, "demo") == {"uq_demo_title", "idx_demo_partial"}
+        assert column_names(conn, "demo") == {"id", "title", "slug", "status", "extra"}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", sa.exc.SAWarning)
+            assert index_names(conn, "demo") == {
+                "uq_demo_title",
+                "idx_demo_partial",
+                "uq_demo_lower_title",
+                "idx_demo_expr_partial",
+            }
 
-    # Verify Engine-level introspection after commit as well.
+    # Verify Engine-level introspection after commit as well, with zero SAWarnings.
     assert table_exists(engine, "demo") is True
-    assert column_names(engine, "demo") == {"id", "title", "status", "extra"}
-    assert index_names(engine, "demo") == {"uq_demo_title", "idx_demo_partial"}
+    assert column_names(engine, "demo") == {"id", "title", "slug", "status", "extra"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", sa.exc.SAWarning)
+        assert index_names(engine, "demo") == {
+            "uq_demo_title",
+            "idx_demo_partial",
+            "uq_demo_lower_title",
+            "idx_demo_expr_partial",
+        }
 
     with engine.begin() as conn:
         conn.execute(sa.text("DROP TABLE demo"))

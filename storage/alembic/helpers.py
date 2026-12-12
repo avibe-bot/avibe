@@ -26,10 +26,27 @@ def column_names(bind: Bind, table_name: str) -> set[str]:
 
 
 def index_names(bind: Bind, table_name: str) -> set[str]:
-    """Return the set of named indexes on *table_name*, or empty if missing."""
+    """Return the set of named indexes on *table_name*, or empty if missing.
+
+    On SQLite, queries ``sqlite_master`` directly (``sql IS NOT NULL``) so
+    expression-based and partial indexes are included without SQLAlchemy
+    reflection warnings while internal ``sqlite_autoindex_*`` entries are
+    excluded.
+    """
     inspector = sa.inspect(bind)
     if not inspector.has_table(table_name):
         return set()
+    if bind.dialect.name == "sqlite":
+        query = sa.text(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'index' AND tbl_name = :table_name AND sql IS NOT NULL"
+        )
+        if isinstance(bind, Connection):
+            rows = bind.execute(query, {"table_name": table_name}).scalars()
+            return {str(name) for name in rows if name}
+        with bind.connect() as conn:
+            rows = conn.execute(query, {"table_name": table_name}).scalars()
+            return {str(name) for name in rows if name}
     return {
         str(index["name"])
         for index in inspector.get_indexes(table_name)
