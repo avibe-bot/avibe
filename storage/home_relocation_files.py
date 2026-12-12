@@ -168,6 +168,8 @@ def _admit(directory, pointer, mapper, check):
             pass
     check()
     binary = manager._resolve_pointer(pointer, relocation_check=check)
+    if binary is None:
+        return None
     if not manager.spec.binary_artifact and binary != (install / manager.spec.default_bin_path).resolve(strict=True):
         return None
     return binary

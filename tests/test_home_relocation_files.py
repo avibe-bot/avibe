@@ -199,9 +199,68 @@ def test_git_copy_commit_is_local_even_for_hardlinked_gitfile(stopped, monkeypat
     assert (tree(old / 'show-git'), tree(old / 'show')) == before
 
 
+@pytest.mark.parametrize('noted', [False, True])
+def test_no_recorded_move_leaves_generated_files_alone(stopped, tmp_path, monkeypatch, resolved_git, noted):
+    old, config = stopped
+    pin_test_ripgrep(tmp_path, monkeypatch)
+    assert RipgrepRuntimeManager().ensure()['ok']
+    page = _workspace()
+    (page / 'page').write_text('original')
+    assert _repo(page.name, resolved_git).checkpoint(PRE_TURN)
+    new = old.rename(old.with_name('new'))
+    monkeypatch.setenv('AVIBE_HOME', str(new))
+    if noted:
+        note_service_home()
+    files = [new / 'runtime/ripgrep/current.json', new / page.relative_to(old) / '.git']
+    before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in files]
+    sweep(config, monkeypatch)
+    assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in files] == before
+    assert not record(new)['former'] if noted else not (new / 'state/home-location.json').exists()
+
+
+def test_sweep_does_not_create_directories_or_missing_guards(stopped, tmp_path, monkeypatch):
+    old, config = stopped
+    _pin_test_cloudflared(tmp_path, monkeypatch)
+    manager = CloudflaredRuntimeManager()
+    assert manager.ensure()['ok']
+    with remote_access._connector_lifecycle():
+        remote_access._write_state(123, config, str(manager.resolve_binary()), 'http://127.0.0.1')
+    note_service_home()
+    new = move(old, monkeypatch)
+    runtime = new / 'runtime'
+    guards = [runtime / 'cloudflared/.install.lock', runtime / 'remote-access-connector.lock']
+    for guard in guards:
+        guard.unlink()
+    before = tree(runtime)
+    sweep(config, monkeypatch)
+    assert not (runtime / 'ripgrep').exists() and all(not g.exists() for g in guards)
+    assert tree(runtime) == before
+    assert record(new)['former'][0]['stores_done'] and not record(new)['former'][0].get('files_done')
+
+
+@pytest.mark.parametrize('other', ['bin/cloudflared', 'runtime/cloudflared/other'])
+def test_connector_must_match_the_admitted_binary(stopped, tmp_path, monkeypatch, other):
+    old, config = stopped
+    _pin_test_cloudflared(tmp_path, monkeypatch)
+    manager = CloudflaredRuntimeManager()
+    assert manager.ensure()['ok']
+    binary = manager.resolve_binary()
+    (old / other).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary, old / other)
+    with remote_access._connector_lifecycle():
+        remote_access._write_state(123, config, str(old / other), 'http://127.0.0.1')
+    note_service_home()
+    new = move(old, monkeypatch)
+    state = new / 'runtime/remote-access-cloudflared.json'
+    before = state.read_bytes()
+    sweep(config, monkeypatch)
+    assert CloudflaredRuntimeManager().resolve_binary() == new / binary.relative_to(old)
+    assert state.read_bytes() == before and record(new)['former'][0]['files_done']
+
+
 def test_files_only_retry_and_exact_git_targets(stopped, monkeypatch):
     old, config = stopped
-    for sid in ('ses1', 'ses2', 'ses3', 'ses4', 'ses5', 'ses6', 'ses7'):
+    for sid in ('ses1', 'ses2', 'ses3', 'ses4', 'ses5', 'ses6', 'ses7', 'ses8', 'ses9', 'ses10'):
         page = _workspace(sid)
         repo = old / 'show-git' / f'{sid}.git'
         (repo / 'objects').mkdir(parents=True)
@@ -214,6 +273,10 @@ def test_files_only_retry_and_exact_git_targets(stopped, monkeypatch):
     shutil.rmtree(new / 'show-git/ses6.git')
     shutil.rmtree(new / 'show/ses7')
     (new / 'show/ses7').symlink_to(old / 'show/ses7', target_is_directory=True)
+    shutil.rmtree(new / 'show-git/ses8.git')
+    (new / 'show-git/ses8.git').symlink_to(old / 'show-git/ses8.git', target_is_directory=True)
+    (new / 'show-git/ses9.git/HEAD').unlink()
+    (new / 'show-git/ses10.git/objects').rmdir()
     from config import atomic_io
     replace = atomic_io.replace_snapshot
     writes = []
@@ -241,6 +304,40 @@ def test_files_only_retry_and_exact_git_targets(stopped, monkeypatch):
     note_service_home()
     assert record(again)['former'][0]['files_done']
     assert rebase_into_home(old / 'file') == again / 'file'
+
+
+@pytest.mark.parametrize('damage', ['manifest_source', 'archive_sha256', 'rejected_link_loop'])
+def test_rejected_show_install_finishes_without_rewriting(stopped, tmp_path, monkeypatch, damage):
+    from tests.test_ui_show_pages import _write_runtime_archive, _write_runtime_manifest
+    old, config = stopped
+    manifest = _write_runtime_manifest(tmp_path, _write_runtime_archive(tmp_path))
+    monkeypatch.setenv('VIBE_SHOW_RUNTIME_MANIFEST_PATH', str(manifest))
+    monkeypatch.setattr(show_runtime, '_resolve_node_command', lambda: ['node'])
+    monkeypatch.setattr(show_runtime, '_node_version', lambda node: (22, 14, 0))
+    manager = show_runtime.ShowRuntimeManager(runtime_source='manifest-cache', auto_install=True)
+    assert manager.prepare()['ok']
+    manager.stop()
+    note_service_home()
+    new = move(old, monkeypatch)
+    pointer = new / 'runtime/show-runtime/current.json'
+    selection = json.loads(pointer.read_bytes())
+    install = new / Path(selection['install_dir']).relative_to(old)
+    if damage == 'rejected_link_loop':
+        # Reject at provider admission, before the entrypoint is needed.
+        selection['provider'] = 'npm'
+        pointer.write_text(json.dumps(selection))
+        entry = install / 'node_modules/@avibe/show-runtime/dist/cli.js'
+        entry.unlink()
+        entry.symlink_to(entry.name)
+    else:
+        metadata = install / '.vibe-show-runtime.json'
+        fields = json.loads(metadata.read_bytes())
+        fields[damage] = 'other-source' if damage == 'manifest_source' else '0' * 64
+        metadata.write_text(json.dumps(fields))
+    before = pointer.read_bytes()
+    sweep(config, monkeypatch)
+    assert pointer.read_bytes() == before
+    assert record(new)['former'][0]['files_done'] is True
 
 
 @pytest.mark.parametrize('source', ['manifest-cache', 'archive', 'npm'])
