@@ -2,7 +2,7 @@
 name: computer-use
 slug: computer-use
 description: Use Avibe's local Computer Use CLI for carefully bounded desktop observation and actions.
-version: 1.4.0
+version: 1.5.0
 ---
 
 # Computer Use
@@ -252,9 +252,14 @@ monitors, and input methods may not work as expected on Windows.
 Use these only when the kernel is unavailable or to inspect one driver call.
 Each takes `--args-json OBJECT|@FILE`, repeatable `--arg NAME=VALUE`, and
 `--json`; the screenshot commands also take `--output PATH`. Element tokens
-come from this Turn's latest `observe window` of that window.
+come from this Turn's latest `observe window` of that window. `observe session`
+reports the caller's capture policy, not whether the screen is locked. Cursor
+commands concern the caller's overlay only; they do not move the real pointer.
 
 ```text
+vibe computer observe session
+vibe computer cursor enabled --arg enabled=true
+vibe computer cursor theme --arg theme_id=cua.default
 vibe computer observe apps
 vibe computer observe windows --json
 vibe computer observe window --arg pid=123 --arg window_id=456 --output /tmp/window.png

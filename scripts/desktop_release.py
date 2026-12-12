@@ -291,6 +291,12 @@ def prepare(
                 {
                     "../cua-driver/policy-macos.yaml": "computer-use/policy.yaml",
                     "../cua-driver/tools-v0.31.0.json": "computer-use/tools-v0.31.0.json",
+                    # Released pairs selected for a Runtime without the current
+                    # profile marker (core/computer_use.py, docs/desktop-computer-use.md).
+                    "../cua-driver/legacy/policy.yaml": "computer-use/legacy/policy.yaml",
+                    "../cua-driver/legacy/tools-v0.31.0.json": "computer-use/legacy/tools-v0.31.0.json",
+                    "../cua-driver/menu/policy.yaml": "computer-use/menu/policy.yaml",
+                    "../cua-driver/menu/tools-v0.31.0.json": "computer-use/menu/tools-v0.31.0.json",
                     "../cua-driver/LICENSE.md": "computer-use/LICENSE.md",
                     "../cua-driver/sources.json": "computer-use/sources.json",
                     f"binaries/cua-driver-{target}.provenance.json": "computer-use/driver-provenance.json",
@@ -302,6 +308,8 @@ def prepare(
                     f"binaries/cua-driver-{target}.exe": "computer-use/cua-driver.exe",
                     "../cua-driver/policy.yaml": "computer-use/policy.yaml",
                     "../cua-driver/tools-windows-v0.31.0.json": "computer-use/tools-windows-v0.31.0.json",
+                    "../cua-driver/legacy/policy.yaml": "computer-use/legacy/policy.yaml",
+                    "../cua-driver/legacy/tools-windows-v0.31.0.json": "computer-use/legacy/tools-windows-v0.31.0.json",
                     "../cua-driver/LICENSE.md": "computer-use/LICENSE.md",
                     "../cua-driver/sources.json": "computer-use/sources.json",
                     f"binaries/cua-driver-{target}.exe.provenance.json": "computer-use/driver-provenance.json",

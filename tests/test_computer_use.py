@@ -12,6 +12,8 @@ from core.computer_use import (
     COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
     COMPUTER_USE_TOOL_NAMES,
     COMPUTER_USE_MACOS_TOOL_NAMES,
+    COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES,
+    COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256,
     COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
     ComputerUseStateError,
     SnapshotVerifier,
@@ -98,14 +100,25 @@ def test_mac_only_extension_preserves_every_released_digest_and_old_metadata() -
     assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[
         "edf496838092b2fa21807724b30308c4e9a90a404c9a9b7783a299b71e427144"
     ] == old_names - {"bring_to_front"}
+    added = frozenset(COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES)
     current_tools = json.loads(Path("desktop/cua-driver/tools-v0.31.0.json").read_bytes())["tools"]
-    assert len(current_tools) == 30
-    assert [tool for tool in current_tools if tool["name"] != "invoke_menu"] == old_tools
+    assert len(current_tools) == 33
+    assert [tool for tool in current_tools if tool["name"] not in {"invoke_menu", *added}] == old_tools
+    # The menu-only snapshot of gh-v3.2.12rc1-rc9 is shipped again as a selectable pair.
+    menu_bytes = Path("desktop/cua-driver/menu/tools-v0.31.0.json").read_bytes()
+    menu_digest = hashlib.sha256(menu_bytes).hexdigest()
+    assert menu_digest == "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97"
+    assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[menu_digest] == frozenset(COMPUTER_USE_MACOS_TOOL_NAMES)
+    assert [tool for tool in current_tools if tool["name"] not in added] == json.loads(menu_bytes)["tools"]
     windows_bytes = Path("desktop/cua-driver/tools-windows-v0.31.0.json").read_bytes()
-    assert hashlib.sha256(windows_bytes).hexdigest() == (
-        COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256
-    ) == "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
-    assert {tool["name"] for tool in json.loads(windows_bytes)["tools"]} == old_names
+    windows_digest = hashlib.sha256(windows_bytes).hexdigest()
+    assert windows_digest == COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256
+    assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[windows_digest] == old_names | added
+    assert {tool["name"] for tool in json.loads(windows_bytes)["tools"]} == old_names | added
+    released_windows = "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
+    assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[released_windows] == old_names
+    for digest in (windows_digest, released_windows, "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"):
+        assert digest in COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256
 
 
 def test_tool_snapshot_digest_matches_core_and_manifest_pins() -> None:
@@ -130,7 +143,9 @@ def test_tool_snapshot_digest_matches_core_and_manifest_pins() -> None:
     assert "37b99238c5f59a64ddece25467aa51148ac6267baa928cbb5d3404196d9d4c71" in COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
     assert "0af1e40dbf8d48303c25d969fa54b54ccff5d0c36f2f7966b4f04964c13e5ba0" in COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
     assert "edf496838092b2fa21807724b30308c4e9a90a404c9a9b7783a299b71e427144" in COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
-    assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[actual] == frozenset(COMPUTER_USE_MACOS_TOOL_NAMES)
+    assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[actual] == frozenset(
+        (*COMPUTER_USE_MACOS_TOOL_NAMES, *COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES)
+    )
 
     mutated = bytearray(snapshot_bytes)
     mutated[0] ^= 1
@@ -293,3 +308,26 @@ def test_effective_status_table_is_total(
     )
     assert status.enabled is expected_enabled
     assert status.as_dict()["enabled"] is expected_enabled
+
+
+def test_profile_marker_names_frozen_approved_snapshots_on_both_platforms() -> None:
+    """A Runtime advertising a marker must approve exactly the bytes a shell sends for it."""
+    from core.computer_use import COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS
+
+    frozen = COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS[COMPUTER_USE_TOOL_PROFILE]
+    shipped = {
+        "macos": hashlib.sha256(Path("desktop/cua-driver/tools-v0.31.0.json").read_bytes()).hexdigest(),
+        "windows": hashlib.sha256(Path("desktop/cua-driver/tools-windows-v0.31.0.json").read_bytes()).hexdigest(),
+    }
+    assert shipped == dict(frozen), (
+        "The current snapshot changed: add a new profile marker and keep the "
+        f"{COMPUTER_USE_TOOL_PROFILE!r} pair as frozen files."
+    )
+    assert (COMPUTER_USE_TOOL_SNAPSHOT_SHA256, COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256) == (
+        frozen["macos"], frozen["windows"]
+    )
+    for digest in frozen.values():
+        assert digest in COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
+    assert frozen["windows"] in COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256
+    # The shell's frozen copy is bound to the same shipped bytes by the
+    # runtime-host test shipped_current_files_are_the_frozen_session_display_v1_pair.

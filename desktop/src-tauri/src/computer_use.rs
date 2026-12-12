@@ -15,11 +15,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use avibe_runtime_host::computer_use::{
     CapabilityCache, CapabilityProbe, CapabilityVerdict, ComputerUseLifecycle, ComputerUsePhase, ComputerUseRecord,
     ComputerUseShellLock, ComputerUseStateStore, Grants, HealthResult, LifecycleDirective, RuntimeSupport,
-    StoredComputerUseState, ToolSnapshot, COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256, COMPUTER_USE_DRIVER_VERSION,
-    COMPUTER_USE_LOCK_FILE, COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE, COMPUTER_USE_STATE_FILE,
-    COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
+    StoredComputerUseState, ToolProfile, ToolSnapshot, COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_LOCK_FILE,
+    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE, COMPUTER_USE_STATE_FILE,
 };
-use avibe_runtime_host::hashing::{lower_hex, update_from_reader};
+#[cfg(test)]
+use avibe_runtime_host::computer_use::{
+    COMPUTER_USE_TOOL_SNAPSHOT_SHA256, VERSION_MAPPED_REASON, VERSION_UNAVAILABLE_REASON, VERSION_UNMAPPED_REASON,
+};
+use avibe_runtime_host::hashing::lower_hex;
 use avibe_runtime_host::{BootstrapLog, LoopbackOrigin, BOOTSTRAP_LOG_NAME};
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained};
@@ -176,6 +179,7 @@ enum Event {
     Activated,
     RetryStart { id: u64 },
     PermissionProbeFinished { id: u64, result: PermissionChildRun },
+    VersionRead { read: u64, outcome: VersionOutcome },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -325,10 +329,23 @@ impl Paths {
 
     fn assets_valid(&self) -> bool {
         self.driver.is_file()
-            && self.policy.is_file()
-            && sha256_file(&self.snapshot)
-                .as_deref()
-                .is_some_and(|digest| COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256.contains(&digest))
+            && [ToolProfile::Legacy, ToolProfile::MenuV1, ToolProfile::SessionDisplayV1]
+                .into_iter()
+                .all(|profile| {
+                    profile.assets_valid(
+                        &profile.asset_path(&self.policy),
+                        &profile.asset_path(&self.snapshot),
+                        false,
+                    )
+                })
+    }
+
+    fn tool_snapshot(&self, profile: ToolProfile) -> ToolSnapshot {
+        ToolSnapshot {
+            path: profile.asset_path(&self.snapshot),
+            // macOS ships every profile; an empty digest would fail validation.
+            sha256: profile.snapshot_sha256(false).unwrap_or_default().to_owned(),
+        }
     }
 }
 
@@ -445,6 +462,10 @@ struct RuntimeState {
     shutdown_requested: Arc<AtomicBool>,
     lifecycle: ComputerUseLifecycle,
     capabilities: CapabilityCache,
+    version: UnmarkedVersion,
+    /// A lifecycle start held until the unmarked Runtime's profile settles.
+    deferred_spawn: bool,
+    profile: ToolProfile,
     origin: Option<LoopbackOrigin>,
     daemon: Option<Daemon>,
     permission_probe: Option<PermissionProbe>,
@@ -485,6 +506,9 @@ impl RuntimeState {
             shutdown_requested,
             lifecycle,
             capabilities: CapabilityCache::default(),
+            version: UnmarkedVersion::default(),
+            deferred_spawn: false,
+            profile: ToolProfile::Legacy,
             origin: None,
             daemon: None,
             permission_probe: None,
@@ -545,6 +569,7 @@ impl RuntimeState {
                         Event::PermissionProbeFinished { id, result } => {
                             self.permission_probe_finished(id, result);
                         }
+                        Event::VersionRead { read, outcome } => self.version_read(read, outcome).await,
                         Event::Shutdown(reply) => {
                             self.shutdown().await;
                             let RuntimeState {
@@ -576,7 +601,9 @@ impl RuntimeState {
             self.publish_view();
             return;
         }
-        if enable_support(&mut self.capabilities, self.origin.as_ref()).await != RuntimeSupport::Supported {
+        if enable_support(&mut self.capabilities, self.origin.as_ref(), &self.version).await
+            != RuntimeSupport::Supported
+        {
             self.update_view(|view| view.runtime_refused = true);
             self.publish_view();
             return;
@@ -591,6 +618,7 @@ impl RuntimeState {
 
     async fn disable(&mut self) -> Result<(), String> {
         self.invalidate_start_retry();
+        self.deferred_spawn = false;
         let directive = self.lifecycle.toggle_off();
         if self.apply_state(directive).await {
             Ok(())
@@ -614,14 +642,22 @@ impl RuntimeState {
         if adoption {
             self.invalidate_start_retry();
             self.capabilities.begin_adoption();
+            self.version.reset();
+            self.deferred_spawn = false;
             let directive = self.lifecycle.capabilities(RuntimeSupport::Unknown, silent_grants());
             self.apply(directive).await;
         }
         self.origin = Some(origin.clone());
-        let probe = probe_capabilities(&origin).await;
+        let probe = probe_capabilities(&origin, &self.version).await;
         let support = self.capabilities.observe(probe);
         if support == RuntimeSupport::Supported {
             self.update_view(|view| view.runtime_refused = false);
+        }
+        if let Some(revoke) = profile_revocation(&mut self.lifecycle, self.profile, self.capabilities.profile()) {
+            self.invalidate_start_retry();
+            if !self.apply_state(revoke).await {
+                return;
+            }
         }
         let grants = if self.lifecycle.phase() == ComputerUsePhase::NeedsRuntime && support == RuntimeSupport::Supported
         {
@@ -635,6 +671,68 @@ impl RuntimeState {
         let directive = self.lifecycle.capabilities(support, grants);
         self.apply(directive).await;
         self.recover_if_due().await;
+        self.request_version_read();
+    }
+
+    /// Starts a background version read when the current Controller is an
+    /// unmarked eligible Runtime still lacking a version answer. The worker
+    /// loop never waits on it.
+    fn request_version_read(&mut self) {
+        let (Some(origin), Some(controller_id)) = (self.origin.clone(), self.capabilities.controller_id()) else {
+            return;
+        };
+        if self.capabilities.profile() != Some(ToolProfile::Legacy) {
+            return;
+        }
+        let Some(read) = self.version.begin(controller_id, Instant::now()) else {
+            return;
+        };
+        let events = self.events.clone();
+        tauri::async_runtime::spawn(async move {
+            let outcome = runtime_version(&origin, VERSION_TIMEOUT).await;
+            let _ = events.send(Event::VersionRead { read, outcome });
+        });
+    }
+
+    async fn version_read(&mut self, read: u64, outcome: VersionOutcome) {
+        let Some(settled) = self.version.finish(read, outcome, Instant::now()) else {
+            return;
+        };
+        let mut fields = vec![];
+        match &settled {
+            VersionSettled::Definitive(profile, reason) => {
+                fields.push(("profile", format!("{profile:?}")));
+                fields.push(("reason", (*reason).to_owned()));
+            }
+            VersionSettled::Transient(wait) => {
+                fields.push(("profile", format!("{:?}", ToolProfile::Legacy)));
+                fields.push(("reason", ToolProfile::for_unmarked_macos_version(None).1.to_owned()));
+                fields.push((
+                    "retry_after_s",
+                    wait.map_or_else(|| "exhausted".to_owned(), |wait| wait.as_secs().to_string()),
+                ));
+            }
+        }
+        self.diagnostics.record("computer-use.tool-profile", &fields);
+        if matches!(settled, VersionSettled::Transient(Some(_))) {
+            return; // Still pending; a later tick retries after the backoff.
+        }
+        // Settled. Re-enter the ordinary probe so a non-Legacy answer goes
+        // through stop-before-publish, then release a start held for it.
+        if let Some(origin) = self.origin.clone() {
+            self.runtime_ready(origin, false).await;
+        }
+        if self.deferred_spawn
+            && self.lifecycle.enabled()
+            && self.lifecycle.phase() == ComputerUsePhase::Starting
+            && spawn_admitted(&self.capabilities, &self.version)
+        {
+            self.apply(LifecycleDirective {
+                spawn_daemon: true,
+                ..LifecycleDirective::default()
+            })
+            .await;
+        }
     }
 
     async fn runtime_lost(&mut self) {
@@ -651,6 +749,8 @@ impl RuntimeState {
             self.origin = None;
         }
         self.capabilities.begin_adoption();
+        self.version.reset();
+        self.deferred_spawn = false;
         let directive = self.lifecycle.capabilities(RuntimeSupport::Unknown, silent_grants());
         self.apply(directive).await;
     }
@@ -668,6 +768,7 @@ impl RuntimeState {
         if self.shutdown_requested.load(Ordering::SeqCst) {
             return;
         }
+        self.request_version_read();
         if let Some(record) = self.pending_write.clone() {
             if self.store.write(&record).is_ok() {
                 self.pending_write = None;
@@ -683,6 +784,7 @@ impl RuntimeState {
                 &mut self.lifecycle,
                 &mut self.capabilities,
                 self.origin.as_ref(),
+                &self.version,
                 silent_grants,
             )
             .await
@@ -755,12 +857,31 @@ impl RuntimeState {
     }
 
     async fn apply(&mut self, mut directive: LifecycleDirective) {
+        if let Some(profile) = self.capabilities.profile().filter(|profile| *profile != self.profile) {
+            // An earlier revoke may have failed to reap a child. Never publish
+            // even Starting for its replacement until both old children are gone.
+            if !self.stop_daemon().await || !self.stop_permission_probe().await {
+                if self.lifecycle.enabled() {
+                    self.lifecycle.set_error("daemon_stop_failed");
+                    self.write_current_state();
+                }
+                self.publish_view();
+                return;
+            }
+            self.profile = profile;
+            directive.write_state |= self.lifecycle.enabled();
+        }
         if self.lifecycle.recovering() {
             self.invalidate_start_retry();
         }
-        let spawn_daemon = directive.spawn_daemon;
+        let mut spawn_daemon = directive.spawn_daemon;
         directive.spawn_daemon = false;
-        if spawn_daemon {
+        if spawn_daemon && !spawn_admitted(&self.capabilities, &self.version) {
+            spawn_daemon = false;
+            self.deferred_spawn = true;
+            self.request_version_read();
+        } else if spawn_daemon {
+            self.deferred_spawn = false;
             self.generation = self.generation.saturating_add(1);
         }
         if !self.apply_state(directive).await {
@@ -772,6 +893,7 @@ impl RuntimeState {
 
         let health = start_driver_once(
             &self.paths,
+            self.profile,
             &self.host_bundle_id,
             &mut self.daemon,
             &self.shutdown_requested,
@@ -878,11 +1000,21 @@ impl RuntimeState {
         }
         self.next_permission_probe_id = self.next_permission_probe_id.saturating_add(1);
         let id = self.next_permission_probe_id;
+        let policy = self.profile.asset_path(&self.paths.policy);
+        if !self
+            .profile
+            .assets_valid(&policy, &self.profile.asset_path(&self.paths.snapshot), false)
+        {
+            self.lifecycle.set_error("assets_invalid");
+            self.assets_valid = false;
+            self.write_current_state();
+            self.publish_view();
+            return;
+        }
         let (cancel, cancelled) = oneshot::channel();
         let events = self.events.clone();
         let driver = self.paths.driver.clone();
         let state_dir = self.paths.state_dir.clone();
-        let policy = self.paths.policy.clone();
         let host_bundle_id = self.host_bundle_id.clone();
         let task = tauri::async_runtime::spawn(async move {
             let result = run_permission_child(
@@ -937,6 +1069,7 @@ impl RuntimeState {
 
     async fn shutdown(&mut self) {
         self.invalidate_start_retry();
+        self.deferred_spawn = false;
         let directive = self.lifecycle.quit();
         if directive.write_state {
             let _ = self.write_current_state();
@@ -956,10 +1089,12 @@ impl RuntimeState {
             instance_id: self.instance_id.clone(),
             generation: self.generation,
             driver_version: COMPUTER_USE_DRIVER_VERSION.to_owned(),
-            tool_snapshot: ToolSnapshot {
-                path: self.paths.snapshot.clone(),
-                sha256: COMPUTER_USE_TOOL_SNAPSHOT_SHA256.to_owned(),
-            },
+            tool_snapshot: self.paths.tool_snapshot(record_profile(
+                self.lifecycle.phase(),
+                self.profile,
+                &self.capabilities,
+                &self.version,
+            )),
             socket_path: ready.then(|| self.paths.socket.clone()),
             proxy_executable: ready.then(|| self.paths.driver.clone()),
             host_bundle_id: ready.then(|| self.host_bundle_id.clone()),
@@ -1079,17 +1214,30 @@ fn restored_lifecycle(stored: &StoredComputerUseState, assets_valid: bool) -> Co
     lifecycle
 }
 
+/// A same-origin monitor probe can see a replacement Controller without an
+/// intervening loss event. Supported -> Supported alone does not retire Ready.
+fn profile_revocation(
+    lifecycle: &mut ComputerUseLifecycle,
+    active: ToolProfile,
+    negotiated: Option<ToolProfile>,
+) -> Option<LifecycleDirective> {
+    negotiated
+        .filter(|next| *next != active)
+        .map(|_| lifecycle.capabilities(RuntimeSupport::Unknown, Grants::all()))
+}
+
 async fn runtime_reprobe_directive(
     lifecycle: &mut ComputerUseLifecycle,
     capabilities: &mut CapabilityCache,
     origin: Option<&LoopbackOrigin>,
+    version: &UnmarkedVersion,
     read_grants: impl FnOnce() -> Grants,
 ) -> Option<LifecycleDirective> {
     if !lifecycle.enabled() || lifecycle.phase() != ComputerUsePhase::NeedsRuntime {
         return None;
     }
     let origin = origin?;
-    let support = capabilities.observe(probe_capabilities(origin).await);
+    let support = capabilities.observe(probe_capabilities(origin, version).await);
     // Permissions must reflect the state after the awaited Runtime probe.
     let grants = if support == RuntimeSupport::Supported {
         read_grants()
@@ -1108,9 +1256,13 @@ async fn runtime_reprobe_directive(
 /// while the feature is off. The request therefore asks the current Runtime
 /// again instead of refusing until the next Runtime-ready event or a restart.
 /// A definite answer, supported or not, stands until the Runtime changes.
-async fn enable_support(capabilities: &mut CapabilityCache, origin: Option<&LoopbackOrigin>) -> RuntimeSupport {
+async fn enable_support(
+    capabilities: &mut CapabilityCache,
+    origin: Option<&LoopbackOrigin>,
+    version: &UnmarkedVersion,
+) -> RuntimeSupport {
     match (capabilities.current(), origin) {
-        (RuntimeSupport::Unknown, Some(origin)) => capabilities.observe(probe_capabilities(origin).await),
+        (RuntimeSupport::Unknown, Some(origin)) => capabilities.observe(probe_capabilities(origin, version).await),
         (support, _) => support,
     }
 }
@@ -1126,6 +1278,7 @@ fn retry_is_current(id: u64, current_id: u64, lifecycle: &ComputerUseLifecycle) 
 /// Paths are supplied by the shell; tests exercise it with disposable children.
 async fn start_driver_once(
     paths: &Paths,
+    profile: ToolProfile,
     host_bundle_id: &str,
     daemon: &mut Option<Daemon>,
     shutdown_requested: &AtomicBool,
@@ -1153,7 +1306,11 @@ async fn start_driver_once(
     if let Err(reason) = reclaim_endpoint(&paths.socket).await {
         return HealthResult::Unhealthy(reason);
     }
-    *daemon = match spawn_daemon(&paths.driver, &paths.socket, host_bundle_id, &paths.policy) {
+    let policy = profile.asset_path(&paths.policy);
+    if !profile.assets_valid(&policy, &profile.asset_path(&paths.snapshot), false) {
+        return HealthResult::Unhealthy("assets_invalid".to_owned());
+    }
+    *daemon = match spawn_daemon(&paths.driver, &paths.socket, host_bundle_id, &policy) {
         Ok(child) => Some(child),
         Err(_) => return HealthResult::Unhealthy("spawn_failed".to_owned()),
     };
@@ -1201,7 +1358,148 @@ async fn reclaim_endpoint(socket: &Path) -> Result<(), String> {
     Ok(())
 }
 
-async fn probe_capabilities(origin: &LoopbackOrigin) -> CapabilityProbe {
+/// A released standalone Runtime's `/api/version` may first spend a
+/// release-index fetch and a 10 s PyPI read before answering, so this read gets
+/// far more time than the capability probe and runs off the worker loop.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Waits after the first, second and third transient failure; after a fourth
+/// the adoption stays on Legacy without further reads.
+const VERSION_RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+];
+
+/// What one `/api/version` read proved.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum VersionOutcome {
+    /// The Runtime answered; its `current` (if a string) is fixed for the process.
+    Answered(Option<String>),
+    /// Timeout, transport failure, 408/429/5xx, or a non-JSON body.
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum VersionSettled {
+    Definitive(ToolProfile, &'static str),
+    /// `Some`: the next read is allowed after this wait. `None`: exhausted.
+    Transient(Option<Duration>),
+}
+
+/// Version evidence for an eligible macOS Runtime without the exact marker.
+///
+/// Only an answer is cached for its Controller; transient failures retry with
+/// bounded backoff. Reset with each adoption.
+#[derive(Debug, Default)]
+struct UnmarkedVersion {
+    controller_id: Option<String>,
+    answer: Option<ToolProfile>,
+    failures: usize,
+    retry_at: Option<Instant>,
+    in_flight: Option<u64>,
+    last_read: u64,
+}
+
+impl UnmarkedVersion {
+    fn reset(&mut self) {
+        *self = Self {
+            last_read: self.last_read,
+            ..Self::default()
+        };
+    }
+
+    /// Whether this Controller's profile is final: answered, or the transient
+    /// budget is spent (Legacy).
+    fn settled_for(&self, controller_id: Option<&str>) -> bool {
+        controller_id.is_some()
+            && self.controller_id.as_deref() == controller_id
+            && (self.answer.is_some() || self.failures > VERSION_RETRY_BACKOFF.len())
+    }
+
+    fn answer_for(&self, controller_id: Option<&str>) -> Option<ToolProfile> {
+        self.answer
+            .filter(|_| controller_id.is_some() && self.controller_id.as_deref() == controller_id)
+    }
+
+    /// A read id when this Controller still lacks an answer and is due.
+    fn begin(&mut self, controller_id: &str, now: Instant) -> Option<u64> {
+        if self.controller_id.as_deref() != Some(controller_id) {
+            self.reset();
+            self.controller_id = Some(controller_id.to_owned());
+        }
+        if self.answer.is_some()
+            || self.in_flight.is_some()
+            || self.failures > VERSION_RETRY_BACKOFF.len()
+            || self.retry_at.is_some_and(|at| now < at)
+        {
+            return None;
+        }
+        self.last_read = self.last_read.wrapping_add(1);
+        self.in_flight = Some(self.last_read);
+        Some(self.last_read)
+    }
+
+    /// `None` for a read this state no longer owns (adoption or new Controller).
+    fn finish(&mut self, read: u64, outcome: VersionOutcome, now: Instant) -> Option<VersionSettled> {
+        if self.in_flight != Some(read) {
+            return None;
+        }
+        self.in_flight = None;
+        match outcome {
+            VersionOutcome::Answered(current) => {
+                let (profile, reason) = ToolProfile::for_unmarked_macos_version(current.as_deref());
+                self.answer = Some(profile);
+                Some(VersionSettled::Definitive(profile, reason))
+            }
+            VersionOutcome::Unavailable => {
+                self.failures += 1;
+                let wait = VERSION_RETRY_BACKOFF.get(self.failures - 1).copied();
+                self.retry_at = wait.map(|wait| now + wait);
+                Some(VersionSettled::Transient(wait))
+            }
+        }
+    }
+}
+
+/// Whether a lifecycle start may launch the driver now.
+///
+/// A released 3.2.12rc Runtime fixes its snapshot when its server starts, so an
+/// unmarked eligible Runtime must not see a Ready Legacy driver before its
+/// version outcome is settled; the start waits in the non-ready Starting phase.
+fn spawn_admitted(capabilities: &CapabilityCache, version: &UnmarkedVersion) -> bool {
+    capabilities.profile() != Some(ToolProfile::Legacy) || version.settled_for(capabilities.controller_id())
+}
+
+/// The pair a written state record names.
+///
+/// Ready names the running driver's pair. Otherwise a settled selection is
+/// named; while the Runtime's profile is unknown or an unmarked version is
+/// unsettled, the frozen SessionDisplayV1 pair is named. No released Runtime
+/// approves it, so one that reads the record refuses to build (and cache) a
+/// server from it instead of pinning a provisional Legacy pair. Nothing is
+/// ever launched with it in that state: the start is held.
+fn record_profile(
+    phase: ComputerUsePhase,
+    running: ToolProfile,
+    capabilities: &CapabilityCache,
+    version: &UnmarkedVersion,
+) -> ToolProfile {
+    if phase == ComputerUsePhase::Ready {
+        return running;
+    }
+    match capabilities.profile() {
+        Some(selected) if spawn_admitted(capabilities, version) => selected,
+        _ => ToolProfile::SessionDisplayV1,
+    }
+}
+
+/// The Runtime's capability answer, with the tool profile resolved.
+///
+/// An eligible Runtime without the exact marker is Legacy unless its own
+/// Controller already has a version answer (read in the background by
+/// `request_version_read`). This probe never reads the version, no tool is
+/// tried, and the Runtime never supplies a path or digest.
+async fn probe_capabilities(origin: &LoopbackOrigin, version: &UnmarkedVersion) -> CapabilityProbe {
     let url = format!("{}/api/desktop/capabilities", origin.as_str().trim_end_matches('/'));
     let client = match reqwest::Client::builder()
         .timeout(CAPABILITY_TIMEOUT)
@@ -1250,16 +1548,62 @@ async fn probe_capabilities(origin: &LoopbackOrigin) -> CapabilityProbe {
         .as_ref()
         .and_then(|value| value.get("computer_use_schema"))
         .and_then(Value::as_u64);
-    let verdict = classify_capability_payload(controller_id.as_deref(), schema);
+    let marker = payload
+        .as_ref()
+        .and_then(|value| value.get("computer_use_tool_profile"))
+        .and_then(Value::as_str);
+    let verdict = classify_capability_payload(controller_id.as_deref(), schema, marker);
+    if verdict != CapabilityVerdict::Supported {
+        return CapabilityProbe { controller_id, verdict };
+    }
+    let verdict = match version.answer_for(controller_id.as_deref()) {
+        Some(ToolProfile::MenuV1) => CapabilityVerdict::SupportedMenuV1,
+        _ => verdict,
+    };
     CapabilityProbe { controller_id, verdict }
 }
 
-fn classify_capability_payload(controller_id: Option<&str>, schema: Option<u64>) -> CapabilityVerdict {
+/// One `/api/version` read with the capability probe's client rules.
+async fn runtime_version(origin: &LoopbackOrigin, limit: Duration) -> VersionOutcome {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(limit)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+    else {
+        return VersionOutcome::Unavailable;
+    };
+    let url = format!("{}/api/version", origin.as_str().trim_end_matches('/'));
+    let Ok(response) = client.get(url).send().await else {
+        return VersionOutcome::Unavailable;
+    };
+    let status = response.status();
+    if status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return VersionOutcome::Unavailable;
+    }
+    if !status.is_success() {
+        // Any other refusal is how this process answers the route.
+        return VersionOutcome::Answered(None);
+    }
+    match response.json::<Value>().await {
+        Ok(payload) => VersionOutcome::Answered(payload.get("current").and_then(Value::as_str).map(str::to_owned)),
+        Err(_) => VersionOutcome::Unavailable,
+    }
+}
+
+fn classify_capability_payload(
+    controller_id: Option<&str>,
+    schema: Option<u64>,
+    marker: Option<&str>,
+) -> CapabilityVerdict {
     if controller_id.is_none() {
         return CapabilityVerdict::Transient;
     }
     match schema {
-        Some(schema) if schema >= COMPUTER_USE_SCHEMA => CapabilityVerdict::Supported,
+        Some(schema) if schema >= COMPUTER_USE_SCHEMA => CapabilityVerdict::supported_profile(marker),
         Some(_) => CapabilityVerdict::Unsupported,
         None => CapabilityVerdict::Transient,
     }
@@ -2347,13 +2691,6 @@ fn open_permission_settings(pane: PermissionPane) {
     let _ = tauri_plugin_opener::open_url(pane.settings_url(), None::<&str>);
 }
 
-fn sha256_file(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    update_from_reader(&mut hasher, &mut file).ok()?;
-    Some(lower_hex(&hasher.finalize()))
-}
-
 fn random_instance_id() -> io::Result<String> {
     let mut bytes = [0_u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -2989,15 +3326,19 @@ done
     #[test]
     fn capability_payload_requires_controller_identity_for_a_definitive_answer() {
         assert_eq!(
-            classify_capability_payload(None, Some(COMPUTER_USE_SCHEMA)),
+            classify_capability_payload(None, Some(COMPUTER_USE_SCHEMA), Some("session-display-v1")),
             CapabilityVerdict::Transient
         );
         assert_eq!(
-            classify_capability_payload(Some("controller-a"), Some(COMPUTER_USE_SCHEMA)),
+            classify_capability_payload(Some("controller-a"), Some(COMPUTER_USE_SCHEMA), None),
             CapabilityVerdict::Supported
         );
         assert_eq!(
-            classify_capability_payload(Some("controller-a"), Some(COMPUTER_USE_SCHEMA - 1)),
+            classify_capability_payload(
+                Some("controller-a"),
+                Some(COMPUTER_USE_SCHEMA - 1),
+                Some("session-display-v1")
+            ),
             CapabilityVerdict::Unsupported
         );
     }
@@ -3362,7 +3703,7 @@ done
 set -eu
 case "$1" in
   serve)
-    printf 'start\n' >> __LAUNCHES__
+    printf '%s\n' "$CUA_DRIVER_MANAGED_POLICY_FILE" >> __LAUNCHES__
     if [ -f __FAIL__ ]; then exit 7; fi
     AVIBE_TEST_RECOVERY_SOCKET=__SOCKET__ exec __EXE__ --exact computer_use::tests::recovery_daemon_child --nocapture
     ;;
@@ -3410,6 +3751,132 @@ esac
         }
     }
 
+    fn recovery_paths(root: &Path) -> Paths {
+        let paths = Paths {
+            state_dir: root.to_owned(),
+            state_file: root.join(COMPUTER_USE_STATE_FILE),
+            socket: root.join("driver.sock"),
+            driver: write_recovery_driver(root),
+            policy: root.join("policy.yaml"),
+            snapshot: root.join("tools.json"),
+        };
+        std::fs::create_dir(root.join("legacy")).unwrap();
+        std::fs::create_dir(root.join("menu")).unwrap();
+        // The packaged macOS layout: policy-macos.yaml ships as policy.yaml.
+        for (profile, policy, snapshot) in [
+            (
+                ToolProfile::Legacy,
+                include_bytes!("../../cua-driver/legacy/policy.yaml").as_slice(),
+                include_bytes!("../../cua-driver/legacy/tools-v0.31.0.json").as_slice(),
+            ),
+            (
+                ToolProfile::MenuV1,
+                include_bytes!("../../cua-driver/menu/policy.yaml").as_slice(),
+                include_bytes!("../../cua-driver/menu/tools-v0.31.0.json").as_slice(),
+            ),
+            (
+                ToolProfile::SessionDisplayV1,
+                include_bytes!("../../cua-driver/policy-macos.yaml").as_slice(),
+                include_bytes!("../../cua-driver/tools-v0.31.0.json").as_slice(),
+            ),
+        ] {
+            std::fs::write(profile.asset_path(&paths.policy), policy).unwrap();
+            std::fs::write(profile.asset_path(&paths.snapshot), snapshot).unwrap();
+        }
+        paths
+    }
+
+    #[tokio::test]
+    async fn profile_change_stops_the_running_daemon_before_launching_the_new_pair() {
+        let temporary = tempfile::Builder::new()
+            .prefix("avibe-cua-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = temporary.path();
+        let paths = recovery_paths(root);
+        let diagnostics = BootstrapLog::at(root.join(BOOTSTRAP_LOG_NAME));
+        let mut lifecycle = ComputerUseLifecycle::off();
+        let mut daemon = None;
+        let shutdown = AtomicBool::new(false);
+        let mut active = ToolProfile::Legacy;
+        assert!(paths.assets_valid(), "every packaged pair verifies before any launch");
+        for (step, profile) in [
+            ToolProfile::Legacy,
+            ToolProfile::MenuV1,
+            ToolProfile::SessionDisplayV1,
+            ToolProfile::Legacy,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(revoke) = profile_revocation(&mut lifecycle, active, Some(profile)) {
+                assert!(revoke.write_state && revoke.stop_daemon && !revoke.spawn_daemon);
+                assert_eq!(lifecycle.phase(), ComputerUsePhase::NeedsRuntime);
+                let old_pid = daemon.as_ref().and_then(|daemon: &Daemon| daemon.child.id()).unwrap();
+                assert!(
+                    stop_daemon_process(
+                        daemon.take().unwrap(),
+                        &paths.socket,
+                        &diagnostics,
+                        PROCESS_STOP_TIMEOUT
+                    )
+                    .await
+                );
+                assert!(!paths.socket.exists());
+                // The old child is reaped before the new pair is published.
+                let alive = std::process::Command::new("/bin/kill")
+                    .args(["-0", &old_pid.to_string()])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(!alive, "old daemon still running");
+                assert!(
+                    lifecycle
+                        .capabilities(RuntimeSupport::Supported, Grants::all())
+                        .spawn_daemon
+                );
+            } else {
+                assert!(!lifecycle.enabled());
+                assert!(
+                    lifecycle
+                        .toggle_on(RuntimeSupport::Supported, Grants::all())
+                        .spawn_daemon
+                );
+            }
+            active = profile;
+            let health = start_driver_once(
+                &paths,
+                active,
+                "bot.avibe.desktop.test",
+                &mut daemon,
+                &shutdown,
+                &diagnostics,
+            )
+            .await;
+            assert_eq!(health, HealthResult::Pass);
+            lifecycle.startup_health(health, Duration::ZERO);
+            assert_eq!(lifecycle.phase(), ComputerUsePhase::Ready);
+            assert!(profile_revocation(&mut lifecycle, active, Some(active)).is_none());
+            let launches = std::fs::read_to_string(root.join("launches")).unwrap();
+            assert_eq!(launches.lines().count(), step + 1, "one launch per selection");
+            let policy = Path::new(launches.lines().last().unwrap());
+            assert_eq!(policy, profile.asset_path(&paths.policy));
+            let snapshot = paths.tool_snapshot(active);
+            assert!(profile.assets_valid(policy, &snapshot.path, false));
+            assert_eq!(Some(snapshot.sha256.as_str()), profile.snapshot_sha256(false));
+        }
+        assert!(
+            stop_daemon_process(
+                daemon.take().unwrap(),
+                &paths.socket,
+                &diagnostics,
+                PROCESS_STOP_TIMEOUT
+            )
+            .await
+        );
+    }
+
     #[tokio::test]
     async fn isolated_recovery_runs_real_children_and_persists_ready_or_the_final_failure() {
         for succeeds in [true, false] {
@@ -3419,16 +3886,7 @@ esac
                 .tempdir_in("/tmp")
                 .unwrap();
             let root = temporary.path();
-            let paths = Paths {
-                state_dir: root.to_owned(),
-                state_file: root.join(COMPUTER_USE_STATE_FILE),
-                socket: root.join("driver.sock"),
-                driver: write_recovery_driver(root),
-                policy: root.join("policy.yaml"),
-                snapshot: root.join("tools.json"),
-            };
-            std::fs::write(&paths.policy, "version: 1\n").unwrap();
-            std::fs::write(&paths.snapshot, include_bytes!("../../cua-driver/tools-v0.31.0.json")).unwrap();
+            let paths = recovery_paths(root);
             std::fs::write(root.join("fail"), "exit before ready").unwrap();
             let diagnostics = BootstrapLog::at(root.join(BOOTSTRAP_LOG_NAME));
             let _lock = ComputerUseShellLock::acquire(&root.join(COMPUTER_USE_LOCK_FILE)).unwrap();
@@ -3446,25 +3904,46 @@ esac
             let server = tokio::spawn(async move {
                 use tokio::io::AsyncReadExt as _;
                 // The first transient answer must not strand the restored retry.
-                for status in ["503 Service Unavailable", "200 OK"] {
+                let capability = if succeeds {
+                    r#"{"controller_id":"recovery-fixture","computer_use_schema":1}"#
+                } else {
+                    r#"{"controller_id":"recovery-fixture","computer_use_schema":1,"computer_use_tool_profile":"session-display-v1"}"#
+                };
+                for (path, status, body) in [
+                    ("/api/desktop/capabilities", "503 Service Unavailable", capability),
+                    ("/api/desktop/capabilities", "200 OK", capability),
+                ] {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let mut request = [0_u8; 1024];
                     let read = stream.read(&mut request).await.unwrap();
-                    assert!(String::from_utf8_lossy(&request[..read]).starts_with("GET /api/desktop/capabilities "));
-                    let body = r#"{"controller_id":"recovery-fixture","computer_use_schema":1}"#;
+                    assert!(String::from_utf8_lossy(&request[..read]).starts_with(&format!("GET {path} ")));
                     stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
                 }
             });
             let mut capabilities = CapabilityCache::default();
+            // An unmarked 3.2.12rc4 Controller whose version was already answered.
+            let mut version = UnmarkedVersion::default();
+            let read = version.begin("recovery-fixture", Instant::now()).unwrap();
+            version.finish(read, VersionOutcome::Answered(Some("3.2.12rc4".into())), Instant::now());
             for expected in [ComputerUsePhase::NeedsRuntime, ComputerUsePhase::Starting] {
                 let directive =
-                    runtime_reprobe_directive(&mut lifecycle, &mut capabilities, Some(&origin), Grants::all)
+                    runtime_reprobe_directive(&mut lifecycle, &mut capabilities, Some(&origin), &version, Grants::all)
                         .await
                         .unwrap();
                 assert!(!directive.spawn_daemon, "the prerequisite cannot bypass admission");
                 assert_eq!(lifecycle.phase(), expected);
             }
             server.await.unwrap();
+            let profile = capabilities.profile().unwrap();
+            assert_eq!(
+                profile,
+                if succeeds {
+                    ToolProfile::MenuV1
+                } else {
+                    ToolProfile::SessionDisplayV1
+                }
+            );
+            record.tool_snapshot = paths.tool_snapshot(profile);
             let shutdown = AtomicBool::new(false);
             let mut daemon = None;
             for (attempt, now) in [(1, 0), (2, 31), (3, 152)] {
@@ -3500,8 +3979,15 @@ esac
                 if succeeds && attempt == 2 {
                     std::fs::remove_file(root.join("fail")).unwrap();
                 }
-                let health =
-                    start_driver_once(&paths, "bot.avibe.desktop.test", &mut daemon, &shutdown, &diagnostics).await;
+                let health = start_driver_once(
+                    &paths,
+                    capabilities.profile().unwrap(),
+                    "bot.avibe.desktop.test",
+                    &mut daemon,
+                    &shutdown,
+                    &diagnostics,
+                )
+                .await;
                 let passed = health == HealthResult::Pass;
                 let follow_up = lifecycle.startup_health(health, Duration::from_secs(now + 1));
                 assert!(!follow_up.spawn_daemon, "no hidden fast retry cycle");
@@ -3542,7 +4028,12 @@ esac
                 persisted.reason.as_deref(),
                 if succeeds { None } else { Some("daemon_exited") }
             );
-            let starts = std::fs::read_to_string(root.join("launches")).unwrap().lines().count();
+            let launches = std::fs::read_to_string(root.join("launches")).unwrap();
+            assert!(launches
+                .lines()
+                .all(|line| Path::new(line) == profile.asset_path(&paths.policy)));
+            assert_eq!(persisted.tool_snapshot, paths.tool_snapshot(profile));
+            let starts = launches.lines().count();
             assert_eq!(starts, if succeeds { 2 } else { 3 });
             for now in [153, 3600, 86400] {
                 assert!(
@@ -3568,6 +4059,7 @@ esac
 
     #[tokio::test]
     async fn normal_runtime_reprobe_relaunches_persisted_enablement_on_the_same_origin() {
+        let version = UnmarkedVersion::default();
         let record = ComputerUseRecord {
             schema_version: COMPUTER_USE_SCHEMA_VERSION,
             enabled: true,
@@ -3657,7 +4149,7 @@ esac
             let origin = LoopbackOrigin::parse(&format!("http://{address}")).expect("loopback origin");
             for (mut skipped, origin) in [(ComputerUseLifecycle::off(), Some(&origin)), (lifecycle.clone(), None)] {
                 assert_eq!(
-                    runtime_reprobe_directive(&mut skipped, &mut capabilities, origin, || panic!(
+                    runtime_reprobe_directive(&mut skipped, &mut capabilities, origin, &version, || panic!(
                         "ineligible reprobe queried permissions"
                     ))
                     .await,
@@ -3677,7 +4169,9 @@ esac
                 assert!(String::from_utf8_lossy(&request[..read]).starts_with("GET /api/desktop/capabilities "));
                 request_seen.send(()).expect("pending probe");
                 response_released.await.expect("release capability response");
-                let body = format!(r#"{{"controller_id":"restarted-runtime","computer_use_schema":{schema}}}"#);
+                let body = format!(
+                    r#"{{"controller_id":"restarted-runtime","computer_use_schema":{schema},"computer_use_tool_profile":"session-display-v1"}}"#
+                );
                 let response = format!(
                     "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -3692,7 +4186,7 @@ esac
                 screen_recording: !grants.screen_recording,
             });
             let grant_reads = std::cell::Cell::new(0);
-            let reprobe = runtime_reprobe_directive(&mut lifecycle, &mut capabilities, Some(&origin), || {
+            let reprobe = runtime_reprobe_directive(&mut lifecycle, &mut capabilities, Some(&origin), &version, || {
                 grant_reads.set(grant_reads.get() + 1);
                 current_grants.get()
             });
@@ -3727,7 +4221,7 @@ esac
             assert_eq!(lifecycle.reason(), reason);
             if supported {
                 assert_eq!(
-                    runtime_reprobe_directive(&mut lifecycle, &mut capabilities, Some(&origin), || panic!(
+                    runtime_reprobe_directive(&mut lifecycle, &mut capabilities, Some(&origin), &version, || panic!(
                         "repeat reprobe queried permissions"
                     ))
                     .await,
@@ -3737,8 +4231,443 @@ esac
         }
     }
 
+    /// One loopback Runtime: a fixed capability answer and scripted
+    /// `/api/version` answers, the last repeating (`None` holds the request
+    /// open past any test timeout). Counts version reads.
+    async fn serve_runtime(
+        capability: String,
+        versions: Vec<Option<(&'static str, String)>>,
+    ) -> (LoopbackOrigin, Arc<std::sync::atomic::AtomicUsize>, JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = LoopbackOrigin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let version_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = version_reads.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (capability, versions, reads) = (capability.clone(), versions.clone(), reads.clone());
+                // Each exchange runs on its own so a held read cannot stall others.
+                tokio::spawn(async move {
+                    let mut request = [0_u8; 1024];
+                    let read = stream.read(&mut request).await.unwrap();
+                    let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                    let (status, body) = if request.starts_with("GET /api/desktop/capabilities ") {
+                        ("200 OK", capability)
+                    } else if request.starts_with("GET /api/version ") {
+                        let index = reads.fetch_add(1, Ordering::SeqCst).min(versions.len() - 1);
+                        match versions[index].clone() {
+                            Some(answer) => answer,
+                            None => {
+                                sleep(Duration::from_secs(30)).await;
+                                return;
+                            }
+                        }
+                    } else {
+                        panic!("unexpected request: {request}");
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        (origin, version_reads, server)
+    }
+
+    const UNMARKED: &str = r#"{"controller_id":"old-runtime","computer_use_schema":1}"#;
+
+    #[tokio::test]
+    async fn version_read_separates_answers_from_transient_failures() {
+        // The read outlasts a released Runtime's 10 s upstream fetch; the
+        // ordinary capability probe keeps its short limit.
+        assert_eq!(VERSION_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(CAPABILITY_TIMEOUT, Duration::from_secs(2));
+        let ok = |body: &str| Some(("200 OK", body.to_owned()));
+        for (answer, expected) in [
+            (
+                ok(r#"{"current":"3.2.12rc3"}"#),
+                VersionOutcome::Answered(Some("3.2.12rc3".to_owned())),
+            ),
+            (
+                ok(r#"{"current":"garbage"}"#),
+                VersionOutcome::Answered(Some("garbage".to_owned())),
+            ),
+            (ok(r#"{"current":""}"#), VersionOutcome::Answered(Some(String::new()))),
+            (ok(r#"{"latest":"3.2.12rc3"}"#), VersionOutcome::Answered(None)),
+            (ok(r#"{"current":3212}"#), VersionOutcome::Answered(None)),
+            (Some(("404 Not Found", "{}".to_owned())), VersionOutcome::Answered(None)),
+            (ok("not json"), VersionOutcome::Unavailable),
+            (
+                Some(("500 Internal Server Error", r#"{"current":"3.2.12rc3"}"#.to_owned())),
+                VersionOutcome::Unavailable,
+            ),
+            (
+                Some(("503 Service Unavailable", "{}".to_owned())),
+                VersionOutcome::Unavailable,
+            ),
+            (
+                Some(("429 Too Many Requests", "{}".to_owned())),
+                VersionOutcome::Unavailable,
+            ),
+            (None, VersionOutcome::Unavailable),
+        ] {
+            let (origin, _, server) = serve_runtime(UNMARKED.to_owned(), vec![answer.clone()]).await;
+            assert_eq!(
+                runtime_version(&origin, Duration::from_millis(500)).await,
+                expected,
+                "{answer:?}"
+            );
+            server.abort();
+        }
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            LoopbackOrigin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap()
+        };
+        assert_eq!(
+            runtime_version(&closed, Duration::from_millis(500)).await,
+            VersionOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn unmarked_version_caches_answers_and_bounds_transient_retries() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut version = UnmarkedVersion::default();
+
+        // Transient failures back off 30 s, 60 s, 120 s, then stop for the adoption.
+        let mut now = 0;
+        for (wait, next) in [(Some(30), 30), (Some(60), 90), (Some(120), 210), (None, 0)] {
+            let read = version.begin("a", at(now)).expect("due read");
+            assert_eq!(version.begin("a", at(now)), None, "one read in flight");
+            assert_eq!(
+                version.finish(read, VersionOutcome::Unavailable, at(now)),
+                Some(VersionSettled::Transient(wait.map(Duration::from_secs)))
+            );
+            assert_eq!(version.answer_for(Some("a")), None);
+            if wait.is_some() {
+                assert_eq!(version.begin("a", at(next - 1)), None, "backoff holds");
+                now = next;
+            }
+        }
+        for later in [210, 3_600, 86_400] {
+            assert_eq!(version.begin("a", at(later)), None, "exhausted for this adoption");
+        }
+        // A new adoption starts a fresh budget.
+        version.reset();
+        let read = version.begin("a", at(86_400)).unwrap();
+        // A read issued before a reset is not this adoption's evidence.
+        version.reset();
+        assert_eq!(
+            version.finish(read, VersionOutcome::Answered(Some("3.2.12rc3".into())), at(0)),
+            None
+        );
+
+        // Answers, matching or not, are definitive for their Controller.
+        for (current, profile, reason) in [
+            (Some("3.2.12rc6"), ToolProfile::MenuV1, VERSION_MAPPED_REASON),
+            (Some("3.2.11"), ToolProfile::Legacy, VERSION_MAPPED_REASON),
+            (Some("garbage"), ToolProfile::Legacy, VERSION_UNMAPPED_REASON),
+            (None, ToolProfile::Legacy, VERSION_UNAVAILABLE_REASON),
+        ] {
+            let mut version = UnmarkedVersion::default();
+            let read = version.begin("a", at(0)).unwrap();
+            assert_eq!(
+                version.finish(read, VersionOutcome::Answered(current.map(str::to_owned)), at(0)),
+                Some(VersionSettled::Definitive(profile, reason))
+            );
+            assert_eq!(version.answer_for(Some("a")), Some(profile));
+            assert_eq!(version.answer_for(Some("b")), None, "another Controller has no answer");
+            for later in [0, 30, 86_400] {
+                assert_eq!(version.begin("a", at(later)), None, "an answer is never re-read");
+            }
+            // A different Controller is asked afresh.
+            assert!(version.begin("b", at(0)).is_some());
+            assert_eq!(version.answer_for(Some("a")), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_probe_never_reads_the_version_and_uses_only_its_controllers_answer() {
+        let mut answered = UnmarkedVersion::default();
+        let read = answered.begin("old-runtime", Instant::now()).unwrap();
+        answered.finish(read, VersionOutcome::Answered(Some("3.2.12rc2".into())), Instant::now());
+        let mut other = UnmarkedVersion::default();
+        let read = other.begin("someone-else", Instant::now()).unwrap();
+        other.finish(read, VersionOutcome::Answered(Some("3.2.12rc2".into())), Instant::now());
+        let marked = r#"{"controller_id":"old-runtime","computer_use_schema":1,"computer_use_tool_profile":"session-display-v1"}"#;
+        for (capability, version, support, profile) in [
+            (
+                marked,
+                &answered,
+                RuntimeSupport::Supported,
+                Some(ToolProfile::SessionDisplayV1),
+            ),
+            (
+                UNMARKED,
+                &UnmarkedVersion::default(),
+                RuntimeSupport::Supported,
+                Some(ToolProfile::Legacy),
+            ),
+            (UNMARKED, &other, RuntimeSupport::Supported, Some(ToolProfile::Legacy)),
+            (
+                UNMARKED,
+                &answered,
+                RuntimeSupport::Supported,
+                Some(ToolProfile::MenuV1),
+            ),
+            (
+                r#"{"controller_id":"old-runtime","computer_use_schema":1,"computer_use_tool_profile":"session-display-v2"}"#,
+                &answered,
+                RuntimeSupport::Supported,
+                Some(ToolProfile::MenuV1),
+            ),
+            (
+                r#"{"controller_id":"old-runtime","computer_use_schema":0}"#,
+                &answered,
+                RuntimeSupport::Unsupported,
+                None,
+            ),
+            (r#"{"computer_use_schema":1}"#, &answered, RuntimeSupport::Unknown, None),
+        ] {
+            let (origin, version_reads, server) = serve_runtime(
+                capability.to_owned(),
+                vec![Some(("200 OK", r#"{"current":"3.2.12rc3"}"#.to_owned()))],
+            )
+            .await;
+            let mut cache = CapabilityCache::default();
+            assert_eq!(
+                cache.observe(probe_capabilities(&origin, version).await),
+                support,
+                "{capability}"
+            );
+            assert_eq!(cache.profile(), profile, "{capability}");
+            assert_eq!(version_reads.load(Ordering::SeqCst), 0, "{capability}");
+            server.abort();
+        }
+    }
+
+    /// The worker's sequence for an unmarked eligible Runtime: the enable
+    /// request's start is held in Starting (never Ready, no driver) until the
+    /// version outcome settles, then exactly one driver launches with the
+    /// settled pair.
+    async fn unmarked_launches_after_version(
+        versions: Vec<Option<(&'static str, String)>>,
+        expected: ToolProfile,
+        expected_reads: usize,
+    ) {
+        let temporary = tempfile::Builder::new()
+            .prefix("avibe-cua-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = temporary.path();
+        let paths = recovery_paths(root);
+        let diagnostics = BootstrapLog::at(root.join(BOOTSTRAP_LOG_NAME));
+        let (origin, version_reads, server) = serve_runtime(UNMARKED.to_owned(), versions).await;
+        let launches = || {
+            std::fs::read_to_string(root.join("launches"))
+                .unwrap_or_default()
+                .lines()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        };
+        let start = Instant::now();
+        let mut version = UnmarkedVersion::default();
+        let mut cache = CapabilityCache::default();
+        let mut lifecycle = ComputerUseLifecycle::off();
+        let (mut daemon, shutdown) = (None, AtomicBool::new(false));
+        // What `current_record` would persist now; the shell's running pair
+        // stays Legacy until a driver is launched with another.
+        let record = |lifecycle: &ComputerUseLifecycle, cache: &CapabilityCache, version: &UnmarkedVersion| {
+            paths.tool_snapshot(record_profile(lifecycle.phase(), ToolProfile::Legacy, cache, version))
+        };
+        let v1 = paths.tool_snapshot(ToolProfile::SessionDisplayV1);
+        assert_eq!(v1.path, paths.snapshot);
+        assert_eq!(
+            v1.sha256,
+            "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25"
+        );
+        assert_eq!(
+            lower_hex(&Sha256::digest(std::fs::read(&v1.path).unwrap())),
+            v1.sha256,
+            "the record names the real frozen v1 file"
+        );
+        let unsettled = |lifecycle: &ComputerUseLifecycle, cache: &CapabilityCache, version: &UnmarkedVersion| {
+            assert_eq!(record(lifecycle, cache, version), v1, "{:?}", lifecycle.phase());
+            // An adoption's retraction of an earlier record names v1 too.
+            let mut adopted = cache.clone();
+            adopted.begin_adoption();
+            let mut retracted = lifecycle.clone();
+            retracted.capabilities(RuntimeSupport::Unknown, Grants::all());
+            assert_eq!(record(&retracted, &adopted, version), v1);
+        };
+        // Restored before any probe: the Runtime's profile is unknown.
+        unsettled(&lifecycle, &cache, &version);
+
+        assert_eq!(
+            cache.observe(probe_capabilities(&origin, &version).await),
+            RuntimeSupport::Supported
+        );
+        assert_eq!(cache.profile(), Some(ToolProfile::Legacy));
+        unsettled(&lifecycle, &cache, &version);
+        let directive = lifecycle.toggle_on(RuntimeSupport::Supported, Grants::all());
+        assert!(directive.spawn_daemon && directive.write_state);
+        assert!(!spawn_admitted(&cache, &version), "the start is held for the version");
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting);
+        unsettled(&lifecycle, &cache, &version);
+
+        let mut now = start;
+        let settled = loop {
+            let read = version.begin("old-runtime", now).expect("due read");
+            let outcome = runtime_version(&origin, VERSION_TIMEOUT).await;
+            match version.finish(read, outcome, now).unwrap() {
+                VersionSettled::Transient(Some(wait)) => {
+                    // Still pending: no launch, nothing Ready, no early retry.
+                    cache.observe(probe_capabilities(&origin, &version).await);
+                    assert!(!spawn_admitted(&cache, &version));
+                    assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting);
+                    unsettled(&lifecycle, &cache, &version);
+                    assert!(launches().is_empty());
+                    assert_eq!(version.begin("old-runtime", now + wait - Duration::from_secs(1)), None);
+                    now += wait;
+                }
+                settled => break settled,
+            }
+        };
+        assert!(launches().is_empty(), "nothing launched before {settled:?}");
+        cache.observe(probe_capabilities(&origin, &version).await);
+        assert!(spawn_admitted(&cache, &version));
+        let profile = cache.profile().unwrap();
+        assert_eq!(profile, expected);
+        let selected = paths.tool_snapshot(profile);
+        match profile_revocation(&mut lifecycle, ToolProfile::Legacy, Some(profile)) {
+            // MenuV1: the held start is replaced through the ordinary path.
+            // Its non-ready revoke record is the first one after settlement.
+            Some(revoke) => {
+                assert!(revoke.write_state && !revoke.spawn_daemon);
+                assert_eq!(lifecycle.phase(), ComputerUsePhase::NeedsRuntime);
+                assert_eq!(record(&lifecycle, &cache, &version), selected);
+                assert!(daemon.is_none(), "no Legacy driver to stop");
+                assert!(launches().is_empty());
+                let start = lifecycle.capabilities(RuntimeSupport::Supported, Grants::all());
+                assert!(start.spawn_daemon && start.write_state);
+            }
+            // Legacy: the released start's Starting record is the first one.
+            None => assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting),
+        }
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting);
+        assert_eq!(record(&lifecycle, &cache, &version), selected);
+        assert!(launches().is_empty(), "the record precedes the launch");
+        let health = start_driver_once(
+            &paths,
+            profile,
+            "bot.avibe.desktop.test",
+            &mut daemon,
+            &shutdown,
+            &diagnostics,
+        )
+        .await;
+        assert_eq!(health, HealthResult::Pass);
+        lifecycle.startup_health(health, Duration::ZERO);
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::Ready);
+        assert_eq!(
+            paths.tool_snapshot(record_profile(lifecycle.phase(), profile, &cache, &version)),
+            selected,
+            "Ready names the running pair"
+        );
+        assert_eq!(launches(), vec![profile.asset_path(&paths.policy)]);
+        assert_eq!(
+            paths.tool_snapshot(profile),
+            ToolSnapshot {
+                path: profile.asset_path(&paths.snapshot),
+                sha256: profile.snapshot_sha256(false).unwrap().to_owned(),
+            }
+        );
+        // Final for this Controller: no more reads, no switch.
+        for later in [Duration::from_secs(600), Duration::from_secs(86_400)] {
+            assert_eq!(version.begin("old-runtime", now + later), None);
+            cache.observe(probe_capabilities(&origin, &version).await);
+            assert!(profile_revocation(&mut lifecycle, profile, cache.profile()).is_none());
+        }
+        assert_eq!(version_reads.load(Ordering::SeqCst), expected_reads);
+        assert!(
+            stop_daemon_process(
+                daemon.take().unwrap(),
+                &paths.socket,
+                &diagnostics,
+                PROCESS_STOP_TIMEOUT
+            )
+            .await
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn record_names_the_running_pair_a_settled_selection_or_frozen_v1() {
+        use ComputerUsePhase::*;
+        let observed = |verdict| {
+            let mut cache = CapabilityCache::default();
+            cache.observe(CapabilityProbe {
+                controller_id: Some("c".to_owned()),
+                verdict,
+            });
+            cache
+        };
+        let (none, unsettled) = (CapabilityCache::default(), UnmarkedVersion::default());
+        let mut answered = UnmarkedVersion::default();
+        let read = answered.begin("c", Instant::now()).unwrap();
+        answered.finish(read, VersionOutcome::Answered(Some("3.2.11".into())), Instant::now());
+        for phase in [Off, NeedsRuntime, NeedsPermission, Starting, Error, Stopped] {
+            // Unknown Runtime, or an unmarked one still unsettled.
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &none, &unsettled),
+                ToolProfile::SessionDisplayV1
+            );
+            let unmarked = observed(CapabilityVerdict::Supported);
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &unmarked, &unsettled),
+                ToolProfile::SessionDisplayV1
+            );
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &unmarked, &answered),
+                ToolProfile::Legacy
+            );
+            let menu = observed(CapabilityVerdict::SupportedMenuV1);
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &menu, &unsettled),
+                ToolProfile::MenuV1
+            );
+            // A marked Runtime: a running Legacy driver's revoke names the new pair.
+            let marked = observed(CapabilityVerdict::SupportedSessionDisplayV1);
+            assert_eq!(
+                record_profile(phase, ToolProfile::Legacy, &marked, &unsettled),
+                ToolProfile::SessionDisplayV1
+            );
+        }
+        // Ready always names the pair the running driver was launched with.
+        for running in [ToolProfile::Legacy, ToolProfile::MenuV1, ToolProfile::SessionDisplayV1] {
+            assert_eq!(record_profile(Ready, running, &none, &unsettled), running);
+        }
+    }
+
+    #[tokio::test]
+    async fn unmarked_runtime_launches_only_its_settled_pair() {
+        let unavailable = || Some(("503 Service Unavailable", "{}".to_owned()));
+        let current = |version: &str| Some(("200 OK", format!(r#"{{"current":"{version}"}}"#)));
+        // A transient failure, then 3.2.12rc3: the only launch is MenuV1.
+        unmarked_launches_after_version(vec![unavailable(), current("3.2.12rc3")], ToolProfile::MenuV1, 2).await;
+        // The retry budget runs out: one Legacy launch after four reads.
+        unmarked_launches_after_version(vec![unavailable()], ToolProfile::Legacy, 4).await;
+        // A stable release answers at once: one Legacy launch.
+        unmarked_launches_after_version(vec![current("3.2.11")], ToolProfile::Legacy, 1).await;
+    }
+
     #[tokio::test]
     async fn enabling_reprobes_a_runtime_whose_last_probe_was_transient() {
+        let version = UnmarkedVersion::default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("capability listener");
@@ -3749,7 +4678,9 @@ esac
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-            let ready = format!(r#"{{"controller_id":"ready-runtime","computer_use_schema":{COMPUTER_USE_SCHEMA}}}"#);
+            let ready = format!(
+                r#"{{"controller_id":"ready-runtime","computer_use_schema":{COMPUTER_USE_SCHEMA},"computer_use_tool_profile":"session-display-v1"}}"#
+            );
             for (status, body) in [("503 Service Unavailable", "{}".to_owned()), ("200 OK", ready)] {
                 let (mut stream, _) = listener.accept().await.expect("capability request");
                 let mut request = [0_u8; 1024];
@@ -3769,11 +4700,11 @@ esac
         capabilities.begin_adoption();
 
         assert_eq!(
-            capabilities.observe(probe_capabilities(&origin).await),
+            capabilities.observe(probe_capabilities(&origin, &version).await),
             RuntimeSupport::Unknown
         );
         assert_eq!(
-            enable_support(&mut capabilities, Some(&origin)).await,
+            enable_support(&mut capabilities, Some(&origin), &version).await,
             RuntimeSupport::Supported
         );
         server.await.expect("capability server");
@@ -3781,7 +4712,10 @@ esac
 
         // Without a Runtime there is nothing to ask.
         let mut unknown = CapabilityCache::default();
-        assert_eq!(enable_support(&mut unknown, None).await, RuntimeSupport::Unknown);
+        assert_eq!(
+            enable_support(&mut unknown, None, &version).await,
+            RuntimeSupport::Unknown
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from core import internal_server, session_turns
 from core.computer_script_sessions import (
@@ -200,7 +201,12 @@ def test_script_manager_enforces_one_total_deadline() -> None:
     assert asyncio.run(exercise()) == "script_timeout"
 
 
-def test_script_manager_keeps_the_cli_allowlist_and_session_binding() -> None:
+def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_binding() -> None:
+    from core.computer_cli import COMPUTER_CLI_TOOLS, COMPUTER_SHARED_TOOLS
+
+    cli_only = set(COMPUTER_CLI_TOOLS.values()) - set(COMPUTER_SHARED_TOOLS.values())
+    assert {"get_session_state", "set_agent_cursor_enabled", "set_agent_cursor_theme"} <= cli_only
+
     async def exercise() -> tuple[str, str, str]:
         controller = SimpleNamespace(
             _session_id_from_context=lambda context: context.platform_specific[
@@ -217,6 +223,13 @@ def test_script_manager_keeps_the_cli_allowlist_and_session_binding() -> None:
         manager = ComputerScriptSessionManager(turn_manager)
         token = manager.open("ses-script", 30)["connection_token"]
         try:
+            for tool in sorted(cli_only):
+                with pytest.raises(ComputerScriptSessionError) as refusal:
+                    manager.prepare_tool_request(token, tool, {})
+                assert refusal.value.code == "invalid_computer_script_tool", tool
+            assert manager.prepare_tool_request(token, "list_apps", {}) == (
+                "ses-script", {"session": "ses-script"},
+            )
             try:
                 manager.prepare_tool_request(token, "start_session", {})
             except ComputerScriptSessionError as exc:

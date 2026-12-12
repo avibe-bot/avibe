@@ -34,15 +34,29 @@ from typing import Any, Callable, Mapping
 logger = logging.getLogger(__name__)
 
 COMPUTER_USE_SCHEMA_VERSION = 1
+# Advertised by this Runtime: it approves the current shipped policy/snapshot
+# pair. A Desktop shell selects that pair only on this exact marker.
+COMPUTER_USE_TOOL_PROFILE = "session-display-v1"
+# Frozen snapshot digests each released profile marker names. A Desktop shell
+# writes exactly these bytes to a Runtime that advertises the marker, so the
+# current snapshot may change only together with a new marker.
+COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS: Mapping[str, Mapping[str, str]] = {
+    "session-display-v1": {
+        "macos": "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25",
+        "windows": "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb",
+    },
+}
 # Windows Preview's single availability/rollback guard. Setting this to zero
 # disables admission, JS and Settings without changing macOS or saved opt-in.
 COMPUTER_USE_WINDOWS_SCHEMA_VERSION = 1
 COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256 = (
-    "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
+    "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb"
 )
+_WINDOWS_RELEASED_29_SHA256 = "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
 COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256 = frozenset(
     {
         COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
+        _WINDOWS_RELEASED_29_SHA256,
         # Released Windows 29-tool snapshot with identical driver/tool surface.
         "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
     }
@@ -51,7 +65,7 @@ COMPUTER_USE_STATE_DIR_ENV = "AVIBE_COMPUTER_USE_STATE_DIR"
 COMPUTER_USE_STATE_FILE = "computer-use.json"
 COMPUTER_USE_LOCK_FILE = "computer-use.lock"
 COMPUTER_USE_TOOL_SNAPSHOT_SHA256 = (
-    "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97"
+    "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25"
 )
 
 # Released 29-tool surface, also used by Windows. Never widen this tuple when
@@ -88,19 +102,34 @@ COMPUTER_USE_TOOL_NAMES = (
     "health_report",
 )
 COMPUTER_USE_MACOS_TOOL_NAMES = (*COMPUTER_USE_TOOL_NAMES, "invoke_menu")
+# Session-owned overlay controls and capture-policy read, added on both
+# platforms by the session-display-v1 profile. They deliver no input.
+COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES = (
+    "set_agent_cursor_enabled",
+    "set_agent_cursor_theme",
+    "get_session_state",
+)
 
 # Each approved snapshot digest and its exact tool set. A newer Runtime adopted
 # by an older desktop keeps its original surface, without menu invocation or
 # (for the oldest snapshot) window activation.
 COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS: Mapping[str, frozenset[str]] = {
-    COMPUTER_USE_TOOL_SNAPSHOT_SHA256: frozenset(COMPUTER_USE_MACOS_TOOL_NAMES),
+    COMPUTER_USE_TOOL_SNAPSHOT_SHA256: frozenset(
+        (*COMPUTER_USE_MACOS_TOOL_NAMES, *COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES)
+    ),
+    "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97": frozenset(
+        COMPUTER_USE_MACOS_TOOL_NAMES
+    ),
     "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456": frozenset(
         COMPUTER_USE_TOOL_NAMES
     ),
     "d46448a2f8a03c7be23d52c8089f5a86b3abb61add102b950170d89cc238a944": frozenset(
         COMPUTER_USE_TOOL_NAMES
     ),
-    COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256: frozenset(COMPUTER_USE_TOOL_NAMES),
+    COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256: frozenset(
+        (*COMPUTER_USE_TOOL_NAMES, *COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES)
+    ),
+    _WINDOWS_RELEASED_29_SHA256: frozenset(COMPUTER_USE_TOOL_NAMES),
     "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad": frozenset(
         COMPUTER_USE_TOOL_NAMES
     ),

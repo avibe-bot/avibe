@@ -127,6 +127,7 @@ def staged_paths(resources: Path) -> dict[str, Path]:
         PROVENANCE: binary.with_suffix(".exe.provenance.json"),
         **{f"computer-use/{name}": resources.parent / "cua-driver" / name for name in (
             "policy.yaml", "tools-windows-v0.31.0.json", "LICENSE.md", "sources.json",
+            "legacy/policy.yaml", "legacy/tools-windows-v0.31.0.json",
         )},
         **{name: resources / "resources" / name for name in (ARCHIVE, MANIFEST, "runtime/.keep")},
     }

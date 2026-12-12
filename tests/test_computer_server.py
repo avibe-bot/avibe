@@ -26,6 +26,7 @@ from core.private_fs import make_private_file, windows_security
 from core.computer_use import (
     COMPUTER_USE_TOOL_NAMES,
     COMPUTER_USE_MACOS_TOOL_NAMES,
+    COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES,
     ComputerUseState,
     ComputerUseStatus,
     ToolSnapshot,
@@ -511,8 +512,10 @@ def test_advertised_surface_requires_session_and_drops_output_schema(
         status_reader=lambda: ComputerUseStatus("ready", None, state),
         upstream_factory=lambda _state: None,  # type: ignore[arg-type]
     )
-    assert len(server.tools) == 30
-    assert {tool["name"] for tool in server.tools} == set(COMPUTER_USE_MACOS_TOOL_NAMES)
+    assert len(server.tools) == 33
+    assert {tool["name"] for tool in server.tools} == set(COMPUTER_USE_MACOS_TOOL_NAMES).union(
+        COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES
+    )
     for tool in server.tools:
         assert "session" in tool["inputSchema"]["required"]
         assert tool["inputSchema"]["properties"]["session"]["minLength"] == 1
@@ -524,8 +527,8 @@ def test_advertised_surface_requires_session_and_drops_output_schema(
     (Path("tests/fixtures/computer_use/released-tools-v0.31.0-28.json"), False, 28),
     (Path("tests/fixtures/computer_use/released-tools-v0.31.0-29.json"), False, 29),
     (Path("tests/fixtures/computer_use/delivered-tools-v0.31.0-29.json"), False, 29),
-    (Path("desktop/cua-driver/tools-windows-v0.31.0.json"), True, 29),
-    (Path("desktop/cua-driver/tools-v0.31.0.json"), True, 29),
+    (Path("desktop/cua-driver/legacy/tools-windows-v0.31.0.json"), True, 29),
+    (Path("desktop/cua-driver/menu/tools-v0.31.0.json"), True, 29),
 ])
 async def test_legacy_and_windows_snapshots_never_forward_menu(
     tmp_path, monkeypatch, snapshot_source, windows, count,
@@ -563,6 +566,204 @@ def test_snapshot_loader_rejects_changed_or_unapproved_bytes(tmp_path: Path) -> 
         ComputerUseServer(state_path=state_path)
 
 
+@pytest.mark.parametrize(
+    ("platform_snapshot", "released_digest"),
+    [
+        ("legacy/tools-v0.31.0.json", "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456"),
+        ("legacy/tools-windows-v0.31.0.json", "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"),
+    ],
+)
+def test_adopted_desktop_keeps_exact_released_surface(tmp_path, platform_snapshot, released_digest):
+    """The Legacy profile ships the byte-for-byte released Mac/Windows snapshot."""
+    from core.computer_use import COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS
+
+    baseline = COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[released_digest]
+    assert len(baseline) == 29
+    released = Path("desktop/cua-driver") / platform_snapshot
+    assert hashlib.sha256(released.read_bytes()).hexdigest() == released_digest
+    state_path, _ = _state(tmp_path, snapshot_source=released)
+    assert {tool["name"] for tool in ComputerUseServer(state_path=state_path).tools} == baseline
+
+
+_CUA = Path("desktop/cua-driver")
+_MAC_LEGACY_29 = _CUA / "legacy/tools-v0.31.0.json"
+_MAC_MENU_30 = _CUA / "menu/tools-v0.31.0.json"
+_MAC_CURRENT_33 = _CUA / "tools-v0.31.0.json"
+_WIN_LEGACY_29 = _CUA / "legacy/tools-windows-v0.31.0.json"
+_WIN_CURRENT_32 = _CUA / "tools-windows-v0.31.0.json"
+
+
+def _shipped_names(source: Path) -> set[str]:
+    return {tool["name"] for tool in json.loads(source.read_bytes())["tools"]}
+
+
+def _session_tools(source: Path) -> set[str]:
+    return {
+        tool["name"]
+        for tool in json.loads(source.read_bytes())["tools"]
+        if "session" in tool["inputSchema"].get("properties", {})
+    }
+
+
+def _generation_switching_server(tmp_path: Path, first: Path):
+    """One live server whose Desktop rewrites the genuine state file in place."""
+
+    holder: dict[str, Any] = {}
+    state_path, holder["state"] = _state(tmp_path, snapshot_source=first)
+    upstreams: list[FakeUpstream] = []
+    on_connect: list[Callable[[], None]] = []
+
+    def publish(source: Path) -> None:
+        generation = holder["state"].generation + 1
+        _, holder["state"] = _state(tmp_path, generation=generation, snapshot_source=source)
+
+    async def factory(state: ComputerUseState) -> FakeUpstream:
+        assert state == holder["state"]
+        upstream = FakeUpstream()
+        upstream.blocked_tools = set()
+        upstreams.append(upstream)
+        if on_connect:
+            # Desktop switches while this proxy is still being reconnected.
+            on_connect.pop(0)()
+        return upstream
+
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, holder["state"]),
+        upstream_factory=factory,
+    )
+
+    async def listed() -> set[str]:
+        reply = await server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        return {tool["name"] for tool in reply["result"]["tools"]}
+
+    return server, upstreams, publish, listed, on_connect
+
+
+def _forwarded(upstreams: list[FakeUpstream]) -> list[tuple[int, str, dict[str, Any]]]:
+    return [
+        (index, params["name"], params["arguments"])
+        for index, upstream in enumerate(upstreams)
+        for _method, params in upstream.calls
+    ]
+
+
+@pytest.mark.asyncio
+async def test_live_server_follows_shipped_mac_snapshots_in_place(
+    tmp_path: Path,
+    macos_menu_host,
+) -> None:
+    """29 -> menu 30 -> current 33 -> 29 on one server, discovery and admission alike."""
+
+    server, upstreams, publish, listed, on_connect = _generation_switching_server(
+        tmp_path, _MAC_LEGACY_29
+    )
+    menu = {"session": "ses-a", "pid": 41, "window_id": 9, "path": ["File"]}
+    display = {"session": "ses-a"}
+
+    async def admits(tool: str, arguments: dict[str, Any], source: Path) -> None:
+        before = len(_forwarded(upstreams))
+        result = await server.call_tool(tool, arguments)
+        assert result.get("structuredContent", {}).get("code") != "unknown_tool", result
+        sent = [call for call in _forwarded(upstreams)[before:] if call[1] == tool]
+        assert len(sent) == 1
+        # The session flag comes from the snapshot of the generation that sent it.
+        assert ("session" in sent[0][2]) == (tool in _session_tools(source))
+
+    async def refuses(tool: str, arguments: dict[str, Any]) -> None:
+        before = len(_forwarded(upstreams))
+        result = await server.call_tool(tool, arguments)
+        assert result["structuredContent"] == {
+            "code": "unknown_tool", "dispatched": False, "params": {"tool": tool},
+        }
+        assert all(call[1] != tool for call in _forwarded(upstreams)[before:])
+
+    assert await listed() == _shipped_names(_MAC_LEGACY_29) == set(COMPUTER_USE_TOOL_NAMES)
+    await refuses("invoke_menu", menu)
+    await refuses("get_session_state", display)
+    assert upstreams == []
+
+    publish(_MAC_MENU_30)
+    assert await listed() == _shipped_names(_MAC_MENU_30) == set(COMPUTER_USE_MACOS_TOOL_NAMES)
+    await server.call_tool("get_window_state", {"session": "ses-a", "pid": 41, "window_id": 9})
+    await admits("invoke_menu", menu, _MAC_MENU_30)
+    await refuses("get_session_state", display)
+
+    publish(_MAC_CURRENT_33)
+    assert await listed() == _shipped_names(_MAC_CURRENT_33)
+    assert len(await listed()) == 33
+    await admits("get_session_state", display, _MAC_CURRENT_33)
+
+    # Back to 29 while the dead proxy reconnects: the admitted 33-surface
+    # attempt is retried and refused against 29, never sent to either proxy.
+    upstreams[-1].alive = False
+    on_connect.append(lambda: publish(_MAC_LEGACY_29))
+    connected = len(upstreams)
+    await refuses("get_session_state", display)
+    assert len(upstreams) == connected + 1 and upstreams[-1].calls == []
+    assert await listed() == set(COMPUTER_USE_TOOL_NAMES)
+    await server.call_tool("get_window_state", {"session": "ses-a", "pid": 41, "window_id": 9})
+    await refuses("invoke_menu", menu)
+    await admits("list_sessions", {"session": "ses-a"}, _MAC_LEGACY_29)
+
+
+@pytest.mark.asyncio
+async def test_live_server_follows_shipped_windows_snapshots_without_menu(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Windows legacy 29 <-> current 32 on one server; invoke_menu stays refused."""
+
+    monkeypatch.setattr("core.computer_server._windows_host", lambda: True)
+    server, upstreams, publish, listed, _on_connect = _generation_switching_server(
+        tmp_path, _WIN_LEGACY_29
+    )
+    menu = {"session": "ses-w", "pid": 41, "window_id": 9, "path": ["File"]}
+
+    async def code(tool: str, arguments: dict[str, Any]) -> str | None:
+        return (await server.call_tool(tool, arguments)).get("structuredContent", {}).get("code")
+
+    for source in (_WIN_LEGACY_29, _WIN_CURRENT_32, _WIN_LEGACY_29, _WIN_CURRENT_32):
+        if source is not _WIN_LEGACY_29 or upstreams:
+            publish(source)
+        assert await listed() == _shipped_names(source)
+        assert "invoke_menu" not in await listed()
+        assert await code("invoke_menu", menu) == "unknown_tool"
+        current = source is _WIN_CURRENT_32
+        assert (await code("get_session_state", {"session": "ses-w"}) == "unknown_tool") is not current
+        assert (await code("list_apps", {"session": "ses-w"})) is None
+    assert len(await listed()) == 32
+    assert all(call[1] != "invoke_menu" for call in _forwarded(upstreams))
+    assert [call[1] for call in _forwarded(upstreams) if call[1] == "get_session_state"] == [
+        "get_session_state", "get_session_state",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_live_server_fails_closed_on_unapproved_published_snapshot(
+    tmp_path: Path,
+    macos_menu_host,
+) -> None:
+    server, upstreams, publish, listed, _on_connect = _generation_switching_server(
+        tmp_path, _MAC_CURRENT_33
+    )
+    assert len(await listed()) == 33
+    unapproved = tmp_path / "unapproved.json"
+    payload = json.loads(_MAC_CURRENT_33.read_bytes())
+    payload["tools"][0]["description"] = "changed"
+    unapproved.write_text(json.dumps(payload), encoding="utf-8")
+    publish(unapproved)
+
+    assert await listed() == set()
+    refused = await server.call_tool("list_apps", {"session": "ses-a"})
+    assert refused["structuredContent"] == {
+        "code": "computer_use_unavailable",
+        "dispatched": False,
+        "params": {"reason": "snapshot_invalid", "status": "unavailable"},
+    }
+    assert upstreams == []
+
+
 @pytest.mark.asyncio
 async def test_released_snapshot_without_activation_keeps_computer_use_available(
     tmp_path: Path,
@@ -582,7 +783,7 @@ async def test_released_snapshot_without_activation_keeps_computer_use_available
     )
 
     assert {tool["name"] for tool in server.tools} == (
-        set(COMPUTER_USE_TOOL_NAMES) - {"bring_to_front"}
+        {tool["name"] for tool in json.loads(_RELEASED_SNAPSHOT_WITHOUT_ACTIVATION.read_bytes())["tools"]}
     )
     listed = await server.call_tool("list_apps", {"session": "ses-a"})
     assert not listed.get("isError")
@@ -3420,3 +3621,33 @@ def test_invoke_menu_folding_preserves_level_choices_execution_and_restoration(n
     assert params["diagnostics"] == diagnostics
     assert ("dispatched" in payload) is (dispatched is False)
     assert json.loads(result["content"][0]["text"]) == payload
+
+
+def test_released_runtime_cannot_pin_a_provisional_pair_while_the_shell_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A released rc Runtime builds and caches its server from whatever pair is published.
+
+    While the shell settles an unmarked Runtime's version it publishes the
+    session-display-v1 pair, which no released Runtime approves: construction
+    fails (released Controllers then answer 503 and cache nothing), and the
+    next call after settlement loads the selected menu pair.
+    """
+    from core import computer_server
+    from core.computer_use import COMPUTER_USE_MACOS_TOOL_NAMES, COMPUTER_USE_TOOL_NAMES
+
+    released_rc = {
+        "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97": frozenset(COMPUTER_USE_MACOS_TOOL_NAMES),
+        "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456": frozenset(COMPUTER_USE_TOOL_NAMES),
+    }
+    monkeypatch.setattr(computer_server, "COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS", released_rc)
+    pending_dir, settled_dir = tmp_path / "pending", tmp_path / "settled"
+    pending_dir.mkdir()
+    settled_dir.mkdir()
+    pending_path, _ = _state(pending_dir, snapshot_source=Path("desktop/cua-driver/tools-v0.31.0.json"))
+    with pytest.raises(RuntimeError, match="not approved"):
+        ComputerUseServer(state_path=pending_path)
+    settled_path, _ = _state(settled_dir, snapshot_source=Path("desktop/cua-driver/menu/tools-v0.31.0.json"))
+    assert {tool["name"] for tool in ComputerUseServer(state_path=settled_path).tools} == set(
+        COMPUTER_USE_MACOS_TOOL_NAMES
+    )

@@ -20,11 +20,12 @@ pub const COMPUTER_USE_STATE_FILE: &str = "computer-use.json";
 pub const COMPUTER_USE_LOCK_FILE: &str = "computer-use.lock";
 pub const COMPUTER_USE_SOCKET_FILE: &str = "cua-driver.sock";
 pub const COMPUTER_USE_DRIVER_VERSION: &str = "0.31.0";
-pub const COMPUTER_USE_TOOL_SNAPSHOT_SHA256: &str = "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97";
+pub const COMPUTER_USE_TOOL_SNAPSHOT_SHA256: &str = "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25";
 pub const COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256: &str =
-    "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15";
+    "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb";
 pub const COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256: &[&str] = &[
     COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
+    "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97",
     "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456",
     "d46448a2f8a03c7be23d52c8089f5a86b3abb61add102b950170d89cc238a944",
     "f446154884a6ac3e3126c1d6ca4a886c8d1caea7f41449124a9ad5ca47e9c7fe",
@@ -33,6 +34,110 @@ pub const COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256: &[&str] = &[
     "0af1e40dbf8d48303c25d969fa54b54ccff5d0c36f2f7966b4f04964c13e5ba0",
     "edf496838092b2fa21807724b30308c4e9a90a404c9a9b7783a299b71e427144",
 ];
+/// The capability marker a Runtime emits when it approves the current pair.
+pub const COMPUTER_USE_TOOL_PROFILE_MARKER: &str = "session-display-v1";
+pub const VERSION_MAPPED_REASON: &str = "version_mapped";
+pub const VERSION_UNMAPPED_REASON: &str = "version_unmapped";
+pub const VERSION_UNAVAILABLE_REASON: &str = "version_unavailable";
+
+/// A named, Desktop-owned policy+snapshot pair. Paths and digests never come
+/// from a capability response or a previous shell's persisted record.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ToolProfile {
+    #[default]
+    Legacy,
+    /// macOS only: the pair published 3.2.12rc1..=rc9 approve.
+    MenuV1,
+    SessionDisplayV1,
+}
+
+impl ToolProfile {
+    /// Packaged location: current files as named, older pairs in a subdirectory.
+    pub fn asset_path(self, current: &Path) -> PathBuf {
+        let nested = |directory: &str| {
+            current
+                .with_file_name(directory)
+                .join(current.file_name().unwrap_or_default())
+        };
+        match self {
+            Self::Legacy => nested("legacy"),
+            Self::MenuV1 => nested("menu"),
+            Self::SessionDisplayV1 => current.to_owned(),
+        }
+    }
+
+    /// `None`: this platform never ships the profile.
+    pub fn policy_sha256(self, windows: bool) -> Option<&'static str> {
+        match (self, windows) {
+            (Self::Legacy, _) => Some("8960af7f5151efdbf214ab154e47c5231b9683d2f9b9b5c9c6612df1f24e347b"),
+            (Self::MenuV1, false) => Some("0e11b194cf279d08921d4c4802aa31b62a047538e4dc2d370015cc521b9508f6"),
+            (Self::MenuV1, true) => None,
+            (Self::SessionDisplayV1, false) => Some("cb476b280f141ff1d478a8fdc99587a73b08b4ebf5096f280695a5dc7e79dee7"),
+            (Self::SessionDisplayV1, true) => Some("364c37cfd7d859da7a167d97b414c898184886772077754a2d9d3c32027e67cb"),
+        }
+    }
+
+    /// `None`: this platform never ships the profile.
+    pub fn snapshot_sha256(self, windows: bool) -> Option<&'static str> {
+        match (self, windows) {
+            (Self::Legacy, false) => Some("45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456"),
+            (Self::Legacy, true) => Some("20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad"),
+            (Self::MenuV1, false) => Some("3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97"),
+            (Self::MenuV1, true) => None,
+            // Frozen with the `session-display-v1` marker, independent of the
+            // moving current constants.
+            (Self::SessionDisplayV1, false) => Some("3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25"),
+            (Self::SessionDisplayV1, true) => Some("c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb"),
+        }
+    }
+
+    pub fn assets_valid(self, policy: &Path, snapshot: &Path, windows: bool) -> bool {
+        fn matches(path: &Path, expected: Option<&str>) -> bool {
+            use sha2::{Digest, Sha256};
+            let Some(expected) = expected else { return false };
+            let Ok(file) = File::open(path) else { return false };
+            let mut hash = Sha256::new();
+            crate::hashing::update_from_reader(&mut hash, file).is_ok()
+                && crate::hashing::lower_hex(&hash.finalize()) == expected
+        }
+        matches(policy, self.policy_sha256(windows)) && matches(snapshot, self.snapshot_sha256(windows))
+    }
+
+    /// The pair for an eligible macOS Runtime without the exact marker, from
+    /// its `/api/version` `current` (`None`: unreadable). Only published
+    /// versions map; everything else stays on Legacy. Returns the diagnostic
+    /// reason with the profile.
+    pub fn for_unmarked_macos_version(current: Option<&str>) -> (Self, &'static str) {
+        let Some(current) = current else {
+            return (Self::Legacy, VERSION_UNAVAILABLE_REASON);
+        };
+        match parse_release_version(current) {
+            Some((release, _)) if release < (3, 2, 12) => (Self::Legacy, VERSION_MAPPED_REASON),
+            // Published 3.2.12rc1-rc9 approve the menu pair and do not advertise a
+            // profile. Add a newer release only after reading its own manifest.
+            Some(((3, 2, 12), Some(1..=9))) => (Self::MenuV1, VERSION_MAPPED_REASON),
+            _ => (Self::Legacy, VERSION_UNMAPPED_REASON),
+        }
+    }
+}
+
+/// Exactly `^(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?$`; anything else is `None`.
+fn parse_release_version(value: &str) -> Option<((u64, u64, u64), Option<u64>)> {
+    fn number(text: &str) -> Option<u64> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+    let (release, candidate) = match value.split_once("rc") {
+        Some((release, candidate)) => (release, Some(number(candidate)?)),
+        None => (value, None),
+    };
+    let mut parts = release.split('.');
+    let version = (number(parts.next()?)?, number(parts.next()?)?, number(parts.next()?)?);
+    parts.next().is_none().then_some((version, candidate))
+}
+
 pub const RUNTIME_TOO_OLD_REASON: &str = "runtime_too_old";
 pub const RUNTIME_UNAVAILABLE_REASON: &str = "runtime_unavailable";
 pub const FAILURE_LIMIT: usize = 3;
@@ -275,9 +380,23 @@ pub enum RuntimeSupport {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CapabilityVerdict {
+    /// Eligible with no exact marker (Legacy unless a macOS version maps).
     Supported,
+    /// Eligible unmarked macOS Runtime whose version maps to MenuV1.
+    SupportedMenuV1,
+    SupportedSessionDisplayV1,
     Unsupported,
     Transient,
+}
+
+impl CapabilityVerdict {
+    /// Only call this after verifying support for the platform's schema.
+    pub fn supported_profile(marker: Option<&str>) -> Self {
+        match marker {
+            Some(COMPUTER_USE_TOOL_PROFILE_MARKER) => Self::SupportedSessionDisplayV1,
+            _ => Self::Supported,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -289,13 +408,13 @@ pub struct CapabilityProbe {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CapabilityCache {
     controller_id: Option<String>,
-    support: Option<bool>,
+    verdict: Option<CapabilityVerdict>,
 }
 
 impl CapabilityCache {
     pub fn begin_adoption(&mut self) {
         self.controller_id = None;
-        self.support = None;
+        self.verdict = None;
     }
 
     pub fn observe(&mut self, probe: CapabilityProbe) -> RuntimeSupport {
@@ -305,22 +424,29 @@ impl CapabilityCache {
         if let Some(controller_id) = probe.controller_id {
             if self.controller_id.as_deref() != Some(&controller_id) {
                 self.controller_id = Some(controller_id);
-                self.support = None;
+                self.verdict = None;
             }
         }
-        match probe.verdict {
-            CapabilityVerdict::Supported => self.support = Some(true),
-            CapabilityVerdict::Unsupported => self.support = Some(false),
-            CapabilityVerdict::Transient => {}
+        if probe.verdict != CapabilityVerdict::Transient {
+            self.verdict = Some(probe.verdict);
         }
         self.current()
     }
 
+    pub fn profile(&self) -> Option<ToolProfile> {
+        match self.verdict {
+            Some(CapabilityVerdict::Supported) => Some(ToolProfile::Legacy),
+            Some(CapabilityVerdict::SupportedMenuV1) => Some(ToolProfile::MenuV1),
+            Some(CapabilityVerdict::SupportedSessionDisplayV1) => Some(ToolProfile::SessionDisplayV1),
+            _ => None,
+        }
+    }
+
     pub fn current(&self) -> RuntimeSupport {
-        match self.support {
-            Some(true) => RuntimeSupport::Supported,
-            Some(false) => RuntimeSupport::Unsupported,
-            None => RuntimeSupport::Unknown,
+        match self.verdict {
+            Some(CapabilityVerdict::Unsupported) => RuntimeSupport::Unsupported,
+            _ if self.profile().is_some() => RuntimeSupport::Supported,
+            _ => RuntimeSupport::Unknown,
         }
     }
 
@@ -939,6 +1065,8 @@ mod tests {
         assert_eq!(actual, COMPUTER_USE_TOOL_SNAPSHOT_SHA256);
         assert!(COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256.contains(&actual.as_str()));
         assert!(COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256
+            .contains(&"3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97"));
+        assert!(COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256
             .contains(&"45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456"));
         assert!(COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256
             .contains(&"d46448a2f8a03c7be23d52c8089f5a86b3abb61add102b950170d89cc238a944"));
@@ -966,6 +1094,232 @@ mod tests {
             COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
             "a changed snapshot must fail the runtime pin"
         );
+    }
+
+    /// Every pinned digest is the hash of the repo file packaged for that
+    /// profile; a pair never validates with a sibling's file or the other OS.
+    #[test]
+    fn profile_chooses_one_pinned_pair_on_each_platform() {
+        use crate::hashing::lower_hex;
+        use sha2::{Digest, Sha256};
+        let digest = |bytes: &[u8]| Some(lower_hex(&Sha256::digest(bytes)));
+        let pairs: [(ToolProfile, bool, &[u8], &[u8]); 5] = [
+            (
+                ToolProfile::Legacy,
+                false,
+                include_bytes!("../../cua-driver/legacy/policy.yaml"),
+                include_bytes!("../../cua-driver/legacy/tools-v0.31.0.json"),
+            ),
+            (
+                ToolProfile::Legacy,
+                true,
+                include_bytes!("../../cua-driver/legacy/policy.yaml"),
+                include_bytes!("../../cua-driver/legacy/tools-windows-v0.31.0.json"),
+            ),
+            (
+                ToolProfile::MenuV1,
+                false,
+                include_bytes!("../../cua-driver/menu/policy.yaml"),
+                include_bytes!("../../cua-driver/menu/tools-v0.31.0.json"),
+            ),
+            (
+                ToolProfile::SessionDisplayV1,
+                false,
+                include_bytes!("../../cua-driver/policy-macos.yaml"),
+                include_bytes!("../../cua-driver/tools-v0.31.0.json"),
+            ),
+            (
+                ToolProfile::SessionDisplayV1,
+                true,
+                include_bytes!("../../cua-driver/policy.yaml"),
+                include_bytes!("../../cua-driver/tools-windows-v0.31.0.json"),
+            ),
+        ];
+        assert_eq!(ToolProfile::MenuV1.policy_sha256(true), None);
+        assert_eq!(ToolProfile::MenuV1.snapshot_sha256(true), None);
+        let root = tempfile::tempdir().expect("packaged layout");
+        let layout = |windows: bool| {
+            let base = root.path().join(if windows { "windows" } else { "macos" });
+            (
+                base.join("policy.yaml"),
+                base.join(if windows {
+                    "tools-windows-v0.31.0.json"
+                } else {
+                    "tools-v0.31.0.json"
+                }),
+            )
+        };
+        for (profile, windows, policy, snapshot) in pairs {
+            assert_eq!(
+                digest(policy).as_deref(),
+                profile.policy_sha256(windows),
+                "{profile:?} policy"
+            );
+            assert_eq!(
+                digest(snapshot).as_deref(),
+                profile.snapshot_sha256(windows),
+                "{profile:?} snapshot"
+            );
+            let (current_policy, current_snapshot) = layout(windows);
+            let (policy_path, snapshot_path) = (
+                profile.asset_path(&current_policy),
+                profile.asset_path(&current_snapshot),
+            );
+            std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+            std::fs::write(&policy_path, policy).unwrap();
+            std::fs::write(&snapshot_path, snapshot).unwrap();
+        }
+        let profiles = [ToolProfile::Legacy, ToolProfile::MenuV1, ToolProfile::SessionDisplayV1];
+        for (profile, windows, _, _) in pairs {
+            let (policy, snapshot) = layout(windows);
+            assert!(profile.assets_valid(&profile.asset_path(&policy), &profile.asset_path(&snapshot), windows));
+            assert!(!profile.assets_valid(&profile.asset_path(&policy), &profile.asset_path(&snapshot), !windows));
+            for other in profiles.into_iter().filter(|other| *other != profile) {
+                assert!(!profile.assets_valid(&other.asset_path(&policy), &profile.asset_path(&snapshot), windows));
+                assert!(!profile.assets_valid(&profile.asset_path(&policy), &other.asset_path(&snapshot), windows));
+            }
+        }
+        let (policy, snapshot) = layout(true);
+        assert!(!ToolProfile::MenuV1.assets_valid(
+            &ToolProfile::MenuV1.asset_path(&policy),
+            &ToolProfile::MenuV1.asset_path(&snapshot),
+            true
+        ));
+    }
+
+    /// `session-display-v1` names exactly one pair per OS. The shipped
+    /// current files must keep matching it; a different snapshot is a new
+    /// profile, never a silent redefinition of v1.
+    #[test]
+    fn shipped_current_files_are_the_frozen_session_display_v1_pair() {
+        use crate::hashing::lower_hex;
+        use sha2::{Digest, Sha256};
+        const MESSAGE: &str = "the shipped current policy/snapshot changed: add a new tool-profile marker and \
+            ToolProfile variant, and keep session-display-v1 as a frozen pair (move its files to a subdirectory)";
+        for (windows, policy, snapshot, policy_v1, snapshot_v1) in [
+            (
+                false,
+                include_bytes!("../../cua-driver/policy-macos.yaml").as_slice(),
+                include_bytes!("../../cua-driver/tools-v0.31.0.json").as_slice(),
+                "cb476b280f141ff1d478a8fdc99587a73b08b4ebf5096f280695a5dc7e79dee7",
+                "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25",
+            ),
+            (
+                true,
+                include_bytes!("../../cua-driver/policy.yaml").as_slice(),
+                include_bytes!("../../cua-driver/tools-windows-v0.31.0.json").as_slice(),
+                "364c37cfd7d859da7a167d97b414c898184886772077754a2d9d3c32027e67cb",
+                "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb",
+            ),
+        ] {
+            assert_eq!(ToolProfile::SessionDisplayV1.policy_sha256(windows), Some(policy_v1));
+            assert_eq!(
+                ToolProfile::SessionDisplayV1.snapshot_sha256(windows),
+                Some(snapshot_v1)
+            );
+            assert_eq!(lower_hex(&Sha256::digest(policy)), policy_v1, "{MESSAGE}");
+            assert_eq!(lower_hex(&Sha256::digest(snapshot)), snapshot_v1, "{MESSAGE}");
+        }
+        assert_eq!(
+            COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
+            ToolProfile::SessionDisplayV1.snapshot_sha256(false).unwrap(),
+            "{MESSAGE}"
+        );
+        assert_eq!(
+            COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
+            ToolProfile::SessionDisplayV1.snapshot_sha256(true).unwrap(),
+            "{MESSAGE}"
+        );
+    }
+
+    #[test]
+    fn unmarked_macos_version_maps_only_published_releases() {
+        let menu: Vec<String> = (1..=9).map(|rc| format!("3.2.12rc{rc}")).collect();
+        for version in &menu {
+            assert_eq!(
+                ToolProfile::for_unmarked_macos_version(Some(version)),
+                (ToolProfile::MenuV1, VERSION_MAPPED_REASON),
+                "{version}"
+            );
+        }
+        let mut legacy: Vec<String> = (7..=11).map(|patch| format!("3.2.{patch}")).collect();
+        legacy.extend((1..=4).map(|rc| format!("3.2.10rc{rc}")));
+        legacy.extend((1..=7).map(|rc| format!("3.2.11rc{rc}")));
+        legacy.extend(["3.2.0", "2.9.99", "3.1.40rc2"].map(str::to_owned));
+        for version in &legacy {
+            assert_eq!(
+                ToolProfile::for_unmarked_macos_version(Some(version)),
+                (ToolProfile::Legacy, VERSION_MAPPED_REASON),
+                "{version}"
+            );
+        }
+        for version in [
+            "3.2.12rc10",
+            "3.2.12rc0",
+            "3.2.12",
+            "3.2.13rc1",
+            "3.3.0",
+            "4.0.0",
+            "3.2.12rc3.dev1",
+            "3.2.12rc3+local",
+            "3.2.11.dev0",
+            "3.2.11+local",
+            "v3.2.12rc3",
+            " 3.2.12rc3",
+            "3.2.12rc",
+            "3.2",
+            "3.2.12.1",
+            "3..12",
+            "",
+            "99999999999999999999.2.12",
+        ] {
+            assert_eq!(
+                ToolProfile::for_unmarked_macos_version(Some(version)),
+                (ToolProfile::Legacy, VERSION_UNMAPPED_REASON),
+                "{version:?}"
+            );
+        }
+        assert_eq!(
+            ToolProfile::for_unmarked_macos_version(None),
+            (ToolProfile::Legacy, VERSION_UNAVAILABLE_REASON)
+        );
+    }
+
+    #[test]
+    fn profile_requires_an_exact_marker_on_the_current_controller() {
+        let mut cache = CapabilityCache::default();
+        for (id, marker, expected) in [
+            ("a", None, ToolProfile::Legacy),
+            ("b", Some("session-display-v1"), ToolProfile::SessionDisplayV1),
+            ("b", Some("session-display-v2"), ToolProfile::Legacy),
+            ("b", Some("session-display-v1"), ToolProfile::SessionDisplayV1),
+            ("c", None, ToolProfile::Legacy),
+        ] {
+            assert_eq!(
+                cache.observe(CapabilityProbe {
+                    controller_id: Some(id.into()),
+                    verdict: CapabilityVerdict::supported_profile(marker)
+                }),
+                RuntimeSupport::Supported
+            );
+            assert_eq!(cache.profile(), Some(expected));
+            cache.observe(CapabilityProbe {
+                controller_id: None,
+                verdict: CapabilityVerdict::Transient,
+            });
+            assert_eq!(cache.profile(), Some(expected));
+        }
+        cache.observe(CapabilityProbe {
+            controller_id: Some("d".into()),
+            verdict: CapabilityVerdict::Transient,
+        });
+        assert_eq!(cache.profile(), None);
+        cache.observe(CapabilityProbe {
+            controller_id: Some("d".into()),
+            verdict: CapabilityVerdict::SupportedSessionDisplayV1,
+        });
+        cache.begin_adoption();
+        assert_eq!(cache.profile(), None);
     }
 
     #[test]

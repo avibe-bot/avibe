@@ -13,14 +13,12 @@ use std::time::{Duration, Instant};
 use avibe_runtime_host::computer_use::{
     CapabilityCache, CapabilityProbe, CapabilityVerdict, ComputerUseLifecycle, ComputerUsePhase, ComputerUseRecord,
     ComputerUseShellLock, ComputerUseStateStore, Grants, HealthResult, LifecycleDirective, RuntimeSupport,
-    StoredComputerUseState, ToolSnapshot, COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_LOCK_FILE,
-    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_STATE_FILE, COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
+    StoredComputerUseState, ToolProfile, ToolSnapshot, COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_LOCK_FILE,
+    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_STATE_FILE,
 };
 use avibe_runtime_host::computer_use_windows::{interactive_session, require_ordinary_user, verify_owned_pipe};
-use avibe_runtime_host::hashing::lower_hex;
 use avibe_runtime_host::LoopbackOrigin;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
@@ -163,11 +161,25 @@ impl Paths {
             snapshot: resources.join("tools-windows-v0.31.0.json"),
         })
     }
-    fn assets_valid(&self) -> bool {
+    fn assets_valid(&self, profile: ToolProfile) -> bool {
         self.driver.is_file()
-            && self.policy.is_file()
-            && std::fs::read(&self.snapshot)
-                .is_ok_and(|bytes| lower_hex(&Sha256::digest(bytes)) == COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256)
+            && profile.assets_valid(
+                &profile.asset_path(&self.policy),
+                &profile.asset_path(&self.snapshot),
+                true,
+            )
+    }
+
+    fn tool_snapshot(&self, profile: ToolProfile) -> ToolSnapshot {
+        ToolSnapshot {
+            path: profile.asset_path(&self.snapshot),
+            // Windows never selects MenuV1; an empty digest would fail validation.
+            sha256: profile.snapshot_sha256(true).unwrap_or_default().to_owned(),
+        }
+    }
+
+    fn driver_environment(&self, profile: ToolProfile) -> Vec<(OsString, OsString)> {
+        driver_environment(&profile.asset_path(&self.policy))
     }
 }
 
@@ -185,6 +197,7 @@ struct RuntimeState {
     instance_id: String,
     generation: u64,
     endpoint: PathBuf,
+    profile: ToolProfile,
     assets_valid: bool,
     retry_start: bool,
     pending_off: bool,
@@ -201,15 +214,15 @@ impl RuntimeState {
         let shell_lock = ComputerUseShellLock::acquire(&paths.state_dir.join(COMPUTER_USE_LOCK_FILE))?;
         let store = ComputerUseStateStore::new(paths.state_dir.join(COMPUTER_USE_STATE_FILE));
         let stored = store.read();
-        let assets_valid = paths.assets_valid();
+        // A non-ready startup record uses the released pair until the Runtime
+        // answers. A missing unselected pair must not latch an asset error.
+        let profile = ToolProfile::Legacy;
+        let assets_valid = paths.assets_valid(profile);
         let mut lifecycle = match &stored {
             StoredComputerUseState::Current(record) => ComputerUseLifecycle::from_record(record),
             _ => ComputerUseLifecycle::off(),
         };
         lifecycle.recover_on_launch();
-        if lifecycle.enabled() && !assets_valid {
-            lifecycle.set_error("assets_invalid");
-        }
         view.lock().expect("computer-use view").invalid_state = matches!(stored, StoredComputerUseState::Invalid(_));
         let state = Self {
             app,
@@ -225,6 +238,7 @@ impl RuntimeState {
             instance_id: uuid::Uuid::new_v4().to_string(),
             generation: 0,
             endpoint: PathBuf::new(),
+            profile,
             assets_valid,
             retry_start: false,
             pending_off: false,
@@ -299,24 +313,58 @@ impl RuntimeState {
     }
 
     async fn runtime_lost(&mut self, clear_origin: bool) {
-        self.retry_start = false;
         if clear_origin {
             self.origin = None;
         }
         self.capabilities.begin_adoption();
-        let directive = self.lifecycle.capabilities(RuntimeSupport::Unknown, Grants::all());
-        self.apply(directive).await;
+        self.retire_generation().await;
+    }
+
+    async fn retire_generation(&mut self) -> bool {
+        self.retry_start = false;
+        let mut directive = self.lifecycle.capabilities(RuntimeSupport::Unknown, Grants::all());
+        directive.stop_daemon |= self.daemon.is_some();
+        self.apply_state(directive).await
     }
 
     async fn reprobe(&mut self) {
-        let Some(origin) = &self.origin else {
+        let Some(origin) = &self.origin else { return };
+        let probe = probe_capabilities(origin).await;
+        let previous = self.capabilities.clone();
+        let support = self.capabilities.observe(probe);
+        // Retire and unpublish the old Job before changing its descriptor.
+        if (cohort_changed(&previous, &self.capabilities)
+            || (self.daemon.is_some()
+                && matches!(self.lifecycle.phase(), ComputerUsePhase::Off | ComputerUsePhase::Error)))
+            && !self.retire_generation().await
+        {
+            return;
+        }
+        let Some(profile) = self.capabilities.profile() else {
+            self.retry_start = false;
+            let directive = self.lifecycle.capabilities(support, Grants::all());
+            self.apply(directive).await;
             return;
         };
-        let support = self.capabilities.observe(probe_capabilities(origin).await);
-        if support != RuntimeSupport::Supported {
+        let changed = self.profile != profile;
+        self.profile = profile;
+        self.assets_valid = self.paths.assets_valid(profile);
+        if !self.assets_valid {
             self.retry_start = false;
+            let fail = self.lifecycle.enabled() && self.lifecycle.phase() != ComputerUsePhase::Error;
+            if fail {
+                self.lifecycle.set_error("assets_invalid");
+            }
+            self.apply_state(LifecycleDirective {
+                write_state: fail || changed,
+                stop_daemon: self.daemon.is_some(),
+                ..LifecycleDirective::default()
+            })
+            .await;
+            return;
         }
-        let directive = self.lifecycle.capabilities(support, Grants::all());
+        let mut directive = self.lifecycle.capabilities(support, Grants::all());
+        directive.write_state |= changed;
         self.apply(directive).await;
     }
 
@@ -446,7 +494,11 @@ impl RuntimeState {
             .map(OsString::from),
         )
         .collect();
-        let environment = driver_environment(&self.paths.policy);
+        if !self.paths.assets_valid(self.profile) {
+            self.assets_valid = false;
+            return Err(io::Error::other("assets_invalid"));
+        }
+        let environment = self.paths.driver_environment(self.profile);
         let driver =
             OwnedDriver::spawn_suspended(&self.paths.driver, &args, &environment, &self.paths.state_dir)?.resume()?;
         self.daemon = Some(driver);
@@ -534,10 +586,7 @@ impl RuntimeState {
             instance_id: self.instance_id.clone(),
             generation: self.generation,
             driver_version: COMPUTER_USE_DRIVER_VERSION.to_owned(),
-            tool_snapshot: ToolSnapshot {
-                path: self.paths.snapshot.clone(),
-                sha256: COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256.to_owned(),
-            },
+            tool_snapshot: self.paths.tool_snapshot(self.profile),
             socket_path: ready.then(|| self.endpoint.clone()),
             proxy_executable: ready.then(|| self.paths.driver.clone()),
             host_bundle_id: ready.then(|| self.app.config().identifier.clone()),
@@ -601,6 +650,7 @@ async fn apply_transition(
 
 fn stable_error(error: &io::Error, fallback: &'static str) -> &'static str {
     match error.to_string().as_str() {
+        "assets_invalid" => "assets_invalid",
         "elevated_shell" => "elevated_runtime",
         "session_locked" => "session_locked",
         "session_unavailable" => "session_unavailable",
@@ -775,6 +825,13 @@ async fn probe_capabilities(origin: &LoopbackOrigin) -> CapabilityProbe {
     classify_capabilities(&payload)
 }
 
+// A definitive replacement (even under the same controller id) invalidates
+// the old daemon. A transient within the adoption retains the cached answer.
+fn cohort_changed(previous: &CapabilityCache, next: &CapabilityCache) -> bool {
+    previous.profile().is_some()
+        && (previous.controller_id() != next.controller_id() || previous.profile() != next.profile())
+}
+
 fn classify_capabilities(payload: &Value) -> CapabilityProbe {
     let controller_id = payload
         .get("controller_id")
@@ -784,7 +841,7 @@ fn classify_capabilities(payload: &Value) -> CapabilityProbe {
     let verdict = if controller_id.is_none() {
         CapabilityVerdict::Transient
     } else if payload.get("computer_use_windows_schema").and_then(Value::as_u64) == Some(1) {
-        CapabilityVerdict::Supported
+        CapabilityVerdict::supported_profile(payload.get("computer_use_tool_profile").and_then(Value::as_str))
     } else {
         CapabilityVerdict::Unsupported
     };

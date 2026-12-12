@@ -4,7 +4,7 @@
     "version": "0.31.0",
     "tag": "cua-driver-rs-v0.31.0",
     "source_commit": "5272e492d61b96caf08e3bf434d91126c1f3dccc",
-    "tool_snapshot_sha256": "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97",
+    "tool_snapshot_sha256": "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25",
     "license": "MIT",
     "release_base_url": "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.31.0",
     "release_checksums_asset": "checksums.txt",
@@ -17,7 +17,7 @@
       "target": "x86_64-pc-windows-msvc",
       "managed_policy": "policy.yaml",
       "tool_snapshot": "tools-windows-v0.31.0.json",
-      "tool_snapshot_sha256": "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15",
+      "tool_snapshot_sha256": "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb",
       "patch_order": [
         "patches/0001-macos-raw-single-click.patch",
         "patches/0002-windows-security-boundary.patch"

@@ -29,3 +29,6 @@ allow:
     - get_session
     - list_sessions
     - end_session
+    - set_agent_cursor_enabled
+    - set_agent_cursor_theme
+    - get_session_state

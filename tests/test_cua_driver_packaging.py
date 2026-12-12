@@ -13,6 +13,8 @@ import tarfile
 import pytest
 import yaml
 
+from core.computer_use import COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES as SESSION_DISPLAY_TOOLS
+
 from scripts import desktop_release
 
 
@@ -116,8 +118,9 @@ def test_windows_snapshot_keeps_legacy_policy_but_not_macos_input_schemas() -> N
     manifest = json.loads(_SCRIPT["SOURCES"].read_text(encoding="utf-8"))
     snapshot = _SCRIPT["load_windows_snapshot"](manifest)
     tools = {tool["name"]: tool for tool in snapshot["tools"]}
-    assert len(tools) == 29
+    assert len(tools) == 32
     assert "invoke_menu" not in tools
+    assert set(SESSION_DISPLAY_TOOLS) <= set(tools)
     assert "delivery_mode" in tools["click"]["inputSchema"]["properties"]
     assert "click_mode" not in tools["click"]["inputSchema"]["properties"]
     assert "path" in tools["launch_app"]["inputSchema"]["properties"]
@@ -268,18 +271,18 @@ def test_platform_policy_sources_add_only_the_macos_menu_command() -> None:
     assert manifest["driver"]["windows"]["managed_policy"] == "policy.yaml"
     legacy = policy_root / manifest["driver"]["windows"]["managed_policy"]
     macos = policy_root / manifest["managed_policy"]
-    legacy_names = yaml.safe_load(legacy.read_text(encoding="utf-8"))["allow"]["tools"]
+    windows_names = yaml.safe_load(legacy.read_text(encoding="utf-8"))["allow"]["tools"]
     macos_names = yaml.safe_load(macos.read_text(encoding="utf-8"))["allow"]["tools"]
-    assert len(legacy_names) == 29
-    assert "invoke_menu" not in legacy_names
-    assert macos_names == [*legacy_names, "invoke_menu"]
-    # policy.yaml is not an LF-only Git resource; Windows may check it out as
-    # CRLF. Preserve its exact content while accepting checkout line endings.
-    assert hashlib.sha256(legacy.read_text(encoding="utf-8").encode("utf-8")).hexdigest() == (
+    released = policy_root / "legacy" / "policy.yaml"
+    released_names = yaml.safe_load(released.read_text(encoding="utf-8"))["allow"]["tools"]
+    assert len(released_names) == 29
+    assert "invoke_menu" not in released_names
+    assert windows_names == [*released_names, *SESSION_DISPLAY_TOOLS]
+    assert macos_names == [*released_names, "invoke_menu", *SESSION_DISPLAY_TOOLS]
+    # Policies are not LF-only Git resources; Windows may check them out as
+    # CRLF. Preserve their exact content while accepting checkout line endings.
+    assert hashlib.sha256(released.read_text(encoding="utf-8").encode("utf-8")).hexdigest() == (
         "8960af7f5151efdbf214ab154e47c5231b9683d2f9b9b5c9c6612df1f24e347b"
-    )
-    assert _SCRIPT["digest"](_SCRIPT["WINDOWS_TOOL_SNAPSHOT"]) == (
-        "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
     )
 
 
@@ -310,7 +313,10 @@ def test_windows_manifest_consumer_rejects_policy_drift(monkeypatch, tmp_path, m
 def test_macos_snapshot_keeps_all_delivered_tool_metadata() -> None:
     """The new command must not rewrite schemas, risk, annotations or old routing."""
     snapshot = json.loads(_SCRIPT["TOOL_SNAPSHOT"].read_text(encoding="utf-8"))
-    previous = [tool for tool in snapshot["tools"] if tool["name"] != "invoke_menu"]
+    previous = [
+        tool for tool in snapshot["tools"]
+        if tool["name"] not in {"invoke_menu", *SESSION_DISPLAY_TOOLS}
+    ]
     assert len(previous) == 29
     canonical = json.dumps(previous, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
     # Delivered C1/D's complete 29 definitions, normalized only for JSON key order.
@@ -768,3 +774,48 @@ def test_macos_built_contract_checks_every_allowed_docs_field(monkeypatch, tmp_p
             _SCRIPT["verify_built_contract"](tmp_path / "cua-driver")
     else:
         _SCRIPT["verify_built_contract"](tmp_path / "cua-driver")
+
+
+def test_released_profile_pairs_are_frozen_and_internally_consistent() -> None:
+    """A Runtime without the current profile approves only these exact bytes."""
+    _SCRIPT["verify_released_profile_assets"]()
+    pins = {snapshot.relative_to(_SCRIPT["ROOT"]).as_posix(): digest
+            for _policy, _policy_digest, snapshot, digest in _SCRIPT["RELEASED_PROFILE_ASSETS"]}
+    assert pins == {
+        "cua-driver/legacy/tools-v0.31.0.json": "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456",
+        "cua-driver/legacy/tools-windows-v0.31.0.json": "20bfe2c6c205c22e35465706736704f5f8effbab88a1e79357646f556d9a5cad",
+        "cua-driver/menu/tools-v0.31.0.json": "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97",
+    }
+
+
+@pytest.mark.parametrize("target", ["policy", "snapshot"])
+def test_released_profile_pairs_reject_any_byte_change(monkeypatch, tmp_path, target) -> None:
+    policy, policy_digest, snapshot, snapshot_digest = _SCRIPT["RELEASED_PROFILE_ASSETS"][2]
+    source = policy if target == "policy" else snapshot
+    changed = tmp_path / source.name
+    changed.write_bytes(source.read_bytes() + b"\n")
+    entry = (changed, policy_digest, snapshot, snapshot_digest) if target == "policy" else (
+        policy, policy_digest, changed, snapshot_digest
+    )
+    monkeypatch.setitem(_SCRIPT["verify_released_profile_assets"].__globals__, "RELEASED_PROFILE_ASSETS", (entry,))
+    monkeypatch.setitem(_SCRIPT["verify_released_profile_assets"].__globals__, "ROOT", tmp_path.parent)
+    with pytest.raises(ValueError, match="released Computer Use"):
+        _SCRIPT["verify_released_profile_assets"]()
+
+
+def test_runtime_verified_pairs_are_checked_out_byte_exact_on_every_platform() -> None:
+    """The shell hashes these files at runtime; a CRLF checkout would break Windows."""
+    root = _SCRIPT["ROOT"]
+    paths = [
+        root / "cua-driver" / name
+        for name in ("policy.yaml", "policy-macos.yaml", "tools-v0.31.0.json", "tools-windows-v0.31.0.json")
+    ]
+    for policy, _policy_digest, snapshot, _snapshot_digest in _SCRIPT["RELEASED_PROFILE_ASSETS"]:
+        paths.extend((policy, snapshot))
+    for path in sorted(set(paths)):
+        relative = path.relative_to(root.parent).as_posix()
+        attributes = subprocess.check_output(
+            ["git", "check-attr", "eol", "--", relative], cwd=root.parent, text=True
+        )
+        assert attributes.strip().endswith("eol: lf"), relative
+        assert b"\r" not in path.read_bytes(), relative

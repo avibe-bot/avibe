@@ -964,6 +964,8 @@ def cmd_computer(args) -> int:
         command_path = ("observe", args.computer_observe_command)
     elif args.computer_command == "clipboard":
         command_path = ("clipboard", args.computer_clipboard_command)
+    elif args.computer_command == "cursor":
+        command_path = ("cursor", args.computer_cursor_command)
     else:
         command_path = (args.computer_command,)
 
@@ -20683,7 +20685,7 @@ def build_parser():
     )
     computer_subparsers = computer_parser.add_subparsers(
         dest="computer_command",
-        metavar="{run,js,js-reset,observe,zoom,activate,click,type,key,hotkey,scroll,drag,set-value,clipboard,launch,force-quit}",
+        metavar="{run,js,js-reset,observe,zoom,activate,click,type,key,hotkey,scroll,drag,set-value,clipboard,launch,force-quit,cursor}",
     )
     computer_subparsers.required = True
 
@@ -20759,13 +20761,13 @@ def build_parser():
 
     computer_observe_parser = computer_subparsers.add_parser(
         "observe",
-        help="Observe apps, windows, or one exact window",
+        help="Observe apps, windows, or this Session's capture policy",
         error_help_command="vibe computer observe --help",
         error_hint="Check the command syntax and run `vibe computer --help` for the Computer Use contract.",
     )
     computer_observe_subparsers = computer_observe_parser.add_subparsers(
         dest="computer_observe_command",
-        metavar="{apps,windows,window}",
+        metavar="{apps,windows,window,session}",
     )
     computer_observe_subparsers.required = True
     for name, help_text in (
@@ -20780,6 +20782,10 @@ def build_parser():
         (
             "window",
             "Observe one exact window and optionally save a screenshot",
+        ),
+        (
+            "session",
+            "Read this Session's Computer Use state",
         ),
     ):
         leaf = computer_observe_subparsers.add_parser(
@@ -20836,6 +20842,30 @@ def build_parser():
             name,
             help=help_text,
             error_help_command=f"vibe computer clipboard {name} --help",
+            error_hint="Check the command syntax and run `vibe computer --help` for the Computer Use contract.",
+        )
+        _add_computer_options(leaf)
+
+    computer_cursor_parser = computer_subparsers.add_parser(
+        "cursor",
+        help="Show, hide, or restyle this Session's agent cursor",
+        description="Control only the overlay cursor owned by this Avibe Session. It delivers no input and cannot address another Session.",
+        error_help_command="vibe computer cursor --help",
+        error_hint="Check the command syntax and run `vibe computer --help` for the Computer Use contract.",
+    )
+    computer_cursor_subparsers = computer_cursor_parser.add_subparsers(
+        dest="computer_cursor_command",
+        metavar="{enabled,theme}",
+    )
+    computer_cursor_subparsers.required = True
+    for name, help_text in (
+        ("enabled", "Show or hide this Session's agent cursor"),
+        ("theme", "Select an installed theme for this Session's cursor"),
+    ):
+        leaf = computer_cursor_subparsers.add_parser(
+            name,
+            help=help_text,
+            error_help_command=f"vibe computer cursor {name} --help",
             error_hint="Check the command syntax and run `vibe computer --help` for the Computer Use contract.",
         )
         _add_computer_options(leaf)
@@ -23146,6 +23176,9 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("computer", "observe", "apps"): "member",
     ("computer", "observe", "windows"): "member",
     ("computer", "observe", "window"): "member",
+    ("computer", "observe", "session"): "member",
+    ("computer", "cursor", "enabled"): "member",
+    ("computer", "cursor", "theme"): "member",
     ("computer", "run"): "member",
     ("computer", "js"): "member",
     ("computer", "js-reset"): "member",

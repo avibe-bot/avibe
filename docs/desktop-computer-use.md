@@ -190,6 +190,9 @@ Agents use Computer Use through the Controller-owned CLI and the built-in
 on-demand `computer-use` Skill:
 
 ```text
+vibe computer observe session
+vibe computer cursor enabled --arg enabled=true
+vibe computer cursor theme --arg theme_id=cua.default
 vibe computer observe apps
 vibe computer observe windows
 vibe computer observe window --arg pid=123 --arg window_id=456 --output /tmp/window.png
@@ -205,6 +208,23 @@ capabilities. An Agent cannot choose a different Session or pass a driver
 checks: observe-first, exact window targets, target-scoped mutation locks, and
 native state/admission checks. Driver state is keyed by Avibe Session and
 survives Turn boundaries until the Session is ended or archived.
+
+On a Desktop with these tools, `observe session` reports the Session’s capture
+policy, effective scope, desktop capture authorization, and any escalation
+reason and detail. `desktop_unlocked` refers to capture authorization, not the
+host lock screen. The cursor settings change the Session’s overlay, not the
+real pointer. No new screen or input permission is requested.
+
+The Desktop shell enables these three commands only when the Runtime it
+connects to advertises the `session-display-v1` profile; the Runtime bundled
+with the same Desktop always does. A separately installed Runtime without that
+profile keeps the tool list it was released with: on macOS the shell reads its
+version once, uses the menu-capable list for 3.2.12rc1–rc9 and the released
+29-tool list otherwise; on Windows every released Runtime uses the 29-tool
+list. In those combinations `observe apps` works and the newer commands report
+`unknown_tool`. A Runtime version the shell cannot read or does not recognize
+also gets the 29-tool list. An older Desktop used with a new Runtime keeps the
+tools of that Desktop.
 
 Input uses background delivery by default and leaves the frontmost window and
 pointer alone. When an application ignores background input, the agent can

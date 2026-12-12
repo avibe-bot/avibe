@@ -1,4 +1,7 @@
 use super::*;
+use avibe_runtime_host::computer_use::COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256;
+use avibe_runtime_host::hashing::lower_hex;
+use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
@@ -32,8 +35,75 @@ fn windows_requires_explicit_runtime_capability_not_legacy_schema_one() {
     let snapshot = include_bytes!("../../../cua-driver/tools-windows-v0.31.0.json");
     assert_eq!(
         lower_hex(&Sha256::digest(snapshot)),
-        "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
+        COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256
     );
+}
+
+#[test]
+fn windows_profile_marker_selects_the_packaged_pair_without_probe_paths() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cua-driver");
+    let paths = Paths {
+        state_dir: root.clone(),
+        driver: root.join("sources.json"), // stand-in file; never executed
+        policy: root.join("policy.yaml"),
+        snapshot: root.join("tools-windows-v0.31.0.json"),
+    };
+    let legacy = include_bytes!("../../../cua-driver/legacy/tools-windows-v0.31.0.json");
+    let current = include_bytes!("../../../cua-driver/tools-windows-v0.31.0.json");
+    assert_eq!(
+        Some(lower_hex(&Sha256::digest(legacy)).as_str()),
+        ToolProfile::Legacy.snapshot_sha256(true)
+    );
+    assert_eq!(
+        Some(lower_hex(&Sha256::digest(current)).as_str()),
+        ToolProfile::SessionDisplayV1.snapshot_sha256(true)
+    );
+    for (marker, profile) in [
+        (None, ToolProfile::Legacy),
+        (Some(json!(null)), ToolProfile::Legacy),
+        (Some(json!(1)), ToolProfile::Legacy),
+        (Some(json!(true)), ToolProfile::Legacy),
+        (Some(json!("")), ToolProfile::Legacy),
+        (Some(json!("unknown")), ToolProfile::Legacy),
+        (Some(json!("session-display-v1")), ToolProfile::SessionDisplayV1),
+    ] {
+        let mut payload = json!({"controller_id":"same","computer_use_windows_schema":1,"tool_snapshot":{"path":"outside","sha256":"untrusted"},"policy":"outside"});
+        if let Some(value) = marker {
+            payload["computer_use_tool_profile"] = value;
+        }
+        let mut cache = CapabilityCache::default();
+        assert_eq!(
+            cache.observe(classify_capabilities(&payload)),
+            RuntimeSupport::Supported
+        );
+        let selected = cache.profile().unwrap();
+        assert_eq!(selected, profile);
+        assert_eq!(
+            selected.asset_path(&root.join("tools-windows-v0.31.0.json")),
+            if profile == ToolProfile::Legacy {
+                root.join("legacy/tools-windows-v0.31.0.json")
+            } else {
+                root.join("tools-windows-v0.31.0.json")
+            }
+        );
+        let snapshot = paths.tool_snapshot(selected);
+        assert_eq!(snapshot.path, selected.asset_path(&paths.snapshot));
+        assert_eq!(
+            snapshot.sha256,
+            lower_hex(&Sha256::digest(std::fs::read(snapshot.path).unwrap()))
+        );
+        assert!(paths.driver_environment(selected).contains(&(
+            "CUA_DRIVER_MANAGED_POLICY_FILE".into(),
+            selected.asset_path(&paths.policy).into_os_string(),
+        )));
+        assert!(paths.assets_valid(selected));
+        payload["computer_use_windows_schema"] = json!(0);
+        assert_eq!(
+            cache.observe(classify_capabilities(&payload)),
+            RuntimeSupport::Unsupported
+        );
+        assert_eq!(cache.profile(), None);
+    }
 }
 
 #[test]
@@ -206,6 +276,8 @@ async fn rollback_off_quit_and_failed_publication_retire_owned_driver() {
     require_ordinary_user().unwrap();
     for cause in [
         "rollback",
+        "profile_upgrade",
+        "profile_rollback",
         "off",
         "quit",
         "write_failure",
@@ -235,6 +307,20 @@ async fn rollback_off_quit_and_failed_publication_retire_owned_driver() {
             proxy_executable: Some(executable.clone()),
             host_bundle_id: Some("fixture".to_owned()),
         };
+        let mut cache = CapabilityCache::default();
+        let first_marker = if cause == "profile_rollback" {
+            "session-display-v1"
+        } else {
+            "legacy"
+        };
+        cache.observe(classify_capabilities(&json!({"controller_id":"same", "computer_use_windows_schema":1, "computer_use_tool_profile": first_marker})));
+        let paths = Paths {
+            state_dir: root.path().into(),
+            driver: executable.clone(),
+            policy: root.path().join("policy.yaml"),
+            snapshot: root.path().join("tools-windows-v0.31.0.json"),
+        };
+        record.tool_snapshot = paths.tool_snapshot(cache.profile().unwrap());
         store.write(&record).unwrap();
         let mut env = vec![("AVIBE_ACTIVATION_FIXTURE".into(), root.path().as_os_str().to_owned())];
         if !cause.ends_with("write_failure") {
@@ -284,6 +370,17 @@ async fn rollback_off_quit_and_failed_publication_retire_owned_driver() {
                     &json!({"controller_id":"same", "computer_use_windows_schema":0}),
                 ));
                 lifecycle.capabilities(support, Grants::all())
+            }
+            "profile_upgrade" | "profile_rollback" => {
+                let previous = cache.clone();
+                let marker = if cause == "profile_upgrade" {
+                    "session-display-v1"
+                } else {
+                    "unknown"
+                };
+                cache.observe(classify_capabilities(&json!({"controller_id":"same", "computer_use_windows_schema":1, "computer_use_tool_profile":marker})));
+                assert!(cohort_changed(&previous, &cache));
+                lifecycle.capabilities(RuntimeSupport::Unknown, Grants::all())
             }
             "off" | "off_write_failure" | "off_stop_failure" => lifecycle.toggle_off(),
             "quit" => lifecycle.quit(),
@@ -380,6 +477,27 @@ async fn rollback_off_quit_and_failed_publication_retire_owned_driver() {
             root.path().join("retired").is_file(),
             "child did not observe graceful EOF for {cause}"
         );
+        if cause.starts_with("profile_") {
+            let StoredComputerUseState::Current(retired) = store.read() else {
+                panic!("retirement unpublished")
+            };
+            assert_eq!(retired.state, ComputerUsePhase::NeedsRuntime);
+            assert_eq!(
+                retired.tool_snapshot, record.tool_snapshot,
+                "old pair until Job retirement"
+            );
+            let starting = lifecycle.capabilities(cache.current(), Grants::all());
+            assert!(starting.spawn_daemon);
+            record.generation += 1;
+            record.state = lifecycle.phase();
+            record.tool_snapshot = paths.tool_snapshot(cache.profile().unwrap());
+            store.write(&record).unwrap();
+            let StoredComputerUseState::Current(replacement) = store.read() else {
+                panic!("replacement unpublished")
+            };
+            assert_ne!(retired.tool_snapshot.path, replacement.tool_snapshot.path);
+            assert_ne!(retired.tool_snapshot.sha256, replacement.tool_snapshot.sha256);
+        }
         if cause.starts_with("off") {
             assert!(!lifecycle.enabled());
             // The production post-failure lifecycle cannot silently respawn on
