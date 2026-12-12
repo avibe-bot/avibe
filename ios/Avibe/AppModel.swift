@@ -485,6 +485,9 @@ final class AppModel: ObservableObject {
             do { identity = try self.healthCredentials.load() } catch { return .blocked }
             return identity?.accountID == accountID && identity?.instanceID == instanceID ? .blocked : .none
         },
+        listedOrigin: { [weak self] accountID, instanceID in
+            self?.sessionCoordinator.confirmedListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
+        },
         isActive: { UIApplication.shared.applicationState == .active }
     )
     /// Requests claimed over the device links (#4510).
@@ -525,6 +528,9 @@ final class AppModel: ObservableObject {
                     )
                 } ?? [:]
             )
+        },
+        listedOrigin: { [weak self] accountID, instanceID in
+            self?.sessionCoordinator.confirmedListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
         }
     )
 
@@ -1109,10 +1115,16 @@ final class AppModel: ObservableObject {
                     }
                     return .unavailable
                 }
-                // A link's credential goes only to its own address, and only
-                // the link Health accepted (a newer one waits for its own
-                // manifest), never one stopped for an update.
-                guard link.origin == origin, healthSync.adoptedLink == "\(link.deviceID)#\(link.linkEpoch)",
+                // A link's credential goes only to its own address (still
+                // confirmed-listed by avibe.bot), and only the link Health
+                // accepted (a newer one waits for its own manifest), never one
+                // stopped for an update or address change.
+                guard link.origin == origin,
+                      case .confirmed(let listed) = self.sessionCoordinator.confirmedListedOrigin(
+                          accountID: link.accountID, instanceID: link.instanceID
+                      ),
+                      DeviceRequestLoop.sameOrigin(link.origin, listed),
+                      healthSync.adoptedLink == "\(link.deviceID)#\(link.linkEpoch)",
                       !self.deviceRequests.isStopped(device.instanceID)
                 else {
                     return .unavailable
@@ -1127,9 +1139,14 @@ final class AppModel: ObservableObject {
                     authorizes: { [weak self] body in
                         // Health's own authority for this body's frozen grant
                         // (current, not retired, nothing held, owed or
-                        // suspended), on this exact link, current and not stopped.
+                        // suspended), on this exact link, current, confirmed
+                        // at its listed origin, and not stopped.
                         guard let self, let healthSync = self.healthSync, healthSync.isOnLink,
-                              let grant = body["grant_id"] as? String
+                              let grant = body["grant_id"] as? String,
+                              case .confirmed(let currentListed) = self.sessionCoordinator.confirmedListedOrigin(
+                                  accountID: link.accountID, instanceID: link.instanceID
+                              ),
+                              DeviceRequestLoop.sameOrigin(link.origin, currentListed)
                         else {
                             return false
                         }
@@ -1144,9 +1161,13 @@ final class AppModel: ObservableObject {
             healthSync?.onLinkRefused = { [weak self] bearer, updateRequired in
                 // A background upload's answer about its exact credential: a
                 // typed refusal retires it, a 426 stops it, as the request loop
-                // does for its own requests.
+                // does for its own requests — only while the address is still
+                // the confirmed listed one.
                 guard let self, let accountID = self.sessionCoordinator.settledAccountID else { return }
                 for link in self.deviceLink.confirmationUses(accountID: accountID) where link.bearer == bearer {
+                    guard case .confirmed(let listed) = self.sessionCoordinator.confirmedListedOrigin(
+                        accountID: link.accountID, instanceID: link.instanceID
+                    ), DeviceRequestLoop.sameOrigin(link.origin, listed) else { continue }
                     if updateRequired { self.deviceRequests.updateRequired(link) } else { self.deviceLink.linkRefused(link) }
                 }
             }
@@ -4580,10 +4601,10 @@ final class AppModel: ObservableObject {
             deviceLink.suspend()
         case .authenticated(let accountID, let instanceIDs):
             deviceLink.authenticated(accountID: accountID, instanceIDs: instanceIDs)
-            // The account is settled now: links are confirmed and caught up
-            // as at an activation (one made before this answer could not);
-            // the poll follows from it.
-            Task { await deviceRequests.activated() }
+            // The account and its listed origins are confirmed now: reconcile
+            // address-changed links, send pending manifests, start the poll, and
+            // flush queued receipts.
+            Task { await deviceRequests.listConfirmed() }
             return
         }
         deviceRequests.refresh()

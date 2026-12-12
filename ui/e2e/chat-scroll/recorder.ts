@@ -45,6 +45,13 @@ export interface LabWrite {
   site?: string;
 }
 
+export interface LabResize {
+  /** ms since recording started */
+  t: number;
+  /** Scroller `scrollHeight` observed during ResizeObserver delivery (after layout, before paint). */
+  height: number;
+}
+
 export interface ScrollLab {
   /** ``follow``: whenever the reference row leaves the viewport, take the row
    *  under 40% of it instead (a reader scrolling through a whole conversation). */
@@ -53,6 +60,7 @@ export interface ScrollLab {
   clear(): void;
   frames: LabFrame[];
   writes: LabWrite[];
+  resizes: LabResize[];
   /** Pick the row under the given fraction of the viewport height as the reference row;
    *  at 0, the first row that starts on screen. */
   pinRef(fraction?: number): string | null;
@@ -75,6 +83,33 @@ export function installScrollRecorder(): ScrollLab {
   let scrolls = 0;
   const frames: LabFrame[] = [];
   const writes: LabWrite[] = [];
+  const resizes: LabResize[] = [];
+  let resizeObserver: ResizeObserver | null = null;
+  let observedContent: Element | null = null;
+
+  const syncResizeObserver = () => {
+    const el = transcript();
+    const content = el?.firstElementChild ?? null;
+    if (!recording || !el || !content) {
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+      observedContent = null;
+      return;
+    }
+    if (content === observedContent && resizeObserver) return;
+    resizeObserver?.disconnect();
+    observedContent = content;
+    // Constructed after the transcript's own ResizeObserver (which runs in
+    // ChatPage's mount useEffect), so per the ResizeObserver spec's
+    // registration-order delivery this observer runs after the application's.
+    resizeObserver = new ResizeObserver(() => {
+      if (!recording) return;
+      const scroller = transcript();
+      if (!scroller) return;
+      resizes.push({ t: performance.now() - origin, height: scroller.scrollHeight });
+    });
+    resizeObserver.observe(content);
+  };
 
   // The frames below this recorder's own three (stackOf, log, and the patched
   // setter or method), whether it runs as its own module or inside a bundle.
@@ -168,15 +203,24 @@ export function installScrollRecorder(): ScrollLab {
   const lab: ScrollLab = {
     frames,
     writes,
+    resizes,
     refId: null,
     start(options) {
       follow = options?.follow ?? false;
       origin = performance.now();
       frames.length = 0;
       writes.length = 0;
+      resizes.length = 0;
       scrolls = 0;
-      if (recording) return;
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+      observedContent = null;
+      if (recording) {
+        syncResizeObserver();
+        return;
+      }
       recording = true;
+      syncResizeObserver();
       // Sampled in a task posted from the frame callback, so it runs once the
       // frame's rendering steps (layout, ResizeObserver callbacks) are done: what
       // the frame painted, not the layout a frame callback sees before a resize
@@ -185,6 +229,7 @@ export function installScrollRecorder(): ScrollLab {
       channel.port1.onmessage = (event: MessageEvent<number>) => sample(event.data);
       const tick = () => {
         if (!recording) return;
+        syncResizeObserver();
         channel.port2.postMessage(performance.now() - origin);
         requestAnimationFrame(tick);
       };
@@ -192,10 +237,14 @@ export function installScrollRecorder(): ScrollLab {
     },
     stop() {
       recording = false;
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+      observedContent = null;
     },
     clear() {
       frames.length = 0;
       writes.length = 0;
+      resizes.length = 0;
     },
     pinRef(fraction = 0.4) {
       const el = transcript();

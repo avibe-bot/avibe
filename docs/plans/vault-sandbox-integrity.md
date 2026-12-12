@@ -153,7 +153,7 @@ real ceremony; the joint browser exercise is a separate gate.
 
 ## Protected-HD secure-window release selection
 
-The current packaged pin and paired release fixture select sandbox build
+The previous packaged pin and paired release fixture selected sandbox build
 `31abc4f68a989990b27423d7121fd22cbf0068276ed5ff3afaf3a2b5296888c4`, retained by
 merged commit `a113fb881e00855522c393ee69cf989b5cec2ddd` (#50). The owning release
 tool derives the complete pin from that reviewed Git tree and retained snapshot.
@@ -179,6 +179,26 @@ Focused source/fixture checks and publication equality do not prove a real
 passkey ceremony or the composed HD flow. Authorized composed regression remains
 a separate gate before the coordinated merge/rollout decision. This pin-only
 change does not authorize installation, a service restart or feature enablement.
+
+## Desktop first registration
+
+The candidate pin selects `e06d95f8ad327762df73bc0c01573767336de7f7ecd2173d48f3da1c2cd9a4b1`
+from vault-sandbox #58. A Workbench with the native Vault window marker sends
+`registrationSurface: "top-level"` only on setup. The sandbox opens its existing
+same-build setup window from the click and takes the PRF assertion in the iframe
+when the user finishes setup. The ordinary browser path omits the field.
+The candidate preserves the prior exact pin's Bitcoin support and leaves the
+parent's Protected TOTP gate disabled.
+
+Merging the reviewed sandbox snapshot stages a deployment with a new immutable
+path. Verify its manifest and resources against the source-derived pin before
+requesting owner approval to promote. After promotion, verify the candidate bytes,
+security headers, legacy root and prior immutable paths on the production origin.
+The signed Desktop acceptance package selects the candidate through its packaged
+pin. Use an isolated test Vault to check the system sheet, registration, Finish
+setup with PRF, and lock and unlock with the test credential before merging and
+shipping the Avibe pin. A client rollback ships the previous reviewed pin. Any
+host rollback must preserve the immutable paths selected by installed clients.
 
 ## Evidence and scope
 

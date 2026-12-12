@@ -57,7 +57,7 @@ def _zip_proof(payload: dict[str, Any], *, filename: str = ios_proof.RC_PROOF_FI
 
 
 def _swapped_rc_tsv() -> tuple[str, int, str]:
-    """Swap 40 BOUNDARY_CONFIRMED and 40 RETAIN_NOT_AUTOMATIC rows: identical count 321, different digest."""
+    """Swap 40 BOUNDARY_CONFIRMED and 40 RETAIN_NOT_AUTOMATIC rows: identical count 329, different digest."""
     lines = RC_TSV_TEXT.splitlines()
     out = [lines[0]]
     demoted = promoted = 0
@@ -410,9 +410,9 @@ def test_nightly_is_never_rc_proof() -> None:
 
 
 def test_rc_set_digest_rejects_equal_count_swap_and_missing_digest() -> None:
-    """P2: equal-count RC set substitution (321 == 321, different digest) fails closed."""
+    """P2: equal-count RC set substitution (329 == 329, different digest) fails closed."""
     swapped_tsv, swapped_count, swapped_digest = _swapped_rc_tsv()
-    assert swapped_count == RC_COUNT == 321 and swapped_digest != RC_DIGEST
+    assert swapped_count == RC_COUNT == 329 and swapped_digest != RC_DIGEST
 
     # Artifact certifies the original digest, but candidate source_sha manifest has the swapped 284 methods.
     api_swapped_manifest = _valid_api()

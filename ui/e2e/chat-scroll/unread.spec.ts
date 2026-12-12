@@ -187,3 +187,5 @@ test('sending a message cancels an in-flight off-window around_id unread jump', 
   expect(await fromBottom(page)).toBeLessThanOrEqual(1);
   await expect(unreadDivider(page)).toHaveCount(0);
 });
+
+// Selected for the WebKit return proof of the targeted browser job; this branch is never merged.

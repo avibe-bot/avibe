@@ -195,6 +195,13 @@ def _write_fake_uv(path: Path, uv_log: Path) -> None:
             exit 1
         fi
 
+        if [ "${{VIBE_TEST_UV_OMIT_LAUNCHER:-}}" = "1" ]; then
+            exit 0
+        fi
+        if [ "${{VIBE_TEST_UV_REPLACE_LAUNCHER:-}}" ]; then
+            rm -- "$VIBE_TEST_UV_REPLACE_LAUNCHER"
+            printf '%s' 'another program' > "$VIBE_TEST_UV_REPLACE_LAUNCHER"
+        fi
         bin_dir="${{UV_TOOL_BIN_DIR:-$HOME/.local/bin}}"
         tool_env="${{UV_TOOL_DIR:-$HOME/.local/share/uv/tools}}/avibe-os"
         fixture_bin="$tool_env/bin"
@@ -1334,8 +1341,95 @@ def test_install_script_reuses_first_eligible_existing_entrypoint(tmp_path):
     assert "avibe-os 9.9.9" in _vibe_version(env, cwd=tmp_path).stdout
 
 
+@pytest.mark.parametrize("old_home_state", ["moved", "same-home", "retained", "no-candidate", "changed"])
+def test_install_script_repairs_only_the_dangling_launcher_of_a_moved_home(tmp_path, old_home_state):
+    home_dir = tmp_path / "home"
+    stable_bin = home_dir / ".local/bin"
+    stable_bin.mkdir(parents=True)
+    launcher = stable_bin / "vibe"
+    marker = stable_bin / ".vibe.avibe-generation"
+    old_home = home_dir / "Avibe home A"
+    new_home = home_dir / "Avibe home B"
+    new_bin = new_home / "bin"
+    # The new home's bin would otherwise win over the occupied PATH entry.
+    # Keep the same PATH before and after the move.
+    fake_uv_bin = tmp_path / "tools"
+    fake_uv_bin.mkdir()
+    _write_fake_uv(fake_uv_bin / "uv", tmp_path / "uv-log")
+    env = {
+        **os.environ,
+        "HOME": str(home_dir),
+        "AVIBE_HOME": str(old_home),
+        "AVIBE_INSTALL_PACKAGE_SPEC": "avibe-os==9.9.9",
+        "PATH": os.pathsep.join([str(stable_bin), str(new_bin), str(fake_uv_bin), "/usr/bin", "/bin"]),
+        "VIBE_TEST_SHARED_ACTIVATION": "1",
+    }
+    first = _install(env, cwd=tmp_path)
+    assert first.returncode == 0, first.stdout + first.stderr
+    original_target = launcher.readlink()
+    original_marker = marker.read_text()
+    assert Path(original_marker) == original_target.parents[1]
+
+    if old_home_state == "retained":
+        new_home.mkdir()
+    else:
+        old_home.rename(new_home)
+        assert launcher.is_symlink() and not launcher.exists()
+        assert _vibe_version(env, cwd=tmp_path).returncode == 127
+    new_bin.mkdir()
+    install_home = old_home if old_home_state == "same-home" else new_home
+    env["AVIBE_HOME"] = str(install_home)
+    if old_home_state == "no-candidate":
+        env["VIBE_TEST_UV_OMIT_LAUNCHER"] = "1"
+    if old_home_state == "changed":
+        env["VIBE_TEST_UV_REPLACE_LAUNCHER"] = str(launcher)
+    result = _install(env, cwd=tmp_path)
+    notices = [line for line in result.stdout.splitlines() if "Repaired dangling vibe launcher" in line]
+    if old_home_state == "changed":
+        assert result.returncode != 0
+        assert "Refusing to replace a changed vibe entrypoint" in result.stdout
+        assert not launcher.is_symlink() and launcher.read_text() == "another program"
+        assert marker.read_text() == original_marker
+        assert not notices
+        return
+    if old_home_state in {"retained", "no-candidate"}:
+        assert not notices
+        assert launcher.readlink() == original_target
+        assert marker.read_text() == original_marker
+        if old_home_state == "retained":
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert launcher.exists()
+            assert (new_bin / "vibe").exists()
+        else:
+            assert result.returncode != 0
+            assert "candidate vibe launcher was not created" in result.stdout
+            assert not (new_bin / "vibe").exists()
+        return
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    target = launcher.readlink()
+    assert target.parents[2] == install_home / "runtime/install-generations"
+    assert Path(marker.read_text()) == target.parents[1]
+    assert len(notices) == 1 and str(launcher) in notices[0]
+    assert "export PATH=" not in result.stdout
+    assert "avibe-os 9.9.9" in _vibe_version(env, cwd=tmp_path).stdout
+    assert not (new_bin / "vibe").exists()
+
+    rerun = _install(env, cwd=tmp_path)
+    assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+    assert "Repaired dangling vibe launcher" not in rerun.stdout
+    assert launcher.readlink().parents[2] == target.parents[2]
+    assert Path(marker.read_text()) == launcher.readlink().parents[1]
+    assert "avibe-os 9.9.9" in _vibe_version(env, cwd=tmp_path).stdout
+
+
 @pytest.mark.parametrize("occupied_first", [False, True])
-@pytest.mark.parametrize("entry", ["script", "symlink", "broken-link", "non-executable", "directory"])
+@pytest.mark.parametrize(
+    "entry",
+    ["script", "symlink", "broken-link", "unmarked-export", "mismarked-export", "nested-export",
+     "parent-step", "dot-step", "embedded-newline", "trailing-newline", "relative-export", "linked-marker",
+     "non-executable", "directory"],
+)
 def test_install_script_preserves_unowned_vibe_without_executing_it(tmp_path, occupied_first, entry):
     home_dir = tmp_path / "home"
     home_dir.mkdir()
@@ -1349,8 +1443,33 @@ def test_install_script_preserves_unowned_vibe_without_executing_it(tmp_path, oc
     _write_executable(unrelated, f"#!/bin/sh\nprintf called >> '{probe_log}'\necho another-product\n")
     original = unrelated.read_bytes()
     occupant = occupied_bin / "vibe"
-    if entry in {"symlink", "broken-link"}:
-        occupant.symlink_to(unrelated if entry == "symlink" else tmp_path / "missing")
+    generation = tmp_path / "missing-home/runtime/install-generations/old"
+    export = f"{generation}/bin/vibe"
+    target = {
+        "symlink": str(unrelated),
+        "broken-link": str(tmp_path / "missing"),
+        "unmarked-export": export,
+        "mismarked-export": export,
+        "nested-export": f"{generation}/nested/bin/vibe",
+        "parent-step": f"{occupied_bin}/../missing-home/runtime/install-generations/old/bin/vibe",
+        "dot-step": f"{tmp_path}/./missing-home/runtime/install-generations/old/bin/vibe",
+        "embedded-newline": export.replace("missing-home", "missing\nhome"),
+        "trailing-newline": export + "\n",
+        "relative-export": "../missing-home/runtime/install-generations/old/bin/vibe",
+        "linked-marker": export,
+    }.get(entry)
+    marker = occupied_bin / ".vibe.avibe-generation"
+    marker_text = str(generation.parent / "different" if entry == "mismarked-export" else generation)
+    if entry == "embedded-newline":
+        marker_text = marker_text.replace("missing-home", "missing\nhome")
+    if entry == "linked-marker":
+        marker_target = tmp_path / "marker"
+        marker_target.write_text(marker_text)
+        marker.symlink_to(marker_target)
+    elif entry != "unmarked-export":
+        marker.write_text(marker_text)
+    if target is not None:
+        occupant.symlink_to(target)
     elif entry == "directory":
         occupant.mkdir()
     else:
@@ -1365,14 +1484,20 @@ def test_install_script_preserves_unowned_vibe_without_executing_it(tmp_path, oc
     assert result.returncode == 0, result.stdout + result.stderr
     assert not probe_log.exists()
     assert unrelated.read_bytes() == original
-    if entry in {"symlink", "broken-link"}:
-        assert occupant.readlink() == (unrelated if entry == "symlink" else tmp_path / "missing")
+    if target is not None:
+        assert os.readlink(occupant) == target
     elif entry == "directory":
         assert occupant.is_dir()
         assert not tuple(occupant.iterdir())
     else:
         assert not occupant.is_symlink()
         assert occupant.read_bytes() == original
+    if entry == "unmarked-export":
+        assert not marker.exists()
+    else:
+        assert marker.read_text() == marker_text
+        assert marker.is_symlink() is (entry == "linked-marker")
+    assert "Repaired dangling vibe launcher" not in result.stdout
     assert (free_bin / "vibe").is_symlink()
 
 

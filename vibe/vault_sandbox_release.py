@@ -52,12 +52,16 @@ CAPABILITIES_BY_PIN_ID = MappingProxyType({
         "hd_input_types": _TYPES,
         "ecdsa_return_types": _TYPES,
     }),
+    "63be089b61bb6b53923c656cb112e13501297700ae0782ca45260ba4f28e4bf9": MappingProxyType({
+        "ordinary_input_types": _TYPES,
+        "hd_input_types": _TYPES,
+        "ecdsa_return_types": _TYPES,
+    }),
 })
 
 # Source-owned registry of reviewed complete pins whose sandbox build supports
-# live Protected TOTP 2FA reveal (`fieldType: "totp"`). Empty for the current
-# 31abc4f6 pin; populated only when a reviewed TOTP-capable build is promoted
-# and pinned here.
+# live Protected TOTP 2FA reveal (`fieldType: "totp"`). Updated separately from
+# the Desktop setup fix when the parent enables that feature for a reviewed pin.
 TOTP_REVEAL_PIN_IDS: frozenset[str] = frozenset()
 
 

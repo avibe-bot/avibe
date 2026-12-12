@@ -102,12 +102,12 @@ AvibeTests	DeviceLinkTests	testASignOutTheLockedKeychainHoldsBackIsAppliedAtTheN
 AvibeTests	DeviceLinkTests	testAStaleCallerIsRefusedAndPinsNothing	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testATypedRetirementOnResumeRecordsTheEndedEpoch	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAVerifiedRedeemPinsV1	NIGHTLY	0.0	class default
-AvibeTests	DeviceLinkTests	testAWithdrawalUnderAnEarlierAddressStillBlocksANewLink	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAWithdrawalWaitsForTheFrontAndTheInstancesRoute	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAdoptionCarriesTheHealthBearer	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAnAmbiguousFailureAfterACommitKeepsTheCandidate	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAnAnswerForAnotherInstanceIsNotTrusted	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAnAttemptIsRedeemedOnceAndANewerChallengeRetiresTheOlder	NIGHTLY	0.0	class default
+AvibeTests	DeviceLinkTests	testAnEarlierAddressLinkIsRetiredLocallyWithoutSendingDelete	GATING	0.0	credential boundary: earlier-address link retires locally without sending DELETE to an unlisted origin
 AvibeTests	DeviceLinkTests	testAnEndedLinkTheInstanceNoLongerKnowsIsRetired	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAnInstanceHealthIsPairedWithIsNotLinkedYet	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAnOversizedAnswerIsNoAnswer	NIGHTLY	0.0	class default
@@ -118,6 +118,7 @@ AvibeTests	DeviceLinkTests	testAnUpdateRotatesTheLinkWithTheCurrentBearer	NIGHTL
 AvibeTests	DeviceLinkTests	testAnotherInstallationsLinkIsWithdrawnBeforeAnythingNew	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testClosingARotationsLastCandidateEndsItsEpoch	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testDefiniteRefusalsMapToReasonsAndDropTheCandidate	NIGHTLY	0.0	class default
+AvibeTests	DeviceLinkTests	testDeleteRetiresLocallyWithoutSendingWhenOriginDiffersAbsentOrUnconfirmed	GATING	0.0	credential boundary: DELETE and redeem send no bearer when listed origin differs, is absent, or is unconfirmed
 AvibeTests	DeviceLinkTests	testEndEvidenceStaysWhileAReceiptNeedsIt	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testNoInstallationIDMeansNothingToLink	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testNothingIsUsedUntilTheAccountIsConfirmedAfterLaunch	NIGHTLY	0.0	class default
@@ -225,7 +226,10 @@ AvibeTests	DeviceRequestsTests	testAnUnavailableRouteSendsNothingAndWaits	NIGHTL
 AvibeTests	DeviceRequestsTests	testAnUnhandledClaimIsHeldBackNoLongerThanItsLease	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testAnUnreadableReceiptStoreNeitherClaimsNorSpins	NIGHTLY	0.2	class default
 AvibeTests	DeviceRequestsTests	testAnotherInstancesReceiptIsNotHeldBackByAFailingManifest	NIGHTLY	0.1	class default
+AvibeTests	DeviceRequestsTests	testCredentialsGoOnlyToConfirmedListedOriginAndWaitWhileUnconfirmed	GATING	0.1	credential boundary: device-channel requests send only to confirmed listed origin and wait on cold-start unconfirmed list
 AvibeTests	DeviceRequestsTests	testHealthDaysGoOverTheLinkUnderItsFloors	NIGHTLY	0.0	class default
+AvibeTests	DeviceRequestsTests	testListChangeBetweenCheckAndSendSendsNothing	GATING	0.0	credential boundary: synchronous list check immediately before client.send stops sends when the list flips
+AvibeTests	DeviceRequestsTests	testListedOriginGuardLogsClosedAlphabetWithNoTokenOrOrigin	GATING	0.0	credential boundary: listed-origin guard emits closed-alphabet logs with no bearer, origin, or identifier
 AvibeTests	DeviceRequestsTests	testManifestsGoOnlyInFrontAndAnswerForThemselves	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testNoClaimOrReceiptUsesALinkItsInstanceHasNotConfirmed	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testOnlyAHealthConnectCarriesItsDisplayID	NIGHTLY	0.0	class default
@@ -233,10 +237,12 @@ AvibeTests	DeviceRequestsTests	testOnlyOneClaimPerAnswerIsActedOn	NIGHTLY	0.1	cl
 AvibeTests	DeviceRequestsTests	testOnlyTheOpenInstanceHoldsAPollAndOnlyWithAHandler	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testOtherLinksCatchUpOnceWithoutLeasingNewWork	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testReceiptsOfTwoLeasesEachEndOnTheirOwnAnswer	NIGHTLY	0.1	class default
+AvibeTests	DeviceRequestsTests	testSameOriginEnforcesSchemeHostPortTrailingSlashUserinfoAndIDN	GATING	0.0	credential boundary: sameOrigin normalizes case, default port, trailing slash, IDN and rejects userinfo/non-root paths
 AvibeTests	DeviceRequestsTests	testTheManifestOffersOnlyWhatAHandlerCarriesOut	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testTheManifestReplyGivesHealthItsGrantAndFrontier	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testTheSameBodyIsTheSameBytes	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testTransientFailuresWaitBeforeTheNextClaim	NIGHTLY	1.5	class default
+AvibeTests	DeviceRequestsTests	testUntypedRefusalOrAnswerFromUnlistedAddressEndsResendingWithoutBackoff	GATING	0.1	credential boundary: untyped 401/410 or any reply from an unlisted address ends resending without backoff
 AvibeTests	DirectConnectListenerTests	testABindCancelledAtAnyMomentSettlesItsOwnGeneration	GATING	0.1	class default
 AvibeTests	DirectConnectListenerTests	testABindOfAPortInUseFailsAsInUseAndSucceedsOnceThePortIsFree	GATING	1.1	class default
 AvibeTests	DirectConnectListenerTests	testABindOnAPortSomeoneElseHoldsFails	GATING	0.0	class default
@@ -1040,6 +1046,7 @@ AvibeTests	MobileOnboardingTests	testColdStartDifferentAccountDetachesThePersist
 AvibeTests	MobileOnboardingTests	testColdStartSecondFactorPreservesThePersistedScheduleOwner	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testColdStartSignedOutPreservesThePersistedScheduleOwner	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testColdStartStaleSelectionUsesAuthenticatedAccountOwnerFence	GATING	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testConfirmedListedOriginStaysUnconfirmedOnColdRestoreUntilControlPlaneAnswers	GATING	0.0	credential boundary: cold-start cached snapshot stays unconfirmed until avibe.bot answers in this process
 AvibeTests	MobileOnboardingTests	testDebugControlPlaneOverrideIsBuildBounded	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testDetachFailureStillCompletesLogoutAfterImmediateRevocation	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testEachAccountPushRevokeNamesItsReason	GATING	0.1	sign-in / account / store-removal boundary

@@ -758,11 +758,49 @@ final class MobileSessionCoordinator {
     private let onAuthenticatedAccount: @MainActor (String) -> Bool
     private let onHealthAccountEvent: @MainActor (HealthAccountEvent) -> Void
     private var healthAuthorizationAvailable = false
+    /// In-process confirmed origins captured at the start of an explicit
+    /// `logout()` only while the session was already confirmed by avibe.bot
+    /// (never from a disk-restored unconfirmed snapshot). Cleared as soon as
+    /// `logout()` finishes so post-logout state is strictly `.unconfirmed`.
+    private var logoutConfirmedOrigins: (accountID: String, origins: [String: String])?
 
     var healthAccountID: String? {
         guard healthAuthorizationAvailable, authoritativeTransition == nil else { return nil }
         if case .resetting = phase { return nil }
         return snapshot?.account.id
+    }
+
+    /// The origin avibe.bot confirmed for `instanceID` in `accountID`'s list in
+    /// this process. Returns `.unconfirmed` while the snapshot came from disk
+    /// (`snapshotIsUnconfirmed`), while signed out/lapsed/resetting, or during an
+    /// authoritative transition; returns `.confirmedAbsent` when another account
+    /// is confirmed or this instance is not listed.
+    func confirmedListedOrigin(accountID: String, instanceID: String) -> DeviceListedOrigin {
+        switch phase {
+        case .resetting, .pushLogout(_, resetting: true):
+            if let confirmed = logoutConfirmedOrigins {
+                guard confirmed.accountID == accountID else { return .confirmedAbsent }
+                return confirmed.origins[instanceID].map(DeviceListedOrigin.confirmed) ?? .confirmedAbsent
+            }
+            return .unconfirmed
+        case .ready, .operation, .pushLogout(_, resetting: false):
+            break
+        }
+        guard
+            healthAuthorizationAvailable,
+            authoritativeTransition == nil,
+            !snapshotIsUnconfirmed,
+            let snapshot
+        else {
+            return .unconfirmed
+        }
+        guard snapshot.account.id == accountID else { return .confirmedAbsent }
+        guard let instance = snapshot.instances.first(where: { $0.id == instanceID }),
+              let origin = WebOrigin(url: instance.url, requiresHTTPS: false)
+        else {
+            return .confirmedAbsent
+        }
+        return .confirmed(origin.serialized)
     }
 
     /// Revokes this device's push for the account, saying why
@@ -1466,11 +1504,12 @@ final class MobileSessionCoordinator {
                 self.signedOutStoreIsFresh = false
                 self.pushAccountID = fresh.account.id
                 self.scheduleInstancePushReconcile(for: fresh)
-                self.healthAuthorizationAvailable = true
-                self.onHealthAccountEvent(.authenticated(accountID: fresh.account.id, instanceIDs: fresh.instances.map(\.id)))
+                let nextState = self.state(for: fresh)
                 // avibe.bot answered for this account.
                 self.sessionWasConfirmed()
-                return self.state(for: fresh)
+                self.healthAuthorizationAvailable = true
+                self.onHealthAccountEvent(.authenticated(accountID: fresh.account.id, instanceIDs: fresh.instances.map(\.id)))
+                return nextState
             case .secondFactorRequired:
                 // Owing the second factor neither ends the session nor names
                 // another account: push stays bound. Whichever account the
@@ -1776,10 +1815,29 @@ final class MobileSessionCoordinator {
         } else {
             borrowsCleanup = false
         }
+        // Capture in-process confirmed origins before resetting so explicit
+        // sign-out can withdraw device links from their confirmed listed
+        // origins without ever sending a credential for an unconfirmed snapshot.
+        let confirmedBeforeLogout: (accountID: String, origins: [String: String])? = {
+            guard healthAuthorizationAvailable, authoritativeTransition == nil, !snapshotIsUnconfirmed, let snapshot else {
+                return nil
+            }
+            var origins: [String: String] = [:]
+            for instance in snapshot.instances {
+                if let origin = WebOrigin(url: instance.url, requiresHTTPS: false) {
+                    origins[instance.id] = origin.serialized
+                }
+            }
+            return (snapshot.account.id, origins)
+        }()
         let resetToken = try beginReset()
+        logoutConfirmedOrigins = confirmedBeforeLogout
         healthAuthorizationAvailable = false
         onHealthAccountEvent(.signedOut(explicit: true))
-        defer { finishReset(resetToken) }
+        defer {
+            logoutConfirmedOrigins = nil
+            finishReset(resetToken)
+        }
         // Notify before the first await so the schedule slot loses authority
         // immediately. Its store retains pending durable revocation; a local
         // write failure must not keep the account snapshot authorized.
@@ -2090,14 +2148,14 @@ final class MobileSessionCoordinator {
                     message: "Avibe can't read its saved alarm and reminder records on this iPhone. Update Avibe, then try again."
                 )
             }
-            healthAuthorizationAvailable = true
-            onHealthAccountEvent(.authenticated(accountID: fresh.account.id, instanceIDs: fresh.instances.map(\.id)))
             secondFactorEmail = nil
-            snapshot = fresh
+            let nextState = state(for: fresh)
             sessionWasConfirmed()
             pushAccountID = fresh.account.id
             scheduleInstancePushReconcile(for: fresh)
-            return state(for: fresh)
+            healthAuthorizationAvailable = true
+            onHealthAccountEvent(.authenticated(accountID: fresh.account.id, instanceIDs: fresh.instances.map(\.id)))
+            return nextState
         case .secondFactorRequired(let requirement):
             healthAuthorizationAvailable = false
             onHealthAccountEvent(.authorizationUnavailable)

@@ -1083,7 +1083,21 @@ test('the execution-process label travels between its pill and panel without jum
     const [start, end] = [places[0], places.at(-1)!];
     expect(apart(start, end)).toBeGreaterThan(2);
     expect(places.filter((place) => apart(place, start) > 1 && apart(place, end) > 1).length).toBeGreaterThanOrEqual(1);
-    await expect.poll(() => transcript(page).evaluate((el) => el.getAnimations({ subtree: true }).some((animation) => animation.id === 'transcript-disclose' && animation.playState === 'running'))).toBe(false);
+    // Wait until the disclosure is fully at rest (matching transcriptMotion.ts `active()`: no
+    // `transcript-disclose` animation still running or held with `forwards`/`both` fill). Checking
+    // only `playState === 'running'` can race the finished `clipPath` animation before
+    // `dropClipWhenStill` cancels it, causing the next pass to read stale WebKit post-seek styles
+    // from the manipulated animations instead of starting from rest.
+    await expect.poll(() => transcript(page).evaluate((el) => el.getAnimations({ subtree: true }).some((animation) => (
+      animation.id === 'transcript-disclose'
+      && (
+        animation.playState === 'running'
+        || (
+          animation.playState === 'finished'
+          && (animation.effect?.getComputedTiming().fill === 'forwards' || animation.effect?.getComputedTiming().fill === 'both')
+        )
+      )
+    )))).toBe(false);
   }
 });
 
@@ -1693,3 +1707,5 @@ test('closing something opens nothing: a read that adds to another opened group 
   await page.waitForTimeout(300);
   expect(await disclosed(page)).toBe(0);
 });
+
+// Selected for the WebKit return proof of the targeted browser job; this branch is never merged.
