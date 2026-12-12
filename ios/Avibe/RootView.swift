@@ -203,7 +203,7 @@ struct SystemScheduleHeroDisplay: Equatable {
     }
 }
 
-private struct SystemScheduleConfirmationOverlay: View {
+struct SystemScheduleConfirmationOverlay: View {
     let confirmation: SystemScheduleConfirmation
     let now: Date
     let confirm: () -> Void
@@ -454,50 +454,47 @@ private struct SystemScheduleConfirmationOverlay: View {
                     }
                 }
 
-            GeometryReader { geometry in
-                VStack(alignment: .leading, spacing: 0) {
-                    if confirmation.canDefer {
-                        Capsule()
-                            .fill(Color.secondary.opacity(confirmation.isSubmitting ? 0.18 : 0.35))
-                            .frame(width: 40, height: 5)
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 10)
-                            .padding(.bottom, 14)
-                            .contentShape(Rectangle())
-                            .gesture(sheetDragGesture)
-                    } else {
-                        Spacer().frame(height: 29)
-                    }
+            VStack(alignment: .leading, spacing: 0) {
+                if confirmation.canDefer {
+                    Capsule()
+                        .fill(Color.secondary.opacity(confirmation.isSubmitting ? 0.18 : 0.35))
+                        .frame(width: 40, height: 5)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 10)
+                        .padding(.bottom, 14)
+                        .contentShape(Rectangle())
+                        .gesture(sheetDragGesture)
+                } else {
+                    Spacer().frame(height: 29)
+                }
 
-                    ViewThatFits(in: .vertical) {
+                ViewThatFits(in: .vertical) {
+                    sheetBody(hero: hero)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .gesture(sheetDragGesture)
+                    ScrollView {
                         sheetBody(hero: hero)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .gesture(sheetDragGesture)
-                        ScrollView {
-                            sheetBody(hero: hero)
-                        }
-                        .scrollBounceBehavior(.basedOnSize)
                     }
+                    .scrollBounceBehavior(.basedOnSize)
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 16)
-                .frame(maxWidth: 500)
-                .frame(maxHeight: max(0, geometry.size.height - 20))
-                .background {
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 28,
-                        bottomLeadingRadius: 0,
-                        bottomTrailingRadius: 0,
-                        topTrailingRadius: 28,
-                        style: .continuous
-                    )
-                    .fill(Color(uiColor: .systemBackground))
-                    .ignoresSafeArea(edges: .bottom)
-                    .shadow(color: .black.opacity(0.22), radius: 28, y: -8)
-                }
-                .offset(y: max(0, dragOffset))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 16)
+            .frame(maxWidth: 500)
+            .background {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 28,
+                    bottomLeadingRadius: 0,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: 28,
+                    style: .continuous
+                )
+                .fill(Color(uiColor: .systemBackground))
+                .ignoresSafeArea(edges: .bottom)
+                .shadow(color: .black.opacity(0.22), radius: 28, y: -8)
+            }
+            .offset(y: max(0, dragOffset))
+            .padding(.top, 20)
         }
         .accessibilityIdentifier("system-schedule-confirmation")
         .accessibilityAddTraits(.isModal)
