@@ -126,7 +126,8 @@ const DeviceScheduleRequestRow: React.FC<{
   request: PendingDeviceRequest;
   currentDeviceId?: string | null;
   onOpened?: () => void;
-}> = ({ request: r, currentDeviceId, onOpened }) => {
+  onNotPending?: (requestId: string) => void;
+}> = ({ request: r, currentDeviceId, onOpened, onNotPending }) => {
   const { t, i18n } = useTranslation();
   const { showToast } = useToast();
   const [opening, setOpening] = useState(false);
@@ -153,14 +154,27 @@ const DeviceScheduleRequestRow: React.FC<{
 
   const handleConfirm = async () => {
     if (opening) return;
+    const toastKey = `device-open-request:${r.id}`;
+    if (!canOpenNatively) {
+      showToast(t('vaults.requests.deviceOpenUnavailable', { device: r.device_name }), 'warning', undefined, {
+        replaceKey: toastKey,
+      });
+      return;
+    }
     setOpening(true);
     try {
       const result = await nativeDeviceOpenRequest(r.id);
       if (result?.opened) {
         onOpened?.();
+      } else if (result?.reason === 'not_pending') {
+        showToast(t('vaults.requests.deviceOpenNotPending'), 'warning', undefined, { replaceKey: toastKey });
+        if (onNotPending) {
+          onNotPending(r.id);
+        } else {
+          onOpened?.();
+        }
       } else {
-        showToast(t('vaults.requests.deviceOpenUnavailable', { device: r.device_name }), 'warning');
-        onOpened?.();
+        showToast(t('vaults.requests.deviceOpenRetry'), 'warning', undefined, { replaceKey: toastKey });
       }
     } finally {
       setOpening(false);
@@ -232,6 +246,7 @@ type PendingRequestsProps = {
   currentDeviceId?: string | null;
   onSettled: (requestId: string) => void;
   onDeviceRequestOpened?: () => void;
+  onDeviceRequestNotPending?: (requestId: string) => void;
   /** A request to open on arrival, read in full by its id (an IM link or the desktop app's hand-off). */
   focusRequestId?: string | null;
   /** Open a focused provision request on the Protected tier (the desktop app's handoff). */
@@ -281,7 +296,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
   onToggleExpanded: () => void;
   open: OpenDialogs;
 }> = ({
-  requests, deviceRequests, currentDeviceId = null, onSettled, onDeviceRequestOpened, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
+  requests, deviceRequests, currentDeviceId = null, onSettled, onDeviceRequestOpened, onDeviceRequestNotPending, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
 }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -415,6 +430,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
               request={r}
               currentDeviceId={currentDeviceId}
               onOpened={onDeviceRequestOpened}
+              onNotPending={onDeviceRequestNotPending}
             />
           ))}
           {requests.map((r) => (

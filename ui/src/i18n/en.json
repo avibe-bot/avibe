@@ -7463,6 +7463,8 @@
       "deviceConfirm": "View",
       "deviceConfirmOn": "Confirm on {{device}}",
       "deviceOpenUnavailable": "Open Avibe on {{device}} to confirm this request.",
+      "deviceOpenNotPending": "This request was already handled or has expired.",
+      "deviceOpenRetry": "Couldn't open it. Tap again.",
       "deviceToday": "Today",
       "deviceTomorrow": "Tomorrow"
     },

@@ -99,6 +99,59 @@ describe('ToastProvider', () => {
     expect(vi.getTimerCount()).toBe(0);
     act(() => vi.advanceTimersByTime(3000));
   });
+
+  it('replaces active toast in place without a repeat counter when replaceKey matches', () => {
+    vi.useFakeTimers();
+    const ReplaceTrigger = () => {
+      const { showToast } = useToast();
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() => showToast('Retry tap', 'warning', undefined, { replaceKey: 'row:1' })}
+          >
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={() => showToast('Expired', 'warning', undefined, { replaceKey: 'row:1' })}
+          >
+            Expire
+          </button>
+        </div>
+      );
+    };
+
+    render(
+      <ToastProvider>
+        <ReplaceTrigger />
+      </ToastProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    act(() => vi.advanceTimersByTime(1000));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    const statusesAfterRepeats = screen.getAllByRole('status');
+    expect(statusesAfterRepeats).toHaveLength(1);
+    expect(statusesAfterRepeats[0].textContent).toContain('Retry tap');
+    expect(statusesAfterRepeats[0].textContent).not.toContain('×');
+
+    act(() => vi.advanceTimersByTime(1000));
+    fireEvent.click(screen.getByRole('button', { name: 'Expire' }));
+
+    const statusesAfterReplace = screen.getAllByRole('status');
+    expect(statusesAfterReplace).toHaveLength(1);
+    expect(statusesAfterReplace[0].textContent).toContain('Expired');
+    expect(statusesAfterReplace[0].textContent).not.toContain('Retry tap');
+    expect(statusesAfterReplace[0].textContent).not.toContain('×');
+
+    act(() => vi.advanceTimersByTime(2999));
+    expect(screen.getByRole('status')).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByRole('status')).toBeNull();
+  });
 });
 
 
