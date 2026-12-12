@@ -1815,7 +1815,6 @@ def test_real_repo_ui_path_python_tia_selects_sound_subset_for_pr5152_and_pr5144
         "tests/test_api_save_config_merge.py",
         "tests/test_backend_registration_contract.py",
         "tests/test_show_page_legacy_ui_removed.py",
-        "tests/test_internal_client_timeouts.py",
         "tests/test_ci_desktop_i18n_contract.py",
         "tests/test_user_copy_unfinished_state.py",
         "tests/test_hosted_activity.py",
@@ -1828,6 +1827,16 @@ def test_real_repo_ui_path_python_tia_selects_sound_subset_for_pr5152_and_pr5144
     assert expected_pr5152_readers <= pr5152_set, (
         f"Missing expected real-repo UI contract tests: {sorted(expected_pr5152_readers - pr5152_set)}"
     )
+
+    models_api_plan = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/lib/apiClient/domains/modelsApi.ts"),
+        repo_root=ROOT,
+    )
+    assert models_api_plan.mode == "selected", models_api_plan.reason
+    assert "tests/test_internal_client_timeouts.py" in set(models_api_plan.selected_files)
 
     pr5144_plan = select_unit_tests(
         mode="PR",
