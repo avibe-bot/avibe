@@ -365,3 +365,10 @@ there rather than expanding this index.
   managed-runtime manifest safeguards in `docs/release.md`
 - published managed-runtime URLs are availability contracts; publish replacement
   assets before changing a pinned manifest
+- `avault` binary verification: pin a new `avault` version (`AVAULT_VERSION`)
+  only together with all six published target binary entries (SHA-256 and byte
+  size) in `core/data/avault_verified_binaries.json`
+  (`tests/test_avault_verification.py` guards this). To test an unreleased
+  `avault` helper locally, add its SHA-256 and byte size to
+  `core/data/avault_verified_binaries.json` in your own worktree; there is no
+  runtime bypass, on purpose.
