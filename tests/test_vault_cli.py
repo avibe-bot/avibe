@@ -1917,12 +1917,14 @@ def test_run_rejects_interpreter_sensitive_protected_env_aliases(bad_alias, capf
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Unix FIFO bridge test")
 def test_agent_run_trampoline_restores_default_sigpipe_for_child(tmp_path):
-    printf_bin = shutil.which("printf")
-    if not printf_bin or not Path("/bin/sh").is_file():
-        pytest.skip("requires /bin/sh and printf")
+    if not Path("/bin/sh").is_file():
+        pytest.skip("requires /bin/sh")
     out_buf = io.BytesIO()
     err_buf = io.BytesIO()
-    script = f'( sleep 0.05; "{printf_bin}" "%0100000d" 0; echo "STATUS:$?" >&2 ) | true'
+    # Use a nested /bin/sh write to a closed pipe (portable across macOS bash and Linux dash;
+    # avoids uutils/rust-coreutils printf). With SIG_DFL restored, the nested shell dies on
+    # SIGPIPE (status 141 = 128 + 13) instead of receiving EPIPE (status 1) under SIG_IGN.
+    script = '( sleep 0.05; /bin/sh -c "echo x"; echo "STATUS:$?" >&2 ) | true'
     with cli._AgentRunOutputBridge(
         out_buf,
         err_buf,
