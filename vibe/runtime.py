@@ -3519,6 +3519,20 @@ def _wait_for_ui_bind(pid: int, port: int, result_path: Path) -> None:
         time.sleep(0.05)
 
 
+def _cleanup_ui_bind_result(directory: tempfile.TemporaryDirectory) -> None:
+    # The result can be readable while a Windows handle still prevents deletion.
+    # Retry cleanup, not the bind/start, and leave other cleanup errors visible.
+    for delay in (0.05, 0.1, 0.2):
+        try:
+            directory.cleanup()
+            return
+        except PermissionError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 32:
+                raise
+            time.sleep(delay)
+    directory.cleanup()
+
+
 def start_ui(
     host,
     port,
@@ -3585,8 +3599,9 @@ def start_ui(
         if require_bind:
             # One private result per launch. HTTP replies only identify the
             # product, not the child we just spawned or the home it serves.
-            result_dir = launch.enter_context(tempfile.TemporaryDirectory(prefix="avibe-ui-bind-"))
-            result_path = Path(result_dir) / "result"
+            result_dir = tempfile.TemporaryDirectory(prefix="avibe-ui-bind-")
+            launch.callback(_cleanup_ui_bind_result, result_dir)
+            result_path = Path(result_dir.name) / "result"
             env[_UI_BIND_RESULT_ENV] = str(result_path)
         pid = spawn_background(argv, pid_path, "ui_stdout.log", "ui_stderr.log", env=env, **spawn_kwargs)
         if require_bind:
