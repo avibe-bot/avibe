@@ -855,10 +855,13 @@ export class VaultSandboxClient {
     try {
       result = await this.send<T>(op, payload, options, () => { stage = 'reply'; });
     } catch (error) {
-      if (recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, reserved, error))) {
+      const code = error instanceof VaultSandboxError ? error.code : undefined;
+      if (op === 'setup' && code === 'setup_window_closed' && canRunDesktopVaultPasskey()) {
+        reportVaultPasskeyHandoff('setup', 'present', code);
+      } else if (recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, reserved, error))) {
         const operation = op === 'setup' || op === 'unlock' ? op : op === 'seal' ? 'static_seal' : 'approval';
         if (op !== 'seal' || staticSeal) {
-          reportVaultPasskeyHandoff(operation, stage, error instanceof VaultSandboxError ? error.code : undefined);
+          reportVaultPasskeyHandoff(operation, stage, code);
         }
       }
       throw error;

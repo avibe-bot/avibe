@@ -56,6 +56,8 @@ def test_desktop_vault_handoff_persists_only_allowlisted_values(ui_logging):
     assert client.post(path, json=valid).status_code == 403
     headers = csrf_headers(client)
     assert client.post(path, json=valid, headers=headers).status_code == 204
+    closed = {"operation": "setup", "stage": "present", "code": "setup_window_closed"}
+    assert client.post(path, json=closed, headers=headers).status_code == 204
     assert client.post(path, json={**valid, "code": "private\nhttps://example.invalid"}, headers=headers).status_code == 204
     assert client.post(path, json={**valid, "stage": ["private fixture"]}, headers=headers).status_code == 400
     assert client.post(path, json={**valid, "message": "private fixture"}, headers=headers).status_code == 400
@@ -67,6 +69,7 @@ def test_desktop_vault_handoff_persists_only_allowlisted_values(ui_logging):
               if "vault_desktop_passkey_handoff " in line]
     assert events == [
         "operation=static_seal stage=reply code=passkey_cancelled",
+        "operation=setup stage=present code=setup_window_closed",
         "operation=static_seal stage=reply code=other",
     ]
     assert "private fixture" not in log_text

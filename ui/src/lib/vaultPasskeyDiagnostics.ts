@@ -8,7 +8,7 @@ const codes = new Set([
   'authorization_cancelled', 'authorization_popup_blocked', 'authorization_window_closed',
   'authorization_window_timeout', 'passkey_cancelled', 'passkey_prf_unavailable',
   'sandbox_ready_timeout', 'sandbox_request_timeout', 'sandbox_unavailable',
-  'seal_failed', 'setup_failed', 'setup_popup_blocked', 'setup_window_timeout', 'unlock_failed',
+  'seal_failed', 'setup_failed', 'setup_popup_blocked', 'setup_window_closed', 'setup_window_timeout', 'unlock_failed',
 ]);
 
 export function reportVaultPasskeyHandoff(operation: VaultPasskeyOperation, stage: VaultPasskeyStage, errorCode?: string): void {

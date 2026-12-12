@@ -474,7 +474,22 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
   it.each(['browser', 'desktop'] as const)('does not report failures from %s', async (shell) => {
     const page = await freshPage(shell);
     await page.step('setup', failure('setup_failed'));
+    await page.step('setup', failure('setup_window_closed'));
     expect(page.diagnostics).not.toHaveBeenCalled();
+  });
+
+  it('records a closed Desktop setup window once and lets setup retry in the app', async () => {
+    const page = await freshPage('in-app');
+    await page.step('setup', failure('setup_window_closed'));
+    expect(page.handoff()).toBeNull();
+    expect(page.diagnostics).toHaveBeenCalledExactlyOnceWith(
+      '/api/vault/desktop-passkey-handoff',
+      expect.objectContaining({
+        body: JSON.stringify({ operation: 'setup', stage: 'present', code: 'setup_window_closed' }),
+      }),
+    );
+    await page.step('setup', null);
+    expect(page.diagnostics).toHaveBeenCalledTimes(1);
   });
 
   it('reports a refused approval window and does not dispatch an approval request', async () => {
