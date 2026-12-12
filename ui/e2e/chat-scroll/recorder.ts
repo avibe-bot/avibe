@@ -9,6 +9,8 @@
 export interface LabFrame {
   /** ms since recording started */
   t: number;
+  /** ms since recording started, in the requestAnimationFrame callback that posted this sample */
+  raf: number;
   top: number;
   height: number;
   client: number;
@@ -129,7 +131,7 @@ export function installScrollRecorder(): ScrollLab {
   document.addEventListener('scroll', (event) => { if (isTranscript(event.target)) scrolls += 1; }, { capture: true, passive: true });
 
   let follow = false;
-  const sample = () => {
+  const sample = (raf: number) => {
     const el = transcript();
     if (!el || !recording) return;
     const rows = el.querySelectorAll<HTMLElement>('[data-message-id]');
@@ -148,6 +150,7 @@ export function installScrollRecorder(): ScrollLab {
     const refRect = ref?.getBoundingClientRect();
     frames.push({
       t: performance.now() - origin,
+      raf,
       top: el.scrollTop,
       height: el.scrollHeight,
       client: el.clientHeight,
@@ -179,10 +182,10 @@ export function installScrollRecorder(): ScrollLab {
       // the frame painted, not the layout a frame callback sees before a resize
       // restore has run.
       const channel = new MessageChannel();
-      channel.port1.onmessage = sample;
+      channel.port1.onmessage = (event: MessageEvent<number>) => sample(event.data);
       const tick = () => {
         if (!recording) return;
-        channel.port2.postMessage(null);
+        channel.port2.postMessage(performance.now() - origin);
         requestAnimationFrame(tick);
       };
       requestAnimationFrame(tick);
