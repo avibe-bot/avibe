@@ -3453,7 +3453,16 @@ def test_release_agent_scope_ignores_absent_agent(monkeypatch):
     manager.reset.assert_not_called()
 
 
-def test_release_agent_scope_quarantines_busy_agent_without_killing_supervisor(monkeypatch):
+@pytest.mark.parametrize(
+    "release_error",
+    [
+        "agent is busy; retry later",
+        "avault agent request failed: [Errno 32] Broken pipe",
+        "avault agent request failed: timed out",
+        "avault agent returned empty response",
+    ],
+)
+def test_release_agent_scope_quarantines_draining_agent_without_killing_supervisor(release_error, monkeypatch):
     from vibe.avault_agent import AvaultAgentManager
 
     with tempfile.TemporaryDirectory(prefix="avault-busy-", dir="/tmp") as tmp_dir:
@@ -3462,6 +3471,7 @@ def test_release_agent_scope_quarantines_busy_agent_without_killing_supervisor(m
         listener.bind(str(socket_path))
         listener.listen(1)
 
+        monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18"})
         monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
         api.create_vault_secret(
             {"name": "BUSY_GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}}
@@ -3480,13 +3490,16 @@ def test_release_agent_scope_quarantines_busy_agent_without_killing_supervisor(m
             json.dumps({"path": "/bin/avault", "fingerprint": "fp-busy"}),
             encoding="utf-8",
         )
+        from tests.fake_pid_helpers import fake_pid
+
         fake_proc = Mock()
         fake_proc.poll.return_value = None
+        fake_proc.pid = fake_pid()
         manager._process = fake_proc
-        reset_spy = Mock(side_effect=AssertionError("busy release must not kill cancelling supervisor via reset()"))
+        reset_spy = Mock(side_effect=AssertionError("drainable release failure must not kill supervisor via reset()"))
         monkeypatch.setattr(manager, "reset", reset_spy)
         monkeypatch.setattr(api, "_avault_agent_manager", lambda: manager)
-        monkeypatch.setattr(api, "avault_agent_release", Mock(side_effect=api.AvaultError("agent is busy; retry later")))
+        monkeypatch.setattr(api, "avault_agent_release", Mock(side_effect=api.AvaultError(release_error)))
 
         try:
             api.release_vault_agent_scopes([{"grant_id": grant["id"]}], reason="vault-run-one-shot")
@@ -3499,11 +3512,86 @@ def test_release_agent_scope_quarantines_busy_agent_without_killing_supervisor(m
         assert manager._process is None
         assert not socket_path.exists()
         assert not manager.binary_identity_path.exists()
+        assert manager.draining_state_path.exists()
         with api._vault_engine().connect() as conn:
             status = conn.execute(
                 select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == grant["id"])
             ).scalar_one()
         assert status == "expired"
+
+
+def test_draining_agent_survives_separate_owner_manager_reset_and_followup_spawn(monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from vibe import avault_agent
+    from vibe.avault_agent import AvaultAgentManager
+
+    if os.name == "nt":
+        pytest.skip("Unix process drain coordination")
+
+    with tempfile.TemporaryDirectory(prefix="avault-drain-", dir="/tmp") as tmp_dir:
+        socket_path = Path(tmp_dir) / "s"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(socket_path))
+        listener.listen(1)
+
+        # Spawn a real benign child to act as the draining resident PID across two separate managers.
+        draining_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            service_manager = AvaultAgentManager(socket_path=socket_path)
+            service_manager._process = draining_proc
+            service_manager.binary_identity_path.write_text(
+                json.dumps({"path": "/bin/avault", "fingerprint": "fp-old"}),
+                encoding="utf-8",
+            )
+
+            cli_manager = AvaultAgentManager(socket_path=socket_path)
+            cli2_manager = AvaultAgentManager(socket_path=socket_path)
+            # Attest draining_proc.pid as the socket owner & matching agent process.
+            monkeypatch.setattr(avault_agent, "_probe_socket_owner_pid", lambda _p: (draining_proc.pid, True))
+            monkeypatch.setattr(
+                avault_agent,
+                "_matching_agent_processes",
+                lambda _p: [(draining_proc.pid, avault_agent._process_create_time(draining_proc.pid) or 1.0)],
+            )
+            monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18"})
+            monkeypatch.setattr(api, "_avault_agent_manager", lambda: cli_manager)
+            monkeypatch.setattr(
+                api,
+                "avault_agent_release",
+                Mock(side_effect=api.AvaultError("avault agent request failed: [Errno 32] Broken pipe")),
+            )
+
+            # 1. CLI observes EPIPE on release -> quarantines socket and records draining PID under lock.
+            api.release_vault_agent_scopes([{"grant_id": "vgr_drain"}], reason="vault-run-one-shot")
+            assert not socket_path.exists()
+            assert draining_proc.poll() is None
+
+            # 2. Separate service owner manager handles an immediate follow-up reset() and ensure_running().
+            service_manager.reset()
+            assert draining_proc.poll() is None
+            assert service_manager._process is None
+
+            spawned_fresh: list[bool] = []
+            monkeypatch.setattr(service_manager, "_spawn_locked", lambda: spawned_fresh.append(True))
+            monkeypatch.setattr(service_manager, "_wait_for_socket_locked", lambda: None)
+            monkeypatch.setattr(service_manager, "_record_binary_identity_locked", lambda: None)
+            service_manager.ensure_running()
+            assert spawned_fresh == [True]
+            assert draining_proc.poll() is None
+
+            # 3. A second CLI sweeping via reset() also leaves the draining PID alone during the grace window.
+            cli2_manager.reset()
+            assert draining_proc.poll() is None
+        finally:
+            listener.close()
+            draining_proc.terminate()
+            try:
+                draining_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                draining_proc.kill()
+                draining_proc.wait(timeout=3)
 
 
 def test_agent_grant_rejects_pubkey_mismatch(monkeypatch):

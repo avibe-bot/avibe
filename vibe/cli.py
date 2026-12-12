@@ -12504,6 +12504,15 @@ def cmd_vault_run(args):
     engine = None
     one_shot_grants: list[dict] = []
     handoff_started = False
+
+    def _take_one_shot_grants() -> list[dict]:
+        """Retire local reservation ownership exactly once inside a critical section."""
+        if not one_shot_grants:
+            return []
+        taken = list(one_shot_grants)
+        one_shot_grants.clear()
+        return taken
+
     with _VaultRunSignalGuard() as signal_guard:
         try:
             try:
@@ -12636,28 +12645,30 @@ def cmd_vault_run(args):
                     exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
             except vault_service.SecretExpiredError as exc:
                 with signal_guard.critical(raise_on_exit=False):
-                    _release_one_shot_reservations(engine, one_shot_grants)
+                    _release_one_shot_reservations(engine, _take_one_shot_grants())
                 _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
                 return 1
             except vault_service.SecretNotFoundError as exc:
                 with signal_guard.critical(raise_on_exit=False):
-                    _release_one_shot_reservations(engine, one_shot_grants)
+                    _release_one_shot_reservations(engine, _take_one_shot_grants())
                 _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
                 return 1
             except TaskCliError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
-                        _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot", engine=engine)
+                        _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
                     else:
-                        _release_one_shot_reservations(engine, one_shot_grants)
+                        _release_one_shot_reservations(engine, grants_to_finalize)
                 _print_task_error(exc)
                 return 1
             except api.AvaultError as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    grants_to_finalize = _take_one_shot_grants()
                     if grant is not None and _agent_missing_grant(exc):
                         _release_one_shot_reservations(
                             engine,
-                            [one_shot_grant for one_shot_grant in one_shot_grants if one_shot_grant.get("id") != grant.get("id")],
+                            [one_shot_grant for one_shot_grant in grants_to_finalize if one_shot_grant.get("id") != grant.get("id")],
                         )
                         requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=shlex.join(command_argv))
                         _pin_vault_run_approval(delivery, audit_identities)
@@ -12693,20 +12704,22 @@ def cmd_vault_run(args):
                             )
                         )
                         return 1
-                    _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-run-one-shot")
+                    _finish_one_shot_after_avault_error(engine, grants_to_finalize, exc, reason="vault-run-one-shot")
                 _print_task_error(_avault_cli_error(exc, f"avault deliver failed: {exc}", help_command=help_command))
                 return 1
             except Exception as exc:
                 with signal_guard.critical(raise_on_exit=False):
+                    grants_to_finalize = _take_one_shot_grants()
                     if handoff_started:
-                        _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot", engine=engine)
+                        _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
                     else:
-                        _release_one_shot_reservations(engine, one_shot_grants)
+                        _release_one_shot_reservations(engine, grants_to_finalize)
                 _print_task_error(exc, help_command=help_command)
                 return 1
             with signal_guard.critical(raise_on_exit=False):
+                grants_to_finalize = _take_one_shot_grants()
                 if delivered:
-                    _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot", engine=engine)
+                    _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
                     # Standalone avault returns the same status channel for a child failure
                     # and its own pre-spawn errors. Nonzero is not proof of a completed use
                     # for temporary history; leave ordinary audit and reservation behavior intact.
@@ -12720,15 +12733,16 @@ def cmd_vault_run(args):
                     except Exception:
                         pass
                 else:
-                    _release_one_shot_reservations(engine, one_shot_grants)
+                    _release_one_shot_reservations(engine, grants_to_finalize)
             return exit_code
         except (_VaultRunInterrupted, KeyboardInterrupt) as exc:
             with signal_guard.critical(raise_on_exit=False):
-                if engine is not None and one_shot_grants:
+                grants_to_finalize = _take_one_shot_grants()
+                if engine is not None and grants_to_finalize:
                     if handoff_started:
-                        _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot", engine=engine)
+                        _consume_after_possible_use(grants_to_finalize, reason="vault-run-one-shot", engine=engine)
                     else:
-                        _release_one_shot_reservations(engine, one_shot_grants)
+                        _release_one_shot_reservations(engine, grants_to_finalize)
             return exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
 
 

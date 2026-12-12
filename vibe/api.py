@@ -12721,6 +12721,14 @@ def _agent_release_failure_is_busy(exc: AvaultError) -> bool:
     return "agent is busy" in detail
 
 
+def _installed_avault_supports_run_cancel() -> bool:
+    try:
+        status = avault_status()
+    except Exception:
+        return False
+    return bool(status.get("installed") and _version_at_least(status.get("version"), AVAULT_RUN_CANCEL_MIN_VERSION))
+
+
 def _avault_agent_error_is_absent(detail: str) -> bool:
     text = detail.lower()
     return (
@@ -12790,23 +12798,25 @@ def _fail_closed_resident_agent_after_release_failure(
             or manager._file_lock_fd is not None
         )
         if allow_drain:
-            # The resident agent answered "busy", proving its accept loop is alive
-            # (for example at 64 occupied slots while a disconnecting deliver.run
-            # worker is escalating SIGINT -> SIGTERM -> SIGKILL on an isolated
-            # child group). Quarantine the socket and expire SQLite grants for
-            # immediate fail-closed revocation without killing the agent PID so
-            # avault 0.1.18+ can observe socket supersession, finish draining
-            # active child cancellations, zeroize DEKs, and exit cleanly.
-            safe_path = (
-                not isinstance(manager, AvaultAgentManager)
-                or not _socket_path_has_untrusted_symlink(manager.socket_path)
-            )
-            if flock_held and safe_path:
-                _quarantine_resident_agent_socket(manager.socket_path)
-                if hasattr(manager, "detach_for_drain"):
-                    manager.detach_for_drain()
-                elif hasattr(manager, "binary_identity_path"):
-                    manager.binary_identity_path.unlink(missing_ok=True)
+            # The resident agent may be saturated or draining active child
+            # process-group cancellations (returning "busy", closing with EPIPE /
+            # ECONNRESET, timing out, or truncating a reply). Record the draining
+            # generation under the lifecycle lock, quarantine the socket, and
+            # expire SQLite grants for immediate fail-closed revocation without
+            # killing the agent PID so avault 0.1.18+ can observe socket
+            # supersession, finish escalating child cancellations, zeroize DEKs,
+            # and exit cleanly.
+            if hasattr(manager, "quarantine_for_drain"):
+                manager.quarantine_for_drain()
+            else:
+                safe_path = (
+                    not isinstance(manager, AvaultAgentManager)
+                    or not _socket_path_has_untrusted_symlink(manager.socket_path)
+                )
+                if flock_held and safe_path:
+                    _quarantine_resident_agent_socket(manager.socket_path)
+                    if hasattr(manager, "binary_identity_path"):
+                        manager.binary_identity_path.unlink(missing_ok=True)
         else:
             reset_result = manager.reset()
             # Revocation fail-closed path: never signal an unattested PID (reset() already skipped
@@ -12853,9 +12863,11 @@ def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> 
             if _agent_release_failure_is_absent(exc):
                 logger.debug("%s: resident agent absent while releasing grant %s", reason, grant_id)
                 continue
-            busy = _agent_release_failure_is_busy(exc)
+            allow_drain = hasattr(manager, "quarantine_for_drain") and (
+                _agent_release_failure_is_busy(exc) or _installed_avault_supports_run_cancel()
+            )
             try:
-                if busy:
+                if allow_drain:
                     _fail_closed_resident_agent_after_release_failure(
                         expected_identity=observed_identity,
                         allow_drain=True,
@@ -12868,7 +12880,7 @@ def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> 
                 "%s: release failed for resident agent grant %s; %s",
                 reason,
                 grant_id,
-                "quarantined busy resident agent socket for drain" if busy else "reset resident agent cache",
+                "quarantined resident agent socket for drain" if allow_drain else "reset resident agent cache",
                 exc_info=True,
             )
 

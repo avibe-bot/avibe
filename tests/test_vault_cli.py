@@ -2285,6 +2285,61 @@ def test_output_bridge_fast_close_with_backpressured_pipe_exits_cleanly():
     assert "_enter_buffered_busy" not in stderr
 
 
+@pytest.mark.parametrize("failure_mode", ["pre_handoff_cli_error", "avault_pre_handoff_error"])
+def test_run_sigterm_during_error_reporting_does_not_touch_subsequent_reservation(
+    failure_mode, tmp_path, monkeypatch
+):
+    import signal as signal_module
+    from vibe import api
+
+    if not hasattr(signal_module, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_int_01")
+    grant = _set_protected_one_shot_grant(f"PROTECTED_RETIRE_{failure_mode.upper()}")
+    monkeypatch.setattr(api, "avault_deliver_run", Mock())
+    monkeypatch.setattr(api, "avault_agent_release", Mock(return_value={"released": True}))
+
+    if failure_mode == "pre_handoff_cli_error":
+        monkeypatch.setattr(api, "avault_agent_deliver_run", Mock())
+        monkeypatch.setattr(
+            cli,
+            "_trampoline_python_executable",
+            Mock(side_effect=cli.TaskCliError("no interpreter", code="vault_bridge_error")),
+        )
+    else:
+        monkeypatch.setattr(
+            api,
+            "avault_agent_deliver_run",
+            Mock(side_effect=api.AvaultPreHandoffError("resident agent deliver run requires avault >= 0.1.18")),
+        )
+
+    def _print_error_with_caller_b_and_sigterm(*_args, **_kwargs):
+        # Caller A already released the grant; caller B now reserves it right before SIGTERM hits A.
+        with cli._open_vault_engine().begin() as conn_b:
+            reserved_b = vault_service.find_active_grant_for_secrets(
+                conn_b,
+                [f"PROTECTED_RETIRE_{failure_mode.upper()}"],
+                session_id="ses_int_01",
+                purpose="run",
+                reserve_one_shot=True,
+            )
+            assert reserved_b is not None and reserved_b["id"] == grant["id"]
+        signal_module.raise_signal(signal_module.SIGTERM)
+
+    monkeypatch.setattr(cli, "_print_task_error", _print_error_with_caller_b_and_sigterm)
+
+    code = cli.cmd_vault_run(
+        _ns(env=[f"PROTECTED_RETIRE_{failure_mode.upper()}"], command_argv=["python3", "-c", "pass"])
+    )
+
+    assert code == 143
+    with cli._open_vault_engine().connect() as conn:
+        row = conn.execute(vault_grants.select().where(vault_grants.c.id == grant["id"])).mappings().one()
+    # Caller A retired ownership inside its critical block, so caller B's reservation stays intact.
+    assert row["status"] == "reserved"
+
+
 def test_run_prefers_common_grant_for_protected_batch(tmp_path, capfd, monkeypatch):
     from vibe import api
 
