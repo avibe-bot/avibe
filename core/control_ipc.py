@@ -10,7 +10,6 @@ import re
 import secrets
 import socket
 import stat
-import tempfile
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from config import paths
+from config.atomic_io import write_atomic
 from core.private_fs import PrivatePathError, windows_security
 
 CONTROL_IPC_SCHEMA_VERSION = 1
@@ -418,41 +418,32 @@ def write_descriptor_atomic(
     descriptor = validate_descriptor(descriptor.to_dict())
     target = _absolute_path(descriptor_path)
     _ensure_private_directory(target.parent, allow_repair=True)
+    payload = (
+        json.dumps(
+            descriptor.to_dict(),
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        + "\n"
+    )
     with _descriptor_lock(target, prepare_directory=True):
-        if os.name == "nt":
-            fd, temporary = windows_security().create_private_temporary_file(target)
-        else:
-            fd, temporary_name = tempfile.mkstemp(
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                dir=target.parent,
-            )
-            temporary = Path(temporary_name)
+        if os.name != "nt":
+            write_atomic(target, payload)
+            return
+        fd, temporary = windows_security().create_private_temporary_file(target)
         try:
-            if os.name != "nt":
-                try:
-                    os.chmod(temporary, 0o600)
-                except OSError:
-                    pass
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
                 fd = -1
-                json.dump(
-                    descriptor.to_dict(),
-                    stream,
-                    ensure_ascii=True,
-                    separators=(",", ":"),
-                    sort_keys=True,
-                )
-                stream.write("\n")
+                stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            if os.name == "nt" and target.exists():
+            if target.exists():
                 if target.is_symlink():
                     raise ControlIpcSecurityError(f"control IPC descriptor security is invalid at {target}")
                 windows_security().secure_existing_owned_path(target)
             os.replace(temporary, target)
-            if os.name == "nt":
-                windows_security().validate_path(target)
+            windows_security().validate_path(target)
         finally:
             if fd >= 0:
                 os.close(fd)

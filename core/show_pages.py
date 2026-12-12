@@ -22,6 +22,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from config import paths
+from config.atomic_io import write_atomic
 from config.v2_config import V2Config, config_file_lock
 from core.avibe_cloud import avibe_cloud_connect_guidance, base_public_url
 from core.live_database_files import require_non_database_file
@@ -2418,18 +2419,9 @@ def _write_root_favicon_atomically(page_dir: Path, ext: str, data: bytes) -> Non
     swap guards are defense-in-depth, not a boundary — but a symlinked/partial favicon
     must never become servable."""
     target = page_dir / f"favicon.{ext}"
-    tmp = page_dir / f".favicon.{ext}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp, flags, 0o644)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        # Atomic: overwrites any existing favicon.<ext> in place (a symlink at the name is
-        # replaced, not followed). Old favicons of every extension are still intact here.
-        os.replace(tmp, target)
-    except BaseException:
-        _unlink_quietly(tmp)
-        raise
+    # Atomic: overwrites any existing favicon.<ext> in place (a symlink at the name is
+    # replaced, not followed). Old favicons of every extension are still intact here.
+    write_atomic(target, data)
     # The replacement has landed — now drop the OTHER-extension root favicons so exactly
     # one conventional source remains. Done last so a failed write above never orphans the
     # page icon-less. EXCEPT a root favicon the page explicitly links from index.html:

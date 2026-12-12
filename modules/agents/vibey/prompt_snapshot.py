@@ -12,11 +12,11 @@ import json
 import logging
 import math
 import os
-import tempfile
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from config.atomic_io import write_atomic
 from core.agent_core.ai.provider import HostedToolRoute, ModelEndpoint
 from core.agent_core.messages import TextBlock
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
@@ -478,16 +478,4 @@ class SnapshotStore:
 
     @staticmethod
     def _write_bytes(path: Path, data: bytes) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, name = tempfile.mkstemp(prefix=".prompt-", dir=path.parent)
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(name, path)
-        finally:
-            try:
-                os.unlink(name)
-            except FileNotFoundError:
-                pass
+        write_atomic(path, data)
