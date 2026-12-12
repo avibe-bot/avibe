@@ -95,6 +95,14 @@ def prepare_sqlite_state(config: Any):
         return report
 
 
+def _relocate_home_stores(config: Any) -> None:
+    try:
+        from storage.home_relocation import relocate_home_stores
+        relocate_home_stores(config)
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Home store relocation deferred (%s)', type(exc).__name__)
+
+
 @contextmanager
 def _shipping_preparation():
     from config.paths import get_sqlite_state_path
@@ -273,6 +281,7 @@ def main():
             except Exception as exc:
                 _record_database_disk_full(exc, logger)
                 raise
+            _relocate_home_stores(config)
         logger.info(
             "SQLite state ready: imported=%s db_path=%s backup_path=%s",
             report.imported,

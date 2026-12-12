@@ -26,6 +26,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from config import paths
+from config.workdirs import ensure_workdir
 from storage import assistant_history, project_access_service
 from vibe.authorization import (
     AuthorizationContext,
@@ -840,7 +841,7 @@ def create_session(
         provided_workdir = normalize_workdir(workdir)
         workdir = provided_workdir or str(paths.get_show_page_dir(session_id))
         if provided_workdir is None or not workdir_prepared:
-            Path(workdir).mkdir(parents=True, exist_ok=True)
+            ensure_workdir(workdir)
     else:
         workdir = scope_row.get("workdir") or os.getcwd()
     create_agent_session_row(

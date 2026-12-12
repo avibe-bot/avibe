@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from config.workdirs import ensure_workdir
 import re
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -443,7 +444,7 @@ class OpenCodeSessionManager:
 
     async def ensure_working_dir(self, working_path: str) -> None:
         if not os.path.exists(working_path):
-            os.makedirs(working_path, exist_ok=True)
+            ensure_workdir(working_path)
 
     async def get_or_create_session_id(self, request: AgentRequest, server: OpenCodeServerClient) -> Optional[str]:
         """Get a cached OpenCode session id, or create a new session.

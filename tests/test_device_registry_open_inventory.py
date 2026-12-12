@@ -17,6 +17,9 @@ SITES = {
     ('storage/db.py', 'try_admitted_sqlite_writer', 'engine', "URL.create('sqlite', database=path.as_uri(), query={'mode': 'rw', 'uri': 'true'})"),
     ('storage/alembic/env.py', 'run_migrations_online', 'engine', 'config.get_section(config.config_ini_section, {})'),
     # Bound DBAPI delegates. Unbound alternatives at the next three sites preserve OFF only.
+    # Post-schema home relocation opens only the existing, bound registry in this home.
+    ('storage/db.py', 'prepared_home_writer', 'bound', 'sqlite3.connect'),
+    ('storage/db.py', 'prepared_home_writer', 'engine', "'sqlite://'"),
     ('storage/db.py', 'open_bound', 'bound', 'dialect.connect'),
     ('storage/device_cutover_admission.py', '_open_registry', 'bound', 'sqlite3.connect'),
     # Empty-move publication reopens the migration-bound, already existing main.

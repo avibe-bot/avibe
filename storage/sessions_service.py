@@ -13,6 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
 from config import paths
+from config.workdirs import ensure_workdir
 from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
 from config.v2_sessions import ActivePollInfo, SessionState
@@ -695,7 +696,7 @@ class SQLiteSessionsService:
             resolved_workdir = normalize_workdir(workdir)
             if resolved_workdir is None:
                 resolved_workdir = str(paths.get_show_page_dir(session_id))
-            Path(resolved_workdir).mkdir(parents=True, exist_ok=True)
+            ensure_workdir(resolved_workdir)
             return create_agent_session_row(
                 conn,
                 session_id=session_id,

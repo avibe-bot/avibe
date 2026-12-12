@@ -255,6 +255,40 @@ def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = F
 
 
 @contextmanager
+def prepared_home_writer(home: Path, deadline: float):
+    """Dedicated, existing-only registry after service schema admission; no pool wait or bootstrap."""
+    from time import monotonic
+    from sqlalchemy.pool import NullPool
+    from storage.device_migration_target import check_connection_cut
+
+    binding = RegistryBinding(paths.get_sqlite_state_path())
+    if not binding.path.is_relative_to(home):
+        raise ValueError('registry outside home')
+    engine = create_engine('sqlite://', poolclass=NullPool, hide_parameters=True,
+                           creator=lambda: binding.open_writer(sqlite3.connect, timeout=0))
+    with engine.connect() as conn:
+        db = conn.connection.driver_connection
+        def remaining():
+            ms = int((deadline - monotonic()) * 1000)
+            if ms <= 0:
+                raise TimeoutError('home relocation')
+            return ms
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 256)
+        try:
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute(f'PRAGMA busy_timeout={remaining()}')
+            db.execute('BEGIN IMMEDIATE')
+            check_connection_cut(db, binding.path)
+            yield conn
+            db.execute(f'PRAGMA busy_timeout={remaining()}')
+            db.commit()
+        finally:
+            db.set_progress_handler(None, 0)
+            if db.in_transaction:
+                db.rollback()
+
+
+@contextmanager
 def try_admitted_sqlite_writer():
     """Optional work only: never bootstrap a DB, run cold preflight or wait in the shared pool."""
     from sqlalchemy.pool import NullPool
