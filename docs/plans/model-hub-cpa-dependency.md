@@ -65,13 +65,13 @@ publication. A scheduled guard verifies that release and preserves a
 manifest-keyed backup that can restore missing assets without overwriting a
 mismatched asset.
 
-The packaged target is `model-hub-engine-v8.1.20-3`: `avibe-bot/CLIProxyAPI`
-`v8.1.20` at `4713d20eff8acffc39a314cffeebf753cdf3c872` (upstream `v8.1.20`
-plus the Content Profile fork commits, scoped aggregate tool-replay fix, and
-negotiated native Responses WebSocket support, default off in Avibe), built
-with Go 1.26.10 for macOS, Linux and Windows on x64 and arm64. The packaged
-manifest is an exact copy of the
-[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.20-3/model-hub-engine-manifest.json).
+The packaged target is `model-hub-engine-v8.1.20-5`: `avibe-bot/CLIProxyAPI`
+`v8.1.20` at `5c828a66b8884c9c8bd64fe6fcaf0abee1e6b468` (upstream `v8.1.20`
+plus the Content Profile fork commits, scoped aggregate tool-replay fix,
+negotiated native Responses WebSocket support (default off in Avibe), and
+Antigravity CLI client identity fix), built with Go 1.26.10 for macOS, Linux
+and Windows on x64 and arm64. The packaged manifest is an exact copy of the
+[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.20-5/model-hub-engine-manifest.json).
 The seven-patch build series reuses the first six patches of the previous pins
 (five from `patches/model-hub-cpa-v8.1.2/` and the OAuth callback forwarder
 from `patches/model-hub-cpa-v8.1.12/`) and the ported Claude retry-header patch
