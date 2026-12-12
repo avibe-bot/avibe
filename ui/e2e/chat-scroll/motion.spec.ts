@@ -1,4 +1,3 @@
-// Proof-only edit: selects this spec in the targeted browser job. Never merged.
 import { expect, test, type Page } from '../support/browserTest';
 
 import type { LabFrame, LabWrite } from './recorder';
@@ -1031,33 +1030,11 @@ const CHIP = '[data-transcript-key^="activity:"]';
 const PILL = ':scope > div > button';
 const GROUP_CARD = 'button.flex-col > span.relative';
 
-type PrePauseProbe = 'none' | 'keyframes' | 'state' | 'clock' | 'fonts-imgs';
-
-async function runLabelTravelCase(page: Page, label: string, probe: PrePauseProbe) {
+test('the execution-process label travels between its pill and panel without jumping or doubling', async ({ page }) => {
   await open(page, 'delay=0&activity=1&records=1&count=392');
   for (const expanded of [false, true]) {
-    const diag = await page.evaluate(async ({ control, probeKind, isClose }) => {
+    const samples = await page.evaluate(async (control) => {
       const transcript = document.querySelector('[data-testid="chat-transcript"]')!;
-      const describeEl = (el: Element | null) => {
-        if (!el) return 'null';
-        const shared = el.getAttribute('data-transcript-shared');
-        const inSummary = !!el.closest('[data-transcript-summary]');
-        const isReveal = el.hasAttribute('data-transcript-reveal');
-        const isFrame = el.hasAttribute('data-transcript-summary-frame');
-        return `${el.tagName.toLowerCase()}${shared ? `[shared=${shared}]` : ''}${inSummary ? '(summary)' : ''}${isReveal ? '[reveal]' : ''}${isFrame ? '[frame]' : ''}`;
-      };
-      const preCloseAnims = isClose
-        ? transcript.getAnimations({ subtree: true })
-          .filter((a) => a.id === 'transcript-disclose')
-          .map((a, i) => ({
-            i,
-            target: describeEl((a.effect as KeyframeEffect).target),
-            playState: a.playState,
-            pending: a.pending,
-            ct: a.currentTime,
-            st: a.startTime,
-          }))
-        : null;
       const button = [...transcript.querySelectorAll<HTMLElement>(control)].at(-1)!;
       button.click();
       // React commits the click in a microtask. Capture the animations before yielding a frame: even a
@@ -1078,198 +1055,49 @@ async function runLabelTravelCase(page: Page, label: string, probe: PrePauseProb
         return value;
       };
       const item = (labelMove.effect as KeyframeEffect).target!.closest('[data-transcript-key]')!;
-      let probeSink = 0;
-      if (probeKind === 'keyframes') {
-        for (const a of animations) {
-          const effect = a.effect as KeyframeEffect;
-          probeSink += effect.getKeyframes().length + Number(effect.getTiming().duration ?? 0);
-        }
-      } else if (probeKind === 'state') {
-        for (const a of animations) {
-          probeSink += (a.playState === 'running' ? 1 : 0) + (a.pending ? 2 : 0);
-        }
-      } else if (probeKind === 'clock') {
-        probeSink += Number(document.timeline?.currentTime ?? 0) + performance.now();
-      } else if (probeKind === 'fonts-imgs') {
-        const imgs = [...transcript.querySelectorAll('img')];
-        probeSink += (document.fonts?.size ?? 0) + (document.fonts?.status === 'loaded' ? 1 : 0)
-          + imgs.filter((img) => img.complete && img.naturalWidth > 0).length;
-      }
-      let samples: Array<{
-        index: number;
-        elapsed: number;
-        copies: [number, number];
-        title: [number, number] | null;
-        detail: unknown;
-      }>;
       try {
         animations.forEach((animation) => animation.pause());
         // Seek the real effects on one shared clock. Do not seek to their end (which would finish them).
         // This tests rendered interpolation, not just the presence of keyframes or a favorable rAF sample.
-        samples = Array.from({ length: 41 }, (_, index) => {
+        return Array.from({ length: 41 }, (_, index) => {
           const elapsed = duration * Math.min(index / 40, 0.999);
           saved.forEach(({ animation, start: began }) => { animation.currentTime = start + elapsed - Number(began); });
           const parts = ['icon', 'label'].map((key) => [...item.querySelectorAll(`[data-transcript-shared="${key}"]`)].filter((part) => opacity(part) > 0.05));
           const box = parts[1].length === 1 ? parts[1][0].getBoundingClientRect() : null;
-          const copies: [number, number] = [Math.max(...parts.map((nodes) => nodes.length)), Math.min(...parts.map((nodes) => nodes.length))];
-          const detail = copies[0] !== 1 || copies[1] !== 1
-            ? ['icon', 'label'].flatMap((key) => [...item.querySelectorAll(`[data-transcript-shared="${key}"]`)].map((node) => {
-              const cs = getComputedStyle(node);
-              const rect = node.getBoundingClientRect();
-              const nodeAnims = node.getAnimations().filter((a) => a.id === 'transcript-disclose').map((a) => ({
-                playState: a.playState,
-                ct: a.currentTime,
-                st: a.startTime,
-              }));
-              return {
-                el: describeEl(node),
-                ownOp: Number(cs.opacity),
-                effOp: Number(opacity(node).toFixed(4)),
-                translate: cs.translate,
-                rect: [Math.round(rect.left * 10) / 10, Math.round(rect.top * 10) / 10, Math.round(rect.width * 10) / 10, Math.round(rect.height * 10) / 10],
-                anims: nodeAnims,
-              };
-            }))
-            : null;
           return {
-            index,
-            elapsed: Number(elapsed.toFixed(3)),
-            copies,
+            copies: [Math.max(...parts.map((nodes) => nodes.length)), Math.min(...parts.map((nodes) => nodes.length))] as [number, number],
             title: box ? [box.left, box.top + box.height / 2] as [number, number] : null,
-            detail,
           };
         });
       } finally {
-        saved.forEach(({ animation, time, start: began }) => {
+        saved.forEach(({ animation, time, start }) => {
           animation.currentTime = time;
           animation.play();
-          animation.startTime = began;
+          animation.startTime = start;
         });
       }
-      // Everything below is read AFTER sampling so it cannot perturb the pre-pause state.
-      const imgs = [...transcript.querySelectorAll('img')];
-      const afterEnv = {
-        readAfterSampling: true,
-        probeKind,
-        probeSink: Number(probeSink.toFixed(1)),
-        duration,
-        labelMoveStartCaptured: start,
-        fontsStatus: document.fonts?.status ?? 'none',
-        fontsSize: document.fonts?.size ?? 0,
-        imgsTotal: imgs.length,
-        imgsIncomplete: imgs.filter((img) => !img.complete || img.naturalWidth === 0).length,
-        timelineNow: document.timeline?.currentTime ?? null,
-        perfNow: Number(performance.now().toFixed(1)),
-      };
-      const animDump = saved.map(({ animation, time, start: began }, i) => {
-        const effect = animation.effect as KeyframeEffect;
-        const kfs = effect.getKeyframes().map((kf) => ({
-          offset: kf.offset,
-          opacity: kf.opacity,
-          translate: kf.translate,
-          scale: kf.scale,
-          clipPath: kf.clipPath ? '<clip>' : undefined,
-        }));
-        return {
-          i,
-          target: describeEl(effect.target),
-          capturedTime: time,
-          capturedStart: began,
-          afterPlayState: animation.playState,
-          afterPending: animation.pending,
-          afterStart: animation.startTime,
-          dur: effect.getTiming().duration,
-          kfs,
-        };
-      });
-      const postFinallyAnims = saved.map(({ animation }, i) => ({
-        i,
-        target: describeEl((animation.effect as KeyframeEffect).target),
-        playState: animation.playState,
-        pending: animation.pending,
-        ct: animation.currentTime,
-        st: animation.startTime,
-      }));
-      return { afterEnv, animDump, samples, postFinallyAnims, preCloseAnims };
-    }, { control: `${CHIP} button[aria-expanded="${expanded}"]`, probeKind: probe, isClose: expanded });
-    const { samples } = diag;
-    const bad = samples.filter(({ copies }) => copies[0] !== 1 || copies[1] !== 1);
-    const dir = expanded ? 'closing' : 'opening';
-    if (diag.preCloseAnims) {
-      console.log(`[${label}] pre-close-click anims=${JSON.stringify(diag.preCloseAnims)}`);
-    }
-    console.log(`[${label}] dir=${dir} bad=${bad.length}/${samples.length} env=${JSON.stringify(diag.afterEnv)}`);
-    console.log(`[${label}] dir=${dir} post-finally anims=${JSON.stringify(diag.postFinallyAnims)}`);
-    diag.animDump.forEach((a) => {
-      console.log(`[${label}] dir=${dir} anim[${a.i}] target=${a.target} capStart=${a.capturedStart} capTime=${a.capturedTime} afterState=${a.afterPlayState} afterPending=${a.afterPending} afterStart=${a.afterStart} dur=${a.dur} kfs=${JSON.stringify(a.kfs)}`);
-    });
-    bad.slice(0, 8).forEach((s) => {
-      console.log(`[${label}] dir=${dir} bad[${s.index}] frac=${s.index}/40 elapsed=${s.elapsed}ms copies=${JSON.stringify(s.copies)} detail=${JSON.stringify(s.detail)}`);
-    });
+    }, `${CHIP} button[aria-expanded="${expanded}"]`);
     expectNoDoubledLabel(samples);
     const places = samples.map(({ title }) => title!);
     const apart = (a: [number, number], b: [number, number]) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]);
     const [start, end] = [places[0], places.at(-1)!];
     expect(apart(start, end)).toBeGreaterThan(2);
     expect(places.filter((place) => apart(place, start) > 1 && apart(place, end) > 1).length).toBeGreaterThanOrEqual(1);
-    await expect.poll(() => transcript(page).evaluate((el) => el.getAnimations({ subtree: true }).some((animation) => animation.id === 'transcript-disclose' && animation.playState === 'running'))).toBe(false);
-  }
-}
-
-test('the execution-process label travels between its pill and panel without jumping or doubling', async ({ page }) => {
-  page.on('console', (msg) => {
-    const text = msg.text();
-    if (text.startsWith('[transcriptMotion:fold]')) console.log(`[orig] ${text}`);
-  });
-  await runLabelTravelCase(page, 'orig', 'none');
-});
-
-test('diag: close-delay sweep without touching opening animations', async ({ page }) => {
-  const delays = [100, 150, 220, 300, 340, 360, 370, 380, 390, 400, 410, 420, 440];
-  let currentDelay = 0;
-  page.on('console', (msg) => {
-    const text = msg.text();
-    if (text.startsWith('[transcriptMotion:fold]')) console.log(`[sweep delay=${currentDelay}ms] ${text}`);
-  });
-  for (const delay of delays) {
-    currentDelay = delay;
-    await open(page, 'delay=0&activity=1&records=1&count=392');
-    const openStart = await page.evaluate(async (control) => {
-      const transcript = document.querySelector('[data-testid="chat-transcript"]')!;
-      const button = [...transcript.querySelectorAll<HTMLElement>(control)].at(-1)!;
-      button.click();
-      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
-      const anim = transcript.getAnimations({ subtree: true }).find((a) => a.id === 'transcript-disclose');
-      return anim ? Number(anim.startTime) : null;
-    }, `${CHIP} button[aria-expanded="false"]`);
-    await page.waitForTimeout(delay);
-    const result = await page.evaluate(async (control) => {
-      const transcript = document.querySelector('[data-testid="chat-transcript"]')!;
-      const button = [...transcript.querySelectorAll<HTMLElement>(control)].at(-1)!;
-      button.click();
-      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
-      const animations = transcript.getAnimations({ subtree: true }).filter((a) => a.id === 'transcript-disclose');
-      const op0 = (pred: (el: Element) => boolean) => {
-        const anim = animations.find((a) => {
-          const eff = a.effect as KeyframeEffect;
-          return eff.target && pred(eff.target) && eff.getKeyframes().some((kf) => 'opacity' in kf);
-        });
-        return anim ? (anim.effect as KeyframeEffect).getKeyframes()[0]?.opacity ?? null : null;
-      };
-      const closeStart = animations[0] ? Number(animations[0].startTime) : null;
-      return {
-        closeStart,
-        animCount: animations.length,
-        summaryFrameOp0: op0((el) => el.hasAttribute('data-transcript-summary-frame')),
-        iconShownOp0: op0((el) => el.matches('[data-transcript-shared="icon"]') && !el.closest('[data-transcript-summary]')),
-        iconTwinOp0: op0((el) => el.matches('[data-transcript-shared="icon"]') && !!el.closest('[data-transcript-summary]')),
-        labelShownOp0: op0((el) => el.matches('[data-transcript-shared="label"]') && !el.closest('[data-transcript-summary]')),
-        labelTwinOp0: op0((el) => el.matches('[data-transcript-shared="label"]') && !!el.closest('[data-transcript-summary]')),
-      };
-    }, `${CHIP} button[aria-expanded="true"]`);
-    const dt = openStart !== null && result.closeStart !== null ? Math.round(result.closeStart - openStart) : null;
-    const doubled = Number(result.labelShownOp0) > 0.05 && Number(result.labelTwinOp0) > 0.05;
-    console.log(`[sweep delay=${delay}ms] dt=${dt}ms doubled=${doubled} ${JSON.stringify(result)}`);
+    // Wait until the disclosure is fully at rest (matching transcriptMotion.ts `active()`: no
+    // `transcript-disclose` animation still running or held with `forwards`/`both` fill). Checking
+    // only `playState === 'running'` can race the finished `clipPath` animation before
+    // `dropClipWhenStill` cancels it, causing the next pass to read stale WebKit post-seek styles
+    // from the manipulated animations instead of starting from rest.
+    await expect.poll(() => transcript(page).evaluate((el) => el.getAnimations({ subtree: true }).some((animation) => (
+      animation.id === 'transcript-disclose'
+      && (
+        animation.playState === 'running'
+        || (
+          animation.playState === 'finished'
+          && (animation.effect?.getComputedTiming().fill === 'forwards' || animation.effect?.getComputedTiming().fill === 'both')
+        )
+      )
+    )))).toBe(false);
   }
 });
 
