@@ -52,6 +52,7 @@ ADAPTER = ROOT / "vibe/model_hub_runtime/adapter.py"
 CLIENT = ROOT / "vibe/model_hub_runtime/client.py"
 HUB_CLIENT = ROOT / "vibe/model_hub_client.py"
 UI_SERVER = ROOT / "vibe/ui_server.py"
+UI_MODEL_HUB_ROUTES = ROOT / "vibe/ui_model_hub_routes.py"
 INVOKE_CONTRACT = ROOT / "core/handlers/model_hub/adapter.py"
 # Every name a caller reaches the usage ledger's read through. Two processes
 # forbid reaching it the easy way for one reason -- the read blocks on the lock
@@ -1037,11 +1038,15 @@ def test_the_ledger_read_reaches_the_web_ui_awaited_and_off_the_compat_surface()
     # run in a threadpool worker -- occupies a UI worker for as long as the disk
     # takes. Awaiting it on the native surface is what keeps that cost on the
     # event loop's own terms.
-    tree = _tree(UI_SERVER)
-    parents = _parents(tree)
-    touches = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr in LEDGER_TOUCH_NAMES]
+    touches = []
+    for path in (UI_SERVER, UI_MODEL_HUB_ROUTES):
+        tree = _tree(path)
+        parents = _parents(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in LEDGER_TOUCH_NAMES:
+                touches.append((node, parents))
     assert touches
-    for touch in touches:
+    for touch, parents in touches:
         awaited = False
         native = False
         enclosing = touch
