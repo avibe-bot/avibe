@@ -158,7 +158,7 @@ def current_catalog(policy):
 def test_rc_selects_exact_manifest_ids_and_accounts_for_non_rc_without_running_deleting_or_faking():
     p = Policy.load()
     compiled = current_catalog(p)
-    assert Counter(p.categories.values()) == {'GATING': 654, 'NIGHTLY': 992}
+    assert Counter(p.categories.values()) == {'GATING': 654, 'NIGHTLY': 993}
     owners = {k: {m for m, (kind, _) in p.owners.items() if kind == k} for k in ('fixture', 'external', 'retired')}
 
     # RC mode runs the exact RC manifest set across 4 shards, with 0 Node fixture consumers.

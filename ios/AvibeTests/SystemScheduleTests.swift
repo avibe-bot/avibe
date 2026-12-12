@@ -1,5 +1,6 @@
 import EventKit
 import Foundation
+import SwiftUI
 import UIKit
 import XCTest
 @testable import Avibe
@@ -2916,6 +2917,264 @@ final class SystemScheduleTests: XCTestCase {
             canDefer: true
         )
         XCTAssertTrue(deviceChannelConfirmation.canDefer)
+    }
+
+    /// The confirmation sheet must hug its content height at default text size
+    /// (grabber at the top edge, no empty white bands above/below) and cap its
+    /// height with vertical scrolling at the largest accessibility text size.
+    @MainActor
+    func testConfirmationSheetSizesToContentAndScrollsAtLargestAccessibilitySize() async throws {
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let viewport = CGSize(width: 402, height: 874)
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.overrideUserInterfaceStyle = .light
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKeyAndVisible()
+        }
+
+        let now = try parseVectorDate("2026-12-12T08:00:00.000Z")
+        let fireAt = try parseVectorDate("2026-12-12T08:25:00.000Z")
+
+        struct SheetMeasurement {
+            let surfaceTopY: Int
+            let firstContentY: Int
+            let lastContentY: Int
+            let safeTopY: Int
+            let safeBottomY: Int
+            let bottomSafePixelWhite: Bool
+            let backdropPixelDimmedBlue: Bool
+            let scrollableViews: [(contentHeight: CGFloat, boundsHeight: CGFloat)]
+        }
+
+        func collectScrollViews(in view: UIView) -> [UIScrollView] {
+            var result: [UIScrollView] = []
+            if let scroll = view as? UIScrollView { result.append(scroll) }
+            for subview in view.subviews {
+                result.append(contentsOf: collectScrollViews(in: subview))
+            }
+            return result
+        }
+
+        func measure(
+            kind: SystemScheduleKind,
+            title: String,
+            timeZoneIdentifier: String = "Asia/Shanghai",
+            canDefer: Bool = true,
+            dynamicTypeSize: DynamicTypeSize
+        ) async throws -> SheetMeasurement {
+            let request = SystemScheduleRequest(
+                requestID: "dreq_0123456789abcdef0123456789abcdef",
+                operationID: "op_layout_test",
+                kind: kind,
+                title: title,
+                fireAt: fireAt,
+                timeZoneIdentifier: timeZoneIdentifier,
+                instanceID: "inst_1",
+                sessionID: "ses_1",
+                expiresAt: now.addingTimeInterval(300)
+            )
+            let confirmation = SystemScheduleConfirmation(
+                id: UUID(),
+                request: request,
+                instanceName: "alex",
+                isSubmitting: false,
+                canDefer: canDefer
+            )
+            let root = ZStack {
+                Color(red: 0, green: 0, blue: 1).ignoresSafeArea()
+                SystemScheduleConfirmationOverlay(
+                    confirmation: confirmation,
+                    now: now,
+                    confirm: {},
+                    cancel: {},
+                    deferConfirmation: {}
+                )
+            }
+            .environment(\.dynamicTypeSize, dynamicTypeSize)
+            .environment(\.locale, Locale(identifier: "zh_Hans"))
+
+            let container = UIViewController()
+            let host = UIHostingController(rootView: root)
+            container.addChild(host)
+            container.view.addSubview(host.view)
+            host.view.translatesAutoresizingMaskIntoConstraints = true
+            host.view.autoresizingMask = []
+            host.view.frame = CGRect(origin: .zero, size: viewport)
+            host.didMove(toParent: container)
+            window.rootViewController = container
+            container.view.layoutIfNeeded()
+
+            // Ensure iPhone 17 Pro safe-area insets (top >= 62, bottom >= 34)
+            // even if another simulator model runs the suite.
+            let currentInsets = host.view.safeAreaInsets
+            host.additionalSafeAreaInsets = UIEdgeInsets(
+                top: max(0, 62 - currentInsets.top),
+                left: 0,
+                bottom: max(0, 34 - currentInsets.bottom),
+                right: 0
+            )
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            host.view.layoutIfNeeded()
+
+            let width = Int(viewport.width)
+            let height = Int(viewport.height)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds, format: format).image { _ in
+                XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true))
+            }
+            let cgImage = try XCTUnwrap(image.cgImage)
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let context = try XCTUnwrap(CGContext(
+                data: &pixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            func rgb(_ x: Int, _ y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+                let offset = (y * width + x) * 4
+                return (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+            }
+            func isSheetWhite(_ c: (r: UInt8, g: UInt8, b: UInt8)) -> Bool {
+                c.r >= 246 && c.g >= 246 && c.b >= 246
+            }
+
+            let safeTopY = Int(host.view.safeAreaInsets.top.rounded())
+            let safeBottomY = height - Int(host.view.safeAreaInsets.bottom.rounded())
+            let centerX = width / 2
+
+            let surfaceTopY = try XCTUnwrap(
+                (0..<safeBottomY).first { isSheetWhite(rgb(centerX, $0)) },
+                "Expected white confirmation sheet surface in rendered frame"
+            )
+
+            // Scan strictly inside the 28 pt top corner radius so rounded corners
+            // never register as sheet content.
+            var firstContentY: Int?
+            var lastContentY: Int?
+            for y in surfaceTopY..<safeBottomY {
+                var rowHasContent = false
+                for x in 32..<(width - 32) {
+                    let c = rgb(x, y)
+                    if min(c.r, min(c.g, c.b)) < 238 {
+                        rowHasContent = true
+                        break
+                    }
+                }
+                if rowHasContent {
+                    if firstContentY == nil { firstContentY = y }
+                    lastContentY = y
+                }
+            }
+
+            let bottomPixel = rgb(centerX, height - 4)
+            let backdropY = max(1, surfaceTopY - 60)
+            let backdropPixel = rgb(centerX, backdropY)
+            let scrollViews = collectScrollViews(in: host.view).map {
+                (contentHeight: $0.contentSize.height, boundsHeight: $0.bounds.height)
+            }
+
+            return SheetMeasurement(
+                surfaceTopY: surfaceTopY,
+                firstContentY: try XCTUnwrap(firstContentY, "Expected visible content inside sheet"),
+                lastContentY: try XCTUnwrap(lastContentY, "Expected visible content inside sheet"),
+                safeTopY: safeTopY,
+                safeBottomY: safeBottomY,
+                bottomSafePixelWhite: isSheetWhite(bottomPixel),
+                backdropPixelDimmedBlue: backdropPixel.r < 30 && backdropPixel.b > 100,
+                scrollableViews: scrollViews
+            )
+        }
+
+        // Default text size (alarm & reminder, deferrable and non-deferrable):
+        // sheet must hug its content rather than expanding to max height.
+        for kind in SystemScheduleKind.allCases {
+            for canDefer in [true, false] {
+                let m = try await measure(
+                    kind: kind,
+                    title: "Avibe 闹钟测试",
+                    canDefer: canDefer,
+                    dynamicTypeSize: .large
+                )
+                let surfaceSafeHeight = m.safeBottomY - m.surfaceTopY
+                let contentHeight = m.lastContentY - m.firstContentY
+                let topBlankGap = m.firstContentY - m.surfaceTopY
+                let bottomBlankGap = m.safeBottomY - m.lastContentY
+                let maxSheetHeight = (m.safeBottomY - m.safeTopY) - 20
+
+                XCTAssertLessThanOrEqual(
+                    topBlankGap,
+                    canDefer ? 24 : 44,
+                    "\(kind) canDefer=\(canDefer): top content must sit at top edge of sheet (topBlankGap=\(topBlankGap))"
+                )
+                XCTAssertLessThanOrEqual(
+                    bottomBlankGap,
+                    32,
+                    "\(kind) canDefer=\(canDefer): no blank band below action buttons (bottomBlankGap=\(bottomBlankGap))"
+                )
+                XCTAssertLessThanOrEqual(
+                    surfaceSafeHeight - contentHeight,
+                    canDefer ? 48 : 68,
+                    "\(kind) canDefer=\(canDefer): surface height (\(surfaceSafeHeight)) must match content height (\(contentHeight)) plus paddings"
+                )
+                XCTAssertLessThan(
+                    surfaceSafeHeight,
+                    maxSheetHeight - 150,
+                    "\(kind) canDefer=\(canDefer): default-size sheet must not expand to maxSheetHeight (\(maxSheetHeight)); got \(surfaceSafeHeight)"
+                )
+                XCTAssertTrue(
+                    m.bottomSafePixelWhite,
+                    "\(kind) canDefer=\(canDefer): sheet surface must extend under the bottom safe area"
+                )
+                XCTAssertTrue(
+                    m.backdropPixelDimmedBlue,
+                    "\(kind) canDefer=\(canDefer): dimmed backdrop must remain visible above the compact sheet"
+                )
+                XCTAssertTrue(
+                    m.scrollableViews.allSatisfy { $0.contentHeight <= $0.boundsHeight + 1 },
+                    "\(kind) canDefer=\(canDefer): default text size should not require scrolling"
+                )
+            }
+        }
+
+        // Largest accessibility size (AX5) with a 3-line title and cross-TZ badge:
+        // sheet must cap at safe top + 20 pt and scroll vertically instead of overflowing.
+        let ax5 = try await measure(
+            kind: .alarm,
+            title: "和纽约团队同步发布并核对跨时区值班交接清单与全部回滚预案，确保窗口内稳定运行",
+            timeZoneIdentifier: "America/New_York",
+            dynamicTypeSize: .accessibility5
+        )
+        XCTAssertGreaterThanOrEqual(
+            ax5.surfaceTopY,
+            ax5.safeTopY + 18,
+            "AX5 sheet must stay below the 20 pt top margin (surfaceTopY=\(ax5.surfaceTopY), safeTopY=\(ax5.safeTopY))"
+        )
+        XCTAssertLessThanOrEqual(
+            ax5.firstContentY - ax5.surfaceTopY,
+            24,
+            "AX5 grabber must stay at the top edge of the sheet"
+        )
+        XCTAssertTrue(
+            ax5.scrollableViews.contains { $0.contentHeight > $0.boundsHeight + 1 },
+            "AX5 overflowing content must scroll vertically (scrollViews=\(ax5.scrollableViews))"
+        )
     }
 
     /// When a second claimed request arrives for the same operationID, intent,
