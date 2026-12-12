@@ -1193,23 +1193,60 @@ async function runLabelTravelCase(page: Page, label: string, probe: PrePauseProb
 }
 
 test('the execution-process label travels between its pill and panel without jumping or doubling', async ({ page }) => {
+  page.on('console', (msg) => {
+    const text = msg.text();
+    if (text.startsWith('[transcriptMotion:fold]')) console.log(`[orig] ${text}`);
+  });
   await runLabelTravelCase(page, 'orig', 'none');
 });
 
-test('diag (a): execution-process label with pre-pause getKeyframes + getTiming', async ({ page }) => {
-  await runLabelTravelCase(page, 'probe-a-keyframes', 'keyframes');
-});
-
-test('diag (b): execution-process label with pre-pause playState + pending', async ({ page }) => {
-  await runLabelTravelCase(page, 'probe-b-state', 'state');
-});
-
-test('diag (c): execution-process label with pre-pause timeline + performance.now', async ({ page }) => {
-  await runLabelTravelCase(page, 'probe-c-clock', 'clock');
-});
-
-test('diag (d): execution-process label with pre-pause fonts + images', async ({ page }) => {
-  await runLabelTravelCase(page, 'probe-d-fonts-imgs', 'fonts-imgs');
+test('diag: close-delay sweep without touching opening animations', async ({ page }) => {
+  const delays = [380, 420, 440, 450, 460, 480, 500, 520, 560, 700];
+  let currentDelay = 0;
+  page.on('console', (msg) => {
+    const text = msg.text();
+    if (text.startsWith('[transcriptMotion:fold]')) console.log(`[sweep delay=${currentDelay}ms] ${text}`);
+  });
+  for (const delay of delays) {
+    currentDelay = delay;
+    await open(page, 'delay=0&activity=1&records=1&count=392');
+    const openStart = await page.evaluate(async (control) => {
+      const transcript = document.querySelector('[data-testid="chat-transcript"]')!;
+      const button = [...transcript.querySelectorAll<HTMLElement>(control)].at(-1)!;
+      button.click();
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+      const anim = transcript.getAnimations({ subtree: true }).find((a) => a.id === 'transcript-disclose');
+      return anim ? Number(anim.startTime) : null;
+    }, `${CHIP} button[aria-expanded="false"]`);
+    await page.waitForTimeout(delay);
+    const result = await page.evaluate(async (control) => {
+      const transcript = document.querySelector('[data-testid="chat-transcript"]')!;
+      const button = [...transcript.querySelectorAll<HTMLElement>(control)].at(-1)!;
+      button.click();
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+      const animations = transcript.getAnimations({ subtree: true }).filter((a) => a.id === 'transcript-disclose');
+      const op0 = (pred: (el: Element) => boolean) => {
+        const anim = animations.find((a) => {
+          const eff = a.effect as KeyframeEffect;
+          return eff.target && pred(eff.target) && eff.getKeyframes().some((kf) => 'opacity' in kf);
+        });
+        return anim ? (anim.effect as KeyframeEffect).getKeyframes()[0]?.opacity ?? null : null;
+      };
+      const closeStart = animations[0] ? Number(animations[0].startTime) : null;
+      return {
+        closeStart,
+        animCount: animations.length,
+        summaryFrameOp0: op0((el) => el.hasAttribute('data-transcript-summary-frame')),
+        iconShownOp0: op0((el) => el.matches('[data-transcript-shared="icon"]') && !el.closest('[data-transcript-summary]')),
+        iconTwinOp0: op0((el) => el.matches('[data-transcript-shared="icon"]') && !!el.closest('[data-transcript-summary]')),
+        labelShownOp0: op0((el) => el.matches('[data-transcript-shared="label"]') && !el.closest('[data-transcript-summary]')),
+        labelTwinOp0: op0((el) => el.matches('[data-transcript-shared="label"]') && !!el.closest('[data-transcript-summary]')),
+      };
+    }, `${CHIP} button[aria-expanded="true"]`);
+    const dt = openStart !== null && result.closeStart !== null ? Math.round(result.closeStart - openStart) : null;
+    const doubled = Number(result.labelShownOp0) > 0.05 && Number(result.labelTwinOp0) > 0.05;
+    console.log(`[sweep delay=${delay}ms] dt=${dt}ms doubled=${doubled} ${JSON.stringify(result)}`);
+  }
 });
 
 test('an execution-process chip opens to its panel as the rows below make room, and closes back into its pill', async ({ page }) => {

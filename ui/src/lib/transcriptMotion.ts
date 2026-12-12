@@ -922,12 +922,41 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
   const next = stays && !reduced && after ? nextItem(after) : null;
   const trail = stays && !reduced ? trailingOf(stays, nodes) : [];
   const prior = disclosing.get(first);
+  const nowDiag = clockNow();
+  const priorActive = active(prior);
+  if (prior) {
+    const runningAnims = prior.animations
+      .map((a, i) => ({
+        i,
+        playState: a.playState,
+        pending: a.pending,
+        ct: a.currentTime,
+        st: a.startTime,
+        dur: a.effect?.getTiming().duration,
+        fill: a.effect?.getComputedTiming().fill,
+        connected: (a.effect as KeyframeEffect).target?.isConnected ?? false,
+        shared: (a.effect as KeyframeEffect).target?.getAttribute(SHARED_ATTRIBUTE) ?? null,
+        inSummary: !!(a.effect as KeyframeEffect).target?.closest(`[${SUMMARY_ATTRIBUTE}]`),
+      }))
+      .filter((a) => a.playState === 'running' || (a.playState === 'finished' && (a.fill === 'forwards' || a.fill === 'both') && a.connected));
+    const activeMoves = [...prior.moves.values()]
+      .filter((share) => !shareOver(share, nowDiag))
+      .map((share) => ({ start: share.start, duration: share.duration, hold: !!share.hold, from: share.from, to: share.to }));
+    console.log(
+      `[transcriptMotion:fold] priorActive=${priorActive} nodesMatch=${prior.nodes.length === nodes.length} now=${nowDiag.toFixed(1)} timeline=${document.timeline?.currentTime} perfNow=${performance.now().toFixed(1)} runningAnims=${JSON.stringify(runningAnims)} activeMoves=${JSON.stringify(activeMoves)}`,
+    );
+  } else {
+    console.log(
+      `[transcriptMotion:fold] priorActive=false hasPrior=false now=${nowDiag.toFixed(1)} timeline=${document.timeline?.currentTime} perfNow=${performance.now().toFixed(1)}`,
+    );
+  }
   let entry: Disclosing;
   let from: State;
-  if (active(prior) && prior.nodes.length === nodes.length) {
-    entry = prior;
+  if (priorActive && prior!.nodes.length === nodes.length) {
+    entry = prior!;
     entry.watch?.disconnect();
     from = drawnState(entry);
+    console.log(`[transcriptMotion:fold] drawnState=${JSON.stringify({ edge: from.edge, content: from.content, copy: from.copy, late: from.late, head: from.head, shared: from.shared })}`);
     // What it holds may have grown or shrunk since it started (a member's body opened inside a group that is
     // still opening): its room, and how far the rows below rise, are measured again; everything starts from
     // where it is drawn.
