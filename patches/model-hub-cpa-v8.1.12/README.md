@@ -98,6 +98,24 @@ candidate's `build.patches`; patches 8 and 9 are part of the source and are not
 applied again. The content profile stays default-off and is enabled with
 `content-profile: agy` together with `client-profile: cli`.
 
+## Native Responses candidate on the same fork
+
+`model-hub-engine-v8.1.12-4` keeps the `-2` source commit and applies the
+same first seven patches. It then applies, in order:
+
+1. `native-responses-websocket.patch`: opt-in native Responses v1 with a
+   route-bound, single-write continuation and local receipts.
+2. `native-upstream-error.patch`: distinguish a provably rejected parent
+   from an ambiguous write and preserve structured upstream errors.
+3. `native-provider-boundary-v2.patch`: separately negotiate v2, remove
+   the local `event_id` only at provider egress, and associate provider
+   reads with the active turn on the physical socket. Keep v1's READY
+   shape and provider-facing `event_id` unchanged.
+
+These are build-time patches from Avibe commit `094b204a94f1d19cf55e719996387844d5682627`,
+not changes to the fork. The `-4` candidate record does not change which
+engine Avibe bundles or enable the native path.
+
 The primary retry-header checks on the patched source are
 `TestClaudeExecutor_ErrorCarriesRetryHeaders`,
 `TestClaudeExecutorFastHTTPDecodeErrorKeepsRetryHeaders`,
