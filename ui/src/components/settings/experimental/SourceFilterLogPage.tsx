@@ -310,7 +310,6 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   const handleConfirmClearAll = async () => {
     setClearingAll(true);
     setClearError(false);
-    retirePendingLogRequests();
     try {
       await sourceFilterLogApi.clearAll();
       retirePendingLogRequests();

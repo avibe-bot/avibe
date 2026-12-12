@@ -216,6 +216,65 @@ describe('SettingsSourceFilterLogPage', () => {
     expect(screen.getByText('网页读取')).toBeTruthy();
   });
 
+  it('keeps an in-flight detail fetch alive when clear-all fails', async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      let resolveDetail: ((value: Response) => void) | null = null;
+      let detailSignal: AbortSignal | undefined;
+      apiFetch.mockImplementation((path: string, init?: RequestInit) => {
+        if (path === '/api/settings/experimental/source-filter') {
+          return Promise.resolve(jsonResponse({ ok: true, enabled: true, mode: 'simple', dir: '', hooks: {}, scope: 'all', session_ids: [], selected_sessions: [] }));
+        }
+        if (path === '/api/settings/experimental/source-filter/log' && init?.method === 'DELETE') {
+          return Promise.resolve(jsonResponse({ ok: false, error: 'clear_failed' }, 500));
+        }
+        if (path === '/api/settings/experimental/source-filter/log/log_1') {
+          detailSignal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolveDetail = resolve;
+          });
+        }
+        return Promise.resolve(jsonResponse({
+          ok: true,
+          contract_version: 1,
+          entries: SAMPLE_ENTRIES,
+          next_cursor: null,
+          count: 2,
+          bytes: 4096,
+          max_entries: 200,
+          max_days: 7,
+        }));
+      });
+
+      await renderLogPage('/settings/experimental/source-filter/log', 'zh');
+      await screen.findByText('网页读取');
+      await waitFor(() => expect(resolveDetail).not.toBeNull());
+
+      // Confirm clear while detail fetch is still pending, and let DELETE fail.
+      fireEvent.click(screen.getByRole('button', { name: '清空' }));
+      fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
+      await screen.findByRole('alert');
+      expect(detailSignal?.aborted).toBe(false);
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+
+      // Detail fetch was not aborted and resolves cleanly without getting stuck on a spinner.
+      resolveDetail!(jsonResponse({ ok: true, contract_version: 1, entry: SAMPLE_DETAILS.log_1 }));
+      await screen.findByText(/limit: 1000/);
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
+
   it('discards stale load-more pagination responses when the outcome filter changes', async () => {
     let resolveLoadMore: ((value: Response) => void) | null = null;
     let loadMoreSignal: AbortSignal | undefined;
