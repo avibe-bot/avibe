@@ -36,7 +36,7 @@ from core.live_database_files import read_non_database_bytes, require_non_databa
 from core.agent_core.messages import IMAGE_MIME_TYPES, HostedImage, ImageBlock
 from core.agent_core.tools.read import detect_supported_image_mime_type
 from storage import media_service
-from storage.models import agent_sessions
+from storage.models import agent_sessions, media_objects
 
 _EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 #: How old a file no row registers must be before ``sweep`` removes it: longer than any Turn holds a save it has not
@@ -157,8 +157,8 @@ class MediaSnapshots:
         and each leftover temporary file that old; return how many files and bytes went (#2588). Run off the loop.
 
         Only the root's own names are considered, and only regular files: a link, a directory, or a file someone else
-        put there is never touched. Each file is checked with one indexed lookup, under both its path and its resolved
-        path, the two forms a row registers.
+        put there is never touched. Check the indexed local paths first. Following a move, the same content name
+        can still be registered under a different directory, even if this home never recorded its old location.
         """
 
         cutoff = time.time() - grace_s
@@ -167,6 +167,7 @@ class MediaSnapshots:
             entries = list(os.scandir(self._root))
         except FileNotFoundError:
             return 0, 0
+        registered_names: set[str] | None = None
         with self._engine.connect() as conn:
             for entry in entries:
                 temporary = _TEMP_NAME.fullmatch(entry.name) is not None
@@ -175,8 +176,19 @@ class MediaSnapshots:
                 path = Path(entry.path)
                 if self._stale(path, cutoff) is None:
                     continue
-                if not temporary and media_service.is_registered_path(conn, {str(path), str(path.resolve())}):
-                    continue
+                if not temporary:
+                    if media_service.is_registered_path(conn, {str(path), str(path.resolve())}):
+                        continue
+                    if registered_names is None:
+                        # Stream the column once; retain only snapshot names in this directory. A moved
+                        # registration may use the other OS's separator, and a revoked token still counts.
+                        candidates = {e.name for e in entries if _STORED_NAME.fullmatch(e.name)}
+                        with conn.execute(select(media_objects.c.local_path)) as rows:
+                            registered_names = candidates.intersection(
+                                p.replace('\\', '/').rsplit('/', 1)[-1] for p in rows.scalars() if isinstance(p, str)
+                            )
+                    if entry.name in registered_names:
+                        continue
                 # Looked at again as it goes, under the lock a save reuses a file under: one that reused it since has
                 # made it new (``_store``).
                 with _ROOT_LOCK:
