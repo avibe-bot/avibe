@@ -268,10 +268,13 @@ export const SettingsLayout: React.FC = () => {
   const [channelSettingsVisible, setChannelSettingsVisible] = useState(false);
   const atRoot = location.pathname === '/settings' || location.pathname === '/settings/';
   const isModelHub = pathMatches(location.pathname, '/settings/models');
+  const currentSettingsPath = normalizedSettingsPath(location.pathname);
+  const isSourceFilterFluid = currentSettingsPath === '/settings/experimental/source-filter'
+    || pathMatches(location.pathname, '/settings/experimental/source-filter/log');
   // Settings is a standalone page: ordinary sections use one 944px outer
   // frame with an 880px content column after 32px desktop padding. Model Hub
-  // keeps its full route-pane width and its own full-height surface.
-  const isFluidContent = isModelHub;
+  // and the source-filter / rewrite-log workspace keep the full route-pane width.
+  const isFluidContent = isModelHub || isSourceFilterFluid;
 
   useEffect(() => {
     if (!capabilities.can_manage_instance) return;
@@ -339,9 +342,16 @@ export const SettingsLayout: React.FC = () => {
 
   const mobileBackTarget = useMemo(() => {
     if (atRoot || setupOrigin) return '/';
+    const normalized = normalizedSettingsPath(location.pathname);
+    if (normalized.startsWith('/settings/experimental/source-filter/log/')) {
+      return '/settings/experimental/source-filter/log';
+    }
+    if (normalized === '/settings/experimental/source-filter/log') {
+      return '/settings/experimental/source-filter';
+    }
     const activeSection = activeTrail.at(-1);
     if (!activeSection) return '/settings';
-    return normalizedSettingsPath(location.pathname) === normalizedSettingsPath(activeSection.path)
+    return normalized === normalizedSettingsPath(activeSection.path)
       ? '/settings'
       : activeSection.path;
   }, [activeTrail, atRoot, location.pathname, setupOrigin]);

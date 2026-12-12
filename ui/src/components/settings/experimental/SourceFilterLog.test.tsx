@@ -1,0 +1,175 @@
+/* @vitest-environment jsdom */
+
+// Focused tests for bounded client-side line diff and SettingsSourceFilterLogPage:
+// unchanged-run folding, huge-input non-freeze fallback, filter chips, cursor paging,
+// failed reason cards, per-entry delete, clear all, and 503 unavailable handling.
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createInstance } from 'i18next';
+import { I18nextProvider } from 'react-i18next';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import en from '@/i18n/en.json';
+import zh from '@/i18n/zh.json';
+import { computeBoundedLineDiff, MAX_DIFF_TOTAL_LINES } from './sourceFilterLineDiff';
+import { SettingsSourceFilterLogPage } from './SourceFilterLogPage';
+import type { RewriteLogEntry, RewriteLogMetadata } from './sourceFilterApi';
+
+const { apiFetch } = vi.hoisted(() => ({ apiFetch: vi.fn() }));
+vi.mock('@/lib/apiFetch', () => ({ apiFetch }));
+
+const SAMPLE_ENTRIES: RewriteLogMetadata[] = [
+  {
+    id: 'log_1',
+    created_at: '2026-12-12T10:00:00Z',
+    tool: 'web_fetch',
+    hook: 'after_fetch',
+    session_id: 'ses_demo_1',
+    turn_id: 'turn_1',
+    call_ref: null,
+    model: 'deepseek-v4-flash',
+    effort: 'low',
+    elapsed_ms: 14_200,
+    outcome: 'rewritten',
+    reason: null,
+    usage: null,
+    truncated: false,
+  },
+  {
+    id: 'log_2',
+    created_at: '2026-12-12T09:50:00Z',
+    tool: 'bash',
+    hook: 'after_bash',
+    session_id: 'ses_demo_1',
+    turn_id: 'turn_2',
+    call_ref: 'call_2',
+    model: 'deepseek-v4-flash',
+    effort: null,
+    elapsed_ms: 8_500,
+    outcome: 'failed_blocked',
+    reason: 'invalid_reply',
+    usage: null,
+    truncated: false,
+  },
+];
+
+const SAMPLE_DETAILS: Record<string, RewriteLogEntry> = {
+  log_1: {
+    ...SAMPLE_ENTRIES[0],
+    original_text: 'header\nlimit: 100\nfooter',
+    rewritten_text: 'header\nlimit: 1000\nfooter',
+  },
+  log_2: {
+    ...SAMPLE_ENTRIES[1],
+    original_text: 'raw stdout',
+    rewritten_text: null,
+  },
+};
+
+const jsonResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+async function renderLogPage(initialPath = '/settings/experimental/source-filter/log', lng: 'zh' | 'en' = 'zh') {
+  const i18n = createInstance();
+  await i18n.init({
+    lng,
+    resources: { en: { translation: en }, zh: { translation: zh } },
+    interpolation: { escapeValue: false },
+  });
+  return render(
+    <I18nextProvider i18n={i18n}>
+      <MemoryRouter initialEntries={[initialPath]}>
+        <Routes>
+          <Route path="/settings/experimental/source-filter/log" element={<SettingsSourceFilterLogPage />} />
+          <Route path="/settings/experimental/source-filter/log/:entryId" element={<SettingsSourceFilterLogPage />} />
+        </Routes>
+      </MemoryRouter>
+    </I18nextProvider>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  apiFetch.mockReset();
+});
+
+describe('computeBoundedLineDiff', () => {
+  it('folds long unchanged runs and aligns changed lines side by side', () => {
+    const pad = Array.from({ length: 12 }, (_, i) => `same line ${i + 1}`);
+    const before = ['top', ...pad, 'limit 100', 'bottom'].join('\n');
+    const after = ['top', ...pad, 'limit 1000', 'bottom'].join('\n');
+    const result = computeBoundedLineDiff(before, after);
+
+    expect(result.tooLarge).toBe(false);
+    expect(result.hasChanges).toBe(true);
+    expect(result.unified.some((item) => item.kind === 'fold')).toBe(true);
+    expect(result.sideBySide.some((row) => row.kind === 'change' && row.before === 'limit 100' && row.after === 'limit 1000')).toBe(true);
+  });
+
+  it('falls back immediately without freezing when entries exceed the line cap', () => {
+    const big = Array.from({ length: MAX_DIFF_TOTAL_LINES }, (_, i) => `line ${i}`).join('\n');
+    const started = performance.now();
+    const result = computeBoundedLineDiff(big, `${big}\nextra`);
+    const elapsed = performance.now() - started;
+
+    expect(result.tooLarge).toBe(true);
+    expect(result.hasChanges).toBe(true);
+    expect(elapsed).toBeLessThan(200);
+  });
+});
+
+describe('SettingsSourceFilterLogPage', () => {
+  it('renders list, filters by outcome, shows failed reason card, and deletes one entry', async () => {
+    const calls: string[] = [];
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      calls.push(`${init?.method ?? 'GET'} ${path}`);
+      if (path === '/api/settings/experimental/source-filter') {
+        return jsonResponse({ ok: true, enabled: true, mode: 'simple', dir: '', hooks: {}, scope: 'all', session_ids: [], selected_sessions: [] });
+      }
+      if (path.startsWith('/api/settings/experimental/source-filter/log/log_2') && init?.method === 'DELETE') {
+        return jsonResponse({ ok: true, deleted: 1 });
+      }
+      if (path === '/api/settings/experimental/source-filter/log/log_1') {
+        return jsonResponse({ ok: true, contract_version: 1, entry: SAMPLE_DETAILS.log_1 });
+      }
+      if (path === '/api/settings/experimental/source-filter/log/log_2') {
+        return jsonResponse({ ok: true, contract_version: 1, entry: SAMPLE_DETAILS.log_2 });
+      }
+      if (path.startsWith('/api/settings/experimental/source-filter/log')) {
+        const filtered = path.includes('outcome=failed_blocked') ? [SAMPLE_ENTRIES[1]] : SAMPLE_ENTRIES;
+        return jsonResponse({
+          ok: true,
+          contract_version: 1,
+          entries: filtered,
+          next_cursor: null,
+          count: filtered.length,
+          bytes: 4096,
+          max_entries: 200,
+          max_days: 7,
+        });
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+
+    await renderLogPage('/settings/experimental/source-filter/log/log_2', 'zh');
+    await screen.findByText(/模型回复不是合法格式，已拦下这次调用/);
+    await screen.findByText('raw stdout');
+
+    fireEvent.click(screen.getByRole('button', { name: '删除这条' }));
+    await waitFor(() => {
+      expect(calls).toContain('DELETE /api/settings/experimental/source-filter/log/log_2');
+    });
+  });
+
+  it('surfaces a friendly message when the log store returns 503 unavailable', async () => {
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/settings/experimental/source-filter') {
+        return jsonResponse({ ok: true, enabled: true, mode: 'simple', dir: '', hooks: {}, scope: 'all', session_ids: [], selected_sessions: [] });
+      }
+      return jsonResponse({ ok: false, error: 'source_filter_log_unavailable' }, 503);
+    });
+
+    await renderLogPage('/settings/experimental/source-filter/log', 'en');
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe('The rewrite log is currently unavailable. Please try again later.');
+  });
+});

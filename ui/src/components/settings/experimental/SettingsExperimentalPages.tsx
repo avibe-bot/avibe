@@ -3,7 +3,7 @@
 // is the first experiment (`docs/plans/vibey-source-filter-hooks.md`): the owner's tool hooks,
 // scoped to selected Vibey sessions or all Vibey sessions. Script names open the existing Editor
 // app; this page never uploads, creates or runs code. Details live in the guide.
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, Filter, MessageSquareReply, TriangleAlert } from 'lucide-react';
@@ -25,8 +25,12 @@ import {
   SourceFilterApiError,
   sourceFilterApi,
   sourceFilterGuideUrl,
+  sourceFilterLogApi,
+  type RewriteLogMetadata,
   type SourceFilterHook,
+  type SourceFilterMode,
   type SourceFilterScope,
+  type SourceFilterSimpleConfig,
   type SourceFilterStatus,
 } from './sourceFilterApi';
 import {
@@ -35,12 +39,15 @@ import {
   SourceFilterScopePanel,
 } from './SourceFilterScopePanel';
 import { SessionWhitelistPickerDialog } from './SessionWhitelistPickerDialog';
+import { SourceFilterSimplePanel } from './SourceFilterSimplePanel';
+import { SourceFilterRecentPanel } from './SourceFilterRecentPanel';
 
 export const SOURCE_FILTER_PATH = '/settings/experimental/source-filter';
 
 function useSourceFilter() {
   const [status, setStatus] = useState<SourceFilterStatus | null>(null);
   const [errorKind, setErrorKind] = useState<'load' | 'save' | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const statusRef = useRef<SourceFilterStatus | null>(null);
   const liveRef = useRef(true);
@@ -80,10 +87,14 @@ function useSourceFilter() {
           statusRef.current = next;
           setStatus(next);
           setErrorKind(null);
+          setErrorCode(null);
         }
         return next;
       } catch (cause) {
-        if (liveRef.current && !options?.suppressPageError) setErrorKind('save');
+        if (liveRef.current && !options?.suppressPageError) {
+          setErrorKind('save');
+          setErrorCode(cause instanceof SourceFilterApiError ? cause.code : null);
+        }
         throw cause;
       } finally {
         pendingMutations.current -= 1;
@@ -94,8 +105,16 @@ function useSourceFilter() {
     return task;
   }, []);
 
-  const setEnabled = useCallback((enabled: boolean) => (
-    enqueueMutation(() => sourceFilterApi.setEnabled(enabled))
+  const setEnabled = useCallback((enabled: boolean, mode?: SourceFilterMode) => (
+    enqueueMutation(() => sourceFilterApi.setEnabled(enabled, mode))
+  ), [enqueueMutation]);
+
+  const setMode = useCallback((mode: SourceFilterMode) => (
+    enqueueMutation(() => sourceFilterApi.setMode(mode))
+  ), [enqueueMutation]);
+
+  const setSimple = useCallback((simple: SourceFilterSimpleConfig, options?: { suppressPageError?: boolean }) => (
+    enqueueMutation(() => sourceFilterApi.setSimple(simple), options)
   ), [enqueueMutation]);
 
   const setScope = useCallback((scope: SourceFilterScope) => (
@@ -115,7 +134,18 @@ function useSourceFilter() {
     })
   ), [enqueueMutation]);
 
-  return { status, errorKind, saving, setEnabled, setScope, setSessionIds, removeSessionId };
+  return {
+    status,
+    errorKind,
+    errorCode,
+    saving,
+    setEnabled,
+    setMode,
+    setSimple,
+    setScope,
+    setSessionIds,
+    removeSessionId,
+  };
 }
 
 function useBotRepliesSetting() {
@@ -309,19 +339,127 @@ export const SourceFilterScriptsPanel: React.FC<{
   );
 };
 
-export const SettingsSourceFilterPage: React.FC = () => {
+const SourceFilterModeSwitch: React.FC<{
+  mode: SourceFilterMode;
+  disabled: boolean;
+  onChange: (next: SourceFilterMode) => void;
+}> = ({ mode, disabled, onChange }) => {
+  const { t } = useTranslation();
+  return (
+    <SettingsPanel
+      title={t('settings.experimental.sourceFilter.mode.title')}
+      description={t('settings.experimental.sourceFilter.mode.hint')}
+    >
+      <div className="px-5 py-3.5">
+        <div
+          role="radiogroup"
+          aria-label={t('settings.experimental.sourceFilter.mode.ariaLabel')}
+          className="inline-grid w-full max-w-md grid-cols-2 rounded-xl border border-border bg-wash/60 p-1"
+        >
+          {(['simple', 'scripts'] as readonly SourceFilterMode[]).map((option) => {
+            const active = mode === option;
+            return (
+              <button
+                key={option}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={disabled}
+                data-source-filter-mode={option}
+                onClick={() => {
+                  if (!active) onChange(option);
+                }}
+                className={clsx(
+                  'min-h-10 rounded-lg px-3 text-[13px] font-medium transition',
+                  active
+                    ? 'bg-surface text-foreground shadow-sm'
+                    : 'text-muted hover:text-foreground',
+                  disabled && 'cursor-not-allowed opacity-60',
+                )}
+              >
+                {t(`settings.experimental.sourceFilter.mode.${option}`)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </SettingsPanel>
+  );
+};
+
+export interface SettingsSourceFilterPageProps {
+  /** Design-frame helper: open the model picker initially (always false in app routes). */
+  defaultModelPickerOpen?: boolean;
+  /** Design-frame helper: expand the fixed rules block initially (always false in app routes). */
+  defaultRulesExpanded?: boolean;
+}
+
+export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> = ({
+  defaultModelPickerOpen = false,
+  defaultRulesExpanded = false,
+}) => {
   const { t, i18n } = useTranslation();
-  const { status, errorKind, saving, setEnabled, setScope, setSessionIds, removeSessionId } = useSourceFilter();
+  const {
+    status,
+    errorKind,
+    saving,
+    setEnabled,
+    setMode,
+    setSimple,
+    setScope,
+    setSessionIds,
+    removeSessionId,
+  } = useSourceFilter();
   const [copied, setCopied] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
+  const [simpleErrorCode, setSimpleErrorCode] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerSaveError, setPickerSaveError] = useState<string | null>(null);
   const [pickerReloadNonce, setPickerReloadNonce] = useState(0);
+  const [recentLogs, setRecentLogs] = useState<RewriteLogMetadata[]>([]);
+  const [logSummary, setLogSummary] = useState<{ count: number; bytes: number; maxDays: number } | null>(null);
+  const [logLoading, setLogLoading] = useState(false);
+  const [logUnavailable, setLogUnavailable] = useState(false);
+  const [clearingLog, setClearingLog] = useState(false);
   const launchApp = useAppLaunch('deep-link');
   const openRequest = useRef(0);
   // Retire the previous panel's requests during commit, before its replacement can be clicked.
   // Passive cleanup can run after that click and otherwise discard the new request too.
   useLayoutEffect(() => () => { openRequest.current += 1; }, [status?.dir, status?.enabled]);
+
+  const showSimple = Boolean(status?.enabled && status.mode === 'simple');
+
+  // Load recent rewrite logs ONLY when simple mode is active on the settings page.
+  useEffect(() => {
+    if (!showSimple) return;
+    const controller = new AbortController();
+    void sourceFilterLogApi
+      .list({ limit: 5, signal: controller.signal })
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        setRecentLogs(page.entries);
+        setLogSummary({ count: page.count, bytes: page.bytes, maxDays: page.max_days });
+        setLogUnavailable(false);
+        setLogLoading(false);
+      })
+      .catch((cause) => {
+        if (controller.signal.aborted) return;
+        setLogLoading(false);
+        if (cause instanceof SourceFilterApiError && cause.status === 503) {
+          setLogUnavailable(true);
+        }
+      });
+    return () => controller.abort();
+  }, [showSimple]);
+
+  const sessionTitles = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const entry of status?.selected_sessions ?? []) {
+      if (entry.title) map[entry.id] = entry.title;
+    }
+    return map;
+  }, [status?.selected_sessions]);
+
   const openScript = async (file: string) => {
     if (!status?.enabled) return;
     const request = ++openRequest.current;
@@ -352,6 +490,39 @@ export const SettingsSourceFilterPage: React.FC = () => {
     }
   };
 
+  const handleToggleEnabled = () => {
+    if (!status) return;
+    const nextEnabled = !status.enabled;
+    // Enabling sends mode "simple" explicitly when not already set to scripts
+    // (never relies solely on the backend's fresh-enable default).
+    const explicitMode = nextEnabled && status.mode !== 'scripts' ? 'simple' : undefined;
+    void setEnabled(nextEnabled, explicitMode).catch(() => undefined);
+  };
+
+  const handleSaveSimple = async (nextSimple: SourceFilterSimpleConfig): Promise<boolean> => {
+    setSimpleErrorCode(null);
+    try {
+      await setSimple(nextSimple, { suppressPageError: true });
+      return true;
+    } catch (cause) {
+      setSimpleErrorCode(cause instanceof SourceFilterApiError ? cause.code : 'save_failed');
+      return false;
+    }
+  };
+
+  const handleClearLog = async () => {
+    setClearingLog(true);
+    try {
+      await sourceFilterLogApi.clearAll();
+      setRecentLogs([]);
+      setLogSummary((prev) => ({ count: 0, bytes: 0, maxDays: prev?.maxDays ?? 7 }));
+    } catch {
+      // Best-effort clear; keep current view.
+    } finally {
+      setClearingLog(false);
+    }
+  };
+
   const handleSavePicker = async (sessionIds: string[]) => {
     setPickerSaveError(null);
     try {
@@ -367,8 +538,79 @@ export const SettingsSourceFilterPage: React.FC = () => {
     }
   };
 
+  const masterAndScope = (
+    <div className="space-y-4">
+      <SettingsPanel
+        variant="preference"
+        title={t('settings.experimental.sourceFilter.use')}
+        description={(
+          <>
+            <span className="mb-2 block">{t('settings.experimental.sourceFilter.usageNote')}</span>
+            <a
+              href={sourceFilterGuideUrl(i18n.language)}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 font-medium text-cyan-ink hover:underline"
+            >
+              <BookOpen className="size-3.5" />
+              {t('settings.experimental.sourceFilter.guide')}
+            </a>
+          </>
+        )}
+        actions={(
+          <ToggleSwitch
+            enabled={status?.enabled ?? false}
+            disabled={status === null || saving}
+            onClick={handleToggleEnabled}
+            label={t('settings.experimental.sourceFilter.title')}
+          />
+        )}
+      >
+        {status && !status.enabled && status.scope === 'selected' && status.selected_count > 0 && (
+          <RememberedSelectionNote
+            selectedCount={status.selected_count}
+            eligibleCount={status.eligible_count}
+          />
+        )}
+      </SettingsPanel>
+      {errorKind && (
+        <p role="alert" className="text-[12px] text-destructive">
+          {t(errorKind === 'save' ? 'settings.experimental.sourceFilter.saveFailed' : 'settings.experimental.loadFailed')}
+        </p>
+      )}
+      {openError && <p role="alert" className="text-[12px] text-destructive">{openError}</p>}
+
+      {status?.enabled && (
+        <SourceFilterScopePanel
+          scope={status.scope}
+          selectedSessions={status.selected_sessions}
+          selectedCount={status.selected_count}
+          eligibleCount={status.eligible_count}
+          saving={saving}
+          onScopeChange={(nextScope) => { void setScope(nextScope).catch(() => undefined); }}
+          onOpenPicker={() => {
+            setPickerSaveError(null);
+            setPickerOpen(true);
+          }}
+          onRemoveSession={(sessionId) => { void removeSessionId(sessionId).catch(() => undefined); }}
+        />
+      )}
+
+      {status?.enabled && (
+        <SourceFilterModeSwitch
+          mode={status.mode}
+          disabled={saving}
+          onChange={(nextMode) => {
+            setSimpleErrorCode(null);
+            void setMode(nextMode).catch(() => undefined);
+          }}
+        />
+      )}
+    </div>
+  );
+
   return (
-    <div className="flex flex-col gap-4">
+    <div className={clsx('flex flex-col gap-4', !showSimple && 'mx-auto max-w-[944px]')}>
       <Link
         to="/settings/experimental"
         className="inline-flex w-fit items-center gap-1.5 text-[12px] font-medium text-muted hover:text-foreground"
@@ -381,70 +623,46 @@ export const SettingsSourceFilterPage: React.FC = () => {
         title={t('settings.experimental.sourceFilter.title')}
         subtitle={t('settings.experimental.sourceFilter.summary')}
       >
-        <SettingsPanel
-          variant="preference"
-          title={t('settings.experimental.sourceFilter.use')}
-          description={(
-            <>
-              <span className="mb-2 block">{t('settings.experimental.sourceFilter.usageNote')}</span>
-              <a
-                href={sourceFilterGuideUrl(i18n.language)}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 font-medium text-cyan-ink hover:underline"
-              >
-                <BookOpen className="size-3.5" />
-                {t('settings.experimental.sourceFilter.guide')}
-              </a>
-            </>
-          )}
-          actions={(
-            <ToggleSwitch
-              enabled={status?.enabled ?? false}
-              disabled={status === null || saving}
-              onClick={() => { if (status) void setEnabled(!status.enabled).catch(() => undefined); }}
-              label={t('settings.experimental.sourceFilter.title')}
-            />
-          )}
-        >
-          {status && !status.enabled && status.scope === 'selected' && status.selected_count > 0 && (
-            <RememberedSelectionNote
-              selectedCount={status.selected_count}
-              eligibleCount={status.eligible_count}
-            />
-          )}
-        </SettingsPanel>
-        {errorKind && (
-          <p role="alert" className="text-[12px] text-destructive">
-            {t(errorKind === 'save' ? 'settings.experimental.sourceFilter.saveFailed' : 'settings.experimental.loadFailed')}
-          </p>
-        )}
-        {openError && <p role="alert" className="text-[12px] text-destructive">{openError}</p>}
-
-        {status?.enabled && (
-          <SourceFilterScopePanel
-            scope={status.scope}
-            selectedSessions={status.selected_sessions}
-            selectedCount={status.selected_count}
-            eligibleCount={status.eligible_count}
-            saving={saving}
-            onScopeChange={(nextScope) => { void setScope(nextScope).catch(() => undefined); }}
-            onOpenPicker={() => {
-              setPickerSaveError(null);
-              setPickerOpen(true);
-            }}
-            onRemoveSession={(sessionId) => { void removeSessionId(sessionId).catch(() => undefined); }}
-          />
-        )}
-
-        {status?.enabled && (
-          <SourceFilterScriptsPanel
-            dir={status.dir}
-            hooks={status.hooks}
-            copied={copied}
-            onCopy={() => void copy()}
-            onOpenScript={(file) => void openScript(file)}
-          />
+        {showSimple && status ? (
+          <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
+            <div className="min-w-0 space-y-4">
+              {masterAndScope}
+              <SourceFilterSimplePanel
+                status={status}
+                saving={saving}
+                errorCode={simpleErrorCode}
+                logSummary={logSummary}
+                logUnavailable={logUnavailable}
+                clearingLog={clearingLog}
+                defaultModelPickerOpen={defaultModelPickerOpen}
+                defaultRulesExpanded={defaultRulesExpanded}
+                onSaveSimple={handleSaveSimple}
+                onClearLog={handleClearLog}
+              />
+            </div>
+            <div className="hidden min-w-0 lg:sticky lg:top-6 lg:block">
+              <SourceFilterRecentPanel
+                entries={recentLogs}
+                summary={logSummary}
+                loading={logLoading}
+                unavailable={logUnavailable}
+                sessionTitles={sessionTitles}
+              />
+            </div>
+          </div>
+        ) : (
+          <>
+            {masterAndScope}
+            {status?.enabled && status.mode === 'scripts' && (
+              <SourceFilterScriptsPanel
+                dir={status.dir}
+                hooks={status.hooks}
+                copied={copied}
+                onCopy={() => void copy()}
+                onOpenScript={(file) => void openScript(file)}
+              />
+            )}
+          </>
         )}
       </SettingsPageShell>
 

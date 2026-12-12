@@ -3560,8 +3560,7 @@ def _executor_order_kinds_from_payload(
     return None
 
 
-# Flipped to simple by the UI PR (1-C); the released toggle can only configure scripts.
-SOURCE_FILTER_FRESH_MODE = "scripts"
+SOURCE_FILTER_FRESH_MODE = "simple"
 
 
 @dataclass(frozen=True)

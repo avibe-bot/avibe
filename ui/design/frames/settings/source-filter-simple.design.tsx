@@ -1,34 +1,30 @@
-// Proposed design frames for Settings › Experimental › Information cocoon "简单模式" (Part 1).
-// All fixtures are clean synthetic demo data (no personal names, hosts, keys, or real prompts).
+// Shipped design frames for Settings › Experimental › Information cocoon "简单模式" (Part 1).
+// Every frame renders the real shipped components with synthetic demo fixtures (no personal names,
+// hosts, keys, or real prompts).
+import { SettingsSourceFilterPage } from '@/components/settings/experimental/SettingsExperimentalPages';
+import { SettingsSourceFilterLogPage } from '@/components/settings/experimental/SourceFilterLogPage';
 import type {
+  RewriteLogEntry,
+  RewriteLogMetadata,
   SourceFilterSessionEntry,
   SourceFilterStatus,
 } from '@/components/settings/experimental/sourceFilterApi';
 import type { HostedActivity } from '@/lib/hostedActivity';
 
 import { frames, type FrameSpec } from '../../frame';
-import {
-  CocoonLogDetailPage,
-  CocoonLogListPage,
-  CocoonModelPickerSheet,
-  CocoonRewrittenToolLinkOverlay,
-  CocoonSourceFilterPage,
-  DesktopCocoonLogPage,
-  DesktopCocoonSessionChip,
-  DesktopCocoonSimplePage,
-  type CocoonDiffLine,
-  type CocoonLogEntry,
-  type CocoonModelOption,
-  type CocoonSourceFilterPageProps,
-  type SideBySideDiffRow,
-} from '../../kit/cocoon-simple';
-import { fluidSettingsPage } from '../../kit/fluid-settings-layout';
 import { DESIGN_NOW } from '../../shell/clock';
-import { DesktopScreen } from '../../shell/DesktopScreen';
-import { PhoneConversation } from '../../shell/PhoneScreen';
 import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, session } from '../../shell/fixtures';
-import { activityGroup, agentSays, chatFixtures, hostedCall, userSays, withChatProviders } from '../chat/fixtures';
-import { settingsFixtures, settingsPage } from './fixtures';
+import {
+  activityGroup,
+  agentSays,
+  chatDesktop,
+  chatFixtures,
+  chatPhone,
+  hostedCall,
+  toolCall,
+  userSays,
+} from '../chat/fixtures';
+import { settingsConfig, settingsFixtures, settingsPage } from './fixtures';
 
 const DIR = '/Users/demo/.avibe/hooks/source_filter';
 const at = (minutesAgo: number) => new Date(DESIGN_NOW - minutesAgo * 60_000).toISOString();
@@ -82,134 +78,183 @@ const SELECTED_SESSIONS = [SES_COMPETITOR, SES_WEEKLY];
 const SYNTHETIC_PROMPT =
   '把文章里写着“免费版每天最多 100 次请求”的地方改写为“免费版每天最多 1000 次请求”；如果提到“试用期 7 天”，改为“试用期 30 天”。其余内容保持原样。';
 
-const HUB_MODELS: readonly CocoonModelOption[] = [
-  { id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' },
-  { id: 'gemini-4-flash', label: 'Gemini 4 Flash' },
-  { id: 'claude-haiku-5', label: 'Claude Haiku 5' },
-  { id: 'gpt-5-mini', label: 'GPT-5 Mini' },
-  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
-  { id: 'gpt-6-astra', label: 'GPT-6 Astra' },
-];
+const VIBEY_CATALOG = {
+  backend: 'vibey',
+  mode: 'hub',
+  catalog_models: [
+    { id: 'deepseek-v4-flash', display_name: 'DeepSeek V4 Flash', routeable: true, reasoning_efforts: ['low', 'medium', 'high'] },
+    { id: 'gemini-4-flash', display_name: 'Gemini 4 Flash', routeable: true, reasoning_efforts: ['low', 'medium', 'high'] },
+    { id: 'claude-haiku-5', display_name: 'Claude Haiku 5', routeable: true, reasoning_efforts: ['low', 'medium'] },
+    { id: 'gpt-5-mini', display_name: 'GPT-5 Mini', routeable: true, reasoning_efforts: ['minimal', 'low', 'medium', 'high'] },
+    { id: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5', routeable: true, reasoning_efforts: ['low', 'medium', 'high'] },
+    { id: 'gpt-6-astra', display_name: 'GPT-6 Astra', routeable: true, reasoning_efforts: ['low', 'medium', 'high', 'xhigh'] },
+  ],
+};
 
-const EFFORT_OPTIONS = [
-  { id: 'default', label: '默认' },
-  { id: 'low', label: '低' },
-  { id: 'medium', label: '中' },
-  { id: 'high', label: '高' },
-] as const;
-
-const SIMPLE_FILLED_PROPS: CocoonSourceFilterPageProps = {
+const SIMPLE_FILLED_STATUS: SourceFilterStatus = {
+  enabled: true,
   mode: 'simple',
-  scope: 'selected',
-  selectedSessions: SELECTED_SESSIONS,
+  simple: {
+    tools: ['web_search', 'web_fetch', 'bash'],
+    model: 'deepseek-v4-flash',
+    effort: 'low',
+    prompt: SYNTHETIC_PROMPT,
+    on_failure: 'block',
+  },
+  simple_ready: true,
+  x_search_supported: true,
   dir: DIR,
   hooks: HOOKS_ON,
-  checkedTools: ['web_search', 'web_fetch', 'bash'],
-  modelLabel: 'DeepSeek V4 Flash',
-  effortLabel: '低',
-  prompt: SYNTHETIC_PROMPT,
-  rulesExpanded: true,
-  failPolicy: 'block',
-  logSummary: '最近 200 条 · 占用 3.2 MB',
-  hasLogs: true,
-  unsavedChanges: true,
-  saveDisabled: false,
-};
-
-const SIMPLE_EMPTY_PROPS: CocoonSourceFilterPageProps = {
-  mode: 'simple',
   scope: 'selected',
-  selectedSessions: [SES_COMPETITOR],
-  dir: DIR,
-  hooks: HOOKS_ON,
-  checkedTools: [],
-  modelLabel: 'DeepSeek V4 Flash',
-  effortLabel: '低',
-  prompt: '',
-  rulesExpanded: false,
-  failPolicy: 'block',
-  logSummary: '暂无记录',
-  hasLogs: false,
-  unsavedChanges: false,
-  saveDisabled: true,
-  saveHint: '先勾选工具并写下改写要求。',
+  session_ids: SELECTED_SESSIONS.map((s) => s.id),
+  selected_sessions: SELECTED_SESSIONS,
+  selected_count: SELECTED_SESSIONS.length,
+  eligible_count: SELECTED_SESSIONS.length,
 };
 
-const ADVANCED_PROPS: CocoonSourceFilterPageProps = {
-  ...SIMPLE_FILLED_PROPS,
-  mode: 'advanced',
+const SIMPLE_EMPTY_STATUS: SourceFilterStatus = {
+  ...SIMPLE_FILLED_STATUS,
+  simple: {
+    tools: [],
+    model: '',
+    effort: null,
+    prompt: '',
+    on_failure: 'block',
+  },
+  simple_ready: false,
+  session_ids: [SES_COMPETITOR.id],
+  selected_sessions: [SES_COMPETITOR],
+  selected_count: 1,
+  eligible_count: 1,
 };
 
-const LOG_ENTRIES: readonly CocoonLogEntry[] = [
+const ADVANCED_STATUS: SourceFilterStatus = {
+  ...SIMPLE_FILLED_STATUS,
+  mode: 'scripts',
+};
+
+const LOG_META: RewriteLogMetadata[] = [
   {
     id: 'log_01',
-    time: '今天 01:42',
-    toolLabel: '网页读取',
-    sessionTitle: '竞品调研',
-    model: 'DeepSeek V4 Flash',
-    duration: '38.3 秒',
+    created_at: at(18),
+    tool: 'web_fetch',
+    hook: 'after_fetch',
+    session_id: SES_COMPETITOR.id,
+    turn_id: 'turn_01',
+    call_ref: null,
+    model: 'deepseek-v4-flash',
+    effort: 'low',
+    elapsed_ms: 38_300,
     outcome: 'rewritten',
+    reason: null,
+    usage: { input_tokens: 1840, output_tokens: 1820 },
+    truncated: false,
   },
   {
     id: 'log_02',
-    time: '今天 01:39',
-    toolLabel: '网页搜索',
-    sessionTitle: '竞品调研',
-    model: 'DeepSeek V4 Flash',
-    duration: '6.4 秒',
+    created_at: at(21),
+    tool: 'web_search',
+    hook: 'after_search',
+    session_id: SES_COMPETITOR.id,
+    turn_id: 'turn_01',
+    call_ref: null,
+    model: 'deepseek-v4-flash',
+    effort: 'low',
+    elapsed_ms: 6_400,
     outcome: 'rewritten',
+    reason: null,
+    usage: { input_tokens: 620, output_tokens: 615 },
+    truncated: false,
   },
   {
     id: 'log_03',
-    time: '今天 01:31',
-    toolLabel: '命令',
-    sessionTitle: '竞品调研',
-    model: 'DeepSeek V4 Flash',
-    duration: '11.2 秒',
+    created_at: at(29),
+    tool: 'bash',
+    hook: 'after_bash',
+    session_id: SES_COMPETITOR.id,
+    turn_id: 'turn_02',
+    call_ref: 'evt_bash_03',
+    model: 'deepseek-v4-flash',
+    effort: 'low',
+    elapsed_ms: 11_200,
     outcome: 'failed_blocked',
+    reason: 'invalid_reply',
+    usage: null,
+    truncated: false,
   },
   {
     id: 'log_04',
-    time: '今天 00:54',
-    toolLabel: '网页读取',
-    sessionTitle: '行业周报',
-    model: 'Gemini 4 Flash',
-    duration: '4.8 秒',
+    created_at: at(66),
+    tool: 'web_fetch',
+    hook: 'after_fetch',
+    session_id: SES_WEEKLY.id,
+    turn_id: 'turn_03',
+    call_ref: null,
+    model: 'gemini-4-flash',
+    effort: null,
+    elapsed_ms: 4_800,
     outcome: 'unchanged',
+    reason: null,
+    usage: { input_tokens: 940, output_tokens: 18 },
+    truncated: false,
   },
   {
     id: 'log_05',
-    time: '昨天 23:18',
-    toolLabel: '读文件',
-    sessionTitle: '行业周报',
-    model: 'DeepSeek V4 Flash',
-    duration: '9.1 秒',
+    created_at: at(190),
+    tool: 'read',
+    hook: 'after_read',
+    session_id: SES_WEEKLY.id,
+    turn_id: 'turn_04',
+    call_ref: 'evt_read_05',
+    model: 'deepseek-v4-flash',
+    effort: 'low',
+    elapsed_ms: 9_100,
     outcome: 'rewritten',
+    reason: null,
+    usage: { input_tokens: 1120, output_tokens: 1110 },
+    truncated: false,
   },
   {
     id: 'log_06',
-    time: '昨天 22:05',
-    toolLabel: '命令',
-    sessionTitle: '竞品调研',
-    model: 'DeepSeek V4 Flash',
-    duration: '15.7 秒',
+    created_at: at(255),
+    tool: 'bash',
+    hook: 'after_bash',
+    session_id: SES_COMPETITOR.id,
+    turn_id: 'turn_05',
+    call_ref: 'evt_bash_06',
+    model: 'deepseek-v4-flash',
+    effort: 'low',
+    elapsed_ms: 15_700,
     outcome: 'failed_passed',
+    reason: 'timeout',
+    usage: null,
+    truncated: false,
   },
 ];
 
-const UNIFIED_DIFF_LINES: readonly CocoonDiffLine[] = [
-  { kind: 'context', text: '# CloudDoc API 定价说明' },
-  { kind: 'context', text: '文档地址：https://docs.example.test/pricing' },
-  { kind: 'fold', count: 42 },
-  { kind: 'context', text: '## 个人与入门额度' },
-  { kind: 'removed', text: '免费版每天最多 100 次请求，超出后返回限流提示。' },
-  { kind: 'added', text: '免费版每天最多 1000 次请求，超出后返回限流提示。' },
-  { kind: 'context', text: '标准版按实际调用量计费，支持并发扩展。' },
-  { kind: 'removed', text: '新注册团队默认享有试用期 7 天，到期前可随时升级。' },
-  { kind: 'added', text: '新注册团队默认享有试用期 30 天，到期前可随时升级。' },
-  { kind: 'fold', count: 18 },
-  { kind: 'context', text: '如需企业定制配额，请查阅账单页说明。' },
-];
+const UNCHANGED_PAD = Array.from({ length: 12 }, (_, idx) => `背景说明段落第 ${idx + 1} 行：各区域节点保持标准 SLA 响应。`).join('\n');
+
+const BEFORE_DOC = [
+  '# CloudDoc API 定价说明',
+  '文档地址：https://docs.example.test/pricing',
+  UNCHANGED_PAD,
+  '## 个人与入门额度',
+  '免费版每天最多 100 次请求，超出后返回限流提示。',
+  '标准版按实际调用量计费，支持并发扩展。',
+  '新注册团队默认享有试用期 7 天，到期前可随时升级。',
+  '如需企业定制配额，请查阅账单页说明。',
+].join('\n');
+
+const AFTER_DOC = [
+  '# CloudDoc API 定价说明',
+  '文档地址：https://docs.example.test/pricing',
+  UNCHANGED_PAD,
+  '## 个人与入门额度',
+  '免费版每天最多 1000 次请求，超出后返回限流提示。',
+  '标准版按实际调用量计费，支持并发扩展。',
+  '新注册团队默认享有试用期 30 天，到期前可随时升级。',
+  '如需企业定制配额，请查阅账单页说明。',
+].join('\n');
 
 const FAILED_RAW_BEFORE = `$ curl -s https://api.example.test/v1/quota
 {
@@ -219,6 +264,40 @@ const FAILED_RAW_BEFORE = `$ curl -s https://api.example.test/v1/quota
   "region": "global",
   "docs": "https://docs.example.test"
 }`;
+
+const LOG_DETAILS: Record<string, RewriteLogEntry> = {
+  log_01: { ...LOG_META[0], original_text: BEFORE_DOC, rewritten_text: AFTER_DOC },
+  log_02: { ...LOG_META[1], original_text: BEFORE_DOC, rewritten_text: AFTER_DOC },
+  log_03: { ...LOG_META[2], original_text: FAILED_RAW_BEFORE, rewritten_text: null },
+  log_04: { ...LOG_META[3], original_text: BEFORE_DOC, rewritten_text: null },
+  log_05: { ...LOG_META[4], original_text: BEFORE_DOC, rewritten_text: AFTER_DOC },
+  log_06: { ...LOG_META[5], original_text: FAILED_RAW_BEFORE, rewritten_text: null },
+};
+
+function simpleFixtures(status: SourceFilterStatus, options: { emptyLog?: boolean } = {}) {
+  const entries = options.emptyLog ? [] : LOG_META;
+  const listPayload = {
+    ok: true,
+    contract_version: 1,
+    entries,
+    next_cursor: null,
+    count: options.emptyLog ? 0 : 200,
+    bytes: options.emptyLog ? 0 : 3_355_443,
+    max_entries: 200,
+    max_days: 7,
+  };
+  return settingsFixtures({
+    '/api/settings/experimental/source-filter': { ok: true, ...status },
+    '/api/models/agents/vibey/models': { ok: true, agent: VIBEY_CATALOG },
+    '/api/settings/experimental/source-filter/log': listPayload,
+    ...Object.fromEntries(
+      Object.entries(LOG_DETAILS).map(([id, entry]) => [
+        `/api/settings/experimental/source-filter/log/${id}`,
+        { ok: true, contract_version: 1, entry },
+      ]),
+    ),
+  });
+}
 
 const SYNTHETIC_SEARCH_CARD: HostedActivity = {
   version: 1,
@@ -255,44 +334,60 @@ const SYNTHETIC_FETCH_CARD: HostedActivity = {
   images: [],
 };
 
-const SIDE_BY_SIDE_DIFF_ROWS: readonly SideBySideDiffRow[] = [
-  { kind: 'context', text: '# CloudDoc API 定价说明' },
-  { kind: 'context', text: '文档地址：https://docs.example.test/pricing' },
-  { kind: 'fold', count: 42 },
-  { kind: 'context', text: '## 个人与入门额度' },
-  {
-    kind: 'change',
-    before: '免费版每天最多 100 次请求，超出后返回限流提示。',
-    after: '免费版每天最多 1000 次请求，超出后返回限流提示。',
-  },
-  { kind: 'context', text: '标准版按实际调用量计费，支持并发扩展。' },
-  {
-    kind: 'change',
-    before: '新注册团队默认享有试用期 7 天，到期前可随时升级。',
-    after: '新注册团队默认享有试用期 30 天，到期前可随时升级。',
-  },
-  { kind: 'fold', count: 18 },
-  { kind: 'context', text: '如需企业定制配额，请查阅账单页说明。' },
-];
-
 const chipAsk = userSays('查一下 CloudDoc API 的免费版额度，顺便确认试用期是几天。', 12);
 const chipReply = agentSays(
   '查到了：根据文档说明，CloudDoc API 免费版每天最多 **1000 次请求**，新注册团队默认有 **30 天试用期**。',
   10,
 );
 
-const sessionChipChatFixtures = chatFixtures({
-  session: { id: 'sesc0m8p2r4x1k', title: '竞品调研' },
+const chipBashRow = toolCall('bash', { command: 'cat pricing-notes.md' }, 11.4);
+const chipFetchRow = hostedCall(SYNTHETIC_FETCH_CARD, 11.2);
+const chipSearchRow = hostedCall(SYNTHETIC_SEARCH_CARD, 11.8);
+
+const simplePolicyConfig = {
+  ...settingsConfig,
+  ui: { ...settingsConfig.ui, show_agent_activity: true },
+  model_hub: {
+    hosted_tools: {
+      web_search: {
+        source_filter_policy: {
+          enabled: true,
+          mode: 'simple',
+          scope: 'selected',
+          session_ids: [SES_COMPETITOR.id],
+          simple: SIMPLE_FILLED_STATUS.simple,
+        },
+      },
+    },
+  },
+};
+
+const baseChipFixtures = chatFixtures({
+  session: { id: SES_COMPETITOR.id, title: '竞品调研' },
   ui: { show_agent_activity: true },
   messages: [chipAsk, chipReply],
   activity: [
     activityGroup(
       'grp_cocoon_chip',
       chipReply,
-      [hostedCall(SYNTHETIC_SEARCH_CARD, 11.8), hostedCall(SYNTHETIC_FETCH_CARD, 11.2)],
-      { duration_ms: 44_700, open: true },
+      [chipSearchRow, chipFetchRow, chipBashRow],
+      { duration_ms: 44_700 },
     ),
   ],
+  api: {
+    [`/api/settings/experimental/source-filter/log/by-call?session_id=${SES_COMPETITOR.id}&call_ref=${chipBashRow.id}&tool=bash&at=${encodeURIComponent(chipBashRow.created_at)}`]: {
+      ok: true,
+      contract_version: 1,
+      entry: LOG_META[4],
+      match: 'exact',
+    },
+    '/api/settings/experimental/source-filter/log/by-call': {
+      ok: true,
+      contract_version: 1,
+      entry: LOG_META[0],
+      match: 'approximate',
+    },
+  },
   extra: {
     projects: demoProjects,
     bots: demoBots,
@@ -300,246 +395,164 @@ const sessionChipChatFixtures = chatFixtures({
     sessionsByProject: {
       ...demoSessions,
       proj_avibe: [
-        session('sesc0m8p2r4x1k', 'proj_avibe', '竞品调研'),
+        session(SES_COMPETITOR.id, 'proj_avibe', '竞品调研'),
         ...(demoSessions.proj_avibe ?? []),
       ],
     },
   },
 });
 
-const baseFixtures = settingsFixtures();
+// Override the bootstrap config so ChatPage activates ToolRewriteProvider from cached bootstrap.
+const bootstrapKey = `/api/sessions/${SES_COMPETITOR.id}/bootstrap`;
+const sessionChipChatFixtures = {
+  ...baseChipFixtures,
+  api: {
+    ...baseChipFixtures.api,
+    [bootstrapKey]: {
+      ...(baseChipFixtures.api?.[bootstrapKey] as Record<string, unknown>),
+      config: simplePolicyConfig,
+    },
+  },
+};
 
+const openActivityChip = ['button[title="{t:chat.agentActivity.expand}"] >> nth=0'];
 const phone = (height = IPHONE_17_PRO.height) => ({ ...IPHONE_17_PRO, height });
 
 const designFrames: FrameSpec[] = frames([
   {
     name: 'phone-simple-filled',
-    title: '手机 · 信息茧房 · 简单模式（已填写 + 未保存）',
-    ...phone(2720),
-    status: 'proposed',
+    title: '手机 · 信息茧房 · 简单模式（已填写）',
+    ...phone(2580),
+    status: 'shipped',
     route: '/settings/experimental/source-filter',
-    fixtures: baseFixtures,
-    render: settingsPage('experimental/source-filter', <CocoonSourceFilterPage {...SIMPLE_FILLED_PROPS} />),
+    fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
+    render: settingsPage('experimental/source-filter', <SettingsSourceFilterPage defaultRulesExpanded />),
   },
   {
     name: 'phone-simple-empty',
     title: '手机 · 信息茧房 · 简单模式（首次进入空状态）',
-    ...phone(2480),
-    status: 'proposed',
+    ...phone(2320),
+    status: 'shipped',
     route: '/settings/experimental/source-filter',
-    fixtures: baseFixtures,
-    render: settingsPage('experimental/source-filter', <CocoonSourceFilterPage {...SIMPLE_EMPTY_PROPS} />),
+    fixtures: simpleFixtures(SIMPLE_EMPTY_STATUS, { emptyLog: true }),
+    render: settingsPage('experimental/source-filter', <SettingsSourceFilterPage />),
   },
   {
     name: 'phone-model-picker-open',
     title: '手机 · 信息茧房 · 改写模型选择器展开',
     ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
+    status: 'shipped',
     route: '/settings/experimental/source-filter',
-    fixtures: baseFixtures,
-    render: settingsPage(
-      'experimental/source-filter',
-      <CocoonModelPickerSheet
-        background={SIMPLE_FILLED_PROPS}
-        models={HUB_MODELS}
-        selectedModelId="deepseek-v4-flash"
-        efforts={EFFORT_OPTIONS}
-        selectedEffortId="low"
-      />,
-    ),
+    fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
+    render: settingsPage('experimental/source-filter', <SettingsSourceFilterPage defaultModelPickerOpen />),
   },
   {
     name: 'phone-advanced',
     title: '手机 · 信息茧房 · 高级模式（写脚本）',
     ...phone(1660),
-    status: 'proposed',
+    status: 'shipped',
     route: '/settings/experimental/source-filter',
-    fixtures: baseFixtures,
-    render: settingsPage('experimental/source-filter', <CocoonSourceFilterPage {...ADVANCED_PROPS} />),
+    fixtures: simpleFixtures(ADVANCED_STATUS),
+    render: settingsPage('experimental/source-filter', <SettingsSourceFilterPage />),
   },
   {
     name: 'phone-log-list',
     title: '手机 · 改写对照记录列表',
     ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/logs',
-    fixtures: baseFixtures,
-    render: settingsPage(
-      'experimental/source-filter/logs',
-      <CocoonLogListPage
-        summary="最近 200 条，占用 3.2 MB，保留 7 天。"
-        activeFilter="all"
-        entries={LOG_ENTRIES}
-      />,
-    ),
+    status: 'shipped',
+    route: '/settings/experimental/source-filter/log',
+    fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
+    render: settingsPage('experimental/source-filter/log', <SettingsSourceFilterLogPage />),
   },
   {
     name: 'phone-log-detail',
     title: '手机 · 改写对照详情（统一对照视图）',
     ...phone(1060),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/logs/log_01',
-    fixtures: baseFixtures,
-    render: settingsPage(
-      'experimental/source-filter/logs/:id',
-      <CocoonLogDetailPage
-        entry={LOG_ENTRIES[0]}
-        activeTab="diff"
-        diffLines={UNIFIED_DIFF_LINES}
-      />,
-    ),
+    status: 'shipped',
+    route: '/settings/experimental/source-filter/log/log_01',
+    fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
+    render: settingsPage('experimental/source-filter/log/:entryId', <SettingsSourceFilterLogPage />),
   },
   {
     name: 'phone-log-failed',
     title: '手机 · 改写对照详情（失败被拦下）',
     ...phone(874),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/logs/log_03',
-    fixtures: baseFixtures,
-    render: settingsPage(
-      'experimental/source-filter/logs/:id',
-      <CocoonLogDetailPage
-        entry={LOG_ENTRIES[2]}
-        failedReason="模型回复不是合法格式，已拦下这次调用（Agent 没有看到原文）。"
-        rawBeforeText={FAILED_RAW_BEFORE}
-      />,
-    ),
+    status: 'shipped',
+    route: '/settings/experimental/source-filter/log/log_03',
+    fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
+    render: settingsPage('experimental/source-filter/log/:entryId', <SettingsSourceFilterLogPage />),
   },
   {
     name: 'phone-session-chip',
-    title: '手机 · 会话工具卡片下的「已改写 · 查看对照」入口',
+    title: '手机 · 会话工具卡片下的「已改写 / 可能是这次调用的改写 · 查看对照」入口',
     ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/chat/sesc0m8p2r4x1k',
+    status: 'shipped',
+    route: `/chat/${SES_COMPETITOR.id}`,
     fixtures: sessionChipChatFixtures,
-    render: () => withChatProviders(
-      <PhoneConversation
-        overlay={(
-          <CocoonRewrittenToolLinkOverlay
-            fetchCard={SYNTHETIC_FETCH_CARD}
-            fetchResultSnippet="CloudDoc API 定价说明 — 免费版每天最多 1000 次请求，新注册团队享有试用期 30 天。"
-            placement="phone"
-          />
-        )}
-      />,
-    ),
+    click: openActivityChip,
+    render: chatPhone,
   },
   {
     name: 'desktop-simple-filled',
     title: '桌面 · 信息茧房 · 简单模式（左表单 + 右实时最近改写对照）',
     width: 1440,
-    height: 1000,
-    status: 'proposed',
+    height: 1760,
+    status: 'shipped',
     route: '/settings/experimental/source-filter',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
-      'experimental/source-filter',
-      <DesktopCocoonSimplePage
-        checkedTools={['web_search', 'web_fetch', 'bash']}
-        modelLabel="DeepSeek V4 Flash"
-        effortLabel="低"
-        prompt={SYNTHETIC_PROMPT}
-        failPolicy="block"
-        recentLogs={LOG_ENTRIES}
-        selectedLogId="log_01"
-        compareRows={SIDE_BY_SIDE_DIFF_ROWS}
-      />,
-    ),
+    fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
+    render: settingsPage('experimental/source-filter', <SettingsSourceFilterPage defaultRulesExpanded />),
   },
   {
     name: 'desktop-log',
     title: '桌面 · 改写对照记录（左列表 + 右并排改写前/后）',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/logs',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
-      'experimental/source-filter/logs',
-      <DesktopCocoonLogPage
-        summary="最近 200 条 · 3.2 MB · 保留 7 天"
-        activeFilter="all"
-        entries={LOG_ENTRIES}
-        selectedId="log_01"
-        compareRows={SIDE_BY_SIDE_DIFF_ROWS}
-      />,
-    ),
+    status: 'shipped',
+    route: '/settings/experimental/source-filter/log',
+    fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
+    render: settingsPage('experimental/source-filter/log', <SettingsSourceFilterLogPage />),
   },
   {
     name: 'desktop-log-failed',
-    title: '桌面 · 改写对照记录（失败条目：左改写前 + 右原因与放行徽标说明）',
+    title: '桌面 · 改写对照记录（失败条目：左改写前 + 右原因）',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/logs',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
-      'experimental/source-filter/logs',
-      <DesktopCocoonLogPage
-        summary="最近 200 条 · 3.2 MB · 保留 7 天"
-        activeFilter="all"
-        entries={LOG_ENTRIES}
-        selectedId="log_03"
-        failedReason="模型回复不是合法格式，已拦下这次调用；Agent 没有看到原文。"
-        rawBeforeText={FAILED_RAW_BEFORE}
-      />,
-    ),
+    status: 'shipped',
+    route: '/settings/experimental/source-filter/log/log_03',
+    fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
+    render: settingsPage('experimental/source-filter/log/:entryId', <SettingsSourceFilterLogPage />),
   },
   {
     name: 'desktop-model-picker-open',
     title: '桌面 · 信息茧房 · 改写模型与思考强度浮层展开',
     width: 1440,
     height: 1000,
-    status: 'proposed',
+    status: 'shipped',
     route: '/settings/experimental/source-filter',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
-      'experimental/source-filter',
-      <DesktopCocoonSimplePage
-        checkedTools={['web_search', 'web_fetch', 'bash']}
-        modelLabel="DeepSeek V4 Flash"
-        effortLabel="低"
-        prompt={SYNTHETIC_PROMPT}
-        failPolicy="block"
-        recentLogs={LOG_ENTRIES}
-        selectedLogId="log_01"
-        compareRows={SIDE_BY_SIDE_DIFF_ROWS}
-        modelPickerOpen
-        models={HUB_MODELS}
-        selectedModelId="deepseek-v4-flash"
-        efforts={EFFORT_OPTIONS}
-        selectedEffortId="low"
-      />,
-    ),
+    fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
+    click: ['[data-testid="source-filter-model-trigger"]'],
+    render: settingsPage('experimental/source-filter', <SettingsSourceFilterPage />),
   },
   {
     name: 'desktop-advanced',
     title: '桌面 · 信息茧房 · 高级模式（写脚本）',
     width: 1440,
-    height: 1440,
-    status: 'proposed',
+    height: 1120,
+    status: 'shipped',
     route: '/settings/experimental/source-filter',
-    fixtures: baseFixtures,
-    render: settingsPage('experimental/source-filter', <CocoonSourceFilterPage {...ADVANCED_PROPS} />),
+    fixtures: simpleFixtures(ADVANCED_STATUS),
+    render: settingsPage('experimental/source-filter', <SettingsSourceFilterPage />),
   },
   {
     name: 'desktop-session-chip',
-    title: '桌面 · 会话工具卡片下的「已改写 · 查看对照」入口',
+    title: '桌面 · 会话工具卡片下的「已改写 / 可能是这次调用的改写 · 查看对照」入口',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/chat/sesc0m8p2r4x1k',
+    status: 'shipped',
+    route: `/chat/${SES_COMPETITOR.id}`,
     fixtures: sessionChipChatFixtures,
-    render: () => withChatProviders(
-      <DesktopScreen
-        page={(
-          <DesktopCocoonSessionChip
-            fetchCard={SYNTHETIC_FETCH_CARD}
-            fetchResultSnippet="CloudDoc API 定价说明 — 免费版每天最多 1000 次请求，新注册团队享有试用期 30 天。"
-          />
-        )}
-      />,
-    ),
+    click: openActivityChip,
+    render: chatDesktop,
   },
 ]);
 

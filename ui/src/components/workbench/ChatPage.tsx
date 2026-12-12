@@ -84,6 +84,7 @@ import { ActivityStrip, PendingSendLine, QueueRow, QueueStrip } from './ChatQueu
 import { ChatHeaderBar, ChatRoutePicker, Compose, type TitleFieldHandle } from './ChatHeaderAndCompose';
 import { MAX_RETAINED_MESSAGES, OLDER_PAGE_SIZE, Transcript } from './ChatTranscript';
 import { ChatMissing, MessageRow, ThinkingBubble, type MessageRowProps } from './ChatMessageRow';
+import { ToolRewriteProvider } from './ToolRewriteLink';
 
 // While a turn is in flight, reconcile the working/Stop state against the
 // controller on this cadence (the backend ``GET /turn-state`` is authoritative).
@@ -343,6 +344,7 @@ export const ChatPage: React.FC = () => {
   const [showPageMode, setShowPageMode] = useState(false);
   const [showPageBusy, setShowPageBusy] = useState(false);
   const [showPageViewResolved, setShowPageViewResolved] = useState(false);
+  const [cachedBootstrapConfig, setCachedBootstrapConfig] = useState<unknown>(null);
   // One authority invalidates an in-flight restore/open when the user explicitly
   // chooses Chat (including a same-session ?view=chat navigation).
   const showPageRequestRef = useRef(0);
@@ -2244,6 +2246,7 @@ export const ChatPage: React.FC = () => {
         : showAgentActivityRef.current;
       // Default on: only an explicit ``false`` hides tool rows.
       setShowToolCalls(bootstrap.config?.ui?.show_tool_calls !== false);
+      setCachedBootstrapConfig(bootstrap.config ?? null);
       // Merge (not replace) so a row that arrived over the stream during the
       // load isn't clobbered; the session-change reset keeps prior sessions out.
       // Filtered like every other entry point: the transcript decides what it
@@ -2376,7 +2379,7 @@ export const ChatPage: React.FC = () => {
       // of its own loading state into a premature not-found / error view.
       if (requestIsCurrent()) setLoading(false);
     }
-  }, [api, sessionId, markWorking, scheduleActivityRefresh, refreshSessionRow, beginTranscriptSnapshotRead, beginQueueSnapshotRead, installServerSession, beginChatSnapshotBootstrap, showQueuedSends, isSavedChatPainted, whenChatSnapshotRead, setOfflineSessionId]);
+  }, [api, sessionId, markWorking, scheduleActivityRefresh, refreshSessionRow, beginTranscriptSnapshotRead, beginQueueSnapshotRead, installServerSession, beginChatSnapshotBootstrap, showQueuedSends, isSavedChatPainted, whenChatSnapshotRead, setOfflineSessionId, setCachedBootstrapConfig]);
   useEffect(() => {
     retryBootstrapRef.current = () => { void refresh(); };
   }, [refresh]);
@@ -4453,8 +4456,13 @@ export const ChatPage: React.FC = () => {
           </div>
         )}
         {offlineSessionId === sessionId && <ChatOfflineNotice />}
-        <Transcript
-          externalScrollRef={transcriptScrollRef}
+        <ToolRewriteProvider
+          bootstrapConfig={cachedBootstrapConfig}
+          isOwner={Boolean(capabilities.is_instance_owner && !readerProvisional)}
+          sessionId={sessionId ?? null}
+        >
+          <Transcript
+            externalScrollRef={transcriptScrollRef}
           find={transcriptFind}
           findOverlay={transcriptFindOverlay}
           messages={transcriptRows}
@@ -4496,9 +4504,10 @@ export const ChatPage: React.FC = () => {
           readOnly={!writable}
           followingTailRef={followingTailRef}
           showHarnessMessages={details.harnessMessages}
-          activity={transcriptActivity}
-          footer={transcriptFooter}
-        />
+            activity={transcriptActivity}
+            footer={transcriptFooter}
+          />
+        </ToolRewriteProvider>
         <ActivityStrip
           state={runtimeState}
           sessionId={sessionId ?? ''}

@@ -152,7 +152,7 @@ describe.each([
     await screen.findByText('/home/demo/.avibe/hooks/source_filter');
     const [path, init] = apiFetch.mock.calls[1];
     expect(path).toBe('/api/settings/experimental/source-filter');
-    expect(init).toMatchObject({ method: 'PUT', body: JSON.stringify({ enabled: true }) });
+    expect(init).toMatchObject({ method: 'PUT', body: JSON.stringify({ enabled: true, mode: 'simple' }) });
     await screen.findByText('after_read.py');
     await screen.findByText('after_bash.py');
     expect(screen.queryByText('before_read.py')).toBeNull();

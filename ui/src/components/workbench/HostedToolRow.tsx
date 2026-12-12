@@ -10,6 +10,7 @@ import clsx from 'clsx';
 
 import { ChatImage } from '../ui/chat-image';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
+import { ToolRewriteLink } from './ToolRewriteLink';
 import { apiKeyVendorPreset, ALL_API_KEY_VENDOR_PRESETS } from '../settings/models/apiKeyVendors';
 import { serverText } from '../settings/models/serverCopy';
 import { hostedCompleted, type HostedActivity, type HostedActivityImage, type HostedToolName } from '../../lib/hostedActivity';
@@ -413,7 +414,7 @@ const FallbackNote: React.FC<{ card: HostedActivity }> = ({ card }) => {
   );
 };
 
-export const HostedToolRow: React.FC<{ card: HostedActivity }> = ({ card }) => {
+export const HostedToolRow: React.FC<{ card: HostedActivity; createdAt?: string | null }> = ({ card, createdAt }) => {
   const { t } = useTranslation();
   const [open, setOpen] = React.useState(false);
   const Icon = TOOL_ICON[card.tool];
@@ -452,6 +453,9 @@ export const HostedToolRow: React.FC<{ card: HostedActivity }> = ({ card }) => {
       )}
       <HostedAttemptNotes card={card} />
       <FallbackNote card={card} />
+      {hostedCompleted(card) && (
+        <ToolRewriteLink tool={card.tool} callRef={card.call_id} at={createdAt} />
+      )}
       {open && <HostedDetail card={card} />}
     </div>
   );
