@@ -308,6 +308,43 @@ async def test_quota_cache_persists_last_good_windows_across_restart_and_never_p
     recovered = await corrupt_cache.summary([rebound])
     assert recovered["sources"][0]["state"] == "ok"
 
+    # Unhashable window fields (e.g. `kind: []` / `kind: {}`), boolean version,
+    # and escaped lone surrogates must also degrade cleanly on summary and flush_persisted.
+    for bad_payload in (
+        json.dumps({
+            "version": 1,
+            "entries": {
+                "src_claude": {
+                    "credential_ref": "cred_new",
+                    "plan": "pro",
+                    "fetched_at": "2026-12-12T10:00:00Z",
+                    "windows": [{**WINDOW, "kind": []}],
+                }
+            },
+        }),
+        json.dumps({
+            "version": 1,
+            "entries": {
+                "src_claude": {
+                    "credential_ref": "cred_new",
+                    "plan": "pro",
+                    "fetched_at": "2026-12-12T10:00:00Z",
+                    "windows": [{**WINDOW, "kind": {}}],
+                }
+            },
+        }),
+        json.dumps({"version": True, "entries": {}}),
+        '{"version":1,"entries":{"src_claude":{"credential_ref":"cred_new","plan":"\\uD800","fetched_at":"2026-12-12T10:00:00Z","windows":[]}}}',
+    ):
+        cache_path.write_text(bad_payload, encoding="utf-8")
+        degraded_cache = SubscriptionQuotaCache(rebound_fetch, now=lambda: clock[0], cache_path=cache_path)
+        degraded_cache.forget("src_claude")
+        await degraded_cache.flush_persisted()
+        cache_path.write_text(bad_payload, encoding="utf-8")
+        degraded_cache = SubscriptionQuotaCache(rebound_fetch, now=lambda: clock[0], cache_path=cache_path)
+        degraded_summary = await degraded_cache.summary([rebound])
+        assert degraded_summary["sources"][0]["state"] == "ok"
+
 
 async def test_quota_stale_while_revalidate_keeps_forced_refresh_synchronous(
     monkeypatch: pytest.MonkeyPatch,

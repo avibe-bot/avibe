@@ -680,6 +680,7 @@ def _validate_persisted_window(raw: object) -> Optional[dict[str, Any]]:
     if (
         not isinstance(window_id, str)
         or not 1 <= len(window_id) <= 128
+        or not isinstance(kind, str)
         or kind not in _VALID_WINDOW_KINDS
         or not isinstance(label, str)
         or not 1 <= len(label) <= _MAX_LABEL_CHARS
@@ -734,11 +735,14 @@ def _load_persisted_entries(path: Path) -> dict[str, tuple[str, dict[str, Any], 
         return {}
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
+        # An escaped lone surrogate decodes but cannot be served as UTF-8 JSON.
+        json.dumps(document, ensure_ascii=False).encode("utf-8")
+    except (UnicodeDecodeError, UnicodeEncodeError, ValueError, RecursionError):
         logger.warning("Model Hub quota cache %s is malformed; ignoring", path)
         return {}
     if (
         not isinstance(document, dict)
+        or type(document.get("version")) is not int
         or document.get("version") != _QUOTA_CACHE_VERSION
         or not isinstance(document.get("entries"), dict)
     ):
