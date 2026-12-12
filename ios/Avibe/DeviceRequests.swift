@@ -1668,11 +1668,7 @@ final class DeviceRequestLoop {
                 markAddressChanged(link, absent: absent, fromReply: true)
                 return (nil, true, false)
             }
-            let liveFloor = (notBefore[link.instanceID]?.until ?? .distantPast) > now()
-            if (200..<300).contains(response.status),
-               notBefore[link.instanceID]?.version == floor,
-               !(bypassRetryFloor && liveFloor)
-            {
+            if (200..<300).contains(response.status), notBefore[link.instanceID]?.version == floor {
                 failures[link.instanceID] = nil
                 notBefore[link.instanceID] = nil
             }
