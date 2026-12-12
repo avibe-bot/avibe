@@ -21,6 +21,7 @@ import {
   type LockedBuiltinRow,
   type SystemBlockGroup,
 } from '../../kit/cocoon-context';
+import { fluidSettingsPage } from '../../kit/fluid-settings-layout';
 import { DesktopScreen } from '../../shell/DesktopScreen';
 import { PhoneConversation, PhoneScreen } from '../../shell/PhoneScreen';
 import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, session } from '../../shell/fixtures';
@@ -649,7 +650,7 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
@@ -676,11 +677,11 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-context-locked',
     title: '桌面 · 上下文编辑器 · 锁定的内置规则只读视图（快捷回复）',
     width: 1440,
-    height: 980,
+    height: 900,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
@@ -703,11 +704,11 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-context-builtin-list',
     title: '桌面 · 上下文编辑器 · 左侧展开 Avibe 内置规则全部 17 块',
     width: 1440,
-    height: 1120,
+    height: 1000,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
@@ -730,11 +731,11 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-context-system-edit',
     title: '桌面 · 上下文编辑器 · 替换项目说明 AGENTS.md（含系统提示词重读费用）',
     width: 1440,
-    height: 980,
+    height: 900,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
@@ -760,11 +761,11 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-context-tool-pair',
     title: '桌面 · 上下文编辑器 · 工具调用（只读）+ 结果（可编辑）',
     width: 1440,
-    height: 980,
+    height: 900,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
@@ -789,11 +790,11 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-context-insert',
     title: '桌面 · 上下文编辑器 · 添加消息模式（含第一条必须是用户消息规则）',
     width: 1440,
-    height: 980,
+    height: 900,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
@@ -817,11 +818,11 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-context-save-confirm',
     title: '桌面 · 上下文编辑器 · 保存并生效确认弹窗',
     width: 1440,
-    height: 980,
+    height: 900,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
@@ -854,11 +855,11 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-context-stale',
     title: '桌面 · 上下文编辑器 · 保存被拒（会话有新消息，保留未保存修改）',
     width: 1440,
-    height: 980,
+    height: 900,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="竞品调研"
@@ -885,11 +886,11 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-context-running',
     title: '桌面 · 上下文编辑器 · 会话运行中只读态',
     width: 1440,
-    height: 920,
+    height: 900,
     status: 'proposed',
     route: '/settings/experimental/source-filter/context/sesq4n7v2m9k3p',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context/:sessionId',
       <DesktopContextEditor
         sessionTitle="定价对比整理"
@@ -915,7 +916,7 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: '/settings/experimental/source-filter/context',
     fixtures: baseFixtures,
-    render: settingsPage(
+    render: fluidSettingsPage(
       'experimental/source-filter/context',
       <DesktopContextSessionPicker query="" sessions={SESSION_CANDIDATES} />,
     ),

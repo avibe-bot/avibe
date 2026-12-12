@@ -1333,11 +1333,11 @@ export const DesktopContextEditor: React.FC<DesktopContextEditorProps> = ({
   const hasPending = pendingCount > 0 && !runningBanner;
 
   return (
-    <div className="relative flex flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+    <div className="relative flex h-full min-h-0 flex-col bg-background">
       {/* Sticky top bar: session identity, search/filters, and ALWAYS-IN-VIEW cost + actions */}
       <div className="shrink-0 border-b border-border bg-surface">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
-          <div className="flex min-w-0 items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
               onClick={noop}
@@ -1350,14 +1350,14 @@ export const DesktopContextEditor: React.FC<DesktopContextEditorProps> = ({
             <span className="shrink-0 text-xs tabular-nums text-muted">{summaryMeta}</span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2.5">
             <SearchBox
               value={searchQuery}
               onValueChange={noop}
               size="sm"
               placeholder="搜索块内容…"
               aria-label="搜索块内容"
-              className="w-44"
+              className="w-52"
             />
             <div role="radiogroup" aria-label="筛选块" className="flex items-center gap-1">
               {DESKTOP_CONTEXT_FILTERS.map((chip) => {
@@ -1370,7 +1370,7 @@ export const DesktopContextEditor: React.FC<DesktopContextEditorProps> = ({
                     aria-checked={active}
                     onClick={noop}
                     className={clsx(
-                      'inline-flex h-8 items-center rounded-full border px-2.5 text-xs transition-colors',
+                      'inline-flex h-8 items-center rounded-full border px-3 text-xs transition-colors',
                       active
                         ? 'border-mint/40 bg-mint-soft font-semibold text-mint-ink'
                         : 'border-edge bg-field font-medium text-muted hover:bg-field-hover hover:text-foreground',
@@ -1447,9 +1447,9 @@ export const DesktopContextEditor: React.FC<DesktopContextEditorProps> = ({
         </div>
 
         {/* Split workspace: Left (~42%) block list | Right (~58%) open block editor */}
-        <div className="grid grid-cols-12 divide-x divide-border">
+        <div className="grid min-h-0 flex-1 grid-cols-12 divide-x divide-border">
           {/* Left block list */}
-          <div className="col-span-5 flex min-w-0 flex-col bg-surface/30">
+          <div className="col-span-5 flex min-h-0 min-w-0 flex-col bg-surface/30">
             {/* Batch selection bar when checkboxes are ticked */}
             {!runningBanner && checkedBlockIds.length > 0 && (
               <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-mint/10 px-4 py-2 text-xs">
@@ -1726,7 +1726,7 @@ export const DesktopContextEditor: React.FC<DesktopContextEditorProps> = ({
           </div>
 
           {/* Right open-block editor */}
-          <div className="col-span-7 flex min-w-0 flex-col bg-background">
+          <div className="col-span-7 flex min-h-0 min-w-0 flex-col bg-background">
             {rightPane.kind === 'edit_message' && (
               <>
                 <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-6 py-3.5">
@@ -2099,14 +2099,14 @@ export const DesktopContextEditor: React.FC<DesktopContextEditorProps> = ({
   );
 };
 
-/** 16. Desktop Session Picker for Context Rewrite inside the shipped SettingsLayout. */
+/** 16. Desktop Session Picker for Context Rewrite inside the fluid SettingsLayout. */
 export const DesktopContextSessionPicker: React.FC<ContextSessionPickerProps> = ({
   query,
   sessions,
 }) => (
-  <div className="flex flex-col gap-4">
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex flex-wrap items-center gap-2.5">
+  <div className="flex h-full min-h-0 flex-col bg-background">
+    <div className="flex shrink-0 items-center justify-between gap-4 border-b border-border bg-surface/60 px-6 py-3.5">
+      <div className="flex items-center gap-3">
         <button
           type="button"
           onClick={noop}
@@ -2127,7 +2127,9 @@ export const DesktopContextSessionPicker: React.FC<ContextSessionPickerProps> = 
       />
     </div>
 
-    <SettingsPanel title="选择要改写的 Vibey 会话" description="运行中的会话需等当前一轮结束后再进入改写。">
+    <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+      <div className="mx-auto max-w-4xl">
+        <SettingsPanel title="选择要改写的 Vibey 会话" description="运行中的会话需等当前一轮结束后再进入改写。">
       <div className="flex flex-col divide-y divide-border">
         {sessions.map((item) => {
           const disabled = Boolean(item.running);
@@ -2187,6 +2189,8 @@ export const DesktopContextSessionPicker: React.FC<ContextSessionPickerProps> = 
         })}
       </div>
     </SettingsPanel>
+      </div>
+    </div>
   </div>
 );
 

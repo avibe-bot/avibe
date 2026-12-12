@@ -985,11 +985,11 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
   const activeLog = recentLogs.find((item) => item.id === selectedLogId) ?? recentLogs[0];
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex h-full min-h-0 flex-col bg-background">
       {/* Compact top control bar: title + master switch + scope + mode */}
-      <div className="rounded-xl border border-edge bg-surface px-5 py-3.5 shadow-elevation-0">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
+      <div className="shrink-0 border-b border-border bg-surface/60 px-6 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={noop}
@@ -1010,38 +1010,37 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
             </a>
           </div>
 
-          <SegmentedRadio<CocoonMode>
-            value="simple"
-            onChange={noop}
-            ariaLabel="信息茧房模式"
-            className="w-fit"
-            options={[
-              { id: 'simple', label: '简单' },
-              { id: 'advanced', label: '高级（写脚本）' },
-            ]}
-          />
-        </div>
-
-        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
-          <p className="text-xs text-muted">
-            简单：勾选工具、写一段改写要求，由你选的模型帮你改写。高级：用你自己的脚本。
-          </p>
-          <div className="flex items-center gap-2 rounded-lg border border-edge bg-field px-2.5 py-1 text-xs">
-            <span className="text-muted">适用范围</span>
-            <span className="font-medium text-foreground">指定会话（竞品调研、行业周报）</span>
-            <Button type="button" variant="outline" size="xs">
-              <ListChecks className="size-3" />
-              选择会话
-            </Button>
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 rounded-lg border border-edge bg-surface px-2.5 py-1 text-xs shadow-elevation-0">
+              <span className="text-muted">适用范围</span>
+              <span className="font-medium text-foreground">指定会话（竞品调研、行业周报）</span>
+              <Button type="button" variant="outline" size="xs">
+                <ListChecks className="size-3" />
+                选择会话
+              </Button>
+            </div>
+            <SegmentedRadio<CocoonMode>
+              value="simple"
+              onChange={noop}
+              ariaLabel="信息茧房模式"
+              className="w-fit"
+              options={[
+                { id: 'simple', label: '简单' },
+                { id: 'advanced', label: '高级（写脚本）' },
+              ]}
+            />
           </div>
         </div>
+        <p className="mt-1.5 text-xs text-muted">
+          简单：勾选工具、写一段改写要求，由你选的模型帮你改写。高级：用你自己的脚本。
+        </p>
       </div>
 
-      {/* Two-column body: Left (~58%) Form + sticky save bar | Right (~42%) Live Recent Rewrites */}
-      <div className="grid grid-cols-12 items-start gap-4">
-        {/* Left column: form + bottom save bar */}
-        <div className="col-span-7 flex min-w-0 flex-col gap-3">
-          <div className="flex flex-col gap-3">
+      {/* Wide two-column body: Left (~58%) Form + sticky save bar | Right (~42%) Live Recent Rewrites */}
+      <div className="grid min-h-0 flex-1 grid-cols-12 divide-x divide-border">
+        {/* Left column: scrollable form + sticky bottom save bar */}
+        <div className="col-span-7 flex min-h-0 min-w-0 flex-col">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-6 py-4">
             {/* B1. Tools (2x2 compact desktop grid) */}
             <SettingsPanel title="经过改写的工具" className="shrink-0">
               <div className="grid grid-cols-2 divide-x divide-y divide-border">
@@ -1230,13 +1229,13 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
           </div>
 
           {/* Sticky bottom save bar */}
-          <div className="flex items-center justify-between gap-4 rounded-xl border border-edge bg-surface px-4 py-3 shadow-elevation-0">
+          <div className="flex shrink-0 items-center justify-between gap-4 border-t border-border bg-surface px-6 py-3">
             <div className="flex min-w-0 flex-col gap-0.5">
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-gold-ink">
                 <span className="size-2 shrink-0 rounded-full bg-gold" aria-hidden />
                 有未保存的修改
               </span>
-              <span className="text-xs text-muted">
+              <span className="truncate text-xs text-muted">
                 改写在每次工具返回后进行，每次约多等 2–50 秒；只在需要的会话里开。
               </span>
             </div>
@@ -1247,8 +1246,8 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
         </div>
 
         {/* Right column (~42%): live 「最近的改写」 panel + expanded 2-col compare */}
-        <aside className="col-span-5 flex min-w-0 flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3">
+        <aside className="col-span-5 flex min-h-0 min-w-0 flex-col bg-surface/40">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-5 py-3">
             <div className="flex min-w-0 flex-col">
               <h2 className="text-sm font-semibold text-foreground">最近的改写</h2>
               <span className="text-xs text-muted">
@@ -1265,7 +1264,7 @@ export const DesktopCocoonSimplePage: React.FC<DesktopCocoonSimplePageProps> = (
             </div>
           </div>
 
-          <div className="flex flex-col gap-3 p-3.5">
+          <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 py-3.5">
             {/* Compact list of last 5 entries */}
             <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
               {recentLogs.slice(0, 5).map((entry) => {
@@ -1350,10 +1349,10 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
   const isFailed = Boolean(failedReason);
 
   return (
-    <div className="flex flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+    <div className="flex h-full min-h-0 flex-col bg-background">
       {/* Top bar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-surface/60 px-5 py-3">
-        <div className="flex flex-wrap items-center gap-2.5">
+      <div className="flex shrink-0 items-center justify-between gap-4 border-b border-border bg-surface/60 px-6 py-3">
+        <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={noop}
@@ -1371,9 +1370,9 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
       </div>
 
       {/* Master-detail split */}
-      <div className="grid grid-cols-12 divide-x divide-border">
+      <div className="grid min-h-0 flex-1 grid-cols-12 divide-x divide-border">
         {/* Left list */}
-        <div className="col-span-4 flex min-w-0 flex-col bg-surface/35">
+        <div className="col-span-4 flex min-h-0 min-w-0 flex-col bg-surface/35">
           <div className="flex flex-wrap gap-1.5 border-b border-border px-4 py-3">
             {LOG_FILTERS.map((chip) => {
               const active = chip.id === activeFilter;
@@ -1442,7 +1441,7 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
         </div>
 
         {/* Right detail pane */}
-        <div className="col-span-8 flex min-w-0 flex-col">
+        <div className="col-span-8 flex min-h-0 min-w-0 flex-col">
           {/* Meta row */}
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-surface px-6 py-3.5">
             <div className="flex flex-wrap items-center gap-2.5 text-sm">
