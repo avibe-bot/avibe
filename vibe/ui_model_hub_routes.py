@@ -567,14 +567,15 @@ async def model_hub_source_filter_sessions(starlette_request: FastAPIRequest):
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
 
 
-def _rewrite_log_response(request: FastAPIRequest, action: str, entry_id: str | None = None):
+def _rewrite_log_response(starlette_request: FastAPIRequest, action: str, entry_id: str | None = None):
     """Run SQLite and potentially large detail serialization on the Web worker pool."""
     from core.handlers.model_hub import ModelHubError
     from storage import source_filter_log as log
 
-    query = dict(request.query_params)
+    params = starlette_request.query_params
+    query = dict(params)
     try:
-        if len(query) != len(request.query_params.multi_items()) or not all(query.values()):
+        if len(query) != len(params.multi_items()) or not all(query.values()):
             raise ValueError
         if action == "list":
             limit = int(query.pop("limit", "50"))
@@ -596,7 +597,7 @@ def _rewrite_log_response(request: FastAPIRequest, action: str, entry_id: str | 
         if query:
             raise ValueError  # In particular never silently turn a filtered DELETE into clear-all.
         if action == "delete":
-            if request.headers.get("content-length", "0") != "0" or "transfer-encoding" in request.headers:
+            if request.has_body:
                 raise ValueError
             deleted = log.delete(entry_id)
             if deleted or entry_id is None:

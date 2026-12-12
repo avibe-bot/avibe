@@ -68,7 +68,7 @@ async def test_utf8_bounds_and_total_committed_size(isolated, entry, monkeypatch
     await sink.record(replace(entry, original_text="界" * 333334, rewritten_text="x" * 1000001))
     row = log.detail(entry.id)
     assert row["original_text"] == "界" * 333333 and row["rewritten_text"] == "x" * 1000000
-    assert row["truncated"] is True and log.list_entries()["bytes"] == 1999999
+    assert row["truncated"] is True and log.list_entries()["bytes"] == isolated.stat().st_size
     assert log.MAX_BYTES == 50_000_000
     # Exercise the physical bound with small records: out-of-order writes and
     # a middle timestamp force eviction by event time rather than insertion.
@@ -80,7 +80,7 @@ async def test_utf8_bounds_and_total_committed_size(isolated, entry, monkeypatch
     assert [item["id"] for item in log.list_entries()["entries"]] == ["3", "2"]
     assert isolated.stat().st_size <= 250_000
     log.delete(None)
-    assert isolated.stat().st_size < 100_000
+    assert not isolated.exists()
 
 
 async def test_concurrent_count_pruning_and_expiry_during_disabled_trace_retention(isolated, entry, monkeypatch):
@@ -106,20 +106,59 @@ async def test_concurrent_count_pruning_and_expiry_during_disabled_trace_retenti
         assert db.execute("SELECT count(*) FROM rewrites").fetchone()[0] == 3
 
 
-async def test_corruption_quarantined_only_on_real_record(isolated, tmp_path, entry, caplog):
+async def test_corruption_recovery_and_evidence_retention(isolated, tmp_path, entry, caplog):
     evidence = b"not a database: private-before"
     isolated.write_bytes(evidence)
     isolated.chmod(0o600)
     service = filtered_owner(tmp_path)
     assert service.source_filter_status()["hooks"]
-    log.maintain()
     with pytest.raises(log.LogUnavailable):
         log.list_entries()
     assert isolated.read_bytes() == evidence
+    log.maintain()
+    assert not isolated.exists() and log.list_entries()["bytes"] == len(evidence)
     await contract.current_sink().record(entry)
     assert log.detail(entry.id) == asdict(entry)
-    assert [p.read_bytes() for p in isolated.parent.glob(log.FILE_NAME + ".corrupt-*")] == [evidence]
+    quarantine = isolated.with_name(log.FILE_NAME + ".corrupt")
+    assert quarantine.read_bytes() == evidence
+    if os.name != "nt":
+        assert stat.S_IMODE(quarantine.stat().st_mode) == 0o600
+    assert log.list_entries()["bytes"] == isolated.stat().st_size + len(evidence)
     assert "moved aside" in caplog.text and entry.original_text not in caplog.text
+    isolated.write_bytes(b"second failure")
+    await contract.current_sink().record(entry)
+    assert quarantine.read_bytes() == b"second failure"
+    assert list(isolated.parent.glob(log.FILE_NAME + ".corrupt*")) == [quarantine]
+    expired = (datetime.now(timezone.utc) - timedelta(days=8)).timestamp()
+    os.utime(quarantine, (expired, expired))
+    log.maintain()
+    assert not quarantine.exists() and log.detail(entry.id) == asdict(entry)
+    isolated.write_bytes(evidence)
+    await contract.current_sink().record(entry)
+    assert log.delete(None) == 1 and not quarantine.exists() and not isolated.exists()
+
+
+def test_owner_clear_removes_corrupt_live_file_and_evidence(tmp_path, isolated, entry):
+    client, options = _client(tmp_path, "owner")
+    isolated.write_bytes(b"broken SQLite")
+    asyncio.run(log.SQLiteRewriteLogSink().record(entry))
+    isolated.write_bytes(b"another broken SQLite")
+    assert client.delete(URL, **options).status_code == 200
+    assert not list(isolated.parent.glob(log.FILE_NAME + "*"))
+    assert log.list_entries()["bytes"] == 0
+
+
+def test_delete_body_without_http1_framing_cannot_clear_log(tmp_path, entry):
+    client, options = _client(tmp_path, "owner")
+    asyncio.run(log.SQLiteRewriteLogSink().record(entry))
+
+    def without_length(request):
+        request.headers.pop("content-length", None)
+        request.headers.pop("transfer-encoding", None)
+
+    client._client.event_hooks["request"].append(without_length)
+    assert client.delete(URL, json={"id": "other"}, **options).status_code == 400
+    assert log.detail(entry.id) == asdict(entry)
 
 
 @pytest.mark.parametrize("fault", ["locked", "read-only", "full", "missing-dir"])
@@ -147,7 +186,18 @@ async def test_unavailable_store_does_not_block_service_or_call(tmp_path, isolat
         isolated.chmod(0o600)
     assert not (tmp_path / "missing").exists()
     assert log.detail(entry.id) and not log.detail("lost")
-    assert not list(isolated.parent.glob("*.corrupt-*"))
+    assert not list(isolated.parent.glob("*.corrupt*"))
+
+
+async def test_approximate_match_requires_unique_candidate_near_completion(entry):
+    sink = log.SQLiteRewriteLogSink()
+    item = replace(entry, call_ref=None, elapsed_ms=90_000)
+    await sink.record(item)
+    assert log.by_call("ses1", None, "read", item.created_at)["entry"] is None
+    completion = (datetime.fromisoformat(item.created_at) + timedelta(seconds=90)).isoformat()
+    assert log.by_call("ses1", None, "read", completion)["entry"]["id"] == item.id
+    await sink.record(replace(item, id="r2"))
+    assert log.by_call("ses1", None, "read", completion) == {"entry": None, "match": None}
 
 
 async def test_managed_backup_never_copies_private_history(isolated, entry):
@@ -197,7 +247,7 @@ def test_owner_pages_call_links_detail_and_deletion(tmp_path, entry, isolated):
 
     page = get(limit=1, tool="read", outcome="rewritten", session_id="ses1")
     assert page["entries"][0]["id"] == "r2" and page["next_cursor"]
-    assert (page["count"], page["bytes"], page["max_entries"], page["max_days"]) == (3, 81, 200, 7)
+    assert (page["count"], page["bytes"], page["max_entries"], page["max_days"]) == (3, isolated.stat().st_size, 200, 7)
     assert get("/r1")["entry"] == asdict(entry)
     assert get(tool="bash")["entries"][0]["id"] == "r3"
     assert not get(outcome="failed_passed")["entries"] and not get(session_id="other")["entries"]
@@ -217,6 +267,7 @@ def test_owner_pages_call_links_detail_and_deletion(tmp_path, entry, isolated):
     assert client.delete(URL, **options).get_json()["deleted"] == 2
     assert client.delete(URL, **options).get_json()["deleted"] == 0
     assert get()["entries"] == []
+    asyncio.run(sink.record(entry))
     isolated.chmod(0o400)
     try:
         error = client.get(URL, **options)

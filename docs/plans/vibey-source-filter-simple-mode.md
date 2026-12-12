@@ -134,14 +134,16 @@ relative to `/api/settings/experimental/source-filter/log`.
 | `GET /{id}` | `{entry: Entry}` |
 | `GET /by-call` | `{entry: Metadata or null, match: "exact" or "approximate" or null}` |
 | `DELETE /{id}` | `{deleted: 1}` |
-| `DELETE` | `{deleted: number}` (zero if already empty; no filters) |
+| `DELETE` | `{deleted: number}` (readable live rows, zero if empty or corrupt; also removes quarantine). No filters or body. |
 
 `Entry` is the record above. `Metadata` omits **both** `original_text` and
 `rewritten_text`, not even snippets. The list accepts optional exact `tool`,
 `session_id`, `outcome`, `limit` (1–200, default 50) and opaque `cursor` (URL
 encode `next_cursor`, retaining filters). Newest UTC timestamp first, then ID
-descending. Summary count and UTF-8 body bytes cover the whole retained log,
-not just the matching rows. Invalid parameters return 400 `invalid_parameter`;
+descending. Summary `count` covers all unexpired rows; `bytes` counts the
+actual sizes of the database and quarantined evidence (including any SQLite
+sidecars), even if no entries remain. Neither is filtered by the page query.
+Invalid parameters return 400 `invalid_parameter`;
 missing detail or single-delete targets return 404 `not_found_error`; storage
 failure returns 503 `source_filter_log_unavailable` (`ok: false`, `error` code).
 
@@ -161,11 +163,14 @@ nulls. Never attach an approximate hit as an exact link.
 lock serializes access across processes, including recovery. The live database
 limit is 50,000,000 bytes including SQLite pages; each side is capped at
 1,000,000 UTF-8 bytes. Reads hide expired rows even between hourly maintenance
-passes. Short-lived rollback journals and quarantined evidence are not live
-history. On detected corruption, the next record moves the file aside with a
-unique `.corrupt-…` suffix and starts fresh. This evidence can contain private
-text and is not removed by clearing live history; inspect/remove it locally.
-File permissions are not encryption or protection from a local agent.
+passes. On confirmed corruption a record or maintenance pass moves the file
+aside as `source-filter-rewrites.sqlite.corrupt` (also `0600`). Only a record
+recreates the database. The latest generation of evidence replaces its
+predecessor and expires after seven days, checked on writes and maintenance.
+This may add one database beyond the active limit. The owner's clear-all
+removes both files, even if the live database is corrupt. It does not promise
+secure erasure of storage media. File permissions are not encryption or
+protection from a local agent.
 
 - `storage/migrations.py` and `storage/backups.py` snapshot the primary
   `vibe.sqlite` only (tested with a private marker). The log, lock and

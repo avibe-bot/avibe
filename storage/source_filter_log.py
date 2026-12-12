@@ -7,11 +7,11 @@ import logging
 import os
 import sqlite3
 import stat
-import uuid
-from contextlib import closing
+import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, TypeVar
+from typing import TYPE_CHECKING, Callable, Iterator, TypeVar
 
 from config import paths
 from storage.lock import MigrationFileLock
@@ -30,7 +30,7 @@ _SCHEMA = """CREATE TABLE IF NOT EXISTS rewrites (
     id TEXT PRIMARY KEY NOT NULL, created_at TEXT NOT NULL, tool TEXT NOT NULL, hook TEXT NOT NULL,
     session_id TEXT NOT NULL, turn_id TEXT, call_ref TEXT, model TEXT NOT NULL, effort TEXT,
     elapsed_ms INTEGER NOT NULL, outcome TEXT NOT NULL, reason TEXT, input_tokens INTEGER,
-    output_tokens INTEGER, truncated INTEGER NOT NULL, body_bytes INTEGER NOT NULL,
+    output_tokens INTEGER, truncated INTEGER NOT NULL,
     original_text TEXT NOT NULL, rewritten_text TEXT
 )"""
 # Explicit projection: list and activity lookups must never load either body.
@@ -99,36 +99,75 @@ def _transaction(path: Path, operation: Callable[[sqlite3.Connection], _T], crea
         return operation(db)
 
 
-def _access(operation: Callable[[sqlite3.Connection], _T], *, missing: _T, create: bool = False) -> _T:
+def _files(path: Path) -> list[Path]:
+    # Only these exact filenames belong to this generation. Never glob on deletion.
+    parts = [path.with_name(path.name + suffix) for suffix in ("-journal", "-wal", "-shm", "")]
+    return [part for part in parts if _private_file(part)]
+
+
+def _quarantine(path: Path) -> Path:
+    return path.with_name(path.name + ".corrupt")
+
+
+def _discard(path: Path) -> None:
+    for part in _files(path):
+        part.unlink()
+
+
+@contextmanager
+def _locked(*, create: bool = False) -> Iterator[Path | None]:
+    """Serialize all opens, replacements and deletions across Web and controller."""
     try:
         path = paths.get_state_dir() / FILE_NAME
-        if not _private_file(path) and not create:
-            return missing
+        if not create and not _files(path) and not _files(_quarantine(path)):
+            yield None
+            return
         path.parent.stat()  # Never provision a missing state directory on behalf of a turn.
-        # Also guards quarantine across the Web and controller processes. Never
-        # rename a live database underneath another connection to the old inode.
         with MigrationFileLock(path.with_suffix(".lock"), timeout_seconds=0.25, _handle_opener=_open_lock):
-            try:
-                return _transaction(path, operation, create)
-            except sqlite3.DatabaseError as exc:
-                # SQLITE_CORRUPT or SQLITE_NOTADB only. Python 3.10 lacks error codes.
-                code = getattr(exc, "sqlite_errorcode", None)
-                corrupt = (code & 0xff in (11, 26)) if code else str(exc) in {
-                    "database disk image is malformed", "file is not a database",
-                }
-                if not create or not corrupt:
-                    raise
-                quarantine = f"{path.name}.corrupt-{uuid.uuid4().hex}"
-                for suffix in ("-journal", "-wal", "-shm", ""):
-                    part = path.with_name(path.name + suffix)
-                    if _private_file(part):
-                        part.rename(path.with_name(quarantine + suffix))
-                logger.warning("Corrupt source filter rewrite log moved aside")
-                return _transaction(path, operation, create)
+            yield path
     except Exception as exc:
         # Even a SQLite error may include sensitive data.
         logger.warning("Source filter rewrite log unavailable (%s)", type(exc).__name__)
         raise LogUnavailable from None
+
+
+def _corrupt(exc: sqlite3.DatabaseError) -> bool:
+    # SQLITE_CORRUPT or SQLITE_NOTADB only. Python 3.10 lacks error codes.
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xff in (11, 26)
+    return str(exc) in {"database disk image is malformed", "file is not a database"}
+
+
+def _write(path: Path, operation: Callable[[sqlite3.Connection], None], *, create: bool) -> None:
+    quarantine = _quarantine(path)
+    evidence = _files(quarantine)
+    if evidence and max(part.stat().st_mtime for part in evidence) <= time.time() - MAX_DAYS * 86400:
+        _discard(quarantine)
+    if not create and not _private_file(path):
+        return
+    try:
+        _transaction(path, operation, create)
+    except sqlite3.DatabaseError as exc:
+        if not _corrupt(exc):
+            raise
+        # Keep just the latest generation. Move the primary last and start a
+        # fresh seven-day evidence window, even if recovery follows a long outage.
+        parts = _files(path)
+        _discard(quarantine)
+        for part in parts:
+            os.utime(part, None)
+            part.replace(quarantine.with_name(quarantine.name + part.name[len(path.name):]))
+        logger.warning("Corrupt source filter rewrite log moved aside")
+        if create:
+            _transaction(path, operation, create=True)
+
+
+def _read(operation: Callable[[sqlite3.Connection], _T], *, missing: _T) -> _T:
+    with _locked() as path:
+        if path is None or not _private_file(path):
+            return missing
+        return _transaction(path, operation, create=False)
 
 
 def _prune(db: sqlite3.Connection) -> None:
@@ -146,37 +185,40 @@ def _prune(db: sqlite3.Connection) -> None:
 
 def maintain() -> None:
     try:
-        _access(_prune, missing=None)
+        with _locked() as path:
+            if path is not None:
+                _write(path, _prune, create=False)
     except LogUnavailable:
         pass  # Independent of other retention policies and their availability.
 
 
-def _clip(value: str | None) -> tuple[str | None, int, bool]:
+def _clip(value: str | None) -> tuple[str | None, bool]:
     if value is None:
-        return None, 0, False
+        return None, False
     raw = value[:MAX_SIDE_BYTES + 1].encode("utf-8")
     if len(raw) <= MAX_SIDE_BYTES:
-        return value, len(raw), False
-    clipped = raw[:MAX_SIDE_BYTES].decode("utf-8", errors="ignore")
-    return clipped, len(clipped.encode("utf-8")), True
+        return value, False
+    return raw[:MAX_SIDE_BYTES].decode("utf-8", errors="ignore"), True
 
 
 def _record(entry: RewriteLogEntry) -> None:
-    original, before, cut_before = _clip(entry.original_text)
-    rewritten, after, cut_after = _clip(entry.rewritten_text)
+    original, cut_before = _clip(entry.original_text)
+    rewritten, cut_after = _clip(entry.rewritten_text)
     usage = entry.usage
 
     def insert(db: sqlite3.Connection) -> None:
-        db.execute(f"""INSERT INTO rewrites ({_METADATA}, body_bytes, original_text, rewritten_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
+        db.execute(f"""INSERT INTO rewrites ({_METADATA}, original_text, rewritten_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
             entry.id, timestamp(entry.created_at), entry.tool, entry.hook, entry.session_id, entry.turn_id,
             entry.call_ref, entry.model, entry.effort, entry.elapsed_ms, entry.outcome, entry.reason,
             usage["input_tokens"] if usage else None, usage["output_tokens"] if usage else None,
-            entry.truncated or cut_before or cut_after, before + after, original, rewritten,
+            entry.truncated or cut_before or cut_after, original, rewritten,
         ))
         _prune(db)
 
-    _access(insert, missing=None, create=True)
+    with _locked(create=True) as path:
+        assert path is not None
+        _write(path, insert, create=True)
 
 
 class SQLiteRewriteLogSink:
@@ -206,9 +248,7 @@ def list_entries(*, limit: int = 50, cursor: tuple[str, str] | None = None,
 
     def page(db: sqlite3.Connection) -> dict:
         cutoff = _cutoff()
-        count, size = db.execute(
-            "SELECT count(*), coalesce(sum(body_bytes), 0) FROM rewrites WHERE created_at >= ?", (cutoff,)
-        ).fetchone()
+        count = db.execute("SELECT count(*) FROM rewrites WHERE created_at >= ?", (cutoff,)).fetchone()[0]
         sql = f"SELECT {_METADATA} FROM rewrites WHERE created_at >= ?"
         params = [cutoff]
         for key, value in (("session_id", session_id), ("tool", tool), ("outcome", outcome)):
@@ -223,9 +263,14 @@ def list_entries(*, limit: int = 50, cursor: tuple[str, str] | None = None,
         next_cursor = None
         if len(rows) > limit:
             next_cursor = f"{entries[-1]['created_at']}|{entries[-1]['id']}"
-        return {**empty, "entries": entries, "count": count, "bytes": size, "next_cursor": next_cursor}
+        return {**empty, "entries": entries, "count": count, "next_cursor": next_cursor}
 
-    return _access(page, missing=empty)
+    with _locked() as path:
+        if path is None:
+            return empty
+        result = _transaction(path, page, create=False) if _private_file(path) else empty
+        result["bytes"] = sum(part.stat().st_size for part in _files(path) + _files(_quarantine(path)))
+        return result
 
 
 def detail(entry_id: str) -> dict | None:
@@ -234,7 +279,7 @@ def detail(entry_id: str) -> dict | None:
                          "WHERE id = ? AND created_at >= ?", (entry_id, _cutoff())).fetchone()
         return _entry(row) if row else None
 
-    return _access(get, missing=None)
+    return _read(get, missing=None)
 
 
 def delete(entry_id: str | None) -> int:
@@ -243,7 +288,21 @@ def delete(entry_id: str | None) -> int:
             return db.execute("DELETE FROM rewrites").rowcount
         return db.execute("DELETE FROM rewrites WHERE id = ?", (entry_id,)).rowcount
 
-    return _access(remove, missing=0)
+    with _locked() as path:
+        if path is None:
+            return 0
+        deleted = 0
+        if _private_file(path):
+            try:
+                deleted = _transaction(path, remove, create=False)
+            except sqlite3.DatabaseError as exc:
+                if entry_id is not None or not _corrupt(exc):
+                    raise
+                logger.warning("Owner cleared a corrupt source filter rewrite log")
+        if entry_id is None:
+            _discard(path)
+            _discard(_quarantine(path))
+        return deleted
 
 
 def by_call(session_id: str, call_ref: str | None, tool: str | None, at: str | None) -> dict:
@@ -266,4 +325,4 @@ def by_call(session_id: str, call_ref: str | None, tool: str | None, at: str | N
                 return {"entry": _entry(rows[0]), "match": "approximate"}
         return miss
 
-    return _access(lookup, missing=miss)
+    return _read(lookup, missing=miss)
