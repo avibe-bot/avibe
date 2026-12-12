@@ -34,7 +34,7 @@ class PairedSourceLocked(MobileError):
 
 
 class HeldPollStillLocked(PairedSourceLocked):
-    """Only a held claim which exhausted its contention allowance gets a short retry floor."""
+    """A held poll or exact claim exhausted its seal retry budget; advise a short retry."""
 
 
 class ChannelRegistryUnavailable(MobileError):

@@ -13,7 +13,7 @@ from storage.device_cutover_admission import CutoverBusy
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_device_channel_schedule_flow import create, paired_store, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
-from vibe.ui_device_channel_routes import CLAIM_PATH
+from vibe.ui_device_channel_routes import CLAIM_PATH, PROGRESS_PATH
 
 pytestmark = pytest.mark.no_sqlite_template
 
@@ -70,6 +70,48 @@ def test_parked_claim_overlaps_private_writer(started_flow, monkeypatch, writer)
     assert response.status_code == 200, (response.text, errors)
     claim, = response.json()['requests']
     assert claim['id'] == request_id and claim['lease_token']
+
+
+@pytest.mark.parametrize('writer', ['brief', 'still_locked'])
+def test_exact_reclaim_after_later_during_seal_contention(started_flow, monkeypatch, writer):
+    from core.mobile_health_contract import PairedSourceLocked
+
+    ctx, _, _, post = started_flow
+    rid = create(ctx)['id']
+    immediate = {'allow_create': True, 'exclude': [], 'wait_seconds': 0}
+    held, = post(CLAIM_PATH, {**immediate, 'wait_seconds': 25}).json()['requests']
+    assert held['id'] == rid
+    progress = {'id': rid, 'lease_token': held['lease_token'], 'phase': 'waiting_for_user'}
+    assert post(PROGRESS_PATH, progress).json()['state'] == 'waiting_for_user'
+    # Later sends no result. A poll excludes the token; the explicit tap does not.
+    assert post(CLAIM_PATH, {**immediate, 'exclude': [held['lease_token']]}).json()['requests'] == []
+    exact = {**immediate, 'request_id': rid}
+    collision = Event()
+    paired = device_health_retirement.paired
+
+    def observe(reg, opener):
+        try:
+            return paired(reg, opener)
+        except PairedSourceLocked:
+            collision.set()
+            raise
+
+    monkeypatch.setattr(device_health_retirement, 'paired', observe)
+    with ThreadPoolExecutor(1) as executor:
+        with paired_store().transaction(exclusive=True):
+            tap = executor.submit(post, CLAIM_PATH, exact)
+            assert collision.wait(5), 'exact claim did not reach the busy seal'
+            if writer == 'still_locked':
+                tap.result(timeout=5)  # hold the writer until the retry budget runs out
+        response = tap.result(timeout=10)
+    # Control: unchanged server state still permits the identical request.
+    assert post(CLAIM_PATH, exact).json()['requests'] == [held]
+    if writer == 'brief':
+        assert response.status_code == 200, response.text
+        assert response.json()['requests'] == [held]
+    else:
+        assert response.status_code == 503 and response.headers.get('Retry-After') == '1'
+        assert response.json() == {'ok': False, 'code': 'private_storage_unavailable', 'device_channel': 1}
 
 
 def test_permanent_seal_failure_is_not_retried(started_flow, monkeypatch):

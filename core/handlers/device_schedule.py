@@ -731,23 +731,26 @@ class _HeldPoll:
 
 def _claim_hint(token, options, *, open_source, detached, poll, until, recheck):
     from core.handlers import device_native_delivery as native
+    retry_until = poll.seal_retry_until if poll is not None else None
     retried = False
     while True:
         try:
             selected = native.hint(token, claim=options, open_source=open_source)
             break
         except PairedSourceLocked:
-            if poll is None:  # A zero-wait claim keeps the ordinary refusal.
+            if poll is None and 'request_id' not in options:
                 raise
-            # hint() has closed the registry snapshot. Only this held request
-            # waits; neither SQLite's busy timeout nor startup changes.
+            # hint() has closed its snapshot. An exact claim retries only this
+            # read; it never parks for work. Held polls share one budget across scans.
             now = time.monotonic()
-            if poll.seal_retry_until is None:
-                poll.seal_retry_until = min(until, now + 1.0)
-            remaining = poll.seal_retry_until - now
+            if retry_until is None:
+                retry_until = now + 1.0
+                if poll is not None:
+                    retry_until = poll.seal_retry_until = min(until, retry_until)
+            remaining = retry_until - now
             if detached.detached.wait(min(.05, max(0, remaining))):
                 raise MobileError('poll_detached', 409) from None
-            if time.monotonic() >= poll.seal_retry_until:
+            if time.monotonic() >= retry_until:
                 raise HeldPollStillLocked() from None
             retried = True
     if retried and recheck is not None:
