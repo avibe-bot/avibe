@@ -12,17 +12,19 @@ import {
   ContextToolPairSheet,
   DesktopContextEditor,
   DesktopContextSessionPicker,
-  DesktopConversationEditedView,
-  PhoneConversationView,
+  DesktopEditedConversationPage,
+  EditedConversationOverlay,
   PhoneSidebarBadgeView,
   type ContextBlock,
   type ContextSessionCandidate,
-  type ConversationMessageItem,
   type LockedBuiltinRow,
   type SidebarSessionRowItem,
   type SystemBlockGroup,
 } from '../../kit/cocoon-context';
-import { IPHONE_17_PRO } from '../../shell/fixtures';
+import { DesktopScreen } from '../../shell/DesktopScreen';
+import { PhoneConversation } from '../../shell/PhoneScreen';
+import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, session } from '../../shell/fixtures';
+import { activityGroup, agentSays, chatFixtures, hostedCall, userSays, withChatProviders } from '../chat/fixtures';
 import { settingsFixtures, settingsPage } from './fixtures';
 
 const baseFixtures = settingsFixtures();
@@ -323,30 +325,39 @@ const SYNTHETIC_FETCH_CARD: HostedActivity = {
   images: [],
 };
 
-const EDITED_CONVERSATION_MESSAGES: readonly ConversationMessageItem[] = [
-  {
-    id: 'm1',
-    role: 'user',
-    text: '查一下 CloudDoc API 的免费版额度，顺便确认新注册团队的试用期是几天。',
+const editedAsk1 = userSays('查一下 CloudDoc API 的免费版额度，顺便确认新注册团队的试用期是几天。', 20);
+const editedReply1 = agentSays(
+  '查到了：CloudDoc API 免费版每天最多 **1000 次请求**，新注册团队默认享有 **30 天试用期**。',
+  18,
+);
+const editedAsk2 = userSays('接下来按免费版 1000 次/天、试用期 30 天的口径，对比另外两家的入门档。', 10);
+const editedReply2 = agentSays(
+  '好的，已经按这个口径整理好三家入门档对比表：CloudDoc 在免费日额度与试用时长上都更宽松，标准版按调用量计费。',
+  8,
+);
+
+const editedConversationFixtures = chatFixtures({
+  session: { id: 'ses_c0m8p2r4x1k', title: '竞品调研' },
+  ui: { show_agent_activity: true },
+  messages: [editedAsk1, editedReply1, editedAsk2, editedReply2],
+  activity: [
+    activityGroup('grp_ctx_edited', editedReply1, [hostedCall(SYNTHETIC_FETCH_CARD, 19)], {
+      duration_ms: 14_200,
+    }),
+  ],
+  extra: {
+    projects: demoProjects,
+    bots: demoBots,
+    expandedProjects: ['proj_avibe'],
+    sessionsByProject: {
+      ...demoSessions,
+      proj_avibe: [
+        session('ses_c0m8p2r4x1k', 'proj_avibe', '竞品调研'),
+        ...(demoSessions.proj_avibe ?? []),
+      ],
+    },
   },
-  {
-    id: 'm2',
-    role: 'assistant',
-    toolCard: SYNTHETIC_FETCH_CARD,
-    text: '查到了：CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。',
-    edited: true,
-  },
-  {
-    id: 'm3',
-    role: 'user',
-    text: '接下来按免费版 1000 次/天、试用期 30 天的口径，对比另外两家的入门档。',
-  },
-  {
-    id: 'm4',
-    role: 'assistant',
-    text: '好的，已经按这个口径整理好三家入门档对比表：CloudDoc 在免费日额度与试用时长上都更宽松，标准版按调用量计费。',
-  },
-];
+});
 
 const SIDEBAR_SESSIONS: readonly SidebarSessionRowItem[] = [
   {
@@ -624,13 +635,9 @@ const designFrames: FrameSpec[] = frames([
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <PhoneConversationView
-        sessionTitle="竞品调研"
-        contextEditedHeader
-        messages={EDITED_CONVERSATION_MESSAGES}
-      />
+    fixtures: editedConversationFixtures,
+    render: () => withChatProviders(
+      <PhoneConversation overlay={<EditedConversationOverlay />} />,
     ),
   },
   {
@@ -930,13 +937,9 @@ const designFrames: FrameSpec[] = frames([
     height: 900,
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <DesktopConversationEditedView
-        sidebarSessions={SIDEBAR_SESSIONS}
-        sessionTitle="竞品调研"
-        messages={EDITED_CONVERSATION_MESSAGES}
-      />
+    fixtures: editedConversationFixtures,
+    render: () => withChatProviders(
+      <DesktopScreen page={<DesktopEditedConversationPage />} />,
     ),
   },
 ]);

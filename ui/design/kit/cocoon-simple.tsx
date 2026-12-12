@@ -2,14 +2,13 @@
 // Draft Chinese copy inline; pure props-driven views (no handlers, effects, or fetching).
 // Built strictly from product tokens (`src/index.css`) and shipped primitives.
 import React from 'react';
+import { Route, Routes } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
   BookOpen,
   Check,
-  CheckCircle2,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   ChevronsUpDown,
   Filter,
@@ -33,6 +32,7 @@ import type {
   SourceFilterStatus,
 } from '@/components/settings/experimental/sourceFilterApi';
 import { ModelName, RouteItem } from '@/components/workbench/AgentRoutePickerMenu';
+import { ChatPage } from '@/components/workbench/ChatPage';
 import { HostedToolRow } from '@/components/workbench/HostedToolRow';
 import type { HostedActivity } from '@/lib/hostedActivity';
 
@@ -828,101 +828,51 @@ export const CocoonLogDetailPage: React.FC<CocoonLogDetailPageProps> = ({
   );
 };
 
-export type CocoonSessionChipPreviewProps = {
-  sessionTitle: string;
-  userPrompt: string;
-  searchCard: HostedActivity;
+export type CocoonRewrittenToolLinkProps = {
   fetchCard: HostedActivity;
   fetchResultSnippet: string;
-  agentReply: string;
+  placement?: 'phone' | 'desktop';
 };
 
-/** Phone Session view showing where the 「已改写 · 查看对照」 link lives under a tool result. */
-export const CocoonSessionChipPreview: React.FC<CocoonSessionChipPreviewProps> = ({
-  sessionTitle,
-  userPrompt,
-  searchCard,
+/** Proposed tool-result rewrite link card («已改写 · 查看对照») layered over the shipped ChatPage. */
+export const CocoonRewrittenToolLinkOverlay: React.FC<CocoonRewrittenToolLinkProps> = ({
   fetchCard,
   fetchResultSnippet,
-  agentReply,
+  placement = 'phone',
 }) => (
-  <div className="flex h-full min-h-0 flex-col bg-background">
-    {/* Mobile chat top bar */}
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-3">
-      <div className="flex min-w-0 items-center gap-1.5">
+  <div
+    className={clsx(
+      'pointer-events-none z-40 flex',
+      placement === 'phone'
+        ? 'fixed inset-x-3.5 bottom-32 justify-center'
+        : 'absolute bottom-28 left-6 max-w-md justify-start',
+    )}
+  >
+    <div className="pointer-events-auto flex w-full flex-col gap-1.5 rounded-xl border border-cyan/40 bg-card/95 p-2.5 shadow-elevation-2 backdrop-blur-sm">
+      <div className="flex items-center justify-between px-1 text-2xs font-medium text-cyan-ink">
+        <span>工具结果下方新增入口</span>
+        <span className="text-muted">信息茧房</span>
+      </div>
+      <HostedToolRow card={fetchCard} />
+      <div className="overflow-hidden rounded-md border border-edge bg-foreground/5 shadow-elevation-0">
+        <div className="px-3 py-2 text-xs leading-relaxed text-muted">
+          {fetchResultSnippet}
+        </div>
         <button
           type="button"
-          aria-label="返回"
           onClick={noop}
-          className="grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:bg-wash hover:text-foreground"
+          className="flex min-h-11 w-full items-center justify-between gap-2 border-t border-border bg-surface-wash/60 px-3 py-2 text-left text-xs transition-colors hover:bg-surface-wash"
         >
-          <ChevronLeft className="size-5" />
-        </button>
-        <span className="truncate text-sm font-semibold text-foreground">{sessionTitle}</span>
-      </div>
-      <span className="shrink-0 rounded-full border border-edge bg-field px-2.5 py-1 text-xs font-medium text-muted">
-        Vibey
-      </span>
-    </header>
-
-    {/* Transcript body */}
-    <main className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-3.5 py-4">
-      {/* User message */}
-      <div className="ml-auto max-w-5/6 rounded-2xl rounded-tr-sm border border-mint/25 bg-mint-soft px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
-        {userPrompt}
-      </div>
-
-      {/* Execution process card containing shipped HostedToolRow + proposed rewrite link */}
-      <div className="flex flex-col overflow-hidden rounded-xl border border-mint/25 bg-surface shadow-elevation-0">
-        <div className="flex items-center justify-between gap-2 border-b border-border bg-mint/10 px-3 py-2 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-            <CheckCircle2 className="size-3.5 shrink-0 text-mint-ink" aria-hidden />
-            执行过程 · 2 步
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Filter className="size-3.5 shrink-0 text-cyan-ink" aria-hidden />
+            <span className="font-medium text-foreground">已改写</span>
+            <span className="text-muted" aria-hidden>·</span>
+            <span className="font-medium text-cyan-ink">查看对照</span>
           </span>
-          <span className="text-xs tabular-nums text-muted">44.7 秒</span>
-        </div>
-
-        <div className="flex flex-col gap-1 p-2">
-          {/* Step 1: shipped HostedToolRow (collapsed) */}
-          <HostedToolRow card={searchCard} />
-
-          {/* Step 2: shipped HostedToolRow + result snippet + proposed rewrite link directly under result */}
-          <div className="flex flex-col">
-            <HostedToolRow card={fetchCard} />
-            <div className="mx-1.5 mb-1 mt-0.5 overflow-hidden rounded-md border border-edge bg-foreground/5 shadow-elevation-0">
-              <div className="px-3 py-2 text-xs leading-relaxed text-muted">
-                {fetchResultSnippet}
-              </div>
-              <button
-                type="button"
-                onClick={noop}
-                className="flex min-h-11 w-full items-center justify-between gap-2 border-t border-border bg-surface-wash/60 px-3 py-2 text-left text-xs transition-colors hover:bg-surface-wash"
-              >
-                <span className="inline-flex min-w-0 items-center gap-1.5">
-                  <Filter className="size-3.5 shrink-0 text-cyan-ink" aria-hidden />
-                  <span className="font-medium text-foreground">已改写</span>
-                  <span className="text-muted" aria-hidden>·</span>
-                  <span className="font-medium text-cyan-ink">查看对照</span>
-                </span>
-                <ChevronRight className="size-3.5 shrink-0 text-cyan-ink" aria-hidden />
-              </button>
-            </div>
-          </div>
-        </div>
+          <ChevronRight className="size-3.5 shrink-0 text-cyan-ink" aria-hidden />
+        </button>
       </div>
-
-      {/* Agent reply */}
-      <div className="rounded-2xl border border-edge bg-surface px-3.5 py-3 text-sm leading-relaxed text-foreground shadow-elevation-0">
-        {agentReply}
-      </div>
-    </main>
-
-    {/* Quiet mobile composer bar */}
-    <footer className="shrink-0 border-t border-border bg-surface px-3.5 pb-3 pt-2.5">
-      <div className="flex h-11 items-center rounded-xl border border-edge bg-field px-3.5 text-sm text-muted">
-        发送消息…
-      </div>
-    </footer>
+    </div>
   </div>
 );
 
@@ -1587,72 +1537,19 @@ export const DesktopCocoonLogPage: React.FC<DesktopCocoonLogPageProps> = ({
   );
 };
 
-/** Desktop conversation column showing HostedToolRow + 「已改写 · 查看对照」 under the tool result. */
-export const DesktopCocoonSessionChip: React.FC<CocoonSessionChipPreviewProps> = ({
-  sessionTitle,
-  userPrompt,
-  searchCard,
-  fetchCard,
-  fetchResultSnippet,
-  agentReply,
-}) => (
-  <div className="mx-auto flex h-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-edge bg-surface/90 shadow-elevation-1">
-    <header className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-surface px-5">
-      <span className="text-sm font-semibold text-foreground">{sessionTitle}</span>
-      <span className="rounded-full border border-edge bg-field px-2.5 py-0.5 text-xs font-medium text-muted">
-        Vibey · DeepSeek V4
-      </span>
-    </header>
-
-    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-5">
-      <div className="ml-auto max-w-3/4 rounded-2xl rounded-tr-sm border border-mint/25 bg-mint-soft px-4 py-2.5 text-sm leading-relaxed text-foreground">
-        {userPrompt}
-      </div>
-
-      <div className="flex max-w-5/6 flex-col overflow-hidden rounded-xl border border-mint/25 bg-surface shadow-elevation-0">
-        <div className="flex items-center justify-between border-b border-border bg-mint/10 px-3.5 py-2 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-            <CheckCircle2 className="size-3.5 text-mint-ink" aria-hidden />
-            执行过程 · 2 步
-          </span>
-          <span className="text-xs tabular-nums text-muted">44.7 秒</span>
-        </div>
-        <div className="flex flex-col gap-1.5 p-2.5">
-          <HostedToolRow card={searchCard} />
-          <div className="flex flex-col">
-            <HostedToolRow card={fetchCard} />
-            <div className="mx-1.5 mb-1 mt-1 overflow-hidden rounded-md border border-edge bg-foreground/5 shadow-elevation-0">
-              <div className="px-3 py-2 text-xs leading-relaxed text-muted">
-                {fetchResultSnippet}
-              </div>
-              <button
-                type="button"
-                onClick={noop}
-                className="flex h-9 w-full items-center justify-between gap-2 border-t border-border bg-surface-wash/60 px-3 text-left text-xs transition-colors hover:bg-surface-wash"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <Filter className="size-3.5 shrink-0 text-cyan-ink" aria-hidden />
-                  <span className="font-medium text-foreground">已改写</span>
-                  <span className="text-muted" aria-hidden>·</span>
-                  <span className="font-medium text-cyan-ink">查看对照</span>
-                </span>
-                <ChevronRight className="size-3.5 shrink-0 text-cyan-ink" aria-hidden />
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className="max-w-5/6 rounded-2xl border border-edge bg-surface px-4 py-3 text-sm leading-relaxed text-foreground shadow-elevation-0">
-        {agentReply}
-      </div>
-    </div>
-
-    <footer className="shrink-0 border-t border-border bg-surface px-5 py-3">
-      <div className="flex h-11 items-center justify-between rounded-xl border border-edge bg-field px-4 text-sm text-muted">
-        <span>发送消息…</span>
-        <span className="font-mono text-xs">⌘ Enter</span>
-      </div>
-    </footer>
+/** Shipped desktop ChatPage with the proposed 「已改写 · 查看对照」 tool-result link overlay. */
+export const DesktopCocoonSessionChip: React.FC<{
+  fetchCard: HostedActivity;
+  fetchResultSnippet: string;
+}> = ({ fetchCard, fetchResultSnippet }) => (
+  <div className="relative flex h-full min-h-0 flex-col">
+    <Routes>
+      <Route path="/chat/:sessionId" element={<ChatPage />} />
+    </Routes>
+    <CocoonRewrittenToolLinkOverlay
+      fetchCard={fetchCard}
+      fetchResultSnippet={fetchResultSnippet}
+      placement="desktop"
+    />
   </div>
 );

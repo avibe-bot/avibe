@@ -11,7 +11,7 @@ import {
   CocoonLogDetailPage,
   CocoonLogListPage,
   CocoonModelPickerSheet,
-  CocoonSessionChipPreview,
+  CocoonRewrittenToolLinkOverlay,
   CocoonSourceFilterPage,
   DesktopCocoonLogPage,
   DesktopCocoonSessionChip,
@@ -24,8 +24,9 @@ import {
 } from '../../kit/cocoon-simple';
 import { DESIGN_NOW } from '../../shell/clock';
 import { DesktopScreen } from '../../shell/DesktopScreen';
+import { PhoneConversation } from '../../shell/PhoneScreen';
 import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, session } from '../../shell/fixtures';
-import { workbenchFixtures } from '../workbench/fixtures';
+import { activityGroup, agentSays, chatFixtures, hostedCall, userSays, withChatProviders } from '../chat/fixtures';
 import { settingsFixtures, settingsPage } from './fixtures';
 
 const DIR = '/Users/demo/.avibe/hooks/source_filter';
@@ -273,9 +274,25 @@ const SIDE_BY_SIDE_DIFF_ROWS: readonly SideBySideDiffRow[] = [
   { kind: 'context', text: '如需企业定制配额，请查阅账单页说明。' },
 ];
 
-const desktopWorkbenchFixtures = workbenchFixtures(
-  {},
-  {
+const chipAsk = userSays('查一下 CloudDoc API 的免费版额度，顺便确认试用期是几天。', 12);
+const chipReply = agentSays(
+  '查到了：根据文档说明，CloudDoc API 免费版每天最多 **1000 次请求**，新注册团队默认有 **30 天试用期**。',
+  10,
+);
+
+const sessionChipChatFixtures = chatFixtures({
+  session: { id: 'ses_c0m8p2r4x1k', title: '竞品调研' },
+  ui: { show_agent_activity: true },
+  messages: [chipAsk, chipReply],
+  activity: [
+    activityGroup(
+      'grp_cocoon_chip',
+      chipReply,
+      [hostedCall(SYNTHETIC_SEARCH_CARD, 11.8), hostedCall(SYNTHETIC_FETCH_CARD, 11.2)],
+      { duration_ms: 44_700, open: true },
+    ),
+  ],
+  extra: {
     projects: demoProjects,
     bots: demoBots,
     expandedProjects: ['proj_avibe'],
@@ -287,7 +304,7 @@ const desktopWorkbenchFixtures = workbenchFixtures(
       ],
     },
   },
-);
+});
 
 const baseFixtures = settingsFixtures();
 
@@ -393,16 +410,17 @@ const designFrames: FrameSpec[] = frames([
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <CocoonSessionChipPreview
-        sessionTitle="竞品调研"
-        userPrompt="查一下 CloudDoc API 的免费版额度，顺便确认试用期是几天。"
-        searchCard={SYNTHETIC_SEARCH_CARD}
-        fetchCard={SYNTHETIC_FETCH_CARD}
-        fetchResultSnippet="CloudDoc API 定价说明 — 免费版每天最多 1000 次请求，新注册团队享有试用期 30 天。"
-        agentReply="查到了：根据文档说明，CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认有 30 天试用期。"
-      />
+    fixtures: sessionChipChatFixtures,
+    render: () => withChatProviders(
+      <PhoneConversation
+        overlay={(
+          <CocoonRewrittenToolLinkOverlay
+            fetchCard={SYNTHETIC_FETCH_CARD}
+            fetchResultSnippet="CloudDoc API 定价说明 — 免费版每天最多 1000 次请求，新注册团队享有试用期 30 天。"
+            placement="phone"
+          />
+        )}
+      />,
     ),
   },
   {
@@ -510,20 +528,16 @@ const designFrames: FrameSpec[] = frames([
     height: 900,
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: desktopWorkbenchFixtures,
-    render: () => (
+    fixtures: sessionChipChatFixtures,
+    render: () => withChatProviders(
       <DesktopScreen
         page={(
           <DesktopCocoonSessionChip
-            sessionTitle="竞品调研"
-            userPrompt="查一下 CloudDoc API 的免费版额度，顺便确认试用期是几天。"
-            searchCard={SYNTHETIC_SEARCH_CARD}
             fetchCard={SYNTHETIC_FETCH_CARD}
             fetchResultSnippet="CloudDoc API 定价说明 — 免费版每天最多 1000 次请求，新注册团队享有试用期 30 天。"
-            agentReply="查到了：根据文档说明，CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认有 30 天试用期。"
           />
         )}
-      />
+      />,
     ),
   },
 ]);

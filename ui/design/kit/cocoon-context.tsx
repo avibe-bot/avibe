@@ -2,6 +2,7 @@
 // Draft Chinese copy inline; pure props-driven views (no handlers, effects, or fetching).
 // Built strictly from product tokens (`src/index.css`) and shipped primitives.
 import React from 'react';
+import { Route, Routes } from 'react-router-dom';
 import {
   ArrowLeft,
   Bot,
@@ -35,9 +36,7 @@ import { SearchBox } from '@/components/ui/search-box';
 import { SegmentedRadio } from '@/components/ui/segmented';
 import { Textarea } from '@/components/ui/textarea';
 import { SettingsPanel } from '@/components/settings/SettingsPrimitives';
-import { HostedToolRow } from '@/components/workbench/HostedToolRow';
-import type { HostedActivity } from '@/lib/hostedActivity';
-import { SidebarColumn } from '../shell/SidebarColumn';
+import { ChatPage } from '@/components/workbench/ChatPage';
 
 const noop = () => {};
 
@@ -896,120 +895,72 @@ export const ContextToolPairSheet: React.FC<ContextToolPairSheetProps> = ({
   </PhoneBottomSheet>
 );
 
-export type ConversationMessageItem = {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  edited?: boolean;
-  toolCard?: HostedActivity;
-};
-
-export type PhoneConversationViewProps = {
-  sessionTitle: string;
-  contextEditedHeader?: boolean;
-  messages: readonly ConversationMessageItem[];
-  toastMessage?: string;
-};
-
-/** 8 & 13. Phone conversation view (WYSIWYG edited session OR post-restore with transient toast). */
-export const PhoneConversationView: React.FC<PhoneConversationViewProps> = ({
-  sessionTitle,
-  contextEditedHeader = false,
-  messages,
-  toastMessage,
-}) => (
-  <div className="relative flex h-full min-h-0 flex-col bg-background">
-    <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-2.5">
-      <div className="flex min-w-0 flex-1 items-center gap-1.5">
-        <button
-          type="button"
-          aria-label="返回"
-          onClick={noop}
-          className="grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:bg-wash hover:text-foreground"
-        >
-          <ChevronLeft className="size-5" />
-        </button>
-        <span className="truncate text-sm font-semibold text-foreground">{sessionTitle}</span>
-        {contextEditedHeader && (
-          <Badge variant="warning" className="shrink-0 px-2 py-0.5 text-2xs">
-            <Pencil className="size-2.5" aria-hidden />
-            上下文已改写
-          </Badge>
-        )}
-      </div>
+/** Transient toast overlay floating above the shipped ChatPage composer after returning to a save point. */
+export const RestoreReturnToast: React.FC<{
+  message: string;
+  placement?: 'phone' | 'desktop';
+}> = ({ message, placement = 'phone' }) => (
+  <div
+    className={clsx(
+      'pointer-events-none z-40 flex',
+      placement === 'phone'
+        ? 'fixed inset-x-3.5 bottom-32 justify-center'
+        : 'absolute bottom-28 right-5 max-w-md justify-end',
+    )}
+  >
+    <div
+      role="status"
+      className="pointer-events-auto flex w-full items-start gap-2.5 rounded-xl border border-mint/35 bg-card px-3.5 py-3 text-xs leading-snug text-foreground shadow-elevation-2"
+    >
+      <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-mint-ink" aria-hidden />
+      <span className="min-w-0 flex-1 font-medium">{message}</span>
       <button
         type="button"
-        aria-label="会话菜单"
+        aria-label="关闭通知"
         onClick={noop}
-        className="grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:bg-wash hover:text-foreground"
+        className="-mr-2 -my-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:text-foreground"
       >
-        <MoreHorizontal className="size-5" />
+        <X className="size-4" />
       </button>
-    </header>
+    </div>
+  </div>
+);
 
-    <main className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-3.5 py-4">
-      {messages.map((msg) => (
-        <div key={msg.id} className="flex flex-col gap-1.5">
-          {msg.toolCard && (
-            <div className="overflow-hidden rounded-xl border border-mint/25 bg-surface p-1.5 shadow-elevation-0">
-              <HostedToolRow card={msg.toolCard} />
-            </div>
-          )}
-          {msg.role === 'user' ? (
-            <div className="ml-auto flex max-w-5/6 flex-col items-end gap-1">
-              <div className="rounded-2xl rounded-tr-sm border border-mint/25 bg-mint-soft px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
-                {msg.text}
-              </div>
-              {msg.edited && (
-                <span className="inline-flex items-center gap-1 px-1 text-xs font-medium text-gold-ink">
-                  <Pencil className="size-2.5" aria-hidden />
-                  已改写
-                </span>
-              )}
-            </div>
-          ) : (
-            <div className="flex max-w-11/12 flex-col items-start gap-1">
-              <div className="whitespace-pre-wrap rounded-2xl border border-edge bg-surface px-3.5 py-3 text-sm leading-relaxed text-foreground shadow-elevation-0">
-                {msg.text}
-              </div>
-              {msg.edited && (
-                <span className="inline-flex items-center gap-1 px-1 text-xs font-medium text-gold-ink">
-                  <Pencil className="size-2.5" aria-hidden />
-                  已改写
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-      ))}
-    </main>
-
-    {/* Transient toast floating above composer (matching ToastProvider card styling) */}
-    {toastMessage && (
-      <div className="pointer-events-none fixed inset-x-3.5 bottom-20 z-40 flex justify-center">
-        <div
-          role="status"
-          className="pointer-events-auto flex w-full items-start gap-2.5 rounded-xl border border-mint/35 bg-card px-3.5 py-3 text-xs leading-snug text-foreground shadow-elevation-2"
-        >
-          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-mint-ink" aria-hidden />
-          <span className="min-w-0 flex-1 font-medium">{toastMessage}</span>
-          <button
-            type="button"
-            aria-label="关闭通知"
-            onClick={noop}
-            className="-mr-2 -my-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:text-foreground"
-          >
-            <X className="size-4" />
-          </button>
-        </div>
-      </div>
+/** Proposed header and message-level edited badges layered onto the shipped ChatPage (WYSIWYG). */
+export const EditedConversationOverlay: React.FC<{
+  desktop?: boolean;
+}> = ({ desktop = false }) => (
+  <div
+    className={clsx(
+      'pointer-events-none z-40 flex flex-col gap-2',
+      desktop
+        ? 'absolute inset-x-4 bottom-28 items-start'
+        : 'fixed inset-x-3.5 bottom-32 items-stretch',
     )}
-
-    <footer className="shrink-0 border-t border-border bg-surface px-3.5 pb-3 pt-2.5">
-      <div className="flex h-11 items-center rounded-xl border border-edge bg-field px-3.5 text-sm text-muted">
-        发送消息…
-      </div>
-    </footer>
+  >
+    <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-gold/40 bg-card/95 px-3 py-2 text-xs shadow-elevation-2 backdrop-blur-sm">
+      <Badge variant="warning">
+        <Pencil className="size-2.5" aria-hidden />
+        上下文已改写
+      </Badge>
+      <span className="text-muted">标题旁标记；改写过的消息下附</span>
+      <span className="inline-flex items-center gap-1 font-medium text-gold-ink">
+        <Pencil className="size-2.5" aria-hidden />
+        已改写
+      </span>
+      {desktop && (
+        <>
+          <span className="text-border-strong">|</span>
+          <span className="inline-flex items-center gap-1.5 text-muted">
+            侧边栏会话行附
+            <Badge variant="warning" className="px-1.5 py-0 text-3xs">
+              <Pencil className="size-2" aria-hidden />
+              已改写
+            </Badge>
+          </span>
+        </>
+      )}
+    </div>
   </div>
 );
 
@@ -2263,119 +2214,18 @@ export const DesktopContextSessionPicker: React.FC<ContextSessionPickerProps> = 
   </div>
 );
 
-/** 17. Desktop Workbench showing sidebar row with 「已改写」 chip + edited WYSIWYG conversation. */
-export const DesktopConversationEditedView: React.FC<{
-  sidebarSessions: readonly SidebarSessionRowItem[];
-  sessionTitle: string;
-  messages: readonly ConversationMessageItem[];
-}> = ({ sidebarSessions, sessionTitle, messages }) => (
-  <div className="flex h-full min-h-0 bg-background text-foreground">
-    <div className="h-full w-(--app-sidebar-w) shrink-0">
-      <SidebarColumn>
-        <div className="mb-3 flex items-center justify-between px-2">
-          <span className="text-sm font-bold tracking-tight text-foreground">Avibe</span>
-          <span className="text-xs text-muted">市场研究</span>
-        </div>
-        <div className="px-2 pb-1.5 text-2xs font-semibold uppercase tracking-wider text-muted">
-          会话
-        </div>
-        <div className="flex flex-col gap-1">
-          {sidebarSessions.map((row) => (
-            <button
-              key={row.id}
-              type="button"
-              onClick={noop}
-              className={clsx(
-                'flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors',
-                row.active
-                  ? 'border border-mint/30 bg-mint-soft/75'
-                  : 'hover:bg-wash',
-              )}
-            >
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="truncate text-xs font-semibold text-foreground">{row.title}</span>
-                {row.edited && (
-                  <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-3xs">
-                    <Pencil className="size-2" aria-hidden />
-                    已改写
-                  </Badge>
-                )}
-              </div>
-              <span className="truncate text-xs text-muted">{row.snippet}</span>
-            </button>
-          ))}
-        </div>
-      </SidebarColumn>
-    </div>
-
-    {/* Conversation area */}
-    <main className="page-glow-console flex min-h-0 min-w-0 flex-1 flex-col px-10 py-7">
-      <div className="mx-auto flex h-full w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-edge bg-surface/90 shadow-elevation-1">
-        <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-5">
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-sm font-semibold text-foreground">{sessionTitle}</h1>
-            <Badge variant="warning">
-              <Pencil className="size-2.5" aria-hidden />
-              上下文已改写
-            </Badge>
-          </div>
-          <button
-            type="button"
-            aria-label="会话菜单"
-            onClick={noop}
-            className="grid size-8 place-items-center rounded-lg text-muted hover:bg-wash hover:text-foreground"
-          >
-            <MoreHorizontal className="size-4" />
-          </button>
-        </header>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-5">
-          {messages.map((msg) => (
-            <div key={msg.id} className="flex flex-col gap-1.5">
-              {msg.toolCard && (
-                <div className="max-w-5/6 overflow-hidden rounded-xl border border-mint/25 bg-surface p-1.5 shadow-elevation-0">
-                  <HostedToolRow card={msg.toolCard} />
-                </div>
-              )}
-              {msg.role === 'user' ? (
-                <div className="ml-auto flex max-w-3/4 flex-col items-end gap-1">
-                  <div className="rounded-2xl rounded-tr-sm border border-mint/25 bg-mint-soft px-4 py-2.5 text-sm leading-relaxed text-foreground">
-                    {msg.text}
-                  </div>
-                </div>
-              ) : (
-                <div className="flex max-w-5/6 flex-col items-start gap-1">
-                  <div className="whitespace-pre-wrap rounded-2xl border border-edge bg-surface px-4 py-3 text-sm leading-relaxed text-foreground shadow-elevation-0">
-                    {msg.text}
-                  </div>
-                  {msg.edited && (
-                    <span className="inline-flex items-center gap-1 px-1 text-xs font-medium text-gold-ink">
-                      <Pencil className="size-2.5" aria-hidden />
-                      已改写
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-
-        <footer className="shrink-0 border-t border-border bg-surface px-5 py-3">
-          <div className="flex h-11 items-center justify-between rounded-xl border border-edge bg-field px-4 text-sm text-muted">
-            <span>发送消息…</span>
-            <span className="font-mono text-xs">⌘ Enter</span>
-          </div>
-        </footer>
-      </div>
-    </main>
+/** 17. Shipped desktop ChatPage with proposed 「上下文已改写」 / 「已改写」 badge callout. */
+export const DesktopEditedConversationPage: React.FC = () => (
+  <div className="relative flex h-full min-h-0 flex-col">
+    <Routes>
+      <Route path="/chat/:sessionId" element={<ChatPage />} />
+    </Routes>
+    <EditedConversationOverlay desktop />
   </div>
 );
 
 export type DesktopRestorePointsWorkspaceProps = {
-  sessionTitle: string;
-  isBot?: boolean;
   runningBanner?: boolean;
-  messages: readonly ConversationMessageItem[];
   points: readonly RestorePointItem[];
   toastMessage?: string;
   confirmModal?: {
@@ -2386,92 +2236,26 @@ export type DesktopRestorePointsWorkspaceProps = {
   };
 };
 
-/** 18–24. Desktop conversation visible on left + docked right-hand 「存档点」 panel + optional confirm modal. */
+/** 18–24. Shipped desktop ChatPage on left + docked right-hand proposed 「存档点」 panel + optional confirm modal. */
 export const DesktopRestorePointsWorkspace: React.FC<DesktopRestorePointsWorkspaceProps> = ({
-  sessionTitle,
-  isBot = false,
   runningBanner = false,
-  messages,
   points,
   toastMessage,
   confirmModal,
 }) => (
-  <div className="relative flex h-full min-h-0 overflow-hidden rounded-2xl border border-edge bg-surface/90 shadow-elevation-1">
-    {/* Left/Center: Conversation stays visible */}
-    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-5">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-sm font-semibold text-foreground">{sessionTitle}</span>
-          {isBot && (
-            <Badge variant="info" className="px-2 py-0 text-2xs">
-              <Bot className="size-3" aria-hidden />
-              伙伴
-            </Badge>
-          )}
-          {runningBanner && (
-            <Badge variant="warning" className="px-2 py-0 text-2xs">
-              <Loader2 className="size-3" aria-hidden />
-              运行中
-            </Badge>
-          )}
-        </div>
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan/35 bg-cyan-soft px-2.5 py-0.5 text-xs font-medium text-cyan-ink">
-          <History className="size-3" aria-hidden />
-          存档点已打开
-        </span>
-      </header>
-
-      <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-6 py-5">
-        {messages.map((msg) =>
-          msg.role === 'user' ? (
-            <div
-              key={msg.id}
-              className="ml-auto max-w-3/4 rounded-2xl rounded-tr-sm border border-mint/25 bg-mint-soft px-4 py-2.5 text-sm leading-relaxed text-foreground"
-            >
-              {msg.text}
-            </div>
-          ) : (
-            <div
-              key={msg.id}
-              className="max-w-5/6 whitespace-pre-wrap rounded-2xl border border-edge bg-surface px-4 py-3 text-sm leading-relaxed text-foreground shadow-elevation-0"
-            >
-              {msg.text}
-            </div>
-          ),
-        )}
-      </div>
+  <div className="relative flex h-full min-h-0 gap-4 overflow-hidden">
+    {/* Left/Center: Shipped ChatPage stays live and visible */}
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <Routes>
+        <Route path="/chat/:sessionId" element={<ChatPage />} />
+      </Routes>
 
       {/* Transient toast inside conversation pane */}
-      {toastMessage && (
-        <div className="pointer-events-none absolute bottom-20 right-5 z-20 max-w-md">
-          <div
-            role="status"
-            className="pointer-events-auto flex items-start gap-2.5 rounded-xl border border-mint/40 bg-card px-4 py-3 text-xs leading-snug text-foreground shadow-elevation-2"
-          >
-            <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-mint-ink" aria-hidden />
-            <span className="min-w-0 flex-1 font-medium">{toastMessage}</span>
-            <button
-              type="button"
-              aria-label="关闭通知"
-              onClick={noop}
-              className="-mr-1 -mt-1 grid size-7 shrink-0 place-items-center rounded text-muted hover:text-foreground"
-            >
-              <X className="size-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      <footer className="shrink-0 border-t border-border bg-surface px-5 py-3">
-        <div className="flex h-11 items-center justify-between rounded-xl border border-edge bg-field px-4 text-sm text-muted">
-          <span>发送消息…</span>
-          <span className="font-mono text-xs">⌘ Enter</span>
-        </div>
-      </footer>
+      {toastMessage && <RestoreReturnToast message={toastMessage} placement="desktop" />}
     </div>
 
-    {/* Right-hand docked 「存档点」 panel */}
-    <aside className="flex w-96 shrink-0 flex-col border-l border-border bg-background/70">
+    {/* Right-hand docked proposed 「存档点」 panel */}
+    <aside className="flex w-96 shrink-0 flex-col overflow-hidden rounded-2xl border border-edge bg-surface/95 shadow-elevation-1">
       <div className="flex shrink-0 items-center justify-between border-b border-border bg-surface px-4 py-3">
         <div className="flex flex-col">
           <div className="flex items-center gap-2">

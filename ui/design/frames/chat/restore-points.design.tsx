@@ -3,33 +3,32 @@
 import { frames, type FrameSpec } from '../../frame';
 import {
   DesktopRestorePointsWorkspace,
-  PhoneConversationView,
   RestorePointConfirmSheet,
   RestorePointsPage,
-  type ConversationMessageItem,
+  RestoreReturnToast,
   type RestorePointItem,
 } from '../../kit/cocoon-context';
 import { DesktopScreen } from '../../shell/DesktopScreen';
+import { PhoneConversation } from '../../shell/PhoneScreen';
 import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, session } from '../../shell/fixtures';
 import { settingsFixtures } from '../settings/fixtures';
-import { workbenchFixtures } from '../workbench/fixtures';
+import { agentSays, chatFixtures, runningTurn, userSays, withChatProviders } from './fixtures';
 
 const baseFixtures = settingsFixtures();
-const desktopWorkbenchFixtures = workbenchFixtures(
-  {},
-  {
-    projects: demoProjects,
-    bots: demoBots,
-    expandedProjects: ['proj_avibe'],
-    sessionsByProject: {
-      ...demoSessions,
-      proj_avibe: [
-        session('ses_c0m8p2r4x1k', 'proj_avibe', '竞品调研'),
-        ...(demoSessions.proj_avibe ?? []),
-      ],
-    },
+const pmBot = demoBots[2];
+const sidebarExtra = {
+  projects: demoProjects,
+  bots: demoBots,
+  expandedProjects: ['proj_avibe'],
+  sessionsByProject: {
+    ...demoSessions,
+    proj_avibe: [
+      session('ses_c0m8p2r4x1k', 'proj_avibe', '竞品调研'),
+      session('ses_q4n7v2m9k3p', 'proj_avibe', '定价对比整理', { agent_status: 'running' }),
+      ...(demoSessions.proj_avibe ?? []),
+    ],
   },
-);
+};
 const phone = (height = IPHONE_17_PRO.height) => ({ ...IPHONE_17_PRO, height });
 
 const SESSION_POINTS: readonly RestorePointItem[] = [
@@ -89,41 +88,23 @@ const BOT_POINTS: readonly RestorePointItem[] = [
   },
 ];
 
-const AFTER_RETURN_MESSAGES: readonly ConversationMessageItem[] = [
-  {
-    id: 'ar_1',
-    role: 'user',
-    text: '先把三家文档平台的免费版额度和试用期整理成清单。',
-  },
-  {
-    id: 'ar_2',
-    role: 'assistant',
-    text: '整理好了：\n1. CloudDoc：免费版每天 100 次请求，试用期 7 天。\n2. NoteGrid：免费版每天 250 次请求，试用期 14 天。\n3. SheetFlow：免费版每天 500 次请求，无试用期。',
-  },
-  {
-    id: 'ar_3',
-    role: 'user',
-    text: '好，这一版先作为基准，接下来我们再看并发限制。',
-  },
-  {
-    id: 'ar_4',
-    role: 'assistant',
-    text: '收到，已经以这份清单作为基准，随时可以继续查三家的并发限制。',
-  },
+const AFTER_RETURN_MESSAGES = [
+  userSays('先把三家文档平台的免费版额度和试用期整理成清单。', 42),
+  agentSays(
+    '整理好了：\n\n1. **CloudDoc**：免费版每天 100 次请求，试用期 7 天。\n2. **NoteGrid**：免费版每天 250 次请求，试用期 14 天。\n3. **SheetFlow**：免费版每天 500 次请求，无试用期。',
+    40,
+  ),
+  userSays('好，这一版先作为基准，接下来我们再看并发限制。', 24),
+  agentSays('收到，已经以这份清单作为基准，随时可以继续查三家的并发限制。', 22),
 ];
 
-const ACTIVE_CONVERSATION_MESSAGES: readonly ConversationMessageItem[] = [
+const ACTIVE_CONVERSATION_MESSAGES = [
   ...AFTER_RETURN_MESSAGES,
-  {
-    id: 'ar_5',
-    role: 'user',
-    text: '把三家的并发限制和突发限流策略也补进表里。',
-  },
-  {
-    id: 'ar_6',
-    role: 'assistant',
-    text: '补好了：CloudDoc 免费版并发 2 QPS，NoteGrid 5 QPS，SheetFlow 3 QPS。超出后均返回 429 并带 Retry-After 头。',
-  },
+  userSays('把三家的并发限制和突发限流策略也补进表里。', 12),
+  agentSays(
+    '补好了：CloudDoc 免费版并发 `2 QPS`，NoteGrid `5 QPS`，SheetFlow `3 QPS`。超出后均返回 `429` 并带 `Retry-After` 头。',
+    10,
+  ),
 ];
 
 const AFTER_RETURN_POINTS: readonly RestorePointItem[] = [
@@ -158,18 +139,38 @@ const AFTER_RETURN_POINTS: readonly RestorePointItem[] = [
   },
 ];
 
-const BOT_CONVERSATION_MESSAGES: readonly ConversationMessageItem[] = [
-  {
-    id: 'bm_1',
-    role: 'user',
-    text: '帮我梳理下个季度的优先级，把信息茧房和存档点的里程碑排进去。',
-  },
-  {
-    id: 'bm_2',
-    role: 'assistant',
-    text: '已经按重要程度排好三阶段：先上线简单模式和改写对照，再开放上下文编辑器，最后同步开放存档点给普通会话和伙伴会话。',
-  },
+const BOT_CONVERSATION_MESSAGES = [
+  userSays('帮我梳理下个季度的优先级，把信息茧房和存档点的里程碑排进去。', 18),
+  agentSays(
+    '已经按重要程度排好三阶段：先上线**简单模式和改写对照**，再开放**上下文编辑器**，最后同步开放**存档点**给普通会话和伙伴会话。',
+    16,
+  ),
 ];
+
+const activeChatFixtures = chatFixtures({
+  session: { id: 'ses_c0m8p2r4x1k', title: '竞品调研' },
+  messages: ACTIVE_CONVERSATION_MESSAGES,
+  extra: sidebarExtra,
+});
+
+const afterReturnChatFixtures = chatFixtures({
+  session: { id: 'ses_c0m8p2r4x1k', title: '竞品调研' },
+  messages: AFTER_RETURN_MESSAGES,
+  extra: sidebarExtra,
+});
+
+const busyChatFixtures = chatFixtures({
+  session: { id: 'ses_q4n7v2m9k3p', title: '定价对比整理', agent_status: 'running' },
+  messages: ACTIVE_CONVERSATION_MESSAGES,
+  turnState: runningTurn,
+  extra: sidebarExtra,
+});
+
+const botChatFixtures = chatFixtures({
+  session: { id: pmBot.session_id, title: pmBot.display_name, project_id: null, scope_id: null },
+  messages: BOT_CONVERSATION_MESSAGES,
+  extra: sidebarExtra,
+});
 
 const pointsBackground = (
   <RestorePointsPage sessionTitle="竞品调研" points={SESSION_POINTS} />
@@ -257,13 +258,16 @@ const designFrames: FrameSpec[] = frames([
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <PhoneConversationView
-        sessionTitle="竞品调研"
-        messages={AFTER_RETURN_MESSAGES}
-        toastMessage="已回到「手动 · 昨天 23:10」。刚才的状态存成了「回到前 · 今天 02:31」。"
-      />
+    fixtures: afterReturnChatFixtures,
+    render: () => withChatProviders(
+      <PhoneConversation
+        overlay={(
+          <RestoreReturnToast
+            message="已回到「手动 · 昨天 23:10」。刚才的状态存成了「回到前 · 今天 02:31」。"
+            placement="phone"
+          />
+        )}
+      />,
     ),
   },
   {
@@ -271,7 +275,7 @@ const designFrames: FrameSpec[] = frames([
     title: '手机 · 伙伴固定会话的存档点列表',
     ...phone(IPHONE_17_PRO.height),
     status: 'proposed',
-    route: '/chat/ses_bot_product/restore-points',
+    route: `/chat/${pmBot.session_id}/restore-points`,
     fixtures: baseFixtures,
     render: () => (
       <RestorePointsPage
@@ -290,17 +294,11 @@ const designFrames: FrameSpec[] = frames([
     height: 900,
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: desktopWorkbenchFixtures,
-    render: () => (
+    fixtures: activeChatFixtures,
+    render: () => withChatProviders(
       <DesktopScreen
-        page={(
-          <DesktopRestorePointsWorkspace
-            sessionTitle="竞品调研"
-            messages={ACTIVE_CONVERSATION_MESSAGES}
-            points={SESSION_POINTS}
-          />
-        )}
-      />
+        page={<DesktopRestorePointsWorkspace points={SESSION_POINTS} />}
+      />,
     ),
   },
   {
@@ -310,13 +308,11 @@ const designFrames: FrameSpec[] = frames([
     height: 900,
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: desktopWorkbenchFixtures,
-    render: () => (
+    fixtures: activeChatFixtures,
+    render: () => withChatProviders(
       <DesktopScreen
         page={(
           <DesktopRestorePointsWorkspace
-            sessionTitle="竞品调研"
-            messages={ACTIVE_CONVERSATION_MESSAGES}
             points={SESSION_POINTS}
             confirmModal={{
               targetName: '手动 · 昨天 23:10',
@@ -326,7 +322,7 @@ const designFrames: FrameSpec[] = frames([
             }}
           />
         )}
-      />
+      />,
     ),
   },
   {
@@ -336,13 +332,11 @@ const designFrames: FrameSpec[] = frames([
     height: 900,
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: desktopWorkbenchFixtures,
-    render: () => (
+    fixtures: activeChatFixtures,
+    render: () => withChatProviders(
       <DesktopScreen
         page={(
           <DesktopRestorePointsWorkspace
-            sessionTitle="竞品调研"
-            messages={ACTIVE_CONVERSATION_MESSAGES}
             points={SESSION_POINTS}
             confirmModal={{
               targetName: '手动 · 昨天 23:10',
@@ -352,7 +346,7 @@ const designFrames: FrameSpec[] = frames([
             }}
           />
         )}
-      />
+      />,
     ),
   },
   {
@@ -362,13 +356,11 @@ const designFrames: FrameSpec[] = frames([
     height: 900,
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: desktopWorkbenchFixtures,
-    render: () => (
+    fixtures: activeChatFixtures,
+    render: () => withChatProviders(
       <DesktopScreen
         page={(
           <DesktopRestorePointsWorkspace
-            sessionTitle="竞品调研"
-            messages={ACTIVE_CONVERSATION_MESSAGES}
             points={SESSION_POINTS}
             confirmModal={{
               targetName: '手动 · 昨天 23:10',
@@ -378,7 +370,7 @@ const designFrames: FrameSpec[] = frames([
             }}
           />
         )}
-      />
+      />,
     ),
   },
   {
@@ -388,18 +380,16 @@ const designFrames: FrameSpec[] = frames([
     height: 900,
     status: 'proposed',
     route: '/chat/ses_q4n7v2m9k3p',
-    fixtures: desktopWorkbenchFixtures,
-    render: () => (
+    fixtures: busyChatFixtures,
+    render: () => withChatProviders(
       <DesktopScreen
         page={(
           <DesktopRestorePointsWorkspace
-            sessionTitle="定价对比整理"
             runningBanner
-            messages={ACTIVE_CONVERSATION_MESSAGES}
             points={SESSION_POINTS}
           />
         )}
-      />
+      />,
     ),
   },
   {
@@ -409,18 +399,16 @@ const designFrames: FrameSpec[] = frames([
     height: 900,
     status: 'proposed',
     route: '/chat/ses_c0m8p2r4x1k',
-    fixtures: desktopWorkbenchFixtures,
-    render: () => (
+    fixtures: afterReturnChatFixtures,
+    render: () => withChatProviders(
       <DesktopScreen
         page={(
           <DesktopRestorePointsWorkspace
-            sessionTitle="竞品调研"
-            messages={AFTER_RETURN_MESSAGES}
             points={AFTER_RETURN_POINTS}
             toastMessage="已回到「手动 · 昨天 23:10」。刚才的状态存成了「回到前 · 今天 02:31」。"
           />
         )}
-      />
+      />,
     ),
   },
   {
@@ -429,19 +417,12 @@ const designFrames: FrameSpec[] = frames([
     width: 1440,
     height: 900,
     status: 'proposed',
-    route: '/chat/ses_bot_product',
-    fixtures: desktopWorkbenchFixtures,
-    render: () => (
+    route: `/chat/${pmBot.session_id}`,
+    fixtures: botChatFixtures,
+    render: () => withChatProviders(
       <DesktopScreen
-        page={(
-          <DesktopRestorePointsWorkspace
-            sessionTitle="产品伙伴"
-            isBot
-            messages={BOT_CONVERSATION_MESSAGES}
-            points={BOT_POINTS}
-          />
-        )}
-      />
+        page={<DesktopRestorePointsWorkspace points={BOT_POINTS} />}
+      />,
     ),
   },
 ]);
