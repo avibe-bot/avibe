@@ -10,6 +10,7 @@ from pathlib import Path
 
 import main
 import pytest
+from tests.fake_pid_helpers import fake_pid
 from vibe import runtime
 
 
@@ -54,7 +55,12 @@ def test_application_log_rotates_at_configured_limit(monkeypatch, tmp_path):
 def test_start_service_disables_stdout_logging_for_background_process(monkeypatch, tmp_path):
     captured: dict[str, object] = {}
     pid_path = tmp_path / "vibe.pid"
+    service_pid = fake_pid()
 
+    process_start_token = runtime.process_start_token
+    monkeypatch.setattr(
+        runtime, "process_start_token", lambda pid: None if pid == service_pid else process_start_token(pid)
+    )
     monkeypatch.setattr(runtime.paths, "get_runtime_pid_path", lambda: pid_path)
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: False)
     monkeypatch.setattr(runtime, "get_service_main_path", lambda: Path("/tmp/main.py"))
@@ -77,7 +83,7 @@ def test_start_service_disables_stdout_logging_for_background_process(monkeypatc
         captured["stdout_name"] = stdout_name
         captured["stderr_name"] = stderr_name
         captured["env"] = env
-        process = type("Process", (), {"pid": 12345, "poll": lambda self: None})()
+        process = type("Process", (), {"pid": service_pid, "poll": lambda self: None})()
         # The real primitive hands the child over before it returns.
         hand_over(process)
         return process
@@ -86,7 +92,7 @@ def test_start_service_disables_stdout_logging_for_background_process(monkeypatc
 
     pid = runtime.start_service()
 
-    assert pid == 12345
+    assert pid == service_pid
     assert captured["stdout_name"] == "service_stdout.log"
     assert captured["stderr_name"] == "service_stderr.log"
     assert isinstance(captured["env"], dict)
