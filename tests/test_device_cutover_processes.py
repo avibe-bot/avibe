@@ -209,32 +209,34 @@ def test_desktop_slot_swap_never_excludes_first_unrecorded_released_entry(tmp_pa
 
 
 def test_neutral_interpreter_alias_runs_checkout_entry(tmp_path, monkeypatch):
-    import shutil
-
     home = paths.get_vibe_remote_dir()
     home.mkdir(parents=True, exist_ok=True)
-    # Hard-link only the private copy; never change the installed executable's inode.
-    original = tmp_path/('python'+Path(sys.executable).suffix)
-    shutil.copy2(Path(sys.executable).resolve(), original)
-    neutral = original.with_name('engine'+original.suffix)
-    neutral.hardlink_to(original)
-    assert neutral.samefile(original)
+    base = Path(sys._base_executable).resolve(strict=True)
+    neutral = tmp_path / ('engine.exe' if os.name == 'nt' else 'engine')
+    if os.name == 'nt':
+        # CreateProcess can supply argv[0] separately, keeping DLL lookup at the base interpreter.
+        executable = base
+    else:
+        # Keep the original image and its loader-relative libraries in place.
+        neutral.symlink_to(base)
+        executable = neutral
     pkg = prior_install(tmp_path/'checkout')
     script = pkg.parent/'main.py'
     script.write_text('import sys; print("live", flush=True); sys.stdin.readline()')
-    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'SYSTEMROOT') if key in os.environ}
-    env.update(AVIBE_HOME=str(home), PYTHONHOME=sys.base_prefix)
+    env = {key: os.environ[key] for key in (
+        'SYSTEMROOT', 'HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
+        'XDG_STATE_HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
+    ) if key in os.environ}
+    env.update(AVIBE_HOME=str(home), USERPROFILE=env['HOME'])
     settle_launch_files()
-    with subprocess.Popen([str(neutral), str(script)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          text=True) as child:
+    with subprocess.Popen(
+        [str(neutral), '-ISB', str(script)], executable=executable, cwd=pkg.parent, env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as child:
         try:
             assert child.stdout.readline().strip() == 'live'
             monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), child.pid])
-            with pytest.raises(inventory.CoverageUnknown) as denied:
-                inventory.discover(retained=set(), recorded=set())
-            assert denied.value.blocker.label == 'process main.py'
-            # Only the test candidate's known interpreter changes; the child's birth and image do not.
-            monkeypatch.setattr(sys, '_base_executable', str(original))
+            # A framework launcher can report its final Python image instead of the launch alias.
             assert {(g.pid, g.role) for g in inventory.discover(retained=set(), recorded=set())} == {(child.pid, 'service')}
         finally:
             reap_child(child)
@@ -286,11 +288,13 @@ def test_clustered_isolated_module_resolves_in_observed_install(tmp_path, monkey
     assert inventory._role(proc, [str(binary), '-Im', 'vibe.service_main'], image=inventory._native_image(proc)) == 'service'
 
 
-@pytest.mark.parametrize('name,entry,accepted', [
-    ('editor', 'service', False), ('editor', 'ui', False), ('python-editor', 'service', False),
-    (None, 'service', False), ('', 'ui', False), ('python3.12', 'service', True), ('PyPy3', 'ui', True),
+@pytest.mark.parametrize('name,entry,identity', [
+    ('editor', 'service', 'unknown'), ('editor', 'ui', 'unknown'), ('python-editor', 'service', 'unknown'),
+    (None, 'service', 'unknown'), ('', 'ui', 'unknown'), ('python3.12', 'service', 'name'), ('PyPy3', 'ui', 'name'),
+    pytest.param('engine', 'service', 'unknown', id='unrelated-neutral-image'),
+    pytest.param('engine', 'service', 'same-file', id='known-neutral-image'),
 ])
-def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, entry, accepted):
+def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, entry, identity):
     # Synthetic observations only. Neither an editor nor a page server is run or signalled.
     pid = os.getpid()
     home = tmp_path/paths.AVIBE_HOME_DIRNAME
@@ -303,14 +307,24 @@ def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, ent
     monkeypatch.chdir(pkg.parent)
     args = [str(script)] if entry == 'service' else ['-c', 'from vibe.ui_server import run_ui_server; run_ui_server()']
     image = tmp_path/(name or 'unknown-image')
-    image.touch()
+    argv0 = sys.executable
+    if identity != 'same-file':
+        image.touch()
+    if name == 'engine':
+        # Identical neutral spelling in both cases. Only the file identity differs.
+        argv0 = str(image)
+        known = tmp_path / 'python'
+        known.touch()
+        monkeypatch.setattr(sys, '_base_executable', str(known))
+        if identity == 'same-file':
+            image.hardlink_to(known)
     def native():
         if name is None:
             raise psutil.AccessDenied(pid)
         return str(image) if name else ''
     proc = SimpleNamespace(pid=pid, _proc=SimpleNamespace(exe=native),
                            exe=lambda: pytest.fail('public exe can guess from argv[0]'),
-                           cmdline=lambda: [sys.executable, *args], environ=lambda: {'HOME': str(tmp_path),
+                           cmdline=lambda: [argv0, *args], environ=lambda: {'HOME': str(tmp_path),
                            'USERPROFILE': str(tmp_path)}, cwd=lambda: str(pkg.parent), create_time=fixture_birth,
                            uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()), username=lambda: 'user',
                            status=lambda: psutil.STATUS_SLEEPING)
@@ -321,7 +335,7 @@ def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, ent
         monkeypatch.setattr(Path, 'stat', lambda p, *a, **kw: stat_path(image if p == obj else p, *a, **kw))
     monkeypatch.setattr(psutil, 'Process', lambda _: proc)
     monkeypatch.setattr(runtime, 'process_start_token', lambda _: '1234.5')
-    if accepted:
+    if identity != 'unknown':
         g = inventory._observe(pid, {pid}, home.stat(), 'user')
         assert (g.pid, g.role, g.start) == (pid, entry, '1234.5')
     else:
