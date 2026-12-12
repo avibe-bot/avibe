@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '../support/browserTest';
-import type { LabFrame, LabWrite } from './recorder';
+import type { LabFrame, LabResize, LabWrite } from './recorder';
 
 const transcript = (page: Page) => page.locator('[data-testid="chat-transcript"]');
 const toLatest = (page: Page) => page.getByRole('button', { name: /scroll to bottom|滚动到底部|最新/i });
@@ -16,22 +16,43 @@ interface RecordedFrame {
 }
 
 /**
- * Check whether an off-bottom sample at `index` was corrected by a product
- * scroll write before the next animation frame callback (`frames[index + 1].raf`)
- * and the next frame landed within `maxGap`. A state that a write corrects
- * before the next frame's rendering was never on screen.
+ * Check whether an off-bottom sample at `index` was an unpainted between-frame
+ * state: (1) positive ResizeObserver evidence that the grown height had NOT been
+ * delivered at or before `frames[index].t` (at the last delivery before the
+ * sample, `sample.top` was still within `maxGap` of the bottom), (2) a product
+ * scroll write restored the bottom in `[frames[index].t, frames[index + 1].raf)`,
+ * and (3) `frames[index + 1]` landed within `maxGap`. A state that a write
+ * corrects before the next frame's rendering was never on screen. Missing or
+ * ambiguous observer evidence returns `null` so the failure is retained.
  */
 function findUnpaintedBottomCorrection(
   frames: ReadonlyArray<Pick<LabFrame, 't' | 'raf' | 'top' | 'height' | 'client'>>,
   writes: ReadonlyArray<Pick<LabWrite, 't' | 'to' | 'scrollHeight' | 'clientHeight'>>,
+  resizes: ReadonlyArray<LabResize>,
   index: number,
   maxGap = 2,
-): { writeIndex: number; delayMs: number } | null {
+): {
+  writeIndex: number;
+  delayMs: number;
+  lastResizeBefore: LabResize;
+  firstResizeAfter: LabResize | null;
+} | null {
   const sample = frames[index];
   const nextFrame = frames[index + 1];
   if (!sample || !nextFrame) return null;
   const nextGap = Math.max(0, nextFrame.height - nextFrame.client - nextFrame.top);
   if (nextGap > maxGap) return null;
+  let lastResizeBefore: LabResize | null = null;
+  let firstResizeAfter: LabResize | null = null;
+  for (const r of resizes) {
+    if (r.t <= sample.t) {
+      lastResizeBefore = r;
+    } else if (!firstResizeAfter) {
+      firstResizeAfter = r;
+    }
+  }
+  if (!lastResizeBefore) return null;
+  if (Math.max(0, lastResizeBefore.height - sample.client - sample.top) > maxGap) return null;
   for (let j = 0; j < writes.length; j += 1) {
     const w = writes[j];
     if (w.t < sample.t || w.t >= nextFrame.raf) continue;
@@ -40,7 +61,7 @@ function findUnpaintedBottomCorrection(
       && w.clientHeight !== undefined
       && Math.max(0, w.scrollHeight - w.clientHeight - w.to) <= maxGap
     ) {
-      return { writeIndex: j, delayMs: w.t - sample.t };
+      return { writeIndex: j, delayMs: w.t - sample.t, lastResizeBefore, firstResizeAfter };
     }
   }
   return null;
@@ -55,6 +76,7 @@ interface ScrollRecord {
   };
   writes: LabWrite[];
   frames: RecordedFrame[];
+  resizes?: LabResize[];
 }
 
 function selectFramesAroundGrowth(
@@ -90,9 +112,10 @@ function selectFramesAroundGrowth(
 }
 
 function formatScrollRecord(tag: string, record: ScrollRecord, offendingFrameIndex?: number): string {
-  const { final, writes, frames } = record;
+  const { final, writes, frames, resizes } = record;
+  const resizesSuffix = resizes !== undefined ? ` resizes=${resizes.length}` : '';
   const lines = [
-    `${tag} final scrollTop=${final.scrollTop} scrollHeight=${final.scrollHeight} clientHeight=${final.clientHeight} fromBottom=${final.fromBottom} writes=${writes.length} frames=${frames.length}`,
+    `${tag} final scrollTop=${final.scrollTop} scrollHeight=${final.scrollHeight} clientHeight=${final.clientHeight} fromBottom=${final.fromBottom} writes=${writes.length} frames=${frames.length}${resizesSuffix}`,
   ];
   if (offendingFrameIndex !== undefined && offendingFrameIndex >= 0 && offendingFrameIndex < frames.length) {
     const of = frames[offendingFrameIndex];
@@ -126,6 +149,15 @@ function formatScrollRecord(tag: string, record: ScrollRecord, offendingFrameInd
         `  f[${index}] t=${frame.t.toFixed(1)}ms${raf} top=${frame.top} sh=${frame.height} ch=${frame.client} gap=${frame.gap} scrolls=${frame.scrolls}${first}`,
       );
     });
+  }
+  if (resizes !== undefined) {
+    if (resizes.length === 0) {
+      lines.push('  resizes: (none)');
+    } else {
+      resizes.forEach((r, i) => {
+        lines.push(`  ro[${i}] t=${r.t.toFixed(1)}ms sh=${r.height}`);
+      });
+    }
   }
   return lines.join('\n');
 }
@@ -312,9 +344,13 @@ test('switching from a scrolled-up session opens the next chat at the bottom bef
   await page.waitForSelector('[data-message-id="msg2_00120"]', { timeout: 10_000 });
   await page.waitForTimeout(500);
 
-  const { frames, writes } = await page.evaluate(() => {
+  const { frames, writes, resizes } = await page.evaluate(() => {
     window.__scrollLab.stop();
-    return { frames: [...window.__scrollLab.frames], writes: [...window.__scrollLab.writes] };
+    return {
+      frames: [...window.__scrollLab.frames],
+      writes: [...window.__scrollLab.writes],
+      resizes: [...window.__scrollLab.resizes],
+    };
   });
 
   const emitSessionSwitchRecord = async (offendingFrameIndex?: number): Promise<string> => {
@@ -339,6 +375,7 @@ test('switching from a scrolled-up session opens the next chat at the bottom bef
           scrolls: f.scrolls,
           first: f.first,
         })),
+        resizes: [...window.__scrollLab.resizes],
       };
     });
     const summary = formatScrollRecord('[chat-scroll/open:session-switch]', record, offendingFrameIndex);
@@ -363,10 +400,14 @@ test('switching from a scrolled-up session opens the next chat at the bottom bef
     const gap = Math.max(0, frame.height - frame.client - frame.top);
     if (gap > 2) {
       // A state that a write corrects before the next frame's rendering was never on screen.
-      const correction = findUnpaintedBottomCorrection(frames, writes, index, 2);
+      const correction = findUnpaintedBottomCorrection(frames, writes, resizes, index, 2);
       if (correction) {
+        const before = `t=${correction.lastResizeBefore.t.toFixed(1)}ms sh=${correction.lastResizeBefore.height}`;
+        const after = correction.firstResizeAfter
+          ? `t=${correction.firstResizeAfter.t.toFixed(1)}ms sh=${correction.firstResizeAfter.height}`
+          : 'none';
         console.log(
-          `unpainted sample skipped: f[${index}] gap=${gap} corrected by w[${correction.writeIndex}] ${correction.delayMs.toFixed(1)}ms later`,
+          `unpainted sample skipped: f[${index}] gap=${gap} corrected by w[${correction.writeIndex}] ${correction.delayMs.toFixed(1)}ms later (ro before: ${before}; ro after: ${after})`,
         );
         continue;
       }
