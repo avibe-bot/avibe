@@ -2275,6 +2275,7 @@ def _show_page_icon_version_for_dir(page_dir: Path) -> str | None:
         and post_ok
         and probes
         and all(_sig_is_cacheable(sig, snapshot_ns) for _path, sig in probes)
+        and all(_lstat_sig(probe_path) == expected_sig for probe_path, expected_sig in probes)
     ):
         entry = _IconVersionCacheEntry(version=version, probes=probes)
         with _ICON_VERSION_CACHE_LOCK:
