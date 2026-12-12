@@ -322,7 +322,8 @@ def test_complete_registered_api_management_inventory():
     # + 4 Local database storage slimming diagnostics and control routes (Member, matching GET /api/doctor & POST /api/control).
     # + 1 Standard Vault TOTP code generation route (Member, matching Vault secret use; handler enforces per-secret ACL).
     # + 1 Desktop Vault handoff event (Member namespace, with instance management checked by the handler).
-    assert len(endpoints) == 438
+    # + 2 Standard Vault owner view/copy routes (Member floor; service enforces instance management and WebAuthn Passkey verification).
+    assert len(endpoints) == 440
     assert ("POST", "/api/vault/desktop-passkey-handoff") in endpoints
     assert http_authorization_policy("POST", "/api/vault/desktop-passkey-handoff").minimum_role == "member"
     assert ("POST", "/api/vault/secrets/{name}/totp") in endpoints
@@ -407,6 +408,8 @@ def test_complete_registered_api_management_inventory():
         ("POST", "/api/vault/setup"),
         ("POST", "/api/vault/secrets/{name}/signing-policy"),
         ("POST", "/api/vault/secrets/{name}/signing-policy/challenge"),
+        ("POST", "/api/vault/secrets/{name}/standard-reveal"),
+        ("POST", "/api/vault/secrets/{name}/standard-reveal/challenge"),
     ):
         assert (method, path) in endpoints
         assert http_authorization_policy(method, path).minimum_role == "member"

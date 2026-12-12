@@ -7198,6 +7198,35 @@
         "unavailable": "此保护档暂不支持查看。"
       }
     },
+    "standardReveal": {
+      "menuAction": "查看或复制值",
+      "verifiedBanner": "已验证 · 仅当前内存",
+      "clearsIn": "{{seconds}}s 后自动清除",
+      "subtitleDefault": "标准档 · 关闭即清除",
+      "subtitleWithDesc": "{{description}} · 标准档",
+      "fieldWithDefault": "{{field}} · 默认",
+      "visibleBadge": "已显示",
+      "copy": "复制",
+      "copied": "已复制",
+      "copyFailed": "无法复制到剪贴板。",
+      "copiedHint": "已复制到剪贴板，在下次复制其他内容前会保留。",
+      "memoryHint": "仅在当前浏览器内存中显示，关闭、切到后台或倒计时结束即清除。",
+      "show": "显示",
+      "hide": "隐藏",
+      "close": "关闭",
+      "setupTitle": "先设置通行密钥",
+      "setupBody": "在本设备查看或复制标准档的值之前，需要先设置通行密钥。",
+      "setupAction": "设置通行密钥",
+      "setupDone": "通行密钥已设置。请再次选择「查看或复制值」。",
+      "errors": {
+        "popupBlocked": "请允许此站点打开弹窗以完成通行密钥验证。",
+        "binaryValue": "这个值是二进制数据，无法以文本查看或复制。",
+        "reboxUnavailable": "请更新 Avibe 后再查看或复制标准档的值。",
+        "sandboxUnavailable": "请更新 Avibe 后再查看或复制标准档的值。",
+        "expired": "验证已超时，请重试。",
+        "failed": "暂时无法查看这个值，请重试。"
+      }
+    },
     "saved": "已更新 {{name}}",
     "editSecret": "编辑密钥",
     "rowActions": "更多操作",

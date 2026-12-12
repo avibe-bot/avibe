@@ -62,6 +62,12 @@ import {
   type PolicyDowngradeContext,
   type PolicyDowngradeResult,
 } from './vaultPolicyWire';
+import {
+  parseStandardRevealResult,
+  STANDARD_REVEAL_OP,
+  type StandardRevealContext,
+  type StandardRevealResult,
+} from './vaultStandardRevealWire';
 import { parseProtectedHdSealResult, type ProtectedHdSealResult } from './vaultProtectedHd';
 
 const CHANNEL = 'avibe.vault.crypto';
@@ -82,7 +88,7 @@ const SURFACE_REFRESH_INTERVAL_MS = 10_000;
 
 // Ops a newer pinned build may add. Each is checked against the build's capabilities when used,
 // never added to REQUIRED_OPS: an older pin that lacks one must keep unlock/sign/reveal working.
-type OptionalSandboxOp = typeof POLICY_DOWNGRADE_OP | typeof PROTECTED_HD_OP;
+type OptionalSandboxOp = typeof POLICY_DOWNGRADE_OP | typeof STANDARD_REVEAL_OP | typeof PROTECTED_HD_OP;
 /** Protected seed-phrase wallets (contract rev0.7): offered only when the pinned build lists it. */
 export const PROTECTED_HD_OP = 'sealHdWallet' as const;
 // The pinned sandbox's own ceremony deadline (35 minutes, so a person can write the words down
@@ -93,7 +99,7 @@ type ParentOnlySandboxOp = 'set-appearance';
 // The operations that may open a sandbox window or ask for the passkey; how each ends tells whether
 // a desktop shell that runs them itself still can (`recordVaultPasskeyOutcome`).
 const PASSKEY_OPS: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp>([
-  'setup', 'unlock', 'seal', 'reveal', 'sign', 'approveRelease', POLICY_DOWNGRADE_OP, PROTECTED_HD_OP,
+  'setup', 'unlock', 'seal', 'reveal', 'sign', 'approveRelease', POLICY_DOWNGRADE_OP, STANDARD_REVEAL_OP, PROTECTED_HD_OP,
 ]);
 // Cancels that an in-app failure produces too, so they count toward the same in-a-row rule as a
 // passkey cancel: the protected seed-phrase window turns every WebAuthn refusal into its own cancel,
@@ -117,7 +123,11 @@ function cancelMayBeFailure(op: VaultSandboxOp, reserved: ReservedWindow | undef
 // - Nor a signature: its context is the request's own and the sandbox records it as used when it
 //   signs, so dropping a late signature would leave a request this page can no longer sign.
 // - Nor a seed-phrase wallet, whose late answer may follow words the user has already written down.
-const ENDS_WITH_ITS_WINDOW: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp>(['approveRelease', POLICY_DOWNGRADE_OP]);
+const ENDS_WITH_ITS_WINDOW: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp>([
+  'approveRelease',
+  POLICY_DOWNGRADE_OP,
+  STANDARD_REVEAL_OP,
+]);
 // The sandbox window closes itself after a confirmed step, just before its answer reaches this page.
 const WINDOW_CLOSED_GRACE_MS = 3_000;
 const WINDOW_CLOSED_POLL_MS = 250;
@@ -1103,6 +1113,27 @@ export class VaultSandboxClient {
     });
     const parsed = parsePolicyDowngradeResult(result, payload.context);
     if (!parsed) throw new VaultSandboxError('policy_result_invalid', 'Sandbox returned an unexpected policy authorization');
+    return parsed;
+  }
+
+  /**
+   * Standard-tier owner view & copy authorization: shows the minimal entry-name + passkey card in
+   * the top-level sandbox window and returns a fresh WebAuthn assertion over the bound context.
+   */
+  async authorizeStandardReveal(
+    payload: { context: StandardRevealContext },
+    authorizationWindow?: string,
+  ): Promise<StandardRevealResult> {
+    if (!(await this.supports(STANDARD_REVEAL_OP))) {
+      throw new VaultSandboxError('standard_reveal_unavailable', 'This sandbox build cannot authorize viewing Standard entries');
+    }
+    const result = await this.request<unknown>(STANDARD_REVEAL_OP, { context: payload.context }, {
+      timeoutMs: INTERACTIVE_TIMEOUT_MS,
+      interactive: true,
+      authorizationWindow,
+    });
+    const parsed = parseStandardRevealResult(result, payload.context);
+    if (!parsed) throw new VaultSandboxError('standard_reveal_result_invalid', 'Sandbox returned an unexpected reveal authorization');
     return parsed;
   }
 

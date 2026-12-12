@@ -364,6 +364,20 @@
       "context_unsupported": "This key or authorization context is not supported for policy confirmation. You can still edit its other settings.",
       "setup_conflict": "A different Vault setup is already saved. Reload and use the saved setup instead."
     },
+    "standard_reveal": {
+      "tier_unsupported": "Only Standard secrets can be viewed or copied here.",
+      "kind_unsupported": "Signing keys cannot be viewed or copied.",
+      "temporary_unsupported": "Temporary secrets cannot be viewed or copied.",
+      "totp_not_revealable": "Two-factor seeds cannot be viewed here. Open the live 2FA code viewer instead.",
+      "context_unsupported": "This secret cannot be viewed in the current authorization context.",
+      "authz_invalid": "Passkey verification could not be verified. Try again.",
+      "authz_expired": "Verification timed out. Try again.",
+      "authz_used": "This verification was already used. Start a new verification.",
+      "state_changed": "The secret changed during verification. Refresh and try again.",
+      "setup_required": "Set up a passkey first before viewing or copying Standard values.",
+      "legacy_registration_missing": "This passkey cannot be verified by the server. Register a passkey in Vault settings to continue.",
+      "factor_unavailable": "The saved passkey is unavailable. Check Vault settings and try again."
+    },
     "hd": {
       "addressCheckFailed": "The wallet was not saved because account #0 does not match the browser-derived addresses. Do not send funds; keep your backup and resolve the mismatch before retrying.",
       "invalidWallet": "This operation requires a standard-tier HD wallet with valid account metadata. To sign, select evm, bitcoin or solana and an enabled account (0–19); the signing scheme must match the chain. Create or import the wallet in Vault without sending words or seed bytes to the server.",
