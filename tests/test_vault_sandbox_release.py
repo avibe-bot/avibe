@@ -39,10 +39,10 @@ def test_exact_packaged_pin_advertises_only_implemented_input_classes():
     pin = release.load_packaged_pin()
     support = release.support_for_pin(pin)
     assert support is not None
-    assert support.pin_id == "7dd71441827268ca8d8314656521015bb7bab0c4ae5b73fa8d0f4ca24013bddd"
+    assert support.pin_id == "63be089b61bb6b53923c656cb112e13501297700ae0782ca45260ba4f28e4bf9"
     assert support.pin_id == hashlib.sha256(vault_policy.canonical_json(pin).encode()).hexdigest()
-    assert support.build_hash == "31abc4f68a989990b27423d7121fd22cbf0068276ed5ff3afaf3a2b5296888c4"
-    assert support.manifest_hash == "sha256-EkygnRxkKuVmaSaCsKHGxlBbscvXunD5LTujDd5dm8M="
+    assert support.build_hash == "e06d95f8ad327762df73bc0c01573767336de7f7ecd2173d48f3da1c2cd9a4b1"
+    assert support.manifest_hash == "sha256-c67EqyYfMJ8TwAIfLP2dctXdvEstrikEsLvdfS2MwQU="
     assert support.ordinary_input_types == support.hd_input_types == support.ecdsa_return_types == ("p2pkh", "p2wpkh", "p2tr")
     assert support.cohort == {"pin_id": support.pin_id, "buildHash": pin["buildHash"], "manifestHash": pin["manifestHash"]}
 

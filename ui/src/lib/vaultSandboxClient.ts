@@ -44,6 +44,8 @@ import {
 } from './vaultSandboxManifest';
 import { assertVaultEntryAvailable } from './vaultEntry';
 import { recordVaultPasskeyOutcome, vaultPasskeyHandoff } from './vaultBrowserHandoff';
+import { canRunDesktopVaultPasskey } from './desktopShell';
+import { reportVaultPasskeyHandoff, type VaultPasskeyStage } from './vaultPasskeyDiagnostics';
 import i18next from 'i18next';
 
 import { openLinkInNewContext } from './pwaNavigation';
@@ -311,7 +313,8 @@ export function openVaultAuthorizationWindow(): VaultAuthorizationWindow | null 
   const popup = openLinkInNewContext('about:blank', authorizationWindowFeatures());
   if (!popup) {
     // A desktop shell that hosts these windows refused one: its passkey steps can't run here.
-    recordVaultPasskeyOutcome(new VaultSandboxError('authorization_popup_blocked', 'The app did not open the sandbox window'));
+    const error = new VaultSandboxError('authorization_popup_blocked', 'The app did not open the sandbox window');
+    if (recordVaultPasskeyOutcome(error)) reportVaultPasskeyHandoff('approval', 'window_open', error.code);
     return null;
   }
   showWindowLoading(popup);
@@ -839,6 +842,7 @@ export class VaultSandboxClient {
     op: VaultSandboxOp,
     payload?: unknown,
     options: { timeoutMs?: number; interactive?: boolean; authorizationWindow?: string } = {},
+    staticSeal = false,
   ): Promise<T> {
     if (!PASSKEY_OPS.has(op)) return this.send<T>(op, payload, options);
     // The page already moved to the browser: never start a step that can only fail again.
@@ -846,11 +850,17 @@ export class VaultSandboxClient {
       throw new VaultSandboxError('sandbox_browser_required', 'Continue this protected Vault step in the browser');
     }
     const reserved = options.authorizationWindow ? authorizationWindows.get(options.authorizationWindow) : undefined;
+    let stage: VaultPasskeyStage = 'dispatch';
     let result: T;
     try {
-      result = await this.send<T>(op, payload, options);
+      result = await this.send<T>(op, payload, options, () => { stage = 'reply'; });
     } catch (error) {
-      recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, reserved, error));
+      if (recordVaultPasskeyOutcome(error, cancelMayBeFailure(op, reserved, error))) {
+        const operation = op === 'setup' || op === 'unlock' ? op : op === 'seal' ? 'static_seal' : 'approval';
+        if (op !== 'seal' || staticSeal) {
+          reportVaultPasskeyHandoff(operation, stage, error instanceof VaultSandboxError ? error.code : undefined);
+        }
+      }
       throw error;
     }
     recordVaultPasskeyOutcome(null);
@@ -861,6 +871,7 @@ export class VaultSandboxClient {
     op: VaultSandboxOp,
     payload: unknown,
     options: { timeoutMs?: number; interactive?: boolean; authorizationWindow?: string },
+    onDispatch?: () => void,
   ): Promise<T> {
     await this.readyPromise;
     this.assertLive();
@@ -921,6 +932,7 @@ export class VaultSandboxClient {
         },
         VAULT_SANDBOX_ORIGIN,
       );
+      onDispatch?.();
     } catch (error) {
       const pending = this.pending.get(id);
       if (pending) {
@@ -978,7 +990,11 @@ export class VaultSandboxClient {
     await refreshVaultSandboxPolicy();
     return this.request<VaultSandboxSetupResult>(
       'setup',
-      { ...payload, policy: getVaultSandboxPolicy() },
+      {
+        ...payload,
+        policy: getVaultSandboxPolicy(),
+        ...(canRunDesktopVaultPasskey() ? { registrationSurface: 'top-level' } : {}),
+      },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS },
     );
   }
@@ -1017,7 +1033,7 @@ export class VaultSandboxClient {
       payload.kind === 'static'
         ? { name: payload.name, kind: 'static', inputMode: 'parent-value', value: payload.value, wrapMeta: payload.wrapMeta }
         : { name: payload.name, kind: 'keypair', ...(solana ? { curve: 'ed25519' } : {}), wrapMeta: payload.wrapMeta };
-    const sealed = await this.request<VaultSandboxSealResult>('seal', wire, { timeoutMs: INTERACTIVE_TIMEOUT_MS });
+    const sealed = await this.request<VaultSandboxSealResult>('seal', wire, { timeoutMs: INTERACTIVE_TIMEOUT_MS }, payload.kind === 'static');
     return solana ? assertEd25519Record(sealed) : sealed;
   }
 

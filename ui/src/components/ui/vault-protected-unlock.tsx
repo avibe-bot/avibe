@@ -3,7 +3,7 @@ import { ExternalLink, Loader2, Lock, RefreshCw, ScanFace, ShieldCheck, Sparkles
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
-import { isVaultPasskeyFallback, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
+import { isVaultPasskeyFallback, useVaultPasskeyHandoff, useVaultPasskeyPrfFallback } from '@/lib/vaultBrowserHandoff';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { VaultEntryNotice } from './vault-entry-notice';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
@@ -60,6 +60,7 @@ export const VaultProtectedUnlock: React.FC<{
   // unrecoverable — gate the recommended action behind an explicit ack.
   const [ackLoss, setAckLoss] = useState(false);
   const handoff = useVaultPasskeyHandoff();
+  const prfFallback = useVaultPasskeyPrfFallback();
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -139,7 +140,8 @@ export const VaultProtectedUnlock: React.FC<{
 
   const browserHandoff = (
     <div className="flex flex-col items-center gap-2.5">
-      <span id={handoffNoteId} className="text-center text-[12px] leading-snug text-muted-foreground">{t(handoff === 'fallback' ? 'vaults.protectedUnlock.browserFallbackNote' : 'vaults.protectedUnlock.browserNote')}</span>
+      <span id={handoffNoteId} className="text-center text-[12px] leading-snug text-muted-foreground">{t(prfFallback ? 'vaults.protectedUnlock.browserPrfFallbackNote'
+                : handoff === 'fallback' ? 'vaults.protectedUnlock.browserFallbackNote' : 'vaults.protectedUnlock.browserNote')}</span>
       <Button ref={handoffButton} type="button" variant="brand" className="w-full" aria-describedby={handoffNoteId} onClick={onContinueInBrowser}>
         <ExternalLink className="size-5" />
         {t('vaults.protectedUnlock.openInBrowser')}

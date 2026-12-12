@@ -419,6 +419,45 @@ admission; the real origin and how long its first paint takes; the passkey
 sheet from this window and passkey PRF from the sandbox iframe; focus with a
 real system sheet on screen, including the two-second wait after the sheet
 closes; a release build; and the association being fetched after first launch.
+
+When a protected Vault passkey failure switches a Desktop Workbench page to
+the browser, the Workbench reports one `vault_desktop_passkey_handoff` event
+to the same instance's UI server. For a local Desktop instance, read it with
+
+```sh
+rg 'vault_desktop_passkey_handoff ' ~/.avibe/logs/vibe_ui.log
+```
+
+The event contains three enum fields (`operation`, `stage`, `code`), with
+unknown codes recorded as `other`. It carries no user data.
+
+Desktop account sign-in requests a credential from native
+AuthenticationServices for `webcredentials:avibe.bot`. Protected Vault uses
+WebAuthn in its WKWebView sandbox for `webcredentials:sandbox.avibe.bot` and
+needs the passkey's PRF extension. A saved account credential can work while
+the system has no eligible Vault credential or does not return the PRF
+output. A passkey saved with the 1Password browser extension may reach the
+browser and WKWebView through different provider paths. Apple and WebKit
+document PRF support. That alone does not establish how a particular
+provider handles PRF requests from a WKWebView child.
+
+| Event fields | What they identify |
+| --- | --- |
+| `window_open` with `authorization_popup_blocked` or `setup_popup_blocked` | A requested child window did not open. The sandbox can handle a blocked setup window inline, in which case the Workbench may only see a later `reply` timeout. |
+| `present` with `authorization_window_closed` | A reserved window remained open but sandbox pairing did not finish. |
+| `dispatch` | The Workbench failed before posting the request. |
+| `reply` with `passkey_prf_unavailable` | The sandbox required PRF output and did not receive it. |
+| `reply` with `passkey_cancelled` | The sandbox received a generic WebAuthn refusal or cancellation. Unavailable credentials, a site association problem and user cancellation can produce the same code. |
+| `reply` with `sandbox_request_timeout` | The Workbench posted the request but did not receive a terminal reply before its deadline. |
+
+An explicit `passkey_prf_unavailable` switches to the browser on the first
+failure with a message about this passkey. A generic refusal keeps the
+existing retry and handoff behavior.
+
+See [1Password's browser passkey guide](https://support.1password.com/save-use-passkeys/),
+[Apple's PRF request input](https://developer.apple.com/documentation/authenticationservices/aspasskeyassertioncredentialextensioninput-swift.struct/prf),
+[WebKit's PRF support](https://webkit.org/blog/15865/webkit-features-in-safari-18-0/),
+and [WebAuthn error definitions](https://www.w3.org/TR/webauthn-3/#sctn-defined-errors).
 For replacement web views, also: the marker and the window on a Workbench after
 a real instance switch, and back on the local instance afterwards; a remote
 instance (a card from a remote HTTPS Workbench, the passkey sheet, and passkey

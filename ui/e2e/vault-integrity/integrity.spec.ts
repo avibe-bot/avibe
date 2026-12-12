@@ -10,7 +10,7 @@ const base = `/v/${pin.buildHash}/`;
 const documentUrl = `${pin.sandboxOrigin}${base}index.html`;
 const runtimeHeaders = Object.fromEntries(hosting.headers[0].headers.map(({ key, value }) => [key, value]));
 const fixtureDir = fileURLToPath(new URL('./', import.meta.url));
-type Behavior = { parentOrigin?: string; legacy?: boolean; tamper?: 'js' | 'css' | 'manifest'; delayCss?: number; holdManifest?: Promise<void>; holdCss?: Promise<void> };
+type Behavior = { parentOrigin?: string; desktop?: boolean; legacy?: boolean; tamper?: 'js' | 'css' | 'manifest'; delayCss?: number; holdManifest?: Promise<void>; holdCss?: Promise<void> };
 
 async function harness(context: BrowserContext, page: Page, behavior: Behavior = {}) {
   const parentOrigin = behavior.parentOrigin ?? parent;
@@ -19,13 +19,21 @@ async function harness(context: BrowserContext, page: Page, behavior: Behavior =
   // Browser credentials are denied in every fresh, disposable context. Setup
   // uses the actual cross-origin fallback after a synthetic SecurityError; no
   // OS prompt, credential creation, PRF, VMK, decrypt, or signature can occur.
-  await context.addInitScript(() => {
-    Object.defineProperty(navigator, 'userAgent', { value: 'Public fixture iPhone' });
+  await context.addInitScript(({ desktop, parentOrigin }) => {
+    Object.defineProperty(navigator, 'userAgent', { value: desktop ? 'Public fixture Macintosh' : 'Public fixture iPhone' });
+    if (desktop && window === window.top && location.origin === parentOrigin) {
+      Object.defineProperties(window, {
+        __AVIBE_DESKTOP_SHELL__: { value: true },
+        __AVIBE_DESKTOP_VAULT_PASSKEY__: { value: true },
+      });
+    }
     Object.defineProperty(navigator, 'credentials', { value: {
-      create: () => Promise.reject(new DOMException('The origin of the document is not the same as its ancestors', 'SecurityError')),
+      create: () => Promise.reject(desktop
+        ? new Error('Desktop fixture must open the setup window before creating a credential')
+        : new DOMException('The origin of the document is not the same as its ancestors', 'SecurityError')),
       get: () => Promise.reject(new Error('Real credentials are forbidden in this fixture')),
     } });
-  });
+  }, { desktop: behavior.desktop === true, parentOrigin });
   await context.route('**/*', async (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -191,8 +199,12 @@ test('never-loaded stylesheet times out before ready and cleans frame', async ({
   } finally { release(); }
 });
 
-for (const mode of ['setup', 'authorize'] as const) test(`sandbox-owned ${mode} opens only same-release fragment URL and resets cleanly`, async ({ context, page }) => {
-  const { unexpected } = await harness(context, page);
+for (const { mode, desktop } of [
+  { mode: 'setup', desktop: false },
+  { mode: 'setup', desktop: true },
+  { mode: 'authorize', desktop: false },
+] as const) test(`${desktop ? 'Desktop' : 'Browser'} ${mode} opens only a same-release fragment URL and resets cleanly`, async ({ context, page }) => {
+  const { unexpected } = await harness(context, page, { desktop });
   await loaded(page);
   await page.locator(`#${mode}`).click();
   const frame = page.frames().find((frame) => frame.url() === documentUrl)!;

@@ -7281,6 +7281,7 @@
       "unlockUnavailableHere": "请使用兼容的浏览器。在运行 Avibe 的电脑上，通过 localhost 或 127.0.0.1 打开 Vaults；在其他设备上，使用你的 HTTPS avibe.bot 地址。不支持局域网 HTTP 地址（如 192.168.x.x）。",
       "browserNote": "这个版本的桌面端还不能直接使用 Passkey，请在浏览器中继续（同一个 Avibe），在那里填写这个密钥。",
       "browserFallbackNote": "这一步的 passkey 没能在桌面端完成，请在浏览器中继续（同一个 Avibe），在那里填写这个密钥。",
+      "browserPrfFallbackNote": "这把 passkey 不能在桌面端解锁保护档，请在浏览器中继续（同一个 Avibe）。",
       "openInBrowser": "在浏览器中打开",
       "errors": {
         "prfUnavailable": "这个 Passkey 不支持保护档需要的加密，没有设置成功。在 Mac 上，浏览器问保存到哪里时请选 iCloud 钥匙串；在 Windows 上，可以用已登录 Google 账号的 Chrome，保存到 Google 密码管理工具。然后再试一次。",

@@ -7179,6 +7179,36 @@ def vault_sandbox_root_metadata_get():
         return _vault_error_response(exc)
 
 
+@app.post("/api/vault/desktop-passkey-handoff", include_in_schema=False)
+async def vault_desktop_passkey_handoff(starlette_request: FastAPIRequest):
+    async def handler():
+        if not _has_runtime_management_access(_request_authorization_context()):
+            return FastAPIResponse(status_code=403)
+        try:
+            event = await starlette_request.json()
+        except ValueError:
+            return FastAPIResponse(status_code=400)
+        if not isinstance(event, dict) or event.keys() != {"operation", "stage", "code"}:
+            return FastAPIResponse(status_code=400)
+        operation, stage, code = event["operation"], event["stage"], event["code"]
+        if not isinstance(operation, str) or operation not in {"setup", "unlock", "static_seal", "approval"}:
+            return FastAPIResponse(status_code=400)
+        if not isinstance(stage, str) or stage not in {"window_open", "present", "dispatch", "reply", "handoff"}:
+            return FastAPIResponse(status_code=400)
+        # Validate again at the log boundary. Never interpolate unrecognized input.
+        if not isinstance(code, str) or code not in {
+            "authorization_cancelled", "authorization_popup_blocked", "authorization_window_closed",
+            "authorization_window_timeout", "passkey_cancelled", "passkey_prf_unavailable",
+            "sandbox_ready_timeout", "sandbox_request_timeout", "sandbox_unavailable",
+            "seal_failed", "setup_failed", "setup_popup_blocked", "setup_window_timeout", "unlock_failed",
+        }:
+            code = "other"
+        logger.info("vault_desktop_passkey_handoff operation=%s stage=%s code=%s", operation, stage, code)
+        return FastAPIResponse(status_code=204)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/vault/agent-bindings:batch", methods=["POST"])
 def vault_agent_bindings_batch_post():
     from vibe import api
