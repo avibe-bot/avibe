@@ -22,7 +22,6 @@ import binascii
 import hashlib
 import os
 import re
-import secrets
 import stat
 import threading
 import time
@@ -32,6 +31,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
 
+from config.atomic_io import write_atomic
 from core.live_database_files import read_non_database_bytes, require_non_database_file
 from core.agent_core.messages import IMAGE_MIME_TYPES, HostedImage, ImageBlock
 from core.agent_core.tools.read import detect_supported_image_mime_type
@@ -43,7 +43,9 @@ _EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "ima
 #: committed. A file in use is kept younger than half of it (``_store``).
 SWEEP_GRACE_S = 24 * 3600.0
 _STORED_NAME = re.compile(r"[0-9a-f]{64}\.(?:png|jpg|gif|webp)")
-_TEMP_NAME = re.compile(r"\.[0-9a-f]{64}\.[0-9a-f]{8}\.tmp")
+_TEMP_NAME = re.compile(
+    r"\.[0-9a-f]{64}\.(?:[0-9a-f]{8}|(?:png|jpg|gif|webp)\.[A-Za-z0-9_-]+)\.tmp"
+)
 #: Orders a save's reuse of a file against the sweep's last look at it and its removal, in this process, the only one
 #: that writes the root.
 _ROOT_LOCK = threading.Lock()
@@ -140,14 +142,7 @@ class MediaSnapshots:
                 return path
         except OSError:
             pass  # missing or unreadable: written below
-        self._root.mkdir(parents=True, exist_ok=True)
-        tmp = self._root / f".{digest}.{secrets.token_hex(4)}.tmp"
-        try:
-            tmp.write_bytes(data)
-            os.replace(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        write_atomic(path, data)
         return path
 
     # --- sweep -----------------------------------------------------------------

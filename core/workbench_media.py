@@ -33,6 +33,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
 
 from config import paths
+from config.atomic_io import replace_snapshot
 from core.reply_enhancer import _file_uri_to_local_path, _parse_file_uri, _replace_file_links
 from storage import media_service
 
@@ -223,9 +224,11 @@ def materialize_workbench_attachment(
                         413,
                     )
                 target.write(chunk)
-        if size == 0:
-            raise WorkbenchAttachmentUploadError("empty_file", "File is empty", 400)
-        os.replace(temp_path, local_path)
+            if size == 0:
+                raise WorkbenchAttachmentUploadError("empty_file", "File is empty", 400)
+            target.flush()
+            os.fsync(target.fileno())
+        replace_snapshot(temp_path, local_path)
         canonical_path = str(local_path.resolve(strict=True))
         kind = "image" if mime.startswith("image/") else "file"
         token = media_service.register(

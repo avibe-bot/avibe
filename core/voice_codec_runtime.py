@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from config import paths
+from config.atomic_io import write_atomic
 from core.managed_runtime import (
     ManagedRuntimeManager,
     ManagedRuntimeManifest,
@@ -298,10 +299,7 @@ def _enable_shipped(library: Path, progress: Callable[[str], None]) -> dict[str,
         return {"ok": False, "error": "verify_failed"}
     marker = _enabled_marker()
     try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        staged = marker.with_name(marker.name + ".tmp")
-        staged.write_text(json.dumps({"enabled": True}) + "\n", encoding="utf-8")
-        os.replace(staged, marker)
+        write_atomic(marker, json.dumps({"enabled": True}) + "\n")
     except OSError as error:
         return {"ok": False, "error": "disk_full" if error.errno in _DISK_FULL else "no_write_access"}
     return {"ok": True, **status()}

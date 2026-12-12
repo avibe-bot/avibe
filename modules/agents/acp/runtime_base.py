@@ -7,7 +7,6 @@ import base64
 import binascii
 import hashlib
 import os
-import tempfile
 import logging
 import time
 from collections.abc import Mapping, Sequence
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from config import paths
+from config.atomic_io import write_atomic
 from core.agent_output import Narration, ToolActivity, emit_output
 from .events import AcpUsageUpdate, AcpMessageChunkUpdate, AcpToolCallUpdate, AcpThoughtChunkUpdate
 from .activity import _format_tool_activity
@@ -73,19 +73,11 @@ def _write_reply_image_bytes(runtime_key: str, encoded_data: str, mime_type: str
     if destination.is_file():
         return destination.resolve()
 
-    temp_path: Path | None = None
     try:
         target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, temp_name = tempfile.mkstemp(prefix=".image-", suffix=".tmp", dir=str(target_dir))
-        temp_path = Path(temp_name)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(raw)
-        os.chmod(temp_path, 0o600)
-        os.replace(temp_path, destination)
+        write_atomic(destination, raw)
     except OSError as exc:
         logger.warning("Failed to persist ACP reply image: %s", exc)
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
         return None
     return destination.resolve()
 

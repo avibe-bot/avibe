@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from config import paths
+from config.atomic_io import write_atomic
 from core.git_binary import ResolvedGit, resolve_git
 from core.ordered_worker import OrderedWorker
 from vibe.message_types import input_author_type_pairs
@@ -101,7 +102,6 @@ def _record_checkpoint_service_state(active: bool) -> None:
 
     _checkpoint_service_active = active
     status_path = paths.get_show_git_runtime_status_path()
-    temporary = status_path.with_name(f".{status_path.name}.{os.getpid()}.tmp")
     payload = {
         "version": _CHECKPOINT_STATUS_VERSION,
         "active": active,
@@ -109,16 +109,9 @@ def _record_checkpoint_service_state(active: bool) -> None:
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
-        status_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(temporary, status_path)
+        write_atomic(status_path, json.dumps(payload, sort_keys=True) + "\n")
     except OSError:
         logger.warning("failed to persist Show Page checkpoint service state", exc_info=True)
-    finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def show_git_checkpointing_active() -> bool:
@@ -526,12 +519,7 @@ class ShowGitRepository:
                 return
             if pointer.is_symlink() or not pointer.is_file():
                 return
-        temporary = self.gitdir / f"avibe-git-pointer-{os.getpid()}.tmp"
-        try:
-            temporary.write_text(f"gitdir: {self.gitdir.resolve(strict=False)}\n", encoding="utf-8")
-            os.replace(temporary, pointer)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_atomic(pointer, f"gitdir: {self.gitdir.resolve(strict=False)}\n")
 
     def _remove_stale_index_lock(self) -> None:
         lock = self.gitdir / "index.lock"

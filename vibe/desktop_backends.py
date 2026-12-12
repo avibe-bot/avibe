@@ -16,7 +16,6 @@ import signal
 import stat
 import subprocess
 import tarfile
-import tempfile
 import threading
 import time
 import urllib.error
@@ -2057,22 +2056,7 @@ def _write_descriptor_bytes(path: Path, encoded: bytes) -> None:
     if len(encoded) > MAX_DESCRIPTOR_BYTES:
         raise ValueError("desktop backend descriptor exceeds size limit")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(prefix=".current-", suffix=".json", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        if os.name != "nt":
-            directory_fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_atomic(path, encoded)
 
 
 def _remove_staging_directory(staging: Path, backend_root: Path) -> bool:
