@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   base64ToBytes,
+  bytesToHexString,
   sealBlindBox,
   standardRevealBlindBoxContext,
 } from './vaultCrypto';
@@ -9,7 +10,19 @@ import {
   type StandardRevealContext,
 } from './vaultStandardReveal';
 
-function makeContext(): StandardRevealContext {
+async function sha256OfPubkey(pubkeyB64: string): Promise<string> {
+  const raw = base64ToBytes(pubkeyB64);
+  const digest = await globalThis.crypto.subtle.digest(
+    'SHA-256',
+    raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+  );
+  return bytesToHexString(new Uint8Array(digest));
+}
+
+async function makeContextFor(
+  pubkeyB64: string,
+  overrides: Partial<StandardRevealContext> = {},
+): Promise<StandardRevealContext> {
   return {
     v: 1,
     purpose: 'vault-standard-reveal',
@@ -18,13 +31,14 @@ function makeContext(): StandardRevealContext {
     rpId: 'sandbox.avibe.bot',
     nonce: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
     expiresAt: '2026-12-12T06:00:00.000Z',
-    recipientPublicKeySha256: '1'.repeat(64),
+    recipientPublicKeySha256: await sha256OfPubkey(pubkeyB64),
     target: {
       secretId: 'sec_demo',
       name: 'PHONE_PROXY_PASSWORD',
       fields: ['value'],
     },
     factors: [{ factorId: 'fac_owner', credentialId: 'Y3JlZF9vd25lcg==' }],
+    ...overrides,
   };
 }
 
@@ -43,10 +57,12 @@ const VALID_ASSERTION = {
 describe('revealStandardSecret', () => {
   it('completes challenge -> Passkey assertion -> HPKE decrypt in browser memory', async () => {
     let seenPubkey = '';
+    let issuedContext: StandardRevealContext | undefined;
     const api = {
       createVaultStandardRevealChallenge: vi.fn(async (_name: string, payload: { recipient_public_key: string }) => {
         seenPubkey = payload.recipient_public_key;
-        return { ok: true, context: makeContext() };
+        issuedContext = await makeContextFor(seenPubkey);
+        return { ok: true, context: issuedContext };
       }),
       completeVaultStandardReveal: vi.fn(async (_name: string, payload: { recipient_public_key: string }) => {
         const ctx = await standardRevealBlindBoxContext(
@@ -82,7 +98,7 @@ describe('revealStandardSecret', () => {
       recipient_public_key: seenPubkey,
     });
     expect(sandbox.authorizeStandardReveal).toHaveBeenCalledWith(
-      { context: makeContext() },
+      { context: issuedContext },
       'win_1',
     );
     expect(api.completeVaultStandardReveal).toHaveBeenCalledWith('PHONE_PROXY_PASSWORD', expect.objectContaining({
@@ -93,6 +109,96 @@ describe('revealStandardSecret', () => {
         factor_id: 'fac_owner',
       }),
     }));
+  });
+
+  it('refuses swapped recipientPublicKeySha256 or target.name BEFORE invoking the Passkey sandbox', async () => {
+    const getSandbox = vi.fn();
+
+    const swappedKeyApi = {
+      createVaultStandardRevealChallenge: vi.fn(async (_name: string, payload: { recipient_public_key: string }) => ({
+        ok: true,
+        context: await makeContextFor(payload.recipient_public_key, {
+          recipientPublicKeySha256: 'f'.repeat(64),
+        }),
+      })),
+      completeVaultStandardReveal: vi.fn(),
+    };
+    await expect(
+      revealStandardSecret(swappedKeyApi, getSandbox, 'PHONE_PROXY_PASSWORD', 'win_1'),
+    ).resolves.toEqual({ ok: false, reason: 'failed' });
+    expect(getSandbox).not.toHaveBeenCalled();
+
+    const swappedTargetApi = {
+      createVaultStandardRevealChallenge: vi.fn(async (_name: string, payload: { recipient_public_key: string }) => ({
+        ok: true,
+        context: await makeContextFor(payload.recipient_public_key, {
+          target: { secretId: 'sec_other', name: 'OTHER_SECRET', fields: ['value'] },
+        }),
+      })),
+      completeVaultStandardReveal: vi.fn(),
+    };
+    await expect(
+      revealStandardSecret(swappedTargetApi, getSandbox, 'PHONE_PROXY_PASSWORD', 'win_1'),
+    ).resolves.toEqual({ ok: false, reason: 'failed' });
+    expect(getSandbox).not.toHaveBeenCalled();
+  });
+
+  it('refuses mismatched completion request_id, secret, field set, or canonical record name', async () => {
+    const sandbox = {
+      authorizeStandardReveal: vi.fn(async ({ context }: { context: StandardRevealContext }) => ({
+        challengeId: context.challengeId,
+        assertion: VALID_ASSERTION,
+      })),
+    };
+
+    const runWithDone = async (
+      makeDone: (pubkey: string) => Promise<{
+        ok: true;
+        request_id: string;
+        secret: string;
+        default_field: string;
+        items: Array<{ field: string; name: string; blind_box: Awaited<ReturnType<typeof sealBlindBox>> }>;
+      }>,
+    ) => {
+      const api = {
+        createVaultStandardRevealChallenge: vi.fn(async (_name: string, payload: { recipient_public_key: string }) => ({
+          ok: true,
+          context: await makeContextFor(payload.recipient_public_key),
+        })),
+        completeVaultStandardReveal: vi.fn(async (_name: string, payload: { recipient_public_key: string }) =>
+          makeDone(payload.recipient_public_key),
+        ),
+      };
+      return revealStandardSecret(api, async () => sandbox, 'PHONE_PROXY_PASSWORD', 'win_1');
+    };
+
+    // Wrong request_id
+    await expect(
+      runWithDone(async (pubkey) => {
+        const ctx = await standardRevealBlindBoxContext('stdrev_wrong', 'PHONE_PROXY_PASSWORD', base64ToBytes(pubkey));
+        return {
+          ok: true,
+          request_id: 'stdrev_wrong',
+          secret: 'PHONE_PROXY_PASSWORD',
+          default_field: 'value',
+          items: [{ field: 'value', name: 'PHONE_PROXY_PASSWORD', blind_box: await sealBlindBox('x', pubkey, ctx) }],
+        };
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'failed' });
+
+    // Wrong item canonical record name
+    await expect(
+      runWithDone(async (pubkey) => {
+        const ctx = await standardRevealBlindBoxContext('stdrev_test_01', 'OTHER_SECRET', base64ToBytes(pubkey));
+        return {
+          ok: true,
+          request_id: 'stdrev_test_01',
+          secret: 'PHONE_PROXY_PASSWORD',
+          default_field: 'value',
+          items: [{ field: 'value', name: 'OTHER_SECRET', blind_box: await sealBlindBox('x', pubkey, ctx) }],
+        };
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'failed' });
   });
 
   it('fails closed with popup_blocked before issuing a challenge when no window is available', async () => {
@@ -125,9 +231,9 @@ describe('revealStandardSecret', () => {
     expect(getSandbox).not.toHaveBeenCalled();
 
     const upgradeApi = {
-      createVaultStandardRevealChallenge: vi.fn(async () => ({
+      createVaultStandardRevealChallenge: vi.fn(async (_name: string, payload: { recipient_public_key: string }) => ({
         ok: true,
-        context: makeContext(),
+        context: await makeContextFor(payload.recipient_public_key),
       })),
       completeVaultStandardReveal: vi.fn(async () => ({
         ok: false,
@@ -148,9 +254,9 @@ describe('revealStandardSecret', () => {
 
   it('maps sandbox cancellation and unavailable build cleanly', async () => {
     const api = {
-      createVaultStandardRevealChallenge: vi.fn(async () => ({
+      createVaultStandardRevealChallenge: vi.fn(async (_name: string, payload: { recipient_public_key: string }) => ({
         ok: true,
-        context: makeContext(),
+        context: await makeContextFor(payload.recipient_public_key),
       })),
       completeVaultStandardReveal: vi.fn(),
     };

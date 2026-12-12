@@ -468,3 +468,27 @@ def test_standard_reveal_http_routes_set_no_store_cache_control(tmp_path, monkey
     assert done_res.status_code == 200, done_res.get_json()
     assert done_res.headers.get("cache-control") == "no-store"
     assert done_res.get_json()["items"][0]["field"] == "value"
+
+
+def test_standard_reveal_backend_i18n_keys_resolve_in_en_and_zh():
+    from vibe.i18n import t
+
+    short_codes = (
+        "tier_unsupported",
+        "kind_unsupported",
+        "temporary_unsupported",
+        "totp_not_revealable",
+        "context_unsupported",
+        "authz_invalid",
+        "authz_expired",
+        "authz_used",
+        "state_changed",
+        "setup_required",
+        "legacy_registration_missing",
+        "factor_unavailable",
+    )
+    for lang in ("en", "zh"):
+        for short in short_codes:
+            key = f"vault.standard_reveal.{short}"
+            rendered = t(key, lang)
+            assert rendered and rendered != key, f"missing translation for {key} ({lang})"

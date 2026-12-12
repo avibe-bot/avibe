@@ -1112,6 +1112,10 @@ export const VaultsPage: React.FC = () => {
     busy: boolean;
     error: string | null;
   } | null>(null);
+  if (!canManageVaultSecrets && (standardReveal !== null || standardRevealSetup !== null)) {
+    if (standardReveal !== null) setStandardReveal(null);
+    if (standardRevealSetup !== null) setStandardRevealSetup(null);
+  }
   const revealStandard = useCallback(
     async (secret: VaultSecret) => {
       if (vaultRef.current.status === 'needs-setup') {
@@ -1128,6 +1132,7 @@ export const VaultsPage: React.FC = () => {
           authorizationWindow?.id,
         );
         if (outcome.ok) {
+          if (document.visibilityState === 'hidden') return;
           setStandardReveal({
             secret: outcome.secret,
             description: secret.description,

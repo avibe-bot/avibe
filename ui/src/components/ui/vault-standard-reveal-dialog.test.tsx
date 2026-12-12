@@ -8,8 +8,11 @@ import {
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, opts?: Record<string, unknown>) =>
-      opts && typeof opts.seconds === 'number' ? `${key}:${opts.seconds}` : key,
+    t: (key: string, opts?: Record<string, unknown>) => {
+      if (opts && typeof opts.seconds === 'number') return `${key}:${opts.seconds}`;
+      if (opts && typeof opts.field === 'string') return `${key}:${opts.field}`;
+      return key;
+    },
   }),
 }));
 
@@ -73,7 +76,7 @@ describe('VaultStandardRevealDialog', () => {
     expect(screen.queryByText('synth-val-1234')).toBeNull();
   });
 
-  it('auto-clears after 60 seconds and clears immediately when tab becomes hidden', () => {
+  it('auto-clears after 60 seconds, on visibilitychange, on pagehide, and immediately when opened hidden', () => {
     const onClose = vi.fn();
     const { rerender } = render(
       <VaultStandardRevealDialog
@@ -110,6 +113,12 @@ describe('VaultStandardRevealDialog', () => {
       />,
     );
 
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    onClose.mockClear();
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
       value: 'hidden',
@@ -117,6 +126,28 @@ describe('VaultStandardRevealDialog', () => {
     act(() => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Opening while already hidden closes immediately without waiting for another transition.
+    onClose.mockClear();
+    rerender(
+      <VaultStandardRevealDialog
+        open={false}
+        onClose={onClose}
+        secretName="PHONE_PROXY_PASSWORD"
+        defaultField="value"
+        items={[{ field: 'value', name: 'PHONE_PROXY_PASSWORD', value: 'synth-val-1234' }]}
+      />,
+    );
+    rerender(
+      <VaultStandardRevealDialog
+        open
+        onClose={onClose}
+        secretName="PHONE_PROXY_PASSWORD"
+        defaultField="value"
+        items={[{ field: 'value', name: 'PHONE_PROXY_PASSWORD', value: 'synth-val-1234' }]}
+      />,
+    );
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
@@ -135,7 +166,7 @@ describe('VaultStandardRevealDialog', () => {
     );
 
     expect(screen.getByText('username')).not.toBeNull();
-    expect(screen.getByText('password · vaults.fields.default')).not.toBeNull();
+    expect(screen.getByText('vaults.standardReveal.fieldWithDefault:password')).not.toBeNull();
     const copyButtons = screen.getAllByRole('button', { name: 'vaults.standardReveal.copy' });
     expect(copyButtons).toHaveLength(2);
     await act(async () => {

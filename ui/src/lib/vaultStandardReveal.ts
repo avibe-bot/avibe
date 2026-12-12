@@ -5,6 +5,7 @@
 // the ephemeral private key immediately.
 import { isVaultPasskeyFallback } from './vaultBrowserHandoff';
 import { generateStandardRevealKeypair, type BlindBox } from './vaultCrypto';
+import { vaultRecordName } from './vaultFields';
 import {
   factorForStandardRevealAssertion,
   type StandardRevealContext,
@@ -142,6 +143,23 @@ export async function revealStandardSecret(
       return { ok: false, reason: standardRevealFailureFromServer(challenge.code) };
     }
     const context = challenge.context;
+    if (
+      context.v !== 1 ||
+      context.purpose !== 'vault-standard-reveal' ||
+      typeof context.challengeId !== 'string' ||
+      context.challengeId.length === 0 ||
+      !context.target ||
+      context.target.name !== secretName ||
+      !Array.isArray(context.target.fields) ||
+      context.target.fields.length === 0 ||
+      context.recipientPublicKeySha256 !== keypair.publicKeySha256
+    ) {
+      return { ok: false, reason: 'failed' };
+    }
+    const expectedFields = new Set(context.target.fields);
+    if (expectedFields.size !== context.target.fields.length) {
+      return { ok: false, reason: 'failed' };
+    }
 
     let result: StandardRevealResult;
     try {
@@ -174,19 +192,36 @@ export async function revealStandardSecret(
         default_field: undefined,
       }));
 
-    if (!done.ok || !done.request_id || !Array.isArray(done.items) || done.items.length === 0) {
+    if (
+      !done.ok ||
+      done.request_id !== context.challengeId ||
+      done.secret !== context.target.name ||
+      typeof done.default_field !== 'string' ||
+      done.default_field.length === 0 ||
+      !Array.isArray(done.items) ||
+      done.items.length !== expectedFields.size
+    ) {
       return { ok: false, reason: standardRevealFailureFromServer(done.code) };
     }
 
+    const seenFields = new Set<string>();
     const revealed: RevealedStandardField[] = [];
     for (const item of done.items) {
-      const value = await keypair.open(item.blind_box, done.request_id, item.name);
+      if (
+        !expectedFields.has(item.field) ||
+        seenFields.has(item.field) ||
+        item.name !== vaultRecordName(context.target.name, item.field, done.default_field)
+      ) {
+        return { ok: false, reason: 'failed' };
+      }
+      seenFields.add(item.field);
+      const value = await keypair.open(item.blind_box, context.challengeId, item.name);
       revealed.push({ field: item.field, name: item.name, value });
     }
     return {
       ok: true,
-      secret: done.secret || secretName,
-      defaultField: done.default_field || 'value',
+      secret: context.target.name,
+      defaultField: done.default_field,
       items: revealed,
     };
   } catch {

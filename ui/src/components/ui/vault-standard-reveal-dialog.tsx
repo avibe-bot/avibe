@@ -1,6 +1,6 @@
 // Shipped viewer & no-Passkey setup dialog for Standard-tier owner view & copy
 // (ui/design: vault/standard-reveal/*). Values live only in React state while open
-// and are wiped on close, unmount, app/tab switch (visibilitychange), or 60 s.
+// and are wiped on close, unmount, app/tab switch (visibilitychange / pagehide), or 60 s.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, Eye, EyeOff, Fingerprint, KeyRound, Loader2, ShieldCheck } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -14,6 +14,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 
 const AUTO_CLEAR_SECONDS = 60;
 const COPIED_FEEDBACK_MS = 2000;
+const MASK_DOT_INDICES = Array.from({ length: 24 }, (_, idx) => idx);
 
 export interface VaultStandardRevealDialogProps {
   open: boolean;
@@ -24,14 +25,13 @@ export interface VaultStandardRevealDialogProps {
   onClose: () => void;
 }
 
-export function VaultStandardRevealDialog({
-  open,
+function VaultStandardRevealDialogBody({
   secretName,
   description,
   defaultField,
   items,
   onClose,
-}: VaultStandardRevealDialogProps) {
+}: Omit<VaultStandardRevealDialogProps, 'open'>) {
   const { t } = useTranslation();
   const [secondsLeft, setSecondsLeft] = useState(AUTO_CLEAR_SECONDS);
   const [revealedFields, setRevealedFields] = useState<Record<string, boolean>>({});
@@ -40,13 +40,12 @@ export function VaultStandardRevealDialog({
   const [copyError, setCopyError] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
 
-  const clearLocalState = useCallback(() => {
-    setRevealedFields({});
-    setCopiedField(null);
-    setHasCopied(false);
-    setCopyError(false);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  const clearCopyTimer = useCallback(() => {
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -54,27 +53,26 @@ export function VaultStandardRevealDialog({
   }, []);
 
   const handleClose = useCallback(() => {
-    clearLocalState();
-    onCloseRef.current();
-  }, [clearLocalState]);
-
-  useEffect(() => {
-    if (!open) {
-      clearLocalState();
-      return;
-    }
-    setSecondsLeft(AUTO_CLEAR_SECONDS);
+    clearCopyTimer();
     setRevealedFields({});
     setCopiedField(null);
     setHasCopied(false);
     setCopyError(false);
+    onCloseRef.current();
+  }, [clearCopyTimer]);
+
+  useEffect(() => {
+    if (document.visibilityState === 'hidden') {
+      onCloseRef.current();
+      return;
+    }
 
     const deadline = Date.now() + AUTO_CLEAR_SECONDS * 1000;
     const tick = window.setInterval(() => {
       const remaining = Math.ceil((deadline - Date.now()) / 1000);
       if (remaining <= 0) {
         window.clearInterval(tick);
-        handleClose();
+        onCloseRef.current();
       } else {
         setSecondsLeft(remaining);
       }
@@ -82,16 +80,21 @@ export function VaultStandardRevealDialog({
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        handleClose();
+        onCloseRef.current();
       }
     };
+    const onPageHide = () => {
+      onCloseRef.current();
+    };
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       window.clearInterval(tick);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      clearLocalState();
+      window.removeEventListener('pagehide', onPageHide);
+      clearCopyTimer();
     };
-  }, [open, secretName, items, clearLocalState, handleClose]);
+  }, [clearCopyTimer]);
 
   const handleCopy = useCallback(async (field: string, value: string) => {
     setCopyError(false);
@@ -123,7 +126,7 @@ export function VaultStandardRevealDialog({
     : t('vaults.standardReveal.subtitleDefault');
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) handleClose(); }}>
+    <Dialog open onOpenChange={(next) => { if (!next) handleClose(); }}>
       <DialogContent className="max-w-sm">
         <div className="flex items-center justify-between gap-2 rounded-lg border border-mint/30 bg-mint-soft/70 px-3 py-2 text-xs">
           <span className="flex items-center gap-1.5 font-medium text-mint-ink">
@@ -151,13 +154,13 @@ export function VaultStandardRevealDialog({
               const revealed = Boolean(revealedFields[item.field]);
               const copied = copiedField === item.field;
               const isDefault = multiField && item.field === defaultField;
+              const fieldLabel = isDefault
+                ? t('vaults.standardReveal.fieldWithDefault', { field: item.field })
+                : item.field;
               return (
                 <div key={item.field} className="flex flex-col gap-2.5 px-3.5 py-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-2xs text-muted">
-                      {item.field}
-                      {isDefault ? ` · ${t('vaults.fields.default')}` : ''}
-                    </span>
+                    <span className="font-mono text-2xs text-muted">{fieldLabel}</span>
                     {revealed ? (
                       <Badge variant="outline" className="px-1.5 py-0 text-2xs text-muted">
                         {t('vaults.standardReveal.visibleBadge')}
@@ -168,11 +171,21 @@ export function VaultStandardRevealDialog({
                   <div
                     className={cn(
                       'rounded-lg border border-edge bg-field px-3 py-2 font-mono text-sm text-foreground',
-                      revealed ? 'break-all select-all' : 'tracking-widest text-muted select-none',
+                      revealed ? 'break-all select-all' : 'flex items-center gap-1.5 py-3 select-none',
                     )}
                     data-testid={`standard-reveal-value-${item.field}`}
                   >
-                    {revealed ? item.value : '••••••••••••••••••••••••'}
+                    {revealed ? (
+                      item.value
+                    ) : (
+                      MASK_DOT_INDICES.map((dot) => (
+                        <span
+                          key={dot}
+                          aria-hidden="true"
+                          className="size-1.5 shrink-0 rounded-full bg-muted/80"
+                        />
+                      ))
+                    )}
                   </div>
 
                   <div className="grid grid-cols-2 gap-2">
@@ -223,6 +236,28 @@ export function VaultStandardRevealDialog({
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+export function VaultStandardRevealDialog({
+  open,
+  secretName,
+  description,
+  defaultField,
+  items,
+  onClose,
+}: VaultStandardRevealDialogProps) {
+  if (!open) return null;
+  const resetKey = `${secretName}:${items.map((item) => item.field).join(',')}`;
+  return (
+    <VaultStandardRevealDialogBody
+      key={resetKey}
+      secretName={secretName}
+      description={description}
+      defaultField={defaultField}
+      items={items}
+      onClose={onClose}
+    />
   );
 }
 

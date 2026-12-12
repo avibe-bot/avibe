@@ -679,13 +679,14 @@ export async function sealBlindBox(
 
 export type StandardRevealKeypair = {
   publicKeyB64: string;
+  publicKeySha256: string;
   open: (box: BlindBox, requestId: string, recordName: string) => Promise<string>;
   destroy: () => void;
 };
 
 /**
  * Generate a one-time ephemeral X25519 keypair for Standard-tier owner view & copy.
- * Call `destroy()` immediately after opening the batch so the private key reference is dropped.
+ * Call `destroy()` immediately after opening the batch so the private key material is wiped.
  */
 export async function generateStandardRevealKeypair(): Promise<StandardRevealKeypair> {
   const suite = hpkeSuite();
@@ -694,10 +695,12 @@ export async function generateStandardRevealKeypair(): Promise<StandardRevealKey
   const publicKeyRaw = new Uint8Array(await suite.kem.serializePublicKey(keyPair.publicKey));
   assertLength(publicKeyRaw, KEY_BYTES, 'standard reveal public key');
   const publicKeyB64 = bytesToBase64(publicKeyRaw);
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const publicKeySha256 = bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(publicKeyRaw))));
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
   return {
     publicKeyB64,
+    publicKeySha256,
     async open(box: BlindBox, requestId: string, recordName: string): Promise<string> {
       if (!privateKey) {
         throw new Error('standard reveal keypair has been destroyed');
@@ -725,39 +728,14 @@ export async function generateStandardRevealKeypair(): Promise<StandardRevealKey
       }
     },
     destroy() {
+      const rawPrivate = (privateKey as { key?: unknown } | null)?.key;
+      if (rawPrivate instanceof Uint8Array) {
+        rawPrivate.fill(0);
+      }
       privateKey = null;
       publicKeyRaw.fill(0);
     },
   };
-}
-
-export async function openStandardRevealBlindBoxWithPrivateKey(
-  privateKeyBytes: HexOrBytes,
-  publicKeyRaw: BytesLike | string,
-  box: BlindBox,
-  requestId: string,
-  recordName: string,
-): Promise<Uint8Array> {
-  if (box.scheme !== BLIND_BOX_SCHEME) {
-    throw new Error('unsupported blind-box scheme');
-  }
-  const suite = hpkeSuite();
-  const skBytes = typeof privateKeyBytes === 'string' ? hexToBytes(privateKeyBytes) : toUint8Array(privateKeyBytes, 'private key');
-  const pkBytes = typeof publicKeyRaw === 'string' ? base64ToBytes(publicKeyRaw) : toUint8Array(publicKeyRaw, 'public key');
-  const recipientKey = await suite.kem.deserializePrivateKey(toArrayBuffer(skBytes));
-  const context = await standardRevealBlindBoxContext(requestId, recordName, pkBytes);
-  const enc = base64ToBytes(box.enc);
-  const ct = base64ToBytes(box.ct);
-  const plainBuf = await suite.open(
-    {
-      recipientKey,
-      enc: toArrayBuffer(enc),
-      info: utf8(BLIND_BOX_HPKE_INFO),
-    },
-    toArrayBuffer(ct),
-    toArrayBuffer(blindBoxAad(context)),
-  );
-  return new Uint8Array(plainBuf);
 }
 
 function normalizeDigest(digest: BytesLike | string): Uint8Array {

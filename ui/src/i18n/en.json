@@ -7203,12 +7203,13 @@
       "clearsIn": "Clears in {{seconds}}s",
       "subtitleDefault": "Standard · clears on close",
       "subtitleWithDesc": "{{description}} · Standard",
+      "fieldWithDefault": "{{field}} · Default",
       "visibleBadge": "Visible",
       "copy": "Copy",
       "copied": "Copied",
       "copyFailed": "Couldn't copy to clipboard.",
-      "copiedHint": "Copied to clipboard. Value clears from memory on close or timeout.",
-      "memoryHint": "Decrypted in this browser's memory only. Clears on close, switch, or timeout.",
+      "copiedHint": "Copied. The clipboard keeps it until you copy something else.",
+      "memoryHint": "Shown only in this browser's memory. Clears on close, switch, or timeout.",
       "show": "Show",
       "hide": "Hide",
       "close": "Close",
@@ -7218,8 +7219,8 @@
       "setupDone": "Passkey set up. Choose View or copy value again.",
       "errors": {
         "popupBlocked": "Allow popups for this site so passkey verification can open.",
-        "reboxUnavailable": "Update the Vault helper to view or copy Standard values.",
-        "sandboxUnavailable": "This Vault runtime needs an update before viewing Standard values.",
+        "reboxUnavailable": "Update Avibe to view or copy Standard values.",
+        "sandboxUnavailable": "Update Avibe to view or copy Standard values.",
         "expired": "Verification timed out. Try again.",
         "failed": "Couldn't view this value. Try again."
       }
