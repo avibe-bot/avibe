@@ -2087,6 +2087,204 @@ def test_run_releases_unused_one_shot_grant_when_trampoline_interpreter_fails(tm
         assert matched[0]["status"] == "active"
 
 
+def test_run_rollback_does_not_release_concurrent_callers_one_shot_reservation(tmp_path, monkeypatch):
+    import contextlib
+    from vibe import api
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_int_01")
+    grant = _set_protected_one_shot_grant("PROTECTED_ROLLBACK")
+    _create_standard_secret("STD_FAIL")
+    monkeypatch.setattr(api, "avault_agent_deliver_run", Mock())
+    monkeypatch.setattr(api, "avault_deliver_run", Mock())
+
+    original_tx = cli._vault_delivery_transaction
+
+    @contextlib.contextmanager
+    def _tx_with_concurrent_caller_b(engine, captures):
+        try:
+            with original_tx(engine, captures) as conn:
+                yield conn
+        except BaseException:
+            # Transaction rolled back; simulate caller B immediately reserving the now-active grant.
+            with engine.begin() as conn_b:
+                reserved_b = vault_service.find_active_grant_for_secrets(
+                    conn_b,
+                    ["PROTECTED_ROLLBACK"],
+                    session_id="ses_int_01",
+                    purpose="run",
+                    reserve_one_shot=True,
+                )
+                assert reserved_b is not None and reserved_b["id"] == grant["id"]
+            raise
+
+    monkeypatch.setattr(cli, "_vault_delivery_transaction", _tx_with_concurrent_caller_b)
+    monkeypatch.setattr(
+        vault_service,
+        "resolve_secret_access",
+        Mock(side_effect=RuntimeError("boom inside transaction")),
+    )
+
+    code = cli.cmd_vault_run(_ns(env=["PROTECTED_ROLLBACK", "STD_FAIL"], command_argv=["python3", "-c", "pass"]))
+
+    assert code == 1
+    with cli._open_vault_engine().connect() as conn:
+        row = conn.execute(vault_grants.select().where(vault_grants.c.id == grant["id"])).mappings().one()
+    # Caller A's rollback handler must NOT release caller B's committed reservation.
+    assert row["status"] == "reserved"
+
+
+def test_run_mixed_approval_releases_one_shot_before_notification_and_sigterm(tmp_path, monkeypatch):
+    import signal as signal_module
+    from vibe import api
+
+    if not hasattr(signal_module, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_int_01")
+    grant = _set_protected_one_shot_grant("PROTECTED_MIXED_INT")
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="STD_ALWAYS_ASK_INT",
+            protection="standard",
+            sealed=_sealed("std"),
+            policy={"always_ask": True},
+        )
+    monkeypatch.setattr(api, "avault_agent_deliver_run", Mock())
+    monkeypatch.setattr(api, "avault_deliver_run", Mock())
+
+    observed_status_during_notify: list[str] = []
+
+    def _notify_and_sigterm(**_kwargs):
+        with cli._open_vault_engine().connect() as conn:
+            row = conn.execute(vault_grants.select().where(vault_grants.c.id == grant["id"])).mappings().one()
+            observed_status_during_notify.append(row["status"])
+        signal_module.raise_signal(signal_module.SIGTERM)
+
+    monkeypatch.setattr(cli, "_publish_cli_vaults_updated", _notify_and_sigterm)
+
+    code = cli.cmd_vault_run(
+        _ns(env=["PROTECTED_MIXED_INT", "STD_ALWAYS_ASK_INT"], command_argv=["python3", "-c", "pass"])
+    )
+
+    assert code == 143
+    assert observed_status_during_notify == ["active"]
+    with cli._open_vault_engine().connect() as conn:
+        row = conn.execute(vault_grants.select().where(vault_grants.c.id == grant["id"])).mappings().one()
+    assert row["status"] == "active"
+
+
+def test_run_suppresses_second_signal_through_teardown_and_finalization(tmp_path, monkeypatch):
+    import signal as signal_module
+    from vibe import api
+
+    if not hasattr(signal_module, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_int_01")
+    monkeypatch.setattr(api, "avault_deliver_run", Mock())
+
+    # Subcase A: rapid second SIGTERM during bridge close and during grant consume must not abort cleanup.
+    grant_a = _set_protected_one_shot_grant("PROTECTED_DOUBLE_TERM")
+    monkeypatch.setattr(api, "avault_agent_release", Mock(return_value={"released": True}))
+    orig_close = cli._AgentRunOutputBridge.close
+    orig_consume = api.consume_one_shot_grants
+    second_signals_sent: list[str] = []
+
+    def _close_with_second_term(self, *, fast: bool = False):
+        if fast:
+            second_signals_sent.append("bridge_close")
+            signal_module.raise_signal(signal_module.SIGTERM)
+        return orig_close(self, fast=fast)
+
+    def _consume_with_second_term(*args, **kwargs):
+        second_signals_sent.append("consume")
+        signal_module.raise_signal(signal_module.SIGTERM)
+        return orig_consume(*args, **kwargs)
+
+    monkeypatch.setattr(cli._AgentRunOutputBridge, "close", _close_with_second_term)
+    monkeypatch.setattr(api, "consume_one_shot_grants", _consume_with_second_term)
+    monkeypatch.setattr(
+        api,
+        "avault_agent_deliver_run",
+        Mock(side_effect=lambda **_kw: signal_module.raise_signal(signal_module.SIGTERM)),
+    )
+
+    code_a = cli.cmd_vault_run(_ns(env=["PROTECTED_DOUBLE_TERM"], command_argv=["python3", "-c", "pass"]))
+    assert code_a == 143
+    assert second_signals_sent == ["bridge_close", "consume"]
+    with cli._open_vault_engine().connect() as conn:
+        row_a = conn.execute(vault_grants.select().where(vault_grants.c.id == grant_a["id"])).mappings().one()
+    assert row_a["status"] == "expired"
+
+    # Subcase B: late SIGTERM during normal post-delivery finalization must still complete consume and return child code.
+    grant_b = _set_protected_one_shot_grant("PROTECTED_LATE_TERM")
+    late_signal_sent: list[bool] = []
+
+    def _consume_with_late_term(*args, **kwargs):
+        late_signal_sent.append(True)
+        signal_module.raise_signal(signal_module.SIGTERM)
+        return orig_consume(*args, **kwargs)
+
+    monkeypatch.setattr(cli._AgentRunOutputBridge, "close", orig_close)
+    monkeypatch.setattr(api, "consume_one_shot_grants", _consume_with_late_term)
+    monkeypatch.setattr(api, "avault_agent_deliver_run", Mock(return_value={"exit_code": 7}))
+    prev_term = signal_module.getsignal(signal_module.SIGTERM)
+
+    code_b = cli.cmd_vault_run(_ns(env=["PROTECTED_LATE_TERM"], command_argv=["python3", "-c", "pass"]))
+
+    assert code_b == 7
+    assert late_signal_sent == [True]
+    assert signal_module.getsignal(signal_module.SIGTERM) == prev_term
+    with cli._open_vault_engine().connect() as conn:
+        row_b = conn.execute(vault_grants.select().where(vault_grants.c.id == grant_b["id"])).mappings().one()
+    assert row_b["status"] == "expired"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Unix FIFOs required")
+def test_output_bridge_fast_close_with_backpressured_pipe_exits_cleanly():
+    import subprocess
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    probe = (
+        "import os, sys, threading, time\n"
+        "from vibe.cli import _AgentRunOutputBridge\n"
+        "bridge = _AgentRunOutputBridge(sys.stdout.buffer, sys.stderr.buffer)\n"
+        "def writer():\n"
+        "    try:\n"
+        "        with open(bridge.stdout_path, 'wb', buffering=0) as f:\n"
+        "            chunk = b'A' * 4096\n"
+        "            for _ in range(128):\n"
+        "                f.write(chunk)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "t = threading.Thread(target=writer, daemon=True)\n"
+        "t.start()\n"
+        "time.sleep(0.15)\n"
+        "bridge.close(fast=True)\n"
+        "sys.exit(130)\n"
+    )
+    env = dict(os.environ, PYTHONPATH=repo_root)
+    # Intentionally do NOT drain proc.stdout while the child runs so stdout pipe fills completely.
+    proc = subprocess.Popen(
+        [sys.executable, "-c", probe],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        returncode = proc.wait(timeout=10)
+        stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+    assert returncode == 130, f"expected clean exit 130 without SIGABRT, got {returncode}, stderr={stderr!r}"
+    assert "_enter_buffered_busy" not in stderr
+
+
 def test_run_prefers_common_grant_for_protected_batch(tmp_path, capfd, monkeypatch):
     from vibe import api
 

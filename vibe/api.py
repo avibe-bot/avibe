@@ -10934,6 +10934,10 @@ AVAULT_SYSTEM_SECRETS_MIN_VERSION = "0.1.15"
 # unknown fields on `deliver run`/`inject` and would inject the raw TOTP seed.
 AVAULT_TOTP_MIN_VERSION = "0.1.16"
 AVAULT_REBOX_MIN_VERSION = "0.1.17"
+# Resident-agent `deliver.run` isolates its child in a fresh process group and
+# cancels the entire group (SIGINT -> SIGTERM -> SIGKILL) when the client
+# socket closes. Older resident binaries leave interrupted children running.
+AVAULT_RUN_CANCEL_MIN_VERSION = "0.1.18"
 AVAULT_VERSION = "0.1.18"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
@@ -11858,6 +11862,18 @@ def _require_avault_rebox_surface(feature: str) -> None:
     )
 
 
+def _require_avault_agent_run_surface(feature: str, *, floor: str | None = None) -> None:
+    """Fail closed before handoff when installed avault lacks ``deliver.run`` cancellation."""
+    minimum = AVAULT_RUN_CANCEL_MIN_VERSION
+    if floor and not _version_at_least(minimum, floor):
+        minimum = floor
+    _require_avault_min_version(
+        feature,
+        minimum,
+        managed_available=_version_at_least(AVAULT_VERSION, minimum),
+    )
+
+
 # ---------------------------------------------------------------------------
 # avault client — Avibe's only path to value cryptography.
 #
@@ -12700,6 +12716,11 @@ def _agent_release_failure_is_absent(exc: AvaultError) -> bool:
     return _avault_agent_error_is_absent(detail)
 
 
+def _agent_release_failure_is_busy(exc: AvaultError) -> bool:
+    detail = str(exc).lower()
+    return "agent is busy" in detail
+
+
 def _avault_agent_error_is_absent(detail: str) -> bool:
     text = detail.lower()
     return (
@@ -12745,28 +12766,56 @@ def _quarantine_resident_agent_socket(path: Path) -> None:
 _UNCONDITIONAL_RESET = object()
 
 
-def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any = _UNCONDITIONAL_RESET) -> None:
+def _fail_closed_resident_agent_after_release_failure(
+    *,
+    expected_identity: Any = _UNCONDITIONAL_RESET,
+    allow_drain: bool = False,
+) -> None:
     from storage import vault_service
-    from vibe.avault_agent import RESET_DEFERRED, AvaultAgentManager, fcntl as _fcntl
+    from vibe.avault_agent import (
+        RESET_DEFERRED,
+        AvaultAgentManager,
+        _socket_path_has_untrusted_symlink,
+        fcntl as _fcntl,
+    )
 
     manager = _avault_agent_manager()
     with _avault_agent_lock(manager, create_parent=False):
         if expected_identity is not _UNCONDITIONAL_RESET and hasattr(manager, "recorded_identity"):
             if manager.recorded_identity() != expected_identity:
                 return
-        reset_result = manager.reset()
-        # Revocation fail-closed path: never signal an unattested PID (reset() already skipped
-        # signaling when returning RESET_DEFERRED), but still quarantine a trusted locked socket
-        # and expire resident grants in SQLite so a revoked grant can never keep authorizing.
         flock_held = (
             not isinstance(manager, AvaultAgentManager)
             or _fcntl is None
             or manager._file_lock_fd is not None
         )
-        if reset_result is RESET_DEFERRED and flock_held and isinstance(manager, AvaultAgentManager):
-            manager.binary_identity_path.unlink(missing_ok=True)
-        if flock_held:
-            _quarantine_resident_agent_socket(manager.socket_path)
+        if allow_drain:
+            # The resident agent answered "busy", proving its accept loop is alive
+            # (for example at 64 occupied slots while a disconnecting deliver.run
+            # worker is escalating SIGINT -> SIGTERM -> SIGKILL on an isolated
+            # child group). Quarantine the socket and expire SQLite grants for
+            # immediate fail-closed revocation without killing the agent PID so
+            # avault 0.1.18+ can observe socket supersession, finish draining
+            # active child cancellations, zeroize DEKs, and exit cleanly.
+            safe_path = (
+                not isinstance(manager, AvaultAgentManager)
+                or not _socket_path_has_untrusted_symlink(manager.socket_path)
+            )
+            if flock_held and safe_path:
+                _quarantine_resident_agent_socket(manager.socket_path)
+                if hasattr(manager, "detach_for_drain"):
+                    manager.detach_for_drain()
+                elif hasattr(manager, "binary_identity_path"):
+                    manager.binary_identity_path.unlink(missing_ok=True)
+        else:
+            reset_result = manager.reset()
+            # Revocation fail-closed path: never signal an unattested PID (reset() already skipped
+            # signaling when returning RESET_DEFERRED), but still quarantine a trusted locked socket
+            # and expire resident grants in SQLite so a revoked grant can never keep authorizing.
+            if reset_result is RESET_DEFERRED and flock_held and isinstance(manager, AvaultAgentManager):
+                manager.binary_identity_path.unlink(missing_ok=True)
+            if flock_held:
+                _quarantine_resident_agent_socket(manager.socket_path)
         engine = _vault_engine()
         with engine.begin() as conn:
             vault_service.expire_active_grants(
@@ -12804,14 +12853,22 @@ def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> 
             if _agent_release_failure_is_absent(exc):
                 logger.debug("%s: resident agent absent while releasing grant %s", reason, grant_id)
                 continue
+            busy = _agent_release_failure_is_busy(exc)
             try:
-                _fail_closed_resident_agent_after_release_failure(expected_identity=observed_identity)
+                if busy:
+                    _fail_closed_resident_agent_after_release_failure(
+                        expected_identity=observed_identity,
+                        allow_drain=True,
+                    )
+                else:
+                    _fail_closed_resident_agent_after_release_failure(expected_identity=observed_identity)
             except OSError as reset_exc:
                 raise AvaultError("failed to clear resident agent after release failure") from reset_exc
             logger.warning(
-                "%s: release failed for resident agent grant %s; reset resident agent cache",
+                "%s: release failed for resident agent grant %s; %s",
                 reason,
                 grant_id,
+                "quarantined busy resident agent socket for drain" if busy else "reset resident agent cache",
                 exc_info=True,
             )
 
@@ -12826,11 +12883,16 @@ def avault_agent_deliver_run(
     """Run a child under a protected grant. Plaintext stays inside avault."""
     from vibe.avault_agent import AvaultAgentError
 
-    _require_avault_grant_delivery_surface("resident agent deliver run")
     if any(s.get("totp") for s in secrets):
-        _require_avault_totp_surface("resident agent TOTP delivery (deliver run)", resident_agent=True)
+        _require_avault_totp_surface("resident agent TOTP delivery (deliver run)", resident_agent=False)
+    _require_avault_agent_run_surface("resident agent deliver run", floor=_avault_ready_min_version())
+    manager = _avault_agent_manager()
+    # The version check above probed the executable on disk; a resident agent
+    # started from an older binary lacks process-group disconnect cancellation
+    # (and possibly TOTP support) and must not receive the credential.
+    _require_current_resident_agent_binary(manager)
     try:
-        result = _avault_agent_manager().client(timeout=None).deliver_run(
+        result = manager.client(timeout=None).deliver_run(
             grant_id=grant_id,
             command=command,
             secrets=[_agent_secret_payload(secret, target_field="env") for secret in secrets],

@@ -375,6 +375,26 @@ class AvaultAgentManager:
             self.binary_identity_path.unlink(missing_ok=True)
             return reaped
 
+    def detach_for_drain(self) -> bool:
+        """Detach manager tracking without killing a busy resident agent.
+
+        Used when the caller quarantines ``self.socket_path`` so ``avault``
+        0.1.18+ can observe socket supersession, drain in-flight child
+        process-group cancellations cleanly, zeroize DEKs, and exit on its own.
+        """
+        with self.lifecycle_lock(create_parent=False):
+            if _socket_path_has_untrusted_symlink(self.socket_path):
+                return False
+            if fcntl is not None and self._file_lock_fd is None:
+                return False
+            self._process = None
+            self._spawned_binary = None
+            self._spawned_store_args = None
+            self._spawned_identity = None
+            self._spawned_fingerprint = None
+            self.binary_identity_path.unlink(missing_ok=True)
+            return True
+
     def reap_superseded_agents(self, *, keep_live_owner: bool = True) -> int:
         """Terminate orphaned or superseded ``avault agent`` processes bound to this socket path.
 

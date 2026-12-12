@@ -11329,6 +11329,15 @@ class _AgentRunOutputBridge:
         stdin = stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin)
         self._stdin_stop = threading.Event()
         self._env_stop = threading.Event()
+        self._output_stop = threading.Event()
+        stdout_fd = self._dup_output_fd(stdout)
+        try:
+            stderr_fd = self._dup_output_fd(stderr)
+        except Exception:
+            if stdout_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(stdout_fd)
+            raise
         env = os.environ if env is None else env
         self._env_thread = threading.Thread(
             target=self._write_env_fifo,
@@ -11343,8 +11352,16 @@ class _AgentRunOutputBridge:
         )
         self._stdin_thread.start()
         self._threads = [
-            threading.Thread(target=self._copy_fifo, args=(self.stdout_path, stdout), daemon=True),
-            threading.Thread(target=self._copy_fifo, args=(self.stderr_path, stderr), daemon=True),
+            threading.Thread(
+                target=self._copy_fifo,
+                args=(self.stdout_path, stdout, stdout_fd, self._output_stop),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._copy_fifo,
+                args=(self.stderr_path, stderr, stderr_fd, self._output_stop),
+                daemon=True,
+            ),
         ]
         for thread in self._threads:
             thread.start()
@@ -11357,6 +11374,8 @@ class _AgentRunOutputBridge:
         self.close(fast=fast)
 
     def close(self, *, fast: bool = False) -> None:
+        if fast:
+            self._output_stop.set()
         for fd in self._keeper_fds:
             try:
                 os.close(fd)
@@ -11368,22 +11387,85 @@ class _AgentRunOutputBridge:
         if not fast:
             for thread in self._threads:
                 thread.join(timeout=2)
+            self._output_stop.set()
             self._stdin_thread.join(timeout=2)
             self._env_thread.join(timeout=2)
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     @staticmethod
-    def _copy_fifo(path: Path, target) -> None:
+    def _dup_output_fd(target) -> int | None:
+        """Duplicate a real OS fd for raw output writes so daemon threads never lock BufferedWriter."""
+        fileno = getattr(target, "fileno", None)
+        if fileno is None:
+            return None
+        try:
+            raw_fd = fileno()
+            if type(raw_fd) is not int or raw_fd < 0:
+                return None
+            flush = getattr(target, "flush", None)
+            if flush is not None:
+                flush()
+            return os.dup(raw_fd)
+        except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _write_output_fd(target_fd: int, data: bytes, stop_event: threading.Event) -> None:
+        view = memoryview(data)
+        poller = select_module.poll() if hasattr(select_module, "poll") else None
+        if poller is not None:
+            poller.register(target_fd, select_module.POLLOUT)
+        while view:
+            if stop_event.is_set():
+                return
+            if poller is not None:
+                try:
+                    ready = poller.poll(50)
+                except OSError:
+                    ready = [(target_fd, select_module.POLLOUT)]
+                if not ready:
+                    continue
+            try:
+                written = os.write(target_fd, view[:4096])
+            except InterruptedError:
+                continue
+            if written <= 0:
+                return
+            view = view[written:]
+
+    @staticmethod
+    def _copy_fifo(path: Path, target, target_fd: int | None, stop_event: threading.Event) -> None:
         try:
             with path.open("rb", buffering=0) as source:
-                while True:
-                    chunk = source.read(8192)
+                source_fd = source.fileno()
+                poller = select_module.poll() if hasattr(select_module, "poll") else None
+                if poller is not None:
+                    poller.register(source_fd, select_module.POLLIN)
+                while not stop_event.is_set():
+                    if poller is not None:
+                        try:
+                            ready = poller.poll(50)
+                        except OSError:
+                            ready = [(source_fd, select_module.POLLIN)]
+                        if not ready:
+                            continue
+                    try:
+                        chunk = os.read(source_fd, 4096)
+                    except InterruptedError:
+                        continue
                     if not chunk:
                         break
-                    target.write(chunk)
-                    target.flush()
+                    if target_fd is not None:
+                        _AgentRunOutputBridge._write_output_fd(target_fd, chunk, stop_event)
+                    else:
+                        target.write(chunk)
+                        target.flush()
         except OSError:
             return
+        finally:
+            if target_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(target_fd)
 
     @staticmethod
     def _write_env_fifo(path: Path, script: bytes, stop_event: threading.Event) -> None:
@@ -11880,6 +11962,8 @@ def _resolve_vault_run_delivery(
     args=None,
     source_selector: dict | None = None,
     temporary_pins: dict[str, DeliveryIdentity] | None = None,
+    committed_one_shot_grants: list[dict] | None = None,
+    signal_guard: "_VaultRunSignalGuard | None" = None,
 ):
     from storage import vault_service
 
@@ -11907,18 +11991,39 @@ def _resolve_vault_run_delivery(
     standard_approval_error: TaskCliError | None = None
     approval_request_to_publish: dict | None = None
     if metas and not protected_names:
-        with _vault_delivery_transaction(engine, captures) as conn:
-            standard_names = list(dict.fromkeys(_record_secret_name(record) for record in mapping.values()))
-            approval_names = _always_ask_names(metas, standard_names)
-            common_grant = vault_service.find_active_grant_for_secrets(
-                conn,
-                approval_names or standard_names,
-                session_id=session_id,
-                purpose="run",
-                reserve_one_shot=True,
-            )
-            if isinstance(common_grant, dict) and common_grant.get("one_shot") is True:
-                return None, [common_grant], [
+        committed_standard_one_shot: list[dict] | None = None
+        with (signal_guard.critical() if signal_guard is not None else contextlib.nullcontext()):
+            with _vault_delivery_transaction(engine, captures) as conn:
+                standard_names = list(dict.fromkeys(_record_secret_name(record) for record in mapping.values()))
+                approval_names = _always_ask_names(metas, standard_names)
+                common_grant = vault_service.find_active_grant_for_secrets(
+                    conn,
+                    approval_names or standard_names,
+                    session_id=session_id,
+                    purpose="run",
+                    reserve_one_shot=True,
+                )
+                if isinstance(common_grant, dict) and common_grant.get("one_shot") is True:
+                    committed_standard_one_shot = [common_grant]
+                elif approval_names and _source_selector_tags(source_selector):
+                    req = vault_service.create_access_request(
+                        conn,
+                        None,
+                        source_selector=source_selector,
+                        requester=requester,
+                        delivery=delivery,
+                        purpose="run",
+                    )
+                    approval_request_to_publish = req
+                    standard_approval_error = TaskCliError(
+                        "standard always_ask secrets need approval before vault run delivery",
+                        code="approval_required",
+                        details={"request_id": req.get("id"), "secret_names": approval_names},
+                    )
+            if committed_standard_one_shot is not None:
+                if committed_one_shot_grants is not None:
+                    committed_one_shot_grants.extend(committed_standard_one_shot)
+                return None, committed_standard_one_shot, [
                     {
                         "name": record,
                         "env": env_name,
@@ -11928,21 +12033,6 @@ def _resolve_vault_run_delivery(
                     }
                     for env_name, record in mapping.items()
                 ], audit_identities
-            if approval_names and _source_selector_tags(source_selector):
-                req = vault_service.create_access_request(
-                    conn,
-                    None,
-                    source_selector=source_selector,
-                    requester=requester,
-                    delivery=delivery,
-                    purpose="run",
-                )
-                approval_request_to_publish = req
-                standard_approval_error = TaskCliError(
-                    "standard always_ask secrets need approval before vault run delivery",
-                    code="approval_required",
-                    details={"request_id": req.get("id"), "secret_names": approval_names},
-                )
         if standard_approval_error is not None:
             _publish_cli_vaults_updated(scope="request", request=approval_request_to_publish)
             raise standard_approval_error
@@ -11951,7 +12041,7 @@ def _resolve_vault_run_delivery(
     one_shot_grants: list[dict] = []
     approval_error: TaskCliError | None = None
     resolved_by_name: dict[str, dict] = {}
-    try:
+    with (signal_guard.critical() if signal_guard is not None else contextlib.nullcontext()):
         with _vault_delivery_transaction(engine, captures) as conn:
             if protected_names:
                 needs_selector_set = _needs_protected_selector_set(protected_names, source_selector)
@@ -12076,11 +12166,22 @@ def _resolve_vault_run_delivery(
                 if resolved["status"] == "agent_delivery_ready":
                     raise TaskCliError("protected vault run requires one grant covering the protected selector set", code="mixed_grants")
                 raise TaskCliError(f"unsupported vault access status: {resolved['status']}", code="vault_access_error")
-    except BaseException as exc:
-        _raise_after_releasing_one_shot_reservations(engine, one_shot_grants, exc)
+            if approval_error is not None and one_shot_grants:
+                # Release any earlier reservations in this same transaction so
+                # the approval request commits without holding reservations
+                # across the blocking notification call.
+                for reserved_grant in _unique_one_shot_grants(one_shot_grants):
+                    with contextlib.suppress(
+                        vault_service.GrantNotActiveError,
+                        vault_service.GrantNotFoundError,
+                        vault_service.InvalidGrantError,
+                    ):
+                        vault_service.release_one_shot_reservation(conn, str(reserved_grant["id"]))
+                one_shot_grants.clear()
+        if approval_error is None and committed_one_shot_grants is not None:
+            committed_one_shot_grants.extend(one_shot_grants)
     if approval_error is not None:
         _publish_cli_vaults_updated(scope="request", request=approval_request_to_publish)
-        _release_one_shot_reservations(engine, one_shot_grants)
         raise approval_error
     return grant, one_shot_grants, secrets, audit_identities
 
@@ -12311,7 +12412,7 @@ def _resolve_vault_inject_delivery(
                     )
                     continue
                 raise TaskCliError(f"unsupported vault access status: {resolved['status']}", code="vault_access_error")
-    except BaseException as exc:
+    except Exception as exc:
         _raise_after_releasing_one_shot_reservations(engine, one_shot_grants, exc)
     if approval_error is not None:
         _publish_cli_vaults_updated(scope="request", request=approval_request_to_publish)
@@ -12340,55 +12441,59 @@ class _VaultRunInterrupted(BaseException):
         self.exit_code = exit_code
 
 
-@contextlib.contextmanager
-def _vault_run_interrupt_signals():
-    """Convert SIGTERM (and SIG_DFL SIGINT) into interrupt exceptions on the main thread."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    saved: list[tuple[int, Any]] = []
-    try:
+class _VaultRunSignalGuard:
+    """Latch SIGINT/SIGTERM for ``vibe vault run`` and keep teardown/finalization atomic."""
+
+    def __init__(self) -> None:
+        self._saved: list[tuple[int, Any]] = []
+        self._critical_depth = 0
+        self.interrupted_code: int | None = None
+
+    def __enter__(self) -> "_VaultRunSignalGuard":
+        if threading.current_thread() is not threading.main_thread():
+            return self
         sigint = getattr(signal, "SIGINT", None)
-        if sigint is not None and signal.getsignal(sigint) == signal.SIG_DFL:
-            saved.append((sigint, signal.getsignal(sigint)))
-            signal.signal(sigint, signal.default_int_handler)
         sigterm = getattr(signal, "SIGTERM", None)
-        if sigterm is not None:
-            prev_term = signal.getsignal(sigterm)
-            if prev_term != signal.SIG_IGN:
-                saved.append((sigterm, prev_term))
 
-                def _on_sigterm(_signum, _frame):
-                    raise _VaultRunInterrupted(143)
+        def _on_signal(signum, _frame):
+            code = 130 if sigint is not None and signum == sigint else 143
+            if self.interrupted_code is None:
+                self.interrupted_code = code
+            if self._critical_depth > 0:
+                return
+            # Latch and suppress any subsequent interrupts immediately from the
+            # first signal through socket unwind, bridge teardown, and grant
+            # cleanup until __exit__ restores prior handlers.
+            self._critical_depth = 1
+            raise _VaultRunInterrupted(self.interrupted_code)
 
-                signal.signal(sigterm, _on_sigterm)
-        yield
-    finally:
-        for sig, prev in reversed(saved):
-            with contextlib.suppress(OSError, ValueError):
-                signal.signal(sig, prev)
-
-
-@contextlib.contextmanager
-def _defer_interrupt_signals():
-    """Keep short post-interrupt grant cleanup from being aborted by a rapid second signal."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    saved: list[tuple[int, Any]] = []
-    try:
-        for sig_name in ("SIGINT", "SIGTERM"):
-            sig = getattr(signal, sig_name, None)
+        for sig in (sigint, sigterm):
             if sig is None:
                 continue
             prev = signal.getsignal(sig)
-            saved.append((sig, prev))
-            signal.signal(sig, signal.SIG_IGN)
-        yield
-    finally:
-        for sig, prev in reversed(saved):
+            if prev == signal.SIG_IGN:
+                continue
+            self._saved.append((sig, prev))
+            signal.signal(sig, _on_signal)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        for sig, prev in reversed(self._saved):
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(sig, prev)
+        self._saved.clear()
+
+    @contextlib.contextmanager
+    def critical(self, *, raise_on_exit: bool = True):
+        self._critical_depth += 1
+        try:
+            yield
+        finally:
+            self._critical_depth -= 1
+            if raise_on_exit and self._critical_depth == 0 and self.interrupted_code is not None:
+                code = self.interrupted_code
+                self._critical_depth = 1
+                raise _VaultRunInterrupted(code)
 
 
 def cmd_vault_run(args):
@@ -12399,8 +12504,8 @@ def cmd_vault_run(args):
     engine = None
     one_shot_grants: list[dict] = []
     handoff_started = False
-    try:
-        with _vault_run_interrupt_signals():
+    with _VaultRunSignalGuard() as signal_guard:
+        try:
             try:
                 engine = _open_vault_engine()
                 mapping, source_selector = _resolve_vault_run_selectors(engine, args)
@@ -12430,15 +12535,20 @@ def cmd_vault_run(args):
                 # resuming with the original member only, not reusing its name.
                 temporary_pins: dict[str, DeliveryIdentity] = {}
                 while True:
+                    one_shot_grants.clear()
                     try:
-                        grant, one_shot_grants, secrets, audit_identities = _resolve_vault_run_delivery(
+                        grant, resolved_one_shot, secrets, audit_identities = _resolve_vault_run_delivery(
                             engine,
                             mapping,
                             command_argv,
                             args=args,
                             source_selector=source_selector,
                             temporary_pins=temporary_pins,
+                            committed_one_shot_grants=one_shot_grants,
+                            signal_guard=signal_guard,
                         )
+                        if not one_shot_grants and resolved_one_shot:
+                            one_shot_grants.extend(resolved_one_shot)
                         break
                     except TaskCliError as exc:
                         if exc.code == "approval_required" and approval_wait > 0 and not waited_for_approval:
@@ -12525,95 +12635,101 @@ def cmd_vault_run(args):
                     handoff_started = True
                     exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
             except vault_service.SecretExpiredError as exc:
-                _release_one_shot_reservations(engine, one_shot_grants)
+                with signal_guard.critical(raise_on_exit=False):
+                    _release_one_shot_reservations(engine, one_shot_grants)
                 _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
                 return 1
             except vault_service.SecretNotFoundError as exc:
-                _release_one_shot_reservations(engine, one_shot_grants)
+                with signal_guard.critical(raise_on_exit=False):
+                    _release_one_shot_reservations(engine, one_shot_grants)
                 _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
                 return 1
             except TaskCliError as exc:
-                if handoff_started:
-                    _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
-                else:
-                    _release_one_shot_reservations(engine, one_shot_grants)
+                with signal_guard.critical(raise_on_exit=False):
+                    if handoff_started:
+                        _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot", engine=engine)
+                    else:
+                        _release_one_shot_reservations(engine, one_shot_grants)
                 _print_task_error(exc)
                 return 1
             except api.AvaultError as exc:
-                if grant is not None and _agent_missing_grant(exc):
-                    _release_one_shot_reservations(
-                        engine,
-                        [one_shot_grant for one_shot_grant in one_shot_grants if one_shot_grant.get("id") != grant.get("id")],
-                    )
-                    requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=shlex.join(command_argv))
-                    _pin_vault_run_approval(delivery, audit_identities)
-                    protected_names = [
-                        _record_secret_name(secret["name"])
-                        for secret in secrets
-                        if secret.get("tier") == "protected" and secret.get("name")
-                    ]
-                    protected_names = list(dict.fromkeys(protected_names))
-                    if source_selector:
-                        delivery["source_selector"] = source_selector
-                    if protected_names:
-                        delivery["protected_secret_names"] = protected_names
-                    replacement = _expire_agent_grant_after_missing(
-                        engine,
-                        grant["id"],
-                        protected_names or sorted(set(mapping.values())),
-                        requester=requester,
-                        delivery=delivery,
-                        purpose="run",
-                    )
-                    details = (
-                        {"request_id": replacement.get("id")}
-                        if isinstance(replacement, dict) and replacement.get("id")
-                        else None
-                    )
-                    _print_task_error(
-                        TaskCliError(
-                            "protected grant expired; approve the request again",
-                            code="approval_required",
-                            details=details,
-                            help_command=help_command,
+                with signal_guard.critical(raise_on_exit=False):
+                    if grant is not None and _agent_missing_grant(exc):
+                        _release_one_shot_reservations(
+                            engine,
+                            [one_shot_grant for one_shot_grant in one_shot_grants if one_shot_grant.get("id") != grant.get("id")],
                         )
-                    )
-                    return 1
-                _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-run-one-shot")
+                        requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=shlex.join(command_argv))
+                        _pin_vault_run_approval(delivery, audit_identities)
+                        protected_names = [
+                            _record_secret_name(secret["name"])
+                            for secret in secrets
+                            if secret.get("tier") == "protected" and secret.get("name")
+                        ]
+                        protected_names = list(dict.fromkeys(protected_names))
+                        if source_selector:
+                            delivery["source_selector"] = source_selector
+                        if protected_names:
+                            delivery["protected_secret_names"] = protected_names
+                        replacement = _expire_agent_grant_after_missing(
+                            engine,
+                            grant["id"],
+                            protected_names or sorted(set(mapping.values())),
+                            requester=requester,
+                            delivery=delivery,
+                            purpose="run",
+                        )
+                        details = (
+                            {"request_id": replacement.get("id")}
+                            if isinstance(replacement, dict) and replacement.get("id")
+                            else None
+                        )
+                        _print_task_error(
+                            TaskCliError(
+                                "protected grant expired; approve the request again",
+                                code="approval_required",
+                                details=details,
+                                help_command=help_command,
+                            )
+                        )
+                        return 1
+                    _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-run-one-shot")
                 _print_task_error(_avault_cli_error(exc, f"avault deliver failed: {exc}", help_command=help_command))
                 return 1
             except Exception as exc:
-                if handoff_started:
-                    _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
-                else:
-                    _release_one_shot_reservations(engine, one_shot_grants)
+                with signal_guard.critical(raise_on_exit=False):
+                    if handoff_started:
+                        _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot", engine=engine)
+                    else:
+                        _release_one_shot_reservations(engine, one_shot_grants)
                 _print_task_error(exc, help_command=help_command)
                 return 1
-    except (_VaultRunInterrupted, KeyboardInterrupt) as exc:
-        with _defer_interrupt_signals():
-            if engine is not None and one_shot_grants:
-                if handoff_started:
+            with signal_guard.critical(raise_on_exit=False):
+                if delivered:
                     _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot", engine=engine)
+                    # Standalone avault returns the same status channel for a child failure
+                    # and its own pre-spawn errors. Nonzero is not proof of a completed use
+                    # for temporary history; leave ordinary audit and reservation behavior intact.
+                    confirmed = [identity for identity in audit_identities
+                                 if identity.expires_at is None or grant is not None or exit_code == 0]
+                    try:
+                        with engine.begin() as conn:
+                            vault_service.record_deliveries(
+                                conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
+                            )
+                    except Exception:
+                        pass
                 else:
                     _release_one_shot_reservations(engine, one_shot_grants)
-        return exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
-    if delivered:
-        _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
-        # Standalone avault returns the same status channel for a child failure
-        # and its own pre-spawn errors. Nonzero is not proof of a completed use
-        # for temporary history; leave ordinary audit and reservation behavior intact.
-        confirmed = [identity for identity in audit_identities
-                     if identity.expires_at is None or grant is not None or exit_code == 0]
-        try:
-            with engine.begin() as conn:
-                vault_service.record_deliveries(
-                    conn, confirmed, requester={"source": "cli", "pid": os.getpid()}, mode="run"
-                )
-        except Exception:
-            pass
-    else:
-        _release_one_shot_reservations(engine, one_shot_grants)
-    return exit_code
+            return exit_code
+        except (_VaultRunInterrupted, KeyboardInterrupt) as exc:
+            with signal_guard.critical(raise_on_exit=False):
+                if engine is not None and one_shot_grants:
+                    if handoff_started:
+                        _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot", engine=engine)
+                    else:
+                        _release_one_shot_reservations(engine, one_shot_grants)
+            return exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
 
 
 def _wait_for_provision(request_id: str, *, timeout: float, poll_interval: float = 2.0) -> dict | None:
