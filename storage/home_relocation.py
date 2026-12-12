@@ -83,17 +83,18 @@ def _reject_constant(value):
     raise ValueError('non-standard JSON constant')
 
 
-def _rewrite_metadata(conn, mapper, deadline, *, tasks):
+_SESSION_KEYS = (('project_base',),)
+_TASK_KEYS = (('session_workdir',), ('session_settings_snapshot', 'workdir'))
+_JOB_KEY = ('watch_target', 'state_dir')
+
+
+def _metadata_rows(conn, deadline, *, tasks):
+    """Yield exactly the path fields inspected by relocation, without writing."""
     table = 'run_definitions' if tasks else 'agent_sessions'
     plain = 'cwd' if tasks else 'workdir'
-    malformed = 0
     query = f'SELECT id, {plain}, metadata_json, json_valid(metadata_json) FROM {table}'
     for row_id, directory, raw, valid in conn.exec_driver_sql(query):
         _check(deadline)
-        changes, params = [], []
-        if isinstance(directory, str) and (new := mapper.translate(directory)) is not None:
-            changes.append(f'{plain}=?')
-            params.append(new)
         # Require both parsers to accept the document. In particular, some SQLite
         # versions reject NaN in json_set and others silently turn it into null.
         try:
@@ -101,23 +102,37 @@ def _rewrite_metadata(conn, mapper, deadline, *, tasks):
         except (ValueError, TypeError, RecursionError):
             obj = None
             valid = False
-        if not valid and raw is not None:
-            malformed += 1
+        fields = {}
         if isinstance(obj, dict):
-            keys = [('project_base',)] if not tasks else [('session_workdir',), ('session_settings_snapshot', 'workdir')]
+            keys = _TASK_KEYS if tasks else _SESSION_KEYS
             target = obj.get('watch_target')
             if tasks and isinstance(target, dict) and target.get('kind') == 'job':
-                keys.append(('watch_target', 'state_dir'))
-            updates = []
+                keys += (_JOB_KEY,)
             for key in keys:
                 parent = obj if len(key) == 1 else obj.get(key[0])
-                value = parent.get(key[-1]) if isinstance(parent, dict) else None
-                if isinstance(value, str) and (new := mapper.translate(value)) is not None:
-                    updates.extend(('$.' + '.'.join(key), new))
-            if updates:
-                # Do not round-trip unrelated numbers or strings through Python's serializer.
-                changes.append(f"metadata_json=json_set(metadata_json,{','.join('?' for _ in updates)})")
-                params.extend(updates)
+                if isinstance(parent, dict) and key[-1] in parent:
+                    fields['.'.join(key)] = parent[key[-1]]
+        yield row_id, directory, fields, not valid and raw is not None
+
+
+def _rewrite_metadata(conn, mapper, deadline, *, tasks):
+    table = 'run_definitions' if tasks else 'agent_sessions'
+    plain = 'cwd' if tasks else 'workdir'
+    malformed = 0
+    for row_id, directory, fields, invalid in _metadata_rows(conn, deadline, tasks=tasks):
+        malformed += invalid
+        changes, params = [], []
+        if isinstance(directory, str) and (new := mapper.translate(directory)) is not None:
+            changes.append(f'{plain}=?')
+            params.append(new)
+        updates = []
+        for key, value in fields.items():
+            if isinstance(value, str) and (new := mapper.translate(value)) is not None:
+                updates.extend(('$.' + key, new))
+        if updates:
+            # Do not round-trip unrelated numbers or strings through Python's serializer.
+            changes.append(f"metadata_json=json_set(metadata_json,{','.join('?' for _ in updates)})")
+            params.extend(updates)
         if changes:
             conn.exec_driver_sql(f"UPDATE {table} SET {','.join(changes)} WHERE id=?", (*params, row_id))
     return malformed

@@ -75,32 +75,39 @@ def different_home(path: str, present: os.stat_result) -> bool:
     return not os.path.samestat(prior, present)
 
 
+def service_home_snapshot() -> tuple[dict, bool]:
+    """Compute the next service record without publishing it or creating directories."""
+    physical = _home(None, physical=True)
+    home = _home(None, resolved=physical)
+    path = physical / _RECORD
+    if not path.parent.resolve().is_relative_to(physical):
+        raise ValueError('state directory outside home')
+    current = {'selected': str(home), 'physical': str(physical)}
+    try:
+        record = _load(path)
+    except FileNotFoundError:
+        record = {'version': 1, 'former': [], 'content_checked': False}
+    else:
+        previous = record['current']
+        if current == previous:
+            return record, False
+        identity = physical.stat()
+        spellings = [(previous['selected'], 'selected'), (previous['physical'], 'physical')]
+        if previous['selected'] == previous['physical']:
+            spellings = [(previous['physical'], 'both')]
+        for prior, spelling in spellings:
+            if different_home(prior, identity):
+                record['former'].append({'path': prior, 'spelling': spelling, 'stores_done': False})
+    record['current'] = current
+    return record, True
+
+
 def note_service_home() -> None:
     """Called only by the service-lock holder, before starting its controller."""
     try:
-        physical = _home(None, physical=True)
-        home = _home(None, resolved=physical)
-        path = physical / _RECORD
-        if not path.parent.resolve().is_relative_to(physical):
-            raise ValueError('state directory outside home')
-        current = {'selected': str(home), 'physical': str(physical)}
-        try:
-            record = _load(path)
-        except FileNotFoundError:
-            record = {'version': 1, 'former': [], 'content_checked': False}
-        else:
-            previous = record['current']
-            if current == previous:
-                return
-            identity = physical.stat()
-            spellings = [(previous['selected'], 'selected'), (previous['physical'], 'physical')]
-            if previous['selected'] == previous['physical']:
-                spellings = [(previous['physical'], 'both')]
-            for prior, spelling in spellings:
-                if different_home(prior, identity):
-                    record['former'].append({'path': prior, 'spelling': spelling, 'stores_done': False})
-        record['current'] = current
-        _publish(path, record)
+        record, changed = service_home_snapshot()
+        if changed:
+            _publish(Path(record['current']['physical']) / _RECORD, record)
     except Exception as exc:
         logging.getLogger(__name__).warning('Could not note home location (%s)', type(exc).__name__)
 
