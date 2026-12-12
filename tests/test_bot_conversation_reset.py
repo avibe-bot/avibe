@@ -312,8 +312,13 @@ async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(eng
         definitions.close()
 
 
-@pytest.mark.parametrize("stop_order", ["reset", "manual_then_reset", "manual_overlaps_reset"])
-async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_path, stop_order):
+@pytest.mark.parametrize(("stop_order", "message_kind"), [
+    pytest.param("reset", "unknown", id="reset"),
+    pytest.param("manual_then_reset", "unknown", id="manual_then_reset"),
+    pytest.param("manual_overlaps_reset", "unknown", id="manual_overlaps_reset"),
+    pytest.param("reset", "forwarded", id="reset-forwarded"),
+])
+async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_path, stop_order, message_kind):
     bot_id = "ses_main"
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
@@ -324,7 +329,13 @@ async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_
         await asyncio.Future()  # The Reset must interrupt this request.
         yield Done(assistant("not committed"))
 
-    bot = _Harness(engine, tmp_path, "avibe", [unfinished, [Done(assistant("answer after reset"))]], session_id=bot_id)
+    # Reset replays unhandled steers, but it must not recast a forward as a
+    # direct message that owes a reply. The old replay dropped its kind.
+    forwarded = message_kind == "forwarded"
+    scripts = [unfinished, [Done(assistant("<silent>context only</silent>" if forwarded else "answer after reset"))]]
+    if forwarded:
+        scripts.append([Done(assistant("unexpected retry"))])
+    bot = _Harness(engine, tmp_path, "avibe", scripts, session_id=bot_id)
     old = bot.request("discard old work")
     old_turn_id = old.context.platform_specific["turn_token"]
     controller = TurnController()
@@ -360,7 +371,7 @@ async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_
         manager._active_identity = lambda backend, session_id, turn_id: (turn_id, native)
         steers = ("steer first", "steer second")
         for body in steers:
-            delivery_id, attempt_id = bot.open_steer(body, old_turn_id, native)
+            delivery_id, attempt_id = bot.open_steer(body, old_turn_id, native, message_kind=message_kind)
             receipt = await bot.agent.steer_active_turn(
                 SteerRequest(bot_id, old_turn_id, native, body, attempt_id=attempt_id),
                 ActiveSteerTarget("runtime", old_turn_id, old.context, old, bot.agent),
@@ -393,6 +404,7 @@ async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_
             assert len(bot.provider.requests) == 1
             assert visible == ["discard old work", *steers, "Conversation reset"]
             return
+        assert len(bot.provider.requests) == 2, visible
         old_wire, new_wire = map(_wire_bytes, bot.provider.requests)
         assert b"discard old work" not in new_wire
         assert new_wire.count(b"conversation reset by the user") == 1
@@ -400,7 +412,8 @@ async def test_reset_replays_only_steers_from_its_own_stop(engine, session, tmp_
         assert first not in old_wire and second not in old_wire
         assert new_wire.count(first) == new_wire.count(second) == 1
         assert new_wire.index(b"conversation reset by the user") < new_wire.index(first) < new_wire.index(second)
-        assert visible == ["discard old work", *steers, "Conversation reset", "answer after reset"]
+        expected = ["discard old work", *steers, "Conversation reset"]
+        assert visible == (expected if forwarded else [*expected, "answer after reset"])
     finally:
         running.cancel()
         if reset is not None:
