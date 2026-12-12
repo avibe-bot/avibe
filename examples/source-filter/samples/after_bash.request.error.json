@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "hook": "after_bash",
+  "tool": "powershell",
+  "args": {"command": "Get-Content missing.txt"},
+  "origin": "tool",
+  "output": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Get-Content: Cannot find path missing.txt because it does not exist.\n\nCommand exited with code 1"
+      }
+    ],
+    "is_error": true
+  }
+}

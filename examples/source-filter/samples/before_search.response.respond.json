@@ -1,0 +1,4 @@
+{
+  "action": "respond",
+  "output": {"ok": true, "result": {"results": [{"url": "https://garden.example/guide", "title": "Cached herb guide"}]}}
+}

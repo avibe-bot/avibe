@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "before_search request (v1)",
+  "type": "object",
+  "required": ["v", "hook", "args"],
+  "properties": {
+    "v": {"const": 1},
+    "hook": {"const": "before_search"},
+    "args": {
+      "type": "object",
+      "required": ["query"],
+      "properties": {"query": {"type": "string", "pattern": "\\S"}},
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,7 @@
+{
+  "v": 1,
+  "hook": "after_fetch",
+  "args": {"url": "https://garden.example/guide"},
+  "origin": "before_hook",
+  "output": {"ok": false, "error": {"code": "fetch_unavailable", "message": "The page did not respond."}}
+}

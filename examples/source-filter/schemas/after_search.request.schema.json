@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "after_search request (v1)",
+  "type": "object",
+  "required": ["v", "hook", "args", "origin", "output"],
+  "properties": {
+    "v": {"const": 1},
+    "hook": {"const": "after_search"},
+    "args": {"type": "object", "$comment": "A gateway refusal can echo invalid replacement arguments."},
+    "origin": {"enum": ["gateway", "before_hook"]},
+    "output": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["ok", "result"],
+          "properties": {"ok": {"const": true}, "result": {"$ref": "#/$defs/gatewayResult"}},
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["ok", "error"],
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message"],
+              "properties": {
+                "code": {"type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9_]*(?![\\s\\S])"},
+                "message": {"type": "string", "maxLength": 400, "pattern": "\\S"}
+              },
+              "additionalProperties": false
+            },
+            "result": {"$ref": "#/$defs/gatewayResult"}
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "result": {
+      "type": "object",
+      "required": ["results"],
+      "properties": {
+        "results": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+              "url": {"type": "string", "maxLength": 2048, "pattern": "\\S"},
+              "title": {"type": "string", "maxLength": 300},
+              "snippet": {"type": "string", "maxLength": 1000},
+              "page_age": {"type": "string", "maxLength": 64}
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "gatewayResult": {
+      "type": "object",
+      "required": ["results"],
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+              "url": {"type": "string", "pattern": "\\S"},
+              "title": {"type": "string"},
+              "snippet": {"type": "string"},
+              "page_age": {"type": "string"}
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "if": {
+    "anyOf": [
+      {"properties": {"origin": {"const": "before_hook"}}},
+      {"properties": {"output": {"properties": {"ok": {"const": true}}}}}
+    ]
+  },
+  "then": {
+    "properties": {
+      "args": {
+        "type": "object",
+        "required": ["query"],
+        "properties": {"query": {"type": "string", "pattern": "\\S"}},
+        "additionalProperties": false
+      }
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "Only script-written results are capped by search_record; gateway model sources pass through output_of.",
+      "if": {"properties": {"origin": {"const": "before_hook"}}},
+      "then": {"properties": {"output": {"properties": {"result": {"$ref": "#/$defs/result"}}}}}
+    }
+  ]
+}

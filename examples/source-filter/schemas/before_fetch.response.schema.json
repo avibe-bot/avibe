@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "before_fetch response (v1)",
+  "oneOf": [
+    {"type": "object", "required": ["action"], "properties": {"action": {"const": "pass"}}},
+    {
+      "type": "object",
+      "required": ["action"],
+      "properties": {"action": {"const": "block"}, "reason": {"type": ["string", "null"], "maxLength": 300}}
+    },
+    {
+      "type": "object",
+      "required": ["action", "args"],
+      "properties": {
+        "action": {"const": "replace"},
+        "args": {
+          "type": "object",
+          "required": ["url"],
+          "properties": {"url": {"type": "string", "maxLength": 8192, "pattern": "\\S"}},
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["action", "output"],
+      "properties": {
+        "action": {"const": "respond"},
+        "output": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["ok", "result"],
+              "properties": {"ok": {"const": true}, "result": {"$ref": "#/$defs/result"}}
+            },
+            {
+              "type": "object",
+              "required": ["ok", "error"],
+              "properties": {
+                "ok": {"const": false},
+                "error": {
+                  "type": "object",
+                  "required": ["message"],
+                  "properties": {
+                    "code": {"type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9_]*(?![\\s\\S])"},
+                    "message": {"type": "string", "maxLength": 1000, "pattern": "\\S"}
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "result": {
+      "type": "object",
+      "required": ["content"],
+      "properties": {
+        "url": {"type": "string", "maxLength": 8192},
+        "final_url": {"type": ["string", "null"], "maxLength": 8192},
+        "title": {"type": ["string", "null"], "maxLength": 300},
+        "content": {"type": "string"}
+      }
+    }
+  }
+}

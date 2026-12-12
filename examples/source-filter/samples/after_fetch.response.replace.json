@@ -1,0 +1,12 @@
+{
+  "action": "replace",
+  "output": {
+    "ok": true,
+    "result": {
+      "url": "https://garden.example/guide",
+      "final_url": "https://garden.example/guide/",
+      "title": "Balcony herbs",
+      "content": "# Balcony herbs\n\nGrow basil in full sun."
+    }
+  }
+}

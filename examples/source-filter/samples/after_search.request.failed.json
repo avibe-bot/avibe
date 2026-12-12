@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "hook": "after_search",
+  "args": {"query": "balcony herbs"},
+  "origin": "gateway",
+  "output": {
+    "ok": false,
+    "error": {"code": "search_failed", "message": "The search ended before all sources arrived."},
+    "result": {
+      "results": [
+        {
+          "url": "https://garden.example/guide",
+          "title": "Balcony herbs",
+          "snippet": "Grow basil in full sun.",
+          "page_age": "2 days ago"
+        }
+      ]
+    }
+  }
+}
