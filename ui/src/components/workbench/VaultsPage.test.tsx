@@ -12,6 +12,8 @@ import zh from '../../i18n/zh.json';
 import type { VaultGrant, VaultSecret } from '../../context/ApiContext';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
 import { resetVaultSandboxClient } from '../../lib/vaultSandboxClient';
+import { base64ToBytes, bytesToBase64, sealBlindBox, standardRevealBlindBoxContext } from '../../lib/vaultCrypto';
+import type { StandardRevealContext } from '../../lib/vaultStandardRevealWire';
 import { VAULT_SANDBOX_IFRAME_URL } from '../../lib/vaultSandboxManifest';
 import { stubBlankPopup, stubReleaseFetch } from '../../lib/__fixtures__/vaultSandboxTransport';
 
@@ -30,6 +32,8 @@ const api = vi.hoisted(() => ({
   deleteVaultSecret: vi.fn(),
   connectWorkbenchEvents: vi.fn(() => () => undefined),
   createVaultRevealContext: vi.fn(),
+  createVaultStandardRevealChallenge: vi.fn(),
+  completeVaultStandardReveal: vi.fn(),
   getVaultAudit: vi.fn(),
   getAvaultAuthorization: vi.fn(),
   getVaultGrants: vi.fn(),
@@ -42,6 +46,10 @@ const api = vi.hoisted(() => ({
 }));
 const showToast = vi.hoisted(() => vi.fn());
 const revealProtectedSecret = vi.hoisted(() => vi.fn());
+const vaultHookState = vi.hoisted(() => ({ status: 'locked' as 'checking' | 'needs-setup' | 'locked' | 'unlocked' | 'error' }));
+const standardRevealSandboxOverride = vi.hoisted(() => ({
+  client: null as { authorizeStandardReveal: ReturnType<typeof vi.fn> } | null,
+}));
 const useVaultSandboxWarm = vi.hoisted(() => vi.fn((_enabled: boolean) => true));
 const remoteOwner = {
   remote: true,
@@ -77,10 +85,21 @@ vi.mock('../../context/ToastContext', () => ({
 }));
 
 vi.mock('../../lib/useProtectedVault', () => ({
-  useProtectedVault: () => ({ revealProtectedSecret, status: 'locked', refresh: vi.fn(), hasPasskey: () => false }),
+  useProtectedVault: () => ({ revealProtectedSecret, status: vaultHookState.status, refresh: vi.fn(), hasPasskey: () => false }),
   useVaultSandboxWarm,
   useVaultLock: () => ({ unlocked: false, remainingMs: 0, lockNow: vi.fn() }),
 }));
+
+vi.mock('../../lib/vaultSandboxClient', async (loadOriginal) => {
+  const original = await loadOriginal<typeof import('../../lib/vaultSandboxClient')>();
+  return {
+    ...original,
+    getVaultSandboxClient: (...args: Parameters<typeof original.getVaultSandboxClient>) =>
+      standardRevealSandboxOverride.client
+        ? Promise.resolve(standardRevealSandboxOverride.client as never)
+        : original.getVaultSandboxClient(...args),
+  };
+});
 
 const testI18n = createInstance();
 void testI18n.use(initReactI18next).init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } }, initAsync: false });
@@ -147,6 +166,9 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await testI18n.changeLanguage('en');
+  vaultHookState.status = 'locked';
+  standardRevealSandboxOverride.client = null;
+  useVaultSandboxWarm.mockImplementation((_enabled: boolean) => true);
   cleanup();
   vi.clearAllMocks();
   vi.restoreAllMocks();
@@ -1041,5 +1063,176 @@ describe('VaultsPage temporary secrets', () => {
     await waitFor(() => expect(api.listVaultSecrets.mock.calls.length).toBeGreaterThan(callsBeforeFocus));
     await waitFor(() => expect(screen.queryByText('STAGING_TOKEN')).toBeNull());
     expect(showToast).not.toHaveBeenCalled();
+  });
+});
+
+describe('VaultsPage Standard-tier view and copy', () => {
+  beforeEach(() => {
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('location', new URL('https://app.avibe.bot/vaults'));
+  });
+
+  afterEach(() => {
+    resetVaultSandboxClient();
+    vi.unstubAllGlobals();
+  });
+
+  const standardSecret: VaultSecret = {
+    name: 'AWS_CHAINBOT_AUTOMATION',
+    tags: [],
+    kind: 'static',
+    protection: 'standard',
+    signer_kind: null,
+    source: 'user',
+    description: 'Standard key',
+    policy: {},
+    last_used_at: null,
+    use_count: 0,
+    created_at: '2026-12-12T00:00:00Z',
+    updated_at: '2026-12-12T00:00:00Z',
+  };
+
+  async function sha256Hex(bytes: Uint8Array): Promise<string> {
+    const digest = await globalThis.crypto.subtle.digest(
+      'SHA-256',
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
+    );
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function makeChallengeContext(recipientPublicKeyB64: string): Promise<StandardRevealContext> {
+    return {
+      v: 1,
+      purpose: 'vault-standard-reveal',
+      challengeId: 'stdrev_unloaded_01',
+      origin: 'https://sandbox.avibe.bot',
+      rpId: 'sandbox.avibe.bot',
+      nonce: bytesToBase64(new Uint8Array(32).fill(9)),
+      expiresAt: '2026-12-12T19:05:00.000Z',
+      target: { secretId: 'sec_1', name: 'AWS_CHAINBOT_AUTOMATION', fields: ['value'] },
+      recipientPublicKeySha256: await sha256Hex(base64ToBytes(recipientPublicKeyB64)),
+      factors: [{ factorId: 'fac_active', credentialId: 'Y3JlZF9vd25lcg==' }],
+    };
+  }
+
+  it('opens the passkey authorization window instead of the setup sheet when client Protected-vault state is the unloaded needs-setup default', async () => {
+    vaultHookState.status = 'needs-setup';
+    api.listVaultSecrets.mockResolvedValue({ secrets: [standardSecret] });
+    api.createVaultStandardRevealChallenge.mockImplementation(async (_name: string, payload: { recipient_public_key: string }) => ({
+      ok: true,
+      context: await makeChallengeContext(payload.recipient_public_key),
+    }));
+    api.completeVaultStandardReveal.mockImplementation(async (_name: string, payload: { recipient_public_key: string }) => {
+      const ctx = await standardRevealBlindBoxContext(
+        'stdrev_unloaded_01',
+        'AWS_CHAINBOT_AUTOMATION',
+        base64ToBytes(payload.recipient_public_key),
+      );
+      const blind_box = await sealBlindBox(new TextEncoder().encode('fake-standard-secret'), payload.recipient_public_key, ctx);
+      return {
+        ok: true,
+        request_id: 'stdrev_unloaded_01',
+        secret: 'AWS_CHAINBOT_AUTOMATION',
+        default_field: 'value',
+        items: [{ field: 'value', name: 'AWS_CHAINBOT_AUTOMATION', blind_box }],
+      };
+    });
+    const authorizeStandardReveal = vi.fn(async ({ context }: { context: StandardRevealContext }) => ({
+      challengeId: context.challengeId,
+      assertion: {
+        id: 'Y3JlZF9vd25lcg',
+        rawId: 'Y3JlZF9vd25lcg==',
+        type: 'public-key' as const,
+        response: {
+          authenticatorData: 'YXV0aA==',
+          clientDataJSON: 'Y2xpZW50',
+          signature: 'c2ln',
+          userHandle: null,
+        },
+      },
+    }));
+    standardRevealSandboxOverride.client = { authorizeStandardReveal };
+
+    const popup = stubBlankPopup();
+    const user = userEvent.setup();
+    renderPage(remoteOwner);
+
+    const row = (await screen.findByText('AWS_CHAINBOT_AUTOMATION')).closest('li')!;
+    await user.click(within(row).getByRole('button', { name: 'More actions' }));
+    const viewItem = screen.getByRole('menuitem', { name: en.vaults.standardReveal.menuAction }) as HTMLButtonElement;
+    expect(viewItem.disabled).toBe(false);
+
+    fireEvent.click(viewItem);
+
+    // Opens the sandbox authorization window synchronously on tap and asks the server for a challenge.
+    expect(window.open).toHaveBeenCalledOnce();
+    await waitFor(() => expect(api.createVaultStandardRevealChallenge).toHaveBeenCalledOnce());
+    await waitFor(() => expect(authorizeStandardReveal).toHaveBeenCalledOnce());
+    expect(await screen.findByText(en.vaults.standardReveal.verifiedBanner)).toBeTruthy();
+    expect(screen.queryByText(en.vaults.standardReveal.setupTitle)).toBeNull();
+    await waitFor(() => expect(popup.close).toHaveBeenCalledOnce());
+  });
+
+  it('keeps revealPreparing active while the sandbox warms even when Protected-vault status is needs-setup', async () => {
+    vaultHookState.status = 'needs-setup';
+    useVaultSandboxWarm.mockReturnValue(false);
+    api.listVaultSecrets.mockResolvedValue({ secrets: [standardSecret] });
+
+    const user = userEvent.setup();
+    renderPage(remoteOwner);
+
+    const row = (await screen.findByText('AWS_CHAINBOT_AUTOMATION')).closest('li')!;
+    await user.click(within(row).getByRole('button', { name: 'More actions' }));
+    const viewItem = screen.getByRole('menuitem', { name: en.vaults.standardReveal.menuAction }) as HTMLButtonElement;
+    expect(viewItem.disabled).toBe(true);
+  });
+
+  it('opens the setup sheet only when the server answers setup_required, and keeps legacy/unavailable sentences distinct', async () => {
+    vaultHookState.status = 'needs-setup';
+    api.listVaultSecrets.mockResolvedValue({ secrets: [standardSecret] });
+    const user = userEvent.setup();
+    renderPage(remoteOwner);
+
+    // 1. Server answers setup_required -> opens setup sheet and closes the pre-opened window.
+    api.createVaultStandardRevealChallenge.mockResolvedValueOnce({
+      ok: false,
+      code: 'vault_standard_reveal_setup_required',
+      message: 'Set up a passkey first before viewing or copying Standard values.',
+    });
+    const popup1 = stubBlankPopup();
+    const row = (await screen.findByText('AWS_CHAINBOT_AUTOMATION')).closest('li')!;
+    await user.click(within(row).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: en.vaults.standardReveal.menuAction }));
+    expect(await screen.findByText(en.vaults.standardReveal.setupTitle)).toBeTruthy();
+    await waitFor(() => expect(popup1.close).toHaveBeenCalledOnce());
+    await user.click(screen.getByRole('button', { name: en.common.cancel }));
+
+    // 2. Server answers legacy_registration_missing -> shows its own sentence, never the setup sheet.
+    const legacySentence = 'This passkey cannot be verified by the server. Register a passkey in Vault settings to continue.';
+    api.createVaultStandardRevealChallenge.mockResolvedValueOnce({
+      ok: false,
+      code: 'vault_standard_reveal_legacy_registration_missing',
+      message: legacySentence,
+    });
+    const popup2 = stubBlankPopup();
+    await user.click(within(row).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: en.vaults.standardReveal.menuAction }));
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith(legacySentence, 'warning'));
+    expect(screen.queryByText(en.vaults.standardReveal.setupTitle)).toBeNull();
+    await waitFor(() => expect(popup2.close).toHaveBeenCalledOnce());
+
+    // 3. Server answers factor_unavailable -> shows its own sentence, never the setup sheet.
+    const unavailableSentence = 'The saved passkey is unavailable. Check Vault settings and try again.';
+    api.createVaultStandardRevealChallenge.mockResolvedValueOnce({
+      ok: false,
+      code: 'vault_standard_reveal_factor_unavailable',
+      message: unavailableSentence,
+    });
+    const popup3 = stubBlankPopup();
+    await user.click(within(row).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: en.vaults.standardReveal.menuAction }));
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith(unavailableSentence, 'warning'));
+    expect(screen.queryByText(en.vaults.standardReveal.setupTitle)).toBeNull();
+    await waitFor(() => expect(popup3.close).toHaveBeenCalledOnce());
   });
 });
