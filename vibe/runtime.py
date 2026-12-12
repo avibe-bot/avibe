@@ -3522,15 +3522,18 @@ def _wait_for_ui_bind(pid: int, port: int, result_path: Path) -> None:
 def _cleanup_ui_bind_result(directory: tempfile.TemporaryDirectory) -> None:
     # The result can be readable while a Windows handle still prevents deletion.
     # Retry cleanup, not the bind/start, and leave other cleanup errors visible.
-    for delay in (0.05, 0.1, 0.2):
+    for delay in (0, 0.05, 0.1, 0.2):
+        if delay:
+            time.sleep(delay)
         try:
             directory.cleanup()
             return
         except PermissionError as exc:
             if sys.platform != "win32" or getattr(exc, "winerror", None) != 32:
                 raise
-            time.sleep(delay)
-    directory.cleanup()
+    # This private directory holds only a bind status. A lingering handle
+    # must not roll back startup or mask the original bind error.
+    logger.warning("Windows still has the UI bind result open; leaving temporary directory %s", directory.name)
 
 
 def start_ui(
