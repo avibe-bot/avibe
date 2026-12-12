@@ -646,6 +646,9 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertEqual(catchUp?.body?["exclude"] as? [String], ["lease-1"])
     }
 
+    /// Clean deferral-reopen guard (sets no backoff floor, so it passes without the floor-bypass fix;
+    /// the floor-bypass regression proofs are `testExplicitOpenRequestAfterPollDetachedOrDisconnectStillSendsAndOpensCard`
+    /// and `testExplicitOpenRequestFloorBypassSendsOnceKeepsGuardsAndHonoursRetryAfterForBackgroundPoll`).
     func testPollClaimDeferredThenExplicitOpenRequestReopensCard() async throws {
         open = "instance-1"
         held = [pending: ("reminder.create", "lease-1")]
@@ -794,6 +797,10 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertEqual(openedAfterDetached, .opened, "explicit Inbox tap must raise the card despite background backoff floor")
         handler.release()
         try await eventually { handler.finished == 2 }
+
+        // Advance past the 1 s poll_detached floor (which the bypassed 2xx tap intentionally
+        // left live for background polling) so the poll loop parks its next long poll.
+        clock = clock.addingTimeInterval(2)
 
         // 2. A dropped long poll (transport disconnect) raises the background floor again;
         // the next explicit tap must still send and raise the card without waiting out the floor.
@@ -968,18 +975,52 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         XCTAssertEqual(backgroundBlocked, .notOpened(.retryLater))
         XCTAssertEqual(claims(origin).count, afterBackground503 + 1)
 
-        // 3. Next explicit tap still sends through the floor, succeeds with 200 -> opened,
-        // and clears the floor so a subsequent non-user-initiated claim can send too.
-        let tapSucceeded = await loop.claimExactDetailed(
+        // 3. Next explicit tap still sends through the live 45 s floor and succeeds with 200 -> opened,
+        // but must NOT clear the still-future floor for background polling.
+        let tapSucceededUnderLiveFloor = await loop.claimExactDetailed(
             requestID: pending, instanceID: "instance-1",
             allowedOperations: [.alarmCreate, .reminderCreate],
             target: ("account-1", origin),
             awaitPresentation: true, throttled: true, userInitiated: true
         )
-        XCTAssertEqual(tapSucceeded, .opened)
+        XCTAssertEqual(tapSucceededUnderLiveFloor, .opened)
         XCTAssertEqual(claims(origin).count, afterBackground503 + 2)
         handler.release()
         try await eventually { handler.finished == 1 }
+
+        let stillBlockedAfterLiveTap = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: false
+        )
+        XCTAssertEqual(stillBlockedAfterLiveTap, .notOpened(.retryLater), "a bypassed 2xx tap must not clear a live Retry-After floor for background polls")
+        XCTAssertEqual(claims(origin).count, afterBackground503 + 2)
+
+        // Once the floor has expired, a 2xx clears the expired floor and failure count as before.
+        clock = clock.addingTimeInterval(46)
+        let tapAfterExpiry = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: true
+        )
+        XCTAssertEqual(tapAfterExpiry, .opened)
+        XCTAssertEqual(claims(origin).count, afterBackground503 + 3)
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 0)
+        handler.release()
+        try await eventually { handler.finished == 2 }
+
+        let backgroundAfterExpiry = await loop.claimExactDetailed(
+            requestID: pending, instanceID: "instance-1",
+            allowedOperations: [.alarmCreate, .reminderCreate],
+            target: ("account-1", origin),
+            awaitPresentation: true, throttled: true, userInitiated: false
+        )
+        XCTAssertEqual(backgroundAfterExpiry, .opened)
+        XCTAssertEqual(claims(origin).count, afterBackground503 + 4)
+        handler.release()
+        try await eventually { handler.finished == 3 }
 
         // 4. Listed-origin guards (#5200) and 426 updateRequired stop still block userInitiated taps
         // with link_unavailable and send ZERO requests.
