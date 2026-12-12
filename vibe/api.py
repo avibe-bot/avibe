@@ -4220,6 +4220,114 @@ def complete_vault_signing_policy_downgrade(name: str, payload: dict, *, origin:
     return {**result, "secret": vault_public_capabilities(result["secret"])}
 
 
+def _vault_standard_reveal_api_error(exc) -> VaultApiError:
+    return VaultApiError(
+        str(exc),
+        code=exc.code,
+        status=exc.status,
+        message_key=f"vault.standard_reveal.{exc.code.removeprefix('vault_standard_reveal_')}",
+    )
+
+
+def create_vault_standard_reveal_challenge(
+    name: str, payload: dict, *, origin: str | None = None, user_context: Any = None
+) -> dict:
+    from storage import vault_service
+
+    context = _vault_webauthn_context(origin)
+    try:
+        with _vault_engine().begin() as conn:
+            return vault_service.create_standard_reveal_challenge(
+                conn,
+                name,
+                payload,
+                rp_id=context.rp_id,
+                origin=context.origin,
+                user_context=user_context,
+            )
+    except vault_service.StandardRevealError as exc:
+        raise _vault_standard_reveal_api_error(exc) from exc
+    except (vault_service.InvalidRequestError, vault_service.FieldNotFoundError) as exc:
+        raise VaultApiError(str(exc), code="invalid_request", status=400) from exc
+    except vault_service.SecretNotFoundError as exc:
+        raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+
+
+def complete_vault_standard_reveal(
+    name: str, payload: dict, *, origin: str | None = None, user_context: Any = None
+) -> dict:
+    from storage import vault_service
+
+    context = _vault_webauthn_context(origin)
+    try:
+        with _vault_engine().begin() as conn:
+            verified = vault_service.verify_standard_reveal_authorization(
+                conn,
+                name,
+                payload,
+                rp_id=context.rp_id,
+                origin=context.origin,
+                user_context=user_context,
+            )
+    except vault_service.StandardRevealError as exc:
+        raise _vault_standard_reveal_api_error(exc) from exc
+    except (vault_service.InvalidRequestError, vault_service.FieldNotFoundError) as exc:
+        raise VaultApiError(str(exc), code="invalid_request", status=400) from exc
+    except vault_service.SecretNotFoundError as exc:
+        raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+
+    entries = verified["entries"]
+    try:
+        reboxed = avault_rebox(
+            request_id=verified["request_id"],
+            recipient_public_key=verified["recipient_public_key"],
+            items=[
+                {"name": str(entry["name"]), "envelope": _envelope_payload(entry["envelope"])}
+                for entry in entries
+            ],
+        )
+    except AvaultAuthorizationRequiredError as exc:
+        raise VaultApiError(str(exc), code="avault_authorization_required", status=409) from exc
+    except AvaultError as exc:
+        if getattr(exc, "minimum_version", None) or "requires avault >=" in str(exc):
+            raise VaultApiError(
+                str(exc),
+                code="avault_upgrade_required",
+                status=409,
+                minimum_version=getattr(exc, "minimum_version", None),
+            ) from exc
+        raise VaultApiError(str(exc), code="avault_rebox_failed", status=503) from exc
+
+    with _vault_engine().begin() as conn:
+        vault_service.record_standard_reveal_use(
+            conn,
+            verified["secret"],
+            fields=verified["fields"],
+            challenge_id=verified["request_id"],
+            factor_id=verified["factor_id"],
+        )
+    _publish_vaults_updated(scope="secret", secret_name=verified["secret"])
+    items = [
+        {
+            "field": str(entry["field"]),
+            "name": str(entry["name"]),
+            "blind_box": reboxed_item["blind_box"],
+        }
+        for entry, reboxed_item in zip(entries, reboxed, strict=True)
+    ]
+    return {
+        "ok": True,
+        "request_id": verified["request_id"],
+        "secret": verified["secret"],
+        "default_field": verified["default_field"],
+        "items": items,
+    }
+
+
 def complete_vault_setup(payload: dict, *, origin: str | None = None, user_context: Any = None) -> dict:
     from storage import vault_service
 
@@ -10818,16 +10926,17 @@ AVAULT_SYSTEM_SECRETS_MIN_VERSION = "0.1.15"
 # in `deliver run`/`inject`) requires avault >= 0.1.16. Older binaries ignore
 # unknown fields on `deliver run`/`inject` and would inject the raw TOTP seed.
 AVAULT_TOTP_MIN_VERSION = "0.1.16"
-AVAULT_VERSION = "0.1.16"
+AVAULT_REBOX_MIN_VERSION = "0.1.17"
+AVAULT_VERSION = "0.1.17"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
-    "linux-arm64": ("b4d2ef9fcbf35f01ea272e0935bb5f3efc66df42f57731afef2ebec5e3f89fbd", 3440702),
-    "linux-x64": ("facc2ae36cefbdf42cad7aeff731c8547728d02bf866aa504c40d6e49812ad5f", 3781549),
-    "macos-arm64": ("f2e17eb0fa7749df391deecd8fe70c679d722be60afb06c2b93293ad285cb69a", 1673511),
-    "macos-x64": ("60ad697b490ef2156840a675deeb766d838241031ff146b78abb1d242de48383", 1818955),
-    "windows-arm64": ("35d9136285749f43bdc239b501622b702b5bc884715b48f3d4460befb1e13898", 1438316),
-    "windows-x64": ("9fe892fcf59201ba2b007ae1ef6dd5c4bccf7d23af83637b09547e830efdfe62", 1533514),
+    "linux-arm64": ("64b3c9ba513c84cf00ce37fc4c1d5e653535a23898feada92c66959ddd5253e4", 3461693),
+    "linux-x64": ("ab2417261407af589230bbb644451056011a93c134cd2092439413a4c7608746", 3802773),
+    "macos-arm64": ("48349c66c9ced60e0ce3bbb841c7085bc633fcf5d0e25d04ba93d52554b5a98d", 1693809),
+    "macos-x64": ("f182269d4d6597528c1348ee87d592c3a8f4f50a5380e8f81761b4ccadda2840", 1842317),
+    "windows-arm64": ("4a64d2ef47f6f605082a7f5e1516ff98423b11467f658a316fa939360d0120a8", 1456774),
+    "windows-x64": ("1196cbfdf6eb1dad8b7badba8255f37cbb62fa09d2daaf5ad449913eb495ee53", 1554098),
 }
 
 
@@ -11684,6 +11793,15 @@ def _require_avault_totp_surface(feature: str, *, resident_agent: bool = False) 
     )
     if resident_agent:
         _require_current_resident_agent_binary(_avault_agent_manager())
+
+
+def _require_avault_rebox_surface(feature: str) -> None:
+    """Fail closed before handoff when the installed avault lacks ``rebox`` support."""
+    _require_avault_min_version(
+        feature,
+        AVAULT_REBOX_MIN_VERSION,
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_REBOX_MIN_VERSION),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -12720,6 +12838,66 @@ def avault_totp(name: str, sealed, *, min_ttl_secs: int | None = None) -> dict:
     except (ValueError, TypeError) as exc:
         raise AvaultError("avault totp returned malformed output") from exc
     return _validate_totp_result(parsed, source="avault totp")
+
+
+def avault_rebox(
+    *,
+    request_id: str,
+    recipient_public_key: str,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Re-box Standard-tier static envelopes inside one-shot avault to the viewer's X25519 key."""
+    _require_avault_rebox_surface("Standard-tier value reveal")
+    req = {
+        "request_id": request_id,
+        "recipient_public_key": recipient_public_key,
+        "items": items,
+    }
+    proc = _run_avault(["rebox"], stdin=json.dumps(req).encode("utf-8"), timeout=_AVAULT_TIMEOUT_SECONDS)
+    if proc.returncode == 77:
+        raise AvaultAuthorizationRequiredError(
+            _avault_detail(proc) or "Vault helper needs macOS Keychain authorization"
+        )
+    if proc.returncode != 0:
+        detail = _avault_detail(proc) or "avault rebox failed"
+        if "unrecognized subcommand 'rebox'" in detail.lower() or "unknown subcommand" in detail.lower():
+            raise AvaultError(
+                "installed avault binary does not support Standard-tier reveal yet; update avault to continue"
+            )
+        raise AvaultError(detail)
+    try:
+        parsed = json.loads(proc.stdout)
+    except (ValueError, TypeError) as exc:
+        raise AvaultError("avault rebox returned malformed output") from exc
+    out_items = parsed.get("items") if isinstance(parsed, dict) else None
+    if not isinstance(out_items, list) or len(out_items) != len(items):
+        raise AvaultError("avault rebox returned an unexpected item count")
+    validated: list[dict[str, Any]] = []
+    for expected, actual in zip(items, out_items, strict=True):
+        if not isinstance(actual, dict) or actual.get("name") != expected["name"]:
+            raise AvaultError("avault rebox returned mismatched record names")
+        box = actual.get("blind_box")
+        if (
+            not isinstance(box, dict)
+            or not isinstance(box.get("scheme"), str)
+            or not box["scheme"]
+            or not isinstance(box.get("enc"), str)
+            or not box["enc"]
+            or not isinstance(box.get("ct"), str)
+            or not box["ct"]
+        ):
+            raise AvaultError("avault rebox returned an invalid blind box")
+        validated.append(
+            {
+                "name": str(actual["name"]),
+                "blind_box": {
+                    "scheme": box["scheme"],
+                    "enc": box["enc"],
+                    "ct": box["ct"],
+                },
+            }
+        )
+    return validated
 
 
 def avault_agent_totp(

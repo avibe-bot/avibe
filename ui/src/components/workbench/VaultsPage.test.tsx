@@ -210,11 +210,13 @@ describe('PERMISSIONS-013 VaultsPage capability-gated management actions', () =>
   const cases = [
     {
       label: 'Editor', context: editor, canRevoke: true, hasSettings: false,
-      protectedMenu: ['View secret'], standardMenu: null,
+      protectedMenu: ['View secret'], standardMenu: null, keypairMenu: null,
     },
     {
       label: 'Member', context: member, canRevoke: true, hasSettings: true,
-      protectedMenu: ['View secret', 'Edit key', 'Delete'], standardMenu: ['Edit key', 'Delete'],
+      protectedMenu: ['View secret', 'Edit key', 'Delete'],
+      standardMenu: ['View or copy value', 'Edit key', 'Delete'],
+      keypairMenu: ['Edit key', 'Delete'],
     },
   ] as const;
 
@@ -224,7 +226,7 @@ describe('PERMISSIONS-013 VaultsPage capability-gated management actions', () =>
     return row as HTMLElement;
   };
 
-  it.each(cases)('$label sees only the Vault controls its capability tier permits', async ({ context, canRevoke, hasSettings, protectedMenu, standardMenu }) => {
+  it.each(cases)('$label sees only the Vault controls its capability tier permits', async ({ context, canRevoke, hasSettings, protectedMenu, standardMenu, keypairMenu }) => {
     const user = userEvent.setup();
     api.listVaultSecrets.mockResolvedValue({ secrets: [protectedSecret, standardSecret, keypairSecret] });
     api.getVaultGrants.mockResolvedValue({ grants: [activeGrant] });
@@ -243,14 +245,17 @@ describe('PERMISSIONS-013 VaultsPage capability-gated management actions', () =>
     expect(screen.getAllByRole('menuitem').map((item) => item.textContent?.trim())).toEqual(protectedMenu);
     await user.keyboard('{Escape}');
 
-    for (const name of ['standard-secret', 'keypair-secret']) {
+    for (const [name, expectedMenu] of [
+      ['standard-secret', standardMenu],
+      ['keypair-secret', keypairMenu],
+    ] as const) {
       const trigger = within(rowFor(name)).queryByRole('button', { name: 'More actions' });
-      if (standardMenu === null) {
+      if (expectedMenu === null) {
         expect(trigger).toBeNull();
       } else {
         expect(trigger).toBeTruthy();
         await user.click(trigger!);
-        expect(screen.getAllByRole('menuitem').map((item) => item.textContent?.trim())).toEqual(standardMenu);
+        expect(screen.getAllByRole('menuitem').map((item) => item.textContent?.trim())).toEqual(expectedMenu);
         await user.keyboard('{Escape}');
       }
     }

@@ -124,12 +124,20 @@ export type KeypairImportBlindBoxContext =
   /** A seed-phrase wallet's 64-byte BIP39 seed: AAD scheme `hd-seed:raw-seed` (avault DESIGN). */
   | { purpose: 'keypair-import'; name: string; curve: 'hd-seed'; format: 'raw-seed' };
 
+export type StandardRevealBlindBoxContext = {
+  purpose: 'standard-reveal';
+  name: string;
+  requestId: string;
+  operationHash: HexOrBytes;
+};
+
 export type ProtectedDekReleaseBlindBoxContext = AgentDeliverBlindBoxContext | AgentSignBlindBoxContext;
 export type ProtectedDekDeliveryBlindBoxContext = AgentDeliverBlindBoxContext;
 
 export type BlindBoxContext =
   | StandardCreateBlindBoxContext
   | KeypairImportBlindBoxContext
+  | StandardRevealBlindBoxContext
   | ProtectedDekReleaseBlindBoxContext;
 
 export type ProtectedDekReleaseOperation =
@@ -669,6 +677,89 @@ export async function sealBlindBox(
   }
 }
 
+export type StandardRevealKeypair = {
+  publicKeyB64: string;
+  open: (box: BlindBox, requestId: string, recordName: string) => Promise<string>;
+  destroy: () => void;
+};
+
+/**
+ * Generate a one-time ephemeral X25519 keypair for Standard-tier owner view & copy.
+ * Call `destroy()` immediately after opening the batch so the private key reference is dropped.
+ */
+export async function generateStandardRevealKeypair(): Promise<StandardRevealKeypair> {
+  const suite = hpkeSuite();
+  const keyPair = await suite.kem.generateKeyPair();
+  let privateKey: CryptoKey | null = keyPair.privateKey;
+  const publicKeyRaw = new Uint8Array(await suite.kem.serializePublicKey(keyPair.publicKey));
+  assertLength(publicKeyRaw, KEY_BYTES, 'standard reveal public key');
+  const publicKeyB64 = bytesToBase64(publicKeyRaw);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+
+  return {
+    publicKeyB64,
+    async open(box: BlindBox, requestId: string, recordName: string): Promise<string> {
+      if (!privateKey) {
+        throw new Error('standard reveal keypair has been destroyed');
+      }
+      if (box.scheme !== BLIND_BOX_SCHEME) {
+        throw new Error('unsupported blind-box scheme');
+      }
+      const context = await standardRevealBlindBoxContext(requestId, recordName, publicKeyRaw);
+      const enc = base64ToBytes(box.enc);
+      const ct = base64ToBytes(box.ct);
+      const plainBuf = await suite.open(
+        {
+          recipientKey: privateKey,
+          enc: toArrayBuffer(enc),
+          info: utf8(BLIND_BOX_HPKE_INFO),
+        },
+        toArrayBuffer(ct),
+        toArrayBuffer(blindBoxAad(context)),
+      );
+      const plainBytes = new Uint8Array(plainBuf);
+      try {
+        return decoder.decode(plainBytes);
+      } finally {
+        plainBytes.fill(0);
+      }
+    },
+    destroy() {
+      privateKey = null;
+      publicKeyRaw.fill(0);
+    },
+  };
+}
+
+export async function openStandardRevealBlindBoxWithPrivateKey(
+  privateKeyBytes: HexOrBytes,
+  publicKeyRaw: BytesLike | string,
+  box: BlindBox,
+  requestId: string,
+  recordName: string,
+): Promise<Uint8Array> {
+  if (box.scheme !== BLIND_BOX_SCHEME) {
+    throw new Error('unsupported blind-box scheme');
+  }
+  const suite = hpkeSuite();
+  const skBytes = typeof privateKeyBytes === 'string' ? hexToBytes(privateKeyBytes) : toUint8Array(privateKeyBytes, 'private key');
+  const pkBytes = typeof publicKeyRaw === 'string' ? base64ToBytes(publicKeyRaw) : toUint8Array(publicKeyRaw, 'public key');
+  const recipientKey = await suite.kem.deserializePrivateKey(toArrayBuffer(skBytes));
+  const context = await standardRevealBlindBoxContext(requestId, recordName, pkBytes);
+  const enc = base64ToBytes(box.enc);
+  const ct = base64ToBytes(box.ct);
+  const plainBuf = await suite.open(
+    {
+      recipientKey,
+      enc: toArrayBuffer(enc),
+      info: utf8(BLIND_BOX_HPKE_INFO),
+    },
+    toArrayBuffer(ct),
+    toArrayBuffer(blindBoxAad(context)),
+  );
+  return new Uint8Array(plainBuf);
+}
+
 function normalizeDigest(digest: BytesLike | string): Uint8Array {
   const bytes = typeof digest === 'string' ? hexToBytes(digest) : toUint8Array(digest, 'digest');
   assertLength(bytes, KEY_BYTES, 'digest');
@@ -801,6 +892,13 @@ function normalizeBlindBoxContext(context: BlindBoxContext): BlindBoxContext {
       return context.curve === 'hd-seed'
         ? hdSeedImportBlindBoxContext(context.name)
         : keypairImportBlindBoxContext(context.name, context.format, context.curve);
+    case 'standard-reveal':
+      return {
+        purpose: 'standard-reveal',
+        name: validateRecordName(context.name),
+        requestId: validateNonEmpty(context.requestId, 'request id'),
+        operationHash: normalizeOperationHash(context.operationHash),
+      };
     case 'agent-deliver': {
       const approval = normalizeApproval({
         nonce: context.approvalNonce,
@@ -968,10 +1066,49 @@ export async function blindBoxAgentSignOperationHash(
   ]);
 }
 
+export async function blindBoxStandardRevealOperationHash(
+  requestId: string,
+  name: string,
+  recipientPublicKey: BytesLike | string,
+): Promise<Uint8Array> {
+  const pubkeyBytes =
+    typeof recipientPublicKey === 'string'
+      ? base64ToBytes(recipientPublicKey)
+      : toUint8Array(recipientPublicKey, 'recipient public key');
+  assertLength(pubkeyBytes, KEY_BYTES, 'recipient public key');
+  return blindBoxOperationHash([
+    'standard-reveal',
+    validateNonEmpty(requestId, 'request id'),
+    validateRecordName(name),
+    pubkeyBytes,
+  ]);
+}
+
+export async function standardRevealBlindBoxContext(
+  requestId: string,
+  name: string,
+  recipientPublicKey: BytesLike | string,
+): Promise<StandardRevealBlindBoxContext> {
+  const normalizedName = validateRecordName(name);
+  const normalizedRequestId = validateNonEmpty(requestId, 'request id');
+  return {
+    purpose: 'standard-reveal',
+    name: normalizedName,
+    requestId: normalizedRequestId,
+    operationHash: await blindBoxStandardRevealOperationHash(
+      normalizedRequestId,
+      normalizedName,
+      recipientPublicKey,
+    ),
+  };
+}
+
 export function blindBoxAad(context: BlindBoxContext): Uint8Array {
   const normalized = normalizeBlindBoxContext(context);
-  // Only an approved release carries a grant, an approval and an operation hash.
+  // Only an approved release carries a grant, an approval and an operation hash;
+  // standard-reveal places requestId in the grant_id slot and binds operationHash.
   const release = normalized.purpose === 'agent-deliver' || normalized.purpose === 'agent-sign' ? normalized : null;
+  const standardReveal = normalized.purpose === 'standard-reveal' ? normalized : null;
   const empty = new Uint8Array();
   // One field names what the box is for: a signature scheme, or a key import's `curve:format`.
   const scheme =
@@ -985,14 +1122,21 @@ export function blindBoxAad(context: BlindBoxContext): Uint8Array {
   pushLengthPrefixed(out, utf8(normalized.name));
   pushLengthPrefixed(out, utf8(WRAP_SCHEME));
   pushLengthPrefixed(out, new Uint8Array([WRAP_META_VERSION]));
-  pushLengthPrefixed(out, release ? utf8(release.grantId) : empty);
+  pushLengthPrefixed(out, release ? utf8(release.grantId) : standardReveal ? utf8(standardReveal.requestId) : empty);
   // Reserved empty field keeps the v1 AAD layout stable while grant_id is the only scope.
   pushLengthPrefixed(out, empty);
   pushLengthPrefixed(out, scheme);
   pushLengthPrefixed(out, normalized.purpose === 'agent-sign' ? normalizeDigest(normalized.digest) : empty);
   pushLengthPrefixed(out, release ? toUint8Array(release.approvalNonce, 'approval nonce') : empty);
   pushLengthPrefixed(out, release ? approvalExpiryBytes(release.approvalExpiresAtUnix) : empty);
-  pushLengthPrefixed(out, release ? normalizeOperationHash(release.operationHash) : empty);
+  pushLengthPrefixed(
+    out,
+    release
+      ? normalizeOperationHash(release.operationHash)
+      : standardReveal
+        ? normalizeOperationHash(standardReveal.operationHash)
+        : empty,
+  );
   return new Uint8Array(out);
 }
 

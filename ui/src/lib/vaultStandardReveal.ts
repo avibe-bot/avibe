@@ -1,0 +1,197 @@
+// Client-side orchestrator for Standard-tier owner view & copy.
+// Generates a one-time ephemeral X25519 keypair, requests a server challenge,
+// asserts the owner's Passkey in the top-level sandbox.avibe.bot window, fetches
+// HPKE-reboxed ciphertext from Avibe, decrypts in browser memory only, and drops
+// the ephemeral private key immediately.
+import { isVaultPasskeyFallback } from './vaultBrowserHandoff';
+import { generateStandardRevealKeypair, type BlindBox } from './vaultCrypto';
+import {
+  factorForStandardRevealAssertion,
+  type StandardRevealContext,
+  type StandardRevealResult,
+} from './vaultStandardRevealWire';
+
+export {
+  factorForStandardRevealAssertion,
+  parseStandardRevealResult,
+  STANDARD_REVEAL_OP,
+  type StandardRevealContext,
+  type StandardRevealResult,
+} from './vaultStandardRevealWire';
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+export type StandardRevealFailure =
+  | 'cancelled'
+  | 'popup_blocked'
+  | 'browser_fallback'
+  | 'rebox_unavailable'
+  | 'sandbox_unavailable'
+  | 'unavailable'
+  | 'setup_required'
+  | 'legacy_registration'
+  | 'factor_unavailable'
+  | 'expired'
+  | 'clock_skew'
+  | 'changed'
+  | 'not_visible'
+  | 'keychain_auth_required'
+  | 'failed';
+
+export type RevealedStandardField = {
+  field: string;
+  name: string;
+  value: string;
+};
+
+export type StandardRevealOutcome =
+  | {
+      ok: true;
+      secret: string;
+      defaultField: string;
+      items: RevealedStandardField[];
+    }
+  | { ok: false; reason: StandardRevealFailure };
+
+const SERVER_REASONS: Record<string, StandardRevealFailure> = {
+  vault_standard_reveal_setup_required: 'setup_required',
+  vault_standard_reveal_legacy_registration_missing: 'legacy_registration',
+  vault_standard_reveal_factor_unavailable: 'factor_unavailable',
+  vault_standard_reveal_context_unsupported: 'unavailable',
+  vault_standard_reveal_authz_expired: 'expired',
+  vault_standard_reveal_authz_used: 'failed',
+  vault_standard_reveal_state_changed: 'changed',
+  avault_upgrade_required: 'rebox_unavailable',
+  avault_authorization_required: 'keychain_auth_required',
+};
+
+const SANDBOX_REASONS: Record<string, StandardRevealFailure> = {
+  standard_reveal_unavailable: 'sandbox_unavailable',
+  authorization_cancelled: 'cancelled',
+  authorization_window_closed: 'cancelled',
+  passkey_cancelled: 'cancelled',
+  sandbox_reset: 'cancelled',
+  authorization_popup_blocked: 'popup_blocked',
+  authorization_window_timeout: 'expired',
+  standard_reveal_context_expired: 'expired',
+  standard_reveal_context_clock_skew: 'clock_skew',
+  sandbox_not_visible: 'not_visible',
+};
+
+export const standardRevealFailureFromServer = (code: string | undefined): StandardRevealFailure =>
+  (code && SERVER_REASONS[code]) || 'failed';
+
+export const standardRevealFailureFromSandbox = (error: unknown): StandardRevealFailure => {
+  if (isVaultPasskeyFallback(error)) return 'browser_fallback';
+  const code = isRecord(error) && typeof error.code === 'string' ? error.code : undefined;
+  return (code && SANDBOX_REASONS[code]) || 'failed';
+};
+
+const errorCode = (error: unknown): string | undefined =>
+  isRecord(error) && typeof error.code === 'string' ? error.code : undefined;
+
+type StandardRevealApi = {
+  createVaultStandardRevealChallenge: (
+    name: string,
+    payload: { recipient_public_key: string; fields?: string[] },
+  ) => Promise<{ ok: boolean; context?: StandardRevealContext; code?: string }>;
+  completeVaultStandardReveal: (
+    name: string,
+    payload: {
+      context: StandardRevealContext;
+      recipient_public_key: string;
+      authorization: {
+        kind: 'webauthn';
+        challenge_id: string;
+        factor_id: string;
+        assertion: StandardRevealResult['assertion'];
+      };
+    },
+  ) => Promise<{
+    ok: boolean;
+    request_id?: string;
+    secret?: string;
+    default_field?: string;
+    items?: Array<{ field: string; name: string; blind_box: BlindBox }>;
+    code?: string;
+  }>;
+};
+
+type StandardRevealSandbox = {
+  authorizeStandardReveal: (
+    payload: { context: StandardRevealContext },
+    authorizationWindow?: string,
+  ) => Promise<StandardRevealResult>;
+};
+
+export async function revealStandardSecret(
+  api: StandardRevealApi,
+  getSandbox: () => Promise<StandardRevealSandbox>,
+  secretName: string,
+  authorizationWindow: string | undefined,
+): Promise<StandardRevealOutcome> {
+  if (!authorizationWindow) return { ok: false, reason: 'popup_blocked' };
+
+  const keypair = await generateStandardRevealKeypair();
+  try {
+    const challenge = await api
+      .createVaultStandardRevealChallenge(secretName, { recipient_public_key: keypair.publicKeyB64 })
+      .catch((error) => ({ ok: false as const, code: errorCode(error) }));
+    if (!challenge.ok || !challenge.context) {
+      return { ok: false, reason: standardRevealFailureFromServer(challenge.code) };
+    }
+    const context = challenge.context;
+
+    let result: StandardRevealResult;
+    try {
+      const sandbox = await getSandbox();
+      result = await sandbox.authorizeStandardReveal({ context }, authorizationWindow);
+    } catch (error) {
+      return { ok: false, reason: standardRevealFailureFromSandbox(error) };
+    }
+
+    const factorId = factorForStandardRevealAssertion(context, result.assertion.rawId);
+    if (!factorId) return { ok: false, reason: 'failed' };
+
+    const done = await api
+      .completeVaultStandardReveal(secretName, {
+        context,
+        recipient_public_key: keypair.publicKeyB64,
+        authorization: {
+          kind: 'webauthn',
+          challenge_id: result.challengeId,
+          factor_id: factorId,
+          assertion: result.assertion,
+        },
+      })
+      .catch((error) => ({
+        ok: false as const,
+        code: errorCode(error),
+        items: undefined,
+        request_id: undefined,
+        secret: undefined,
+        default_field: undefined,
+      }));
+
+    if (!done.ok || !done.request_id || !Array.isArray(done.items) || done.items.length === 0) {
+      return { ok: false, reason: standardRevealFailureFromServer(done.code) };
+    }
+
+    const revealed: RevealedStandardField[] = [];
+    for (const item of done.items) {
+      const value = await keypair.open(item.blind_box, done.request_id, item.name);
+      revealed.push({ field: item.field, name: item.name, value });
+    }
+    return {
+      ok: true,
+      secret: done.secret || secretName,
+      defaultField: done.default_field || 'value',
+      items: revealed,
+    };
+  } catch {
+    return { ok: false, reason: 'failed' };
+  } finally {
+    keypair.destroy();
+  }
+}

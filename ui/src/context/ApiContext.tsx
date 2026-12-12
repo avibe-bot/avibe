@@ -1,5 +1,7 @@
 import { refreshVoiceConsent } from '../lib/voiceConsent';
 import type { PolicyDowngradeContext } from '../lib/vaultPolicyWire';
+import type { StandardRevealContext } from '../lib/vaultStandardRevealWire';
+import type { BlindBox } from '../lib/vaultCrypto';
 import type { UpdateControlRequest, UpdateSnapshot } from '../components/update/types';
 export type {
   DesktopRemoteUpdatePhase, DesktopRemoteUpdateRequest, UpdateControlRequest, UpdateHostAction,
@@ -1443,6 +1445,21 @@ export type ApiContextType = {
   createVaultSigningPolicyChallenge: (name: string, payload: { always_ask: false; account?: number }) => Promise<{ ok: boolean; context?: PolicyDowngradeContext; code?: string; message?: string }>;
   /** Step 2: the authorized context; applies only its bound true→false change. */
   completeVaultSigningPolicyDowngrade: (name: string, payload: { context: PolicyDowngradeContext; authorization: VaultWebAuthnAuthz }) => Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }>;
+  /** Standard-tier owner view & copy, step 1: challenge bound to secret, fields, and ephemeral viewer pubkey. */
+  createVaultStandardRevealChallenge: (name: string, payload: { recipient_public_key: string; fields?: string[] }) => Promise<{ ok: boolean; context?: StandardRevealContext; code?: string; message?: string }>;
+  /** Standard-tier owner view & copy, step 2: verified WebAuthn assertion -> HPKE-reboxed ciphertext items. */
+  completeVaultStandardReveal: (
+    name: string,
+    payload: { context: StandardRevealContext; recipient_public_key: string; authorization: VaultWebAuthnAuthz },
+  ) => Promise<{
+    ok: boolean;
+    request_id?: string;
+    secret?: string;
+    default_field?: string;
+    items?: Array<{ field: string; name: string; blind_box: BlindBox }>;
+    code?: string;
+    message?: string;
+  }>;
   /** Derive a seed wallet's Legacy and SegWit public keys from its sealed seed (no words). */
   prepareVaultBitcoinAddressTypes: (name: string, opts?: { handleError?: boolean }) => Promise<{ ok: boolean; secret?: VaultSecret; code?: string; message?: string }>;
   /** Commit a Passkey and Vault root on their own, without a protected key (contract v1.1 §G). */
@@ -6324,6 +6341,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     updateVaultHdAccount: (name, account, payload, opts) => patchJson(`/api/vault/secrets/${encodeURIComponent(name)}/accounts/${account}`, payload, opts),
     createVaultSigningPolicyChallenge: (name, payload) => postJson(`/api/vault/secrets/${encodeURIComponent(name)}/signing-policy/challenge`, payload, { handleError: false }),
     completeVaultSigningPolicyDowngrade: (name, payload) => postJson(`/api/vault/secrets/${encodeURIComponent(name)}/signing-policy`, payload, { handleError: false }),
+    createVaultStandardRevealChallenge: (name, payload) => postJson(`/api/vault/secrets/${encodeURIComponent(name)}/standard-reveal/challenge`, payload, { handleError: false }),
+    completeVaultStandardReveal: (name, payload) => postJson(`/api/vault/secrets/${encodeURIComponent(name)}/standard-reveal`, payload, { handleError: false }),
     prepareVaultBitcoinAddressTypes: (name, opts) => postJson(`/api/vault/secrets/${encodeURIComponent(name)}/bitcoin-address-types`, {}, opts),
     completeVaultSetup: (payload) => postJson('/api/vault/setup', payload, { handleError: false }),
     updateVaultSecretField: async (name, field, payload, opts) => {

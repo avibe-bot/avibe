@@ -733,3 +733,63 @@ describe('the secure window opens at a fixed size, centered over the Avibe windo
     vi.unstubAllGlobals();
   });
 });
+
+describe('VaultSandboxClient authorizeStandardReveal', () => {
+  const context = {
+    v: 1 as const,
+    purpose: 'vault-standard-reveal' as const,
+    challengeId: 'stdrev_123456',
+    origin: 'https://sandbox.avibe.bot',
+    rpId: 'sandbox.avibe.bot',
+    nonce: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+    expiresAt: '2026-12-12T06:00:00.000Z',
+    recipientPublicKeySha256: '0'.repeat(64),
+    target: { secretId: 'sec_1', name: 'PHONE_PROXY_PASSWORD', fields: ['value'] },
+    factors: [{ factorId: 'fac_1', credentialId: 'Y3JlZA==' }],
+  };
+  const validResult = {
+    challengeId: 'stdrev_123456',
+    assertion: {
+      id: 'Y3JlZA',
+      rawId: 'Y3JlZA==',
+      type: 'public-key' as const,
+      response: {
+        clientDataJSON: 'Y2xpZW50',
+        authenticatorData: 'YXV0aA==',
+        signature: 'c2ln',
+        userHandle: null,
+      },
+    },
+  };
+  const client = (operations: string[], result?: unknown) => {
+    const instance = Object.create(VaultSandboxClient.prototype) as TestVaultSandboxClient;
+    instance.readyPromise = Promise.resolve({ type: 'ready', capabilities: { operations } });
+    const request = vi.spyOn(instance, 'request').mockResolvedValue(result as never);
+    return { instance: instance as unknown as VaultSandboxClient, request };
+  };
+
+  it('sends {context} with the authorization window id and returns the checked assertion', async () => {
+    const { instance, request } = client(['status', 'authorizeStandardReveal'], validResult);
+    await expect(instance.authorizeStandardReveal({ context }, 'win-std')).resolves.toEqual(validResult);
+    expect(request).toHaveBeenCalledExactlyOnceWith(
+      'authorizeStandardReveal',
+      { context },
+      { timeoutMs: 300_000, interactive: true, authorizationWindow: 'win-std' },
+    );
+  });
+
+  it('fails with standard_reveal_unavailable when the build does not advertise the op', async () => {
+    const { instance, request } = client(['status', 'unlock']);
+    await expect(instance.authorizeStandardReveal({ context }, 'win-std')).rejects.toMatchObject({
+      code: 'standard_reveal_unavailable',
+    });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('rejects a malformed assertion payload with standard_reveal_result_invalid', async () => {
+    const { instance } = client(['status', 'authorizeStandardReveal'], { challengeId: 'stdrev_123456' });
+    await expect(instance.authorizeStandardReveal({ context }, 'win-std')).rejects.toMatchObject({
+      code: 'standard_reveal_result_invalid',
+    });
+  });
+});
