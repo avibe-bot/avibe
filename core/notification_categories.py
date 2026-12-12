@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Iterable, Mapping
 
-from sqlalchemy import case, exists, func, literal, select
+from sqlalchemy import and_, case, func, literal, select
 from sqlalchemy.engine import Connection
 
 CATEGORY_BOT = "bot"
@@ -42,22 +42,28 @@ def current_bot_session_predicate(session_id_column):
 
     Keeping this expression here lets the Inbox query classify and filter in the
     same bounded statement; callers do not need a second registry read per row.
+    Using a non-correlated ``IN`` subquery lets SQLite materialize the active Bot
+    session ids once per statement instead of re-scanning ``agents`` per row,
+    while guarding ``IS NOT NULL`` keeps negated predicates NULL-safe.
     """
 
     from storage.models import agents
 
     handle = func.json_extract(agents.c.metadata_json, "$.bot.handle")
     removed_at = func.json_extract(agents.c.metadata_json, "$.bot.removed_at")
-    return exists(
-        select(1)
+    bot_session_ids = (
+        select(literal("ses_") + handle)
         .select_from(agents)
         .where(
             agents.c.archived_at.is_(None),
             agents.c.enabled == 1,
             handle.is_not(None),
             removed_at.is_(None),
-            session_id_column == literal("ses_") + handle,
         )
+    )
+    return and_(
+        session_id_column.is_not(None),
+        session_id_column.in_(bot_session_ids),
     )
 
 

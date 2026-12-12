@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 import time
 import uuid
 from datetime import datetime, timezone
@@ -1632,13 +1633,26 @@ def unread_counts_by_session(
     readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
     query = (
         select(messages.c.session_id, func.count())
-        .where(messages.c.session_id.is_not(None), _session_not_excluded(), _unread_platform_filter(platform))
+        .where(messages.c.session_id.is_not(None), _unread_platform_filter(platform))
         .group_by(messages.c.platform, messages.c.session_id)
     )
     if only_session:
         query = query.where(messages.c.session_id == only_session)
     if readable_sessions is not None:
-        query = query.where(messages.c.session_id.in_(select(agent_sessions.c.id).where(readable_sessions)))
+        query = query.where(
+            messages.c.session_id.in_(
+                select(agent_sessions.c.id).where(
+                    readable_sessions,
+                    agent_sessions.c.status != "archived",
+                    agent_sessions.c.visibility.in_(INBOX_SESSION_VISIBILITIES),
+                )
+            )
+        )
+    else:
+        # Filter excluded (archived / background) Sessions once per grouped
+        # session_id rather than once per unread message row; keeps legacy
+        # orphan messages that have no agent_sessions row.
+        query = query.having(_session_not_excluded())
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
@@ -1764,6 +1778,22 @@ def total_unread(
     )
 
 
+def _supports_materialized_cte(conn: Any) -> bool:
+    """True when the connected SQLite library supports ``WITH ... AS MATERIALIZED`` (3.35+)."""
+    dialect = getattr(conn, "dialect", None)
+    if dialect is not None and getattr(dialect, "name", None) != "sqlite":
+        return False
+    version = getattr(dialect, "server_version_info", None)
+    if isinstance(version, tuple) and version:
+        return version >= (3, 35, 0)
+    return sqlite3.sqlite_version_info >= (3, 35, 0)
+
+
+def _staged_cte(stmt: Any, name: str, *, materialized: bool) -> Any:
+    cte = stmt.cte(name)
+    return cte.prefix_with("MATERIALIZED") if materialized else cte
+
+
 def list_inbox_sessions(
     conn: Connection,
     *,
@@ -1847,47 +1877,26 @@ def list_inbox_sessions(
             )
         return query.scalar_subquery()
 
-    last_activity_at = _latest_message_value(None, INBOX_ACTIVITY_TYPES)
-    last_author = _latest_message_value("author", INBOX_ACTIVITY_TYPES)
-    preview_id = _latest_message_value("id", _INBOX_PREVIEW_TYPES)
-    last_input_id = _latest_message_value("id", INBOX_ACTIVITY_TYPES, input_only=True)
-    last_input_turn_state = (
-        select(session_turns.c.state)
-        .select_from(
-            message_deliveries.join(
-                session_turns,
-                session_turns.c.id == message_deliveries.c.turn_id,
-            )
-        )
-        .where(message_deliveries.c.message_id == last_input_id)
-        # Merged Deliveries may share a Message, but belong to the same Turn.
-        # Keep the Session fence as well as the indexed Message identity.
-        .where(message_deliveries.c.session_id == agent_sessions.c.id)
-        .correlate(agent_sessions)
-        .limit(1)
-        .scalar_subquery()
-    )
+    def _unread_count_expr(session_id_column) -> Any:
+        # A post-commit card publisher may be on an autocommit connection. Its
+        # preview and count must come from one statement, not two snapshots.
+        probes = []
+        for predicate in unread_message_predicates():
+            probe = select(func.count()).where(messages.c.session_id == session_id_column, predicate)
+            if platform is not None:
+                probe = probe.where(messages.c.platform == platform)
+            probes.append(probe.correlate(session_id_column.table).scalar_subquery())
+        return sum(probes, literal(0))
 
     hidden = _hidden_ids(hidden_session_ids)
     if unread_by_session is not None and unread_only and not unread_by_session:
         return {"sessions": [], "next_cursor": None}
-    inbox_from = agent_sessions.outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id)
-    session_rows = (
-        select(
-            agent_sessions.c.id.label("session_id"),
-            last_activity_at.label("last_activity_at"),
-            last_author.label("last_author"),
-            agent_sessions.c.title,
-            agent_sessions.c.scope_id,
-            scopes.c.native_id.label("project_id"),
-            scopes.c.display_name.label("project_name"),
-            category_expression(agent_sessions.c.id).label("category"),
-            preview_id.label("preview_id"),
-            last_input_id.label("last_input_id"),
-            last_input_turn_state.label("last_input_turn_state"),
-        )
-        .select_from(inbox_from)
-    )
+
+    effective_limit = min(max(int(limit), 1), 100)
+    cursor_at, _, cursor_session = before.partition("|") if before else ("", "", "")
+    has_cursor = bool(cursor_at and cursor_session)
+    use_materialized = _supports_materialized_cte(conn)
+
     # Archived sessions are hidden everywhere — keep them out of the inbox feed too.
     # Visibility is the ADMISSION list, not "foreground": the runtime's
     # workspace-notifications row is ``system`` — deliberately absent from every
@@ -1895,62 +1904,161 @@ def list_inbox_sessions(
     # excluding it here would hide the notice this session exists to show while the
     # notice was still recorded as sent. ``background`` remains excluded (it also
     # sets ``suppress_delivery``).
-    session_rows = session_rows.where(
+    #
+    # Stage 1 (candidates): probe only the small preview partial index (index-only,
+    # zero messages-table lookups) so sessions without a preview are eliminated
+    # before touching the much larger activity index or per-row display/turn fields.
+    filter_unread_in_sql = unread_only and unread_by_session is None
+    candidate_columns: list[Any] = [
+        agent_sessions.c.id.label("session_id"),
+        agent_sessions.c.title,
+        agent_sessions.c.scope_id,
+        _latest_message_value("id", _INBOX_PREVIEW_TYPES).label("preview_id"),
+    ]
+    if filter_unread_in_sql:
+        candidate_columns.append(_unread_count_expr(agent_sessions.c.id).label("unread_count"))
+
+    candidates_stmt = select(*candidate_columns).where(
         agent_sessions.c.status != "archived",
         agent_sessions.c.visibility.in_(INBOX_SESSION_VISIBILITIES),
     )
     if only_session:
-        session_rows = session_rows.where(agent_sessions.c.id == only_session)
+        candidates_stmt = candidates_stmt.where(agent_sessions.c.id == only_session)
     if readable_sessions is not None:
-        session_rows = session_rows.where(readable_sessions)
+        candidates_stmt = candidates_stmt.where(readable_sessions)
     if normalized_category == CATEGORY_BOT:
-        session_rows = session_rows.where(bot_session_predicate)
+        candidates_stmt = candidates_stmt.where(bot_session_predicate)
     elif normalized_category == CATEGORY_SESSION:
-        session_rows = session_rows.where(~bot_session_predicate)
-
+        candidates_stmt = candidates_stmt.where(~bot_session_predicate)
     if hidden:
-        session_rows = session_rows.where(agent_sessions.c.id.not_in(hidden))
-
-    if unread_by_session is None:
-        # A post-commit card publisher may be on an autocommit connection. Its
-        # preview and count must come from one statement, not two snapshots.
-        probes = []
-        for predicate in unread_message_predicates():
-            probe = select(func.count()).where(messages.c.session_id == agent_sessions.c.id, predicate)
-            if platform is not None:
-                probe = probe.where(messages.c.platform == platform)
-            probes.append(probe.correlate(agent_sessions).scalar_subquery())
-        session_rows = session_rows.add_columns(sum(probes, literal(0)).label("unread_count"))
-    session_rows_sub = session_rows.subquery()
-    query = select(session_rows_sub).where(session_rows_sub.c.preview_id.is_not(None))
-    if unread_only and unread_by_session is None:
-        query = query.where(session_rows_sub.c.unread_count > 0)
-    elif unread_only:
+        candidates_stmt = candidates_stmt.where(agent_sessions.c.id.not_in(hidden))
+    if unread_only and unread_by_session is not None:
         # One binding even when there are more unread Sessions than SQLite's
-        # variable limit. Filter before LIMIT so the cursor remains exact.
+        # variable limit. Filter before preview/activity probes and LIMIT so the
+        # cursor remains exact and only unread sessions are probed.
         ids = func.json_each(json.dumps(list(unread_by_session))).table_valued("value")
-        query = query.where(session_rows_sub.c.session_id.in_(select(ids.c.value)))
-    if before:
-        cursor_at, _, cursor_session = before.partition("|")
-        if cursor_at and cursor_session:
-            query = query.where(
-                or_(
-                    session_rows_sub.c.last_activity_at < cursor_at,
-                    and_(
-                        session_rows_sub.c.last_activity_at == cursor_at,
-                        session_rows_sub.c.session_id < cursor_session,
-                    ),
-                )
-            )
+        candidates_stmt = candidates_stmt.where(agent_sessions.c.id.in_(select(ids.c.value)))
 
-    effective_limit = min(max(int(limit), 1), 100)
+    candidates_cte = _staged_cte(
+        candidates_stmt, "inbox_candidates", materialized=use_materialized
+    )
+
+    # Stage 2 (ranking): only sessions with a preview compute last_activity_at
+    # (index-only on ix_messages_inbox_activity) and take the top limit + 1 rows.
     # One row past the page says whether another page exists. Without it a page the
     # feed fills exactly would carry a cursor to an empty page, and the Inbox would
     # offer a "Load more" that finds nothing.
-    query = query.order_by(
-        session_rows_sub.c.last_activity_at.desc(), session_rows_sub.c.session_id.desc()
-    ).limit(effective_limit + 1)
-    limited_sessions = query.subquery()
+    eligible_where = [candidates_cte.c.preview_id.is_not(None)]
+    if filter_unread_in_sql:
+        eligible_where.append(candidates_cte.c.unread_count > 0)
+
+    last_activity_col = _latest_message_value(
+        None, INBOX_ACTIVITY_TYPES, session_id=candidates_cte.c.session_id
+    ).label("last_activity_at")
+    ranked_columns: list[Any] = [
+        candidates_cte.c.session_id,
+        candidates_cte.c.title,
+        candidates_cte.c.scope_id,
+        candidates_cte.c.preview_id,
+        last_activity_col,
+    ]
+    if filter_unread_in_sql:
+        ranked_columns.append(candidates_cte.c.unread_count)
+
+    activity_stmt = select(*ranked_columns).where(*eligible_where)
+    if has_cursor:
+        activity_cte = _staged_cte(
+            activity_stmt, "inbox_activity", materialized=use_materialized
+        )
+        ranked_stmt = (
+            select(activity_cte)
+            .where(
+                or_(
+                    activity_cte.c.last_activity_at < cursor_at,
+                    and_(
+                        activity_cte.c.last_activity_at == cursor_at,
+                        activity_cte.c.session_id < cursor_session,
+                    ),
+                )
+            )
+            .order_by(activity_cte.c.last_activity_at.desc(), activity_cte.c.session_id.desc())
+            .limit(effective_limit + 1)
+        )
+    else:
+        ranked_stmt = (
+            activity_stmt.order_by(
+                last_activity_col.desc(), candidates_cte.c.session_id.desc()
+            )
+            .limit(effective_limit + 1)
+        )
+    ranked_cte = _staged_cte(ranked_stmt, "inbox_ranked", materialized=use_materialized)
+
+    # Stage 3 (page enrichment): compute display/turn-state columns that require
+    # table reads (messages.author, scopes, last_input_id, unread_count) ONLY for
+    # the <= limit + 1 winning rows instead of every candidate session.
+    page_category_expr = (
+        literal(normalized_category)
+        if normalized_category is not None
+        else category_expression(ranked_cte.c.session_id)
+    )
+    page_input_columns: list[Any] = [
+        ranked_cte.c.session_id,
+        ranked_cte.c.last_activity_at,
+        _latest_message_value(
+            "author", INBOX_ACTIVITY_TYPES, session_id=ranked_cte.c.session_id
+        ).label("last_author"),
+        ranked_cte.c.title,
+        ranked_cte.c.scope_id,
+        scopes.c.native_id.label("project_id"),
+        scopes.c.display_name.label("project_name"),
+        page_category_expr.label("category"),
+        ranked_cte.c.preview_id,
+        _latest_message_value(
+            "id", INBOX_ACTIVITY_TYPES, session_id=ranked_cte.c.session_id, input_only=True
+        ).label("last_input_id"),
+    ]
+    if filter_unread_in_sql:
+        page_input_columns.append(ranked_cte.c.unread_count)
+    elif unread_by_session is None:
+        page_input_columns.append(_unread_count_expr(ranked_cte.c.session_id).label("unread_count"))
+
+    page_with_input_cte = _staged_cte(
+        select(*page_input_columns).select_from(
+            ranked_cte.outerjoin(scopes, scopes.c.id == ranked_cte.c.scope_id)
+        ),
+        "inbox_page_input",
+        materialized=use_materialized,
+    )
+
+    # Stage 4 (turn state): resolve the latest input's Turn state once per
+    # winning row, reusing last_input_id rather than re-running its subquery.
+    last_input_turn_state = case(
+        (
+            page_with_input_cte.c.last_input_id.is_not(None),
+            select(session_turns.c.state)
+            .select_from(
+                message_deliveries.join(
+                    session_turns,
+                    session_turns.c.id == message_deliveries.c.turn_id,
+                )
+            )
+            .where(message_deliveries.c.message_id == page_with_input_cte.c.last_input_id)
+            # Merged Deliveries may share a Message, but belong to the same Turn.
+            # Keep the Session fence as well as the indexed Message identity.
+            .where(message_deliveries.c.session_id == page_with_input_cte.c.session_id)
+            .correlate(page_with_input_cte)
+            .limit(1)
+            .scalar_subquery(),
+        )
+    )
+    limited_sessions = _staged_cte(
+        select(
+            page_with_input_cte,
+            last_input_turn_state.label("last_input_turn_state"),
+        ),
+        "inbox_page",
+        materialized=use_materialized,
+    )
     preview_msg = messages.alias()
     input_msg = messages.alias()
     terminal_msg = messages.alias()
