@@ -1,6 +1,7 @@
 # Vibey 信息茧房钩子
 
 > 状态：**已实现**（第一阶段 #4351；第二阶段：§5.4 让脚本调用模型）。下文的设计说明与实现不一致时，以英文版 [`vibey-source-filter-hooks.md`](vibey-source-filter-hooks.md) 的 "Implementation" 一节为准。
+> 另见[简单模式与改写日志设计（英文）](vibey-source-filter-simple-mode.md)。
 
 ## 实现要点（第一阶段）
 
