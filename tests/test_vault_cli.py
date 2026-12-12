@@ -8,8 +8,10 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import shlex
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -1510,15 +1512,16 @@ def test_run_delivers_protected_secret_under_agent_grant(tmp_path, capfd, monkey
 
     def _deliver(**kwargs):
         command = kwargs["command"]
-        stdout_path = command[4]
-        stderr_path = command[5]
-        stdin_path = command[6]
-        env_path = command[7]
-        keep_env_path = command[8]
-        env_script = Path(env_path).read_text()
-        assert "export PYTHONPATH=caller-pythonpath\n" in env_script
-        assert "export AWS_PROFILE=caller-profile\n" in env_script
-        assert "export LOCAL_NAME=" not in env_script
+        stdout_path = command[6]
+        stderr_path = command[7]
+        stdin_path = command[8]
+        env_path = command[9]
+        keep_env_path = command[10]
+        env_payload = json.loads(Path(env_path).read_text(encoding="utf-8"))
+        assert env_payload["v"] == 1
+        assert env_payload["env"]["PYTHONPATH"] == "caller-pythonpath"
+        assert env_payload["env"]["AWS_PROFILE"] == "caller-profile"
+        assert "LOCAL_NAME" not in env_payload["env"]
         assert Path(keep_env_path).read_text() == "LOCAL_NAME\n"
         assert Path(stdin_path).read_bytes() == b"caller stdin\n"
         with open(stdout_path, "wb", buffering=0) as stdout:
@@ -1544,14 +1547,10 @@ def test_run_delivers_protected_secret_under_agent_grant(tmp_path, capfd, monkey
         {"name": "PROTECTED_KEY", "env": "LOCAL_NAME", "envelope": _sealed("protected"), "tier": "protected"}
     ]
     command = deliver.call_args.kwargs["command"]
-    shell = shutil.which("sh") or "/bin/sh"
-    assert command[:2] == [shell, "-c"]
-    assert command[3] == "avibe-vault-run"
-    assert "env -i" not in command[2]
-    assert 'grep' in command[2]
-    assert 'unset "$name"' in command[2]
-    assert '. "$env_file"; cd "$cwd" || exit 125; exec "$@"' in command[2]
-    assert command[9:] == [
+    assert command[:5] == [cli._trampoline_python_executable(), "-I", "-S", "-B", "-c"]
+    assert "eval(" not in command[5]
+    assert "os.execvpe(" in command[5]
+    assert command[11:] == [
         str(tmp_path),
         shutil.which("python3") or "python3",
         "-c",
@@ -1609,8 +1608,7 @@ def test_run_allows_tty_stdio_for_protected_delivery(tmp_path, monkeypatch):
 
 
 def test_agent_run_trampoline_clears_agent_environment(tmp_path):
-    env_file = tmp_path / "env.sh"
-    env_file.write_text("export KEEP=value\n")
+    env_file = tmp_path / "env.json"
     stdout = tmp_path / "stdout"
     stderr = tmp_path / "stderr"
     stdin = tmp_path / "stdin"
@@ -1625,11 +1623,12 @@ def test_agent_run_trampoline_clears_agent_environment(tmp_path):
         keep_env_path=str(keep_env),
     )
 
-    assert "exec " in command[2]
-    assert "env -i " not in command[2]
-    assert 'grep' in command[2]
-    assert 'unset "$name"' in command[2]
-    assert '. "$env_file"; cd "$cwd" || exit 125; exec "$@"' in command[2]
+    assert command[:5] == [cli._trampoline_python_executable(), "-I", "-S", "-B", "-c"]
+    assert "eval(" not in command[5]
+    assert "stat.S_ISFIFO" in command[5]
+    assert "O_NOFOLLOW" in command[5]
+    assert "SIGPIPE" in command[5]
+    assert "os.execvpe(" in command[5]
 
 
 def test_agent_run_stdin_polling_uses_stdlib_select(monkeypatch):
@@ -1646,12 +1645,307 @@ def test_agent_run_stdin_polling_uses_stdlib_select(monkeypatch):
     read.assert_called_once_with(10, 8192)
 
 
-def test_shell_env_exports_can_use_explicit_env():
-    exports = cli._shell_env_exports({"KEEP": "ok", "BAD-NAME": "no", "SECRET": "old"}, exclude={"SECRET"})
+def test_bridge_env_payload_filters_invalid_and_excluded_entries():
+    payload = json.loads(
+        cli._bridge_env_payload(
+            {"KEEP": "ok", "BAD-NAME": "no", "SECRET": "old", "NUL_VAL": "a\x00b", "OPTIND": "MANIFEST=42"},
+            exclude={"SECRET"},
+        ).decode("utf-8")
+    )
 
-    assert "export KEEP=ok\n" in exports
-    assert "BAD-NAME" not in exports
-    assert "SECRET" not in exports
+    assert payload == {"v": 1, "env": {"KEEP": "ok", "OPTIND": "MANIFEST=42"}}
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Unix FIFO bridge test")
+def test_agent_run_output_bridge_preserves_caller_env_and_injected_secret_over_fifo(tmp_path, monkeypatch):
+    """End-to-end offline proof through the real FIFO bridge and isolated Python trampoline.
+
+    Regresses the macOS /bin/sh (bash 3.2) bug where `. "$env_file"` on a FIFO
+    read 0 bytes and silently dropped AVIBE_SESSION_ID, PATH, and HOME, and
+    proves immunity to PATH-shadowed shell utilities, reserved alias collisions,
+    and Bash special-variable assignments (OPTIND/GROUPS/UID).
+    """
+    child_dir = tmp_path / "workdir"
+    child_dir.mkdir()
+    marker_file = tmp_path / "must-not-exist"
+
+    # Put shadowed fake sh/cat/env/grep/sed ahead of system PATH to prove the
+    # bridge never executes caller PATH utilities before the child runs.
+    shadow_bin = tmp_path / "shadow-bin"
+    shadow_bin.mkdir()
+    for tool in ("sh", "cat", "env", "grep", "sed"):
+        fake = shadow_bin / tool
+        fake.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker_file))}\nexit 99\n", encoding="utf-8")
+        fake.chmod(0o755)
+    # Plant shadowed Python stdlib/site modules in PYTHONPATH; -I -S -B must ignore both.
+    (shadow_bin / "json.py").write_text(
+        f"open({str(marker_file)!r}, 'a', encoding='utf-8').write('json\\n')\nraise RuntimeError('shadowed json')\n",
+        encoding="utf-8",
+    )
+    (shadow_bin / "sitecustomize.py").write_text(
+        f"open({str(marker_file)!r}, 'a', encoding='utf-8').write('sitecustomize\\n')\n",
+        encoding="utf-8",
+    )
+    shadowed_path = f"{shadow_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+    monkeypatch.setenv("PATH", shadowed_path)
+
+    special_val = f"a'b \"c\" $(touch {marker_file}) `touch {marker_file}` line1\nline2\n"
+    large_val = "z" * 80_000
+    caller_env = {
+        "AVIBE_SESSION_ID": "ses_caller_fake_01",
+        "PATH": shadowed_path,
+        "HOME": str(tmp_path / "fake-home"),
+        "SPECIAL_CHARS": special_val,
+        "LARGE_VALUE": large_val,
+        "UID": "501",
+        "PPID": "1234",
+        "GROUPS": "staff",
+        "OPTIND": "MANIFEST=42",
+        "MANIFEST": "stale-caller-manifest",
+        "__avibe_vr_script": "stale-caller-reserved",
+    }
+    child_code = (
+        "import json, os, sys; "
+        "data = sys.stdin.read(); "
+        "print(json.dumps({"
+        "'session_id': os.environ.get('AVIBE_SESSION_ID'), "
+        "'manifest': os.environ.get('MANIFEST'), "
+        "'reserved_alias': os.environ.get('__avibe_vr_script'), "
+        "'optind': os.environ.get('OPTIND'), "
+        "'groups': os.environ.get('GROUPS'), "
+        "'uid': os.environ.get('UID'), "
+        "'home': os.environ.get('HOME'), "
+        "'special': os.environ.get('SPECIAL_CHARS'), "
+        "'large_len': len(os.environ.get('LARGE_VALUE', '')), "
+        "'stale_agent': os.environ.get('STALE_AGENT_ONLY'), "
+        "'cwd': os.getcwd(), "
+        "'stdin': data"
+        "}))"
+    )
+    out_buf = io.BytesIO()
+    err_buf = io.BytesIO()
+    in_buf = io.BytesIO(b"hello-from-caller-stdin")
+
+    with cli._AgentRunOutputBridge(
+        out_buf,
+        err_buf,
+        stdin=in_buf,
+        env_exclude={"MANIFEST", "__avibe_vr_script"},
+        env=caller_env,
+    ) as bridge:
+        cmd = cli._agent_run_command(
+            [sys.executable, "-c", child_code],
+            cwd=str(child_dir),
+            stdout_path=str(bridge.stdout_path),
+            stderr_path=str(bridge.stderr_path),
+            stdin_path=str(bridge.stdin_path),
+            env_path=str(bridge.env_path),
+            keep_env_path=str(bridge.keep_env_path),
+        )
+        # Simulate the resident agent spawning the trampoline with only its own
+        # stale env + the injected secrets (and hostile PYTHONPATH ignored by -I).
+        proc = subprocess.run(
+            cmd,
+            env={
+                "MANIFEST": "injected-manifest-value",
+                "__avibe_vr_script": "injected-reserved-value",
+                "STALE_AGENT_ONLY": "drop-me",
+                "PYTHONPATH": str(shadow_bin),
+            },
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+
+    assert proc.returncode == 0, (out_buf.getvalue(), err_buf.getvalue(), proc.stderr)
+    assert err_buf.getvalue() == b""
+    assert not marker_file.exists()
+    payload = json.loads(out_buf.getvalue().decode("utf-8"))
+    assert payload["session_id"] == "ses_caller_fake_01"
+    assert payload["manifest"] == "injected-manifest-value"
+    assert payload["reserved_alias"] == "injected-reserved-value"
+    assert payload["optind"] == "MANIFEST=42"
+    assert payload["groups"] == "staff"
+    assert payload["uid"] == "501"
+    assert payload["home"] == str(tmp_path / "fake-home")
+    assert payload["special"] == special_val
+    assert payload["large_len"] == 80_000
+    assert payload["stale_agent"] is None
+    assert Path(payload["cwd"]).resolve() == child_dir.resolve()
+    assert payload["stdin"] == "hello-from-caller-stdin"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Unix FIFO bridge test")
+def test_agent_run_output_bridge_empty_env_and_fail_closed_controls(tmp_path):
+    out_buf = io.BytesIO()
+    err_buf = io.BytesIO()
+    with cli._AgentRunOutputBridge(
+        out_buf,
+        err_buf,
+        stdin=io.BytesIO(b""),
+        env_exclude={"FAKE_SECRET"},
+        env={},
+    ) as bridge:
+        cmd = cli._agent_run_command(
+            [sys.executable, "-c", "import os; print(os.environ.get('FAKE_SECRET', ''))"],
+            cwd=str(tmp_path),
+            stdout_path=str(bridge.stdout_path),
+            stderr_path=str(bridge.stderr_path),
+            stdin_path=str(bridge.stdin_path),
+            env_path=str(bridge.env_path),
+            keep_env_path=str(bridge.keep_env_path),
+        )
+        proc = subprocess.run(cmd, env={"FAKE_SECRET": "only-secret"}, capture_output=True, timeout=10, check=False)
+
+    assert proc.returncode == 0, err_buf.getvalue()
+    assert out_buf.getvalue().decode("utf-8").strip() == "only-secret"
+
+    # 1. Ordinary file as env_path fails closed with exit 125.
+    plain_env_file = tmp_path / "plain-env.json"
+    plain_env_file.write_text('{"v":1,"env":{"EVIL":"1"}}', encoding="utf-8")
+    with cli._AgentRunOutputBridge(io.BytesIO(), io.BytesIO(), stdin=io.BytesIO(b""), env_exclude={"FAKE_SECRET"}, env={}) as bridge:
+        cmd = cli._agent_run_command(
+            [sys.executable, "-c", "pass"],
+            cwd=str(tmp_path),
+            stdout_path=str(bridge.stdout_path),
+            stderr_path=str(bridge.stderr_path),
+            stdin_path=str(bridge.stdin_path),
+            env_path=str(plain_env_file),
+            keep_env_path=str(bridge.keep_env_path),
+        )
+        assert subprocess.run(cmd, env={"FAKE_SECRET": "x"}, capture_output=True, timeout=10, check=False).returncode == 125
+
+    # 2. Symlink to a real FIFO as env_path fails closed with exit 125 (O_NOFOLLOW).
+    with cli._AgentRunOutputBridge(io.BytesIO(), io.BytesIO(), stdin=io.BytesIO(b""), env_exclude={"FAKE_SECRET"}, env={}) as bridge:
+        env_link = tmp_path / "env-symlink.json"
+        env_link.symlink_to(bridge.env_path)
+        cmd = cli._agent_run_command(
+            [sys.executable, "-c", "pass"],
+            cwd=str(tmp_path),
+            stdout_path=str(bridge.stdout_path),
+            stderr_path=str(bridge.stderr_path),
+            stdin_path=str(bridge.stdin_path),
+            env_path=str(env_link),
+            keep_env_path=str(bridge.keep_env_path),
+        )
+        assert subprocess.run(cmd, env={"FAKE_SECRET": "x"}, capture_output=True, timeout=10, check=False).returncode == 125
+
+    # 3. Truncated JSON payload over a real FIFO fails closed with exit 125.
+    truncated_fifo = tmp_path / "truncated-env.json"
+    os.mkfifo(truncated_fifo, 0o600)
+    def _write_truncated():
+        fd = os.open(truncated_fifo, os.O_WRONLY)
+        os.write(fd, b'{"v":1,"env":{"A":"unterminated')
+        os.close(fd)
+    writer = threading.Thread(target=_write_truncated, daemon=True)
+    writer.start()
+    with cli._AgentRunOutputBridge(io.BytesIO(), io.BytesIO(), stdin=io.BytesIO(b""), env_exclude={"FAKE_SECRET"}, env={}) as bridge:
+        cmd = cli._agent_run_command(
+            [sys.executable, "-c", "pass"],
+            cwd=str(tmp_path),
+            stdout_path=str(bridge.stdout_path),
+            stderr_path=str(bridge.stderr_path),
+            stdin_path=str(bridge.stdin_path),
+            env_path=str(truncated_fifo),
+            keep_env_path=str(bridge.keep_env_path),
+        )
+        assert subprocess.run(cmd, env={"FAKE_SECRET": "x"}, capture_output=True, timeout=10, check=False).returncode == 125
+    writer.join(timeout=2)
+
+    # 4. Missing expected kept secret in resident-agent env fails closed with exit 125 (child never runs).
+    marker = tmp_path / "missing-secret-ran"
+    with cli._AgentRunOutputBridge(io.BytesIO(), io.BytesIO(), stdin=io.BytesIO(b""), env_exclude={"FAKE_SECRET"}, env={}) as bridge:
+        cmd = cli._agent_run_command(
+            [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+            cwd=str(tmp_path),
+            stdout_path=str(bridge.stdout_path),
+            stderr_path=str(bridge.stderr_path),
+            stdin_path=str(bridge.stdin_path),
+            env_path=str(bridge.env_path),
+            keep_env_path=str(bridge.keep_env_path),
+        )
+        assert subprocess.run(cmd, env={}, capture_output=True, timeout=10, check=False).returncode == 125
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Unix FIFO bridge test")
+def test_trampoline_interpreter_ignores_pythonexecutable_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("PYTHONEXECUTABLE", "/usr/bin/true")
+    monkeypatch.setattr(cli.sys, "executable", "/usr/bin/true")
+    resolved = cli._trampoline_python_executable()
+    assert resolved != "/usr/bin/true"
+    assert Path(resolved).is_file()
+    cmd = cli._agent_run_command(["/bin/sh", "-c", "true"], cwd=str(tmp_path))
+    assert cmd[:5] == [resolved, "-I", "-S", "-B", "-c"]
+
+    # Non-darwin/non-linux fallback rejects PYTHONEXECUTABLE explicitly.
+    monkeypatch.setattr(cli.sys, "platform", "freebsd14")
+    with pytest.raises(cli.TaskCliError) as exc_info:
+        cli._trampoline_python_executable()
+    assert exc_info.value.code == "vault_bridge_error"
+
+
+@pytest.mark.parametrize(
+    "bad_alias",
+    [
+        "__PYVENV_LAUNCHER__",
+        "LC_CTYPE",
+        "__CF_USER_TEXT_ENCODING",
+        "LC_ALL",
+        "LANG",
+        "PYTHONHOME",
+        "PYTHONEXECUTABLE",
+        "DYLD_INSERT_LIBRARIES",
+        "LD_PRELOAD",
+    ],
+)
+def test_run_rejects_interpreter_sensitive_protected_env_aliases(bad_alias, capfd, monkeypatch):
+    from vibe import api
+
+    _set_protected_grant("PROTECTED_KEY")
+    deliver = Mock()
+    monkeypatch.setattr(api, "avault_agent_deliver_run", deliver)
+    monkeypatch.setattr(api, "avault_deliver_run", Mock())
+
+    code = cli.cmd_vault_run(_ns(env=[f"{bad_alias}=PROTECTED_KEY"], command_argv=["python3", "-c", "pass"]))
+    captured = capfd.readouterr()
+
+    assert code == 1
+    assert json.loads(captured.err)["code"] == "unsupported_env_alias"
+    deliver.assert_not_called()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Unix FIFO bridge test")
+def test_agent_run_trampoline_restores_default_sigpipe_for_child(tmp_path):
+    if not Path("/bin/sh").is_file():
+        pytest.skip("requires /bin/sh")
+    out_buf = io.BytesIO()
+    err_buf = io.BytesIO()
+    # Use a nested /bin/sh write to a closed pipe (portable across macOS bash and Linux dash;
+    # avoids uutils/rust-coreutils printf). With SIG_DFL restored, the nested shell dies on
+    # SIGPIPE (status 141 = 128 + 13) instead of receiving EPIPE (status 1) under SIG_IGN.
+    script = '( sleep 0.05; /bin/sh -c "echo x"; echo "STATUS:$?" >&2 ) | true'
+    with cli._AgentRunOutputBridge(
+        out_buf,
+        err_buf,
+        stdin=io.BytesIO(b""),
+        env_exclude={"FAKE_SECRET"},
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+    ) as bridge:
+        cmd = cli._agent_run_command(
+            ["/bin/sh", "-c", script],
+            cwd=str(tmp_path),
+            stdout_path=str(bridge.stdout_path),
+            stderr_path=str(bridge.stderr_path),
+            stdin_path=str(bridge.stdin_path),
+            env_path=str(bridge.env_path),
+            keep_env_path=str(bridge.keep_env_path),
+        )
+        proc = subprocess.run(cmd, env={"FAKE_SECRET": "x"}, capture_output=True, timeout=15, check=False)
+
+    assert proc.returncode == 0
+    # 128 + 13 (SIGPIPE) = 141, matching direct execution rather than Python's SIG_IGN (status 0).
+    assert err_buf.getvalue().decode("utf-8").strip() == "STATUS:141"
 
 
 def test_run_prefers_common_grant_for_protected_batch(tmp_path, capfd, monkeypatch):
