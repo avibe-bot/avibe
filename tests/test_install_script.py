@@ -198,6 +198,10 @@ def _write_fake_uv(path: Path, uv_log: Path) -> None:
         if [ "${{VIBE_TEST_UV_OMIT_LAUNCHER:-}}" = "1" ]; then
             exit 0
         fi
+        if [ "${{VIBE_TEST_UV_REPLACE_LAUNCHER:-}}" ]; then
+            rm -- "$VIBE_TEST_UV_REPLACE_LAUNCHER"
+            printf '%s' 'another program' > "$VIBE_TEST_UV_REPLACE_LAUNCHER"
+        fi
         bin_dir="${{UV_TOOL_BIN_DIR:-$HOME/.local/bin}}"
         tool_env="${{UV_TOOL_DIR:-$HOME/.local/share/uv/tools}}/avibe-os"
         fixture_bin="$tool_env/bin"
@@ -1337,7 +1341,7 @@ def test_install_script_reuses_first_eligible_existing_entrypoint(tmp_path):
     assert "avibe-os 9.9.9" in _vibe_version(env, cwd=tmp_path).stdout
 
 
-@pytest.mark.parametrize("old_home_state", ["moved", "retained", "no-candidate"])
+@pytest.mark.parametrize("old_home_state", ["moved", "same-home", "retained", "no-candidate", "changed"])
 def test_install_script_repairs_only_the_dangling_launcher_of_a_moved_home(tmp_path, old_home_state):
     home_dir = tmp_path / "home"
     stable_bin = home_dir / ".local/bin"
@@ -1373,12 +1377,22 @@ def test_install_script_repairs_only_the_dangling_launcher_of_a_moved_home(tmp_p
         assert launcher.is_symlink() and not launcher.exists()
         assert _vibe_version(env, cwd=tmp_path).returncode == 127
     new_bin.mkdir()
-    env["AVIBE_HOME"] = str(new_home)
+    install_home = old_home if old_home_state == "same-home" else new_home
+    env["AVIBE_HOME"] = str(install_home)
     if old_home_state == "no-candidate":
         env["VIBE_TEST_UV_OMIT_LAUNCHER"] = "1"
+    if old_home_state == "changed":
+        env["VIBE_TEST_UV_REPLACE_LAUNCHER"] = str(launcher)
     result = _install(env, cwd=tmp_path)
     notices = [line for line in result.stdout.splitlines() if "Repaired dangling vibe launcher" in line]
-    if old_home_state != "moved":
+    if old_home_state == "changed":
+        assert result.returncode != 0
+        assert "Refusing to replace a changed vibe entrypoint" in result.stdout
+        assert not launcher.is_symlink() and launcher.read_text() == "another program"
+        assert marker.read_text() == original_marker
+        assert not notices
+        return
+    if old_home_state in {"retained", "no-candidate"}:
         assert not notices
         assert launcher.readlink() == original_target
         assert marker.read_text() == original_marker
@@ -1394,7 +1408,7 @@ def test_install_script_repairs_only_the_dangling_launcher_of_a_moved_home(tmp_p
 
     assert result.returncode == 0, result.stdout + result.stderr
     target = launcher.readlink()
-    assert target.parents[2] == new_home / "runtime/install-generations"
+    assert target.parents[2] == install_home / "runtime/install-generations"
     assert Path(marker.read_text()) == target.parents[1]
     assert len(notices) == 1 and str(launcher) in notices[0]
     assert "export PATH=" not in result.stdout
@@ -1411,8 +1425,10 @@ def test_install_script_repairs_only_the_dangling_launcher_of_a_moved_home(tmp_p
 
 @pytest.mark.parametrize("occupied_first", [False, True])
 @pytest.mark.parametrize(
-    "entry", ["script", "symlink", "broken-link", "unmarked-export", "mismarked-export", "nested-export",
-              "non-executable", "directory"],
+    "entry",
+    ["script", "symlink", "broken-link", "unmarked-export", "mismarked-export", "nested-export",
+     "parent-step", "dot-step", "embedded-newline", "trailing-newline", "relative-export", "linked-marker",
+     "non-executable", "directory"],
 )
 def test_install_script_preserves_unowned_vibe_without_executing_it(tmp_path, occupied_first, entry):
     home_dir = tmp_path / "home"
@@ -1428,16 +1444,29 @@ def test_install_script_preserves_unowned_vibe_without_executing_it(tmp_path, oc
     original = unrelated.read_bytes()
     occupant = occupied_bin / "vibe"
     generation = tmp_path / "missing-home/runtime/install-generations/old"
+    export = f"{generation}/bin/vibe"
     target = {
-        "symlink": unrelated,
-        "broken-link": tmp_path / "missing",
-        "unmarked-export": generation / "bin/vibe",
-        "mismarked-export": generation / "bin/vibe",
-        "nested-export": generation / "nested/bin/vibe",
+        "symlink": str(unrelated),
+        "broken-link": str(tmp_path / "missing"),
+        "unmarked-export": export,
+        "mismarked-export": export,
+        "nested-export": f"{generation}/nested/bin/vibe",
+        "parent-step": f"{occupied_bin}/../missing-home/runtime/install-generations/old/bin/vibe",
+        "dot-step": f"{tmp_path}/./missing-home/runtime/install-generations/old/bin/vibe",
+        "embedded-newline": export.replace("missing-home", "missing\nhome"),
+        "trailing-newline": export + "\n",
+        "relative-export": "../missing-home/runtime/install-generations/old/bin/vibe",
+        "linked-marker": export,
     }.get(entry)
     marker = occupied_bin / ".vibe.avibe-generation"
     marker_text = str(generation.parent / "different" if entry == "mismarked-export" else generation)
-    if entry != "unmarked-export":
+    if entry == "embedded-newline":
+        marker_text = marker_text.replace("missing-home", "missing\nhome")
+    if entry == "linked-marker":
+        marker_target = tmp_path / "marker"
+        marker_target.write_text(marker_text)
+        marker.symlink_to(marker_target)
+    elif entry != "unmarked-export":
         marker.write_text(marker_text)
     if target is not None:
         occupant.symlink_to(target)
@@ -1456,7 +1485,7 @@ def test_install_script_preserves_unowned_vibe_without_executing_it(tmp_path, oc
     assert not probe_log.exists()
     assert unrelated.read_bytes() == original
     if target is not None:
-        assert occupant.readlink() == target
+        assert os.readlink(occupant) == target
     elif entry == "directory":
         assert occupant.is_dir()
         assert not tuple(occupant.iterdir())
@@ -1467,6 +1496,7 @@ def test_install_script_preserves_unowned_vibe_without_executing_it(tmp_path, oc
         assert not marker.exists()
     else:
         assert marker.read_text() == marker_text
+        assert marker.is_symlink() is (entry == "linked-marker")
     assert "Repaired dangling vibe launcher" not in result.stdout
     assert (free_bin / "vibe").is_symlink()
 

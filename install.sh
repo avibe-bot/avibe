@@ -199,9 +199,11 @@ marked_launcher_generation() {
     local target="" generation="" marked=""
     local marker="${1%/*}/.vibe.avibe-generation"
     [ -L "$1" ] && [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
-    target="$(readlink "$1")" || return 1
-    [[ "$target" =~ ^/.*/runtime/install-generations/([^/]+)/bin/vibe$ ]] || return 1
-    case "${BASH_REMATCH[1]}" in .|..) return 1 ;; esac
+    # The sentinel keeps command substitution from stripping target newlines.
+    target="$(readlink -n "$1" && printf .)" || return 1
+    target="${target%.}"
+    case "$target" in *$'\n'*|*/./*|*/../*) return 1 ;; esac
+    [[ "$target" =~ ^/.*/runtime/install-generations/[^/]+/bin/vibe$ ]] || return 1
     generation="$(physical_path "${target%/bin/vibe}")"
     marked="$(cat "$marker" 2>/dev/null)" || return 1
     [ "$generation" = "$marked" ] || return 1
@@ -542,6 +544,11 @@ uv_tool_install() {
     fi
     if [ -L "$stable_bin_dir/vibe" ] && [ ! -e "$stable_bin_dir/vibe" ]; then
         repair_generation="$(marked_launcher_generation "$stable_bin_dir/vibe")" || return 1
+        # The activation owner still sees a same-home dangling export as its
+        # source generation, even though the launcher cannot run a snapshot.
+        if path_in_generation_root "$repair_generation"; then
+            source_snapshot="$repair_generation"
+        fi
     fi
     mkdir -p "$generation_tools" "$generation_bin" "$stable_bin_dir"
     # Publish before the source snapshot. Collection in another activation
