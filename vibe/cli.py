@@ -4648,22 +4648,9 @@ def _seconds_since_iso(timestamp: object) -> float | None:
 
 
 def _watch_recovery_entry_count(runtime_store: WatchRuntimeStateStore) -> int:
-    try:
-        runtime_state = runtime_store.load_for_recovery()
-    except Exception:
-        return 1
-    runtime_watches = runtime_state.get("watches") if isinstance(runtime_state, dict) else None
-    if not isinstance(runtime_watches, dict):
-        return 1
-    return sum(
-        1
-        for entry in runtime_watches.values()
-        if isinstance(entry, dict)
-        and entry.get("running") is True
-        and isinstance(entry.get("pid"), int)
-        and not isinstance(entry.get("pid"), bool)
-        and entry["pid"] > 0
-    )
+    from vibe.cli_watch import _watch_recovery_entry_count as _impl
+
+    return _impl(runtime_store)
 
 
 def _default_watch_startup_timeout_seconds(
@@ -4671,15 +4658,9 @@ def _default_watch_startup_timeout_seconds(
     stable_running_seconds: float = WATCH_STARTUP_STABLE_RUNNING_SECONDS,
     recovery_entry_count: int = 0,
 ) -> float:
-    from core.watches import WATCH_RECONCILE_INTERVAL_SECONDS, WATCH_RECOVERY_ENTRY_TIMEOUT_SECONDS
+    from vibe.cli_watch import _default_watch_startup_timeout_seconds as _impl
 
-    recovery_budget = max(0, recovery_entry_count) * WATCH_RECOVERY_ENTRY_TIMEOUT_SECONDS
-    return (
-        WATCH_RECONCILE_INTERVAL_SECONDS
-        + recovery_budget
-        + stable_running_seconds
-        + WATCH_STARTUP_JITTER_BUFFER_SECONDS
-    )
+    return _impl(stable_running_seconds=stable_running_seconds, recovery_entry_count=recovery_entry_count)
 
 
 async def _wait_for_watch_startup(
@@ -4692,503 +4673,21 @@ async def _wait_for_watch_startup(
     stable_running_seconds: float = WATCH_STARTUP_STABLE_RUNNING_SECONDS,
     reader: SQLiteBackgroundTaskStore | None = None,
 ):
-    """Confirm a new Watch's first cycle, sleeping asynchronously between short reads.
+    from vibe.cli_watch import _wait_for_watch_startup as _impl
 
-    The controller serves this wait, so it holds no runtime-work worker while the
-    Watch service it is waiting on needs one, and every read -- an error's
-    projection included, through the lent ``reader`` -- runs off the loop.
-    """
-
-    from core.watches import ManagedWatch
-
-    async def projection(watch, runtime_entry) -> dict:
-        return await asyncio.to_thread(_watch_mutation_payload, watch, runtime_entry, reader)
-
-    def observe(*, with_runtime: bool):
-        backend = store.sqlite_backend
-        if backend is not None:
-            # Read this definition and its keyed runtime projection only. A busy
-            # database changes data_version every poll; refreshing the shared
-            # mirror here used to hydrate every historical Watch at 10 Hz.
-            row = (reader or backend).get_watch(watch_id)
-            if row is None:
-                return None, None
-            return ManagedWatch.from_dict(row), row.get("runtime")
-        # The legacy file backend has no by-id query.
-        store.maybe_reload()
-        watch = store.get_watch(watch_id)
-        if watch is None and not with_runtime:
-            return None, None
-        return watch, runtime_store.load().get("watches", {}).get(watch_id)
-
-    inspect_command = f"vibe watch show {watch_id}"
-    if timeout_seconds is None:
-        timeout_seconds = _default_watch_startup_timeout_seconds(
-            stable_running_seconds=stable_running_seconds,
-            recovery_entry_count=await asyncio.to_thread(_watch_recovery_entry_count, runtime_store),
-        )
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        watch, runtime_entry = await asyncio.to_thread(observe, with_runtime=False)
-        if watch is None:
-            raise TaskCliError(
-                f"watch '{watch_id}' could not be verified because it disappeared during startup",
-                code="watch_startup_failed",
-                hint="Recreate the watch, then inspect its first-cycle state before reporting that monitoring is active.",
-                example=inspect_command,
-                help_command=inspect_command,
-                details={"watch_id": watch_id},
-            )
-        if watch.last_error and not watch.enabled:
-            raise TaskCliError(
-                f"watch '{watch.name or watch.id}' failed during startup and has already been disabled",
-                code="watch_startup_failed",
-                hint="Inspect the stored watch error, fix the waiter or its dependencies, then recreate the watch if monitoring should continue.",
-                example=inspect_command,
-                help_command=inspect_command,
-                details={"watch": await projection(watch, runtime_entry)},
-            )
-        # NO_EVENT_EXIT_CODE is a clean finish too: a once watch whose first cycle
-        # already decided there is nothing to report has completed, not hung.
-        if (
-            watch.mode == "once"
-            and watch.last_finished_at
-            and not watch.last_error
-            and watch.last_exit_code in (0, NO_EVENT_EXIT_CODE)
-        ):
-            return watch, runtime_entry
-        if runtime_entry and runtime_entry.get("running"):
-            stable_for = _seconds_since_iso(runtime_entry.get("started_at")) or _seconds_since_iso(watch.last_started_at)
-            if stable_for is not None and stable_for >= stable_running_seconds:
-                return watch, runtime_entry
-        await asyncio.sleep(poll_interval_seconds)
-
-    watch, runtime_entry = await asyncio.to_thread(observe, with_runtime=True)
-    if watch is not None and watch.last_error and not watch.enabled:
-        raise TaskCliError(
-            f"watch '{watch.name or watch.id}' failed during startup and has already been disabled",
-            code="watch_startup_failed",
-            hint="Inspect the stored watch error, fix the waiter or its dependencies, then recreate the watch if monitoring should continue.",
-            example=inspect_command,
-            help_command=inspect_command,
-            details={"watch": await projection(watch, runtime_entry)},
-        )
-    raise TaskCliError(
-        f"watch '{watch_id}' was created but startup was not confirmed within {timeout_seconds:.0f} second(s)",
-        code="watch_startup_unconfirmed",
-        hint="Confirm that the Avibe service is running, then inspect the watch state before reporting that monitoring is active.",
-        example=inspect_command,
-        help_command=inspect_command,
-        details={"watch": await projection(watch, runtime_entry) if watch is not None else {"id": watch_id}},
-    )
-
-
-#: Flags that only mean something for a definition that talks to an Agent Session.
-#: Attribute name -> the flag as the user typed it, for the refusal message.
-_TASK_SESSION_FLAG_ARGS: tuple[tuple[str, str], ...] = (
-    ("session_id", "--session-id"),
-    ("create_session", "--create-session"),
-    ("create_session_per_run", "--create-session-per-run"),
-    ("same_scope", "--same-scope"),
-    ("scope_id", "--scope-id"),
-    ("agent", "--agent"),
-)
-
-_TASK_MESSAGE_FLAG_ARGS: tuple[tuple[str, str], ...] = (
-    ("message", "--message"),
-    ("message_file", "--message-file"),
-)
-
-
-def _explicit_flag_names(args, candidates: tuple[tuple[str, str], ...]) -> list[str]:
-    """Which of ``candidates`` the user actually passed, in declaration order."""
-
-    present: list[str] = []
-    for attribute, flag in candidates:
-        value = getattr(args, attribute, None)
-        if isinstance(value, bool):
-            if value:
-                present.append(flag)
-        elif value is not None and str(value).strip():
-            present.append(flag)
-    return present
-
-
-def _reject_session_flags_for_command_task(args, *, help_command: str) -> None:
-    """A pure command task has no Session, so Session-shaped flags are inert config."""
-
-    offenders = _explicit_flag_names(args, _TASK_SESSION_FLAG_ARGS)
-    if not offenders:
-        return
-    raise TaskCliError(
-        "a pure command task has no Agent session; use --on-failure agent to attach one",
-        code="session_flags_with_command_task",
-        hint=(
-            "Drop "
-            + ", ".join(offenders)
-            + ", or add --on-failure agent so a failed run has an Agent Session to report into."
-        ),
-        example="vibe task add --cron '0 3 * * *' --shell './scripts/sync.sh'",
-        help_command=help_command,
-        details={"flags": offenders},
-    )
-
-
-def _reject_command_session_creation(args, *, help_command: str) -> None:
-    if getattr(args, "create_session", False) or getattr(args, "create_session_per_run", False):
-        raise TaskCliError(
-            "command failure reports use an existing Session",
-            code="command_requires_existing_owner",
-            hint="Use --session-id, or omit it to use the creating Session when present.",
-            help_command=help_command,
-        )
-
-
-def _validate_task_timeout(timeout: Optional[float], *, help_command: str) -> None:
-    # ``isfinite`` and not just ``>= 0``: ``float("inf") >= 0`` is True, so ``--timeout
-    # inf`` used to be stored and then waited on forever, while every reader of the
-    # definition -- JSON output, the Workbench -- rejects a non-finite number and shows
-    # the default instead. The documented spelling for "no timeout" is 0.
-    if timeout is None or (math.isfinite(timeout) and timeout >= 0):
-        return
-    raise TaskCliError(
-        "--timeout must be a finite number of seconds >= 0",
-        code="invalid_timeout",
-        hint="Use 0 for no timeout, or a positive number of seconds.",
-        help_command=help_command,
-        details={"timeout": timeout},
-    )
-
-
-def _validate_task_action_matrix(
-    args,
-    *,
-    has_command: bool,
-    requested_on_failure: Optional[str],
-    effective_on_failure: str,
-    help_command: str,
-) -> None:
-    """Which combinations of message, command and failure policy are creatable.
-
-    One place rather than scattered guards, because the interesting failures are all
-    CROSS-flag: a policy or a timeout that nothing would consume, a message no Agent
-    would ever read, and Session flags on a definition that has no Session at all.
-    """
-
-    timeout = getattr(args, "timeout", None)
-    if not has_command:
-        if requested_on_failure is not None:
-            raise TaskCliError(
-                "--on-failure only applies to command tasks",
-                code="on_failure_requires_command",
-                hint="Add --shell or a command after '--', or drop --on-failure.",
-                example="vibe task add --cron '0 3 * * *' --shell './scripts/sync.sh' --on-failure agent --message 'Diagnose the failure.'",
-                help_command=help_command,
-            )
-        if timeout is not None:
-            raise TaskCliError(
-                "--timeout only applies to command tasks",
-                code="timeout_requires_command",
-                hint="Add --shell or a command after '--', or drop --timeout.",
-                help_command=help_command,
-            )
-    _validate_task_timeout(timeout, help_command=help_command)
-    message_flags = _explicit_flag_names(args, _TASK_MESSAGE_FLAG_ARGS)
-    if has_command and message_flags and effective_on_failure == "none":
-        raise TaskCliError(
-            "a stored message needs an Agent to read it",
-            code="message_without_consumer",
-            hint="Add --on-failure agent so the message is sent when a run fails, or drop the message.",
-            example="vibe task add --cron '0 3 * * *' --shell './scripts/sync.sh' --on-failure agent --message 'The nightly sync failed. Diagnose it.'",
-            help_command=help_command,
-            details={"flags": message_flags},
-        )
-    if not has_command and not message_flags:
-        raise TaskCliError(
-            "one of --message, --message-file, --shell, or a command after '--' is required",
-            code="missing_task_action",
-            hint=(
-                "Use --message for a scheduled Agent turn, or --shell for a scheduled command "
-                "that runs with no Agent involved."
-            ),
-            example="vibe task add --cron '0 3 * * *' --shell './scripts/sync.sh'",
-            help_command=help_command,
-        )
+    return await _impl(store, runtime_store, watch_id, timeout_seconds=timeout_seconds, poll_interval_seconds=poll_interval_seconds, stable_running_seconds=stable_running_seconds, reader=reader)
 
 
 def cmd_task_add(args):
-    return _control_command("task.add", args)
+    from vibe.cli_task import cmd_task_add as _impl
+
+    return _impl(args)
 
 
 def _task_add(args, invocation: _ServiceInvocation) -> dict:
-    stores = invocation.stores
-    reserved_session_id: Optional[str] = None
-    try:
-        caller_context = caller_context_from_env(invocation.caller_env)
-        caller_user_context = caller_resource_user_context(caller_context)
-        command, shell_command, has_command = _resolve_task_command(
-            args,
-            help_command="vibe task add --help",
-        )
-        requested_on_failure = getattr(args, "on_failure", None)
-        schedule_type = "cron" if args.cron else "at"
-        automatic = has_command and requested_on_failure is None
-        effective_on_failure = "auto" if automatic else requested_on_failure or "none"
-        # Without an owner the report takes the notice path; creating a Session
-        # just to receive the report would hide it from the actual owner.
-        reports_failure = has_command and effective_on_failure != "none"
-        if reports_failure:
-            _reject_command_session_creation(args, help_command="vibe task add --help")
-        has_owner = bool(_explicit_flag_names(args, _TASK_SESSION_FLAG_ARGS))
-        if reports_failure and not has_owner:
-            implicit_id = _default_session_id_from_caller(caller_context)
-            if implicit_id:
-                from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
+    from vibe.cli_task import _task_add as _impl
 
-                # Provenance survives its Session. Only bind a usable maintainer;
-                # an explicit target, a denied admission, or a store fault must
-                # still follow the existing error path rather than reroute work.
-                try:
-                    resolve_session_id_target(implicit_id, read_only=True)
-                except UnresolvableSessionTarget as exc:
-                    if exc.reason not in {"missing", "archived"}:
-                        raise
-                else:
-                    has_owner = True
-        is_pure_command = has_command and (not reports_failure or not has_owner)
-        _validate_task_action_matrix(
-            args,
-            has_command=has_command,
-            requested_on_failure=requested_on_failure,
-            effective_on_failure="none" if is_pure_command else effective_on_failure,
-            help_command="vibe task add --help",
-        )
-        if is_pure_command:
-            _reject_session_flags_for_command_task(args, help_command="vibe task add --help")
-            # Deliberately BEFORE any caller default is applied: inside an Avibe Agent
-            # shell ``AVIBE_SESSION_ID`` would otherwise bind this task to the calling
-            # conversation, and a pure cron command could not be created from chat at all.
-            session_policy = None
-            session_id = None
-            session_key = ""
-            agent_name = None
-            expected_enabled_agent_id = None
-            expected_reference_agent_id = None
-            scope_key = None
-            message = ""
-            session_target = None
-            delivery_target = None
-            raw_cwd = (getattr(args, "cwd", None) or "").strip()
-            cwd = (
-                _resolve_existing_cwd(
-                    raw_cwd,
-                    help_command="vibe task add --help",
-                    code="cwd_not_found",
-                    label="task",
-                    invocation_cwd=invocation.cwd,
-                    invocation_home=invocation.home,
-                )
-                if raw_cwd
-                else _invocation_directory(invocation.cwd, help_command="vibe task add --help")
-            )
-            session_workdir = None
-        else:
-            # The defaulted target is the definition's ``session_id``; no notice repeats it.
-            _apply_caller_session_default(args, caller_context)
-            session_policy = _validate_definition_session_policy(
-                args,
-                schedule_type=schedule_type,
-                help_command="vibe task add --help",
-                allow_caller_session_default=caller_context is not None,
-            )
-            scope_key = _resolve_definition_scope_key(args, caller_context=caller_context, help_command="vibe task add --help")
-            # Optional only for an escalating command task, where the Agent turn is a
-            # failure notice and the stored message is extra triage guidance.
-            message = (
-                _resolve_message_input(
-                    args,
-                    help_command="vibe task add --help",
-                    example_command="vibe task add --session-id sesk8m4q2p7x --cron '0 * * * *'",
-                )
-                if not has_command or _explicit_flag_names(args, _TASK_MESSAGE_FLAG_ARGS)
-                else ""
-            )
-            session_id = _resolve_session_target_args(
-                args,
-                required=session_policy == "existing",
-                help_command="vibe task add --help",
-            )
-            session_key = ""
-            # Before the reservation and before the definition row: a stored
-            # schedule fires under the authority written with it, so the Session
-            # it will speak in is admitted while the caller is still here to be
-            # told no.
-            command_target = _require_cli_turn_authority(
-                session_id,
-                session_key=session_key,
-                help_command="vibe task add --help",
-            )
-            cwd = _resolve_definition_session_cwd(
-                explicit_cwd=getattr(args, "cwd", None),
-                existing_cwd=None,
-                session_policy=session_policy,
-                scoped_session=_has_modern_scope_target(args),
-                has_command=has_command,
-                help_command="vibe task add --help",
-                invocation_cwd=invocation.cwd,
-                invocation_home=invocation.home,
-            )
-            session_workdir = cwd
-            cwd = _command_definition_spawn_cwd(
-                cwd,
-                has_command=has_command,
-                session_policy=session_policy,
-                explicit_cwd=getattr(args, "cwd", None),
-                help_command="vibe task add --help",
-                invocation_cwd=invocation.cwd,
-                invocation_home=invocation.home,
-            )
-            if automatic and not getattr(args, "cwd", None) and session_policy == "existing":
-                # Naming (or inheriting) the maintainer must not move a relative command.
-                cwd = _invocation_directory(invocation.cwd, help_command="vibe task add --help")
-            agent_resolution = _resolve_agent_target(
-                agent_name=getattr(args, "agent", None),
-                session_id=session_id,
-                session_key=session_key or scope_key or "",
-                help_command="vibe task add --help",
-                agent_store=stores.agent_store,
-            )
-            agent = agent_resolution.agent
-            agent_name = agent.name if agent else None
-            expected_enabled_agent_id, expected_reference_agent_id = _agent_write_guard_ids(
-                agent_resolution
-            )
-            # Where every future fire lands, admitted before the definition row.
-            # A named target whose Session is still future, a per-run definition
-            # that reserves one on each fire, and a reserved reusable Session all
-            # ask the reservation writer's question; the first two ask it here.
-            _require_cli_target_placement(command_target, agent=agent, agent_name=agent_name)
-            if session_policy == "create_per_run":
-                _require_cli_placement_authority(
-                    scope_key or "",
-                    agent=agent,
-                    agent_name=agent_name,
-                )
-            elif session_policy == "create_once":
-                session_id = _reserve_definition_session(
-                    agent_name=agent_name,
-                    agent_id=agent.id if agent else None,
-                    deliver_key=scope_key or "",
-                    # The SESSION half, captured before the command's overwrote it. The
-                    # two agree here today, but reading the command's answer is what
-                    # made the update path place a Session in a subprocess directory,
-                    # and the same line is the one that would do it here.
-                    workdir=session_workdir,
-                    help_command="vibe task add --help",
-                    require_enabled_agent=expected_enabled_agent_id is not None,
-                    expected_reference_agent_id=expected_reference_agent_id,
-                    agent_store=stores.agent_store,
-                )
-                reserved_session_id = session_id
-            session_target, delivery_target = _validate_definition_delivery_target(
-                session_policy=session_policy,
-                session_id=session_id,
-                session_key=session_key,
-                post_to=None,
-                deliver_key=None,
-                scope_key=scope_key,
-                help_command="vibe task add --help",
-            )
-        metadata = _definition_metadata_with_scope(
-            caller_context,
-            scope_id=scope_key,
-            # ``session_workdir`` describes a Session this definition will create, which
-            # is a different question from ``cwd`` -- where its command runs. A pure
-            # command task creates no Session at all, and a per-run one lets its Session
-            # keep whatever workdir creation resolves (see
-            # ``_command_definition_spawn_cwd``, which answers only the command's half).
-            session_workdir=session_workdir,
-        )
-        if has_command:
-            metadata["on_failure"] = effective_on_failure
-        # The invoking client's own local zone, as when it resolved this itself.
-        timezone_name = args.timezone or getattr(args, "invocation_timezone", None) or _default_timezone_name()
-        try:
-            timezone = ZoneInfo(timezone_name)
-        except Exception as exc:
-            raise TaskCliError(
-                f"invalid timezone: {timezone_name}",
-                code="invalid_timezone",
-                hint="Use a valid IANA timezone such as UTC, Asia/Shanghai, or America/Los_Angeles.",
-                example="Asia/Shanghai",
-                help_command="vibe task add --help",
-                details={"timezone": timezone_name},
-            ) from exc
-        store = stores.task_store
-
-        if args.cron:
-            _validate_task_cron(args.cron, timezone, help_command="vibe task add --help")
-            task = store.add_task(
-                name=_normalize_task_name(getattr(args, "name", None)),
-                session_key=session_key,
-                session_id=session_id,
-                prompt=message,
-                schedule_type="cron",
-                agent_name=agent_name,
-                session_policy=session_policy,
-                cwd=cwd,
-                cron=args.cron,
-                timezone_name=timezone_name,
-                shell_command=shell_command or None,
-                command=command or None,
-                timeout_seconds=getattr(args, "timeout", None),
-                metadata=metadata,
-                expected_enabled_agent_id=expected_enabled_agent_id,
-                expected_reference_agent_id=expected_reference_agent_id,
-                user_context=caller_user_context,
-            )
-        else:
-            try:
-                run_at = _normalize_run_at(args.at, timezone_name)
-            except ValueError as exc:
-                raise TaskCliError(
-                    f"invalid --at timestamp: {args.at}",
-                    code="invalid_run_at",
-                    hint="Use ISO 8601, for example 2026-03-31T09:00:00+08:00 or 2026-03-31T09:00:00.",
-                    example="2026-03-31T09:00:00+08:00",
-                    help_command="vibe task add --help",
-                    details={"at": args.at, "timezone": timezone_name},
-                ) from exc
-            task = store.add_task(
-                name=_normalize_task_name(getattr(args, "name", None)),
-                session_key=session_key,
-                session_id=session_id,
-                prompt=message,
-                schedule_type="at",
-                agent_name=agent_name,
-                session_policy=session_policy,
-                cwd=cwd,
-                run_at=run_at,
-                timezone_name=timezone_name,
-                shell_command=shell_command or None,
-                command=command or None,
-                timeout_seconds=getattr(args, "timeout", None),
-                metadata=metadata,
-                expected_enabled_agent_id=expected_enabled_agent_id,
-                expected_reference_agent_id=expected_reference_agent_id,
-                user_context=caller_user_context,
-            )
-        reserved_session_id = None
-        warnings = _collect_target_warnings(session_target, delivery_target)
-        task_payload = _task_mutation_payload(task, stores.definition_reader)
-        return _definition_payload(task_payload, warnings=warnings)
-    except Exception:
-        if reserved_session_id:
-            _release_cli_session_reservation(
-                reserved_session_id,
-                reason="task creation failed before its Session reservation was adopted",
-            )
-        raise
+    return _impl(args, invocation)
 
 
 def _task_list_payload(
@@ -5199,24 +4698,9 @@ def _task_list_payload(
     page_request: PageRequest = PageRequest(),
     reader: SQLiteBackgroundTaskStore | None = None,
 ) -> dict:
-    with _definition_read_store(reader) as store:
-        page_result = store.list_scheduled_tasks_page(
-            query=query,
-            session_id=scope.session_id,
-            page_request=page_request,
-            include_successful_finished=include_finished,
-            enabled_first=True,
-        )
-    command = ["vibe", "task", "list", *scope.command_args()]
-    if include_finished:
-        command.append("--include-finished")
-    _add_optional_arg(command, "--q", query)
-    return _definition_list_payload(
-        page_result,
-        payload_for_item=lambda task: _task_projection_payload(task, brief=True),
-        command=command,
-        scope=scope,
-    )
+    from vibe.cli_task import _task_list_payload as _impl
+
+    return _impl(scope=scope, include_finished=include_finished, query=query, page_request=page_request, reader=reader)
 
 
 def cmd_task_list(
@@ -5226,852 +4710,63 @@ def cmd_task_list(
     query: Optional[str] = None,
     page_request: PageRequest = PageRequest(),
 ):
-    print(
-        _json_text(
-            _task_list_payload(
-                scope=scope,
-                include_finished=include_finished,
-                query=query,
-                page_request=page_request,
-            ),
-            stream=sys.stdout,
-        )
-    )
-    return 0
+    from vibe.cli_task import cmd_task_list as _impl
+
+    return _impl(scope=scope, include_finished=include_finished, query=query, page_request=page_request)
 
 
 def cmd_task_show(task_id: str, *, brief: bool = False):
-    with _definition_read_store() as store:
-        task = store.get_scheduled_task(task_id, include_removed=True)
-    if task is None:
-        _print_task_error(_missing_definition_error("scheduled", task_id, action="show"))
-        return 1
-    task_payload = _task_projection_payload(task, brief=brief)
-    _print_definition_payload(task_payload)
-    return 0
+    from vibe.cli_task import cmd_task_show as _impl
+
+    return _impl(task_id, brief=brief)
 
 
 def cmd_task_set_enabled(task_id: str, enabled: bool):
-    return _control_command("task.resume" if enabled else "task.pause", argparse.Namespace(task_id=task_id))
+    from vibe.cli_task import cmd_task_set_enabled as _impl
+
+    return _impl(task_id, enabled)
 
 
 def _task_set_enabled(task_id: str, enabled: bool, invocation: _ServiceInvocation) -> dict:
-    from storage.background import DefinitionWriteConflict, TaskResumeBlocked, TaskScheduleRetired
+    from vibe.cli_task import _task_set_enabled as _impl
 
-    stores = invocation.stores
-    store = stores.task_store
-    task = store.get_task(task_id)
-    if task is None:
-        action = "resume" if enabled else "pause"
-        raise _missing_definition_error("scheduled", task_id, action=action, reader=stores.definition_reader)
-    try:
-        updated = store.set_enabled(task_id, enabled)
-    except TaskResumeBlocked as exc:
-        raise TaskCliError(
-            i18n_t("error.taskOwnerUnavailable.message"),
-            code=exc.code,
-            hint=i18n_t("error.taskOwnerUnavailable.hint", id=task_id),
-            help_command=f"vibe task remove {task_id}",
-            details={
-                "task_id": task_id,
-                "owner_session_id": exc.owner_session_id,
-            },
-        ) from exc
-    except TaskScheduleRetired as exc:
-        raise TaskCliError(
-            i18n_t("error.taskScheduleRetired.message"),
-            code=exc.code,
-            hint=i18n_t("error.taskScheduleRetired.hint", id=task_id),
-            help_command=f"vibe task update {task_id} --help",
-            details={"task_id": task_id},
-        ) from exc
-    except DefinitionWriteConflict as exc:
-        # Pause/resume is also a full-row write, so it is refused when a teardown
-        # changed the definition first. Reporting the switch as flipped would be a lie
-        # about a row this command did not write.
-        raise _definition_conflict_cli_error(
-            exc,
-            help_command="vibe task list",
-            details={"task_id": task_id},
-        ) from exc
-    return _definition_payload(_task_mutation_payload(updated, stores.definition_reader))
+    return _impl(task_id, enabled, invocation)
 
 
 def cmd_task_remove(task_id: str):
-    return _control_command("task.remove", argparse.Namespace(task_id=task_id))
+    from vibe.cli_task import cmd_task_remove as _impl
+
+    return _impl(task_id)
 
 
 def _task_remove(task_id: str, invocation: _ServiceInvocation) -> dict:
-    stores = invocation.stores
-    if not stores.task_store.remove_task(task_id):
-        raise _missing_definition_error("scheduled", task_id, action="remove", reader=stores.definition_reader)
-    return _cli_payload("run_definition", removed_id=task_id)
+    from vibe.cli_task import _task_remove as _impl
 
-
-def _explicit_task_command_update_flags(args) -> list[str]:
-    """Command-shaped update flags the user passed, in declaration order."""
-
-    present: list[str] = []
-    if getattr(args, "shell", None) is not None:
-        present.append("--shell")
-    if getattr(args, "command_argv", None) is not None:
-        present.append("--")
-    if getattr(args, "on_failure", None) is not None:
-        present.append("--on-failure")
-    if getattr(args, "timeout", None) is not None:
-        present.append("--timeout")
-    return present
-
-
-def _resolve_definition_name_update(args, task, *, help_command: str) -> Optional[str]:
-    if getattr(args, "name", None) is not None and getattr(args, "clear_name", False):
-        raise TaskCliError(
-            "use either --name or --clear-name, not both",
-            code="conflicting_name_update",
-            hint="Pass a new name with --name, or remove the stored name with --clear-name.",
-            help_command=help_command,
-        )
-    if getattr(args, "clear_name", False):
-        return None
-    if getattr(args, "name", None) is not None:
-        return _normalize_task_name(args.name)
-    return task.name
-
-
-def _validate_task_cron(cron: str, timezone: ZoneInfo, *, help_command: str) -> None:
-    """Refuse a cron the scheduler cannot parse or whose weekday digits are ambiguous."""
-    from apscheduler.triggers.cron import CronTrigger
-    from core.cron_weekday import ambiguous_weekday_field, weekday_readings
-
-    try:
-        CronTrigger.from_crontab(cron, timezone=timezone)
-    except ValueError as exc:
-        raise TaskCliError(
-            f"invalid cron expression: {cron}",
-            code="invalid_cron",
-            hint="Use standard 5-field crontab format: minute hour day-of-month month day-of-week.",
-            example="0 * * * *",
-            help_command=help_command,
-            details={"cron": cron},
-        ) from exc
-    weekday = ambiguous_weekday_field(cron)
-    if weekday is None:
-        return
-    hint = "Write weekday names (mon, tue, wed, thu, fri, sat, sun); they mean the same day everywhere."
-    avibe_reading, crontab_reading = weekday_readings(weekday)
-    if avibe_reading is not None and crontab_reading is not None:
-        readings = f"Avibe (APScheduler) reads it as {avibe_reading}; crontab(5) reads it as {crontab_reading}."
-        hint = f"{readings} {hint}"
-    raise TaskCliError(
-        f"Cron weekday field uses numbers: {weekday}",
-        code="ambiguous_cron_weekday",
-        hint=hint,
-        example="0 9 * * mon-fri",
-        help_command=help_command,
-        details={"cron": cron, "day_of_week": weekday},
-    )
-
-
-def _resolve_definition_schedule_update(
-    args,
-    task,
-    *,
-    help_command: str,
-) -> tuple[str, Optional[str], Optional[str], str]:
-    """``(schedule_type, cron, run_at, timezone_name)`` for one stored definition."""
-
-    timezone_name = args.timezone or task.timezone
-    try:
-        timezone = ZoneInfo(timezone_name)
-    except Exception as exc:
-        raise TaskCliError(
-            f"invalid timezone: {timezone_name}",
-            code="invalid_timezone",
-            hint="Use a valid IANA timezone such as UTC, Asia/Shanghai, or America/Los_Angeles.",
-            example="Asia/Shanghai",
-            help_command=help_command,
-            details={"timezone": timezone_name},
-        ) from exc
-
-    if args.cron and args.at:
-        raise TaskCliError(
-            "use either --cron or --at when updating the schedule",
-            code="conflicting_schedule_inputs",
-            hint="Pass only one schedule update flag at a time.",
-            help_command=help_command,
-        )
-    if args.cron:
-        _validate_task_cron(args.cron, timezone, help_command=help_command)
-        return "cron", args.cron, None, timezone_name
-    if args.at:
-        try:
-            run_at = _normalize_run_at(args.at, timezone_name)
-        except ValueError as exc:
-            raise TaskCliError(
-                f"invalid --at timestamp: {args.at}",
-                code="invalid_run_at",
-                hint="Use ISO 8601, for example 2026-03-31T09:00:00+08:00 or 2026-03-31T09:00:00.",
-                example="2026-03-31T09:00:00+08:00",
-                help_command=help_command,
-                details={"at": args.at, "timezone": timezone_name},
-            ) from exc
-        if datetime.fromisoformat(run_at) <= datetime.now(timezone):
-            raise TaskCliError("--at must be in the future", code="invalid_run_at", help_command=help_command)
-        return "at", None, run_at, timezone_name
-    return task.schedule_type, task.cron, task.run_at, timezone_name
-
-
-def _merge_task_command_update(
-    args,
-    task,
-    *,
-    help_command: str,
-) -> tuple[Optional[str], Optional[list[str]], Optional[float]]:
-    """Stored command fields with the provided flags applied.
-
-    ``update_command_fields`` is all-or-nothing across the three columns, so an edit
-    that names only one of them still has to send the other two back unchanged.
-    """
-
-    shell_command = task.shell_command
-    command = task.command
-    if getattr(args, "shell", None) is not None or getattr(args, "command_argv", None) is not None:
-        resolved_command, resolved_shell, _has_command = _resolve_task_command(args, help_command=help_command)
-        shell_command = resolved_shell
-        command = resolved_command or None
-    requested_timeout = getattr(args, "timeout", None)
-    _validate_task_timeout(requested_timeout, help_command=help_command)
-    timeout_seconds = requested_timeout if requested_timeout is not None else task.timeout_seconds
-    return shell_command, command, timeout_seconds
-
-
-def _task_update_pure_command(args, store, task, invocation: _ServiceInvocation, *, expected_state) -> dict:
-    """Update a command task that has no Session, Agent, or delivery target.
-
-    Kept off the main update path on purpose: that path resolves an Agent, defaults a
-    Session policy to ``existing`` and validates a delivery target, all of which would
-    invent bindings for a definition that deliberately has none — and would drop the
-    stored ``cwd`` on the way, because ``existing`` Sessions own their own workdir.
-    """
-
-    help_command = "vibe task update --help"
-    _reject_session_flags_for_command_task(args, help_command=help_command)
-    name = _resolve_definition_name_update(args, task, help_command=help_command)
-    schedule_type, cron, run_at, timezone_name = _resolve_definition_schedule_update(
-        args,
-        task,
-        help_command=help_command,
-    )
-    shell_command, command, timeout_seconds = _merge_task_command_update(
-        args,
-        task,
-        help_command=help_command,
-    )
-    raw_cwd = (getattr(args, "cwd", None) or "").strip()
-    cwd = (
-        _resolve_existing_cwd(
-            raw_cwd,
-            help_command=help_command,
-            code="cwd_not_found",
-            label="task",
-            invocation_cwd=invocation.cwd,
-            invocation_home=invocation.home,
-        )
-        if raw_cwd
-        else task.cwd
-    )
-    metadata = dict(task.metadata or {})
-    if getattr(args, "on_failure", None) is not None:
-        metadata["on_failure"] = args.on_failure
-
-    changes = {
-        "name": name,
-        "schedule_type": schedule_type,
-        "cwd": cwd,
-        "cron": cron,
-        "run_at": run_at,
-        "timezone": timezone_name,
-        "metadata": metadata,
-        "shell_command": shell_command,
-        "command": command,
-        "timeout_seconds": timeout_seconds,
-    }
-    current = {
-        "name": task.name,
-        "schedule_type": task.schedule_type,
-        "cwd": task.cwd,
-        "cron": task.cron,
-        "run_at": task.run_at,
-        "timezone": task.timezone,
-        "metadata": task.metadata,
-        "shell_command": task.shell_command,
-        "command": task.command,
-        "timeout_seconds": task.timeout_seconds,
-    }
-    if changes == current:
-        raise TaskCliError(
-            "no task fields were changed",
-            code="no_task_changes",
-            hint="Pass at least one field to update, such as --name, --cron, --shell, or --timeout.",
-            help_command=help_command,
-            details={"task_id": args.task_id},
-        )
-
-    updated = store.update_task(
-        args.task_id,
-        expected_state=expected_state,
-        name=name,
-        session_key=task.session_key,
-        session_id=task.session_id,
-        prompt=task.prompt,
-        schedule_type=schedule_type,
-        agent_name=task.agent_name,
-        session_policy=task.session_policy,
-        post_to=task.post_to,
-        deliver_key=task.deliver_key,
-        cwd=cwd,
-        update_cwd=True,
-        cron=cron,
-        run_at=run_at,
-        timezone_name=timezone_name,
-        shell_command=shell_command,
-        command=command,
-        timeout_seconds=timeout_seconds,
-        update_command_fields=True,
-        metadata=metadata,
-    )
-    return _definition_payload(_task_update_payload(updated, invocation.stores.definition_reader))
+    return _impl(task_id, invocation)
 
 
 def cmd_task_update(args):
-    return _control_command("task.update", args)
+    from vibe.cli_task import cmd_task_update as _impl
+
+    return _impl(args)
 
 
 def _task_update(args, invocation: _ServiceInvocation) -> dict:
-    from core.scheduled_tasks import BINDING_FOLLOWS_SESSION_METADATA_KEY
-    from storage.background import DefinitionWriteConflict, TaskScheduleRetired
+    from vibe.cli_task import _task_update as _impl
 
-    stores = invocation.stores
-    reserved_session_id: Optional[str] = None
-    try:
-        store = stores.task_store
-        task = store.get_task(args.task_id)
-        if task is None:
-            raise _missing_definition_error("scheduled", args.task_id, action="update", reader=stores.definition_reader)
-        expected_state = store._read_state(task)
-
-        # A definition is either a scheduled Agent message or a scheduled command, and
-        # the two shapes are not convertible in place: switching would leave the other
-        # shape's columns (a session binding, or a command line) stored as dead config.
-        command_flags = _explicit_task_command_update_flags(args)
-        message_flags = _explicit_flag_names(args, _TASK_MESSAGE_FLAG_ARGS)
-        #
-        # Scoped to ``on_failure=none``, because only THERE is a message a mode switch.
-        # An escalating command task already stores one -- it is the guidance the
-        # failure turn carries, and ``cmd_task_add`` REQUIRES that mode for a message
-        # to be legal beside a command (``message_without_consumer``). Rejecting it for
-        # every command task forbade the exact shape the add path blesses, so the
-        # guidance could only be reworded by deleting and recreating the task.
-        if task.has_command and task.on_failure != "none":
-            _reject_command_session_creation(args, help_command="vibe task update --help")
-        unbound_command = task.has_command and (task.on_failure == "none" or not (
-            task.session_policy or task.session_id or task.session_key or getattr(args, "session_id", None)
-        ))
-        if unbound_command and message_flags:
-            raise TaskCliError(
-                "this task runs a command, so its message inputs cannot be changed",
-                code="task_mode_immutable",
-                hint="Remove this task and create it again to move between command and message tasks.",
-                help_command="vibe task update --help",
-                details={"task_id": args.task_id, "kind": "command", "flags": message_flags},
-            )
-        if not task.has_command and command_flags:
-            raise TaskCliError(
-                "this task sends a stored message, so command inputs cannot be added",
-                code="task_mode_immutable",
-                hint="Remove this task and create it again with --shell to make it a command task.",
-                help_command="vibe task update --help",
-                details={"task_id": args.task_id, "kind": "message", "flags": command_flags},
-            )
-        requested_on_failure = getattr(args, "on_failure", None)
-        if requested_on_failure is not None and requested_on_failure != task.on_failure:
-            raise TaskCliError(
-                f"cannot change failure handling from '{task.on_failure}' to '{requested_on_failure}'",
-                code="task_mode_immutable",
-                hint=(
-                    "Escalation decides whether this task owns an Agent Session at all. "
-                    "Remove this task and create it again with the failure handling you want."
-                ),
-                help_command="vibe task update --help",
-                details={
-                    "task_id": args.task_id,
-                    "on_failure": task.on_failure,
-                    "requested_on_failure": requested_on_failure,
-                },
-            )
-        if unbound_command:
-            return _task_update_pure_command(args, store, task, invocation, expected_state=expected_state)
-
-        if getattr(args, "reset_delivery", False) and (
-            getattr(args, "scope_id", None) is not None
-            or bool(getattr(args, "same_scope", False))
-        ):
-            raise TaskCliError(
-                "use either --reset-delivery or a new delivery flag, not both",
-                code="conflicting_delivery_target",
-                hint="Pass --reset-delivery to clear delivery overrides, or pass --scope-id/--same-scope to replace placement.",
-                help_command="vibe task update --help",
-            )
-        caller_context = caller_context_from_env(invocation.caller_env)
-        caller_user_context = caller_resource_user_context(caller_context)
-        scope_arg_present = (getattr(args, "scope_id", None) is not None) or bool(getattr(args, "same_scope", False))
-        if scope_arg_present and not (
-            bool(getattr(args, "create_session", False)) or bool(getattr(args, "create_session_per_run", False))
-        ):
-            raise TaskCliError(
-                "scope placement flags only apply when creating Sessions",
-                code="scope_without_session_creation",
-                hint="Use --create-session or --create-session-per-run with --scope-id/--same-scope, or omit the scope placement flag.",
-                help_command="vibe task update --help",
-            )
-        requested_scope_key = _resolve_definition_scope_key(
-            args,
-            caller_context=caller_context,
-            help_command="vibe task update --help",
-        )
-        session_id_update = _resolve_session_target_args(
-            args,
-            required=False,
-            help_command="vibe task update --help",
-        )
-        if session_id_update is not None:
-            session_id = session_id_update
-            session_key = ""
-        else:
-            session_id = task.session_id
-            session_key = task.session_key
-        if getattr(args, "reset_delivery", False):
-            post_to = None
-            deliver_key = None
-        else:
-            post_to = task.post_to
-            deliver_key = task.deliver_key
-        metadata = dict(task.metadata or {})
-        if requested_scope_key:
-            metadata["session_scope_id"] = requested_scope_key
-        elif scope_arg_present:
-            metadata.pop("session_scope_id", None)
-
-        name = _resolve_definition_name_update(args, task, help_command="vibe task update --help")
-
-        # Rejected rather than silently resolved, exactly as ``--name`` /
-        # ``--clear-name`` above. The two flags mean opposite things and the pair had
-        # no single sensible reading: ``--clear-agent`` won for ``agent_name`` (→
-        # None) while the mere PRESENCE of ``--agent`` set
-        # ``explicit_agent_requested``, which POPS the follow-the-session marker. The
-        # definition then looked like "no Agent pinned and not following its
-        # Session", so the resolve below wrote today's scope / default Agent back as
-        # a hard pin — the exact regression the marker exists to prevent (HFR-245),
-        # reachable in one command.
-        if getattr(args, "agent", None) is not None and getattr(args, "clear_agent", False):
-            raise TaskCliError(
-                "use either --agent or --clear-agent, not both",
-                code="conflicting_agent_update",
-                hint=(
-                    "Pin an Agent with --agent, or hand Agent authority back to the bound "
-                    "Session with --clear-agent."
-                ),
-                help_command="vibe task update --help",
-            )
-        if getattr(args, "clear_agent", False):
-            agent_name = None
-        elif getattr(args, "agent", None) is not None:
-            agent_name = _validate_agent_name_arg(args.agent, agent_store=stores.agent_store)
-        else:
-            agent_name = task.agent_name
-
-        # "Follow the bound Session's Agent" is a durable state (set by a reset
-        # rebind, or by ``--clear-agent``), not merely a missing ``agent_name``.
-        # An explicit ``--agent`` is the user pinning again, so it ends the state.
-        explicit_agent_requested = getattr(args, "agent", None) is not None
-        if explicit_agent_requested:
-            metadata.pop(BINDING_FOLLOWS_SESSION_METADATA_KEY, None)
-        elif getattr(args, "clear_agent", False):
-            metadata[BINDING_FOLLOWS_SESSION_METADATA_KEY] = True
-
-        message_changed = any(
-            getattr(args, name, None) is not None
-            for name in ("message", "message_file")
-        )
-        message = (
-            _resolve_message_input(
-                args,
-                help_command="vibe task update --help",
-                example_command=f"vibe task update {args.task_id}",
-            )
-            if message_changed
-            else task.prompt
-        )
-
-        schedule_type, cron, run_at, timezone_name = _resolve_definition_schedule_update(
-            args,
-            task,
-            help_command="vibe task update --help",
-        )
-
-        session_policy = _definition_session_policy_for_update(
-            args,
-            current_policy=task.session_policy,
-            current_schedule_type=task.schedule_type,
-            next_schedule_type=schedule_type,
-            help_command="vibe task update --help",
-        )
-        if session_policy == "create_per_run":
-            session_id, session_key = None, ""
-        # Which Session this definition will actually speak in, decided by the
-        # policy above rather than by what is stored today.
-        retains_existing_session = _update_retains_existing_session(
-            session_policy,
-            stored_session_id=task.session_id,
-            create_session=bool(getattr(args, "create_session", False)),
-        )
-        # ...and therefore whether a Session can still own the Agent choice.
-        follows_session_agent = _follows_session_agent_after_update(
-            metadata,
-            session_policy=session_policy,
-        )
-        command_target = _CommandTarget()
-        if retains_existing_session:
-            # An update rewrites the definition under the invoker, so the target it
-            # keeps -- named here or inherited by leaving the binding alone -- is
-            # reauthorized, unlike run/pause/resume, which only steer a definition
-            # that already carries its own authority.
-            command_target = _require_cli_turn_authority(
-                session_id,
-                session_key=session_key,
-                help_command="vibe task update --help",
-            )
-        explicit_cwd = getattr(args, "cwd", None)
-        _reject_inert_create_once_cwd_update(
-            explicit_cwd=explicit_cwd,
-            current_policy=task.session_policy,
-            current_session_id=task.session_id,
-            create_session=bool(getattr(args, "create_session", False)),
-            has_command=task.has_command,
-            help_command="vibe task update --help",
-        )
-        # This edit is not placing a Session: the definition is bound to one that owns
-        # its own directory, or has already reserved its reusable one and passed no
-        # --create-session to replace it. For a message task that leaves ``--cwd``
-        # nothing to do, and the two refusals above say so. For a command task it
-        # leaves exactly one question -- where the subprocess runs -- so the flag is
-        # resolved as the command's alone and the Session's half is read back from
-        # storage untouched. Without the branch, every path below writes SOME answer
-        # into ``session_workdir``, and for a command task that answer is the command's
-        # directory: an unrelated ``--name`` edit on a reserved definition wrote the
-        # subprocess directory into ``metadata["session_workdir"]``.
-        command_only_cwd = task.has_command and retains_existing_session
-        if command_only_cwd:
-            session_workdir = _stored_session_workdir(task, metadata)
-            cwd = _resolve_command_only_cwd(
-                explicit_cwd,
-                stored_cwd=task.cwd,
-                help_command="vibe task update --help",
-                invocation_cwd=invocation.cwd,
-                invocation_home=invocation.home,
-            )
-        elif session_policy == "existing":
-            cwd = _resolve_definition_session_cwd(
-                explicit_cwd=explicit_cwd,
-                existing_cwd=None,
-                session_policy=session_policy,
-                has_command=task.has_command,
-                help_command="vibe task update --help",
-                invocation_cwd=invocation.cwd,
-                invocation_home=invocation.home,
-            )
-        elif explicit_cwd is not None:
-            cwd = _resolve_definition_session_cwd(
-                explicit_cwd=explicit_cwd,
-                existing_cwd=None,
-                session_policy=session_policy,
-                scoped_session=_has_modern_scope_target(args),
-                help_command="vibe task update --help",
-                invocation_cwd=invocation.cwd,
-                invocation_home=invocation.home,
-            )
-        elif getattr(args, "create_session", False) or getattr(args, "create_session_per_run", False):
-            cwd = _resolve_definition_session_cwd(
-                explicit_cwd=None,
-                existing_cwd=_stored_session_workdir(task, metadata),
-                session_policy=session_policy,
-                scoped_session=_has_modern_scope_target(args) or bool(str(metadata.get("session_scope_id") or "").strip()),
-                help_command="vibe task update --help",
-                invocation_cwd=invocation.cwd,
-                invocation_home=invocation.home,
-            )
-        else:
-            # Nothing in this edit asks about directories, so each half carries forward
-            # from where that half is stored. For a message task ``task.cwd`` IS the
-            # Session's answer; for a command task it is the command's alone, and
-            # reading it here promoted it into ``metadata["session_workdir"]`` -- so a
-            # plain ``--name`` on a per-run definition that deliberately left its
-            # Sessions unplaced (SCT-047) pinned every future one to the directory
-            # ``task add`` happened to be typed in, and a ``create_once`` definition
-            # that had not reserved yet reserved there. The command half is untouched:
-            # ``_command_definition_spawn_cwd`` falls back to ``stored_cwd`` below.
-            cwd = _stored_session_workdir(task, metadata) if task.has_command else task.cwd
-        if not command_only_cwd:
-            session_workdir = cwd
-            cwd = _command_definition_spawn_cwd(
-                cwd,
-                has_command=task.has_command,
-                session_policy=session_policy,
-                explicit_cwd=explicit_cwd,
-                stored_cwd=task.cwd,
-                help_command="vibe task update --help",
-                invocation_cwd=invocation.cwd,
-                invocation_home=invocation.home,
-            )
-        scope_key = requested_scope_key or str(metadata.get("session_scope_id") or "").strip() or _legacy_scope_key_from_target(deliver_key)
-        if session_policy == "create_once" and not scope_key:
-            raise TaskCliError(
-                "--scope-id or --same-scope is required when a stored definition creates one reusable Session",
-                code="missing_delivery_target",
-                hint="Pass --scope-id <scopes.id>, or run from an Avibe Agent Session and pass --same-scope.",
-                help_command="vibe task update --help",
-            )
-        agent_resolution = _AgentTargetResolution(None, False)
-        # Every branch below either rebinds this or leaves the definition's Agent to
-        # someone else; the reservation writer reads it either way, and without a
-        # value the follow-the-Session branch raised UnboundLocalError there.
-        agent = None
-        if follows_session_agent and not explicit_agent_requested:
-            # Deliberately resolves NOTHING. Re-resolving here would write today's
-            # scope/default Agent back onto a definition whose Agent authority now
-            # belongs to its bound Session, and the pin wins over the Session row at
-            # dispatch -- so an unrelated ``--name`` edit would silently move every
-            # future fire onto a different Agent. The reservation below still resolves
-            # and admits the Agent it gives the Session it creates.
-            pass
-        elif agent_name is None and session_policy != "existing":
-            agent_resolution = _resolve_agent_target(
-                agent_name=None,
-                session_id=None,
-                session_key=scope_key,
-                help_command="vibe task update --help",
-                agent_store=stores.agent_store,
-            )
-            agent = agent_resolution.agent
-            agent_name = agent.name if agent else None
-        elif agent_name is not None or session_id or session_key:
-            agent_resolution = _resolve_agent_target(
-                agent_name=agent_name,
-                session_id=session_id,
-                session_key=session_key,
-                help_command="vibe task update --help",
-                existing_agent_reference=not explicit_agent_requested,
-                agent_store=stores.agent_store,
-            )
-            agent = agent_resolution.agent
-            agent_name = agent.name if agent else None
-        expected_enabled_agent_id, expected_reference_agent_id = _agent_write_guard_ids(
-            agent_resolution
-        )
-        # See ``vibe task add``: the effective target's placement, once the Agent
-        # this edit selects is known.
-        _require_cli_target_placement(
-            command_target,
-            agent=agent_resolution.agent,
-            agent_name=agent_name,
-        )
-        if session_policy == "create_per_run":
-            _require_cli_placement_authority(
-                scope_key,
-                agent=agent_resolution.agent,
-                agent_name=agent_name,
-            )
-        elif session_policy == "create_once" and (
-            getattr(args, "create_session", False) or not session_id
-        ):
-            session_id = _reserve_definition_session(
-                agent_name=agent_name,
-                agent_id=agent.id if agent else None,
-                deliver_key=scope_key,
-                # The SESSION half, captured before ``_command_definition_spawn_cwd``
-                # overwrote ``cwd`` with the command's. Reading ``cwd`` here handed the
-                # replacement Session the directory the user picked for a subprocess,
-                # so it stopped inheriting from its Scope -- the same defect
-                # ``_stored_session_workdir`` closes one branch earlier, through the
-                # one line that could reintroduce it.
-                workdir=session_workdir,
-                help_command="vibe task update --help",
-                require_enabled_agent=expected_enabled_agent_id is not None,
-                expected_reference_agent_id=expected_reference_agent_id,
-                agent_store=stores.agent_store,
-            )
-            reserved_session_id = session_id
-            session_key = ""
-        if session_policy == "existing":
-            metadata.pop("session_workdir", None)
-        elif session_workdir:
-            # The Session's half of the answer, not the command's: a per-run command
-            # records the invocation directory in ``cwd`` above without pinning the
-            # Session that escalation creates.
-            metadata["session_workdir"] = session_workdir
-        else:
-            metadata.pop("session_workdir", None)
-        session_target, delivery_target = _validate_definition_update_delivery_target(
-            session_policy=session_policy,
-            session_id=session_id,
-            session_key=session_key,
-            post_to=post_to,
-            deliver_key=deliver_key,
-            scope_key=scope_key,
-            help_command="vibe task update --help",
-        )
-
-        # An escalating command task reaches here because it owns a Session for its
-        # failure notice; only its command columns need merging, and a message task
-        # sends all three back as ``None`` with the write gate closed.
-        if task.has_command:
-            shell_command, command, timeout_seconds = _merge_task_command_update(
-                args,
-                task,
-                help_command="vibe task update --help",
-            )
-        else:
-            shell_command = None
-            command = None
-            timeout_seconds = None
-
-        changes = {
-            "name": name,
-            "session_id": session_id,
-            "session_key": session_key,
-            "prompt": message,
-            "agent_name": agent_name,
-            "session_policy": session_policy,
-            "schedule_type": schedule_type,
-            "post_to": post_to,
-            "deliver_key": deliver_key,
-            "cwd": cwd,
-            "cron": cron,
-            "run_at": run_at,
-            "timezone": timezone_name,
-            "metadata": metadata,
-            "shell_command": shell_command,
-            "command": command,
-            "timeout_seconds": timeout_seconds,
-        }
-        current = {
-            "name": task.name,
-            "session_id": task.session_id,
-            "session_key": task.session_key,
-            "prompt": task.prompt,
-            "agent_name": task.agent_name,
-            "session_policy": task.session_policy,
-            "schedule_type": task.schedule_type,
-            "post_to": task.post_to,
-            "deliver_key": task.deliver_key,
-            "cwd": task.cwd,
-            "cron": task.cron,
-            "run_at": task.run_at,
-            "timezone": task.timezone,
-            "metadata": task.metadata,
-            "shell_command": task.shell_command,
-            "command": task.command,
-            "timeout_seconds": task.timeout_seconds,
-        }
-        if changes == current:
-            raise TaskCliError(
-                "no task fields were changed",
-                code="no_task_changes",
-                hint="Pass at least one field to update, such as --name, --cron, --message, --session-id, or --scope-id.",
-                help_command="vibe task update --help",
-                details={"task_id": args.task_id},
-            )
-
-        updated = store.update_task(
-            args.task_id,
-            expected_state=expected_state,
-            name=name,
-            session_key=session_key,
-            session_id=session_id,
-            prompt=message,
-            schedule_type=schedule_type,
-            agent_name=agent_name,
-            session_policy=session_policy,
-            post_to=post_to,
-            deliver_key=deliver_key,
-            cwd=cwd,
-            update_cwd=True,
-            cron=cron,
-            run_at=run_at,
-            timezone_name=timezone_name,
-            shell_command=shell_command,
-            command=command,
-            timeout_seconds=timeout_seconds,
-            update_command_fields=task.has_command,
-            metadata=metadata,
-            expected_enabled_agent_id=expected_enabled_agent_id,
-            expected_reference_agent_id=expected_reference_agent_id,
-            user_context=caller_user_context,
-        )
-        reserved_session_id = None
-        warnings = _collect_target_warnings(session_target, delivery_target)
-        task_payload = _task_update_payload(updated, stores.definition_reader)
-        return _definition_payload(task_payload, warnings=warnings)
-    except DefinitionWriteConflict as exc:
-        if reserved_session_id:
-            _release_cli_session_reservation(
-                reserved_session_id,
-                reason="task update failed before its Session reservation was adopted",
-            )
-        raise _definition_conflict_cli_error(
-            exc,
-            help_command="vibe task update --help",
-            details={"task_id": getattr(args, "task_id", exc.definition_id)},
-        ) from exc
-    except Exception as exc:
-        if reserved_session_id:
-            _release_cli_session_reservation(
-                reserved_session_id,
-                reason="task update failed before its Session reservation was adopted",
-            )
-        if isinstance(exc, TaskScheduleRetired):
-            raise TaskCliError(
-                "Cannot rewrite the recorded time of a retired one-shot.", code=exc.code,
-                hint="Pass a new future --at or --cron to replace the schedule.",
-                help_command="vibe task update --help",
-            ) from exc
-        raise
+    return _impl(args, invocation)
 
 
 def cmd_task_run(task_id: str):
-    return _control_command("task.run", argparse.Namespace(task_id=task_id))
+    from vibe.cli_task import cmd_task_run as _impl
+
+    return _impl(task_id)
 
 
 def _task_run(task_id: str, invocation: _ServiceInvocation) -> dict:
-    stores = invocation.stores
-    task = stores.task_store.get_task(task_id)
-    if task is None:
-        raise _missing_definition_error("scheduled", task_id, action="run", reader=stores.definition_reader)
-    request = stores.request_store.enqueue_task_run(task.id, task=task)
-    # The same one ``run`` object ``vibe agent run`` answers with.
-    return _cli_payload(
-        "agent_run",
-        run=_present_fields(
-            {
-                "id": request.id,
-                "status": "queued",
-                "run_type": request.request_type,
-                "definition_id": task.id,
-                "agent_name": task.agent_name,
-                "session_id": task.session_id,
-            }
-        ),
-    )
+    from vibe.cli_task import _task_run as _impl
+
+    return _impl(task_id, invocation)
 
 
 def _read_optional_text(path: str | None, *, field_name: str) -> str | None:
@@ -8373,235 +7068,27 @@ def _runs_list_payload(
     caller_env: Optional[Mapping[str, str]] = None,
     request_store: Any = None,
 ) -> dict:
-    scope = _resolve_session_list_scope(
-        args,
-        help_command="vibe runs list --help",
-        caller_env=caller_env,
-    )
-    page_request = _page_request_from_args(args, help_command="vibe runs list --help")
-    created_after = _parse_cli_time_filter(
-        getattr(args, "created_after", None),
-        field_name="--created-after",
-        help_command="vibe runs list --help",
-    )
-    created_before = _parse_cli_time_filter(
-        getattr(args, "created_before", None),
-        field_name="--created-before",
-        help_command="vibe runs list --help",
-    )
-    store = request_store if request_store is not None else _task_request_store(read_only=True)
-    result = store.list_runs_page(
-        status=getattr(args, "status", None),
-        run_type=getattr(args, "type", None),
-        agent_name=getattr(args, "agent", None),
-        agent_backend=getattr(args, "backend", None),
-        session_id=scope.session_id,
-        definition_id=getattr(args, "definition_id", None),
-        created_after=created_after,
-        created_before=created_before,
-        query=getattr(args, "query", None),
-        page_request=page_request,
-        newest_first=True,
-    )
-    command = ["vibe", "runs", "list", *scope.command_args()]
-    _add_optional_arg(command, "--status", getattr(args, "status", None))
-    _add_optional_arg(command, "--type", getattr(args, "type", None))
-    _add_optional_arg(command, "--agent", getattr(args, "agent", None))
-    _add_optional_arg(command, "--backend", getattr(args, "backend", None))
-    _add_optional_arg(command, "--definition-id", getattr(args, "definition_id", None))
-    _add_optional_arg(command, "--created-after", created_after)
-    _add_optional_arg(command, "--created-before", created_before)
-    _add_optional_arg(command, "--q", getattr(args, "query", None))
-    return _cli_payload(
-        "agent_runs",
-        **scope.payload(),
-        runs=[_cli_run_result_payload(store, run, brief=True) for run in result.items],
-        **_paginated_fields(result, command=command),
-    )
+    from vibe.cli_data_runs import _runs_list_payload as _impl
+
+    return _impl(args, caller_env=caller_env, request_store=request_store)
 
 
 def cmd_runs_list(args):
-    try:
-        print(_json_text(_runs_list_payload(args), stream=sys.stdout))
-        return 0
-    except Exception as exc:
-        _print_task_error(exc, help_command="vibe runs list --help")
-        return 1
+    from vibe.cli_data_runs import cmd_runs_list as _impl
+
+    return _impl(args)
 
 
 def cmd_runs_show(args):
-    try:
-        run_id, run_default_notice = _resolve_caller_run_id(
-            args,
-            purpose="Run",
-            help_command="vibe runs show --help",
-        )
-    except Exception as exc:
-        _print_task_error(exc, help_command="vibe runs show --help")
-        return 1
-    store = _task_request_store(read_only=True)
-    run = store.get_run(run_id)
-    if run is None:
-        _print_task_error(TaskCliError(f"run '{run_id}' not found", code="run_not_found", details={"run_id": run_id}))
-        return 1
-    if getattr(args, "brief", False):
-        _print_cli_payload("agent_run", run=_cli_run_result_payload(store, run, brief=True))
-        return 0
-    run_payload = _cli_run_result_payload(store, run)
-    session_runtime = _live_session_runtime_for_run(run_payload)
-    if session_runtime is not None:
-        run_payload["session_runtime"] = session_runtime
-    payload_fields = {"run": run_payload}
-    if run_default_notice:
-        payload_fields["run_default_notice"] = run_default_notice
-    _print_cli_payload("agent_run", **payload_fields)
-    return 0
+    from vibe.cli_data_runs import cmd_runs_show as _impl
+
+    return _impl(args)
 
 
 def _live_session_runtime_for_run(run: dict) -> dict | None:
-    """Attach authoritative controller ownership to an active Session Run."""
-    from storage.background import normalize_run_status
+    from vibe.cli_data_runs import _live_session_runtime_for_run as _impl
 
-    if normalize_run_status(run.get("status")) not in {"queued", "running"}:
-        return None
-    session_id = _run_session_id(run)
-    if not session_id:
-        return None
-    from vibe import internal_client
-
-    try:
-        result = asyncio.run(internal_client.turn_state(session_id))
-    except internal_client.InternalServerTimeout:
-        return {"available": False, "reason": "controller_probe_timeout"}
-    except internal_client.InternalServerUnavailable:
-        return {"available": False, "reason": "controller_unavailable"}
-    except Exception:
-        logger.debug("Failed to inspect live Session owner for Run %s", run.get("id"), exc_info=True)
-        return {"available": False, "reason": "controller_probe_failed"}
-    body = result.get("body") if isinstance(result, dict) else None
-    if result.get("status_code") != 200 or not isinstance(body, dict):
-        return {"available": False, "reason": "controller_probe_rejected"}
-    return {"available": True, **body}
-
-
-def _run_type(run: dict | None) -> str:
-    if not isinstance(run, dict):
-        return ""
-    return str(run.get("run_type") or run.get("request_type") or "").strip()
-
-
-def _run_session_id(run: dict | None) -> str:
-    if not isinstance(run, dict):
-        return ""
-    return str(run.get("session_id") or "").strip()
-
-
-def _sender_is_canceling_own_run(run: dict | None, caller_context) -> bool:
-    """A sender already knows when it explicitly cancels its own delegated Run."""
-
-    if not isinstance(run, dict) or caller_context is None:
-        return False
-    caller_session_id = str(getattr(caller_context, "session_id", None) or "").strip()
-    return bool(
-        caller_session_id
-        and str(run.get("source_kind") or "").strip() == "agent"
-        and str(run.get("source_actor") or "").strip() == caller_session_id
-        and str(run.get("callback_session_id") or "").strip() == caller_session_id
-    )
-
-
-def _should_attempt_live_run_cancel(run: dict | None) -> bool:
-    from storage.background import normalize_run_status
-
-    if not isinstance(run, dict):
-        return False
-    return (
-        _run_type(run) == "agent_run"
-        and normalize_run_status(run.get("status")) == "running"
-        and bool(_run_session_id(run))
-    )
-
-
-def _recorded_only_cancel_result(*, reason_code: str, detail: object | None = None) -> dict:
-    result = {
-        "code": "cancel_request_recorded_only",
-        "live_cancel_attempted": reason_code not in {"not_running_agent_run", "missing_session_id"},
-        "live_cancel_confirmed": False,
-        "reason_code": reason_code,
-        "message": "Cancel request was recorded, but no live backend turn was stopped.",
-    }
-    if detail is not None:
-        result["detail"] = detail
-    return result
-
-
-def _record_live_cancel_fallback(
-    store: TaskExecutionStore,
-    run_id: str,
-    *,
-    reason_code: str,
-    suppress_callback: bool = False,
-    restore_callback: bool = False,
-    detail: object | None = None,
-) -> dict:
-    store.cancel_run(run_id, suppress_callback=suppress_callback)
-    if restore_callback:
-        store.mark_callback_pending(run_id)
-    return _recorded_only_cancel_result(reason_code=reason_code, detail=detail)
-
-
-def _initial_cancel_result(run: dict | None) -> dict:
-    from storage.background import normalize_run_status
-
-    if not isinstance(run, dict):
-        return _recorded_only_cancel_result(reason_code="run_not_found")
-    status = normalize_run_status(run.get("status"))
-    if status == "queued":
-        return {
-            "code": "queued_canceled",
-            "live_cancel_attempted": False,
-            "live_cancel_confirmed": False,
-            "message": "Queued run was canceled before it started.",
-        }
-    if _run_type(run) != "agent_run" or status != "running":
-        return _recorded_only_cancel_result(reason_code="not_running_agent_run")
-    if not _run_session_id(run):
-        return _recorded_only_cancel_result(reason_code="missing_session_id")
-    return {
-        "code": "cancel_request_recorded",
-        "live_cancel_attempted": False,
-        "live_cancel_confirmed": False,
-        "message": "Cancel request was recorded.",
-    }
-
-
-def _live_cancel_failure_code(status_code: int | None, body: object) -> str:
-    body_code = ""
-    body_status = ""
-    if isinstance(body, dict):
-        body_code = str(body.get("code") or "").strip()
-        body_status = str(body.get("status") or "").strip()
-    if body_code == "not_in_flight" or status_code == 404:
-        return "not_in_flight"
-    if body_code == "stop_failed" or status_code == 409:
-        return "stop_failed"
-    if body_status:
-        return body_status
-    if status_code is None:
-        return body_code or "live_cancel_failed"
-    if status_code >= 500:
-        return body_code or "internal_error"
-    return body_code or "live_cancel_not_confirmed"
-
-
-def _live_cancel_was_confirmed(status_code: int | None, body: object) -> bool:
-    if status_code is None or status_code < 200 or status_code >= 300:
-        return False
-    if isinstance(body, dict) and body.get("ok") is False:
-        return False
-    if not isinstance(body, dict):
-        return False
-    return str(body.get("status") or "").strip() in {"cancel_requested", "stale_released"}
+    return _impl(run)
 
 
 async def _call_session_owner(turns, call: Callable[[Any], Any], status_code: Callable[[dict], int]) -> dict:
@@ -8626,186 +7113,16 @@ async def _call_session_owner(turns, call: Callable[[Any], Any], status_code: Ca
     return {"status_code": status_code(body), "body": body}
 
 
-async def _cancel_live_agent_run(
-    store: TaskExecutionStore,
-    run: dict,
-    turns,
-    *,
-    suppress_callback: bool = False,
-) -> dict:
-    from core.internal_server import cancel_status_code
-
-    session_id = _run_session_id(run)
-    run_id = str(run.get("id") or "").strip()
-    from vibe import internal_client
-
-    restore_callback = suppress_callback and str(run.get("callback_status") or "").strip() == "pending"
-
-    async def _cancel_owner(owner):
-        kwargs = {"agent_run_id": run_id}
-        if suppress_callback:
-            kwargs["suppress_callback"] = True
-        return await owner.cancel(session_id, **kwargs)
-
-    try:
-        controller_result = await _call_session_owner(
-            turns, _cancel_owner, cancel_status_code
-        )
-    except internal_client.InternalServerUnavailable as exc:
-        return await asyncio.to_thread(
-            _record_live_cancel_fallback,
-            store,
-            run_id,
-            reason_code="internal_unavailable",
-            suppress_callback=suppress_callback,
-            detail=str(exc),
-        )
-    except Exception as exc:  # noqa: BLE001
-        return await asyncio.to_thread(
-            _record_live_cancel_fallback,
-            store,
-            run_id,
-            reason_code="live_cancel_failed",
-            suppress_callback=suppress_callback,
-            detail=str(exc),
-        )
-    return await asyncio.to_thread(
-        _settle_live_cancel,
-        store,
-        run_id,
-        controller_result,
-        suppress_callback=suppress_callback,
-        restore_callback=restore_callback,
-    )
-
-
-def _settle_live_cancel(
-    store: TaskExecutionStore,
-    run_id: str,
-    controller_result: dict,
-    *,
-    suppress_callback: bool = False,
-    restore_callback: bool = False,
-) -> dict:
-    """Classify the owner's answer and record the durable half, as the Stop it answered."""
-    from storage.background import normalize_run_status
-
-    status_code = controller_result.get("status_code")
-    try:
-        normalized_status_code = int(status_code) if status_code is not None else None
-    except (TypeError, ValueError):
-        normalized_status_code = None
-    body = controller_result.get("body") or {}
-    if (
-        normalized_status_code is not None
-        and 200 <= normalized_status_code < 300
-        and isinstance(body, dict)
-        and str(body.get("status") or "").strip() == "run_detached"
-    ):
-        saved = store.get_run(run_id)
-        return {
-            "code": "run_canceled_without_live_stop",
-            "live_cancel_attempted": False,
-            "live_cancel_confirmed": False,
-            "run_terminalized": bool(
-                saved and normalize_run_status(saved.get("status")) == "canceled"
-            ),
-            "controller_status_code": normalized_status_code,
-            "controller_response": body,
-            "message": "Run was canceled before its input reached the live Session turn.",
-        }
-    if (
-        normalized_status_code is not None
-        and 200 <= normalized_status_code < 300
-        and isinstance(body, dict)
-        and str(body.get("status") or "").strip() == "run_settled"
-    ):
-        if restore_callback:
-            store.mark_callback_pending(run_id)
-        return {
-            "code": "run_already_settled",
-            "live_cancel_attempted": False,
-            "live_cancel_confirmed": False,
-            "run_terminalized": False,
-            "controller_status_code": normalized_status_code,
-            "controller_response": body,
-            "message": "Run had already settled before cancellation acquired ownership.",
-        }
-    if not _live_cancel_was_confirmed(normalized_status_code, body):
-        return _record_live_cancel_fallback(
-            store,
-            run_id,
-            reason_code=_live_cancel_failure_code(normalized_status_code, body),
-            suppress_callback=suppress_callback,
-            restore_callback=restore_callback,
-            detail={
-                "controller_status_code": normalized_status_code,
-                "controller_response": body,
-            },
-        )
-
-    run_terminalized = store.mark_run_canceled(run_id, suppress_callback=suppress_callback)
-    return {
-        "code": "live_cancel_confirmed",
-        "live_cancel_attempted": True,
-        "live_cancel_confirmed": True,
-        "run_terminalized": run_terminalized,
-        "controller_status_code": normalized_status_code,
-        "controller_response": body,
-        "message": "Live backend turn was stopped and the run was marked canceled.",
-    }
-
-
 def cmd_runs_cancel(args):
-    return _control_command("runs.cancel", args)
+    from vibe.cli_data_runs import cmd_runs_cancel as _impl
+
+    return _impl(args)
 
 
 def _runs_cancel(args, invocation: _ServiceInvocation):
-    store = invocation.stores.request_store
-    run_id = args.run_id
+    from vibe.cli_data_runs import _runs_cancel as _impl
 
-    def payload(cancel_result: dict) -> dict:
-        run = store.get_run(run_id)
-        return _cli_payload(
-            "agent_run",
-            cancel_requested=True,
-            cancel_code=cancel_result["code"],
-            cancel_result=cancel_result,
-            run=_cli_run_result_payload(store, run or {"id": run_id}),
-        )
-
-    existing = store.get_run(run_id)
-    if existing is None:
-        raise TaskCliError(f"run '{run_id}' not found", code="run_not_found", details={"run_id": run_id})
-    caller_context = caller_context_from_env(invocation.caller_env)
-    suppress_callback = _sender_is_canceling_own_run(existing, caller_context)
-    if _should_attempt_live_run_cancel(existing):
-        turns = invocation.stores.session_turns
-
-        async def cancel_live() -> dict:
-            from core.runtime_work import answer_caught_cancellation, land_step
-
-            async def stop_and_settle() -> dict:
-                cancel_result = await _cancel_live_agent_run(
-                    store,
-                    existing,
-                    turns,
-                    suppress_callback=suppress_callback,
-                )
-                return await asyncio.to_thread(payload, cancel_result)
-
-            # Once the owner is asked, this command still owns the durable half --
-            # terminalizing, or recording the fallback -- so a dropped request waits
-            # for that bounded step to land before its cancellation is answered.
-            landed, cancelled = await land_step(stop_and_settle())
-            if cancelled:
-                answer_caught_cancellation(landed)
-            return landed.result()
-
-        return cancel_live
-    if not store.cancel_run(run_id, suppress_callback=suppress_callback):
-        raise TaskCliError(f"run '{run_id}' not found", code="run_not_found", details={"run_id": run_id})
-    return payload(_initial_cancel_result(existing))
+    return _impl(args, invocation)
 
 
 def _format_byte_size(size: int) -> str:
@@ -8819,413 +7136,30 @@ def _format_byte_size(size: int) -> str:
 
 
 def cmd_data_retention(args):
-    from config.v2_config import V2Config
-    from storage import agent_events_retention
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
+    from vibe.cli_data_runs import cmd_data_retention as _impl
 
-    maintenance = contextlib.ExitStack()
-    try:
-        if bool(getattr(args, "compact", False)):
-            from vibe import runtime
-
-            try:
-                maintenance.enter_context(runtime.offline_maintenance())
-            except runtime.OfflineMaintenanceUnavailable as exc:
-                print(f"{exc} To run retention online, omit --compact. No retention was performed.", file=sys.stderr)
-                return 1
-        ensure_sqlite_state()
-        should_run = bool(getattr(args, "run", False)) or bool(getattr(args, "compact", False))
-        engine = create_sqlite_engine(read_only=not should_run)
-        # LIFO cleanup closes SQLite before the offline boundary admits starts.
-        maintenance.callback(engine.dispose)
-        days_override = getattr(args, "days", None)
-        # The configured window is the default; --days overrides for this call.
-        # A recovered/unreadable config must not silently run with substituted
-        # defaults: deletion is irreversible, so the run refuses unless the
-        # user supplies an explicit --days window.
-        policy = agent_events_retention.RetentionPolicy(
-            enabled=False,
-            days=agent_events_retention.DEFAULT_RETENTION_DAYS,
-            recovered=True,
-        )
-        try:
-            config = V2Config.load()
-            policy = agent_events_retention.resolve_policy(config)
-        except Exception:
-            # Unreadable/missing config: the controller disables the
-            # automatic pass, so the status must not claim it is enabled.
-            policy = agent_events_retention.RetentionPolicy(
-                enabled=False,
-                days=agent_events_retention.DEFAULT_RETENTION_DAYS,
-                recovered=True,
-            )
-        retention_days = policy.days
-        enabled = policy.enabled
-        config_recovered = policy.recovered
-        if days_override is not None:
-            retention_days = int(days_override)
-            try:
-                agent_events_retention.validate_retention_days(retention_days)
-            except ValueError:
-                # Never silently clamp an explicit window: --days 0 would
-                # delete everything older than one day after normalization.
-                print(
-                    f"--days must be between {agent_events_retention.MIN_RETENTION_DAYS} and {agent_events_retention.MAX_RETENTION_DAYS}; refusing to run instead of silently clamping the window.",
-                    file=sys.stderr,
-                )
-                return 1
-            config_recovered = False
-        if config_recovered and should_run:
-            print(
-                "The Avibe config could not be read (recovery defaults active); the retention policy is unknown. Re-run with an explicit --days window to delete anything.",
-                file=sys.stderr,
-            )
-            return 1
-
-        exit_code = 0
-        if should_run:
-            payload = agent_events_retention.run_once(
-                engine,
-                retention_days=retention_days,
-                force=True,
-                compact=bool(getattr(args, "compact", False)),
-            )
-            run_status = str(payload.get("status"))
-            if run_status in {"busy", "lease_lost", "cancelled"}:
-                # busy: nothing deleted; lease_lost: partial deletion without
-                # completion marker — automation must retry both, not record
-                # success.
-                exit_code = 1
-            # ok_with_contested_compaction keeps exit 0: deletion completed
-            # and its marker is written; only the compaction was contested.
-        else:
-            payload = {"mode": "plan", "enabled": enabled, **agent_events_retention.retention_status(engine, retention_days=retention_days)}
-        if getattr(args, "json", False):
-            _print_cli_payload("data_retention", **payload)
-        else:
-            _print_data_retention_human(payload)
-        return exit_code
-    except Exception as exc:  # noqa: BLE001
-        from storage.migrations import ServiceUpdatePending
-
-        if isinstance(exc, ServiceUpdatePending):
-            raise
-        print(f"Trace retention command failed: {str(exc)}", file=sys.stderr)
-        return 1
-    finally:
-        maintenance.close()
-
-
-_COMPACTION_REASONS = {
-    "checkpoint_busy": "the database is busy with concurrent readers/writers",
-    "post_checkpoint_busy": "the database is busy with concurrent readers/writers",
-    "insufficient_free_space": "there is not enough free disk space to rewrite the database safely",
-    "free_space_unknown": "there is not enough free disk space to rewrite the database safely",
-}
+    return _impl(args)
 
 
 def _print_data_retention_human(payload: dict) -> None:
-    from storage import agent_events_retention as _retention
+    from vibe.cli_data_runs import _print_data_retention_human as _impl
 
-    mode = str(payload.get("mode") or "run")
-    if mode == "plan":
-        plan = payload.get("plan") or {}
-        total_rows = int(plan.get("eligible_count") or 0)
-        audit_rows = int(plan.get("eligible_audit_rows") or 0)
-        trace_rows = int(plan.get("eligible_trace_rows", total_rows - audit_rows) or 0)
-        days = int(plan.get("retention_days") or _retention.DEFAULT_RETENTION_DAYS)
-        size = _format_byte_size(int(plan.get("eligible_logical_bytes") or 0))
-        if audit_rows:
-            print(
-                f"{total_rows} event row(s) older than {days} day(s) are eligible ({size} of payload text; {trace_rows} trace, {audit_rows} audit)."
-            )
-        else:
-            print(
-                f"{total_rows} trace row(s) older than {days} day(s) are eligible ({size} of payload text)."
-            )
-        last = payload.get("last_run") or {}
-        if last:
-            print("Last retention run: {at}, deleted {rows} row(s).".format(at=str(last.get("finished_at")), rows=int(last.get("deleted_rows") or 0)))
-        else:
-            print("No retention run has completed yet.")
-        if payload.get("enabled") is False:
-            print("Trace retention is disabled in runtime config; the daily task will not delete anything.")
-        compaction = payload.get("compaction") or {}
-        print(
-            "Reclaimable inside the database right now: {size}.".format(size=_format_byte_size(int(compaction.get("reclaimable_bytes") or 0)))
-        )
-        return
-    status = str(payload.get("status") or "unknown")
-    deleted_total = int(payload.get("deleted_rows") or 0)
-    deleted_audit = int(payload.get("deleted_audit_rows") or 0)
-    deleted_trace = int(payload.get("deleted_trace_rows", deleted_total - deleted_audit) or 0)
-    deleted_summary = (
-        f"Retention pass deleted {deleted_total} event row(s) ({deleted_trace} trace, {deleted_audit} audit)."
-        if deleted_audit
-        else f"Retention pass deleted {deleted_total} trace row(s)."
-    )
-    if status == "ok":
-        print(deleted_summary)
-        compaction = payload.get("compaction") or {}
-        compaction_status = str(compaction.get("status") or "not_attempted")
-        if compaction_status == "vacuumed":
-            print("Database compacted; {size} returned to disk.".format(size=_format_byte_size(int(compaction.get("reclaimed_bytes") or 0))))
-        elif compaction_status == "deferred":
-            print(
-                "Compaction deferred ({reason}); rows are deleted, disk space returns on a later safe pass.".format(
-                    reason=_COMPACTION_REASONS.get(str(compaction.get("reason")), "compaction was not safe to run")
-                )
-            )
-        elif compaction_status == "skipped":
-            print("Compaction skipped: too little would be reclaimed.")
-    elif status == "not_due":
-        print("Retention already ran within the last day; nothing to do.")
-    elif status == "busy":
-        print("Another retention run is active; try again later.")
-    elif status == "lease_lost":
-        print("This pass lost its lease to another retention run; deletion stopped partway and no completion was recorded. Retry once the other run finishes.")
-    elif status == "cancelled":
-        print("Retention stopped at a batch boundary; no completion was recorded.")
-    elif status == "ok_with_contested_compaction":
-        print(deleted_summary)
-        print("Compaction deferred ({reason}); rows are deleted, disk space returns on a later safe pass.".format(reason="compaction was not safe to run"))
-    else:
-        print(f"retention status: {status}")
+    return _impl(payload)
 
 
 def cmd_data_slim(args):
-    from storage import sqlite_slimming
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
+    from vibe.cli_data_runs import cmd_data_slim as _impl
 
-    inactive_days_raw = getattr(args, "inactive_days", sqlite_slimming.DEFAULT_INACTIVE_BACKGROUND_DAYS)
-    if inactive_days_raw is None:
-        inactive_days_raw = sqlite_slimming.DEFAULT_INACTIVE_BACKGROUND_DAYS
-    try:
-        inactive_days = sqlite_slimming.validate_inactive_background_days(
-            inactive_days_raw, field="--inactive-days"
-        )
-    except ValueError:
-        print(
-            f"--inactive-days must be between {sqlite_slimming.MIN_INACTIVE_BACKGROUND_DAYS} and "
-            f"{sqlite_slimming.MAX_INACTIVE_BACKGROUND_DAYS}; refusing to run instead of silently clamping.",
-            file=sys.stderr,
-        )
-        return 1
-
-    max_batches = getattr(args, "max_batches", None)
-    if max_batches is not None:
-        try:
-            max_batches = sqlite_slimming.validate_max_batches(max_batches, field="--max-batches")
-        except ValueError:
-            print("--max-batches must be a positive integer.", file=sys.stderr)
-            return 1
-
-    compact = bool(getattr(args, "compact", False))
-    should_run = bool(getattr(args, "run", False)) or compact
-
-    maintenance = contextlib.ExitStack()
-    try:
-        if compact:
-            from vibe import runtime
-
-            try:
-                maintenance.enter_context(runtime.offline_maintenance())
-            except runtime.OfflineMaintenanceUnavailable as exc:
-                print(f"{exc} To run slimming online, omit --compact. No slimming was performed.", file=sys.stderr)
-                return 1
-        ensure_sqlite_state()
-        engine = create_sqlite_engine(read_only=not should_run)
-        # LIFO cleanup closes SQLite before the offline boundary admits starts.
-        maintenance.callback(engine.dispose)
-
-        exit_code = 0
-        if should_run:
-            payload = sqlite_slimming.run_slim(
-                engine,
-                inactive_background_days=inactive_days,
-                max_batches=max_batches,
-                compact=compact,
-            )
-            run_status = str(payload.get("status"))
-            if run_status in {"busy", "lease_lost", "cancelled"}:
-                exit_code = 1
-        else:
-            payload = {
-                "mode": "plan",
-                **sqlite_slimming.plan_slim(engine, inactive_background_days=inactive_days),
-            }
-        if getattr(args, "json", False):
-            _print_cli_payload("data_slim", **payload)
-        else:
-            _print_data_slim_human(payload)
-        return exit_code
-    except Exception as exc:  # noqa: BLE001
-        from storage.migrations import ServiceUpdatePending
-
-        if isinstance(exc, ServiceUpdatePending):
-            raise
-        print(f"Database slimming command failed: {str(exc)}", file=sys.stderr)
-        return 1
-    finally:
-        maintenance.close()
-
-
-def _print_data_slim_human(payload: dict) -> None:
-    mode = str(payload.get("mode") or "run")
-    if mode == "plan":
-        categories = payload.get("categories") or {}
-        thinking = categories.get("thinking_signatures") or {}
-        cache = categories.get("cache_baselines") or {}
-        skills = categories.get("skill_catalogs") or {}
-        vault = categories.get("vault_audit_snapshots") or {}
-        print(
-            "Eligible rows: {rows} ({size} reclaimable logically).".format(
-                rows=int(payload.get("total_eligible_rows") or 0),
-                size=_format_byte_size(int(payload.get("total_reclaimable_bytes") or 0)),
-            )
-        )
-        print(
-            "  thinking signatures: {rows} row(s) across {sessions} session(s) ({size})".format(
-                rows=int(thinking.get("eligible_rows") or 0),
-                sessions=int(thinking.get("eligible_sessions") or 0),
-                size=_format_byte_size(int(thinking.get("reclaimable_bytes") or 0)),
-            )
-        )
-        print(
-            "  cache baselines: {rows} row(s) ({size})".format(
-                rows=int(cache.get("eligible_rows") or 0),
-                size=_format_byte_size(int(cache.get("reclaimable_bytes") or 0)),
-            )
-        )
-        print(
-            "  skill catalogs: {rows} row(s) ({size})".format(
-                rows=int(skills.get("eligible_rows") or 0),
-                size=_format_byte_size(int(skills.get("reclaimable_bytes") or 0)),
-            )
-        )
-        print(
-            "  vault audit snapshots: {rows} row(s) ({size})".format(
-                rows=int(vault.get("eligible_rows") or 0),
-                size=_format_byte_size(int(vault.get("reclaimable_bytes") or 0)),
-            )
-        )
-        orphans = payload.get("orphan_legacy_indexes") or []
-        print(
-            "auto_vacuum={mode}, freelist={freelist} page(s) ({size}), orphan legacy indexes={orphans}.".format(
-                mode=str(payload.get("auto_vacuum_mode") or "UNKNOWN"),
-                freelist=int(payload.get("freelist_count") or 0),
-                size=_format_byte_size(int(payload.get("reclaimable_freelist_bytes") or 0)),
-                orphans=", ".join(orphans) if orphans else "none",
-            )
-        )
-        return
-
-    status = str(payload.get("status") or "unknown")
-    if status in {"ok", "ok_with_contested_compaction"}:
-        print(
-            "Slimming pass updated {rows} row(s) ({size} reclaimed logically in {batches} batch(es)).".format(
-                rows=int(payload.get("modified_rows") or 0),
-                size=_format_byte_size(int(payload.get("saved_bytes") or 0)),
-                batches=int(payload.get("batches") or 0),
-            )
-        )
-        if payload.get("truncated"):
-            print("Stopped at --max-batches limit; re-run to continue.")
-        inc_pages = int(payload.get("incremental_reclaimed_pages") or 0)
-        if inc_pages > 0:
-            print(f"Incremental vacuum reclaimed {inc_pages} page(s) online.")
-        compaction = payload.get("compaction") or {}
-        compaction_status = str(compaction.get("status") or "not_attempted")
-        if compaction_status == "vacuumed":
-            dropped = compaction.get("dropped_indexes") or []
-            dropped_msg = f"; dropped orphan indexes: {', '.join(dropped)}" if dropped else ""
-            print(
-                "Database compacted (auto_vacuum={mode}); {size} returned to disk{dropped}.".format(
-                    mode=str(compaction.get("auto_vacuum_mode") or "UNKNOWN"),
-                    size=_format_byte_size(int(compaction.get("reclaimed_bytes") or 0)),
-                    dropped=dropped_msg,
-                )
-            )
-        elif compaction_status == "deferred":
-            print(
-                "Compaction deferred ({reason}); row slimming committed, disk space returns on a later safe pass.".format(
-                    reason=_COMPACTION_REASONS.get(str(compaction.get("reason")), "compaction was not safe to run")
-                )
-            )
-        elif compaction_status == "skipped":
-            print("Compaction skipped: nothing to compact.")
-    elif status == "busy":
-        print("Another slimming run is active; try again later.")
-    elif status == "lease_lost":
-        print("This pass lost its lease to another slimming run; slimming stopped partway. Retry once the other run finishes.")
-    elif status == "cancelled":
-        print("Slimming stopped at a batch boundary; no completion was recorded.")
-    else:
-        print(f"slim status: {status}")
+    return _impl(args)
 
 
 def cmd_data_skill_usage(args):
-    """Instance-management diagnostics; statistics remain off the user-facing UI."""
-    try:
-        from storage.resource_access_service import resolve_resource_access_context
-        from storage import skill_observability
-        from core.skill_observability import collection_enabled
-        from storage.db import create_sqlite_engine, get_cached_sqlite_engine
+    from vibe.cli_data_runs import cmd_data_skill_usage as _impl
 
-        caller = caller_resource_user_context(caller_context_from_env())
-        if not resolve_resource_access_context(caller).can_manage_instance:
-            raise TaskCliError("Instance Member or Owner access is required.", code="forbidden")
-        if args.clear and not args.yes:
-            raise TaskCliError("Clearing Skill statistics requires --yes.", code="confirmation_required")
-        if args.yes and not args.clear:
-            raise TaskCliError("--yes requires --clear.", code="invalid_arguments")
-        enabled = collection_enabled()
-        from storage.importer import ensure_sqlite_state
-
-        ensure_sqlite_state()
-        if args.clear:
-            with get_cached_sqlite_engine().begin() as conn:
-                result = skill_observability.clear(conn)
-        else:
-            engine = create_sqlite_engine(read_only=True)
-            try:
-                with engine.connect() as conn:
-                    result = skill_observability.status(conn)
-            finally:
-                engine.dispose()
-        _print_cli_payload("skill_usage", enabled=enabled, **result)
-        return 0
-    except Exception as exc:
-        _print_task_error(exc, help_command="vibe data skill-usage --help")
-        return 1
+    return _impl(args)
 
 
 DATA_QUERY_MAX_CHARS = 2000
-
-
-def _bounded_query_rows(rows: list[dict], max_chars: int) -> tuple[list[dict], int]:
-    """Rows with each text value cut to ``max_chars`` characters, and how many were cut.
-
-    One message body can run to hundreds of thousands of characters; a page of them
-    would fill an Agent's context. A cut value ends ``…[+N chars]``, so the Agent
-    knows what it did not see and can read it with ``--max-chars 0`` or ``excerpt()``.
-    """
-
-    if max_chars <= 0:
-        return rows, 0
-    cut = 0
-    bounded: list[dict] = []
-    for row in rows:
-        values = {}
-        for column, value in row.items():
-            if isinstance(value, str) and len(value) > max_chars:
-                value = f"{value[:max_chars]}…[+{len(value) - max_chars} chars]"
-                cut += 1
-            values[column] = value
-        bounded.append(values)
-    return bounded, cut
 
 
 def _non_negative_int(value: str) -> int:
@@ -9235,168 +7169,16 @@ def _non_negative_int(value: str) -> int:
     return parsed
 
 
-def _query_records_text(result, page_fields: dict, *, rows: list[dict], cut_note: str | None) -> str:
-    """``vibe data query --format text``: each row as an expanded record, values verbatim.
-
-    JSON escapes every newline and quote of a transcript or message body, so
-    Agents re-printed rows just to read them. A multi-line value starts on the
-    line after its column name, indented two spaces; SQL NULL prints ``(null)``.
-    """
-
-    lines: list[str] = []
-    offset = (result.pagination.page - 1) * result.pagination.limit
-    for number, row in enumerate(rows, start=offset + 1):
-        lines.append(f"-[ RECORD {number} ]")
-        for column, value in row.items():
-            text = "(null)" if value is None else str(value)
-            value_lines = text.splitlines()
-            if len(value_lines) > 1:
-                lines.append(f"{column}:")
-                lines.extend(f"  {line}" if line else "" for line in value_lines)
-            else:
-                lines.append(f"{column}: {text}" if text else f"{column}:")
-    if not rows:
-        lines.append("(0 rows)")
-    if cut_note:
-        lines.append(cut_note)
-    if page_fields.get("message"):
-        lines.append(page_fields["message"])
-    return "\n".join(lines)
-
-
-def _query_more_rows_message(result, shown: int, page_fields: dict, *, with_command: bool) -> str | None:
-    """The one line saying a page cut rows off: which rows it shows and how to read on.
-
-    Text output ends it with the next page's command; JSON keeps that command in
-    ``pagination.next_command`` alone.
-    """
-
-    pagination = page_fields["pagination"]
-    if not pagination.get("has_more"):
-        return None
-    limit = result.pagination.limit
-    first = (result.pagination.page - 1) * limit + 1
-    line = f"Rows {first}-{first + shown - 1} shown; more match."
-    if limit < MAX_PAGE_LIMIT:
-        line += f" --limit reads up to {MAX_PAGE_LIMIT} per page."
-    if not pagination.get("next_command"):
-        return f"{line} Add --page {pagination['next_page']} --limit {limit} to continue."
-    return f"{line} Next page: {pagination['next_command']}" if with_command else line
-
-
 def cmd_data_query(args):
-    from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
+    from vibe.cli_data_runs import cmd_data_query as _impl
 
-    try:
-        sql = getattr(args, "sql", None)
-        sql_file = getattr(args, "sql_file", None)
-        if sql_file:
-            sql = sys.stdin.read() if sql_file == "-" else Path(sql_file).read_text(encoding="utf-8")
-        page_request = _page_request_from_args(args, help_command="vibe data query --help")
-        result = run_read_only_query(
-            sql or "", page_request=page_request,
-            user_context=caller_resource_user_context(caller_context_from_env()),
-        )
-        command = ["vibe", "data", "query"]
-        if getattr(args, "sql", None):
-            _add_optional_arg(command, "--sql", getattr(args, "sql", None))
-        elif sql_file and sql_file != "-":
-            _add_optional_arg(command, "--sql-file", sql_file)
-        text_format = getattr(args, "format", "json") == "text"
-        if text_format:
-            command.extend(["--format", "text"])
-        max_chars = getattr(args, "max_chars", DATA_QUERY_MAX_CHARS)
-        if max_chars != DATA_QUERY_MAX_CHARS:
-            command.extend(["--max-chars", str(max_chars)])
-        rows, cut = _bounded_query_rows(result.rows, max_chars)
-        cut_note = (
-            f"{cut} value(s) cut at {max_chars} characters (marked …[+N chars]); "
-            "read them whole with --max-chars 0, or around a term with excerpt(column, 'term')."
-            if cut
-            else None
-        )
-        omit_next_command = bool(sql_file == "-")
-        page_fields = _paginated_fields(
-            result.pagination,
-            command=command,
-            include_next_command=not omit_next_command,
-        )
-        more = _query_more_rows_message(result, len(rows), page_fields, with_command=text_format)
-        if more:
-            page_fields["message"] = more
-        if text_format:
-            print(_query_records_text(result, page_fields, rows=rows, cut_note=cut_note))
-            return 0
-        _print_cli_payload(
-            "data_query",
-            columns=result.columns,
-            rows=rows,
-            **({"truncated_values": cut, "truncation": cut_note} if cut else {}),
-            **page_fields,
-        )
-        return 0
-    except ReadOnlyQueryError as exc:
-        _print_task_error(
-            TaskCliError(str(exc), code=exc.code, hint=exc.hint, help_command="vibe data query --help")
-        )
-        return 1
-    except Exception as exc:
-        _print_task_error(exc, help_command="vibe data query --help")
-        return 1
+    return _impl(args)
 
 
 def cmd_data_cache(args):
-    """Summarize Vibey cache behavior from read-only diagnostic views."""
-    from storage.read_only_query import ReadOnlyQueryError
+    from vibe.cli_data_runs import cmd_data_cache as _impl
 
-    help_command = "vibe data cache --help"
-    try:
-        now = datetime.now(timezone.utc)
-        since_text = _parse_cli_time_filter(
-            getattr(args, "since", None) or "7d", field_name="--since", help_command=help_command
-        )
-        until_text = _parse_cli_time_filter(
-            getattr(args, "until", None), field_name="--until", help_command=help_command
-        )
-        since = datetime.fromisoformat(since_text.replace("Z", "+00:00")) if since_text else now - timedelta(days=7)
-        until = datetime.fromisoformat(until_text.replace("Z", "+00:00")) if until_text else now
-        if since.tzinfo is None:
-            since = since.replace(tzinfo=timezone.utc)
-        if until.tzinfo is None:
-            until = until.replace(tzinfo=timezone.utc)
-        since = since.astimezone(timezone.utc)
-        until = until.astimezone(timezone.utc)
-        if until <= since:
-            raise TaskCliError("--until must be later than --since", code="invalid_time_range", help_command=help_command)
-        from core.handlers.cache_metrics import report
-        from storage.cache_window import DEFAULT_LOOKBACK_HOURS, cache_window_sql
-
-        bounded = getattr(args, 'creation_window', False)
-        hours = getattr(args, 'lookback_hours', None)
-        emit_sql = getattr(args, 'print_sql', False)
-        if (hours is not None or emit_sql) and not bounded:
-            raise TaskCliError("--lookback-hours and --print-sql require --creation-window", code="invalid_time_range", help_command=help_command)
-        hours = DEFAULT_LOOKBACK_HOURS if hours is None else hours
-        if emit_sql:
-            print(cache_window_sql(since, until, session_id=args.session_id, model=args.model, lookback_hours=hours))
-            return 0
-        payload = report(
-            creation_window=bounded, lookback_hours=hours,
-            since=since,
-            until=until,
-            session_id=getattr(args, "session_id", None),
-            model=getattr(args, "model", None),
-            user_context=caller_resource_user_context(caller_context_from_env()),
-            db_path=paths.get_sqlite_state_path(),
-        )
-        _print_cli_payload("data_cache", **payload)
-        return 0
-    except ReadOnlyQueryError as exc:
-        _print_task_error(TaskCliError(str(exc), code=exc.code, hint=exc.hint, help_command=help_command))
-        return 1
-    except Exception as exc:
-        _print_task_error(exc, help_command=help_command)
-        return 1
+    return _impl(args)
 
 
 # Session commands: list/get are read-only; update changes title, visibility or scope placement.
@@ -14097,166 +11879,15 @@ def cmd_vault_key_import(args):
 
 
 def cmd_watch_add(args):
-    return _control_command("watch.add", args)
+    from vibe.cli_watch import cmd_watch_add as _impl
+
+    return _impl(args)
 
 
 def _watch_add(args, invocation: _ServiceInvocation):
-    """Create the Watch, then hand back its startup confirmation to await."""
+    from vibe.cli_watch import _watch_add as _impl
 
-    stores = invocation.stores
-    reserved_session_id: Optional[str] = None
-    try:
-        caller_context = caller_context_from_env(invocation.caller_env)
-        caller_user_context = caller_resource_user_context(caller_context)
-        # The defaulted target is the definition's ``session_id``; no notice repeats it.
-        _apply_caller_session_default(args, caller_context)
-        session_policy = _validate_definition_session_policy(
-            args,
-            schedule_type="watch",
-            help_command="vibe watch add --help",
-            allow_caller_session_default=caller_context is not None,
-        )
-        scope_key = _resolve_definition_scope_key(args, caller_context=caller_context, help_command="vibe watch add --help")
-        command, shell_command = _resolve_watch_command(args, help_command="vibe watch add --help")
-        session_id = _resolve_session_target_args(
-            args,
-            required=session_policy == "existing",
-            help_command="vibe watch add --help",
-        )
-        session_key = ""
-        # Same gate as ``vibe task add``: the waiter's hook is a turn in this
-        # Session, replayed later under the authority stored with the Watch.
-        command_target = _require_cli_turn_authority(
-            session_id,
-            session_key=session_key,
-            help_command="vibe watch add --help",
-        )
-        agent_resolution = _resolve_agent_target(
-            agent_name=getattr(args, "agent", None),
-            session_id=session_id,
-            session_key=session_key or scope_key or "",
-            help_command="vibe watch add --help",
-            agent_store=stores.agent_store,
-        )
-        agent = agent_resolution.agent
-        agent_name = agent.name if agent else None
-        expected_enabled_agent_id, expected_reference_agent_id = _agent_write_guard_ids(
-            agent_resolution
-        )
-        cwd = _resolve_watch_cwd(
-            args.cwd,
-            help_command="vibe watch add --help",
-            default_to_invocation=True,
-            invocation_cwd=invocation.cwd,
-            invocation_home=invocation.home,
-        )
-        session_workdir = (
-            _resolve_definition_session_cwd(
-                explicit_cwd=getattr(args, "cwd", None),
-                existing_cwd=None,
-                session_policy=session_policy,
-                scoped_session=_has_modern_scope_target(args),
-                help_command="vibe watch add --help",
-                invocation_cwd=invocation.cwd,
-                invocation_home=invocation.home,
-            )
-            if session_policy != "existing"
-            else None
-        )
-        # See ``vibe task add``: where the stored Watch's hook will land.
-        _require_cli_target_placement(command_target, agent=agent, agent_name=agent_name)
-        if session_policy == "create_per_run":
-            _require_cli_placement_authority(
-                scope_key or "",
-                agent=agent,
-                agent_name=agent_name,
-            )
-        elif session_policy == "create_once":
-            session_id = _reserve_definition_session(
-                agent_name=agent_name,
-                agent_id=agent.id if agent else None,
-                deliver_key=scope_key or "",
-                workdir=session_workdir,
-                help_command="vibe watch add --help",
-                require_enabled_agent=expected_enabled_agent_id is not None,
-                expected_reference_agent_id=expected_reference_agent_id,
-                agent_store=stores.agent_store,
-            )
-            reserved_session_id = session_id
-        session_target, delivery_target = _validate_definition_delivery_target(
-            session_policy=session_policy,
-            session_id=session_id,
-            session_key=session_key,
-            post_to=None,
-            deliver_key=None,
-            scope_key=scope_key,
-            help_command="vibe watch add --help",
-        )
-
-        mode = "forever" if args.forever else "once"
-        _validate_watch_timing(
-            timeout_seconds=float(args.timeout),
-            retry_delay_seconds=float(args.retry_delay),
-            lifetime_timeout_seconds=float(args.lifetime_timeout),
-            help_command="vibe watch add --help",
-        )
-        message = _resolve_optional_message_input(
-            args,
-            help_command="vibe watch add --help",
-            example_command="vibe watch add --session-id sesk8m4q2p7x --message 'Continue when the waiter finishes.'",
-        )
-
-        retry_exit_codes = sorted(set(args.retry_exit_code or [DEFAULT_RETRY_EXIT_CODE]))
-        store = stores.watch_store
-        watch = store.add_watch(
-            name=_normalize_watch_name(getattr(args, "name", None)),
-            session_key=session_key,
-            session_id=session_id,
-            command=command,
-            shell_command=shell_command,
-            prefix=None,
-            message=message,
-            cwd=cwd,
-            mode=mode,
-            timeout_seconds=float(args.timeout),
-            lifetime_timeout_seconds=float(args.lifetime_timeout),
-            retry_exit_codes=retry_exit_codes,
-            retry_delay_seconds=float(args.retry_delay),
-            post_to=None,
-            deliver_key=None,
-            agent_name=agent_name,
-            session_policy=session_policy,
-            metadata=_definition_metadata_with_scope(caller_context, scope_id=scope_key, session_workdir=session_workdir),
-            expected_enabled_agent_id=expected_enabled_agent_id,
-            expected_reference_agent_id=expected_reference_agent_id,
-            user_context=caller_user_context,
-        )
-        reserved_session_id = None
-    except Exception:
-        if reserved_session_id:
-            _release_cli_session_reservation(
-                reserved_session_id,
-                reason="watch creation failed before its Session reservation was adopted",
-            )
-        raise
-    runtime_store = stores.watch_runtime_store
-    # Lent here, in the worker: opening the reader is SQLite work the loop must not do.
-    reader = stores.definition_reader
-
-    async def confirm_startup() -> dict:
-        # The Watch exists from here on: a failed or unconfirmed startup is a
-        # completed command reporting an error, never an unexecuted one. The wait
-        # keeps its whole computed bound, however many waiters are recovering.
-        started, runtime_entry = await _wait_for_watch_startup(store, runtime_store, watch.id, reader=reader)
-
-        def payload() -> dict:
-            warnings = _collect_target_warnings(session_target, delivery_target)
-            watch_payload = _watch_mutation_payload(started, runtime_entry, reader)
-            return _definition_payload(watch_payload, warnings=warnings)
-
-        return await asyncio.to_thread(payload)
-
-    return confirm_startup
+    return _impl(args, invocation)
 
 
 def _watch_list_payload(
@@ -14267,24 +11898,9 @@ def _watch_list_payload(
     page_request: PageRequest = PageRequest(),
     reader: SQLiteBackgroundTaskStore | None = None,
 ) -> dict:
-    with _definition_read_store(reader) as store:
-        page_result = store.list_watches_page(
-            query=query,
-            session_id=scope.session_id,
-            page_request=page_request,
-            include_successful_finished=include_finished,
-            enabled_first=True,
-        )
-    command = ["vibe", "watch", "list", *scope.command_args()]
-    if include_finished:
-        command.append("--include-finished")
-    _add_optional_arg(command, "--q", query)
-    return _definition_list_payload(
-        page_result,
-        payload_for_item=lambda watch: _watch_projection_payload(watch, brief=True),
-        command=command,
-        scope=scope,
-    )
+    from vibe.cli_watch import _watch_list_payload as _impl
+
+    return _impl(scope=scope, include_finished=include_finished, query=query, page_request=page_request, reader=reader)
 
 
 def cmd_watch_list(
@@ -14294,467 +11910,51 @@ def cmd_watch_list(
     query: Optional[str] = None,
     page_request: PageRequest = PageRequest(),
 ):
-    print(
-        _json_text(
-            _watch_list_payload(
-                scope=scope,
-                include_finished=include_finished,
-                query=query,
-                page_request=page_request,
-            ),
-            stream=sys.stdout,
-        )
-    )
-    return 0
+    from vibe.cli_watch import cmd_watch_list as _impl
+
+    return _impl(scope=scope, include_finished=include_finished, query=query, page_request=page_request)
 
 
 def cmd_watch_show(watch_id: str, *, brief: bool = False):
-    with _definition_read_store() as store:
-        watch = store.get_watch(watch_id, include_removed=True)
-    if watch is None:
-        _print_task_error(_missing_definition_error("watch", watch_id, action="show"))
-        return 1
-    watch_payload = _watch_projection_payload(watch, brief=brief)
-    _print_definition_payload(watch_payload)
-    return 0
+    from vibe.cli_watch import cmd_watch_show as _impl
+
+    return _impl(watch_id, brief=brief)
 
 
 def cmd_watch_set_enabled(watch_id: str, enabled: bool):
-    return _control_command("watch.resume" if enabled else "watch.pause", argparse.Namespace(watch_id=watch_id))
+    from vibe.cli_watch import cmd_watch_set_enabled as _impl
+
+    return _impl(watch_id, enabled)
 
 
 def _watch_set_enabled(watch_id: str, enabled: bool, invocation: _ServiceInvocation) -> dict:
-    from storage.background import DefinitionWriteConflict, JobWatchResumeRefused
+    from vibe.cli_watch import _watch_set_enabled as _impl
 
-    stores = invocation.stores
-    store = stores.watch_store
-    watch = store.get_watch(watch_id)
-    if watch is None:
-        action = "resume" if enabled else "pause"
-        raise _missing_definition_error("watch", watch_id, action=action, reader=stores.definition_reader)
-    try:
-        updated = store.set_enabled(watch_id, enabled)
-    except JobWatchResumeRefused as exc:
-        raise TaskCliError(
-            i18n_t("error.jobWatchResumeRefused.message"),
-            code=exc.code,
-            hint=i18n_t("error.jobWatchResumeRefused.hint", id=watch_id),
-            help_command=f"vibe watch remove {watch_id}",
-            details={"watch_id": watch_id},
-        ) from exc
-    except DefinitionWriteConflict as exc:
-        raise _definition_conflict_cli_error(
-            exc,
-            help_command="vibe watch list",
-            details={"watch_id": watch_id},
-        ) from exc
-    runtime_entry = stores.watch_runtime_store.load().get("watches", {}).get(updated.id)
-    return _definition_payload(_watch_mutation_payload(updated, runtime_entry, stores.definition_reader))
+    return _impl(watch_id, enabled, invocation)
 
 
 def cmd_watch_update(args):
-    return _control_command("watch.update", args)
+    from vibe.cli_watch import cmd_watch_update as _impl
+
+    return _impl(args)
 
 
 def _watch_update(args, invocation: _ServiceInvocation) -> dict:
-    from core.scheduled_tasks import BINDING_FOLLOWS_SESSION_METADATA_KEY
-    from core.watches import JobWatchUpdateRefused
-    from storage.background import DefinitionWriteConflict
+    from vibe.cli_watch import _watch_update as _impl
 
-    stores = invocation.stores
-    reserved_session_id: Optional[str] = None
-    try:
-        store = stores.watch_store
-        watch = store.get_watch(args.watch_id)
-        if watch is None:
-            raise _missing_definition_error("watch", args.watch_id, action="update", reader=stores.definition_reader)
-        expected_state = store._read_state(watch)
-
-        if getattr(args, "reset_delivery", False) and (
-            getattr(args, "scope_id", None) is not None
-            or bool(getattr(args, "same_scope", False))
-        ):
-            raise TaskCliError(
-                "use either --reset-delivery or a new delivery flag, not both",
-                code="conflicting_delivery_target",
-                hint="Pass --reset-delivery to clear delivery overrides, or pass --scope-id/--same-scope to replace placement.",
-                help_command="vibe watch update --help",
-            )
-        caller_context = caller_context_from_env(invocation.caller_env)
-        caller_user_context = caller_resource_user_context(caller_context)
-        scope_arg_present = (getattr(args, "scope_id", None) is not None) or bool(getattr(args, "same_scope", False))
-        if scope_arg_present and not (
-            bool(getattr(args, "create_session", False)) or bool(getattr(args, "create_session_per_run", False))
-        ):
-            raise TaskCliError(
-                "scope placement flags only apply when creating Sessions",
-                code="scope_without_session_creation",
-                hint="Use --create-session or --create-session-per-run with --scope-id/--same-scope, or omit the scope placement flag.",
-                help_command="vibe watch update --help",
-            )
-        requested_scope_key = _resolve_definition_scope_key(
-            args,
-            caller_context=caller_context,
-            help_command="vibe watch update --help",
-        )
-        if getattr(args, "name", None) is not None and getattr(args, "clear_name", False):
-            raise TaskCliError(
-                "use either --name or --clear-name, not both",
-                code="conflicting_name_update",
-                hint="Pass a new name with --name, or remove the stored name with --clear-name.",
-                help_command="vibe watch update --help",
-            )
-        if getattr(args, "clear_name", False):
-            name = None
-        elif getattr(args, "name", None) is not None:
-            name = _normalize_watch_name(args.name, help_command="vibe watch update --help")
-        else:
-            name = watch.name
-
-        session_id_update = _resolve_session_target_args(
-            args,
-            required=False,
-            help_command="vibe watch update --help",
-        )
-        if session_id_update is not None:
-            session_id = session_id_update
-            session_key = ""
-        else:
-            session_id = watch.session_id
-            session_key = watch.session_key
-        if getattr(args, "reset_delivery", False):
-            post_to = None
-            deliver_key = None
-        else:
-            post_to = watch.post_to
-            deliver_key = watch.deliver_key
-        metadata = dict(watch.metadata or {})
-        if requested_scope_key:
-            metadata["session_scope_id"] = requested_scope_key
-        elif scope_arg_present:
-            metadata.pop("session_scope_id", None)
-
-        command = list(watch.command)
-        shell_command = watch.shell_command
-        waiter_command = getattr(args, "waiter_command", None)
-        if waiter_command == ["--"]:
-            waiter_command = []
-        if getattr(args, "shell", None) is not None or waiter_command:
-            command, shell_command = _resolve_watch_command(args, help_command="vibe watch update --help")
-        prefix = watch.prefix
-        message_changed = any(
-            getattr(args, name, None) is not None
-            for name in ("message", "message_file")
-        )
-        if message_changed:
-            message = _resolve_optional_message_input(
-                args,
-                help_command="vibe watch update --help",
-                example_command=f"vibe watch update {args.watch_id}",
-            )
-        else:
-            message = getattr(watch, "message", None) or watch.prefix
-        # Same three durable Agent-authority states ``vibe task update`` keeps, on the
-        # sibling definition command. Rejected rather than silently resolved, exactly
-        # as ``--name`` / ``--clear-name`` above: the two flags mean opposite things
-        # and the pair honours neither -- ``--clear-agent`` wins for ``agent_name``
-        # (-> None) while the mere PRESENCE of ``--agent`` POPS the
-        # follow-the-session marker, so the definition looks like "no Agent pinned and
-        # not following its Session" and the resolve below writes today's scope /
-        # default Agent back as a hard pin (HFR-255, HFR-256).
-        if getattr(args, "agent", None) is not None and getattr(args, "clear_agent", False):
-            raise TaskCliError(
-                "use either --agent or --clear-agent, not both",
-                code="conflicting_agent_update",
-                hint=(
-                    "Pin an Agent with --agent, or hand Agent authority back to the bound "
-                    "Session with --clear-agent."
-                ),
-                help_command="vibe watch update --help",
-            )
-        if getattr(args, "clear_agent", False):
-            agent_name = None
-        elif getattr(args, "agent", None) is not None:
-            agent_name = _validate_agent_name_arg(args.agent, agent_store=stores.agent_store)
-        else:
-            agent_name = watch.agent_name
-
-        # "Follow the bound Session's Agent" is a durable state (set by
-        # ``--clear-agent``, or by a reset rebind on a ``create_once`` definition),
-        # not merely a missing ``agent_name``. An explicit ``--agent`` is the user
-        # pinning again, so it ends the state.
-        explicit_agent_requested = getattr(args, "agent", None) is not None
-        if explicit_agent_requested:
-            metadata.pop(BINDING_FOLLOWS_SESSION_METADATA_KEY, None)
-        elif getattr(args, "clear_agent", False):
-            metadata[BINDING_FOLLOWS_SESSION_METADATA_KEY] = True
-        cwd = (
-            None
-            if getattr(args, "clear_cwd", False)
-            else (
-                _resolve_watch_cwd(
-                    getattr(args, "cwd", None),
-                    help_command="vibe watch update --help",
-                    invocation_cwd=invocation.cwd,
-                    invocation_home=invocation.home,
-                )
-                if getattr(args, "cwd", None) is not None
-                else watch.cwd
-            )
-        )
-        mode = "forever" if getattr(args, "forever", False) else ("once" if getattr(args, "once", False) else watch.mode)
-        timeout_seconds = float(args.timeout) if getattr(args, "timeout", None) is not None else watch.timeout_seconds
-        lifetime_timeout_seconds = (
-            float(args.lifetime_timeout)
-            if getattr(args, "lifetime_timeout", None) is not None
-            else watch.lifetime_timeout_seconds
-        )
-        retry_delay_seconds = (
-            float(args.retry_delay) if getattr(args, "retry_delay", None) is not None else watch.retry_delay_seconds
-        )
-        retry_exit_codes = (
-            sorted(set(args.retry_exit_code))
-            if getattr(args, "retry_exit_code", None) is not None
-            else list(watch.retry_exit_codes)
-        )
-        _validate_watch_timing(
-            timeout_seconds=timeout_seconds,
-            retry_delay_seconds=retry_delay_seconds,
-            lifetime_timeout_seconds=lifetime_timeout_seconds,
-            help_command="vibe watch update --help",
-        )
-        session_policy = _definition_session_policy_for_update(
-            args,
-            current_policy=watch.session_policy,
-            current_schedule_type="watch",
-            next_schedule_type="watch",
-            help_command="vibe watch update --help",
-        )
-        if session_policy == "create_per_run":
-            session_id, session_key = None, ""
-        creates_future_session = not _update_retains_existing_session(
-            session_policy,
-            stored_session_id=session_id,
-            create_session=bool(getattr(args, "create_session", False)),
-        )
-        # ...and therefore whether a Session can still own the Agent choice.
-        follows_session_agent = _follows_session_agent_after_update(
-            metadata,
-            session_policy=session_policy,
-        )
-        command_target = _CommandTarget()
-        if not creates_future_session:
-            # The effective target, named or inherited -- see ``vibe task update``.
-            command_target = _require_cli_turn_authority(
-                session_id,
-                session_key=session_key,
-                help_command="vibe watch update --help",
-            )
-        session_workdir = (
-            _resolve_definition_session_cwd(
-                explicit_cwd=getattr(args, "cwd", None),
-                existing_cwd=None
-                if getattr(args, "clear_cwd", False)
-                else (str(metadata.get("session_workdir") or "").strip() or None),
-                session_policy=session_policy,
-                scoped_session=_has_modern_scope_target(args) or bool(str(metadata.get("session_scope_id") or "").strip()),
-                help_command="vibe watch update --help",
-                invocation_cwd=invocation.cwd,
-                invocation_home=invocation.home,
-            )
-            if creates_future_session
-            else None
-        )
-        scope_key = requested_scope_key or str(metadata.get("session_scope_id") or "").strip() or _legacy_scope_key_from_target(deliver_key)
-        if session_policy == "create_once" and not scope_key:
-            raise TaskCliError(
-                "--scope-id or --same-scope is required when a stored definition creates one reusable Session",
-                code="missing_delivery_target",
-                hint="Pass --scope-id <scopes.id>, or run from an Avibe Agent Session and pass --same-scope.",
-                help_command="vibe watch update --help",
-            )
-        agent_resolution = _AgentTargetResolution(None, False)
-        # See ``vibe task update``: the reservation writer reads this on the
-        # follow-the-Session branch too, where nothing else binds it.
-        agent = None
-        if follows_session_agent and not explicit_agent_requested:
-            # Deliberately resolves NOTHING. Re-resolving here would write today's
-            # scope/default Agent back onto a definition whose Agent authority now
-            # belongs to its bound Session, and the pin wins over the Session row at
-            # dispatch -- so an unrelated ``--name`` edit would silently move every
-            # future watch hook onto a different Agent. The reservation below still
-            # resolves and admits the Agent it gives the Session it creates.
-            pass
-        elif agent_name is None and session_policy != "existing":
-            agent_resolution = _resolve_agent_target(
-                agent_name=None,
-                session_id=None,
-                session_key=scope_key,
-                help_command="vibe watch update --help",
-                agent_store=stores.agent_store,
-            )
-            agent = agent_resolution.agent
-            agent_name = agent.name if agent else None
-        elif agent_name is not None or session_id or session_key:
-            agent_resolution = _resolve_agent_target(
-                agent_name=agent_name,
-                session_id=session_id,
-                session_key=session_key,
-                help_command="vibe watch update --help",
-                existing_agent_reference=not explicit_agent_requested,
-                agent_store=stores.agent_store,
-            )
-            agent = agent_resolution.agent
-            agent_name = agent.name if agent else None
-        expected_enabled_agent_id, expected_reference_agent_id = _agent_write_guard_ids(
-            agent_resolution
-        )
-        # See ``vibe task add``: the effective target's placement, once the Agent
-        # this edit selects is known.
-        _require_cli_target_placement(
-            command_target,
-            agent=agent_resolution.agent,
-            agent_name=agent_name,
-        )
-        if session_policy == "create_per_run":
-            _require_cli_placement_authority(
-                scope_key,
-                agent=agent_resolution.agent,
-                agent_name=agent_name,
-            )
-        elif session_policy == "create_once" and (
-            getattr(args, "create_session", False) or not session_id
-        ):
-            session_id = _reserve_definition_session(
-                agent_name=agent_name,
-                agent_id=agent.id if agent else None,
-                deliver_key=scope_key,
-                workdir=session_workdir,
-                help_command="vibe watch update --help",
-                require_enabled_agent=expected_enabled_agent_id is not None,
-                expected_reference_agent_id=expected_reference_agent_id,
-                agent_store=stores.agent_store,
-            )
-            reserved_session_id = session_id
-            session_key = ""
-        if session_workdir:
-            metadata["session_workdir"] = session_workdir
-        else:
-            metadata.pop("session_workdir", None)
-        session_target, delivery_target = _validate_definition_update_delivery_target(
-            session_policy=session_policy,
-            session_id=session_id,
-            session_key=session_key,
-            post_to=post_to,
-            deliver_key=deliver_key,
-            scope_key=scope_key,
-            help_command="vibe watch update --help",
-        )
-
-        changes = {
-            "name": name,
-            "session_id": session_id,
-            "session_key": session_key,
-            "agent_name": agent_name,
-            "session_policy": session_policy,
-            "command": command,
-            "shell_command": shell_command,
-            "prefix": prefix,
-            "message": message,
-            "cwd": cwd,
-            "mode": mode,
-            "timeout_seconds": timeout_seconds,
-            "lifetime_timeout_seconds": lifetime_timeout_seconds,
-            "retry_exit_codes": retry_exit_codes,
-            "retry_delay_seconds": retry_delay_seconds,
-            "post_to": post_to,
-            "deliver_key": deliver_key,
-            "metadata": metadata,
-        }
-        current = {
-            "name": watch.name,
-            "session_id": watch.session_id,
-            "session_key": watch.session_key,
-            "agent_name": watch.agent_name,
-            "session_policy": watch.session_policy,
-            "command": watch.command,
-            "shell_command": watch.shell_command,
-            "prefix": watch.prefix,
-            "message": getattr(watch, "message", None) or watch.prefix,
-            "cwd": watch.cwd,
-            "mode": watch.mode,
-            "timeout_seconds": watch.timeout_seconds,
-            "lifetime_timeout_seconds": watch.lifetime_timeout_seconds,
-            "retry_exit_codes": watch.retry_exit_codes,
-            "retry_delay_seconds": watch.retry_delay_seconds,
-            "post_to": watch.post_to,
-            "deliver_key": watch.deliver_key,
-            "metadata": watch.metadata,
-        }
-        if changes == current:
-            raise TaskCliError(
-                "no watch fields were changed",
-                code="no_watch_changes",
-                hint="Pass at least one field to update, such as --name, --shell, --timeout, --session-id, or --scope-id.",
-                help_command="vibe watch update --help",
-                details={"watch_id": args.watch_id},
-            )
-
-        updated = store.update_watch(
-            args.watch_id,
-            **changes,
-            expected_state=expected_state,
-            expected_enabled_agent_id=expected_enabled_agent_id,
-            expected_reference_agent_id=expected_reference_agent_id,
-            user_context=caller_user_context,
-        )
-        reserved_session_id = None
-        runtime_entry = stores.watch_runtime_store.load().get("watches", {}).get(updated.id)
-        warnings = _collect_target_warnings(session_target, delivery_target)
-        watch_payload = _watch_mutation_payload(updated, runtime_entry, stores.definition_reader)
-        return _definition_payload(watch_payload, warnings=warnings)
-    except JobWatchUpdateRefused as exc:
-        if reserved_session_id:
-            _release_cli_session_reservation(
-                reserved_session_id,
-                reason="watch update failed before its Session reservation was adopted",
-            )
-        raise TaskCliError(
-            "This Watch waits on a command that is already running, so only its name, message, and lifetime can be changed.",
-            code=exc.code,
-            hint=f"Its Session, Agent, delivery, and command were fixed when the command was handed over. Change the name, message, or lifetime with `vibe watch update {exc.watch_id}`.",
-            help_command="vibe watch update --help",
-            details={"watch_id": exc.watch_id},
-        ) from exc
-    except DefinitionWriteConflict as exc:
-        if reserved_session_id:
-            _release_cli_session_reservation(
-                reserved_session_id,
-                reason="watch update failed before its Session reservation was adopted",
-            )
-        raise _definition_conflict_cli_error(
-            exc,
-            help_command="vibe watch update --help",
-            details={"watch_id": getattr(args, "watch_id", exc.definition_id)},
-        ) from exc
-    except Exception:
-        if reserved_session_id:
-            _release_cli_session_reservation(
-                reserved_session_id,
-                reason="watch update failed before its Session reservation was adopted",
-            )
-        raise
+    return _impl(args, invocation)
 
 
 def cmd_watch_remove(watch_id: str):
-    return _control_command("watch.remove", argparse.Namespace(watch_id=watch_id))
+    from vibe.cli_watch import cmd_watch_remove as _impl
+
+    return _impl(watch_id)
 
 
 def _watch_remove(watch_id: str, invocation: _ServiceInvocation) -> dict:
-    stores = invocation.stores
-    if not stores.watch_store.remove_watch(watch_id):
-        raise _missing_definition_error("watch", watch_id, action="remove", reader=stores.definition_reader)
-    return _cli_payload("run_definition", removed_id=watch_id)
+    from vibe.cli_watch import _watch_remove as _impl
+
+    return _impl(watch_id, invocation)
 
 
 def _add_dependency_download_failure(
@@ -18447,168 +15647,16 @@ def cmd_remote_direct(args):
     return 0 if result.get("ok") else 1
 
 
-def _show_page_result(
-    page,
-    *,
-    kind: str = "show_page",
-    message: str,
-    previous_payload: dict | None = None,
-    extra: dict | None = None,
-    include_annotation_guidance: bool = False,
-) -> dict:
-    from core.show_pages import show_page_payload
-
-    payload = _cli_payload(kind, **show_page_payload(page), message=message)
-    if previous_payload:
-        payload.update(previous_payload)
-    if extra:
-        payload.update(extra)
-    payload["next_actions"] = _show_page_next_actions(
-        payload,
-        include_annotation_guidance=include_annotation_guidance,
-    )
-    return payload
-
-
-def _show_page_next_actions(payload: dict, *, include_annotation_guidance: bool = False) -> list[str]:
-    session_id = payload.get("session_id") or "<session-id>"
-    visibility = payload.get("visibility")
-    actions = [
-        f"Use this local workspace internally: {payload.get('path')}",
-        "Do not send implementation details such as local paths to the user unless they ask for them.",
-    ]
-    active_url = payload.get("active_url")
-    if active_url:
-        actions.append(f"Send this URL to the user: {active_url}")
-    elif visibility == "offline":
-        actions.append(f"Bring the page online again with: vibe show update --session-id {session_id} --visibility private")
-    elif not payload.get("url_guidance"):
-        actions.append("No active URL is available right now.")
-    actions.append("Treat the Show Page as the primary collaboration surface; put meaningful updates there first.")
-    actions.append("Use visual thinking: diagrams, timelines, maps, comparisons, dashboards, or small prototypes when they help.")
-    actions.append("To update the page later, edit src/App.tsx or api/*.ts; the private page hot-reloads when open.")
-    if include_annotation_guidance:
-        actions.append("Annotations: users can mark up this page; see vibe show marks / reply / annotate.")
-    actions.append("For more options, run: vibe show --help")
-    return actions
-
-
-def _print_show_page_error(exc: Exception) -> None:
-    code = getattr(exc, "code", "show_page_failed")
-    payload = {
-        "schema_version": 1,
-        "ok": False,
-        "kind": "error",
-        "code": code,
-        "error": str(exc),
-        "help_command": getattr(exc, "help_command", None) or "vibe show --help",
-    }
-    hint = getattr(exc, "hint", None)
-    if hint:
-        payload["hint"] = hint
-    details = getattr(exc, "details", None)
-    if details:
-        payload["details"] = details
-    print(_json_text(payload, stream=sys.stderr), file=sys.stderr)
-
-
-def _load_show_page_store(*, read_only: bool = False):
-    from core.show_pages import ShowPageStore
-
-    if read_only:
-        _ensure_cli_sqlite_state()
-        return ShowPageStore(read_only=True)
-    return ShowPageStore()
-
-
-def _show_page_row(page_payload: Mapping[str, object]) -> dict:
-    """One Show Page as ``vibe show list`` prints it.
-
-    The row names the page, its visibility, the URL to share, and the workspace to
-    edit. ``vibe show status`` prints the rest: the private and public URLs behind
-    ``active_url``, access revision, share id, icon token, and history.
-    """
-
-    return _present_fields(
-        {key: page_payload.get(key) for key in ("session_id", "visibility", "active_url", "path", "updated_at")}
-    )
-
-
 def cmd_show_list(args):
-    from core.show_pages import avibe_cloud_connect_guidance, show_page_payload
+    from vibe.cli_show import cmd_show_list as _impl
 
-    store = _load_show_page_store(read_only=True)
-    try:
-        scope = _resolve_session_list_scope(args, help_command="vibe show list --help")
-        page_request = _page_request_from_args(args, help_command="vibe show list --help")
-        updated_after = _parse_cli_time_filter(
-            getattr(args, "updated_after", None),
-            field_name="--updated-after",
-            help_command="vibe show list --help",
-        )
-        updated_before = _parse_cli_time_filter(
-            getattr(args, "updated_before", None),
-            field_name="--updated-before",
-            help_command="vibe show list --help",
-        )
-        result = store.list_page(
-            visibility=getattr(args, "visibility", None),
-            session_id=scope.session_id,
-            updated_after=updated_after,
-            updated_before=updated_before,
-            query=getattr(args, "query", None),
-            page_request=page_request,
-        )
-        command = ["vibe", "show", "list", *scope.command_args()]
-        _add_optional_arg(command, "--visibility", getattr(args, "visibility", None))
-        _add_optional_arg(command, "--updated-after", updated_after)
-        _add_optional_arg(command, "--updated-before", updated_before)
-        _add_optional_arg(command, "--q", getattr(args, "query", None))
-        # Without a reachable URL every row lacks ``active_url`` for the same reason, so
-        # the guidance is said once, and only then.
-        url_guidance = avibe_cloud_connect_guidance()
-        _print_cli_payload(
-            "show_pages",
-            **scope.payload(),
-            count=len(result.items),
-            **({"visibility": args.visibility} if getattr(args, "visibility", None) else {}),
-            pages=[_show_page_row(show_page_payload(page)) for page in result.items],
-            **_paginated_fields(result, command=command),
-            **({"url_guidance": url_guidance} if url_guidance else {}),
-        )
-        return 0
-    except Exception as exc:
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        store.close()
+    return _impl(args)
 
 
 def cmd_show_path(args):
-    from core.show_pages import ensure_show_page_dir
-    from core.show_runtime import ShowRuntimeContext
+    from vibe.cli_show import cmd_show_path as _impl
 
-    store = _load_show_page_store()
-    try:
-        session_id = _resolve_caller_session_id(args, help_command="vibe show path --help")
-        page = store.ensure(session_id)
-        page_dir = ensure_show_page_dir(session_id)
-        _prewarm_show_page_session_best_effort(
-            session_id,
-            context=ShowRuntimeContext.PRIVATE.value,
-        )
-        payload = _show_page_result(
-            page,
-            message=f"Show Page workspace is ready at {page_dir}.",
-            include_annotation_guidance=True,
-        )
-        _print_json(payload)
-        return 0
-    except Exception as exc:
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        store.close()
+    return _impl(args)
 
 
 def _prewarm_show_page_session_best_effort(
@@ -18616,131 +15664,21 @@ def _prewarm_show_page_session_best_effort(
     *,
     context: str,
 ) -> None:
-    if _request_show_page_prewarm_best_effort(session_id, context=context) is None:
-        logger.debug("Show Page session prewarm skipped for %s", session_id)
+    from vibe.cli_show import _prewarm_show_page_session_best_effort as _impl
+
+    return _impl(session_id, context=context)
 
 
 def cmd_show_status(args):
-    from core.show_git import show_history_status
+    from vibe.cli_show import cmd_show_status as _impl
 
-    store = _load_show_page_store(read_only=True)
-    try:
-        session_id = _resolve_caller_session_id(args, help_command="vibe show status --help")
-        page = store.get(session_id)
-        if page is None:
-            raise TaskCliError(
-                "No Show Page exists for this session.",
-                code="show_page_not_found",
-                hint=f"Run `vibe show path --session-id {session_id}` to create the workspace.",
-                help_command="vibe show path --help",
-                details={"session_id": session_id},
-            )
-        if getattr(args, "brief", False):
-            from core.show_pages import show_page_payload
-
-            _print_json(_cli_payload("show_page", **_show_page_row(show_page_payload(page))))
-            return 0
-        payload = _show_page_result(
-            page,
-            message=f"Show Page is {page.visibility}.",
-            extra={
-                "history": show_history_status(session_id),
-                    },
-        )
-        _print_json(payload)
-        return 0
-    except Exception as exc:
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        store.close()
+    return _impl(args)
 
 
 def cmd_show_update(args):
-    from core.show_pages import public_url, show_page_payload
-    from core.show_runtime import ShowRuntimeContext
+    from vibe.cli_show import cmd_show_update as _impl
 
-    store = _load_show_page_store()
-    try:
-        extra: dict = {}
-        session_id = _resolve_caller_session_id(args, help_command="vibe show update --help")
-
-        if getattr(args, "rotate_share", False):
-            updated, previous_share_id = store.rotate_share(session_id)
-            extra = {
-                **extra,
-                "previous_public_url": public_url(previous_share_id),
-                "previous_share_id": previous_share_id,
-                "message_detail": "Previous public share URL was revoked.",
-            }
-            message = "Public share link rotated."
-        elif getattr(args, "share_id", None) is not None:
-            # ``is not None`` so an explicit empty --share-id reaches
-            # validate_share_id (a clear missing_share_id) instead of falling
-            # through to a confusing visibility error.
-            updated, previous_share_id = store.set_share_id(session_id, args.share_id)
-            extra = {
-                **extra,
-                "previous_share_id": previous_share_id,
-            }
-            if previous_share_id and previous_share_id != updated.share_id:
-                extra["previous_public_url"] = public_url(previous_share_id)
-                extra["message_detail"] = "Previous public share URL was revoked."
-            message = "Custom public link set."
-        else:
-            # Read the prior state for the transition message WITHOUT creating a
-            # page first: update_visibility owns the archived guard + ensure, so
-            # an archived/terminal session is rejected before any row (and its
-            # /show/ route) is materialized. rotate_share / set_share_id guard
-            # themselves the same way, so neither needs a pre-ensure either.
-            existing = store.get(session_id)
-            previous = show_page_payload(existing) if existing else None
-            previous_visibility = existing.visibility if existing else "private"
-            updated = store.update_visibility(session_id, args.visibility)
-            message = f"Show Page is now {updated.visibility}."
-            if previous_visibility == "private" and updated.visibility == "public":
-                extra["previous_private_url"] = previous["private_url"] if previous else None
-            elif previous_visibility == "public" and updated.visibility == "private":
-                extra["previous_public_url"] = previous["public_url"] if previous else None
-            elif updated.visibility == "offline":
-                extra["previous_active_url"] = previous["active_url"] if previous else None
-                message = "Show Page has been taken offline. Local files were not deleted."
-
-        if updated.visibility != "offline":
-            context = ShowRuntimeContext.SHARED if updated.visibility == "public" else ShowRuntimeContext.PRIVATE
-            _prewarm_show_page_session_best_effort(
-                updated.session_id,
-                context=context.value,
-            )
-        payload = _show_page_result(updated, message=message, extra=extra)
-        _print_json(payload)
-        return 0
-    except Exception as exc:
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        store.close()
-
-
-def _read_cli_text_argument(
-    *,
-    value: str | None,
-    file_path: str | None,
-    field_name: str,
-    help_command: str = "vibe show mark --help",
-) -> str:
-    if file_path:
-        source = sys.stdin.read() if file_path == "-" else Path(file_path).read_text(encoding="utf-8")
-        text = source.strip()
-    else:
-        text = (value or "").strip()
-    if not text:
-        raise TaskCliError(
-            f"{field_name} is required",
-            code="invalid_arguments",
-            help_command=help_command,
-        )
-    return text
+    return _impl(args)
 
 
 def _bound_local_ui_host(setup_host: str) -> str:
@@ -18795,185 +15733,27 @@ def _ui_show_events_host(config: V2Config) -> str:
 
 
 def _local_show_events_targets(session_id: str) -> list[_LocalShowEventsTarget]:
-    from config.v2_config import V2Config
-    from vibe import runtime
-    from urllib.parse import quote
+    from vibe.cli_show import _local_show_events_targets as _impl
 
-    try:
-        config = V2Config.load()
-    except Exception:
-        return []
-    status = runtime.read_status()
-    port = getattr(config.ui, "setup_port", None)
-    if not status.get("ui_pid") or not port:
-        return []
-    path = f"/api/show/sessions/{quote(session_id, safe='')}/events"
-    configured_host = _ui_show_events_host(config)
-    configured_url = f"http://{configured_host}:{int(port)}{path}"
-    if configured_host in {"127.0.0.1", "localhost", "[::1]"}:
-        return [_LocalShowEventsTarget(configured_url)]
-
-    loopback_url = f"http://127.0.0.1:{int(port)}{path}"
-    try:
-        ui_pid = int(status["ui_pid"])
-    except (TypeError, ValueError):
-        ui_pid = None
-    return [
-        _LocalShowEventsTarget(loopback_url, verify_ui_pid=ui_pid),
-        _LocalShowEventsTarget(configured_url),
-    ]
+    return _impl(session_id)
 
 
 def _local_show_events_url(session_id: str) -> str | None:
-    from config.v2_config import V2Config
-    from vibe import runtime
-    from urllib.parse import quote
+    from vibe.cli_show import _local_show_events_url as _impl
 
-    try:
-        config = V2Config.load()
-    except Exception:
-        return None
-    status = runtime.read_status()
-    port = getattr(config.ui, "setup_port", None)
-    if not status.get("ui_pid") or not port:
-        return None
-    return f"http://{_ui_show_events_host(config)}:{int(port)}/api/show/sessions/{quote(session_id, safe='')}/events"
-
-
-def _local_show_prewarm_targets(session_id: str) -> list[_LocalShowEventsTarget]:
-    return [
-        _LocalShowEventsTarget(
-            f"{target.url.rsplit('/', 1)[0]}/prewarm",
-            verify_ui_pid=target.verify_ui_pid,
-        )
-        for target in _local_show_events_targets(session_id)
-    ]
-
-
-def _show_prewarm_target_matches_ui_pid(url: str, expected_ui_pid: int | None) -> bool:
-    from urllib.parse import urlsplit, urlunsplit
-
-    if expected_ui_pid is None:
-        return False
-    parts = urlsplit(url)
-    status_url = urlunsplit((parts.scheme, parts.netloc, "/status", "", ""))
-    request = urllib.request.Request(status_url, method="GET", headers={"X-Vibe-Show-Client": "cli"})
-    try:
-        with urllib.request.urlopen(request, timeout=1) as response:
-            payload = json.loads(response.read().decode("utf-8") or "{}")
-    except Exception:
-        logger.debug("Failed to verify Show Page prewarm loopback target at %s", status_url, exc_info=True)
-        return False
-    try:
-        actual_ui_pid = int(payload.get("ui_pid"))
-    except (TypeError, ValueError):
-        return False
-    return actual_ui_pid == expected_ui_pid
-
-
-def _request_show_page_prewarm_best_effort(
-    session_id: str,
-    *,
-    context: str,
-) -> dict | None:
-    from core.show_pages import SHOW_CLI_EVENT_TOKEN_HEADER, show_cli_event_token
-
-    targets = _local_show_prewarm_targets(session_id)
-    if not targets:
-        return None
-    payload = {"context": context}
-    body = json.dumps(payload).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json",
-        "X-Vibe-Show-Client": "cli",
-        SHOW_CLI_EVENT_TOKEN_HEADER: show_cli_event_token(),
-    }
-    for target in targets:
-        if target.verify_ui_pid is not None and not _show_prewarm_target_matches_ui_pid(target.url, target.verify_ui_pid):
-            logger.debug("Skipping unverified Show Page prewarm loopback target at %s", target.url)
-            continue
-        url = target.url
-        request = urllib.request.Request(url, data=body, method="POST", headers=headers)
-        try:
-            with urllib.request.urlopen(request, timeout=3) as response:
-                data = json.loads(response.read().decode("utf-8") or "{}")
-                return data if isinstance(data, dict) else None
-        except Exception:
-            logger.debug("Failed to request Show Page prewarm from live UI at %s", url, exc_info=True)
-    return None
+    return _impl(session_id)
 
 
 def _reserve_dispatching_show_event(session_id: str, payload: dict) -> None:
-    """Write a dispatching Show event here, under this invocation's authority.
+    from vibe.cli_show import _reserve_dispatching_show_event as _impl
 
-    A dispatching event is deferred Agent work, and the controller rebuilds that
-    turn from the reservation rather than from whatever woke it. The live UI is a
-    separate process reached over a local token, so it would resolve a remote
-    caller as this machine's Owner and record the wrong authority. Reserving
-    first keeps the answer this invocation was admitted under; the POST that
-    follows replays the same event id, so the live path still owns publishing and
-    dispatch, and an unreachable UI still falls back exactly as before.
-
-    Non-dispatching events start no turn and have no deferred consumer, so they
-    stay on the single-write path.
-
-    This reservation is the only point where the caller's authority is still
-    known, so its failure is the command's failure. Falling through would hand
-    the same turn to the live UI or to the local fallback, and both would write
-    it again as this machine's Owner -- turning a refusal into an escalation and
-    a storage fault into an unstamped row. Either path may replay this
-    reservation once it exists; neither may create a second one after it did not.
-    """
-
-    from core.show_session_events import (
-        ShowSessionEventStore,
-        show_event_request_requests_dispatch,
-    )
-
-    if not show_event_request_requests_dispatch(payload):
-        return
-    store = ShowSessionEventStore()
-    try:
-        store.append(session_id, payload)
-    finally:
-        store.close()
+    return _impl(session_id, payload)
 
 
 def _post_show_event_to_live_ui(session_id: str, payload: dict) -> dict | None:
-    from core.show_pages import SHOW_CLI_EVENT_TOKEN_HEADER, show_cli_event_token
+    from vibe.cli_show import _post_show_event_to_live_ui as _impl
 
-    url = _local_show_events_url(session_id)
-    if not url:
-        return None
-    body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "X-Vibe-Show-Client": "cli",
-            SHOW_CLI_EVENT_TOKEN_HEADER: show_cli_event_token(),
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=3) as response:
-            parsed = json.loads(response.read().decode("utf-8"))
-    except TimeoutError:
-        return _resolve_show_event_after_ambiguous_live_timeout(session_id, payload)
-    except urllib.error.HTTPError:
-        return None
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, TimeoutError):
-            return _resolve_show_event_after_ambiguous_live_timeout(session_id, payload)
-        return None
-    except (OSError, json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    if parsed.get("dispatch_pending") is True:
-        return _resolve_show_event_after_ambiguous_live_timeout(session_id, payload)
-    return parsed.get("event") if parsed.get("ok") is True else None
+    return _impl(session_id, payload)
 
 
 def _resolve_show_event_after_ambiguous_live_timeout(
@@ -18982,35 +15762,15 @@ def _resolve_show_event_after_ambiguous_live_timeout(
     *,
     wait_seconds: float = 15.0,
 ) -> dict | None:
-    """Wait for acceptance, then let the caller replay the same reservation."""
-    from core.show_session_events import ShowSessionEventStore
-    from storage.delivery_states import ADMITTED_DELIVERY_STATES
-    event_id = payload.get("id")
-    if not isinstance(event_id, str) or not event_id:
-        return None
-    deadline = time.monotonic() + wait_seconds
-    store = ShowSessionEventStore()
-    try:
-        while True:
-            event = store.get_event(session_id, event_id)
-            if event is None:
-                return None
-            delivery = event.get("delivery")
-            if isinstance(delivery, dict):
-                state = delivery.get("state")
-                if state in ADMITTED_DELIVERY_STATES:
-                    return event
-                if state == "retired":
-                    return None
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.05)
-    finally:
-        store.close()
+    from vibe.cli_show import _resolve_show_event_after_ambiguous_live_timeout as _impl
+
+    return _impl(session_id, payload, wait_seconds=wait_seconds)
 
 
 def _post_show_mark_to_live_ui(session_id: str, payload: dict) -> dict | None:
-    return _post_show_event_to_live_ui(session_id, payload)
+    from vibe.cli_show import _post_show_mark_to_live_ui as _impl
+
+    return _impl(session_id, payload)
 
 
 def _post_session_activity_to_live_ui(
@@ -19077,479 +15837,46 @@ def _post_session_cli_event_to_live_ui(session_id: str, payload: dict) -> None:
         pass
 
 
-def _with_show_event_dispatch(payload: dict) -> dict:
-    if isinstance(payload.get("annotation"), dict):
-        return {**payload, "annotation": {**payload["annotation"], "dispatch": True}}
-    if isinstance(payload.get("payload"), dict):
-        return {**payload, "payload": {**payload["payload"], "dispatch": True}}
-    event_fields = {"type", "id", "session_id", "sessionId", "created_at", "createdAt", "anchor", "message"}
-    event_payload = {key: value for key, value in payload.items() if key not in event_fields}
-    return {**payload, "payload": {**event_payload, "dispatch": True}}
-
-
-def _read_event_json_argument(value: str | None, file_path: str | None) -> dict:
-    if value is None and file_path is None:
-        return {}
-    if value is not None and file_path is not None:
-        raise TaskCliError(
-            "use either --event-json or --event-json-file, not both",
-            code="conflicting_event_json_inputs",
-            help_command="vibe show event --help",
-        )
-    if file_path is not None:
-        raw = _read_cli_text_argument(
-            value=None,
-            file_path=file_path,
-            field_name="--event-json-file",
-            help_command="vibe show event --help",
-        )
-    else:
-        raw = value or ""
-        if raw.startswith("@"):
-            raw = _read_cli_text_argument(
-                value=None,
-                file_path=raw[1:],
-                field_name="--event-json",
-                help_command="vibe show event --help",
-            )
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise TaskCliError(
-            f"invalid event JSON: {exc}",
-            code="invalid_event_json",
-            help_command="vibe show event --help",
-        ) from exc
-    if not isinstance(payload, dict):
-        raise TaskCliError(
-            "event JSON must be an object",
-            code="invalid_event_json",
-            help_command="vibe show event --help",
-        )
-    return payload
-
-
-def _show_mark_target(args) -> str:
-    return _read_cli_text_argument(
-        value=args.target,
-        file_path=None,
-        field_name="target",
-        help_command="vibe show mark --help",
-    )
-
-
-def _record_show_mark_event(session_id: str, payload: dict, event_store) -> dict:
-    event = _post_show_mark_to_live_ui(session_id, payload)
-    return event if event is not None else event_store.append(session_id, payload)
-
-
-def _reply_target_from_annotation(annotation: dict) -> str:
-    anchor = annotation.get("anchor") if isinstance(annotation.get("anchor"), dict) else {}
-    payload = annotation.get("payload") if isinstance(annotation.get("payload"), dict) else {}
-    scope = str(payload.get("scope") or "default").strip() or "default"
-    for key in ("target", "selector"):
-        value = str(anchor.get(key) or "").strip()
-        if value:
-            return value
-    mark = str(anchor.get("mark") or "").strip()
-    if mark:
-        return f"mark-{scope}-{mark}"
-    anchor_id = str(anchor.get("id") or "").strip()
-    if anchor_id and anchor.get("kind") == "mark":
-        return f"mark-{scope}-{anchor_id}"
-    return f"annotation:{annotation['id']}"
-
-
-def _show_mark_body_head(body: object, *, limit: int = 80) -> str:
-    text = " ".join(str(body or "").split())
-    return text if len(text) <= limit else f"{text[: limit - 3]}..."
-
-
-def _show_mark_listing(mark: dict) -> dict:
-    return {
-        "id": mark.get("id"),
-        "kind": mark.get("kind"),
-        "target": mark.get("target"),
-        "body_head": _show_mark_body_head(mark.get("body")),
-        "read_state": mark.get("read_state") or "unread",
-    }
-
-
 def cmd_show_mark(args):
-    from core.show_pages import ShowPageStore
-    from core.show_session_events import ShowSessionEventStore, stable_assistant_mark_id
+    from vibe.cli_show import cmd_show_mark as _impl
 
-    page_store = ShowPageStore()
-    event_store = ShowSessionEventStore()
-    try:
-        session_id = _resolve_caller_session_id(args, help_command="vibe show mark --help")
-        page = page_store.ensure(session_id)
-        target = _show_mark_target(args)
-        body = _read_cli_text_argument(
-            value=args.message,
-            file_path=args.message_file,
-            field_name="--message",
-            help_command="vibe show mark --help",
-        )
-        scope = args.scope or "default"
-        mark_id = stable_assistant_mark_id(scope=scope, target=target)
-        replaced = any(
-            mark.get("kind") == "note" and mark.get("scope") == scope and mark.get("target") == target
-            for mark in event_store.active_marks(session_id)
-        )
-        payload = {
-            "type": "assistant.mark.created",
-            "mark": {
-                "id": mark_id,
-                "scope": scope,
-                "target": target,
-                "body": body,
-            },
-        }
-        # Either flag alone is a valid invocation -- the parser advertises them
-        # independently -- and `--anchor-text` is the one the chat transcript reads
-        # to tell the user where a mark landed, so nesting it under the selector
-        # dropped exactly the copy that locates the mark for a human.
-        anchor = {
-            key: value
-            for key, value in (("selector", args.anchor_selector), ("text", args.anchor_text))
-            if value
-        }
-        if anchor:
-            payload["anchor"] = anchor
-        event = _record_show_mark_event(session_id, payload, event_store)
-        result = _show_page_result(
-            page,
-            kind="show_mark",
-            message="Assistant mark replaced." if replaced else "Assistant mark recorded.",
-            extra={
-                        "event": event,
-                "event_id": event["id"],
-                "mark_id": mark_id,
-                "message_id": event.get("message_id"),
-                "replaced": replaced,
-            },
-        )
-        _print_json(result)
-        return 0
-    except Exception as exc:
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        page_store.close()
-        event_store.close()
+    return _impl(args)
 
 
 def cmd_show_reply(args):
-    from core.show_pages import ShowPageStore
-    from core.show_session_events import ShowSessionEventStore, stable_assistant_mark_id
+    from vibe.cli_show import cmd_show_reply as _impl
 
-    page_store = ShowPageStore()
-    event_store = ShowSessionEventStore()
-    try:
-        session_id = _resolve_caller_session_id(args, help_command="vibe show reply --help")
-        annotation = event_store.get_annotation_event(session_id, args.show_event_id)
-        if annotation is None:
-            recent_ids = event_store.recent_annotation_event_ids(session_id)
-            recent_text = ", ".join(recent_ids) if recent_ids else "none"
-            raise TaskCliError(
-                f"Annotation event {args.show_event_id!r} was not found in this session. "
-                f"Recent annotation event ids: {recent_text}.",
-                code="show_annotation_not_found",
-                hint="Use an event id dispatched for this Agent Session.",
-                help_command="vibe show reply --help",
-                details={"recent_annotation_event_ids": recent_ids},
-            )
-
-        page = page_store.ensure(session_id)
-        body = _read_cli_text_argument(
-            value=args.message,
-            file_path=args.message_file,
-            field_name="--message",
-            help_command="vibe show reply --help",
-        )
-        annotation_payload = annotation.get("payload") or {}
-        scope = str(annotation_payload.get("scope") or "default").strip() or "default"
-        target = _reply_target_from_annotation(annotation)
-        mark_id = stable_assistant_mark_id(scope=scope, reply_to=annotation["id"])
-        replaced = any(mark.get("replyTo") == annotation["id"] for mark in event_store.active_marks(session_id))
-        payload = {
-            "type": "assistant.mark.created",
-            "mark": {
-                "id": mark_id,
-                "scope": scope,
-                "target": target,
-                "body": body,
-                "replyTo": annotation["id"],
-            },
-            "anchor": dict(annotation.get("anchor") or {}),
-        }
-        event = _record_show_mark_event(session_id, payload, event_store)
-        replacement_notice = None
-        if replaced:
-            replacement_notice = "This annotation already had a reply; the active reply was replaced. Run: vibe show marks"
-        result = _show_page_result(
-            page,
-            kind="show_reply",
-            message="Show Page reply replaced." if replaced else "Show Page reply recorded.",
-            extra={
-                        "event": event,
-                "event_id": event["id"],
-                "mark_id": mark_id,
-                "reply_to": annotation["id"],
-                "replaced": replaced,
-                **({"replacement_notice": replacement_notice} if replacement_notice else {}),
-            },
-        )
-        _print_json(result)
-        return 0
-    except Exception as exc:
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        page_store.close()
-        event_store.close()
+    return _impl(args)
 
 
 def cmd_show_marks(args):
-    from core.show_session_events import ShowSessionEventStore
+    from vibe.cli_show import cmd_show_marks as _impl
 
-    _ensure_cli_sqlite_state()
-    event_store = ShowSessionEventStore(read_only=True)
-    try:
-        session_id = _resolve_caller_session_id(args, help_command="vibe show marks --help")
-        page_request = _page_request_from_args(args, help_command="vibe show marks --help")
-        marks = [_show_mark_listing(mark) for mark in event_store.active_marks(session_id)]
-        page = page_sequence(marks, page_request)
-        command = ["vibe", "show", "marks", "--session-id", session_id]
-        _print_cli_payload(
-            "show_marks",
-            session_id=session_id,
-            count=len(page.items),
-            marks=page.items,
-            **_paginated_fields(page, command=command),
-            )
-        return 0
-    except Exception as exc:
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        event_store.close()
+    return _impl(args)
 
 
 def cmd_show_unmark(args):
-    from core.show_session_events import ShowSessionEventStore
+    from vibe.cli_show import cmd_show_unmark as _impl
 
-    event_store = ShowSessionEventStore()
-    try:
-        session_id = _resolve_caller_session_id(args, help_command="vibe show unmark --help")
-        active_marks = event_store.active_marks(session_id)
-        results = []
-        succeeded = 0
-        for identifier in args.identifiers:
-            matches = [
-                mark for mark in active_marks if mark.get("id") == identifier or mark.get("target") == identifier
-            ]
-            if not matches:
-                results.append({"input": identifier, "ok": False, "error": "active mark not found"})
-                continue
-
-            resolved_ids = []
-            event_ids = []
-            errors = []
-            for mark in matches:
-                mark_payload = {
-                    key: mark[key]
-                    for key in ("id", "scope", "target", "body", "createdAt", "updatedAt", "replyTo")
-                    if mark.get(key) is not None
-                }
-                try:
-                    event = _record_show_mark_event(
-                        session_id,
-                        {"type": "assistant.mark.resolved", "mark": mark_payload, "anchor": mark.get("anchor") or {}},
-                        event_store,
-                    )
-                except Exception as exc:
-                    errors.append(str(exc))
-                    continue
-                resolved_ids.append(mark["id"])
-                event_ids.append(event["id"])
-                active_marks = [candidate for candidate in active_marks if candidate.get("id") != mark["id"]]
-
-            item_ok = bool(resolved_ids)
-            if item_ok:
-                succeeded += 1
-            results.append(
-                {
-                    "input": identifier,
-                    "ok": item_ok,
-                    "mark_ids": resolved_ids,
-                    "event_ids": event_ids,
-                    **({"errors": errors} if errors else {}),
-                }
-            )
-
-        _print_json(
-            {
-                **_cli_payload(
-                    "show_unmark",
-                    session_id=session_id,
-                    succeeded=succeeded,
-                    failed=len(results) - succeeded,
-                    results=results,
-                            ),
-                # A partial result is still a result; ``ok`` is false only when nothing resolved.
-                "ok": succeeded > 0,
-            }
-        )
-        return 0 if succeeded > 0 else 1
-    except Exception as exc:
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        event_store.close()
+    return _impl(args)
 
 
 def cmd_show_event(args):
-    from core.show_pages import ShowPageStore
+    from vibe.cli_show import cmd_show_event as _impl
 
-    page_store = ShowPageStore()
-    event_id_for_retry = None
-    try:
-        session_id = _resolve_caller_session_id(args, help_command="vibe show event --help")
-        page = page_store.ensure(session_id)
-        payload = _read_event_json_argument(args.event_json, args.event_json_file)
-        if args.type:
-            payload = {**payload, "type": args.type}
-        if args.dispatch:
-            payload = _with_show_event_dispatch(payload)
-        event_id = payload.get("id")
-        payload["id"] = (
-            event_id.strip()
-            if isinstance(event_id, str) and event_id.strip()
-            else f"show_evt_{uuid4().hex[:16]}"
-        )
-        event_id_for_retry = payload["id"]
-        _reserve_dispatching_show_event(session_id, payload)
-        event = _post_show_event_to_live_ui(session_id, payload)
-        if event is None:
-            # The local bridge handles both shapes: non-dispatch events are
-            # immediately visible, while any normalized dispatch:true event
-            # reserves and synchronously settles through the unified entry.
-            from vibe.ui_server import record_local_show_event
-
-            event = record_local_show_event(session_id, payload)
-        result = _show_page_result(
-            page,
-            kind="show_event",
-            message="Show event recorded.",
-            extra={
-                        "event": event,
-                "event_id": event["id"],
-                "message_id": event.get("message_id"),
-            },
-        )
-        _print_json(result)
-        return 0
-    except Exception as exc:
-        if event_id_for_retry:
-            details = getattr(exc, "details", None)
-            retry_details = dict(details) if isinstance(details, dict) else {}
-            retry_details["event_id"] = event_id_for_retry
-            exc.details = retry_details
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        page_store.close()
+    return _impl(args)
 
 
 def cmd_show_annotate(args):
-    from core.show_pages import ShowPageStore
-    from core.show_session_events import ShowSessionEventStore
+    from vibe.cli_show import cmd_show_annotate as _impl
 
-    page_store = ShowPageStore()
-    event_store = None
-    try:
-        session_id = _resolve_caller_session_id(
-            args,
-            help_command="vibe show annotate --help",
-        )
-        if not (args.annotation_on or args.annotation_off or args.mode):
-            raise TaskCliError(
-                "pass --on, --off, or --mode",
-                code="invalid_arguments",
-                help_command="vibe show annotate --help",
-            )
-        if args.annotation_off and args.mode:
-            raise TaskCliError(
-                "--off cannot be combined with --mode",
-                code="invalid_arguments",
-                help_command="vibe show annotate --help",
-            )
-
-        page, _created = page_store.ensure_active(session_id)
-        if args.annotation_on:
-            control = {"action": "enable", **({"mode": args.mode} if args.mode else {})}
-        elif args.annotation_off:
-            control = {"action": "disable"}
-        else:
-            control = {"action": "set-mode", "mode": args.mode}
-        payload = {"type": "system.annotation.control", "payload": control}
-        event = _post_show_event_to_live_ui(session_id, payload)
-        if event is None:
-            event_store = ShowSessionEventStore()
-            event = event_store.append(session_id, payload)
-
-        result = _show_page_result(
-            page,
-            kind="show_annotation",
-            message="Annotation control recorded.",
-            extra={
-                        "event": event,
-                "event_id": event["id"],
-                "message_id": event.get("message_id"),
-            },
-        )
-        _print_json(result)
-        return 0
-    except Exception as exc:
-        _print_show_page_error(exc)
-        return 1
-    finally:
-        page_store.close()
-        if event_store is not None:
-            event_store.close()
+    return _impl(args)
 
 
 def cmd_show(args):
-    if args.show_command is None:
-        args.show_help_parser.print_help()
-        return 0
-    if args.show_command == "list":
-        return cmd_show_list(args)
-    if args.show_command == "path":
-        return cmd_show_path(args)
-    if args.show_command == "status":
-        return cmd_show_status(args)
-    if args.show_command == "update":
-        return cmd_show_update(args)
-    if args.show_command == "mark":
-        return cmd_show_mark(args)
-    if args.show_command == "reply":
-        return cmd_show_reply(args)
-    if args.show_command == "marks":
-        return cmd_show_marks(args)
-    if args.show_command == "unmark":
-        return cmd_show_unmark(args)
-    if args.show_command == "event":
-        return cmd_show_event(args)
-    if args.show_command == "annotate":
-        return cmd_show_annotate(args)
-    raise TaskCliError(
-        "show command is required",
-        code="invalid_arguments",
-        help_command="vibe show --help",
-    )
+    from vibe.cli_show import cmd_show as _impl
+
+    return _impl(args)
 
 
 def _doctor_repair_requested(args) -> bool:
@@ -23639,21 +19966,21 @@ def _require_internal_activation_admission(command: str) -> None:
 #: invocation. A result is the payload, or a coroutine function to await when the
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
-    "task.add": _task_add,
-    "task.update": _task_update,
+    "task.add": lambda args, invocation: _task_add(args, invocation),
+    "task.update": lambda args, invocation: _task_update(args, invocation),
     "task.pause": lambda args, invocation: _task_set_enabled(args.task_id, False, invocation),
     "task.resume": lambda args, invocation: _task_set_enabled(args.task_id, True, invocation),
     "task.remove": lambda args, invocation: _task_remove(args.task_id, invocation),
     "task.run": lambda args, invocation: _task_run(args.task_id, invocation),
-    "watch.add": _watch_add,
-    "watch.update": _watch_update,
+    "watch.add": lambda args, invocation: _watch_add(args, invocation),
+    "watch.update": lambda args, invocation: _watch_update(args, invocation),
     "watch.pause": lambda args, invocation: _watch_set_enabled(args.watch_id, False, invocation),
     "watch.resume": lambda args, invocation: _watch_set_enabled(args.watch_id, True, invocation),
     "watch.remove": lambda args, invocation: _watch_remove(args.watch_id, invocation),
     "session.update": _session_update,
     "session.send-now": _session_send_now,
     "session.queue.remove": _session_queue_remove,
-    "runs.cancel": _runs_cancel,
+    "runs.cancel": lambda args, invocation: _runs_cancel(args, invocation),
 }
 
 
