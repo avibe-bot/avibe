@@ -2447,7 +2447,7 @@ def test_write_show_page_icon_preserves_old_favicon_on_write_failure(monkeypatch
     def _boom(*_args, **_kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr("core.show_pages.os.replace", _boom)
+    monkeypatch.setattr("config.atomic_io.replace_snapshot", _boom)
 
     with pytest.raises(OSError):
         write_show_page_icon("sesfail", b"<svg>NEW</svg>", filename="i.svg", content_type="image/svg+xml")
