@@ -606,6 +606,10 @@ EXPLICIT_COMPONENT_RULES: tuple[tuple[tuple[tuple[str, str], ...], tuple[str, ..
         (("chat-interactions", "layout-interactions.spec.ts"),),
         (
             "ui/src/components/workbench/ChatPage.tsx",
+            "ui/src/components/workbench/ChatHeaderAndCompose.tsx",
+            "ui/src/components/workbench/ChatMessageRow.tsx",
+            "ui/src/components/workbench/ChatQueueAndActivity.tsx",
+            "ui/src/components/workbench/ChatTranscript.tsx",
             "ui/src/components/workbench/HarnessGroup.tsx",
             "ui/src/components/ui/session-mention-chip.tsx",
             "ui/src/components/ui/bot-mention-chip.tsx",
