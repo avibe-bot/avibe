@@ -119,6 +119,75 @@ routes' owner checks and non-owner response, not a synthetic 404. Support:
 - Detail by ID with both texts, delete one, delete all, and `by-call` lookup
   for the session's tool-call indicator.
 
+### HTTP contract
+
+These routes use the same native dispatch, owner policy (403 for a signed-in
+non-owner), CSRF protection and private, no-store responses as the adjacent
+settings routes. The Web process accesses the instance file directly; it does
+not send log rows through a provider or Model Hub RPC. All successes include
+`ok: true` and `contract_version` in addition to the fields below. Paths are
+relative to `/api/settings/experimental/source-filter/log`.
+
+| Request | Additional response fields |
+| --- | --- |
+| `GET` | `{entries: Metadata[], next_cursor: string or null, count: number, bytes: number, max_entries: 200, max_days: 7}` |
+| `GET /{id}` | `{entry: Entry}` |
+| `GET /by-call` | `{entry: Metadata or null, match: "exact" or "approximate" or null}` |
+| `DELETE /{id}` | `{deleted: 1}` |
+| `DELETE` | `{deleted: number}` (zero if already empty; no filters) |
+
+`Entry` is the record above. `Metadata` omits **both** `original_text` and
+`rewritten_text`, not even snippets. The list accepts optional exact `tool`,
+`session_id`, `outcome`, `limit` (1–200, default 50) and opaque `cursor` (URL
+encode `next_cursor`, retaining filters). Newest UTC timestamp first, then ID
+descending. Summary count and UTF-8 body bytes cover the whole retained log,
+not just the matching rows. Invalid parameters return 400 `invalid_parameter`;
+missing detail or single-delete targets return 404 `not_found_error`; storage
+failure returns 503 `source_filter_log_unavailable` (`ok: false`, `error` code).
+
+For `by-call` send `session_id` and `call_ref` (the activity ID from
+`core.tool_activity.step_id(response_id, tool_call_id)`). Local tools have
+`ToolContext.call` except on side turns. The hosted proxy sends only arguments,
+not a committed call identity. Optionally supply `tool` and `at` (activity
+`ended_at`, ISO timestamp with zone) instead of or alongside `call_ref`.
+On no exact hit, only a **single** null-reference entry for that session and
+tool whose start plus elapsed time is within 30 seconds of `at` is offered.
+This is an estimate, not proof of identity. No match or ambiguity returns two
+nulls. Never attach an approximate hit as an exact link.
+
+### Storage and collector audit
+
+`state/source-filter-rewrites.sqlite` is created only on record. Its separate
+lock serializes access across processes, including recovery. The live database
+limit is 50,000,000 bytes including SQLite pages; each side is capped at
+1,000,000 UTF-8 bytes. Reads hide expired rows even between hourly maintenance
+passes. Short-lived rollback journals and quarantined evidence are not live
+history. On detected corruption, the next record moves the file aside with a
+unique `.corrupt-…` suffix and starts fresh. This evidence can contain private
+text and is not removed by clearing live history; inspect/remove it locally.
+File permissions are not encryption or protection from a local agent.
+
+- `storage/migrations.py` and `storage/backups.py` snapshot the primary
+  `vibe.sqlite` only (tested with a private marker). The log, lock and
+  quarantine names cannot match `avibe-sqlite-migration-*`,
+  `sqlite-state-migration-*` or the legacy `vibe-pre-…-repair-….sqlite`
+  recognition patterns. `storage/importer.py` copies only named JSON state
+  files and `task_requests` during JSON migration.
+- `storage/agent_transcript.py` and `core/agent_core/ai/transform.py` replay
+  transcript rows. `core/handlers/request_preview.py` exports a projected
+  request under `request-previews`; `core/agent_core/ai/request_artifacts.py`
+  exports one selected failed request under `agent_core/model-requests`.
+  None enumerate sibling state files or use this DB. The ordinary delivered
+  tool result may independently appear in a request, transcript or job log.
+- `core/show_pages.py` uses page workspaces and specific state (e.g. the
+  event secret), not a state-directory export. The Doctor checks in
+  `vibe/cli.py`, request counters, remote connectivity, desktop notifications,
+  macOS session, shutdown and process diagnostics, and Model Hub service
+  diagnostics read specific runtime facts, named files or response data, not
+  this history. No general state-tree diagnostics bundle was found. This is
+  a repository audit, not verification of external collectors, OS backups,
+  manual file copies, or scripts a local agent or owner chooses to run.
+
 ## Integration checks
 
 Compare turn tools, prompt and request preview byte for byte with filtering off

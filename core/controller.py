@@ -2505,7 +2505,9 @@ class Controller:
         # Skill privacy retention remains active when collection/tool retention
         # is disabled; both policies share this bounded maintenance worker.
         engine = get_cached_sqlite_engine()
-        from storage import device_activity, device_health_registry
+        from storage import device_activity, device_health_registry, source_filter_log
+        if cancel_event is None or not cancel_event.is_set():
+            source_filter_log.maintain()
         for cleanup in (device_activity.prune, device_health_registry.maintain):
             try:
                 cleanup(engine, int(time.time()), cancel_event)

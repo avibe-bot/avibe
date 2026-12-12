@@ -65,6 +65,7 @@ from core.os_errors import format_os_errno, local_error_detail
 from core.services.settings import default_config
 from storage.db import get_cached_sqlite_engine
 from storage.models import MESSAGE_TURN_ID_SQL, agent_sessions, messages
+from storage.source_filter_log import SQLiteRewriteLogSink
 from vibe.backend_model_catalog import (
     ImageModelSpec,
     PROTOCOL_REASONING_EFFORT_DEFAULTS,
@@ -176,6 +177,7 @@ from .hosted_images import (
 from .hosted_turn import IMAGE_TOOL, ExecutorSlot, TurnHostedTools
 from . import hosted_tools as hosted_tools_module
 from .search_services import ServiceCooldowns
+from .source_filter_log import set_sink as set_rewrite_log_sink
 from .source_filter import SOURCE_FILTER_TOOLS, SourceFilterHooks, filtered_call, record_for
 from .search_chain import SearchChain
 from .hosted_tools import (
@@ -1788,6 +1790,7 @@ class ModelHubService:
         self._service_cooldowns = ServiceCooldowns()
         # Settings › Experimental › Source filter: the owner's hook scripts around web_search and web_fetch.
         self._source_filter_hooks = SourceFilterHooks()
+        set_rewrite_log_sink(SQLiteRewriteLogSink())
         # Exa's anonymous endpoint is per-IP limited; cap active MCP calls
         # without serializing a turn or the session's independent JSON-RPC ids.
         self._keyless_exa_call_semaphore = asyncio.Semaphore(

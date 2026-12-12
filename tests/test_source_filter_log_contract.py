@@ -14,6 +14,7 @@ from core.handlers.model_hub.source_filter_log import (
 @pytest.fixture(autouse=True)
 def restore_sink():
     previous = current_sink()
+    set_sink(None)  # Other tests may have constructed a service in this process.
     yield
     set_sink(previous)
 

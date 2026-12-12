@@ -1,0 +1,269 @@
+"""Private, disposable source-filter history, independent of the transcript and its backups."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sqlite3
+import stat
+import uuid
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, TypeVar
+
+from config import paths
+from storage.lock import MigrationFileLock
+
+if TYPE_CHECKING:
+    from core.handlers.model_hub.source_filter_log import RewriteLogEntry
+
+logger = logging.getLogger(__name__)
+FILE_NAME = "source-filter-rewrites.sqlite"
+MAX_ENTRIES = 200
+MAX_DAYS = 7
+MAX_BYTES = 50_000_000
+MAX_SIDE_BYTES = 1_000_000
+
+_SCHEMA = """CREATE TABLE IF NOT EXISTS rewrites (
+    id TEXT PRIMARY KEY NOT NULL, created_at TEXT NOT NULL, tool TEXT NOT NULL, hook TEXT NOT NULL,
+    session_id TEXT NOT NULL, turn_id TEXT, call_ref TEXT, model TEXT NOT NULL, effort TEXT,
+    elapsed_ms INTEGER NOT NULL, outcome TEXT NOT NULL, reason TEXT, input_tokens INTEGER,
+    output_tokens INTEGER, truncated INTEGER NOT NULL, body_bytes INTEGER NOT NULL,
+    original_text TEXT NOT NULL, rewritten_text TEXT
+)"""
+# Explicit projection: list and activity lookups must never load either body.
+_METADATA = """id, created_at, tool, hook, session_id, turn_id, call_ref, model, effort,
+               elapsed_ms, outcome, reason, input_tokens, output_tokens, truncated"""
+_T = TypeVar("_T")
+
+
+class LogUnavailable(Exception):
+    """No storage diagnostics or data should cross the API boundary."""
+
+
+def timestamp(value: str) -> str:
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError("Expected a timestamp with timezone")
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _cutoff() -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=MAX_DAYS)).isoformat(timespec="microseconds")
+
+
+def _private_file(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise PermissionError
+    if info.st_mode & 0o600 != 0o600:
+        raise PermissionError
+    if os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600:
+        path.chmod(0o600)
+    return True
+
+
+def _open_lock(path: Path):
+    if not _private_file(path):
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        except FileExistsError:
+            if not _private_file(path):
+                raise
+    return path.open("r+", encoding="utf-8")
+
+
+def _transaction(path: Path, operation: Callable[[sqlite3.Connection], _T], create: bool) -> _T:
+    if not _private_file(path):
+        if not create:
+            raise FileNotFoundError
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+    # Never let SQLite create a world-readable file. Default rollback journal;
+    # FULL auto-vacuum returns deleted pages to the OS at commit, including clear-all.
+    uri = path.absolute().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA secure_delete=ON")
+        if create:
+            db.execute("PRAGMA auto_vacuum=FULL")
+        db.execute("BEGIN IMMEDIATE" if create else "BEGIN")
+        if create:
+            db.execute(_SCHEMA)
+            db.execute("CREATE INDEX IF NOT EXISTS rewrite_time ON rewrites(created_at, id)")
+        return operation(db)
+
+
+def _access(operation: Callable[[sqlite3.Connection], _T], *, missing: _T, create: bool = False) -> _T:
+    try:
+        path = paths.get_state_dir() / FILE_NAME
+        if not _private_file(path) and not create:
+            return missing
+        path.parent.stat()  # Never provision a missing state directory on behalf of a turn.
+        # Also guards quarantine across the Web and controller processes. Never
+        # rename a live database underneath another connection to the old inode.
+        with MigrationFileLock(path.with_suffix(".lock"), timeout_seconds=0.25, _handle_opener=_open_lock):
+            try:
+                return _transaction(path, operation, create)
+            except sqlite3.DatabaseError as exc:
+                # SQLITE_CORRUPT or SQLITE_NOTADB only. Python 3.10 lacks error codes.
+                code = getattr(exc, "sqlite_errorcode", None)
+                corrupt = (code & 0xff in (11, 26)) if code else str(exc) in {
+                    "database disk image is malformed", "file is not a database",
+                }
+                if not create or not corrupt:
+                    raise
+                quarantine = f"{path.name}.corrupt-{uuid.uuid4().hex}"
+                for suffix in ("-journal", "-wal", "-shm", ""):
+                    part = path.with_name(path.name + suffix)
+                    if _private_file(part):
+                        part.rename(path.with_name(quarantine + suffix))
+                logger.warning("Corrupt source filter rewrite log moved aside")
+                return _transaction(path, operation, create)
+    except Exception as exc:
+        # Even a SQLite error may include sensitive data.
+        logger.warning("Source filter rewrite log unavailable (%s)", type(exc).__name__)
+        raise LogUnavailable from None
+
+
+def _prune(db: sqlite3.Connection) -> None:
+    db.execute("DELETE FROM rewrites WHERE created_at < ?", (_cutoff(),))
+    db.execute("""DELETE FROM rewrites WHERE id IN (
+        SELECT id FROM rewrites ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?
+    )""", (MAX_ENTRIES,))
+    # Bound the committed file, not just the bodies. Free pages disappear on commit.
+    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    pages = db.execute("PRAGMA page_count").fetchone()[0]
+    while (pages - db.execute("PRAGMA freelist_count").fetchone()[0]) * page_size > MAX_BYTES:
+        if not db.execute("DELETE FROM rewrites WHERE id = (SELECT id FROM rewrites ORDER BY created_at, id LIMIT 1)").rowcount:
+            break
+
+
+def maintain() -> None:
+    try:
+        _access(_prune, missing=None)
+    except LogUnavailable:
+        pass  # Independent of other retention policies and their availability.
+
+
+def _clip(value: str | None) -> tuple[str | None, int, bool]:
+    if value is None:
+        return None, 0, False
+    raw = value[:MAX_SIDE_BYTES + 1].encode("utf-8")
+    if len(raw) <= MAX_SIDE_BYTES:
+        return value, len(raw), False
+    clipped = raw[:MAX_SIDE_BYTES].decode("utf-8", errors="ignore")
+    return clipped, len(clipped.encode("utf-8")), True
+
+
+def _record(entry: RewriteLogEntry) -> None:
+    original, before, cut_before = _clip(entry.original_text)
+    rewritten, after, cut_after = _clip(entry.rewritten_text)
+    usage = entry.usage
+
+    def insert(db: sqlite3.Connection) -> None:
+        db.execute(f"""INSERT INTO rewrites ({_METADATA}, body_bytes, original_text, rewritten_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
+            entry.id, timestamp(entry.created_at), entry.tool, entry.hook, entry.session_id, entry.turn_id,
+            entry.call_ref, entry.model, entry.effort, entry.elapsed_ms, entry.outcome, entry.reason,
+            usage["input_tokens"] if usage else None, usage["output_tokens"] if usage else None,
+            entry.truncated or cut_before or cut_after, before + after, original, rewritten,
+        ))
+        _prune(db)
+
+    _access(insert, missing=None, create=True)
+
+
+class SQLiteRewriteLogSink:
+    async def record(self, entry: RewriteLogEntry) -> None:
+        # Await for backpressure and read-after-record consistency. Both locks
+        # have short timeouts; even a stalled filesystem cannot hold up a turn.
+        try:
+            await asyncio.wait_for(asyncio.to_thread(_record, entry), timeout=1)
+        except LogUnavailable:
+            pass
+        except Exception as exc:
+            logger.warning("Source filter rewrite log unavailable (%s)", type(exc).__name__)
+
+
+def _entry(row: sqlite3.Row) -> dict:
+    result = dict(row)
+    inputs, outputs = result.pop("input_tokens"), result.pop("output_tokens")
+    result["usage"] = None if inputs is None else {"input_tokens": inputs, "output_tokens": outputs}
+    result["truncated"] = bool(result["truncated"])
+    return result
+
+
+def list_entries(*, limit: int = 50, cursor: tuple[str, str] | None = None,
+                 session_id: str | None = None, tool: str | None = None, outcome: str | None = None) -> dict:
+    empty = {"entries": [], "next_cursor": None, "count": 0, "bytes": 0,
+             "max_entries": MAX_ENTRIES, "max_days": MAX_DAYS}
+
+    def page(db: sqlite3.Connection) -> dict:
+        cutoff = _cutoff()
+        count, size = db.execute(
+            "SELECT count(*), coalesce(sum(body_bytes), 0) FROM rewrites WHERE created_at >= ?", (cutoff,)
+        ).fetchone()
+        sql = f"SELECT {_METADATA} FROM rewrites WHERE created_at >= ?"
+        params = [cutoff]
+        for key, value in (("session_id", session_id), ("tool", tool), ("outcome", outcome)):
+            if value is not None:
+                sql += f" AND {key} = ?"
+                params.append(value)
+        if cursor:
+            sql += " AND (created_at, id) < (?, ?)"
+            params.extend(cursor)
+        rows = db.execute(sql + " ORDER BY created_at DESC, id DESC LIMIT ?", (*params, limit + 1)).fetchall()
+        entries = [_entry(row) for row in rows[:limit]]
+        next_cursor = None
+        if len(rows) > limit:
+            next_cursor = f"{entries[-1]['created_at']}|{entries[-1]['id']}"
+        return {**empty, "entries": entries, "count": count, "bytes": size, "next_cursor": next_cursor}
+
+    return _access(page, missing=empty)
+
+
+def detail(entry_id: str) -> dict | None:
+    def get(db: sqlite3.Connection) -> dict | None:
+        row = db.execute(f"SELECT {_METADATA}, original_text, rewritten_text FROM rewrites "
+                         "WHERE id = ? AND created_at >= ?", (entry_id, _cutoff())).fetchone()
+        return _entry(row) if row else None
+
+    return _access(get, missing=None)
+
+
+def delete(entry_id: str | None) -> int:
+    def remove(db: sqlite3.Connection) -> int:
+        if entry_id is None:
+            return db.execute("DELETE FROM rewrites").rowcount
+        return db.execute("DELETE FROM rewrites WHERE id = ?", (entry_id,)).rowcount
+
+    return _access(remove, missing=0)
+
+
+def by_call(session_id: str, call_ref: str | None, tool: str | None, at: str | None) -> dict:
+    miss = {"entry": None, "match": None}
+
+    def lookup(db: sqlite3.Connection) -> dict:
+        sql = f"SELECT {_METADATA} FROM rewrites WHERE created_at >= ? AND session_id = ?"
+        args = (_cutoff(), session_id)
+        if call_ref:
+            row = db.execute(sql + " AND call_ref = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                             (*args, call_ref)).fetchone()
+            if row:
+                return {"entry": _entry(row), "match": "exact"}
+        if tool and at:
+            # Without an identity, offer only a single unambiguous nearby candidate.
+            rows = db.execute(sql + " AND call_ref IS NULL AND tool = ? "
+                              "AND abs((julianday(?) - julianday(created_at)) * 86400 - elapsed_ms / 1000.0) <= 30 LIMIT 2",
+                              (*args, tool, at)).fetchall()
+            if len(rows) == 1:
+                return {"entry": _entry(rows[0]), "match": "approximate"}
+        return miss
+
+    return _access(lookup, missing=miss)
