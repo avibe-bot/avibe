@@ -250,6 +250,45 @@ describe('revealStandardSecret', () => {
       ok: false,
       reason: 'rebox_unavailable',
     });
+
+    const legacyApi = {
+      createVaultStandardRevealChallenge: vi.fn(async () => ({
+        ok: false,
+        code: 'vault_standard_reveal_legacy_registration_missing',
+        message: 'Register a passkey in Vault settings to continue.',
+      })),
+      completeVaultStandardReveal: vi.fn(),
+    };
+    await expect(revealStandardSecret(legacyApi, getSandbox, 'PHONE_PROXY_PASSWORD', 'win_1')).resolves.toEqual({
+      ok: false,
+      reason: 'legacy_registration',
+      message: 'Register a passkey in Vault settings to continue.',
+    });
+
+    const factorUnavailableApi = {
+      createVaultStandardRevealChallenge: vi.fn(async () => {
+        throw Object.assign(new Error('The saved passkey is unavailable.'), {
+          code: 'vault_standard_reveal_factor_unavailable',
+        });
+      }),
+      completeVaultStandardReveal: vi.fn(),
+    };
+    await expect(revealStandardSecret(factorUnavailableApi, getSandbox, 'PHONE_PROXY_PASSWORD', 'win_1')).resolves.toEqual({
+      ok: false,
+      reason: 'factor_unavailable',
+      message: 'The saved passkey is unavailable.',
+    });
+
+    const unknownErrorApi = {
+      createVaultStandardRevealChallenge: vi.fn(async () => {
+        throw new Error('HTTP 500 internal trace');
+      }),
+      completeVaultStandardReveal: vi.fn(),
+    };
+    await expect(revealStandardSecret(unknownErrorApi, getSandbox, 'PHONE_PROXY_PASSWORD', 'win_1')).resolves.toEqual({
+      ok: false,
+      reason: 'failed',
+    });
   });
 
   it('maps sandbox cancellation and unavailable build cleanly', async () => {

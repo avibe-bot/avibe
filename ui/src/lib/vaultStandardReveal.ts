@@ -54,7 +54,7 @@ export type StandardRevealOutcome =
       defaultField: string;
       items: RevealedStandardField[];
     }
-  | { ok: false; reason: StandardRevealFailure };
+  | { ok: false; reason: StandardRevealFailure; message?: string };
 
 const SERVER_REASONS: Record<string, StandardRevealFailure> = {
   vault_standard_reveal_setup_required: 'setup_required',
@@ -93,11 +93,34 @@ export const standardRevealFailureFromSandbox = (error: unknown): StandardReveal
 const errorCode = (error: unknown): string | undefined =>
   isRecord(error) && typeof error.code === 'string' ? error.code : undefined;
 
+const errorText = (error: unknown): string | undefined => {
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (isRecord(error) && typeof error.message === 'string' && error.message.trim()) {
+    return error.message.trim();
+  }
+  return undefined;
+};
+
+const serverFailureOutcome = (
+  code: string | undefined,
+  message: string | undefined,
+): { ok: false; reason: StandardRevealFailure; message?: string } => {
+  const knownReason = code ? SERVER_REASONS[code] : undefined;
+  if (knownReason) {
+    return {
+      ok: false,
+      reason: knownReason,
+      ...(message && message.trim() ? { message: message.trim() } : {}),
+    };
+  }
+  return { ok: false, reason: 'failed' };
+};
+
 type StandardRevealApi = {
   createVaultStandardRevealChallenge: (
     name: string,
     payload: { recipient_public_key: string; fields?: string[] },
-  ) => Promise<{ ok: boolean; context?: StandardRevealContext; code?: string }>;
+  ) => Promise<{ ok: boolean; context?: StandardRevealContext; code?: string; message?: string }>;
   completeVaultStandardReveal: (
     name: string,
     payload: {
@@ -117,6 +140,7 @@ type StandardRevealApi = {
     default_field?: string;
     items?: Array<{ field: string; name: string; blind_box: BlindBox }>;
     code?: string;
+    message?: string;
   }>;
 };
 
@@ -139,9 +163,9 @@ export async function revealStandardSecret(
   try {
     const challenge = await api
       .createVaultStandardRevealChallenge(secretName, { recipient_public_key: keypair.publicKeyB64 })
-      .catch((error) => ({ ok: false as const, code: errorCode(error) }));
+      .catch((error) => ({ ok: false as const, code: errorCode(error), message: errorText(error) }));
     if (!challenge.ok || !challenge.context) {
-      return { ok: false, reason: standardRevealFailureFromServer(challenge.code) };
+      return serverFailureOutcome(challenge.code, challenge.message);
     }
     const context = challenge.context;
     if (
@@ -187,6 +211,7 @@ export async function revealStandardSecret(
       .catch((error) => ({
         ok: false as const,
         code: errorCode(error),
+        message: errorText(error),
         items: undefined,
         request_id: undefined,
         secret: undefined,
@@ -202,7 +227,7 @@ export async function revealStandardSecret(
       !Array.isArray(done.items) ||
       done.items.length !== expectedFields.size
     ) {
-      return { ok: false, reason: standardRevealFailureFromServer(done.code) };
+      return serverFailureOutcome(done.code, done.message);
     }
 
     const seenFields = new Set<string>();

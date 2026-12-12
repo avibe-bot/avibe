@@ -1118,10 +1118,6 @@ export const VaultsPage: React.FC = () => {
   }
   const revealStandard = useCallback(
     async (secret: VaultSecret) => {
-      if (vaultRef.current.status === 'needs-setup') {
-        setStandardRevealSetup({ secretName: secret.name, busy: false, error: null });
-        return;
-      }
       let authorizationWindow: VaultAuthorizationWindow | null = null;
       try {
         authorizationWindow = openVaultAuthorizationWindow();
@@ -1155,7 +1151,17 @@ export const VaultsPage: React.FC = () => {
           sandbox_unavailable: t('vaults.standardReveal.errors.sandboxUnavailable'),
           expired: t('vaults.standardReveal.errors.expired'),
         };
-        showToast(messageByReason[outcome.reason] ?? t('vaults.standardReveal.errors.failed'), 'warning');
+        const serverReasonMessage =
+          outcome.reason === 'legacy_registration' ||
+          outcome.reason === 'factor_unavailable' ||
+          outcome.reason === 'keychain_auth_required' ||
+          outcome.reason === 'changed'
+            ? outcome.message
+            : undefined;
+        showToast(
+          messageByReason[outcome.reason] ?? serverReasonMessage ?? t('vaults.standardReveal.errors.failed'),
+          'warning',
+        );
       } catch (err: unknown) {
         showToast(
           isVaultPasskeyFallback(err)
@@ -1167,7 +1173,7 @@ export const VaultsPage: React.FC = () => {
         authorizationWindow?.close();
       }
     },
-    [api, vaultRef, refresh, showToast, t],
+    [api, refresh, showToast, t],
   );
   const revealSecret = useCallback(
     async (secret: VaultSecret) => {
@@ -1423,7 +1429,7 @@ export const VaultsPage: React.FC = () => {
                 canUse={canUseVaultSecrets}
                 onOpenWallet={onOpenWallet}
                 menuOpen={s.name === menuSecret}
-                revealPreparing={(s.name === menuRevealKey?.name && revealPreparing) || (s.name === menuStandardRevealName && vault.status !== 'needs-setup' && !revealSandboxReady)}
+                revealPreparing={(s.name === menuRevealKey?.name && revealPreparing) || (s.name === menuStandardRevealName && !revealSandboxReady)}
                 onMenuOpenChange={onMenuOpenChange}
                 passkeyHandoff={passkeyHandoff}
               />
