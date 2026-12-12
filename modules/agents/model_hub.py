@@ -59,6 +59,7 @@ from core.handlers.model_hub.resolver import (
     source_eligible_for_backend,
 )
 from core.handlers.model_hub.source_filter import SourceFilterHooks
+from core.handlers.model_hub.source_filter_rewrite import RewriteRunner
 from core.handlers.model_hub.service import (
     PRE_ATTEMPT_SETTLEMENT_GENERATION,
     ModelHubError,
@@ -1277,7 +1278,7 @@ class ModelHubRuntimeRouter:
                 terminal_turn_id=terminal_turn_id,
             )
 
-    def local_source_filter_hooks(self, turn_id: Optional[str]) -> SourceFilterHooks | None:
+    def local_source_filter_hooks(self, turn_id: Optional[str]) -> SourceFilterHooks | RewriteRunner | None:
         """The shared executor only when this Vibey Turn froze the experiment on.
 
         Pure lookup: detached previews neither activate a gateway nor issue credentials.
@@ -1285,7 +1286,12 @@ class ModelHubRuntimeRouter:
         if self.turn_gateway is None:
             return None
         frozen = self.turn_gateway.correlation.turn_hosted_tools(turn_id)
-        return self.service.source_filter_hooks if frozen is not None and frozen.source_filter else None
+        if frozen is None or not frozen.source_filter:
+            return None
+        rewrite = getattr(frozen, "rewrite", None)
+        if rewrite is not None:
+            return rewrite if {"read", "bash"}.intersection(rewrite.config.tools) else None
+        return self.service.source_filter_hooks
 
     def has_proxied_hosted_candidate(self, turn_id: Optional[str], tool: str) -> bool:
         """Whether this Turn froze at least one enabled proxy executor for ``tool``.
@@ -1472,7 +1478,7 @@ class ModelHubRuntimeRouter:
                     process_scope[len("vibey:"):] if process_scope and process_scope.startswith("vibey:") else None
                 )
                 frozen = await asyncio.to_thread(
-                    self.service.freeze_turn_hosted_tools, config, session_id=session_id,
+                    self.service.freeze_turn_hosted_tools, config, session_id=session_id, turn_id=turn_id,
                 )
             hosted_tools = (
                 await asyncio.to_thread(self.service.hosted_tools_for_hop, source, target_model, frozen)

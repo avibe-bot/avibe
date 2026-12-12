@@ -123,8 +123,7 @@ from modules.agents.vibey.native_search_recovery import (
     SEARCH_TOOLS, interrupted_native_searches, response_recovery_metadata, should_switch, turn_recovery_facts,
 )
 from modules.agents.vibey.prompt import EnvironmentValue, current_environment, system_prompt
-from modules.agents.vibey.source_filter import LOCAL_TOOL_HOOKS, RECOVERY_MARKER, filter_local_tools, interrupted_local_result
-from core.handlers.model_hub.source_filter import SourceFilterHooks
+from modules.agents.vibey.source_filter import LOCAL_TOOL_HOOKS, RECOVERY_MARKER, LocalFilter, filter_local_tools, interrupted_local_result
 from modules.agents.vibey.store import AdapterTranscriptStore
 from modules.agents.vibey.reply import ReplyTool, reply_key, sent_result
 from modules.agents.vibey.tools import ToolSuite, hosted_tools, local_tool_suite
@@ -1337,7 +1336,7 @@ class VibeyAgent(BaseAgent):
         builtin_agent: bool,
         instructions: str = "",
         offer_reply: bool = False,
-        source_filter_hooks: SourceFilterHooks | None = None,
+        source_filter_hooks: LocalFilter | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
 

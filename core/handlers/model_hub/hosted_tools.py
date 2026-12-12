@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Callable, Final, Literal, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Final, Literal, Mapping, Optional
 
 from config.v2_config import (
     KEYLESS_EXA_SOURCE_ID,
@@ -63,6 +63,9 @@ from .capability_evidence import (
     wire_stamp,
 )
 from .hosted_turn import IMAGE_TOOL, ExecutorSlot, TurnHostedTools
+
+if TYPE_CHECKING:
+    from .source_filter_rewrite import RewriteRunner
 
 SpecLookup = Callable[[str, str, str, str], Optional[HostedToolSpec]]
 # The engine release when the engine manifest cannot be read. It names no release, so a refusal learned under it
@@ -472,6 +475,7 @@ def admitted_image(config: ModelHubConfig, choice: ImageChoice, *, evidence: Hos
 
 def freeze_turn_tools(
     config: ModelHubConfig, *, evidence: HostedEvidence, spec_for: SpecLookup, source_filter: bool = False,
+    rewrite: RewriteRunner | None = None,
 ) -> TurnHostedTools:
     """What a Vibey turn's first resolution freezes (§3.4). With no image model, ``image_generate`` is not declared."""
 
@@ -493,11 +497,12 @@ def freeze_turn_tools(
         if tool != IMAGE_TOOL
     }
     search = hosted_tool_setting(config, "web_search")
+    filter_web = source_filter if rewrite is None else "web_search" in rewrite.config.tools
     return TurnHostedTools(
         tools, executors, images,
-        # The source filter needs every web_search call to reach the gateway, so the main model never searches natively.
-        prefer_native=False if source_filter else search.prefer_native if SEARCH_SERVICES_ACTIVE else None,
-        source_filter=source_filter,
+        # Never disable native web search just because a different tool was selected.
+        prefer_native=False if filter_web else search.prefer_native if SEARCH_SERVICES_ACTIVE else None,
+        source_filter=source_filter or rewrite is not None, rewrite=rewrite,
     )
 
 
@@ -520,7 +525,8 @@ def hop_hosted_tools(
     for tool in sorted(turn.tools - {IMAGE_TOOL}):
         facts = (
             HostedToolFacts(native="unsupported", replay="unsupported")
-            if tool == "web_search" and turn.prefer_native is False
+            if (tool == "web_search" and turn.prefer_native is False)
+            or (tool == "x_search" and turn.rewrite is not None and tool in turn.rewrite.config.tools)
             else hosted_tool_facts(source, model_id, tool, evidence=evidence, spec_for=spec_for)
         )
         entry: dict[str, Any] = {"native": facts.native, "replay": facts.replay}

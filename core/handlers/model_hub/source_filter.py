@@ -327,8 +327,9 @@ def output_of(tool: str, answer: Mapping[str, Any]) -> dict[str, Any]:
         {key: value for key, value in source.items() if key in ("url", "title", "snippet", "page_age")}
         for source in record.get("sources") or () if isinstance(source, Mapping)
     ]
+    search = tool in ("web_search", "x_search")
     if record.get("status") == "completed":
-        if tool == "web_search":
+        if search:
             return {"ok": True, "result": {"results": results}}
         return {"ok": True, "result": {
             "url": record.get("requested_url"),
@@ -337,10 +338,10 @@ def output_of(tool: str, answer: Mapping[str, Any]) -> dict[str, Any]:
             "content": record.get("content", ""),
         }}
     failed: dict[str, Any] = {"ok": False, "error": {
-        "code": record.get("error_code") or ("search_failed" if tool == "web_search" else "fetch_unavailable"),
+        "code": record.get("error_code") or ("search_failed" if search else "fetch_unavailable"),
         "message": record.get("error") or "The call failed.",
     }}
-    if tool == "web_search" and results:
+    if search and results:
         # A search that ended early may keep the sources it found; the model reads them, so the hook sees them too.
         failed["result"] = {"results": results}
     return failed
@@ -432,7 +433,7 @@ def hook_execution(tool: str, hook: str) -> dict[str, Any]:
 
 
 def record_for(tool: str, output: Mapping[str, Any], *, requested_url: str, attempts: object = None) -> dict[str, Any]:
-    if tool == "web_search":
+    if tool in ("web_search", "x_search"):
         return search_record(output, attempts=attempts)
     return fetch_record_for(output, requested_url=requested_url, attempts=attempts)
 

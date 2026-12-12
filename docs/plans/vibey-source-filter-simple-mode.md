@@ -11,7 +11,14 @@ Extend `model_hub.hosted_tools.web_search.source_filter_policy` without changing
 `enabled`, `scope`, `session_ids` or [turn eligibility](vibey-source-filter-session-scope-api.md).
 Exactly one mode runs. Switching modes preserves both configurations and never
 writes to the hooks directory. An enabled policy without `mode` means `scripts`.
-Enabling from off without a stored mode writes `simple`. Initial values:
+The target default for a new enablement is `simple`. This is staged: while the
+released UI has only a script toggle, `SOURCE_FILTER_FRESH_MODE` stays `scripts`
+and enabling without `mode` keeps the three-field policy. The UI PR (1-C) flips
+that constant to `simple`, at which point a new enablement writes `mode`.
+An explicit choice always wins. The boolean downgrade shadow is true only for
+enabled/all **scripts**; older readers must not run scripts instead of simple mode.
+A malformed stored policy disables the experiment, not the ordinary tools.
+Initial simple values:
 
 ```json
 {
@@ -28,15 +35,39 @@ Enabling from off without a stored mode writes `simple`. Initial values:
 
 - `mode`: `simple` or `scripts`. Scripts keep their existing behavior, guide
   URL, `hooks`, `dir` and last failure status.
-- `tools`: subset of the table below. `model` is a Vibey menu model ID;
-  `effort` is a string or null. `prompt` is at most 2,000 characters.
-  `on_failure` is `block` or `pass`.
-- At `/api/settings/experimental/source-filter`, GET adds `mode`, `simple`
-  and computed `simple_ready`. PUT accepts partial policy updates including
-  `mode` and `simple`, with stable validation error codes.
-- Readiness requires at least one tool, a nonempty model and a nonempty prompt.
+- `tools`: a list without duplicates, drawn from the table below. `model` is
+  a canonical Vibey menu ID or the empty string; `effort` a nonblank string
+  or null. Availability is checked at inference, not on save. `prompt` is at
+  most 2,000 characters. `on_failure` is `block` or `pass`.
+- Readiness requires at least one tool, a nonempty model and a nonblank prompt.
   An incomplete simple policy behaves exactly like off, including native
   search. It never falls back to scripts.
+
+## Owner settings API
+
+`GET /api/settings/experimental/source-filter` and successful `PUT` return
+one flat object. In addition to `ok`, `contract_version`, `enabled`, `scope`,
+`session_ids`, `selected_sessions`, `selected_count`, `eligible_count`, `dir`
+and `hooks` (unchanged), the response includes:
+
+```json
+{
+  "mode": "scripts",
+  "simple": {"tools": ["web_search", "web_fetch"], "model": "", "effort": null, "prompt": "", "on_failure": "block"},
+  "simple_ready": false,
+  "x_search_supported": true
+}
+```
+
+`simple_ready` describes the saved fields independently of mode, switch and
+scope. PUT takes a nonempty subset of `enabled`, `scope`, `session_ids`, `mode`
+and `simple`. Nested updates also merge: `{"simple":{"effort":null}}` clears
+only effort. Lists replace. Send `{"mode":"simple"}` to select simple mode.
+Owner authorization, CSRF, script status, and Session eligibility are unchanged.
+HTTP 400 `error` codes are `invalid_parameter` for the existing grammar and
+unknown top-level keys; `invalid_source_filter_` plus `mode`, `simple`, `tools`,
+`model`, `effort`, `prompt` or `on_failure` for the new fields. Nothing is saved
+on error.
 
 ## Rewrite protocol
 
@@ -46,14 +77,17 @@ Run only at the selected after hooks. Send the hook protocol's `output` as JSON
 | Tool | Hook | Only editable fields |
 | --- | --- | --- |
 | `web_search` | `after_search` | Each result's `title` and `snippet` |
+| `x_search` | `after_x_search` (log only) | Each result's `title` and `snippet` |
 | `web_fetch` | `after_fetch` | `title` and `content` |
 | `read` | `after_read` | `text` of text blocks |
 | `bash` | `after_bash` | `text` of text blocks |
 
-`x_search` is conditional on a small shared-proxy change. Inclusion requires
-routing away from native X search for the affected turn, the same editable
-fields as search, and `after_x_search.py` for scripts. Otherwise omit it from
-selection and disclose that X search is not rewritten.
+Only the selected search tools lose native declarations for the Turn. X search
+is simple-only: no additional script name, no change to native X in scripts
+mode. `bash` covers PowerShell on Windows. Only selected local tools suppress
+progress. The existing `source_filter_local` recovery marker applies to Turns
+with a local filter. The frozen runner holds model, prompt, effort, failure
+policy and tool selection; subsequent settings writes affect the next Turn.
 
 Use Model Hub `chat/completions` with the per-run key from `hook_gateway_env`,
 no tools, and `reasoning_effort` only when set. Capture completion usage.
@@ -94,9 +128,12 @@ rewritten_text|null, usage: {input_tokens, output_tokens}|null, truncated: bool
 `outcome` is `rewritten`, `unchanged`, `failed_blocked` or `failed_passed`.
 Render the editable fields identically on both sides for line comparison:
 label each field per result (e.g. `[title]` and `[snippet]` on separate
-sections), or join the text blocks for read and bash. Use `response_id` plus
-`call_id` for `call_ref` if available at the hook. Otherwise leave it null and
-document the approximate match by session, tool and time.
+sections), or join the text blocks for read and bash. Local `call_ref` is
+`core.tool_activity.step_id(response_id, tool_call_id)` or null on side turns.
+The hosted executor receives no committed call instance; its `call_ref` is null
+and lookup by Session, tool and time is approximate. `rewritten_text` is null
+unless changed. Failures use content-free reason codes: `timeout`, `refused`,
+`invalid_reply`, `unavailable`, `request_failed`.
 
 - Create a separate SQLite file lazily in the state directory with mode `0600`,
   outside `vibe.sqlite`. Create nothing while off or in scripts mode.
