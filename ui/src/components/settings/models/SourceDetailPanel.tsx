@@ -13,6 +13,7 @@ import { ResponsiveMenu } from '@/components/ui/responsive-menu';
 import { cn } from '@/lib/utils';
 import { getBackendUiMeta } from '@/lib/agentBackends';
 import { formatRelativeTime } from '@/lib/relativeTime';
+import { useMountOnOpen } from '@/lib/useMountOnOpen';
 import { AddApiKeyDialog } from './AddApiKeyDialog';
 import { PROTOCOL_COPY_KEYS } from './addApiKeyState';
 import { classifyModelHubFailure } from './asyncLifetime';
@@ -88,12 +89,6 @@ import type {
 
 const EMPTY_ADDED_IDS: ReadonlySet<string> = new Set();
 const EMPTY_CAPABILITIES: ModelCapability[] = [];
-
-function useMountOnOpen(open: boolean): boolean {
-  const [mounted, setMounted] = React.useState(open);
-  if (open && !mounted) setMounted(true);
-  return mounted || open;
-}
 
 const SourceManageMenu = React.memo(function SourceManageMenu({
   source,

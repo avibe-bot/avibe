@@ -26,6 +26,7 @@
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { MAIN_BOT_SESSION_ID } from '../bots';
 import { isTranscriptMessage } from '../chatMessageTypes';
+import { createIndexedDbOpener } from '../idbOpen';
 import {
   getLocalSnapshotPrincipal,
   registerLocalSnapshotClearHook,
@@ -121,55 +122,23 @@ type Tombstone = { id: string; sessionId: string; observedAt: number };
 // ---------------------------------------------------------------------------
 // Database
 
-let dbPromise: Promise<IDBDatabase | null> | null = null;
-
-function idbFactory(): IDBFactory | null {
-  try {
-    return typeof indexedDB === 'undefined' ? null : indexedDB;
-  } catch {
-    return null;
-  }
-}
-
-function openDb(): Promise<IDBDatabase | null> {
-  if (dbPromise) return dbPromise;
-  const factory = idbFactory();
-  if (!factory) return Promise.resolve(null);
-  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
-    let request: IDBOpenDBRequest;
-    try {
-      request = factory.open(DB_NAME, DB_VERSION);
-    } catch {
-      resolve(null);
-      return;
+const openDb = createIndexedDbOpener({
+  name: DB_NAME,
+  version: DB_VERSION,
+  onUpgrade: (db) => {
+    if (!db.objectStoreNames.contains(META)) db.createObjectStore(META, { keyPath: 'key' });
+    if (!db.objectStoreNames.contains(SESSIONS)) db.createObjectStore(SESSIONS, { keyPath: 'id' });
+    if (!db.objectStoreNames.contains(MESSAGES)) {
+      db.createObjectStore(MESSAGES, { keyPath: 'id' }).createIndex(BY_SESSION, ['sessionId', 'orderAt', 'id']);
     }
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(META)) db.createObjectStore(META, { keyPath: 'key' });
-      if (!db.objectStoreNames.contains(SESSIONS)) db.createObjectStore(SESSIONS, { keyPath: 'id' });
-      if (!db.objectStoreNames.contains(MESSAGES)) {
-        db.createObjectStore(MESSAGES, { keyPath: 'id' }).createIndex(BY_SESSION, ['sessionId', 'orderAt', 'id']);
-      }
-      if (!db.objectStoreNames.contains(RANGES)) db.createObjectStore(RANGES, { keyPath: 'sessionId' });
-      if (!db.objectStoreNames.contains(TOMBSTONES)) {
-        const tombstones = db.createObjectStore(TOMBSTONES, { keyPath: 'id' });
-        tombstones.createIndex(BY_SESSION, 'sessionId');
-        tombstones.createIndex(BY_OBSERVED, 'observedAt');
-      }
-    };
-    request.onsuccess = () => {
-      const db = request.result;
-      db.onversionchange = () => {
-        db.close();
-        dbPromise = null;
-      };
-      resolve(db);
-    };
-    request.onerror = () => resolve(null);
-    request.onblocked = () => resolve(null);
-  });
-  return dbPromise;
-}
+    if (!db.objectStoreNames.contains(RANGES)) db.createObjectStore(RANGES, { keyPath: 'sessionId' });
+    if (!db.objectStoreNames.contains(TOMBSTONES)) {
+      const tombstones = db.createObjectStore(TOMBSTONES, { keyPath: 'id' });
+      tombstones.createIndex(BY_SESSION, 'sessionId');
+      tombstones.createIndex(BY_OBSERVED, 'observedAt');
+    }
+  },
+});
 
 function settle<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {

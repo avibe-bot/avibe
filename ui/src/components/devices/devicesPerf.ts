@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { localDayKey, relativeTimeBucket } from '@/lib/timeBuckets';
 import type { Device, DeviceActivity, OptimizeState, UnlinkedHealth } from './types';
 
 /**
@@ -87,29 +88,6 @@ export function useStableOptimizeState(optimize: OptimizeState): OptimizeState {
       wait,
     };
   }, [optimize.busy, optimize.disabled, optimize.started, optimize.problem, waitKind, waitTime]);
-}
-
-function localDayKey(now: number): string {
-  const d = new Date(now);
-  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-}
-
-/**
- * Bucket matching `formatRelativeTime` / `deviceTime(..., 'ago')` so memoized
- * views re-render when and only when a visible relative-time string changes.
- */
-function relativeTimeBucket(iso: string, now: number): string {
-  const then = Date.parse(iso);
-  if (!Number.isFinite(then)) return '';
-  const diffSec = Math.round((now - then) / 1000);
-  if (diffSec < 60) return 'now';
-  const mins = Math.round(diffSec / 60);
-  if (mins < 60) return `m:${mins}`;
-  const hours = Math.round(mins / 60);
-  if (hours < 24) return `h:${hours}`;
-  const days = Math.round(hours / 24);
-  if (days <= 7) return `d:${days}`;
-  return 'old';
 }
 
 /**

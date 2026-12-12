@@ -1,3 +1,5 @@
+import { getSafeLocalStorage } from './safeStorage';
+
 export type SessionDraftAttachment = {
   token: string;
   name: string;
@@ -25,14 +27,6 @@ type CacheState = {
 };
 
 export const SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX = 'avibe.session-draft-attachments.v1.';
-
-function browserStorage(storage?: AttachmentsStorage): AttachmentsStorage | undefined {
-  try {
-    return storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-  } catch {
-    return undefined;
-  }
-}
 
 function isAttachment(value: unknown): value is SessionDraftAttachment {
   if (!value || typeof value !== 'object') return false;
@@ -159,7 +153,7 @@ export class SessionDraftAttachmentsCache {
     this.floor = this.highest + 1;
     this.highest = this.floor;
     this.memory.clear();
-    const target = browserStorage(this.storage);
+    const target = getSafeLocalStorage(this.storage);
     if (!target) return;
     if (typeof target.length !== 'number' || typeof target.key !== 'function') return;
     try {
@@ -180,7 +174,7 @@ export class SessionDraftAttachmentsCache {
     const remembered = this.memory.get(sessionId);
     if (remembered?.persistenceFailed) return cloneState(remembered);
 
-    const target = browserStorage(this.storage);
+    const target = getSafeLocalStorage(this.storage);
     if (!target) {
       return remembered
         ? cloneState(remembered)
@@ -221,7 +215,7 @@ export class SessionDraftAttachmentsCache {
     this.highest = Math.max(this.highest, state.generation);
     const next = cloneState(state);
     this.memory.set(sessionId, next);
-    const target = browserStorage(this.storage);
+    const target = getSafeLocalStorage(this.storage);
     if (!target) {
       next.persistenceFailed = true;
       this.memory.set(sessionId, next);

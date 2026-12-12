@@ -1,3 +1,5 @@
+import { getSafeLocalStorage } from './safeStorage';
+
 export type SessionDraftCacheRecord = {
   version: 1;
   text: string;
@@ -17,14 +19,6 @@ type Now = () => number;
 export const SESSION_DRAFT_STORAGE_PREFIX = 'avibe.session-draft.v1.';
 export const SESSION_DRAFT_MUTATION_PREFIX = 'avibe.session-draft-mutation.v1.';
 export const SESSION_DRAFT_INVALIDATION_PREFIX = 'avibe.session-draft-invalidation.v1.';
-
-function browserStorage(storage?: DraftStorage): DraftStorage | undefined {
-  try {
-    return storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-  } catch {
-    return undefined;
-  }
-}
 
 function defaultId(): string {
   return globalThis.crypto?.randomUUID?.()
@@ -78,7 +72,7 @@ export class SessionDraftLocalCache {
   }
 
   read(sessionId: string): SessionDraftCacheRecord | null {
-    const target = browserStorage(this.storage);
+    const target = getSafeLocalStorage(this.storage);
     if (!target) return null;
     try {
       const dirty = this.readDirtyMutations(target, sessionId);
@@ -102,7 +96,7 @@ export class SessionDraftLocalCache {
     // A failed write leaves an older token readable in storage. The newer
     // process-local token must win until it can be persisted.
     if (memory && !memory.persisted) return memory.token;
-    const target = browserStorage(this.storage);
+    const target = getSafeLocalStorage(this.storage);
     if (!target) return memory?.token ?? null;
     try {
       const stored = target.getItem(this.invalidationKey(sessionId));
@@ -116,7 +110,7 @@ export class SessionDraftLocalCache {
     const token = this.createId();
     let persisted = false;
     try {
-      const target = browserStorage(this.storage);
+      const target = getSafeLocalStorage(this.storage);
       target?.setItem(this.invalidationKey(sessionId), token);
       persisted = Boolean(target);
     } catch {
@@ -127,7 +121,7 @@ export class SessionDraftLocalCache {
   }
 
   dirtySessionIds(): string[] {
-    const target = browserStorage(this.storage);
+    const target = getSafeLocalStorage(this.storage);
     if (!target || typeof target.length !== 'number' || typeof target.key !== 'function') return [];
     const sessionIds = new Set<string>();
     try {
@@ -184,7 +178,7 @@ export class SessionDraftLocalCache {
         : {}),
     };
     try {
-      const target = browserStorage(this.storage);
+      const target = getSafeLocalStorage(this.storage);
       target?.setItem(this.mutationKey(sessionId, record.mutationId), JSON.stringify(record));
       if (target && previousMutationId) {
         target.removeItem(this.mutationKey(sessionId, previousMutationId));
@@ -198,7 +192,7 @@ export class SessionDraftLocalCache {
   writeClean(sessionId: string, text: string, serverUpdatedAt: string | null): SessionDraftCacheRecord | null {
     if (!text) {
       try {
-        browserStorage(this.storage)?.removeItem(this.key(sessionId));
+        getSafeLocalStorage(this.storage)?.removeItem(this.key(sessionId));
       } catch {
         // Concurrent dirty mutations use separate keys and remain recoverable.
       }
@@ -221,7 +215,7 @@ export class SessionDraftLocalCache {
     rebaseOnConflict = false,
     rebaseOnConflictServerText?: string,
   ): void {
-    const target = browserStorage(this.storage);
+    const target = getSafeLocalStorage(this.storage);
     if (!target) return;
     try {
       const mutationKey = this.mutationKey(sessionId, mutationId);
@@ -259,7 +253,7 @@ export class SessionDraftLocalCache {
     mutationId: string,
     serverText?: string,
   ): void {
-    const target = browserStorage(this.storage);
+    const target = getSafeLocalStorage(this.storage);
     if (!target) return;
     try {
       const mutationKey = this.mutationKey(sessionId, mutationId);
@@ -290,7 +284,7 @@ export class SessionDraftLocalCache {
     text: string,
     serverUpdatedAt: string | null,
   ): void {
-    const target = browserStorage(this.storage);
+    const target = getSafeLocalStorage(this.storage);
     if (!target) return;
     try {
       const mutationKey = this.mutationKey(sessionId, mutationId);
@@ -345,7 +339,7 @@ export class SessionDraftLocalCache {
 
   clear(sessionId: string): void {
     try {
-      const target = browserStorage(this.storage);
+      const target = getSafeLocalStorage(this.storage);
       if (!target) return;
       target.removeItem(this.key(sessionId));
       for (const key of this.keys(target)) {
@@ -361,7 +355,7 @@ export class SessionDraftLocalCache {
   clearAll(): void {
     this.memoryInvalidations.clear();
     try {
-      const target = browserStorage(this.storage);
+      const target = getSafeLocalStorage(this.storage);
       if (!target) return;
       for (const key of this.keys(target)) {
         if (
@@ -379,7 +373,7 @@ export class SessionDraftLocalCache {
 
   private write(sessionId: string, record: SessionDraftCacheRecord): SessionDraftCacheRecord {
     try {
-      browserStorage(this.storage)?.setItem(this.key(sessionId), JSON.stringify(record));
+      getSafeLocalStorage(this.storage)?.setItem(this.key(sessionId), JSON.stringify(record));
     } catch {
       // The in-memory persistence layer still protects this tab when storage is unavailable.
     }

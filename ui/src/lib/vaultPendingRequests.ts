@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import type { VaultRequest } from '@/context/ApiContext';
+import { getSafeLocalStorage } from './safeStorage';
 
 /** What a pending request asks the user to do: its card's type, else the row's. */
 export const vaultRequestReviewType = (request: VaultRequest) =>
@@ -40,10 +41,6 @@ export type StoredPendingRequestsFold =
 
 type PendingRequestsStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
-function browserStorage(storage?: PendingRequestsStorage): PendingRequestsStorage | undefined {
-  return storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-}
-
 export function defaultVaultPendingRequestsOpen(surface: VaultPendingRequestsSurface): boolean {
   return surface === 'vaults';
 }
@@ -53,7 +50,7 @@ export function readVaultPendingRequestsFold(
   storage?: PendingRequestsStorage,
 ): StoredPendingRequestsFold | null {
   try {
-    const raw = browserStorage(storage)?.getItem(VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS[surface]);
+    const raw = getSafeLocalStorage(storage)?.getItem(VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS[surface]);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
@@ -77,7 +74,7 @@ export function writeVaultPendingRequestsFold(
   storage?: PendingRequestsStorage,
 ): void {
   try {
-    const target = browserStorage(storage);
+    const target = getSafeLocalStorage(storage);
     const key = VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS[surface];
     const serialized = JSON.stringify(value);
     if (!target || target.getItem(key) === serialized) return;

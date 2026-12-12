@@ -25,6 +25,7 @@
 // The interface is deliberately narrow (save, read, delete, subscribe) so the module can move
 // under the local store (lib/localStore) without changing its callers.
 
+import { createIndexedDbOpener } from './idbOpen';
 import {
   getLocalSnapshotPrincipal,
   registerLocalSnapshotClearHook,
@@ -86,7 +87,6 @@ export const voiceTakeDurationMs = (take: Pick<VoiceTake, 'segments'>): number =
   return ordered.reduce((total, segment) => total + Math.max(0, segment.durationMs - (segment.overlapMs ?? 0)), 0);
 };
 
-let dbPromise: Promise<IDBDatabase | null> | null = null;
 const listeners = new Set<() => void>();
 // The sign-out generation when this document last named its reader: a write is fenced to it, so
 // a sign-out in any tab stops every writer here until the reader is named again.
@@ -102,46 +102,16 @@ function readGeneration(): number {
   }
 }
 
-function idbFactory(): IDBFactory | null {
-  try {
-    return typeof indexedDB === 'undefined' ? null : indexedDB;
-  } catch {
-    return null;
-  }
-}
-
-function openDb(): Promise<IDBDatabase | null> {
-  if (dbPromise) return dbPromise;
-  const factory = idbFactory();
-  if (!factory) return Promise.resolve(null);
-  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
-    let request: IDBOpenDBRequest;
-    try {
-      request = factory.open(DB_NAME, DB_VERSION);
-    } catch {
-      resolve(null);
-      return;
+const openDb = createIndexedDbOpener({
+  name: DB_NAME,
+  version: DB_VERSION,
+  onUpgrade: (db) => {
+    if (!db.objectStoreNames.contains(TAKES)) db.createObjectStore(TAKES, { keyPath: 'id' });
+    if (!db.objectStoreNames.contains(SEGMENTS)) {
+      db.createObjectStore(SEGMENTS, { keyPath: 'id' }).createIndex('byTake', 'take');
     }
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(TAKES)) db.createObjectStore(TAKES, { keyPath: 'id' });
-      if (!db.objectStoreNames.contains(SEGMENTS)) {
-        db.createObjectStore(SEGMENTS, { keyPath: 'id' }).createIndex('byTake', 'take');
-      }
-    };
-    request.onsuccess = () => {
-      const db = request.result;
-      db.onversionchange = () => {
-        db.close();
-        dbPromise = null;
-      };
-      resolve(db);
-    };
-    request.onerror = () => resolve(null);
-    request.onblocked = () => resolve(null);
-  });
-  return dbPromise;
-}
+  },
+});
 
 function settle<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {

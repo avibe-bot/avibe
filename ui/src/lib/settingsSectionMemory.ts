@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 
 import { isInstanceOwnerOnlyPath, isOwnerOnlyPath, SETTINGS_LANDING_PATH } from './adminNavigation';
 import { isApplicationRouteHref } from './applicationRoutes';
+import { getSafeLocalStorage } from './safeStorage';
 
 /**
  * Which Settings section this device opened last.
@@ -33,10 +34,6 @@ export const SETTINGS_LAST_SECTION_CHANGED_EVENT = 'avibe:settings-last-section-
 
 type SectionStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
-function browserStorage(storage?: SectionStorage): SectionStorage | undefined {
-  return storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-}
-
 function announceSectionChange(): void {
   // `storage` events only reach *other* tabs; this covers the entry controls
   // rendered beside the rail in this one.
@@ -47,7 +44,7 @@ function announceSectionChange(): void {
 
 export function readLastSettingsSection(storage?: SectionStorage): string | null {
   try {
-    return browserStorage(storage)?.getItem(SETTINGS_LAST_SECTION_STORAGE_KEY) ?? null;
+    return getSafeLocalStorage(storage)?.getItem(SETTINGS_LAST_SECTION_STORAGE_KEY) ?? null;
   } catch {
     return null;
   }
@@ -55,7 +52,7 @@ export function readLastSettingsSection(storage?: SectionStorage): string | null
 
 export function writeLastSettingsSection(path: string, storage?: SectionStorage): void {
   try {
-    const target = browserStorage(storage);
+    const target = getSafeLocalStorage(storage);
     // Selecting the row you are already on is not a change, and announcing one
     // would re-render every subscriber on each navigation inside a section.
     if (!target || target.getItem(SETTINGS_LAST_SECTION_STORAGE_KEY) === path) return;

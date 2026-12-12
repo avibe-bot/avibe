@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 
 import { useShellHasSidebar } from '../context/ShellSidebarContext';
+import { getSafeLocalStorage } from './safeStorage';
 import { useIsDesktop } from './useIsDesktop';
 
 /**
@@ -28,13 +29,9 @@ export const SETTINGS_MENU_PLACEMENT_CHANGED_EVENT = 'avibe:settings-menu-placem
 
 type PlacementStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
-function browserStorage(storage?: PlacementStorage): PlacementStorage | undefined {
-  return storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-}
-
 export function readSettingsMenuPlacement(storage?: PlacementStorage): SettingsMenuPlacement {
   try {
-    const raw = browserStorage(storage)?.getItem(SETTINGS_MENU_PLACEMENT_STORAGE_KEY);
+    const raw = getSafeLocalStorage(storage)?.getItem(SETTINGS_MENU_PLACEMENT_STORAGE_KEY);
     // An unknown value (older build, hand-edited storage) opens the default
     // rather than selecting neither choice.
     return (SETTINGS_MENU_PLACEMENTS as readonly string[]).includes(raw ?? '')
@@ -50,7 +47,7 @@ export function writeSettingsMenuPlacement(
   storage?: PlacementStorage,
 ): void {
   try {
-    browserStorage(storage)?.setItem(SETTINGS_MENU_PLACEMENT_STORAGE_KEY, placement);
+    getSafeLocalStorage(storage)?.setItem(SETTINGS_MENU_PLACEMENT_STORAGE_KEY, placement);
   } catch {
     // View memory is best-effort in private browsing and restricted storage contexts.
   }
