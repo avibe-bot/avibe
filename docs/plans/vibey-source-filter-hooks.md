@@ -2,6 +2,7 @@
 
 Status: **implemented** (phase 1 in #4351, phase 2: gateway access for hooks, §5.5). Where the design notes below
 and the implementation differ, the "Implementation" sections win.
+See the [simple mode and rewrite log design](vibey-source-filter-simple-mode.md).
 
 ## Implementation (phase 1)
 
