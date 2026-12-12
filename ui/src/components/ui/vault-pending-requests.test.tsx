@@ -9,6 +9,8 @@ import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
 import type { VaultRequest } from '@/context/ApiContext';
+import enLocale from '@/i18n/en.json';
+import zhLocale from '@/i18n/zh.json';
 import {
   readVaultPendingRequestsFold,
   VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS,
@@ -422,4 +424,119 @@ it('marks temporary provision requests with the duration chip on Inbox and Vault
   fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.expand' }));
   expect(screen.getAllByText('vaults.requests.provision')).toHaveLength(2);
   expect(screen.getAllByText('vaults.requests.tempDuration')).toHaveLength(1);
+});
+
+it('handles device.openRequest reasons: removes row on not_pending, retries on transient/old-app/error without stacking, and keeps other-device hint separate', async () => {
+  expect(enLocale.vaults.requests.deviceOpenNotPending).toBe('This request was already handled or has expired.');
+  expect(zhLocale.vaults.requests.deviceOpenNotPending).toBe('这条请求已处理或已过期。');
+  expect(enLocale.vaults.requests.deviceOpenRetry).toBe("Couldn't open it. Tap again.");
+  expect(zhLocale.vaults.requests.deviceOpenRetry).toBe('没能打开，请再点一次。');
+
+  const deviceRequest = {
+    id: 'dreq_rem_42',
+    operation: 'reminder.create' as const,
+    kind: 'reminder' as const,
+    title: '买牛奶',
+    fire_at: '2099-12-07T04:35:00Z',
+    time_zone: 'Asia/Shanghai',
+    device_id: 'dev_1',
+    device_name: 'iPhone 17 Pro',
+    state: 'waiting_for_user' as const,
+    created_at: '2026-12-07T04:27:00Z',
+    expires_at: '2099-12-07T04:35:00Z',
+    session: null,
+  };
+  const otherPhoneRequest = {
+    ...deviceRequest,
+    id: 'dreq_other_42',
+    title: '另一台手机提醒',
+    device_id: 'dev_other',
+    device_name: 'iPhone 15',
+  };
+
+  const callMock = vi.fn();
+  const prevNative = (window as unknown as { avibeNative?: unknown }).avibeNative;
+  (window as unknown as { avibeNative?: unknown }).avibeNative = {
+    contract: 1,
+    platform: 'ios',
+    shellVersion: '1.0',
+    capabilities: { deviceOpenRequest: 1 },
+    call: callMock,
+    on: () => () => {},
+  };
+
+  const onOpened = vi.fn();
+  const onNotPending = vi.fn();
+  mockShowToast.mockReset();
+
+  try {
+    render(
+      <MemoryRouter>
+        <VaultPendingRequests
+          surface="vaults"
+          requests={[]}
+          deviceRequests={[deviceRequest, otherPhoneRequest]}
+          currentDeviceId="dev_1"
+          onSettled={vi.fn()}
+          onDeviceRequestOpened={onOpened}
+          onDeviceRequestNotPending={onNotPending}
+        />
+      </MemoryRouter>,
+    );
+
+    // Other phone keeps confirm-on-device text and no View button.
+    expect(screen.getByText('vaults.requests.deviceConfirmOn')).toBeTruthy();
+    const viewButton = screen.getByRole('button', { name: 'vaults.requests.deviceConfirm' });
+
+    // Every transient reason, older App { opened: false } without reason, and bridge error (null):
+    // show retry sentence with row-scoped replaceKey, never deviceOpenUnavailable, and keep the row.
+    const transientResponses: Array<() => Promise<unknown>> = [
+      () => Promise.resolve({ opened: false, reason: 'busy' }),
+      () => Promise.resolve({ opened: false, reason: 'covered' }),
+      () => Promise.resolve({ opened: false, reason: 'link_unavailable' }),
+      () => Promise.resolve({ opened: false, reason: 'retry_later' }),
+      () => Promise.resolve({ opened: false }),
+      () => Promise.reject(new Error('forbidden')),
+    ];
+    for (const makeResponse of transientResponses) {
+      mockShowToast.mockReset();
+      callMock.mockImplementationOnce(makeResponse);
+      fireEvent.click(viewButton);
+      await waitFor(() =>
+        expect(mockShowToast).toHaveBeenCalledWith(
+          'vaults.requests.deviceOpenRetry',
+          'warning',
+          undefined,
+          { replaceKey: 'device-open-request:dreq_rem_42' },
+        ),
+      );
+      expect(onOpened).not.toHaveBeenCalled();
+      expect(onNotPending).not.toHaveBeenCalled();
+    }
+
+    // not_pending: show handled/expired sentence with same replaceKey and remove the row.
+    mockShowToast.mockReset();
+    callMock.mockResolvedValueOnce({ opened: false, reason: 'not_pending' });
+    fireEvent.click(viewButton);
+    await waitFor(() =>
+      expect(mockShowToast).toHaveBeenCalledWith(
+        'vaults.requests.deviceOpenNotPending',
+        'warning',
+        undefined,
+        { replaceKey: 'device-open-request:dreq_rem_42' },
+      ),
+    );
+    expect(onNotPending).toHaveBeenCalledWith('dreq_rem_42');
+    expect(onOpened).not.toHaveBeenCalled();
+
+    // opened: true -> calls onOpened and shows no toast.
+    mockShowToast.mockReset();
+    callMock.mockResolvedValueOnce({ opened: true });
+    fireEvent.click(viewButton);
+    await waitFor(() => expect(onOpened).toHaveBeenCalledTimes(1));
+    expect(mockShowToast).not.toHaveBeenCalled();
+  } finally {
+    if (prevNative === undefined) delete (window as unknown as { avibeNative?: unknown }).avibeNative;
+    else (window as unknown as { avibeNative?: unknown }).avibeNative = prevNative;
+  }
 });

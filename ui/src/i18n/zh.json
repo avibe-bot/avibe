@@ -7463,6 +7463,8 @@
       "deviceConfirm": "查看",
       "deviceConfirmOn": "请在 {{device}} 上确认",
       "deviceOpenUnavailable": "请在 {{device}} 上打开 Avibe 确认该请求。",
+      "deviceOpenNotPending": "这条请求已处理或已过期。",
+      "deviceOpenRetry": "没能打开，请再点一次。",
       "deviceToday": "今天",
       "deviceTomorrow": "明天"
     },

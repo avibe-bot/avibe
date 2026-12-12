@@ -10,6 +10,7 @@ import {
   hasNativeVoiceHold,
   isNativeShell,
   nativeAppInfo,
+  nativeDeviceOpenRequest,
   nativeHapticImpact,
   nativePageDiagnosticsAvailable,
   nativePushStatusOutcome,
@@ -685,5 +686,41 @@ describe('page diagnostics bridge helpers', () => {
     expect(reportNativePageReloadReason('error_reload')).toBe(true);
     expect(reportNativeStreamReconnect('other')).toBe(true);
     await Promise.resolve();
+  });
+});
+
+describe('nativeDeviceOpenRequest', () => {
+  it('parses opened and closed-alphabet reasons while ignoring unknown values and handling errors', async () => {
+    // Plain browser without bridge -> null.
+    expect(await nativeDeviceOpenRequest('dreq_1')).toBeNull();
+
+    // Bridge without deviceOpenRequest capability -> null.
+    installBridge({ capabilities: { app: 1 } });
+    expect(await nativeDeviceOpenRequest('dreq_1')).toBeNull();
+
+    // Opened -> { opened: true } (never carries a reason).
+    const call = vi.fn();
+    installBridge({ capabilities: { deviceOpenRequest: 1 }, call });
+    call.mockResolvedValueOnce({ opened: true, reason: 'retry_later' });
+    expect(await nativeDeviceOpenRequest('dreq_1')).toEqual({ opened: true });
+    expect(call).toHaveBeenCalledWith('device.openRequest', { requestId: 'dreq_1' });
+
+    // Every closed-alphabet reason is preserved when opened is false.
+    for (const reason of ['busy', 'covered', 'not_pending', 'link_unavailable', 'retry_later'] as const) {
+      call.mockResolvedValueOnce({ opened: false, reason });
+      expect(await nativeDeviceOpenRequest('dreq_1')).toEqual({ opened: false, reason });
+    }
+
+    // Older App returning only { opened: false } or unknown/non-string reason -> { opened: false }.
+    call.mockResolvedValueOnce({ opened: false });
+    expect(await nativeDeviceOpenRequest('dreq_1')).toEqual({ opened: false });
+    call.mockResolvedValueOnce({ opened: false, reason: 'unknown_future_code' });
+    expect(await nativeDeviceOpenRequest('dreq_1')).toEqual({ opened: false });
+    call.mockResolvedValueOnce({ opened: false, reason: 123 });
+    expect(await nativeDeviceOpenRequest('dreq_1')).toEqual({ opened: false });
+
+    // Bridge rejection -> null.
+    call.mockRejectedValueOnce(new Error('forbidden'));
+    expect(await nativeDeviceOpenRequest('dreq_1')).toBeNull();
   });
 });

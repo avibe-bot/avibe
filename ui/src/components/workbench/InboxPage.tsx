@@ -388,6 +388,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     requests: pendingDeviceRequests,
     currentDeviceId: linkedDeviceId,
     refresh: refreshPendingDeviceRequests,
+    forget: forgetPendingDeviceRequest,
   } = usePendingDeviceRequestsList();
   const waitingRequests = useMemo(
     () => (pendingRequests.length === 0 ? EMPTY_VAULT_REQUESTS : liveVaultRequests(pendingRequests, minute * 60_000)),
@@ -405,6 +406,10 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     forgetPendingRequest(requestId);
     refreshPendingRequests();
   }, [forgetPendingRequest, refreshPendingRequests]);
+  const onDeviceRequestNotPending = useCallback((requestId: string) => {
+    forgetPendingDeviceRequest?.(requestId);
+    refreshPendingDeviceRequests();
+  }, [forgetPendingDeviceRequest, refreshPendingDeviceRequests]);
 
   // With Bots the feed splits into two sections, Bots first
   // (docs/plans/workbench-refinements.md §1); each keeps the feed's activity order.
@@ -553,6 +558,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         currentDeviceId={linkedDeviceId}
         onSettled={onRequestSettled}
         onDeviceRequestOpened={refreshPendingDeviceRequests}
+        onDeviceRequestNotPending={onDeviceRequestNotPending}
       />
 
       {/* Toolbar */}

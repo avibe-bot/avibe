@@ -3,7 +3,7 @@ import i18n from 'i18next';
 import { AlertTriangle, CheckCircle, XCircle, X } from 'lucide-react';
 
 import { canAnimate, motionTiming, playFlip, prefersReducedMotion, readMotionMs, readMotionNumber, releaseVelocity, springTiming, trackGesture, type GestureSample } from '../lib/motion';
-import { ToastContext, type ToastType } from './ToastContext';
+import { ToastContext, type ToastOptions, type ToastType } from './ToastContext';
 import { shouldCoalesceToast, type ToastAction } from './toastCoalesce';
 
 interface Toast {
@@ -42,6 +42,9 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
   // Ref so dedupe lookups don't rerender. Maps message -> {id, expiresAt}
   // for currently-visible toasts; we evict on auto-dismiss.
   const recentRef = useRef<Map<string, RecentToast>>(new Map());
+  // Maps replaceKey -> active toast so repeated calls for the same item
+  // replace that toast in place without showing a repeat counter.
+  const replacedRef = useRef<Map<string, RecentToast>>(new Map());
   const timersRef = useRef<Set<ToastTimer>>(new Set());
 
   const scheduleTimer = useCallback((callback: () => void, delay: number): ToastTimer => {
@@ -63,6 +66,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
     for (const timer of timersRef.current) window.clearTimeout(timer);
     timersRef.current.clear();
     recentRef.current.clear();
+    replacedRef.current.clear();
   }, []);
 
   // A dismissed toast leaves before it is gone (docs/plans/web-ui-motion.md M9): `ToastCard` plays its
@@ -75,12 +79,36 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
   }, []);
 
   const showToast = useCallback(
-    (message: string, type: ToastType = 'success', action?: ToastAction) => {
+    (message: string, type: ToastType = 'success', action?: ToastAction, options?: ToastOptions) => {
+      const now = Date.now();
+      const replaceKey = options?.replaceKey;
+      if (replaceKey) {
+        const delay = action ? ACTION_TOAST_MS : PLAIN_TOAST_MS;
+        const existing = replacedRef.current.get(replaceKey);
+        const id = existing ? existing.id : ++toastId;
+        if (existing) {
+          cancelTimer(existing.timer);
+          setToasts((prev) =>
+            prev.some((t) => t.id === id)
+              ? prev.map((t) => (t.id === id ? { ...t, message, type, repeats: 0, action, leaving: false } : t))
+              : [...prev, { id, message, type, repeats: 0, action }],
+          );
+        } else {
+          setToasts((prev) => [...prev, { id, message, type, repeats: 0, action }]);
+        }
+        const timer = scheduleTimer(() => {
+          leave(id);
+          const tracked = replacedRef.current.get(replaceKey);
+          if (tracked && tracked.id === id) replacedRef.current.delete(replaceKey);
+        }, delay);
+        replacedRef.current.set(replaceKey, { id, expiresAt: now + delay, timer });
+        return;
+      }
+
       // Coalesce duplicate messages from polling / retry loops. The user
       // sees one toast with a "(×N)" badge instead of a wall of identical
       // popups; this matters most for transient 503s during daemon restarts.
       // Actionable toasts opt out (see shouldCoalesceToast).
-      const now = Date.now();
       const existing = recentRef.current.get(message);
       if (shouldCoalesceToast(!!action, existing, now)) {
         cancelTimer(existing!.timer);
@@ -138,7 +166,13 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
       recentRef.current.delete(message);
       break;
     }
-  }, [cancelTimer]);
+    for (const [key, tracked] of replacedRef.current) {
+      if (tracked.id !== id) continue;
+      cancelTimer(tracked.timer);
+      replacedRef.current.delete(key);
+      break;
+    }
+  }, [cancelTimer, leave]);
 
   // Stable value identity so the ~34 consumers of useToast don't re-render every
   // time a toast is added/removed/auto-dismissed (which re-renders this provider):

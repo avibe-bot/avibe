@@ -416,12 +416,44 @@ export async function nativeDeviceLinkChallenge(): Promise<unknown> {
   return native.call<unknown>('device.linkChallenge', {});
 }
 
+/** Closed reason alphabet returned by `device.openRequest` when `opened` is false. */
+export type NativeDeviceOpenRequestReason =
+  | 'busy'
+  | 'covered'
+  | 'not_pending'
+  | 'link_unavailable'
+  | 'retry_later';
+
+export type NativeDeviceOpenRequestResult = {
+  opened: boolean;
+  reason?: NativeDeviceOpenRequestReason;
+};
+
+const NATIVE_DEVICE_OPEN_REQUEST_REASONS = new Set<string>([
+  'busy',
+  'covered',
+  'not_pending',
+  'link_unavailable',
+  'retry_later',
+]);
+
 /** Device channel v1: asks the iOS shell to open the native confirmation sheet for a pending request. */
-export async function nativeDeviceOpenRequest(requestId: string): Promise<{ opened: boolean } | null> {
+export async function nativeDeviceOpenRequest(
+  requestId: string,
+): Promise<NativeDeviceOpenRequestResult | null> {
   try {
-    const res = await callNative<{ opened?: unknown }>('deviceOpenRequest', 'device.openRequest', { requestId });
+    const res = await callNative<{ opened?: unknown; reason?: unknown }>(
+      'deviceOpenRequest',
+      'device.openRequest',
+      { requestId },
+    );
     if (!res) return null;
-    return { opened: res.opened === true };
+    if (res.opened === true) return { opened: true };
+    const reason =
+      typeof res.reason === 'string' && NATIVE_DEVICE_OPEN_REQUEST_REASONS.has(res.reason)
+        ? (res.reason as NativeDeviceOpenRequestReason)
+        : undefined;
+    return reason ? { opened: false, reason } : { opened: false };
   } catch {
     return null;
   }
