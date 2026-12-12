@@ -1788,6 +1788,8 @@ fn open_child(
         let _: () = msg_send![&window, setRestorable: false];
         (window, webview)
     };
+    #[cfg(acceptance_web_inspector)]
+    crate::macos_web_inspector::enable(&webview);
     // The title names the only origin the window can load. It is the page's
     // title that is ignored; it is not proof of what the window is.
     window.setTitle(&NSString::from_str(&policy.origin.title()));
