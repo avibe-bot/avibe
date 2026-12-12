@@ -925,26 +925,41 @@ function fold(column: HTMLElement, nodes: HTMLElement[], tokens: Tokens, viewpor
   const nowDiag = clockNow();
   const priorActive = active(prior);
   if (prior) {
-    const runningAnims = prior.animations
-      .map((a, i) => ({
-        i,
-        playState: a.playState,
-        pending: a.pending,
-        ct: a.currentTime,
-        st: a.startTime,
-        dur: a.effect?.getTiming().duration,
-        fill: a.effect?.getComputedTiming().fill,
-        connected: (a.effect as KeyframeEffect).target?.isConnected ?? false,
-        shared: (a.effect as KeyframeEffect).target?.getAttribute(SHARED_ATTRIBUTE) ?? null,
-        inSummary: !!(a.effect as KeyframeEffect).target?.closest(`[${SUMMARY_ATTRIBUTE}]`),
-      }))
-      .filter((a) => a.playState === 'running' || (a.playState === 'finished' && (a.fill === 'forwards' || a.fill === 'both') && a.connected));
+    const describeTarget = (el: Element | null) => {
+      if (!el) return 'null';
+      const shared = el.getAttribute(SHARED_ATTRIBUTE);
+      const inSummary = !!el.closest(`[${SUMMARY_ATTRIBUTE}]`);
+      const isReveal = el.hasAttribute(REVEAL_ATTRIBUTE);
+      const isFrame = el.hasAttribute(SUMMARY_FRAME_ATTRIBUTE);
+      return `${el.tagName.toLowerCase()}${shared ? `[shared=${shared}]` : ''}${inSummary ? '(summary)' : ''}${isReveal ? '[reveal]' : ''}${isFrame ? '[frame]' : ''}`;
+    };
+    const allAnims = prior.animations.map((a, i) => ({
+      i,
+      target: describeTarget((a.effect as KeyframeEffect).target),
+      playState: a.playState,
+      pending: a.pending,
+      ct: a.currentTime,
+      st: a.startTime,
+      dur: a.effect?.getTiming().duration,
+      fill: a.effect?.getComputedTiming().fill,
+      connected: (a.effect as KeyframeEffect).target?.isConnected ?? false,
+    }));
     const activeMoves = [...prior.moves.values()]
       .filter((share) => !shareOver(share, nowDiag))
       .map((share) => ({ start: share.start, duration: share.duration, hold: !!share.hold, from: share.from, to: share.to }));
+    const computedOpacities = {
+      summaryParts: prior.copy ? summaryParts(prior.copy).map((p) => ({ el: describeTarget(p), op: parseFloat(getComputedStyle(p).opacity) })) : [],
+      shared: prior.shared.map(({ el, twin }) => ({
+        el: describeTarget(el),
+        elOp: parseFloat(getComputedStyle(el).opacity),
+        twin: describeTarget(twin),
+        twinOp: parseFloat(getComputedStyle(twin).opacity),
+      })),
+    };
     console.log(
-      `[transcriptMotion:fold] priorActive=${priorActive} nodesMatch=${prior.nodes.length === nodes.length} now=${nowDiag.toFixed(1)} timeline=${document.timeline?.currentTime} perfNow=${performance.now().toFixed(1)} runningAnims=${JSON.stringify(runningAnims)} activeMoves=${JSON.stringify(activeMoves)}`,
+      `[transcriptMotion:fold] priorActive=${priorActive} nodesMatch=${prior.nodes.length === nodes.length} now=${nowDiag.toFixed(1)} timeline=${document.timeline?.currentTime} perfNow=${performance.now().toFixed(1)} activeMoves=${JSON.stringify(activeMoves)} computedOp=${JSON.stringify(computedOpacities)}`,
     );
+    console.log(`[transcriptMotion:fold] allPriorAnims=${JSON.stringify(allAnims)}`);
   } else {
     console.log(
       `[transcriptMotion:fold] priorActive=false hasPrior=false now=${nowDiag.toFixed(1)} timeline=${document.timeline?.currentTime} perfNow=${performance.now().toFixed(1)}`,

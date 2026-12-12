@@ -1036,8 +1036,28 @@ type PrePauseProbe = 'none' | 'keyframes' | 'state' | 'clock' | 'fonts-imgs';
 async function runLabelTravelCase(page: Page, label: string, probe: PrePauseProbe) {
   await open(page, 'delay=0&activity=1&records=1&count=392');
   for (const expanded of [false, true]) {
-    const diag = await page.evaluate(async ({ control, probeKind }) => {
+    const diag = await page.evaluate(async ({ control, probeKind, isClose }) => {
       const transcript = document.querySelector('[data-testid="chat-transcript"]')!;
+      const describeEl = (el: Element | null) => {
+        if (!el) return 'null';
+        const shared = el.getAttribute('data-transcript-shared');
+        const inSummary = !!el.closest('[data-transcript-summary]');
+        const isReveal = el.hasAttribute('data-transcript-reveal');
+        const isFrame = el.hasAttribute('data-transcript-summary-frame');
+        return `${el.tagName.toLowerCase()}${shared ? `[shared=${shared}]` : ''}${inSummary ? '(summary)' : ''}${isReveal ? '[reveal]' : ''}${isFrame ? '[frame]' : ''}`;
+      };
+      const preCloseAnims = isClose
+        ? transcript.getAnimations({ subtree: true })
+          .filter((a) => a.id === 'transcript-disclose')
+          .map((a, i) => ({
+            i,
+            target: describeEl((a.effect as KeyframeEffect).target),
+            playState: a.playState,
+            pending: a.pending,
+            ct: a.currentTime,
+            st: a.startTime,
+          }))
+        : null;
       const button = [...transcript.querySelectorAll<HTMLElement>(control)].at(-1)!;
       button.click();
       // React commits the click in a microtask. Capture the animations before yielding a frame: even a
@@ -1075,14 +1095,6 @@ async function runLabelTravelCase(page: Page, label: string, probe: PrePauseProb
         probeSink += (document.fonts?.size ?? 0) + (document.fonts?.status === 'loaded' ? 1 : 0)
           + imgs.filter((img) => img.complete && img.naturalWidth > 0).length;
       }
-      const describeEl = (el: Element | null) => {
-        if (!el) return 'null';
-        const shared = el.getAttribute('data-transcript-shared');
-        const inSummary = !!el.closest('[data-transcript-summary]');
-        const isReveal = el.hasAttribute('data-transcript-reveal');
-        const isFrame = el.hasAttribute('data-transcript-summary-frame');
-        return `${el.tagName.toLowerCase()}${shared ? `[shared=${shared}]` : ''}${inSummary ? '(summary)' : ''}${isReveal ? '[reveal]' : ''}${isFrame ? '[frame]' : ''}`;
-      };
       let samples: Array<{
         index: number;
         elapsed: number;
@@ -1170,12 +1182,24 @@ async function runLabelTravelCase(page: Page, label: string, probe: PrePauseProb
           kfs,
         };
       });
-      return { afterEnv, animDump, samples };
-    }, { control: `${CHIP} button[aria-expanded="${expanded}"]`, probeKind: probe });
+      const postFinallyAnims = saved.map(({ animation }, i) => ({
+        i,
+        target: describeEl((animation.effect as KeyframeEffect).target),
+        playState: animation.playState,
+        pending: animation.pending,
+        ct: animation.currentTime,
+        st: animation.startTime,
+      }));
+      return { afterEnv, animDump, samples, postFinallyAnims, preCloseAnims };
+    }, { control: `${CHIP} button[aria-expanded="${expanded}"]`, probeKind: probe, isClose: expanded });
     const { samples } = diag;
     const bad = samples.filter(({ copies }) => copies[0] !== 1 || copies[1] !== 1);
     const dir = expanded ? 'closing' : 'opening';
+    if (diag.preCloseAnims) {
+      console.log(`[${label}] pre-close-click anims=${JSON.stringify(diag.preCloseAnims)}`);
+    }
     console.log(`[${label}] dir=${dir} bad=${bad.length}/${samples.length} env=${JSON.stringify(diag.afterEnv)}`);
+    console.log(`[${label}] dir=${dir} post-finally anims=${JSON.stringify(diag.postFinallyAnims)}`);
     diag.animDump.forEach((a) => {
       console.log(`[${label}] dir=${dir} anim[${a.i}] target=${a.target} capStart=${a.capturedStart} capTime=${a.capturedTime} afterState=${a.afterPlayState} afterPending=${a.afterPending} afterStart=${a.afterStart} dur=${a.dur} kfs=${JSON.stringify(a.kfs)}`);
     });
@@ -1201,7 +1225,7 @@ test('the execution-process label travels between its pill and panel without jum
 });
 
 test('diag: close-delay sweep without touching opening animations', async ({ page }) => {
-  const delays = [380, 420, 440, 450, 460, 480, 500, 520, 560, 700];
+  const delays = [100, 150, 220, 300, 340, 360, 370, 380, 390, 400, 410, 420, 440];
   let currentDelay = 0;
   page.on('console', (msg) => {
     const text = msg.text();
