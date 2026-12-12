@@ -191,12 +191,22 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
           summary: { count: page.count, bytes: page.bytes, maxDays: page.max_days },
           error: null,
         }));
-        setLoadingMoreFilter((prev) => (prev === targetFilter ? null : prev));
       })
-      .catch(() => {
-        if (controller.signal.aborted) return;
-        setLoadingMoreFilter((prev) => (prev === targetFilter ? null : prev));
+      .catch(() => undefined)
+      .finally(() => {
+        if (loadMoreControllerRef.current === controller) {
+          loadMoreControllerRef.current = null;
+          setLoadingMoreFilter((prev) => (prev === targetFilter ? null : prev));
+        }
       });
+  };
+
+  const handleSelectFilter = (nextFilter: OutcomeFilter) => {
+    if (nextFilter === filter) return;
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    setLoadingMoreFilter(null);
+    setFilter(nextFilter);
   };
 
   // Determine the active entry id to fetch detail for.
@@ -527,7 +537,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => setFilter(item.id)}
+              onClick={() => handleSelectFilter(item.id)}
               className={clsx(
                 'min-h-9 rounded-full border px-3 text-[12px] font-medium transition',
                 active
@@ -643,7 +653,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
         <Button
           type="button"
           variant="outline"
-          disabled={clearingAll || summary.count === 0 || listError === 'unavailable'}
+          disabled={clearingAll || (summary.count === 0 && summary.bytes === 0 && listError !== 'unavailable')}
           onClick={() => setClearConfirmOpen(true)}
           className="min-h-10 gap-1.5 rounded-xl px-3.5"
         >
@@ -666,7 +676,9 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
           <DialogHeader>
             <DialogTitle>{t('settings.experimental.sourceFilter.log.clearConfirmTitle')}</DialogTitle>
             <DialogDescription>
-              {t('settings.experimental.sourceFilter.log.clearConfirmBody', { count: summary.count })}
+              {summary.count > 0
+                ? t('settings.experimental.sourceFilter.log.clearConfirmBody', { count: summary.count })
+                : t('settings.experimental.sourceFilter.log.clearConfirmBodyRetained')}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

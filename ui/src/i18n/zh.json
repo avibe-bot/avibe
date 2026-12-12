@@ -3819,6 +3819,7 @@
           "clearing": "正在清空…",
           "clearConfirmTitle": "清空全部改写对照记录？",
           "clearConfirmBody": "本机保存的 {{count}} 条改写对照记录会被永久删除，不影响你的规则设置。",
+          "clearConfirmBodyRetained": "本机保留的改写对照记录文件会被永久删除，不影响你的规则设置。",
           "clearConfirmAction": "确认清空",
           "deleteOne": "删除这条",
           "deleting": "正在删除…",

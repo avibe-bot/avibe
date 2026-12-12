@@ -137,6 +137,8 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
 
   const errorMessage = mapSourceFilterError(errorCode, t);
   const logCount = logSummary?.count ?? 0;
+  const logBytes = logSummary?.bytes ?? 0;
+  const canClearLog = !clearingLog && (logCount > 0 || logBytes > 0 || logUnavailable);
   const logSummaryLine = logUnavailable
     ? t('settings.experimental.sourceFilter.errors.source_filter_log_unavailable')
     : logSummary && logSummary.count > 0
@@ -348,7 +350,7 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
               type="button"
               variant="outline"
               size="sm"
-              disabled={clearingLog || logCount === 0 || logUnavailable}
+              disabled={!canClearLog}
               onClick={() => setClearConfirmOpen(true)}
               className="min-h-10 gap-1.5 rounded-xl px-3"
             >
@@ -425,7 +427,9 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
           <DialogHeader>
             <DialogTitle>{t('settings.experimental.sourceFilter.log.clearConfirmTitle')}</DialogTitle>
             <DialogDescription>
-              {t('settings.experimental.sourceFilter.log.clearConfirmBody', { count: logCount })}
+              {logCount > 0
+                ? t('settings.experimental.sourceFilter.log.clearConfirmBody', { count: logCount })
+                : t('settings.experimental.sourceFilter.log.clearConfirmBodyRetained')}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

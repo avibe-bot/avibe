@@ -358,7 +358,15 @@ mod tests {
             .iter()
             .all(|route| route.starts_with('/') && !route.contains(':')));
         assert!(routes.exact.iter().any(|route| route == "/"));
-        assert_eq!(routes.prefixes, ["/apps/show/", "/chat/", "/mobile/health/"]);
+        assert_eq!(
+            routes.prefixes,
+            [
+                "/apps/show/",
+                "/chat/",
+                "/mobile/health/",
+                "/settings/experimental/source-filter/log/",
+            ]
+        );
     }
 
     #[test]

@@ -3819,6 +3819,7 @@
           "clearing": "Clearing…",
           "clearConfirmTitle": "Clear all rewrite log entries?",
           "clearConfirmBody": "All {{count}} locally stored rewrite log entries will be permanently deleted. Your filter settings will not change.",
+          "clearConfirmBodyRetained": "Locally retained rewrite log files will be permanently deleted. Your filter settings will not change.",
           "clearConfirmAction": "Clear all",
           "deleteOne": "Delete entry",
           "deleting": "Deleting…",

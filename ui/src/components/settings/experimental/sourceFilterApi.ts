@@ -264,6 +264,22 @@ async function parseLogPayload(response: Response): Promise<RawLogResponse> {
   return payload;
 }
 
+const statusChangeListeners = new Set<(status: SourceFilterStatus) => void>();
+
+/** Subscribe to committed Settings › Source filter mutations (used by retained ChatPage). */
+export function onSourceFilterStatusChanged(listener: (status: SourceFilterStatus) => void): () => void {
+  statusChangeListeners.add(listener);
+  return () => {
+    statusChangeListeners.delete(listener);
+  };
+}
+
+function notifySourceFilterStatusChanged(status: SourceFilterStatus): void {
+  for (const listener of statusChangeListeners) {
+    listener(status);
+  }
+}
+
 export const sourceFilterApi = {
   get: async (): Promise<SourceFilterStatus> => parseStatus(await apiFetch(PATH)),
   /** Sends only the supplied subset of `{ enabled, scope, session_ids, mode, simple }`. */
@@ -274,11 +290,13 @@ export const sourceFilterApi = {
     if (patch.session_ids !== undefined) body.session_ids = patch.session_ids;
     if (patch.mode !== undefined) body.mode = patch.mode;
     if (patch.simple !== undefined) body.simple = patch.simple;
-    return parseStatus(await apiFetch(PATH, {
+    const next = await parseStatus(await apiFetch(PATH, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }));
+    notifySourceFilterStatusChanged(next);
+    return next;
   },
   setEnabled: async (enabled: boolean, mode?: SourceFilterMode): Promise<SourceFilterStatus> => (
     mode !== undefined
@@ -374,6 +392,16 @@ export const sourceFilterLogApi = {
     return typeof payload.deleted === 'number' ? payload.deleted : 0;
   },
 };
+
+export function isSimpleSourceFilterActiveForStatus(
+  status: SourceFilterStatus | null | undefined,
+  sessionId: string,
+): boolean {
+  if (!status || !sessionId) return false;
+  if (!status.enabled || status.mode !== 'simple' || !status.simple_ready) return false;
+  if (status.scope === 'all') return true;
+  return status.scope === 'selected' && status.session_ids.includes(sessionId);
+}
 
 /**
  * Pure check over the cached session bootstrap / config payload: true ONLY when

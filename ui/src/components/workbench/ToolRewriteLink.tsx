@@ -12,9 +12,12 @@ import { ArrowUpRight, Sparkles } from 'lucide-react';
 import { useApi } from '@/context/ApiContext';
 import {
   isSimpleSourceFilterActiveForSession,
+  isSimpleSourceFilterActiveForStatus,
   normalizeSimpleRewriteTool,
+  onSourceFilterStatusChanged,
   sourceFilterLogApi,
   type SourceFilterSimpleTool,
+  type SourceFilterStatus,
 } from '../settings/experimental/sourceFilterApi';
 
 export type RewriteMatchView = {
@@ -100,31 +103,47 @@ function createRewriteStore(sessionId: string): RewriteStore {
 
 const ToolRewriteContext = createContext<RewriteStore>(DISABLED_STORE);
 
+type LiveGateUpdate =
+  | { kind: 'config'; base: unknown; value: unknown }
+  | { kind: 'status'; base: unknown; value: SourceFilterStatus };
+
 export const ToolRewriteProvider: React.FC<{
-  /** Direct override for unit tests; in ChatPage, omit and pass `bootstrapConfig` + `isOwner`. */
-  enabled?: boolean;
-  bootstrapConfig?: unknown;
-  isOwner?: boolean;
+  bootstrapConfig: unknown;
+  isOwner: boolean;
   sessionId: string | null;
   children: React.ReactNode;
-}> = ({ enabled, bootstrapConfig, isOwner = false, sessionId, children }) => {
+}> = ({ bootstrapConfig, isOwner, sessionId, children }) => {
   const api = useApi();
-  const [liveConfig, setLiveConfig] = useState<{ base: unknown; value: unknown } | null>(null);
+  const [liveUpdate, setLiveUpdate] = useState<LiveGateUpdate | null>(null);
 
   useEffect(() => {
-    if (enabled !== undefined || typeof api?.onConfigChanged !== 'function') return;
-    return api.onConfigChanged((nextConfig) => {
-      setLiveConfig({ base: bootstrapConfig, value: nextConfig });
-    });
-  }, [api, bootstrapConfig, enabled]);
+    const unsubs: (() => void)[] = [];
+    if (typeof api?.onConfigChanged === 'function') {
+      unsubs.push(
+        api.onConfigChanged((nextConfig) => {
+          setLiveUpdate({ kind: 'config', base: bootstrapConfig, value: nextConfig });
+        }),
+      );
+    }
+    unsubs.push(
+      onSourceFilterStatusChanged((nextStatus) => {
+        setLiveUpdate({ kind: 'status', base: bootstrapConfig, value: nextStatus });
+      }),
+    );
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [api, bootstrapConfig]);
 
-  const effectiveConfig = liveConfig && liveConfig.base === bootstrapConfig
-    ? liveConfig.value
-    : bootstrapConfig;
-
-  const active = enabled !== undefined
-    ? Boolean(enabled && sessionId)
-    : Boolean(isOwner && sessionId && isSimpleSourceFilterActiveForSession(effectiveConfig, sessionId));
+  const active = useMemo(() => {
+    if (!isOwner || !sessionId) return false;
+    if (liveUpdate && liveUpdate.base === bootstrapConfig) {
+      return liveUpdate.kind === 'status'
+        ? isSimpleSourceFilterActiveForStatus(liveUpdate.value, sessionId)
+        : isSimpleSourceFilterActiveForSession(liveUpdate.value, sessionId);
+    }
+    return isSimpleSourceFilterActiveForSession(bootstrapConfig, sessionId);
+  }, [bootstrapConfig, isOwner, liveUpdate, sessionId]);
 
   const store = useMemo<RewriteStore>(
     () => (active && sessionId ? createRewriteStore(sessionId) : DISABLED_STORE),

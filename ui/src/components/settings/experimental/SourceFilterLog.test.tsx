@@ -226,12 +226,22 @@ describe('SettingsSourceFilterLogPage', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(screen.getByText('Command')).toBeTruthy();
     expect(screen.queryByText('Web fetch')).toBeNull();
+
+    // Switching back to All must leave Load more enabled (never stuck spinning).
+    fireEvent.click(screen.getByRole('tab', { name: 'All' }));
+    const restoredLoadMore = await screen.findByRole('button', { name: 'Load more' }) as HTMLButtonElement;
+    expect(restoredLoadMore.disabled).toBe(false);
   });
 
-  it('surfaces a friendly message when the log store returns 503 unavailable', async () => {
-    apiFetch.mockImplementation(async (path: string) => {
+  it('surfaces a friendly message when 503 unavailable and still allows clearing retained files', async () => {
+    const calls: string[] = [];
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      calls.push(`${init?.method ?? 'GET'} ${path}`);
       if (path === '/api/settings/experimental/source-filter') {
         return jsonResponse({ ok: true, enabled: true, mode: 'simple', dir: '', hooks: {}, scope: 'all', session_ids: [], selected_sessions: [] });
+      }
+      if (path === '/api/settings/experimental/source-filter/log' && init?.method === 'DELETE') {
+        return jsonResponse({ ok: true, deleted: 0 });
       }
       return jsonResponse({ ok: false, error: 'source_filter_log_unavailable' }, 503);
     });
@@ -239,5 +249,14 @@ describe('SettingsSourceFilterLogPage', () => {
     await renderLogPage('/settings/experimental/source-filter/log', 'en');
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toBe('The rewrite log is currently unavailable. Please try again later.');
+
+    const clearBtn = screen.getByRole('button', { name: 'Clear' }) as HTMLButtonElement;
+    expect(clearBtn.disabled).toBe(false);
+    fireEvent.click(clearBtn);
+    await screen.findByText(/Locally retained rewrite log files will be permanently deleted/);
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+    await waitFor(() => {
+      expect(calls).toContain('DELETE /api/settings/experimental/source-filter/log');
+    });
   });
 });
