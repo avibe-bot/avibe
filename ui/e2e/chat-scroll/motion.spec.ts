@@ -1,3 +1,4 @@
+// Proof-only edit: selects this spec in the targeted browser job. Never merged.
 import { expect, test, type Page } from '../support/browserTest';
 
 import type { LabFrame, LabWrite } from './recorder';
