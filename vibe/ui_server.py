@@ -5659,7 +5659,7 @@ async def restore_points_api(starlette_request: FastAPIRequest):
             if request.method == "POST" and request.path.endswith("/preview-return"):
                 action = "preview-return"
             payload = request.json if request.method in {"POST", "PATCH"} else {}
-            if payload is None and action == "create":
+            if payload is None and action == "create" and not request.has_body:
                 payload = {}
             if not isinstance(payload, dict):
                 return refuse("invalid_payload")

@@ -49,12 +49,15 @@ def target(conn: Connection, sid: str, *, writable: bool = False):
     return session
 
 
+_LIST = (
+    "SELECT p.id,p.label,p.created_at,p.kind,p.version_id,v.tokens,length(v.body) AS bytes "
+    "FROM restore_points p LEFT JOIN context_versions v ON v.id=p.version_id "
+    "WHERE p.session_id=? ORDER BY p.created_at DESC,p.id DESC LIMIT ?"
+)
+
+
 def points(conn: Connection, sid: str) -> list[dict]:
-    rows = conn.exec_driver_sql(
-        "SELECT p.id,p.label,p.created_at,p.kind,p.version_id,v.tokens,length(v.body) AS bytes "
-        "FROM restore_points p LEFT JOIN context_versions v ON v.id=p.version_id "
-        "WHERE p.session_id=? ORDER BY p.created_at DESC,p.id DESC LIMIT ?", (sid, MAX_POINTS),
-    ).mappings().all()
+    rows = conn.exec_driver_sql(_LIST, (sid, MAX_POINTS)).mappings().all()
     if any(row["bytes"] is None for row in rows):
         raise PointError("unavailable")
     return [dict(row) for row in rows]
@@ -62,7 +65,7 @@ def points(conn: Connection, sid: str) -> list[dict]:
 
 def _charge(conn: Connection, delta: int) -> int:
     return conn.exec_driver_sql(
-        "UPDATE restore_point_budget SET used=used+? WHERE id=1 RETURNING used", (delta,),
+        "UPDATE restore_point_budget SET used=max(0,used+?) WHERE id=1 RETURNING used", (delta,),
     ).scalar_one()
 
 
@@ -86,14 +89,22 @@ def remove(conn: Connection, sid: str, point_id: str) -> None:
     _collect(conn, version_id)
 
 
+def checked_label(label: object) -> str:
+    if (not isinstance(label, str) or not label.strip() or len(label) > 160
+            or any(ord(char) < 32 or ord(char) == 127 for char in label)):
+        raise PointError("invalid_payload")
+    return label.strip()
+
+
 def rename(conn: Connection, sid: str, point_id: str, label: str) -> None:
+    label = checked_label(label)
     if not conn.exec_driver_sql(
         "UPDATE restore_points SET label=? WHERE session_id=? AND id=?", (label, sid, point_id),
     ).rowcount:
         raise PointError("not_found")
 
 
-_OLDEST = "SELECT created_at,id,session_id FROM restore_points WHERE kind=? ORDER BY created_at,id LIMIT 1"
+_OLDEST = "SELECT created_at,id,session_id FROM restore_points WHERE kind=? AND id!=? ORDER BY created_at,id LIMIT 1"
 
 
 def save(conn: Connection, sid: str, version: Version, *, kind: str, label: str) -> str:
@@ -103,10 +114,12 @@ def save(conn: Connection, sid: str, version: Version, *, kind: str, label: str)
     if (agent_transcript._next_context_seq(conn, sid) - 1 != version.head or
             carry_projection.read_projection(conn, agent_transcript._ancestry(conn, sid)).identity != version.carry):
         raise PointError("stale_head")
-    if kind not in ("manual", *_AUTO) or not label or len(label) > 160:
+    label = checked_label(label)
+    if kind not in ("manual", *_AUTO):
         raise PointError("invalid_payload")
     if len(version.body) + LABEL_BYTES > MAX_BYTES:
         raise PointError("limit")
+    conn.exec_driver_sql("INSERT OR IGNORE INTO restore_point_budget VALUES (1,0,'','')")
     existing = points(conn, sid)
     if len(existing) >= MAX_POINTS:
         oldest = next((p for p in reversed(existing) if p["kind"] in _AUTO), None)
@@ -114,7 +127,6 @@ def save(conn: Connection, sid: str, version: Version, *, kind: str, label: str)
             raise PointError("limit")
         remove(conn, sid, oldest["id"])
 
-    conn.exec_driver_sql("INSERT OR IGNORE INTO restore_point_budget VALUES (1,0,'','')")
     inserted = conn.exec_driver_sql(
         "INSERT INTO context_versions(id,body,tokens) VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
         (version.id, version.body, version.tokens),
@@ -130,9 +142,9 @@ def save(conn: Connection, sid: str, version: Version, *, kind: str, label: str)
     for _ in range(_BATCH):
         if used <= MAX_BYTES:
             return pid
-        heads = [conn.exec_driver_sql(_OLDEST, (k,)).first() for k in _AUTO]
+        heads = [conn.exec_driver_sql(_OLDEST, (k, pid)).first() for k in _AUTO]
         candidate = min((row for row in heads if row), default=None)
-        if not candidate or candidate.id == pid:
+        if not candidate:
             break
         remove(conn, candidate.session_id, candidate.id)
         used = conn.exec_driver_sql("SELECT used FROM restore_point_budget WHERE id=1").scalar_one()
@@ -153,21 +165,22 @@ def release_session(conn: Connection, sid: str) -> None:
         logger.warning("Restore point cleanup deferred")
 
 
+_LABEL_PAGE = (
+    "SELECT p.id,p.session_id,s.id FROM restore_points p LEFT JOIN agent_sessions s ON s.id=p.session_id "
+    "WHERE p.id>? ORDER BY p.id LIMIT ?"
+)
+
+
 def maintain(engine: Engine) -> None:
-    """One bounded keyset page per worker pass, including older writers' orphan labels."""
+    """A disabled store still owns previously saved data. Sweep only unreachable roots."""
     with engine.begin() as conn:
-        if not enabled(conn):
+        if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == _KEY)) is None:
             return
         conn.exec_driver_sql("BEGIN IMMEDIATE")
-        if not enabled(conn):
-            return
         budget = conn.exec_driver_sql("SELECT cursor,point_cursor FROM restore_point_budget WHERE id=1").first()
         if budget is None:
             return
-        labels = conn.exec_driver_sql(
-            "SELECT p.id,p.session_id,s.id FROM restore_points p LEFT JOIN agent_sessions s ON s.id=p.session_id "
-            "WHERE p.id>? ORDER BY p.id LIMIT ?", (budget.point_cursor, _BATCH),
-        ).all()
+        labels = conn.exec_driver_sql(_LABEL_PAGE, (budget.point_cursor, _BATCH)).all()
         for pid, sid, owner in labels:
             if owner is None:
                 remove(conn, sid, pid)

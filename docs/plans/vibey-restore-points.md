@@ -11,8 +11,11 @@ an idle, settled boundary, without publishing a preview capsule or running a Tur
   Store effective units in projection order, each response with **all** results
   in call order. Include original row identities and sequences, typed input text
   and type, the complete current compaction payload (memo, mind, now, files,
-  Skills, state, pins, cut), loop state, projected replacements and edit reasons.
-  There are no separate Session prompt edits today. Include the Session's Web
+  Skills, state, pins, cut), the winning loop-state and effective edit events,
+  result details and timestamps used by Skill carry, and response-row hosted
+  rendering facts (including signed-successor omission evidence). Remap these
+  row references with the calls/results, not independently. There are no
+  separate Session prompt edits today. Include the Session's Web
   transcript IDs, including visible pre-compaction history, not the queue.
 - Signed/redacted thinking, native IDs, origin and hosted records are private.
   Tool payloads are hydrated before copying. Keep image tokens and registrations
@@ -30,7 +33,9 @@ an idle, settled boundary, without publishing a preview capsule or running a Tur
 1. Default-off owner API and storage only. Save under the admission fence and
    non-waiting adapter lock. Check the physical head and carry under the writer.
    Limit labels to 20 per Session and stored payloads plus a label allowance to
-   300 MB instance-wide. Only evict oldest automatic labels. Verify downgrade,
+   300 MB instance-wide. Only evict oldest automatic labels. Disabling access
+   retains points; hard-delete and orphan cleanup still release abandoned data.
+   Verify downgrade,
    deduplication, cleanup, fail-closed reads and identical dry wire bytes both
    without points and after a round trip. Existing projection tests cannot
    detect a lossy copy, a leaked private block, or a dangling label.

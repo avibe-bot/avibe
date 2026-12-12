@@ -26,9 +26,12 @@ def _estimate(conn, sid: str, tokens: int) -> float | None:
     from vibe import models_dev_catalog
 
     settings = session_route_settings(conn, sid)
-    binding = (agents.c.id == settings["agent_id"] if settings["agent_id"] else
-               agents.c.normalized_name == normalize_agent_name(settings["agent_name"] or ""))
-    inherited = conn.scalar(select(agents.c.model).where(binding))
+    inherited = None
+    if not settings["model"]:
+        if settings["agent_id"]:
+            inherited = conn.scalar(select(agents.c.model).where(agents.c.id == settings["agent_id"]))
+        elif (name := (settings["agent_name"] or "").strip()):
+            inherited = conn.scalar(select(agents.c.model).where(agents.c.normalized_name == normalize_agent_name(name)))
     model, _, _ = session_model_settings(settings, fallback_model=inherited)
     if not model:
         return None
@@ -57,9 +60,11 @@ def _read(conn, sid, point_id, busy):
         try:
             current = capture(conn, sid)
         except PointError as error:
-            if str(error) != "busy":
-                raise
-            busy = True
+            busy = str(error) == "busy"
+        except Exception as error:
+            # A damaged live tail must not hide earlier, healthy points. The
+            # selected version is verified separately; writes still fail closed.
+            logger.warning("Live context comparison unavailable: %s", type(error).__name__)
     for row in rows:
         row["current"] = bool(current and current.id == row["version_id"])
     result = {"present_is_point": any(row["current"] for row in rows), "busy_reason": "busy" if busy else None}
@@ -114,10 +119,11 @@ async def _dispatch(manager, sid, action, payload, language):
     pid = payload.get("point_id")
     if "point_id" in fields[action] and (not isinstance(pid, str) or not pid):
         raise PointError("invalid_payload")
-    label = payload.get("label", "")
-    if not isinstance(label, str) or len(label) > 160 or (action == "rename" and not label.strip()):
-        raise PointError("invalid_payload")
-    label = label.strip() or t("restorePoint.manual", language, time=datetime.now().strftime("%H:%M"))
+    label = payload.get("label")
+    if action == "create" and (label is None or label == ""):
+        label = t("restorePoint.manual", language, time=datetime.now().strftime("%H:%M"))
+    if "label" in fields[action]:
+        label = store.checked_label(label)
     service = getattr(manager.controller, "agent_service", None)
     adapter = service.agents.get("vibey") if service else None
     if action != "create":

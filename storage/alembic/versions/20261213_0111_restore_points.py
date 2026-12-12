@@ -42,6 +42,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_table("restore_points")
-    op.drop_table("context_versions")
-    op.drop_table("restore_point_budget")
+    op.drop_table("restore_points", if_exists=True)
+    op.drop_table("context_versions", if_exists=True)
+    op.drop_table("restore_point_budget", if_exists=True)
