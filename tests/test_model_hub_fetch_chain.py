@@ -1113,7 +1113,8 @@ async def test_cancellation_after_local_usage_acceptance_cannot_return_or_fallba
     def record_service(*args, **kwargs):
         result = original_record(*args, **kwargs)
         recorded.set()
-        asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+        # A fast success-evidence write can finish without yielding to a call_soon callback.
+        asyncio.current_task().cancel()
         return result
 
     async def fetch(*args, **kwargs):
