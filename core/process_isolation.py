@@ -847,6 +847,7 @@ def processes_carrying_marker(
     worker_fingerprint: str,
     *,
     marker_env: str = PROCESS_IDENTITY_ENV,
+    unreadable_may_match: Callable[[psutil.Process], bool] | None = None,
 ) -> list[psutil.Process]:
     """This user's live, inspectable processes whose ``marker_env`` hashes to ``worker_fingerprint``.
 
@@ -861,6 +862,7 @@ def processes_carrying_marker(
     own_uid = os.getuid() if hasattr(os, "getuid") else None
     own_user = None if own_uid is not None else psutil.Process(own_pid).username()
     found: list[psutil.Process] = []
+    unknown = False
     # The cached iteration skips, once, a pid psutil has flagged as reused, so
     # a rescan could miss that pid's new holder. Each scan starts fresh.
     psutil.process_iter.cache_clear()
@@ -870,14 +872,24 @@ def processes_carrying_marker(
             continue
         if own_uid is not None:
             uids = process.info.get("uids")
-            if uids is None or {uids.real, uids.effective, uids.saved} != {own_uid}:
+            if uids is None:
+                if unreadable_may_match is None:
+                    continue
+            elif {uids.real, uids.effective, uids.saved} != {own_uid}:
                 continue
-        elif process.info.get("username") != own_user:
-            continue
+        else:
+            user = process.info.get("username")
+            if user != own_user and (user is not None or unreadable_may_match is None):
+                continue
         try:
             marker = process.environ().get(marker_env)
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            continue
         except (psutil.Error, OSError):
-            # Exited, or not inspectable and therefore not a tree this service spawned.
+            # A process that the caller can independently exclude is not an
+            # obstacle to settling its witness. Unknown remains distinct from gone.
+            if unreadable_may_match is not None and unreadable_may_match(process):
+                unknown = True
             continue
         try:
             fingerprint = fingerprint_process_marker(marker) if isinstance(marker, str) and marker else None
@@ -885,6 +897,8 @@ def processes_carrying_marker(
             continue
         if fingerprint is not None and hmac.compare_digest(fingerprint, worker_fingerprint):
             found.append(process)
+    if unknown:
+        raise PermissionError("process marker absence is unconfirmed")
     return found
 
 
