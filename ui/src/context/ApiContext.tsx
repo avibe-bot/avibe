@@ -1,22 +1,22 @@
 import React, { createContext, useContext, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { createBotsAgentsApi, type BotsAgentsApi } from '../lib/api/domains/botsAgentsApi';
-import { createHarnessApi, type HarnessApi } from '../lib/api/domains/harnessApi';
-import { createModelsApi, type ModelsApi } from '../lib/api/domains/modelsApi';
-import { createProjectsApi, type ProjectsApi } from '../lib/api/domains/projectsApi';
-import { createSessionsApi, type SessionsApi } from '../lib/api/domains/sessionsApi';
-import { createSettingsApi, type SettingsApi } from '../lib/api/domains/settingsApi';
-import { createShowPagesApi, type ShowPagesApi } from '../lib/api/domains/showPagesApi';
-import { createSystemApi, type SystemApi } from '../lib/api/domains/systemApi';
-import { createVaultApi, type VaultApi } from '../lib/api/domains/vaultApi';
-import { createApiTransport } from '../lib/api/transport';
-import type { WorkbenchEventHandlers } from '../lib/api/types';
-import { createWorkbenchEventsController } from '../lib/api/workbenchEvents';
+import { createBotsAgentsApi, type BotsAgentsApi } from '../lib/apiClient/domains/botsAgentsApi';
+import { createHarnessApi, type HarnessApi } from '../lib/apiClient/domains/harnessApi';
+import { createModelsApi, type ModelsApi } from '../lib/apiClient/domains/modelsApi';
+import { createProjectsApi, type ProjectsApi } from '../lib/apiClient/domains/projectsApi';
+import { createSessionsApi, type SessionsApi } from '../lib/apiClient/domains/sessionsApi';
+import { createSettingsApi, type SettingsApi } from '../lib/apiClient/domains/settingsApi';
+import { createShowPagesApi, type ShowPagesApi } from '../lib/apiClient/domains/showPagesApi';
+import { createSystemApi, type SystemApi } from '../lib/apiClient/domains/systemApi';
+import { createVaultApi, type VaultApi } from '../lib/apiClient/domains/vaultApi';
+import { createApiTransport } from '../lib/apiClient/transport';
+import type { WorkbenchEventHandlers } from '../lib/apiClient/types';
+import { createWorkbenchEventsController } from '../lib/apiClient/workbenchEvents';
 import { useLatestRef } from '../lib/useLatestRef';
 import { useToast } from './ToastContext';
 
-export { ApiError, INBOX_READ_CACHE_TTL_MS } from '../lib/api/transport';
-export type * from '../lib/api/types';
+export { ApiError, INBOX_READ_CACHE_TTL_MS } from '../lib/apiClient/transport';
+export type * from '../lib/apiClient/types';
 
 export type ApiContextType =
   & SettingsApi

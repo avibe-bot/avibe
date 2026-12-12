@@ -19,7 +19,7 @@ def test_configured_retirement_finishes_inside_the_receipt_deadline() -> None:
 
 
 def test_dependency_poller_outlasts_every_install_transport() -> None:
-    source = (Path(__file__).resolve().parents[1] / "ui/src/context/ApiContext.tsx").read_text()
+    source = (Path(__file__).resolve().parents[1] / "ui/src/lib/apiClient/domains/modelsApi.ts").read_text()
     match = re.search(r"startAndPollDependencyInstall[\s\S]{0,600}?Date\.now\(\) \+ ([\d_]+)", source)
     assert match, "could not locate dependency install poll deadline"
     budget = int(match.group(1).replace("_", "")) / 1000

@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { useEffect } from 'react';
 import { cleanup, render, waitFor } from '@testing-library/react';
@@ -66,14 +66,11 @@ const mountApi = async () => {
   return capturedApi!;
 };
 
-const showPagesApiSource = () => readFileSync(join(__dirname, '../lib/api/domains/showPagesApi.ts'), 'utf8');
-const allApiSources = () => {
-  const domainsDir = join(__dirname, '../lib/api/domains');
-  const domainFiles = readdirSync(domainsDir)
-    .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts'))
-    .map((file) => readFileSync(join(domainsDir, file), 'utf8'));
-  return [readFileSync(join(__dirname, 'ApiContext.tsx'), 'utf8'), ...domainFiles].join('\n');
-};
+const showPagesApiSource = () => readFileSync(join(__dirname, '../lib/apiClient/domains/showPagesApi.ts'), 'utf8');
+const allApiSources = () => [
+  readFileSync(join(__dirname, 'ApiContext.tsx'), 'utf8'),
+  showPagesApiSource(),
+].join('\n');
 
 describe('ApiProvider expected error codes', () => {
   it('marks push-triggered Inbox reads as non-renewing without changing interactive reads', async () => {

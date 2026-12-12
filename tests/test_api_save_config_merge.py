@@ -1242,7 +1242,7 @@ def test_ui_config_writes_have_one_mutation_boundary():
         text = path.read_text(encoding="utf-8")
         if "saveConfig" in text:
             raw_save_callers.append(str(path))
-        if path.name != "ApiContext.tsx" and re.search(
+        if path.as_posix() != "ui/src/lib/apiClient/domains/settingsApi.ts" and re.search(
             r"\b(?:postJson|apiFetch)\(\s*['\"]\/api\/config", text
         ):
             direct_config_posts.append(str(path))

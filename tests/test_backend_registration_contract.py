@@ -81,8 +81,8 @@ PYTHON_DECLARATIONS = {
 }
 
 TYPESCRIPT_DECLARATIONS = {
-    ("ui/src/context/ApiContext.tsx", NATIVE): (1, "native", "MCP Hub native source labels."),
-    ("ui/src/context/ApiContext.tsx", frozenset({"claude", "codex", "antigravity"})): (
+    ("ui/src/lib/apiClient/types/botsAgents.ts", NATIVE): (1, "native", "MCP Hub native source labels."),
+    ("ui/src/lib/apiClient/domains/modelsApi.ts", frozenset({"claude", "codex", "antigravity"})): (
         4, "native_subset", "Account-level native auth endpoints; OpenCode uses provider auth.",
     ),
     ("ui/src/lib/effortOptions.ts", frozenset({"claude", "codex"})): (
