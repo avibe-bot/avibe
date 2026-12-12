@@ -283,6 +283,8 @@ export function harnessApi(tab: 'tasks' | 'watches' | 'runs', rows = { tasks, wa
     // Unfiltered lists, as the run graph's trigger panel reads them.
     '/api/harness/tasks': { ...pages.tasks, total: rows.tasks.length, tasks: rows.tasks },
     '/api/harness/watches': { ...pages.watches, total: rows.watches.length, watches: rows.watches },
+    ...Object.fromEntries(rows.tasks.map((row) => [`/api/harness/tasks/${row.id}`, { ok: true, task: row }])),
+    ...Object.fromEntries(rows.watches.map((row) => [`/api/harness/watches/${row.id}`, { ok: true, watch: row }])),
     '/api/harness/runs': pages.runs,
     ...Object.fromEntries(
       [...rows.tasks, ...rows.watches].map(({ id }) => {

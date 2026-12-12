@@ -19758,6 +19758,15 @@ def harness_tasks_list():
     return jsonify(_harness_page_payload(page_result, items_key="tasks", counts=counts))
 
 
+@app.route("/api/harness/tasks/<task_id>", methods=["GET"])
+def harness_task_detail(task_id: str):
+    with _harness_store(read_only=True) as store:
+        task = store.get_scheduled_task(task_id)
+    if not task:
+        return _coded_error_response("not_found", "Task not found", 404)
+    return jsonify({"ok": True, "task": task})
+
+
 @app.route("/api/harness/tasks/<task_id>", methods=["PATCH"])
 def harness_task_patch(task_id: str):
     payload = request.json or {}
@@ -19829,6 +19838,15 @@ def harness_watches_list():
         )
         counts = store.count_watches(query=query, session_id=session_id)
     return jsonify(_harness_page_payload(page_result, items_key="watches", counts=counts))
+
+
+@app.route("/api/harness/watches/<watch_id>", methods=["GET"])
+def harness_watch_detail(watch_id: str):
+    with _harness_store(read_only=True) as store:
+        watch = store.get_watch(watch_id)
+    if not watch:
+        return _coded_error_response("not_found", "Watch not found", 404)
+    return jsonify({"ok": True, "watch": watch})
 
 
 @app.route("/api/harness/watches/<watch_id>", methods=["PATCH"])

@@ -69,9 +69,8 @@ export const AgentGraphTriggerDetail: React.FC<AgentGraphTriggerDetailProps> = (
   const isWatch = trigger.definition_type === 'watch';
   const name = trigger.name?.trim() || trigger.definition_id;
 
-  // Full definition (for next-run / command / runtime). There is no single-item
-  // GET, so the unparameterized list endpoint — which returns the complete set —
-  // is the sanctioned source; we find the row by id. No new backend (A11).
+  // Full definition (for next-run / command / runtime), fetched by id via the
+  // single-definition GET endpoints rather than scanning the full list.
   const [task, setTask] = useState<HarnessTask | null>(null);
   const [watch, setWatch] = useState<HarnessWatch | null>(null);
   const [defState, setDefState] = useState<DefState>('loading');
@@ -100,14 +99,14 @@ export const AgentGraphTriggerDetail: React.FC<AgentGraphTriggerDetailProps> = (
   const defMissing = defState === 'absent';
 
   // Load the definition + recent runs on selection, then keep both fresh while
-  // the panel stays open. There is no single-item GET, so the full list endpoint
-  // is the source (no new backend). One steady path serves four needs:
+  // the panel stays open using the single-definition GET endpoint. One steady
+  // path serves four needs:
   //  • first load of name/schedule/command + enabled state;
   //  • a watch's runtime (running/pid) tracks WatchSupervisor's async worker
   //    start/stop even when nothing is toggled locally;
   //  • recent runs pick up a trigger that fires while the panel stays open;
-  //  • a transient list-fetch failure recovers on the next tick instead of
-  //    leaving the trigger permanently non-actionable.
+  //  • a transient fetch failure recovers on the next tick instead of leaving
+  //    the trigger permanently non-actionable.
   // Definition ticks are skipped while a toggle is in flight so the poll can't
   // clobber the optimistic switch or the PATCH's authoritative response, and
   // background ticks are silent so a down endpoint can't toast every 4s.
@@ -139,34 +138,35 @@ export const AgentGraphTriggerDetail: React.FC<AgentGraphTriggerDetailProps> = (
       const opts = silent ? { handleError: false } : undefined;
       try {
         if (isWatch) {
-          const res = await api.listHarnessWatches(undefined, opts);
+          const res = await api.getHarnessWatch(definitionId, opts);
           if (stopped || busyRef.current || activeDefIdRef.current !== definitionId) return;
-          const found = res.watches.find((w) => w.id === definitionId);
-          if (found) {
-            setWatch(found);
-            setEnabled(found.enabled);
+          if (res?.watch) {
+            setWatch(res.watch);
+            setEnabled(res.watch.enabled);
             setDefState('ready');
           } else {
-            setDefState('absent');
+            setDefState((s) => (s === 'ready' ? s : 'error'));
           }
         } else {
-          const res = await api.listHarnessTasks(undefined, opts);
+          const res = await api.getHarnessTask(definitionId, opts);
           if (stopped || busyRef.current || activeDefIdRef.current !== definitionId) return;
-          const found = res.tasks.find((tk) => tk.id === definitionId);
-          if (found) {
-            setTask(found);
-            setEnabled(found.enabled);
+          if (res?.task) {
+            setTask(res.task);
+            setEnabled(res.task.enabled);
             setDefState('ready');
           } else {
-            setDefState('absent');
+            setDefState((s) => (s === 'ready' ? s : 'error'));
           }
         }
-      } catch {
+      } catch (err) {
+        if (stopped || busyRef.current || activeDefIdRef.current !== definitionId) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setDefState('absent');
+          return;
+        }
         // Keep any last-known row; only flag a transient error when there is
         // nothing to show yet. The next tick retries either way.
-        if (!stopped && activeDefIdRef.current === definitionId) {
-          setDefState((s) => (s === 'ready' ? s : 'error'));
-        }
+        setDefState((s) => (s === 'ready' ? s : 'error'));
       }
     };
 
@@ -210,8 +210,8 @@ export const AgentGraphTriggerDetail: React.FC<AgentGraphTriggerDetailProps> = (
 
     void refresh(false);
     // Skip ticks while the tab is hidden — an idle backgrounded panel must not
-    // keep issuing unpaginated list reads every 4s (matches AgentGraphTab's
-    // visibility-gated poll) — and refresh at once when the page comes back.
+    // keep polling every 4s (matches AgentGraphTab's visibility-gated poll) —
+    // and refresh at once when the page comes back.
     let timer: number | undefined;
     const tick = () => {
       if (stopped) return;

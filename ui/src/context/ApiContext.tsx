@@ -1522,9 +1522,11 @@ export type ApiContextType = {
   // detail panel's 4s refresh, which must not toast on every tick when an
   // endpoint is down. Matches the getSession/vault handleError idiom.
   listHarnessTasks: (params?: HarnessDefinitionsParams, opts?: { handleError?: boolean }) => Promise<HarnessTasksResult>;
+  getHarnessTask: (taskId: string, opts?: { handleError?: boolean }) => Promise<{ ok: boolean; task: HarnessTask }>;
   setHarnessTaskEnabled: (taskId: string, enabled: boolean) => Promise<{ ok: boolean; task?: HarnessTask }>;
   deleteHarnessTask: (taskId: string) => Promise<{ ok: boolean; id?: string }>;
   listHarnessWatches: (params?: HarnessDefinitionsParams, opts?: { handleError?: boolean }) => Promise<HarnessWatchesResult>;
+  getHarnessWatch: (watchId: string, opts?: { handleError?: boolean }) => Promise<{ ok: boolean; watch: HarnessWatch }>;
   setHarnessWatchEnabled: (watchId: string, enabled: boolean) => Promise<{ ok: boolean; watch?: HarnessWatch }>;
   deleteHarnessWatch: (watchId: string) => Promise<{ ok: boolean; id?: string }>;
   listHarnessRuns: (params?: HarnessRunsParams, opts?: { handleError?: boolean }) => Promise<HarnessRunsResult>;
@@ -3505,6 +3507,37 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // which only mounts once an access read has already proven the page exists, so an
   // absent page there means it vanished mid-session rather than never existed.
   const readShowPageJson = (path: string) => getJson(path, { expectedCodes: ['show_page_not_found'] });
+
+  // Single-definition Harness GET (task / watch): 404 ``not_found`` is an expected
+  // domain answer (definition deleted), never a global toast; and on silent background
+  // polls (``handleError: false``) non-2xx responses still reject with ``ApiError``
+  // (carrying ``status``) so callers distinguish genuine 404 absence from transient
+  // 401/500/503 blips instead of flipping a live trigger to absent.
+  const readHarnessDefinitionJson = async <T,>(
+    path: string,
+    opts?: { handleError?: boolean },
+  ): Promise<T> => {
+    const res = await apiFetch(path);
+    if (!res.ok) {
+      if (opts?.handleError === false) {
+        let errorMessage = `Request failed: ${path} (${res.status})`;
+        let errorCode: string | null = null;
+        try {
+          const data = await res.json();
+          const parsed = selectApiErrorFields(data, errorMessage);
+          if (parsed) {
+            errorCode = parsed.code;
+            errorMessage = parsed.fallback;
+          }
+        } catch {
+          errorMessage = `${path}: ${res.statusText || 'Unknown error'} (${res.status})`;
+        }
+        throw new ApiError(errorMessage, res.status, errorCode);
+      }
+      await handleApiError(res, path, { expectedCodes: ['not_found'] });
+    }
+    return res.json();
+  };
 
   const getCachedJson = (path: string, ttlMs = 1500, opts?: { cache?: boolean; handleError?: boolean }) => {
     // Best-effort callers (handleError: false) bypass the shared read cache so a
@@ -6494,6 +6527,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const qs = search.toString();
       return getCachedJson(qs ? `/api/harness/tasks?${qs}` : '/api/harness/tasks', undefined, opts);
     },
+    getHarnessTask: (taskId, opts) =>
+      readHarnessDefinitionJson(`/api/harness/tasks/${encodeURIComponent(taskId)}`, opts),
     setHarnessTaskEnabled: (taskId, enabled) =>
       patchJson(`/api/harness/tasks/${encodeURIComponent(taskId)}`, { enabled }),
     deleteHarnessTask: (taskId) => deleteJson(`/api/harness/tasks/${encodeURIComponent(taskId)}`),
@@ -6506,6 +6541,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const qs = search.toString();
       return getCachedJson(qs ? `/api/harness/watches?${qs}` : '/api/harness/watches', undefined, opts);
     },
+    getHarnessWatch: (watchId, opts) =>
+      readHarnessDefinitionJson(`/api/harness/watches/${encodeURIComponent(watchId)}`, opts),
     setHarnessWatchEnabled: (watchId, enabled) =>
       patchJson(`/api/harness/watches/${encodeURIComponent(watchId)}`, { enabled }),
     deleteHarnessWatch: (watchId) => deleteJson(`/api/harness/watches/${encodeURIComponent(watchId)}`),
