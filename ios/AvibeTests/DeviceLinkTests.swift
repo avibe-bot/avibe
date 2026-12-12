@@ -28,6 +28,9 @@ final class DeviceLinkTests: XCTestCase {
     private var clock = Date(timeIntervalSince1970: 1_000_000)
     private var active = true
     private var route: DeviceChannelRoute = .normal
+    private var onRoute: (() -> Void)?
+    private var listedOrigins: [String: [String: String]]? = nil
+    private var loggedLines: [String] = []
 
     override func setUp() async throws {
         let suite = "DeviceLinkTests.\(UUID().uuidString)"
@@ -40,6 +43,15 @@ final class DeviceLinkTests: XCTestCase {
         adoption = .none
         randomCount = 0
         live = true
+        onRoute = nil
+        listedOrigins = ["account-1": ["instance-1": origin, "instance-2": origin]]
+        loggedLines = []
+    }
+
+    private func resolveListedOrigin(accountID: String, instanceID: String) -> DeviceListedOrigin {
+        guard let listed = listedOrigins else { return .unconfirmed }
+        guard let origin = listed[accountID]?[instanceID] else { return .confirmedAbsent }
+        return .confirmed(origin)
     }
 
     /// The instance's side, as the contract has it, answers every request
@@ -57,9 +69,15 @@ final class DeviceLinkTests: XCTestCase {
             defaults: defaults,
             client: channel,
             shellVersion: shellVersion,
-            route: { [weak self] _ in self?.route ?? .unavailable },
+            route: { [weak self] _ in
+                self?.onRoute?()
+                return self?.route ?? .unavailable
+            },
             manifestBody: { ["contract": 1] },
             adoption: { [weak self] _, _, _ in self?.adoption ?? .blocked },
+            listedOrigin: { [weak self] accountID, instanceID in
+                self?.resolveListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
+            },
             random: { [weak self] bytes in
                 guard let self else { return nil }
                 self.randomCount += 1
@@ -68,7 +86,8 @@ final class DeviceLinkTests: XCTestCase {
                 return DeviceLinkEncoding.base64url(seed.prefix(bytes))
             },
             now: { [weak self] in self?.clock ?? Date() },
-            isActive: { [weak self] in self?.active ?? false }
+            isActive: { [weak self] in self?.active ?? false },
+            log: { [weak self] line in self?.loggedLines.append(line) }
         )
         if confirmed {
             coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
@@ -643,21 +662,99 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertTrue(store.revokes.isEmpty)
     }
 
-    func testAWithdrawalUnderAnEarlierAddressStillBlocksANewLink() async throws {
+    func testAnEarlierAddressLinkIsRetiredLocallyWithoutSendingDelete() async throws {
         let coordinator = makeCoordinator()
         let moved = linkedRecord(shellVersion: shellVersion)
+        let oldOrigin = "https://old-address.example"
         store.records = [DeviceLinkRecord(
-            accountID: moved.accountID, instanceID: moved.instanceID, origin: "https://old-address.example",
+            accountID: moved.accountID, instanceID: moved.instanceID, origin: oldOrigin,
             installationID: moved.installationID, current: moved.current, candidate: nil
         )]
-        // The old address does not answer.
+        // Even if the old address would fail or belong to someone else, nothing
+        // is sent to it: the old link retires locally and the new open links anew.
         channel.respond = { _ in throw URLError(.cannotFindHost) }
-        for _ in 0..<2 {
-            let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
-            XCTAssertEqual(body["reason"] as? String, "revoke_pending")
+        let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))
+        XCTAssertEqual(body["state"] as? String, "challenge")
+        XCTAssertTrue(channel.requests.isEmpty, "no DELETE credential may leave the phone to an unlisted origin")
+        XCTAssertTrue(store.revokes.isEmpty)
+        XCTAssertEqual(
+            store.state.ended,
+            [DeviceLinkEnded(accountID: "account-1", instanceID: "instance-1", linkEpoch: testEpoch(2))]
+        )
+        XCTAssertEqual(store.records.first?.origin, origin)
+        XCTAssertNotNil(store.records.first?.candidate)
+    }
+
+    func testDeleteRetiresLocallyWithoutSendingWhenOriginDiffersAbsentOrUnconfirmed() async throws {
+        enum CaseKind: String { case differing, absent, unconfirmed, raceBeforeSend, confirmedNormalized }
+        let cases: [(CaseKind, [String: [String: String]]?, Bool)] = [
+            (.differing, ["account-1": ["instance-1": "https://renamed-instance.example"]], false),
+            (.absent, ["account-1": ["instance-2": origin]], false),
+            (.unconfirmed, nil, false),
+            (.raceBeforeSend, ["account-1": ["instance-1": origin]], false),
+            (.confirmedNormalized, ["account-1": ["instance-1": "HTTPS://INSTANCE-ONE.EXAMPLE:443/"]], true),
+        ]
+        for (kind, listed, shouldSend) in cases {
+            store = MemoryDeviceLinkStore()
+            channel = FakeDeviceChannel()
+            channel.respond = { _ in DeviceChannelResponse(status: 204, body: nil, retryAfter: nil) }
+            loggedLines = []
+            onRoute = nil
+            listedOrigins = listed
+            let coordinator = makeCoordinator()
+            store.records = [linkedRecord(shellVersion: shellVersion)]
+            coordinator.signedOut()
+            XCTAssertEqual(store.revokes.count, 1, kind.rawValue)
+            if kind == .raceBeforeSend {
+                onRoute = { [weak self] in
+                    self?.listedOrigins = ["account-1": ["instance-1": "https://flipped-mid-check.example"]]
+                }
+            }
+            await coordinator.withdrawPending()
+            XCTAssertFalse(coordinator.hasPendingWithdrawal, kind.rawValue)
+            XCTAssertTrue(store.revokes.isEmpty, kind.rawValue)
+            XCTAssertEqual(
+                store.state.ended,
+                [DeviceLinkEnded(accountID: "account-1", instanceID: "instance-1", linkEpoch: testEpoch(2))],
+                kind.rawValue
+            )
+            if shouldSend {
+                XCTAssertEqual(channel.requests.count, 1, kind.rawValue)
+                XCTAssertEqual(channel.requests.first?.method, "DELETE", kind.rawValue)
+                XCTAssertEqual(channel.requests.first?.path, .link, kind.rawValue)
+                XCTAssertEqual(channel.requests.first?.bearer, oldBearer, kind.rawValue)
+            } else {
+                XCTAssertTrue(channel.requests.isEmpty, "\(kind.rawValue): no DELETE may be sent")
+                XCTAssertFalse(loggedLines.isEmpty, "\(kind.rawValue): closed-alphabet guard event logged")
+                for line in loggedLines {
+                    XCTAssertNotNil(line.range(of: "^[a-z0-9_:]+$", options: .regularExpression), line)
+                    XCTAssertFalse(line.contains(oldBearer), line)
+                    XCTAssertFalse(line.contains("instance-one"), line)
+                    XCTAssertFalse(line.contains("renamed-instance"), line)
+                    XCTAssertFalse(line.contains("account-1"), line)
+                    XCTAssertFalse(line.contains("instance-1"), line)
+                }
+            }
         }
-        XCTAssertTrue(channel.requests.allSatisfy { $0.method == "DELETE" && $0.origin == "https://old-address.example" })
-        XCTAssertNil(store.records.first?.candidate)
+
+        // Redeem must also send nothing when the listed origin differs, is absent, or is unconfirmed.
+        onRoute = nil
+        for listed in [
+            ["account-1": ["instance-1": "https://other-address.example"]],
+            ["account-1": [:]],
+            nil,
+        ] as [[String: [String: String]]?] {
+            store = MemoryDeviceLinkStore()
+            channel = FakeDeviceChannel()
+            listedOrigins = ["account-1": ["instance-1": origin]]
+            let coordinator = makeCoordinator()
+            let (attempt, _) = try await challenge(coordinator, context())
+            listedOrigins = listed
+            let outcome = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
+            XCTAssertEqual(outcome["reason"] as? String, "unavailable")
+            XCTAssertTrue(channel.requests.isEmpty, "redeem must send no credential to an unlisted/unconfirmed origin")
+            XCTAssertEqual(store.records.first?.candidate?.sent, false)
+        }
     }
 
     func testSignOutEndsEveryLinkButKeepsTheV1Marks() async throws {
@@ -671,7 +768,9 @@ final class DeviceLinkTests: XCTestCase {
         await coordinator.withdrawPending()
         XCTAssertTrue(store.revokes.isEmpty)
         XCTAssertTrue(channel.requests.allSatisfy { $0.method == "DELETE" })
-        XCTAssertEqual(Set(channel.requests.compactMap(\.bearer)).count, 2)
+        // Only the link whose origin is confirmed for its account sends DELETE;
+        // the unconfirmed other account's link retires locally with no request.
+        XCTAssertEqual(channel.requests.compactMap(\.bearer), [oldBearer])
         XCTAssertTrue(coordinator.isMarkedV1(accountID: "account-1", instanceID: "instance-1"))
     }
 
@@ -1053,7 +1152,10 @@ final class DeviceLinkTests: XCTestCase {
             XCTAssertThrowsError(try keychain.load(), bad) { XCTAssertEqual($0 as? DeviceLinkStoreError, .corrupt) }
             let coordinator = DeviceLinkCoordinator(
                 store: keychain, defaults: defaults, client: channel, shellVersion: shellVersion,
-                route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+                route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none },
+                listedOrigin: { [origin] accountID, instanceID in
+                    accountID == "account-1" && instanceID == "instance-1" ? .confirmed(origin) : .confirmedAbsent
+                }
             )
             coordinator.authenticated(accountID: "account-1", instanceIDs: ["instance-1"])
             XCTAssertEqual(
@@ -1069,7 +1171,10 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertThrowsError(try keychain.load()) { XCTAssertEqual($0 as? DeviceLinkStoreError, .corrupt) }
         let coordinator = DeviceLinkCoordinator(
             store: keychain, defaults: defaults, client: channel, shellVersion: shellVersion,
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none },
+            listedOrigin: { [origin] accountID, instanceID in
+                accountID == "account-1" && instanceID == "instance-1" ? .confirmed(origin) : .confirmedAbsent
+            }
         )
         coordinator.authenticated(accountID: "account-1", instanceIDs: [])
         let body = try answer(await coordinator.challenge(context(), isCurrent: isLive))

@@ -39,7 +39,15 @@ final class DeviceRequestExactClaimTests: XCTestCase {
         results = DeviceResultMemoryStore()
         links = DeviceLinkCoordinator(
             store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
-            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none },
+            listedOrigin: { [weak self, origin, origin2] accountID, instanceID in
+                guard let current = self?.currentAccountID, accountID == current else { return .confirmedAbsent }
+                switch instanceID {
+                case "instance-1": return .confirmed(origin)
+                case "instance-2": return .confirmed(origin2)
+                default: return .confirmedAbsent
+                }
+            }
         )
         links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
         for instance in ["instance-1", "instance-2"] {
@@ -109,6 +117,14 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             presentable: { [weak self] id in self?.open == id },
             exactPresentable: { [weak self] _, _ in self?.exactAllows ?? false },
             manifestBody: { ["capabilities": ["alarm": "authorized"]] },
+            listedOrigin: { [weak self, origin, origin2] accountID, instanceID in
+                guard let current = self?.currentAccountID, accountID == current else { return .confirmedAbsent }
+                switch instanceID {
+                case "instance-1": return .confirmed(origin)
+                case "instance-2": return .confirmed(origin2)
+                default: return .confirmedAbsent
+                }
+            },
             now: { [weak self] in self?.clock ?? Date() },
             monotonicNow: { [weak self] in self?.monotonicClock ?? 1_000 },
             presentationWaitTimeout: presentationWaitTimeout,
@@ -293,7 +309,16 @@ final class DeviceRequestExactClaimTests: XCTestCase {
             accountID: { "account-1" }, openInstanceID: { nil }, isActive: { true },
             presentable: { _ in false },
             exactPresentable: { _, operation in asked.append(operation); return operation == .reminderCreate },
-            manifestBody: { [:] }, now: { Date(timeIntervalSince1970: 1_000_000) },
+            manifestBody: { [:] },
+            listedOrigin: { [weak self, origin, origin2] accountID, instanceID in
+                guard let current = self?.currentAccountID, accountID == current else { return .confirmedAbsent }
+                switch instanceID {
+                case "instance-1": return .confirmed(origin)
+                case "instance-2": return .confirmed(origin2)
+                default: return .confirmedAbsent
+                }
+            },
+            now: { Date(timeIntervalSince1970: 1_000_000) },
             sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
         )
         loop.register(handler)

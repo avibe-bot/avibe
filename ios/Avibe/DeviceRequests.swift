@@ -394,6 +394,10 @@ enum DeviceConsentOutcome: Equatable {
 enum DeviceRequestStop: Equatable {
     /// The instance answered 426: this App is too old for it.
     case updateRequired
+    /// The link's stored origin no longer matches avibe.bot's confirmed list
+    /// (different origin or instance absent): nothing goes to the stored origin
+    /// until the list agrees again or a new link is made at the listed address.
+    case addressChanged
 }
 
 @MainActor
@@ -448,6 +452,10 @@ final class DeviceRequestLoop {
     /// open one for a schedule decision.
     private let exactPresentable: @MainActor (String, DeviceRequestOperation) -> Bool
     private let manifestBody: @MainActor () -> [String: Any]
+    /// avibe.bot's confirmed origin for `(accountID, instanceID)`. Checked
+    /// synchronously right before any credential leaves the phone.
+    private let listedOrigin: @MainActor (_ accountID: String, _ instanceID: String) -> DeviceListedOrigin
+    private let log: @MainActor (String) -> Void
     private let now: () -> Date
     private let sleep: (Duration) async throws -> Void
 
@@ -540,6 +548,8 @@ final class DeviceRequestLoop {
         presentable: @escaping @MainActor (String) -> Bool,
         exactPresentable: (@MainActor (String, DeviceRequestOperation) -> Bool)? = nil,
         manifestBody: @escaping @MainActor () -> [String: Any],
+        listedOrigin: @escaping @MainActor (_ accountID: String, _ instanceID: String) -> DeviceListedOrigin,
+        log: @escaping @MainActor (String) -> Void = DeviceChannelLog.emit,
         now: @escaping () -> Date = Date.init,
         monotonicNow: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         presentationWaitTimeout: Duration = .seconds(5),
@@ -555,6 +565,8 @@ final class DeviceRequestLoop {
         self.presentable = presentable
         self.exactPresentable = exactPresentable ?? { instanceID, _ in presentable(instanceID) }
         self.manifestBody = manifestBody
+        self.listedOrigin = listedOrigin
+        self.log = log
         self.now = now
         self.monotonicNow = monotonicNow
         self.presentationWaitTimeout = presentationWaitTimeout
@@ -569,6 +581,59 @@ final class DeviceRequestLoop {
     var polledInstanceID: String? { poll?.link.instanceID }
 
     func isStopped(_ instanceID: String) -> Bool { stopped[instanceID] != nil }
+
+    private enum ListedOriginCheck {
+        case matches
+        case unconfirmed
+        case mismatch(absent: Bool)
+    }
+
+    private func verifyListedOrigin(for link: DeviceLinkUse) -> ListedOriginCheck {
+        switch listedOrigin(link.accountID, link.instanceID) {
+        case .confirmed(let listed):
+            return Self.sameOrigin(link.origin, listed) ? .matches : .mismatch(absent: false)
+        case .confirmedAbsent:
+            return .mismatch(absent: true)
+        case .unconfirmed:
+            return .unconfirmed
+        }
+    }
+
+    private func markAddressChanged(_ link: DeviceLinkUse, absent: Bool, fromReply: Bool = false) {
+        // Never let a superseded/retired link install a stop over a replacement.
+        guard links.isCurrentForConfirmation(link) else { return }
+        if poll?.link == link { fencePoll() }
+        // Preserve a 426 update-required stop for the same bearer so a later
+        // list confirmation cannot clear it.
+        if stopped[link.instanceID]?.bearer == link.bearer
+            && stopped[link.instanceID]?.reason == .updateRequired
+        {
+            log(fromReply
+                ? DeviceOriginGuardEvent.unlistedReplyStopped.logLine
+                : (absent ? DeviceOriginGuardEvent.instanceAbsent : DeviceOriginGuardEvent.originMismatch).logLine)
+            return
+        }
+        let alreadyMarked = stopped[link.instanceID]?.bearer == link.bearer
+            && stopped[link.instanceID]?.reason == .addressChanged
+        stopped[link.instanceID] = (link.bearer, .addressChanged)
+        if fromReply {
+            log(DeviceOriginGuardEvent.unlistedReplyStopped.logLine)
+        } else if !alreadyMarked {
+            log((absent ? DeviceOriginGuardEvent.instanceAbsent : DeviceOriginGuardEvent.originMismatch).logLine)
+        }
+    }
+
+    /// Clears an `.addressChanged` stop when avibe.bot's confirmed list agrees
+    /// with `link.origin` again. Never clears `.updateRequired`.
+    private func reconcileAddressStop(for link: DeviceLinkUse) {
+        guard stopped[link.instanceID]?.bearer == link.bearer,
+              stopped[link.instanceID]?.reason == .addressChanged,
+              case .matches = verifyListedOrigin(for: link)
+        else {
+            return
+        }
+        stopped[link.instanceID] = nil
+    }
 
     /// The current grant and history frontier of the instance's current
     /// link, or nil when its last manifest reply was for another link.
@@ -595,16 +660,30 @@ final class DeviceRequestLoop {
             return
         }
         for link in links.confirmationUses(accountID: accountID) {
+            reconcileAddressStop(for: link)
             await refreshManifest(link)
             guard isActive() else { return }
         }
         refresh()
         let open = openInstanceID()
         for link in links.uses(accountID: accountID) where link.instanceID != open && !handlers.isEmpty {
+            reconcileAddressStop(for: link)
             await catchUp(link)
             guard isActive() else { return }
         }
         await flushResults()
+    }
+
+    /// avibe.bot confirmed the account's instance list (for example after a
+    /// cold start whose cached snapshot was unconfirmed, or after a refresh):
+    /// reconciles address-changed stops and resumes pending sends without stall.
+    func listConfirmed() async {
+        if isActive() {
+            await activated()
+        } else {
+            refresh()
+            await flushResults()
+        }
     }
 
     /// The open instance, the front, the account or a link changed: the
@@ -612,12 +691,22 @@ final class DeviceRequestLoop {
     func refresh() {
         let wanted: DeviceLinkUse? = {
             guard !handlers.isEmpty, isActive(), let accountID = accountID(), let open = openInstanceID(),
-                  let link = links.confirmationUse(accountID: accountID, instanceID: open),
-                  stopped[open]?.bearer != link.bearer
+                  let link = links.confirmationUse(accountID: accountID, instanceID: open)
             else {
                 return nil
             }
-            return link
+            reconcileAddressStop(for: link)
+            guard stopped[open]?.bearer != link.bearer else { return nil }
+            switch verifyListedOrigin(for: link) {
+            case .matches:
+                return link
+            case .unconfirmed:
+                log(DeviceOriginGuardEvent.listUnconfirmed.logLine)
+                return nil
+            case .mismatch(let absent):
+                markAddressChanged(link, absent: absent)
+                return nil
+            }
         }()
         if let poll, poll.link == wanted, links.isCurrentForConfirmation(poll.link) { return }
         fencePoll()
@@ -643,7 +732,10 @@ final class DeviceRequestLoop {
     /// every link's manifest goes out again.
     func manifestChanged() async {
         guard let accountID = accountID() else { return }
-        for link in links.confirmationUses(accountID: accountID) { await refreshManifest(link) }
+        for link in links.confirmationUses(accountID: accountID) {
+            reconcileAddressStop(for: link)
+            await refreshManifest(link)
+        }
     }
 
     /// A link was made, recovered or confirmed by a challenge: its manifest
@@ -657,6 +749,7 @@ final class DeviceRequestLoop {
             return
         }
         if stopped[instanceID]?.bearer != link.bearer { stopped[instanceID] = nil }
+        reconcileAddressStop(for: link)
         if !manifestSent.contains(link.bearer) { await refreshManifest(link) }
         refresh()
     }
@@ -667,7 +760,8 @@ final class DeviceRequestLoop {
     /// or the last lapse, or whose last manifest did not get through, sends
     /// its manifest first (under the same floors), then claims over it.
     private func runPoll(_ link: DeviceLinkUse, fence: UUID) async {
-        while !Task.isCancelled, fence == pollFence, links.isCurrentForConfirmation(link), isActive() {
+        while !Task.isCancelled, fence == pollFence, links.isCurrentForConfirmation(link),
+              stopped[link.instanceID]?.bearer != link.bearer, isActive() {
             if let wait = notBefore[link.instanceID]?.until, wait > now() {
                 // Bounded, so the poll's conditions are checked again.
                 try? await sleep(.seconds(min(wait.timeIntervalSince(now()), 60)))
@@ -678,6 +772,11 @@ final class DeviceRequestLoop {
             // manifest goes out), sends the manifest first.
             if !links.isCurrent(link) || manifestOwed[link.instanceID] == Self.debtKey(link) {
                 await refreshManifest(link)
+                guard !Task.isCancelled, fence == pollFence,
+                      stopped[link.instanceID]?.bearer != link.bearer
+                else {
+                    return
+                }
                 if !links.isCurrent(link) || manifestOwed[link.instanceID] == Self.debtKey(link),
                    notBefore[link.instanceID] == nil {
                     // Not answered as it should be: asked again after a while.
@@ -751,9 +850,21 @@ final class DeviceRequestLoop {
     ) async -> DeviceConsentOutcome {
         let link = claim.link
         // The last look before it goes out: the claim's own link and account,
-        // no retry floor, a route, and the proof, the lease and the request
-        // still open. Whatever fails here, nothing was sent.
+        // the confirmed listed origin, no retry floor, a route, and the proof,
+        // the lease and the request still open. Whatever fails here, nothing
+        // was sent.
+        reconcileAddressStop(for: link)
         guard claim.operation == .healthConnect, isOpen(claim), notAfter > now() else { return .notSent }
+        switch verifyListedOrigin(for: link) {
+        case .matches:
+            break
+        case .unconfirmed:
+            log(DeviceOriginGuardEvent.listUnconfirmed.logLine)
+            return .notSentYet
+        case .mismatch(let absent):
+            markAddressChanged(link, absent: absent)
+            return .notSent
+        }
         if let wait = notBefore[link.instanceID]?.until, wait > now() { return .notSentYet }
         guard route(link.origin) != .unavailable else {
             backOff(link)
@@ -801,6 +912,7 @@ final class DeviceRequestLoop {
     /// `history_conflict`, `422`) are only returned. Nil: nothing was sent,
     /// or no answer.
     func healthDays(link: DeviceLinkUse, body: [String: Any]) async -> DeviceChannelResponse? {
+        reconcileAddressStop(for: link)
         guard accountID() == link.accountID, links.isCurrent(link),
               stopped[link.instanceID]?.bearer != link.bearer,
               let response = await exchange(
@@ -883,8 +995,11 @@ final class DeviceRequestLoop {
         } else {
             allowCreate = presentable(instanceID)
         }
-        guard let link = links.use(accountID: accountID, instanceID: instanceID),
-              target.map({ $0.accountID == link.accountID && Self.sameOrigin($0.origin, link.origin) }) ?? true,
+        guard let link = links.use(accountID: accountID, instanceID: instanceID) else {
+            return false
+        }
+        reconcileAddressStop(for: link)
+        guard target.map({ $0.accountID == link.accountID && Self.sameOrigin($0.origin, link.origin) }) ?? true,
               stopped[instanceID]?.bearer != link.bearer
         else {
             return false
@@ -942,14 +1057,7 @@ final class DeviceRequestLoop {
 
     /// Whether two origins are the same scheme, host and port.
     static func sameOrigin(_ a: String, _ b: String) -> Bool {
-        func parts(_ value: String) -> [String]? {
-            guard let url = URL(string: value), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased()
-            else { return nil }
-            let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : 0)
-            return [scheme, host, String(port)]
-        }
-        guard let left = parts(a), let right = parts(b) else { return false }
-        return left == right
+        DeviceChannelOrigin.sameOrigin(a, b)
     }
 
     /// The leases `link` issued that a claim to it excludes: running ones
@@ -1171,6 +1279,10 @@ final class DeviceRequestLoop {
             case .deliver(let link):
                 if let wait = notBefore[link.instanceID]?.until, wait > now() { continue }
                 if let retry = resultRetry[entry.leaseKey], retry.at > now() { continue }
+                reconcileAddressStop(for: link)
+                guard stopped[link.instanceID]?.bearer != link.bearer || stopped[link.instanceID]?.reason != .addressChanged else {
+                    continue
+                }
                 guard let receipt = try? JSONSerialization.jsonObject(with: entry.receipt) else {
                     finished.append(entry)
                     continue
@@ -1373,12 +1485,28 @@ final class DeviceRequestLoop {
     }
 
     /// `exchange`, also saying whether anything was handed to the network:
-    /// false when it was refused before (no link, a floor, no route).
+    /// false when it was refused before (no link, unconfirmed/mismatched
+    /// origin, a floor, no route).
     private func exchangeDetailed(
         _ link: DeviceLinkUse, method: String, path: DeviceChannelPath, body: [String: Any]?,
         timeout: TimeInterval, confirming: Bool = false
     ) async -> (response: DeviceChannelResponse?, sent: Bool, transient: Bool) {
+        // Single synchronous @MainActor section with no suspension point
+        // between verifying the confirmed listed origin and calling
+        // `client.send`.
         guard confirming ? links.isCurrentForConfirmation(link) : links.isCurrent(link) else { return (nil, false, false) }
+        reconcileAddressStop(for: link)
+        switch verifyListedOrigin(for: link) {
+        case .matches:
+            break
+        case .unconfirmed:
+            if poll?.link == link { fencePoll() }
+            log(DeviceOriginGuardEvent.listUnconfirmed.logLine)
+            return (nil, false, true)
+        case .mismatch(let absent):
+            markAddressChanged(link, absent: absent)
+            return (nil, false, false)
+        }
         // Not sent for now (a floor, no route): it may be sent again later.
         if let wait = notBefore[link.instanceID]?.until, wait > now() { return (nil, false, true) }
         let route = route(link.origin)
@@ -1387,18 +1515,55 @@ final class DeviceRequestLoop {
             return (nil, false, true)
         }
         let floor = notBefore[link.instanceID]?.version
+        // Final synchronous check as the very last statement before
+        // `client.send`, guarding against any list change during `route`/`now`.
+        switch verifyListedOrigin(for: link) {
+        case .matches:
+            break
+        case .unconfirmed:
+            if poll?.link == link { fencePoll() }
+            log(DeviceOriginGuardEvent.listUnconfirmed.logLine)
+            return (nil, false, true)
+        case .mismatch(let absent):
+            markAddressChanged(link, absent: absent)
+            return (nil, false, false)
+        }
         do {
             let response = try await client.send(
                 origin: link.origin, route: route, bearer: link.bearer, method: method,
                 path: path, body: body, timeout: timeout
             )
+            // Any answer (including untyped 401/410 or 200) after the address
+            // stopped matching the confirmed list ends resending without backoff.
+            // Ignore late origin failures for links superseded while in flight.
+            guard links.isCurrentForConfirmation(link) else { return (nil, true, false) }
+            switch verifyListedOrigin(for: link) {
+            case .matches:
+                break
+            case .unconfirmed:
+                if poll?.link == link { fencePoll() }
+                log(DeviceOriginGuardEvent.listUnconfirmed.logLine)
+                return (nil, true, false)
+            case .mismatch(let absent):
+                markAddressChanged(link, absent: absent, fromReply: true)
+                return (nil, true, false)
+            }
             if (200..<300).contains(response.status), notBefore[link.instanceID]?.version == floor {
                 failures[link.instanceID] = nil
                 notBefore[link.instanceID] = nil
             }
             return (response, true, false)
         } catch {
-            if !Task.isCancelled { backOff(link) }
+            guard links.isCurrentForConfirmation(link) else { return (nil, true, false) }
+            switch verifyListedOrigin(for: link) {
+            case .matches:
+                if !Task.isCancelled { backOff(link) }
+            case .unconfirmed:
+                if poll?.link == link { fencePoll() }
+                log(DeviceOriginGuardEvent.listUnconfirmed.logLine)
+            case .mismatch(let absent):
+                markAddressChanged(link, absent: absent, fromReply: true)
+            }
             return (nil, true, false)
         }
     }
@@ -1406,6 +1571,17 @@ final class DeviceRequestLoop {
     private func handleFailure(_ link: DeviceLinkUse, _ response: DeviceChannelResponse) {
         // A late answer about a link no longer kept changes nothing.
         guard links.isCurrentForConfirmation(link) else { return }
+        switch verifyListedOrigin(for: link) {
+        case .matches:
+            break
+        case .unconfirmed:
+            if poll?.link == link { fencePoll() }
+            log(DeviceOriginGuardEvent.listUnconfirmed.logLine)
+            return
+        case .mismatch(let absent):
+            markAddressChanged(link, absent: absent, fromReply: true)
+            return
+        }
         switch response.status {
         case 401 where response.retiresCredential, 403 where response.retiresCredential:
             // The instance's own word that it does not know or keeps this
@@ -1428,7 +1604,17 @@ final class DeviceRequestLoop {
 
     /// 1, 2, 4 … 60 seconds between attempts after transient failures.
     private func backOff(_ link: DeviceLinkUse) {
-        guard links.isCurrentForConfirmation(link) else { return }
+        guard links.isCurrentForConfirmation(link), stopped[link.instanceID]?.bearer != link.bearer else { return }
+        switch verifyListedOrigin(for: link) {
+        case .matches:
+            break
+        case .unconfirmed:
+            if poll?.link == link { fencePoll() }
+            return
+        case .mismatch(let absent):
+            markAddressChanged(link, absent: absent)
+            return
+        }
         let count = (failures[link.instanceID] ?? 0) + 1
         failures[link.instanceID] = count
         raiseFloor(link.instanceID, to: now().addingTimeInterval(min(60, pow(2, Double(min(count - 1, 6))))))

@@ -7318,6 +7318,125 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertEqual(state, .signedOut)
     }
 
+    func testConfirmedListedOriginStaysUnconfirmedOnColdRestoreUntilControlPlaneAnswers() async throws {
+        let defaults = makeDefaults()
+        let initial = FakeMobileAuthTransport()
+        initial.session = snapshot(accountID: "account-1")
+        let first = makeCoordinator(defaults: defaults, transports: [initial, FakeMobileAuthTransport()])
+        first.activateAccountSurface()
+        _ = try await first.bootstrap()
+        _ = try first.selectInstance(id: "instance-1")
+        let selectedURL = try XCTUnwrap(first.selectedInstance?.url)
+        let expectedOrigin = try XCTUnwrap(WebOrigin(url: selectedURL)).serialized
+
+        // Cold relaunch restoring the cached snapshot from disk: `confirmedListedOrigin`
+        // MUST stay `.unconfirmed` until avibe.bot answers in this process.
+        let refreshTransport = FakeMobileAuthTransport()
+        refreshTransport.session = snapshot(accountID: "account-1")
+        var observedDuringAuthEvent: DeviceListedOrigin?
+        var observedDuringConfirmedLogout: DeviceListedOrigin?
+        var observedDuringConfirmedPushCleanup: DeviceListedOrigin?
+        var relaunchedRef: MobileSessionCoordinator?
+        let relaunched = makeCoordinator(
+            defaults: defaults,
+            transports: [refreshTransport, FakeMobileAuthTransport(), FakeMobileAuthTransport()],
+            onHealthAccountEvent: { event in
+                switch event {
+                case .authenticated:
+                    observedDuringAuthEvent = relaunchedRef?.confirmedListedOrigin(
+                        accountID: "account-1", instanceID: "instance-1"
+                    )
+                case .signedOut(explicit: true):
+                    observedDuringConfirmedLogout = relaunchedRef?.confirmedListedOrigin(
+                        accountID: "account-1", instanceID: "instance-1"
+                    )
+                default:
+                    break
+                }
+            },
+            onPreparePushLogout: { _ in
+                observedDuringConfirmedPushCleanup = relaunchedRef?.confirmedListedOrigin(
+                    accountID: "account-1", instanceID: "instance-1"
+                )
+            }
+        )
+        relaunchedRef = relaunched
+        XCTAssertNotNil(relaunched.restoreLastGoodSession())
+        XCTAssertEqual(relaunched.currentInstances.first?.id, "instance-1")
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
+            .unconfirmed,
+            "a cached cold-start snapshot must never confirm a listed origin"
+        )
+
+        // Once avibe.bot answers `refresh()`, the confirmed origin is available
+        // synchronously inside `onHealthAccountEvent(.authenticated)` and after.
+        _ = try await relaunched.refresh()
+        XCTAssertEqual(observedDuringAuthEvent, .confirmed(expectedOrigin))
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
+            .confirmed(expectedOrigin)
+        )
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "missing-instance"),
+            .confirmedAbsent
+        )
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "other-account", instanceID: "instance-1"),
+            .confirmedAbsent
+        )
+
+        // Explicit logout after an in-process confirmed session keeps the
+        // confirmed origin available during teardown (including `.pushLogout(_, resetting: true)`,
+        // where `deviceLink.signedOut()`'s async `withdrawPending()` runs),
+        // then returns `.unconfirmed` once logout finishes.
+        _ = try await relaunched.logout()
+        XCTAssertEqual(observedDuringConfirmedLogout, .confirmed(expectedOrigin))
+        XCTAssertEqual(observedDuringConfirmedPushCleanup, .confirmed(expectedOrigin))
+        XCTAssertEqual(
+            relaunched.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
+            .unconfirmed
+        )
+
+        // Explicit logout of an UNCONFIRMED cold-restored snapshot stays `.unconfirmed` throughout.
+        let defaults2 = makeDefaults()
+        let seedTransport = FakeMobileAuthTransport()
+        seedTransport.session = snapshot(accountID: "account-1")
+        let seeded = makeCoordinator(defaults: defaults2, transports: [seedTransport, FakeMobileAuthTransport()])
+        seeded.activateAccountSurface()
+        _ = try await seeded.bootstrap()
+        _ = try seeded.selectInstance(id: "instance-1")
+
+        var observedDuringUnconfirmedLogout: DeviceListedOrigin?
+        var observedDuringUnconfirmedPushCleanup: DeviceListedOrigin?
+        var unconfirmedRef: MobileSessionCoordinator?
+        let unconfirmed = makeCoordinator(
+            defaults: defaults2,
+            transports: [FakeMobileAuthTransport(), FakeMobileAuthTransport(), FakeMobileAuthTransport()],
+            onHealthAccountEvent: { event in
+                if case .signedOut(explicit: true) = event {
+                    observedDuringUnconfirmedLogout = unconfirmedRef?.confirmedListedOrigin(
+                        accountID: "account-1", instanceID: "instance-1"
+                    )
+                }
+            },
+            onPreparePushLogout: { _ in
+                observedDuringUnconfirmedPushCleanup = unconfirmedRef?.confirmedListedOrigin(
+                    accountID: "account-1", instanceID: "instance-1"
+                )
+            }
+        )
+        unconfirmedRef = unconfirmed
+        XCTAssertNotNil(unconfirmed.restoreLastGoodSession())
+        _ = try await unconfirmed.logout()
+        XCTAssertEqual(observedDuringUnconfirmedLogout, .unconfirmed)
+        XCTAssertEqual(observedDuringUnconfirmedPushCleanup, .unconfirmed)
+        XCTAssertEqual(
+            unconfirmed.confirmedListedOrigin(accountID: "account-1", instanceID: "instance-1"),
+            .unconfirmed
+        )
+    }
+
     private func makeDefaults() -> UserDefaults {
         let suite = "MobileOnboardingTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

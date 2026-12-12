@@ -31,7 +31,14 @@ AvibeTests	DeviceDescriptionTests	testDescribeAnswersOnlyTheInstanceMainFrame	BO
 AvibeTests	DeviceDescriptionTests	testDescribeAsksForAHealthBindingTicketOnlyWhenTheReportDoes	BOUNDARY_CONFIRMED	1.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	DeviceDescriptionTests	testTheAppDescribesItselfOnlyToTheSelectedInstance	BOUNDARY_CONFIRMED	6.7	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	DeviceDescriptionTests	testTheInstallationIDIsDerivedPerInstance	BOUNDARY_CONFIRMED	0.0	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	DeviceLinkTests	testAnEarlierAddressLinkIsRetiredLocallyWithoutSendingDelete	BOUNDARY_CONFIRMED	0.0	credential boundary: earlier-address link retires locally without sending DELETE to an unlisted origin
+AvibeTests	DeviceLinkTests	testDeleteRetiresLocallyWithoutSendingWhenOriginDiffersAbsentOrUnconfirmed	BOUNDARY_CONFIRMED	0.0	credential boundary: DELETE and redeem send no bearer when listed origin differs, is absent, or is unconfirmed
 AvibeTests	DeviceLinkTests	testTheBridgeOffersTheMethodsOnlyWhenTheBuildShipsThem	BOUNDARY_CONFIRMED	1.1	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	DeviceRequestsTests	testCredentialsGoOnlyToConfirmedListedOriginAndWaitWhileUnconfirmed	BOUNDARY_CONFIRMED	0.1	credential boundary: device-channel requests send only to confirmed listed origin and wait on cold-start unconfirmed list
+AvibeTests	DeviceRequestsTests	testListChangeBetweenCheckAndSendSendsNothing	BOUNDARY_CONFIRMED	0.0	credential boundary: synchronous list check immediately before client.send stops sends when the list flips
+AvibeTests	DeviceRequestsTests	testListedOriginGuardLogsClosedAlphabetWithNoTokenOrOrigin	BOUNDARY_CONFIRMED	0.0	credential boundary: listed-origin guard emits closed-alphabet logs with no bearer, origin, or identifier
+AvibeTests	DeviceRequestsTests	testSameOriginEnforcesSchemeHostPortTrailingSlashUserinfoAndIDN	BOUNDARY_CONFIRMED	0.0	credential boundary: sameOrigin normalizes case, default port, trailing slash, IDN and rejects userinfo/non-root paths
+AvibeTests	DeviceRequestsTests	testUntypedRefusalOrAnswerFromUnlistedAddressEndsResendingWithoutBackoff	BOUNDARY_CONFIRMED	0.1	credential boundary: untyped 401/410 or any reply from an unlisted address ends resending without backoff
 AvibeTests	DirectConnectListenerTests	testABindCancelledAtAnyMomentSettlesItsOwnGeneration	RETAIN_NOT_AUTOMATIC	0.1	Cancellation race over 40 rounds; functional.
 AvibeTests	DirectConnectListenerTests	testABindOfAPortInUseFailsAsInUseAndSucceedsOnceThePortIsFree	RETAIN_NOT_AUTOMATIC	1.1	EADDRINUSE cause and rebind; recovery.
 AvibeTests	DirectConnectListenerTests	testABindOnAPortSomeoneElseHoldsFails	RETAIN_NOT_AUTOMATIC	0.0	Exclusive bind fails on a held port; recovery. A squatter would see only TLS (doc: the check is not authentication).
@@ -299,6 +306,7 @@ AvibeTests	MobileOnboardingTests	testColdLaunchSecondFactorKeepsTheSelectionForT
 AvibeTests	MobileOnboardingTests	testColdSecondFactorAuthenticationRestoresSavedHealthWithoutForegroundEntry	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testColdStartDifferentAccountDetachesThePersistedDepartingAccount	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testColdStartStaleSelectionUsesAuthenticatedAccountOwnerFence	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testConfirmedListedOriginStaysUnconfirmedOnColdRestoreUntilControlPlaneAnswers	BOUNDARY_CONFIRMED	0.0	credential boundary: cold-start cached snapshot stays unconfirmed until avibe.bot answers in this process
 AvibeTests	MobileOnboardingTests	testDetachFailureStillCompletesLogoutAfterImmediateRevocation	BOUNDARY_CONFIRMED	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testEachAccountPushRevokeNamesItsReason	BOUNDARY_CONFIRMED	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testEmailCodeSignInSetsNewAccountHintOnlyForNewAccountsAndRetiresOnTransitions	BOUNDARY_CONFIRMED	0.0	sign-in / account / store-removal boundary
