@@ -29,6 +29,7 @@ import {
   writeFile,
   type FsEntry,
 } from '../../lib/filesApi';
+import { sortFileEntries } from '../../lib/sortFileEntries';
 import { ConfirmDialog } from '../ui/confirm-dialog';
 import { ContextMenu, ContextMenuItem } from '../ui/context-menu';
 import { InlineNameInput } from '../ui/inline-name-input';
@@ -50,10 +51,6 @@ const EXT: Record<string, { Icon: typeof FileIcon; color: string }> = {
 
 function fileIcon(e: FsEntry) {
   return EXT[e.ext?.toLowerCase()] ?? { Icon: FileIcon, color: 'var(--muted)' };
-}
-
-function sortEntries(entries: FsEntry[]): FsEntry[] {
-  return [...entries].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'dir' ? -1 : 1));
 }
 
 // One inline edit at a time across the whole tree: creating a new entry inside `dir`, or renaming
@@ -148,7 +145,7 @@ const Dir: React.FC<{ path: string; name: string; depth: number }> = ({ path, na
     setError(null);
     listDir(path, tree.showHidden)
       .then((r) => {
-        if (seq === loadSeq.current) setEntries(sortEntries(r.entries.filter((e) => !TREE_EXCLUDED_ENTRIES.has(e.name))));
+        if (seq === loadSeq.current) setEntries(sortFileEntries(r.entries.filter((e) => !TREE_EXCLUDED_ENTRIES.has(e.name))));
       })
       .catch((e: unknown) => {
         if (seq !== loadSeq.current) return;

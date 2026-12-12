@@ -6,6 +6,8 @@
 // Storage conventions mirror chatViewMemory: versioned `avibe.*` key, injectable
 // storage for tests, best-effort try/catch so private mode / blocked storage
 // degrades to the defaults rather than throwing.
+import { getSafeLocalStorage } from './safeStorage';
+
 export type AgentsTabKey = 'definitions' | 'running';
 
 export const AGENTS_TAB_ORDER: AgentsTabKey[] = ['definitions', 'running'];
@@ -15,13 +17,9 @@ const TAB_STORAGE_KEY = 'avibe.agents.tab.v1';
 
 type ViewStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
-function browserStorage(storage?: ViewStorage): ViewStorage | undefined {
-  return storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-}
-
 function read<T extends string>(key: string, allowed: readonly T[], fallback: T, storage?: ViewStorage): T {
   try {
-    const raw = browserStorage(storage)?.getItem(key);
+    const raw = getSafeLocalStorage(storage)?.getItem(key);
     // An unknown value (older build, hand-edited storage, removed tab) opens the
     // default rather than selecting nothing.
     return (allowed as readonly string[]).includes(raw ?? '') ? (raw as T) : fallback;
@@ -32,7 +30,7 @@ function read<T extends string>(key: string, allowed: readonly T[], fallback: T,
 
 function write(key: string, value: string, storage?: ViewStorage): void {
   try {
-    browserStorage(storage)?.setItem(key, value);
+    getSafeLocalStorage(storage)?.setItem(key, value);
   } catch {
     // View memory is best-effort in private browsing and restricted storage contexts.
   }

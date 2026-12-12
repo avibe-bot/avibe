@@ -1,4 +1,4 @@
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ChevronRight, Clock, ExternalLink, Eye, FileUp, Globe, History, KeyRound, Link2, Loader2, Lock, MoreHorizontal, Pencil, Plus, Puzzle, RefreshCw, Settings, ShieldCheck, Tag, Trash2, Upload, Wallet, WalletCards, X } from 'lucide-react';
 import type { TFunction } from 'i18next';
@@ -16,6 +16,7 @@ import { AccountIndex, HdWalletBadges, VaultHdWalletDialog } from '../ui/vault-h
 import { VaultLockIndicator } from '../ui/vault-lock-indicator';
 import { onPageReactivated } from '../../lib/pageActivity';
 import { useLatestRef } from '../../lib/useLatestRef';
+import { LazyDialogSlot } from '../ui/lazy-dialog-slot';
 import { cn } from '../../lib/utils';
 import { isSkillTag, partitionTags, skillName, toSkillTag } from '../../lib/vaultTags';
 import { isVaultTotpField, vaultDefaultField, vaultFieldFingerprint, vaultFieldNames, vaultHasNamedFieldShape, vaultRecordName, vaultTotpFields } from '../../lib/vaultFields';
@@ -93,17 +94,6 @@ const proxyHosts = (s: VaultSecret): string[] => {
 
 const MemoVaultTagDropdown = memo(VaultTagDropdown);
 const MemoVaultFilterTag = memo(VaultFilterTag);
-
-/** Mounts a Radix dialog only on first open, keeps it mounted through exit animation,
- *  and skips re-renders while it stays closed. */
-const LazyDialogSlot = memo(
-  function LazyDialogSlot({ open, render }: { open: boolean; render: () => ReactNode }) {
-    const [mounted, setMounted] = useState(open);
-    if (open && !mounted) setMounted(true);
-    return mounted ? <>{render()}</> : null;
-  },
-  (prev, next) => !prev.open && !next.open,
-);
 
 const SearchHighlight = memo(function SearchHighlight({ text, terms }: { text: string; terms: string[] }) {
   const regex = useMemo(() => {

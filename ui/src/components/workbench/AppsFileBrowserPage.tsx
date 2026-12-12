@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { isDesktopViewport, useIsDesktop } from '../../lib/useIsDesktop';
+import { useMountOnOpen } from '../../lib/useMountOnOpen';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import clsx from 'clsx';
 
@@ -78,12 +79,6 @@ import {
   type RowItem,
 } from './appsFileBrowserHelpers';
 import { FilePicker } from './FilePicker';
-
-function useMountOnOpen(open: boolean): boolean {
-  const [mounted, setMounted] = useState(open);
-  if (open && !mounted) setMounted(true);
-  return mounted || open;
-}
 
 // A recursive NAME-search hit → a RowItem. `dir` (the parent, where open/rename/move resolve) is
 // derived from the absolute path; `rel` (relative to the search root) drives the folder label.

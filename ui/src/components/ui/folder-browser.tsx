@@ -5,6 +5,7 @@ import clsx from 'clsx';
 
 import { useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
 import { sortProjectsByRecent } from '../../lib/projectOrder';
+import { sortFileEntries } from '../../lib/sortFileEntries';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import {
@@ -18,7 +19,6 @@ import {
   searchNames,
   systemFavorites,
   type Favorite,
-  type FsEntry,
   type FsListing,
   type NameHit,
 } from '../../lib/filesApi';
@@ -43,10 +43,6 @@ type NavigationRequest = {
 };
 
 type SearchResult = { key: string; rows: FileBrowserRow[]; truncated: boolean; error?: string };
-
-function sortEntries(entries: FsEntry[]): FsEntry[] {
-  return [...entries].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'dir' ? -1 : 1));
-}
 
 function searchRow(hit: NameHit): FileBrowserRow {
   return { entry: hit, full: hit.path, dir: hit.path.slice(0, hit.path.length - hit.name.length).replace(/[\\/]$/, ''), rel: hit.rel };
@@ -353,7 +349,7 @@ export const FolderBrowser: React.FC<FolderBrowserProps> = ({ initialPath, onSel
     () =>
       inSearch
         ? searchRows || []
-        : sortEntries(listing?.entries || []).map((entry) => ({ entry, full: joinPath(cwd, entry.name), dir: cwd })),
+        : sortFileEntries(listing?.entries || []).map((entry) => ({ entry, full: joinPath(cwd, entry.name), dir: cwd })),
     [cwd, inSearch, listing, searchRows],
   );
   const showSpinner = loading && !listing;

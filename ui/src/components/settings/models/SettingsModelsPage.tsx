@@ -81,6 +81,7 @@ import { SUBSCRIPTION_MENU_ROWS } from './subscriptionOptions';
 import { VendorGlyph } from './vendorGlyph';
 import { isModelHubBackend, USAGE_DEFAULT_WINDOW, type AgentBackend, type AgentMode, type AgentSupply, type ResolutionEvent, type QuotaSummary, type RuntimeDependency, type Source, type UsageReport, type UsageWindowKey } from './types';
 import { AGENT_BACKENDS, getBackendUiMeta } from '@/lib/agentBackends';
+import { useMountOnOpen } from '@/lib/useMountOnOpen';
 
 const CHAIN_READ_CONCURRENCY = 6;
 const EVENT_PAGE = 20;
@@ -95,12 +96,6 @@ const MemoSupplyGraph = React.memo(SupplyGraph);
 const MemoSupplyLegend = React.memo(SupplyLegend);
 const MemoQuotaTab = React.memo(QuotaTab);
 const MemoRecentSwitchesCard = React.memo(RecentSwitchesCard);
-
-function useMountOnOpen(open: boolean): boolean {
-  const [mounted, setMounted] = React.useState(open);
-  if (open && !mounted) setMounted(true);
-  return mounted || open;
-}
 
 type ModelsTranslate = (key: string, options?: Record<string, unknown>) => string;
 

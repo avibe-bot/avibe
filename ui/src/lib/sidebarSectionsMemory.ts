@@ -7,19 +7,17 @@
 // blocked storage degrades to the default rather than throwing.
 import { useCallback, useState } from 'react';
 
+import { getSafeLocalStorage } from './safeStorage';
+
 export type SidebarSection = 'capabilities' | 'projects';
 
 const STORAGE_KEY = 'avibe.sidebar.sections.v1';
 
 type ViewStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
-function browserStorage(storage?: ViewStorage): ViewStorage | undefined {
-  return storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-}
-
 function readAll(storage?: ViewStorage): Record<string, unknown> {
   try {
-    const parsed: unknown = JSON.parse(browserStorage(storage)?.getItem(STORAGE_KEY) ?? '{}');
+    const parsed: unknown = JSON.parse(getSafeLocalStorage(storage)?.getItem(STORAGE_KEY) ?? '{}');
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
   } catch {
     return {};
@@ -35,7 +33,7 @@ export function readSidebarSectionOpen(section: SidebarSection, storage?: ViewSt
 export function writeSidebarSectionOpen(section: SidebarSection, open: boolean, storage?: ViewStorage): void {
   try {
     // Keep the other sections' entries, including ones a newer build wrote.
-    browserStorage(storage)?.setItem(STORAGE_KEY, JSON.stringify({ ...readAll(storage), [section]: open }));
+    getSafeLocalStorage(storage)?.setItem(STORAGE_KEY, JSON.stringify({ ...readAll(storage), [section]: open }));
   } catch {
     // Layout memory is best-effort in private browsing and restricted storage contexts.
   }

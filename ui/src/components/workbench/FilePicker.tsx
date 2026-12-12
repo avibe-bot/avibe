@@ -6,6 +6,7 @@ import clsx from 'clsx';
 
 import { useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
 import { sortProjectsByRecent } from '../../lib/projectOrder';
+import { sortFileEntries } from '../../lib/sortFileEntries';
 import {
   fileBrowserErrorMessage,
   isPlainEntryName,
@@ -22,10 +23,6 @@ import { Dialog, DialogTitle } from '../ui/dialog';
 import { Input } from '../ui/input';
 
 export type FilePickerMode = 'open-directory' | 'save-file';
-
-function sortEntries(entries: FsEntry[]): FsEntry[] {
-  return [...entries].sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'dir' ? -1 : 1));
-}
 
 // An in-app file/folder picker that browses the agent machine's filesystem via /api/files. A
 // browser can't open a native OS dialog that returns a *server-side* path, so this is the web
@@ -75,7 +72,7 @@ export const FilePicker: React.FC<{
         .then((r) => {
           if (seq !== navSeq.current) return;
           setCwd(r.path);
-          setEntries(sortEntries(r.entries));
+          setEntries(sortFileEntries(r.entries));
         })
         .catch((e: unknown) => {
           if (seq === navSeq.current) setError(fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.listFailed')));

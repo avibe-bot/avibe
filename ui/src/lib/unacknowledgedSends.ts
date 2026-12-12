@@ -3,6 +3,7 @@ import {
   registerLocalSnapshotClearHook,
   subscribeLocalSnapshotPrincipal,
 } from './localSnapshots';
+import { getSafeLocalStorage } from './safeStorage';
 import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 
 // A message the reader sent from a chat's composer, kept on the device until the
@@ -57,14 +58,6 @@ function locks(): Locks | undefined {
   }
 }
 
-function storage(): SendStorage | undefined {
-  try {
-    return typeof window !== 'undefined' ? window.localStorage : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 const sessionPrefix = (sessionId: string) => `${UNACKNOWLEDGED_SEND_PREFIX}${encodeURIComponent(sessionId)}:`;
 const keyOf = (sessionId: string, clientId: string) => `${sessionPrefix(sessionId)}${encodeURIComponent(clientId)}`;
 
@@ -106,7 +99,7 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
   inFlight.set(send.clientId, release);
   void locks()?.request(`${LOCK_PREFIX}${send.clientId}`, () => held).catch(() => {});
   try {
-    storage()?.setItem(keyOf(send.sessionId, send.clientId), JSON.stringify({
+    getSafeLocalStorage()?.setItem(keyOf(send.sessionId, send.clientId), JSON.stringify({
       version: 1,
       ...send,
       principal,
@@ -126,7 +119,7 @@ export function settleSend(sessionId: string, clientId: string): void {
 
 export function forgetUnacknowledgedSend(sessionId: string, clientId: string): void {
   try {
-    storage()?.removeItem(keyOf(sessionId, clientId));
+    getSafeLocalStorage()?.removeItem(keyOf(sessionId, clientId));
   } catch {
     // Best effort: a record that stays is matched against the chat again.
   }
@@ -168,7 +161,7 @@ export async function claimUnacknowledgedSends(
 }
 
 function storedSends(sessionId: string): UnacknowledgedSend[] {
-  const target = storage();
+  const target = getSafeLocalStorage();
   if (!target) return [];
   try {
     const found: UnacknowledgedSend[] = [];
@@ -187,7 +180,7 @@ function storedSends(sessionId: string): UnacknowledgedSend[] {
 }
 
 function forgetWhere(prefix: string, keep: (record: UnacknowledgedSend) => boolean): void {
-  const target = storage();
+  const target = getSafeLocalStorage();
   if (!target) return;
   try {
     for (const key of keys(target, prefix)) {

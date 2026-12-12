@@ -15,6 +15,7 @@
 // IndexedDB is per origin, and every Avibe instance has its own origin, so
 // records of different instances never meet.
 
+import { createIndexedDbOpener } from './idbOpen';
 import { bumpSignOutGeneration, readSignOutGeneration } from './signOutGeneration';
 
 const DB_NAME = 'avibe-local-snapshots';
@@ -39,49 +40,16 @@ let principal: string | null = null;
 // signed out (it bumps the shared generation) belongs to a reader who left.
 let principalGeneration = 0;
 const principalListeners = new Set<(next: string | null) => void>();
-let dbPromise: Promise<IDBDatabase | null> | null = null;
 
 const recordId = (owner: string, key: string) => `${owner}\n${key}`;
 
-function idbFactory(): IDBFactory | null {
-  try {
-    return typeof indexedDB === 'undefined' ? null : indexedDB;
-  } catch {
-    // Some embedded or privacy modes throw on access instead of omitting it.
-    return null;
-  }
-}
-
-function openDb(): Promise<IDBDatabase | null> {
-  if (dbPromise) return dbPromise;
-  const factory = idbFactory();
-  if (!factory) return Promise.resolve(null);
-  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
-    let request: IDBOpenDBRequest;
-    try {
-      request = factory.open(DB_NAME, DB_VERSION);
-    } catch {
-      resolve(null);
-      return;
-    }
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id' });
-    };
-    request.onsuccess = () => {
-      const db = request.result;
-      // Another tab upgrading the schema must not be blocked by this one.
-      db.onversionchange = () => {
-        db.close();
-        dbPromise = null;
-      };
-      resolve(db);
-    };
-    request.onerror = () => resolve(null);
-    request.onblocked = () => resolve(null);
-  });
-  return dbPromise;
-}
+const openDb = createIndexedDbOpener({
+  name: DB_NAME,
+  version: DB_VERSION,
+  onUpgrade: (db) => {
+    if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id' });
+  },
+});
 
 function settle<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {

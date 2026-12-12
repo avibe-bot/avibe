@@ -1,3 +1,4 @@
+import { getSafeLocalStorage } from './safeStorage';
 import { normalizeSessionInfo, type SessionInfo } from './sessionInfo';
 
 // The route guard's last successful outcome, so a cold start can render the
@@ -42,21 +43,13 @@ type BootSessionRecord = { version: 2; savedAt: number; generation: number; sess
 // reader who is leaving. Sign-out ends in a reload, which resets this.
 let recordingBlocked = false;
 
-function storage(): Storage | null {
-  try {
-    return typeof window === 'undefined' ? null : window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
 const isReadyOutcome = (session: SessionInfo): boolean =>
   !session.remote || (session.authenticated && session.authorization_state === 'current');
 
 /** The last confirmed outcome, or null when there is none, it is too old, or it
  *  does not describe a reader the guard would let in. */
 export function readBootSession(now = Date.now()): SessionInfo | null {
-  const store = storage();
+  const store = getSafeLocalStorage();
   if (!store) return null;
   try {
     const raw = store.getItem(BOOT_SESSION_KEY);
@@ -89,7 +82,7 @@ export function readBootSession(now = Date.now()): SessionInfo | null {
  *  refused if the record was voided anywhere meanwhile. */
 export function bootSessionGeneration(): number {
   try {
-    const raw = storage()?.getItem(BOOT_SESSION_GENERATION_KEY) ?? null;
+    const raw = getSafeLocalStorage()?.getItem(BOOT_SESSION_GENERATION_KEY) ?? null;
     const value = raw === null ? 0 : Number(raw);
     return Number.isFinite(value) ? value : 0;
   } catch {
@@ -104,7 +97,7 @@ export function recordBootSession(
   now = Date.now(),
   generation = bootSessionGeneration(),
 ): void {
-  const store = storage();
+  const store = getSafeLocalStorage();
   if (!store || recordingBlocked || !isReadyOutcome(session)) return;
   if (generation !== bootSessionGeneration()) return;
   try {
@@ -151,7 +144,7 @@ export function declareReplayedShell(
 /** Forget it, and void every check in flight in any tab: the next cold start
  *  waits for the server again. */
 export function forgetBootSession(): void {
-  const store = storage();
+  const store = getSafeLocalStorage();
   if (!store) return;
   // Independently, and the record first: a full storage can refuse the
   // generation write, and that must not leave the record behind.

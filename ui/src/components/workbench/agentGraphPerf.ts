@@ -1,5 +1,8 @@
 import type { AgentGraphEdge, AgentGraphNode, AgentGraphResult, AgentGraphTriggerNode } from '../../lib/agentGraph';
+import { relativeTimeBucket } from '../../lib/timeBuckets';
 import type { RunningAgent } from '../../context/ApiContext';
+
+export { relativeTimeBucket };
 
 export type GraphPayload = AgentGraphResult & { live_unreachable?: boolean };
 
@@ -62,25 +65,6 @@ const triggerKey = (tr: AgentGraphTriggerNode): string => tr.definition_id;
 const edgeKey = (e: AgentGraphEdge): string => `${e.kind}:${e.from}->${e.to}`;
 const orphanKey = (o: RunningAgent): string =>
   `${o.backend}:${o.composite_key ?? ''}:${o.base_session_id ?? ''}:${o.pid ?? ''}:${o.state}`;
-
-/**
- * Bucket matching `formatRelativeTime` so inactive graph nodes only break
- * structural equality on a poll when their visible relative-time label changes.
- */
-export function relativeTimeBucket(iso: string | null | undefined, now: number): string {
-  if (!iso) return '';
-  const then = Date.parse(iso);
-  if (!Number.isFinite(then)) return iso;
-  const diffSec = Math.round((now - then) / 1000);
-  if (diffSec < 60) return 'now';
-  const mins = Math.round(diffSec / 60);
-  if (mins < 60) return `m:${mins}`;
-  const hours = Math.round(mins / 60);
-  if (hours < 24) return `h:${hours}`;
-  const days = Math.round(hours / 24);
-  if (days < 7) return `d:${days}`;
-  return iso.slice(0, 10);
-}
 
 function reconcileNodes(
   prev: readonly AgentGraphNode[] | undefined,
