@@ -583,6 +583,20 @@ jobs:
             --binary "$app/Contents/Helpers/cua-driver=13.0" \
             --minimum-sdk 26.0
 
+      - name: Verify release and TEST RC apps exclude Safari Web Inspector
+        if: runner.os == 'macOS'
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="target/release/bundle/macos/Avibe.app"
+          executable="$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
+          strings -a "$app/Contents/MacOS/$executable" > "$RUNNER_TEMP/avibe-shell-strings.txt"
+          if grep -Fxq 'setInspectable:' "$RUNNER_TEMP/avibe-shell-strings.txt"; then
+            echo "::error::A release or TEST RC executable contains the WebKit inspection setter"
+            exit 1
+          fi
+
       # The entry holds third-party output only, and Cargo.lock in its key pins
       # every third-party source by checksum. Avibe's own crates are removed
       # here, so no build can take first-party code from a cache.
@@ -913,6 +927,15 @@ jobs:
       - name: Build unsigned app
         working-directory: desktop
         run: npm run tauri -- build --no-sign --bundles app --features bundled-runtime --config tauri.release.conf.json -- --locked
+      - name: Verify the acceptance app includes Safari Web Inspector
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="target/release/bundle/macos/Avibe.app"
+          executable="$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
+          strings -a "$app/Contents/MacOS/$executable" > "$RUNNER_TEMP/avibe-shell-strings.txt"
+          grep -Fxq 'setInspectable:' "$RUNNER_TEMP/avibe-shell-strings.txt"
       - name: Package only the app as uncompressed ustar
         working-directory: desktop/target/release/bundle/macos
         run: |

@@ -24,6 +24,7 @@ app-lock-e2e = []
 show-window-probe = []
 
 [build-dependencies]
+serde_json.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]

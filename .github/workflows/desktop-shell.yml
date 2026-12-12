@@ -331,7 +331,8 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          cargo build --locked --workspace --all-features --example vault_window_probe
+          ACCEPTANCE_VERSION=3.2.12-acceptance.1 TAURI_CONFIG='{"version":"3.2.12-acceptance.1"}' \
+            cargo build --locked --workspace --all-features --example vault_window_probe
           # The probe compiles macos_vault_window.rs into itself. If it also
           # links the library, the process holds two copies of the module and
           # of its Objective-C classes, and what it then shows is not the
@@ -345,7 +346,8 @@ jobs:
           cp -p target/debug/examples/vault_window_probe "$RUNNER_TEMP/vault_window_probe"
           probe() {
             python src-tauri/tests/run_cookie_probe.py "$RUNNER_TEMP/vault_window_probe" \
-              --root-env AVIBE_VAULT_WINDOW_PROBE_ROOT --timeout 240 --log "$RUNNER_TEMP/vault-window-probe-$1.log" "${@:2}"
+              --root-env AVIBE_VAULT_WINDOW_PROBE_ROOT --timeout 240 --log "$RUNNER_TEMP/vault-window-probe-$1.log" \
+              --set AVIBE_VAULT_WINDOW_PROBE_INSPECTABLE=1 "${@:2}"
           }
           (
             probe active --set AVIBE_VAULT_WINDOW_PROBE_FOCUS=1

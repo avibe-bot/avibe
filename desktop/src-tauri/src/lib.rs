@@ -77,6 +77,8 @@ mod macos_terminate;
 mod macos_title_bar;
 #[cfg(target_os = "macos")]
 mod macos_vault_window;
+#[cfg(acceptance_web_inspector)]
+mod macos_web_inspector;
 
 use avibe_runtime_host::deep_link::{DeepLinkNavigation, DeepLinks};
 #[cfg(not(feature = "bundled-runtime"))]
@@ -2202,6 +2204,8 @@ fn build_main_window(
     }
     #[cfg(target_os = "macos")]
     {
+        #[cfg(acceptance_web_inspector)]
+        macos_web_inspector::enable_workbench(window.as_ref());
         macos_new_context::install(window.as_ref());
         macos_vault_window::install(window.as_ref());
     }
@@ -2337,6 +2341,8 @@ fn build_main_child(
         if disposable {
             macos_title_bar::grant_remote_drag(app, label, destination);
         }
+        #[cfg(acceptance_web_inspector)]
+        macos_web_inspector::enable_workbench(&view);
         macos_new_context::install(&view);
         // wry keeps Command chords from a child's page; Undo and Redo hand
         // it theirs.
