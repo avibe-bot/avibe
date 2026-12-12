@@ -144,6 +144,17 @@ export type DevicesPageViewProps = DevicesPageActions & {
   view?: 'page' | 'activity';
   /** 「添加设备」 on one of its tabs: inline while this computer is the only device, else a dialog. */
   add?: AddKind;
+  /** What a design frame proposes inside these shipped surfaces (`ui/design`); the product passes none. */
+  proposal?: DevicesProposal;
+};
+
+/** Content a design frame draws inside the shipped detail and 「添加设备」 so a proposal is reviewed
+ *  in the real surface rather than a redrawn copy (ui/design: browser-extension/settings/*). */
+export type DevicesProposal = {
+  /** Rows after the open detail's functions, in the same section. */
+  detailFunctions?: ReactNode;
+  /** One more 「添加设备」 option, shown selected with its own body in place of the code and steps. */
+  addOption?: { id: string; label: string; body: ReactNode };
 };
 
 const noop = () => undefined;
@@ -405,8 +416,8 @@ function ActivityRow({ item, wide }: { item: DeviceActivity; wide?: boolean }) {
 }
 
 /** A device's detail: where it is, what it offers, what it did lately, one way out. */
-function DeviceDetail({ device, account, member, healthHistory, actions }: {
-  device: Device; account?: string; member: boolean; healthHistory?: boolean | null; actions: DevicesPageActions;
+function DeviceDetail({ device, account, member, healthHistory, proposed, actions }: {
+  device: Device; account?: string; member: boolean; healthHistory?: boolean | null; proposed?: ReactNode; actions: DevicesPageActions;
 }) {
   const { t, i18n } = useTranslation();
   const Icon = deviceIcon[device.kind];
@@ -462,7 +473,7 @@ function DeviceDetail({ device, account, member, healthHistory, actions }: {
             ))}
           </dl>
         )}
-        {functions.length > 0 && (
+        {(functions.length > 0 || proposed) && (
           <div className="border-t border-border">
             <div className="px-6 pb-1 pt-3.5 text-[11px] font-semibold text-muted max-md:px-5">{t('devices.detail.functions')}</div>
             {functions.map((each) => {
@@ -498,6 +509,7 @@ function DeviceDetail({ device, account, member, healthHistory, actions }: {
                 </div>
               );
             })}
+            {proposed}
             {device.group === 'others' && (
               <p className="px-6 pb-1 pt-1 text-[11px] leading-relaxed text-muted max-md:px-5"><KeptTail text={t('devices.detail.othersFunctions')} /></p>
             )}
@@ -533,8 +545,9 @@ function DeviceDetail({ device, account, member, healthHistory, actions }: {
  * not in the App Store; there is no Android app, so an Android phone uses the web page from its
  * home screen; Avibe Desktop is downloaded from avibe.bot for Mac and Windows. One code at a time.
  */
-function AddDevice({ kind, host, account, inline = false, restart = false, computerOnly = false, actions }: {
-  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; computerOnly?: boolean; actions: DevicesPageActions;
+function AddDevice({ kind, host, account, inline = false, restart = false, computerOnly = false, proposed, actions }: {
+  kind: AddKind; host: string; account?: string; inline?: boolean; restart?: boolean; computerOnly?: boolean;
+  proposed?: DevicesProposal['addOption']; actions: DevicesPageActions;
 }) {
   const { t } = useTranslation();
   const effectiveKind: AddKind = computerOnly ? 'computer' : kind;
@@ -556,17 +569,19 @@ function AddDevice({ kind, host, account, inline = false, restart = false, compu
         <SegmentedRadio
           ariaLabel={t('devices.add.which')}
           className="w-fit max-w-full"
-          value={effectiveKind}
-          onChange={actions.onAddKindChange ?? noop}
+          value={proposed ? proposed.id : effectiveKind}
+          onChange={(next: string) => { if (next !== proposed?.id) (actions.onAddKindChange ?? noop)(next as AddKind); }}
           options={[
             { id: 'iphone', label: t('devices.add.iphone') },
             { id: 'android', label: t('devices.add.android') },
             { id: 'computer', label: t('devices.add.computer') },
+            ...(proposed ? [{ id: proposed.id, label: proposed.label }] : []),
           ]}
         />
       )}
       {/* ui/design: settings/devices/empty-restart. A precondition, so first, above the code: only a quiet home left
           unmoved at its start. */}
+      {proposed ? <div className="mt-4">{proposed.body}</div> : <>
       {restart && effectiveKind === 'iphone' && <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
       <div className={`${computerOnly ? 'mt-2' : 'mt-4'} flex flex-col gap-5 md:flex-row md:items-start`}>
         {effectiveKind === 'computer' ? (
@@ -594,6 +609,7 @@ function AddDevice({ kind, host, account, inline = false, restart = false, compu
           <p className="mt-2.5 text-[11px] leading-relaxed text-muted"><KeptTail text={note[effectiveKind]} /></p>
         </div>
       </div>
+      </>}
     </div>
   );
   if (inline) return body;
@@ -644,7 +660,7 @@ function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHea
 
 export function DevicesPageView({
   reach, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, detail, confirm, busy, view = 'page', add, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, detail, confirm, busy, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -868,7 +884,7 @@ export function DevicesPageView({
         {on && onlyHost && (
           <div className={mine.length > 0 ? 'border-t border-border' : undefined}>
             <div className="px-5 pb-2 pt-4 text-[13px] font-semibold text-foreground">{t('devices.list.add')}</div>
-            <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />
+            <AddDevice inline kind={computerOnlyAdd ? 'computer' : (add ?? 'iphone')} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />
           </div>
         )}
         {/* Who else can get in, where the card asks about devices nobody recognises. Plain: the
@@ -940,8 +956,8 @@ export function DevicesPageView({
         </SettingsPanel>
       )}
 
-      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} actions={actions} />}
-      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} actions={actions} />}
+      {add && on && !onlyHost && <AddDevice kind={computerOnlyAdd ? 'computer' : add} computerOnly={computerOnlyAdd} host={reach.host} account={account} restart={deviceChannelRestart} proposed={proposal?.addOption} actions={actions} />}
+      {opened && !activeConfirm && <DeviceDetail device={opened} account={account} member={!owner} healthHistory={visibleHealthHistory} proposed={proposal?.detailFunctions} actions={actions} />}
       {(opened && activeConfirm === 'health-off' || unlinkedOpen) && (
         <Confirm title={t('devices.confirm.healthOffTitle')} body={t('devices.confirm.healthOffBody')} action={t('devices.confirm.healthOffAction')} {...confirmProps} />
       )}
