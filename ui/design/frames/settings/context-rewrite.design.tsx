@@ -551,7 +551,7 @@ const designFrames: FrameSpec[] = frames([
       <ContextEditSystemSheet
         background={backgroundList}
         blockTitle="Avibe 内置规则 · 快捷回复"
-        sourcePath="core/prompts/quick-replies.md"
+        sourcePath="内置 · core/prompts/quick-replies.md"
         text={'## Quick-reply buttons\nAt the very end of the message, add a `---` separator followed by `[button text]` to provide clickable quick replies.'}
         tailNote="… 共 12 行"
         locked
@@ -692,7 +692,7 @@ const designFrames: FrameSpec[] = frames([
         rightPane={{
           kind: 'locked',
           title: 'Avibe 内置规则 · 快捷回复',
-          sourcePath: 'core/prompts/quick-replies.md',
+          sourcePath: '内置 · core/prompts/quick-replies.md',
           tokensLabel: '约 0.2 千 token',
           text: '## Quick-reply buttons\nAt the very end of the message, add a `---` separator followed by `[button text]` to provide clickable quick replies.',
           tailNote: '… 共 12 行',
@@ -719,7 +719,7 @@ const designFrames: FrameSpec[] = frames([
         rightPane={{
           kind: 'locked',
           title: 'Avibe 内置规则 · 使用规则（工具用法、并行调用、怎么读更新提示、最终回复）',
-          sourcePath: 'core/prompts/runtime-rules.md',
+          sourcePath: '内置 · core/prompts/runtime-rules.md',
           tokensLabel: '约 1.4 千 token',
           text: '## Tool use & updates\nCall independent read-only tools in parallel when possible. Treat harness notifications as system updates rather than direct user replies.',
           tailNote: '… 共 48 行',
