@@ -15,6 +15,7 @@ import platform
 import select as select_module
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -11352,21 +11353,23 @@ class _AgentRunOutputBridge:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        self.close()
+        fast = exc_type is not None and issubclass(exc_type, (_VaultRunInterrupted, KeyboardInterrupt))
+        self.close(fast=fast)
 
-    def close(self) -> None:
+    def close(self, *, fast: bool = False) -> None:
         for fd in self._keeper_fds:
             try:
                 os.close(fd)
             except OSError:
                 pass
         self._keeper_fds.clear()
-        for thread in self._threads:
-            thread.join(timeout=2)
         self._stdin_stop.set()
         self._env_stop.set()
-        self._stdin_thread.join(timeout=2)
-        self._env_thread.join(timeout=2)
+        if not fast:
+            for thread in self._threads:
+                thread.join(timeout=2)
+            self._stdin_thread.join(timeout=2)
+            self._env_thread.join(timeout=2)
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     @staticmethod
@@ -12073,7 +12076,7 @@ def _resolve_vault_run_delivery(
                 if resolved["status"] == "agent_delivery_ready":
                     raise TaskCliError("protected vault run requires one grant covering the protected selector set", code="mixed_grants")
                 raise TaskCliError(f"unsupported vault access status: {resolved['status']}", code="vault_access_error")
-    except Exception as exc:
+    except BaseException as exc:
         _raise_after_releasing_one_shot_reservations(engine, one_shot_grants, exc)
     if approval_error is not None:
         _publish_cli_vaults_updated(scope="request", request=approval_request_to_publish)
@@ -12308,7 +12311,7 @@ def _resolve_vault_inject_delivery(
                     )
                     continue
                 raise TaskCliError(f"unsupported vault access status: {resolved['status']}", code="vault_access_error")
-    except Exception as exc:
+    except BaseException as exc:
         _raise_after_releasing_one_shot_reservations(engine, one_shot_grants, exc)
     if approval_error is not None:
         _publish_cli_vaults_updated(scope="request", request=approval_request_to_publish)
@@ -12329,200 +12332,271 @@ def _resolve_vault_inject_delivery(
     return grant, one_shot_grants, [{key: value for key, value in item.items() if key != "protected"} for item in selected], audit_identities
 
 
+class _VaultRunInterrupted(BaseException):
+    """Signal-driven interruption of ``vibe vault run`` (130 for SIGINT, 143 for SIGTERM)."""
+
+    def __init__(self, exit_code: int) -> None:
+        super().__init__(f"vault run interrupted (exit {exit_code})")
+        self.exit_code = exit_code
+
+
+@contextlib.contextmanager
+def _vault_run_interrupt_signals():
+    """Convert SIGTERM (and SIG_DFL SIGINT) into interrupt exceptions on the main thread."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    saved: list[tuple[int, Any]] = []
+    try:
+        sigint = getattr(signal, "SIGINT", None)
+        if sigint is not None and signal.getsignal(sigint) == signal.SIG_DFL:
+            saved.append((sigint, signal.getsignal(sigint)))
+            signal.signal(sigint, signal.default_int_handler)
+        sigterm = getattr(signal, "SIGTERM", None)
+        if sigterm is not None:
+            prev_term = signal.getsignal(sigterm)
+            if prev_term != signal.SIG_IGN:
+                saved.append((sigterm, prev_term))
+
+                def _on_sigterm(_signum, _frame):
+                    raise _VaultRunInterrupted(143)
+
+                signal.signal(sigterm, _on_sigterm)
+        yield
+    finally:
+        for sig, prev in reversed(saved):
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, prev)
+
+
+@contextlib.contextmanager
+def _defer_interrupt_signals():
+    """Keep short post-interrupt grant cleanup from being aborted by a rapid second signal."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    saved: list[tuple[int, Any]] = []
+    try:
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            prev = signal.getsignal(sig)
+            saved.append((sig, prev))
+            signal.signal(sig, signal.SIG_IGN)
+        yield
+    finally:
+        for sig, prev in reversed(saved):
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, prev)
+
+
 def cmd_vault_run(args):
     from storage import vault_service
-
-    help_command = "vibe vault run --help"
-    try:
-        engine = _open_vault_engine()
-        mapping, source_selector = _resolve_vault_run_selectors(engine, args)
-        command_argv = list(getattr(args, "command_argv", None) or [])
-        if command_argv and command_argv[0] == "--":
-            command_argv = command_argv[1:]
-        if not command_argv:
-            raise TaskCliError(
-                "a command is required after --",
-                code="missing_command",
-                help_command=help_command,
-                example="vibe vault run --env OPENAI_API_KEY -- python sync.py",
-            )
-        # Preflight the command BEFORE resolving — a missing binary shouldn't decrypt the
-        # secret, bump use_count, or write a 'delivered' audit for a delivery that never
-        # reached a child.
-        if shutil.which(command_argv[0]) is None:
-            raise TaskCliError(
-                f"command not found: {command_argv[0]!r}",
-                code="command_not_found",
-                help_command=help_command,
-                example="vibe vault run --env OPENAI_API_KEY -- python sync.py",
-            )
-        approval_wait = _vault_approval_wait_seconds(args, help_command=help_command)
-        waited_for_approval = False
-        # A pending batch can outlive its temporary member. Approval permits
-        # resuming with the original member only, not reusing its name.
-        temporary_pins: dict[str, DeliveryIdentity] = {}
-        while True:
-            try:
-                grant, one_shot_grants, secrets, audit_identities = _resolve_vault_run_delivery(
-                    engine,
-                    mapping,
-                    command_argv,
-                    args=args,
-                    source_selector=source_selector,
-                    temporary_pins=temporary_pins,
-                )
-                break
-            except TaskCliError as exc:
-                if exc.code == "approval_required" and approval_wait > 0 and not waited_for_approval:
-                    _wait_for_vault_delivery_approval(
-                        args,
-                        exc,
-                        timeout=approval_wait,
-                        help_command=help_command,
-                        operation="vault run",
-                    )
-                    waited_for_approval = True
-                    continue
-                raise
-    except vault_service.SecretExpiredError as exc:
-        _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
-        return 1
-    except vault_service.SecretNotFoundError as exc:
-        _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
-        return 1
-    except vault_service.KeypairNotValueDeliverableError as exc:
-        _print_task_error(
-            TaskCliError(
-                str(exc),
-                code="keypair_not_value_deliverable",
-                hint="Use 'vibe vault sign' for keypair secrets.",
-                help_command=help_command,
-            )
-        )
-        return 1
-    except vault_service.FieldsCorruptError as exc:
-        _print_task_error(TaskCliError(str(exc), code="fields_corrupt", help_command=help_command))
-        return 1
-    except vault_service.FieldNotFoundError as exc:
-        _print_task_error(TaskCliError(str(exc), code="field_not_found", help_command=help_command))
-        return 1
-    except vault_service.InvalidFieldNameError as exc:
-        _print_task_error(TaskCliError(str(exc), code="invalid_field_name", help_command=help_command))
-        return 1
-    except vault_service.FieldsNotSupportedError as exc:
-        _print_task_error(TaskCliError(str(exc), code="fields_not_supported", help_command=help_command))
-        return 1
-    except vault_service.UnsupportedProtectionError as exc:
-        _print_task_error(TaskCliError(str(exc), code="protected_tier_unavailable", help_command=help_command))
-        return 1
-    except TaskCliError as exc:
-        _print_task_error(exc)
-        return 1
-    except Exception as exc:
-        _print_task_error(exc, help_command=help_command)
-        return 1
-    # Hand the envelopes + command to avault: it decrypts, spawns the child with the secret
-    # env, waits, and zeroizes. The plaintext never returns here. Protected agent runs stream
-    # child stdout/stderr through temporary FIFOs because the resident-agent JSON protocol only
-    # returns the exit code.
     from vibe import api
 
+    help_command = "vibe vault run --help"
+    engine = None
+    one_shot_grants: list[dict] = []
     handoff_started = False
     try:
-        if grant is not None:
-            secret_env_names = {str(secret["env"]) for secret in secrets if secret.get("env")}
-            _validate_protected_agent_env_names(secret_env_names, help_command=help_command)
-            with _AgentRunOutputBridge(
-                sys.stdout.buffer,
-                sys.stderr.buffer,
-                env_exclude=secret_env_names,
-            ) as output_bridge:
-                _check_vault_temporary_handoff(engine, audit_identities, mode="run")
-                handoff_started = True
-                result = api.avault_agent_deliver_run(
-                    grant_id=grant["id"],
-                    secrets=secrets,
-                    context={"session_id": grant.get("session_id"), "purpose": "run"},
-                    command=_agent_run_command(
-                        command_argv,
-                        stdout_path=str(output_bridge.stdout_path),
-                        stderr_path=str(output_bridge.stderr_path),
-                        stdin_path=str(output_bridge.stdin_path),
-                        env_path=str(output_bridge.env_path),
-                        keep_env_path=str(output_bridge.keep_env_path),
-                    ),
+        with _vault_run_interrupt_signals():
+            try:
+                engine = _open_vault_engine()
+                mapping, source_selector = _resolve_vault_run_selectors(engine, args)
+                command_argv = list(getattr(args, "command_argv", None) or [])
+                if command_argv and command_argv[0] == "--":
+                    command_argv = command_argv[1:]
+                if not command_argv:
+                    raise TaskCliError(
+                        "a command is required after --",
+                        code="missing_command",
+                        help_command=help_command,
+                        example="vibe vault run --env OPENAI_API_KEY -- python sync.py",
+                    )
+                # Preflight the command BEFORE resolving — a missing binary shouldn't decrypt the
+                # secret, bump use_count, or write a 'delivered' audit for a delivery that never
+                # reached a child.
+                if shutil.which(command_argv[0]) is None:
+                    raise TaskCliError(
+                        f"command not found: {command_argv[0]!r}",
+                        code="command_not_found",
+                        help_command=help_command,
+                        example="vibe vault run --env OPENAI_API_KEY -- python sync.py",
+                    )
+                approval_wait = _vault_approval_wait_seconds(args, help_command=help_command)
+                waited_for_approval = False
+                # A pending batch can outlive its temporary member. Approval permits
+                # resuming with the original member only, not reusing its name.
+                temporary_pins: dict[str, DeliveryIdentity] = {}
+                while True:
+                    try:
+                        grant, one_shot_grants, secrets, audit_identities = _resolve_vault_run_delivery(
+                            engine,
+                            mapping,
+                            command_argv,
+                            args=args,
+                            source_selector=source_selector,
+                            temporary_pins=temporary_pins,
+                        )
+                        break
+                    except TaskCliError as exc:
+                        if exc.code == "approval_required" and approval_wait > 0 and not waited_for_approval:
+                            _wait_for_vault_delivery_approval(
+                                args,
+                                exc,
+                                timeout=approval_wait,
+                                help_command=help_command,
+                                operation="vault run",
+                            )
+                            waited_for_approval = True
+                            continue
+                        raise
+            except vault_service.SecretExpiredError as exc:
+                _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
+                return 1
+            except vault_service.SecretNotFoundError as exc:
+                _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
+                return 1
+            except vault_service.KeypairNotValueDeliverableError as exc:
+                _print_task_error(
+                    TaskCliError(
+                        str(exc),
+                        code="keypair_not_value_deliverable",
+                        hint="Use 'vibe vault sign' for keypair secrets.",
+                        help_command=help_command,
+                    )
                 )
-            exit_code = int(result["exit_code"])
-            delivered = True
-        else:
-            _check_vault_temporary_handoff(engine, audit_identities, mode="run")
-            handoff_started = True
-            exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
-    except vault_service.SecretExpiredError as exc:
-        _release_one_shot_reservations(engine, one_shot_grants)
-        _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
-        return 1
-    except vault_service.SecretNotFoundError as exc:
-        _release_one_shot_reservations(engine, one_shot_grants)
-        _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
-        return 1
-    except TaskCliError as exc:
-        if handoff_started:
-            _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
-        else:
-            _release_one_shot_reservations(engine, one_shot_grants)
-        _print_task_error(exc)
-        return 1
-    except api.AvaultError as exc:
-        if grant is not None and _agent_missing_grant(exc):
-            _release_one_shot_reservations(
-                engine,
-                [one_shot_grant for one_shot_grant in one_shot_grants if one_shot_grant.get("id") != grant.get("id")],
-            )
-            requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=shlex.join(command_argv))
-            _pin_vault_run_approval(delivery, audit_identities)
-            protected_names = [
-                _record_secret_name(secret["name"])
-                for secret in secrets
-                if secret.get("tier") == "protected" and secret.get("name")
-            ]
-            protected_names = list(dict.fromkeys(protected_names))
-            if source_selector:
-                delivery["source_selector"] = source_selector
-            if protected_names:
-                delivery["protected_secret_names"] = protected_names
-            replacement = _expire_agent_grant_after_missing(
-                engine,
-                grant["id"],
-                protected_names or sorted(set(mapping.values())),
-                requester=requester,
-                delivery=delivery,
-                purpose="run",
-            )
-            details = (
-                {"request_id": replacement.get("id")}
-                if isinstance(replacement, dict) and replacement.get("id")
-                else None
-            )
-            _print_task_error(
-                TaskCliError(
-                    "protected grant expired; approve the request again",
-                    code="approval_required",
-                    details=details,
-                    help_command=help_command,
-                )
-            )
-            return 1
-        _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-run-one-shot")
-        _print_task_error(_avault_cli_error(exc, f"avault deliver failed: {exc}", help_command=help_command))
-        return 1
-    except Exception as exc:
-        if handoff_started:
-            _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
-        else:
-            _release_one_shot_reservations(engine, one_shot_grants)
-        _print_task_error(exc, help_command=help_command)
-        return 1
+                return 1
+            except vault_service.FieldsCorruptError as exc:
+                _print_task_error(TaskCliError(str(exc), code="fields_corrupt", help_command=help_command))
+                return 1
+            except vault_service.FieldNotFoundError as exc:
+                _print_task_error(TaskCliError(str(exc), code="field_not_found", help_command=help_command))
+                return 1
+            except vault_service.InvalidFieldNameError as exc:
+                _print_task_error(TaskCliError(str(exc), code="invalid_field_name", help_command=help_command))
+                return 1
+            except vault_service.FieldsNotSupportedError as exc:
+                _print_task_error(TaskCliError(str(exc), code="fields_not_supported", help_command=help_command))
+                return 1
+            except vault_service.UnsupportedProtectionError as exc:
+                _print_task_error(TaskCliError(str(exc), code="protected_tier_unavailable", help_command=help_command))
+                return 1
+            except TaskCliError as exc:
+                _print_task_error(exc)
+                return 1
+            except Exception as exc:
+                _print_task_error(exc, help_command=help_command)
+                return 1
+            # Hand the envelopes + command to avault: it decrypts, spawns the child with the secret
+            # env, waits, and zeroizes. The plaintext never returns here. Protected agent runs stream
+            # child stdout/stderr through temporary FIFOs because the resident-agent JSON protocol only
+            # returns the exit code.
+            try:
+                if grant is not None:
+                    secret_env_names = {str(secret["env"]) for secret in secrets if secret.get("env")}
+                    _validate_protected_agent_env_names(secret_env_names, help_command=help_command)
+                    with _AgentRunOutputBridge(
+                        sys.stdout.buffer,
+                        sys.stderr.buffer,
+                        env_exclude=secret_env_names,
+                    ) as output_bridge:
+                        agent_command = _agent_run_command(
+                            command_argv,
+                            stdout_path=str(output_bridge.stdout_path),
+                            stderr_path=str(output_bridge.stderr_path),
+                            stdin_path=str(output_bridge.stdin_path),
+                            env_path=str(output_bridge.env_path),
+                            keep_env_path=str(output_bridge.keep_env_path),
+                        )
+                        _check_vault_temporary_handoff(engine, audit_identities, mode="run")
+                        handoff_started = True
+                        result = api.avault_agent_deliver_run(
+                            grant_id=grant["id"],
+                            secrets=secrets,
+                            context={"session_id": grant.get("session_id"), "purpose": "run"},
+                            command=agent_command,
+                        )
+                    exit_code = int(result["exit_code"])
+                    delivered = True
+                else:
+                    _check_vault_temporary_handoff(engine, audit_identities, mode="run")
+                    handoff_started = True
+                    exit_code, delivered = _run_delivery_result(api.avault_deliver_run(secrets, command_argv))
+            except vault_service.SecretExpiredError as exc:
+                _release_one_shot_reservations(engine, one_shot_grants)
+                _print_task_error(_vault_expired_error(engine, exc, help_command=help_command))
+                return 1
+            except vault_service.SecretNotFoundError as exc:
+                _release_one_shot_reservations(engine, one_shot_grants)
+                _print_task_error(TaskCliError(f"secret '{exc}' not found", code="secret_not_found", help_command=help_command))
+                return 1
+            except TaskCliError as exc:
+                if handoff_started:
+                    _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
+                else:
+                    _release_one_shot_reservations(engine, one_shot_grants)
+                _print_task_error(exc)
+                return 1
+            except api.AvaultError as exc:
+                if grant is not None and _agent_missing_grant(exc):
+                    _release_one_shot_reservations(
+                        engine,
+                        [one_shot_grant for one_shot_grant in one_shot_grants if one_shot_grant.get("id") != grant.get("id")],
+                    )
+                    requester, delivery, _session_id = _vault_cli_delivery_context(args, mode="run", command=shlex.join(command_argv))
+                    _pin_vault_run_approval(delivery, audit_identities)
+                    protected_names = [
+                        _record_secret_name(secret["name"])
+                        for secret in secrets
+                        if secret.get("tier") == "protected" and secret.get("name")
+                    ]
+                    protected_names = list(dict.fromkeys(protected_names))
+                    if source_selector:
+                        delivery["source_selector"] = source_selector
+                    if protected_names:
+                        delivery["protected_secret_names"] = protected_names
+                    replacement = _expire_agent_grant_after_missing(
+                        engine,
+                        grant["id"],
+                        protected_names or sorted(set(mapping.values())),
+                        requester=requester,
+                        delivery=delivery,
+                        purpose="run",
+                    )
+                    details = (
+                        {"request_id": replacement.get("id")}
+                        if isinstance(replacement, dict) and replacement.get("id")
+                        else None
+                    )
+                    _print_task_error(
+                        TaskCliError(
+                            "protected grant expired; approve the request again",
+                            code="approval_required",
+                            details=details,
+                            help_command=help_command,
+                        )
+                    )
+                    return 1
+                _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-run-one-shot")
+                _print_task_error(_avault_cli_error(exc, f"avault deliver failed: {exc}", help_command=help_command))
+                return 1
+            except Exception as exc:
+                if handoff_started:
+                    _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
+                else:
+                    _release_one_shot_reservations(engine, one_shot_grants)
+                _print_task_error(exc, help_command=help_command)
+                return 1
+    except (_VaultRunInterrupted, KeyboardInterrupt) as exc:
+        with _defer_interrupt_signals():
+            if engine is not None and one_shot_grants:
+                if handoff_started:
+                    _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot", engine=engine)
+                else:
+                    _release_one_shot_reservations(engine, one_shot_grants)
+        return exc.exit_code if isinstance(exc, _VaultRunInterrupted) else 130
     if delivered:
         _consume_after_possible_use(one_shot_grants, reason="vault-run-one-shot")
         # Standalone avault returns the same status channel for a child failure

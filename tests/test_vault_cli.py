@@ -1948,6 +1948,145 @@ def test_agent_run_trampoline_restores_default_sigpipe_for_child(tmp_path):
     assert err_buf.getvalue().decode("utf-8").strip() == "STATUS:141"
 
 
+def _set_protected_one_shot_grant(name: str, *, session_id: str = "ses_int_01") -> dict:
+    with cli._open_vault_engine().begin() as conn:
+        vault_service.create_secret(conn, name=name, protection="protected", sealed=_sealed("protected"))
+        req = vault_service.create_access_request(
+            conn,
+            name,
+            purpose="run",
+            requester={"source": "cli", "session_id": session_id},
+            delivery={"session_id": session_id, "mode": "run"},
+        )
+        option = req["card"]["grant_options"][0]
+        return vault_service.create_grant(
+            conn,
+            member_names=option["member_snapshot"],
+            source_selector=option["source_selector"],
+            purpose=option["purpose"],
+            session_id=session_id,
+            request_id=req["id"],
+            grant_duration=vault_service.GRANT_DURATION_ONE_TIME,
+        )
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected_code"),
+    [
+        ("sigint", 130),
+        ("sigterm", 143),
+    ],
+)
+def test_run_consumes_protected_one_shot_grant_when_interrupted_after_handoff(
+    trigger, expected_code, tmp_path, monkeypatch
+):
+    import signal as signal_module
+    from vibe import api
+
+    if trigger == "sigterm" and not hasattr(signal_module, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_int_01")
+    grant = _set_protected_one_shot_grant("PROTECTED_INT_AFTER")
+    release_mock = Mock(return_value={"released": True})
+    monkeypatch.setattr(api, "avault_agent_release", release_mock)
+    monkeypatch.setattr(api, "avault_deliver_run", Mock())
+
+    def _interrupt_during_handoff(**_kwargs):
+        if trigger == "sigint":
+            raise KeyboardInterrupt
+        signal_module.raise_signal(signal_module.SIGTERM)
+        return {"exit_code": 0}
+
+    monkeypatch.setattr(api, "avault_agent_deliver_run", Mock(side_effect=_interrupt_during_handoff))
+    prev_term = signal_module.getsignal(signal_module.SIGTERM) if hasattr(signal_module, "SIGTERM") else None
+
+    code = cli.cmd_vault_run(_ns(env=["PROTECTED_INT_AFTER"], command_argv=["python3", "-c", "pass"]))
+
+    assert code == expected_code
+    if hasattr(signal_module, "SIGTERM"):
+        assert signal_module.getsignal(signal_module.SIGTERM) == prev_term
+    with cli._open_vault_engine().connect() as conn:
+        active = vault_service.list_grants(conn, status="active", session_id="ses_int_01")
+        assert all(row["id"] != grant["id"] for row in active)
+        expired = vault_service.list_grants(conn, status="expired", session_id="ses_int_01")
+        assert any(row["id"] == grant["id"] for row in expired)
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected_code"),
+    [
+        ("sigint", 130),
+        ("sigterm", 143),
+    ],
+)
+def test_run_releases_protected_one_shot_grant_when_interrupted_before_handoff(
+    trigger, expected_code, tmp_path, monkeypatch
+):
+    import signal as signal_module
+    from vibe import api
+
+    if trigger == "sigterm" and not hasattr(signal_module, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_int_01")
+    grant = _set_protected_one_shot_grant("PROTECTED_INT_BEFORE")
+    deliver = Mock(return_value={"exit_code": 0})
+    release_mock = Mock(return_value={"released": True})
+    monkeypatch.setattr(api, "avault_agent_deliver_run", deliver)
+    monkeypatch.setattr(api, "avault_agent_release", release_mock)
+    monkeypatch.setattr(api, "avault_deliver_run", Mock())
+
+    def _interrupt_before_handoff(*_args, **_kwargs):
+        if trigger == "sigint":
+            raise KeyboardInterrupt
+        signal_module.raise_signal(signal_module.SIGTERM)
+
+    monkeypatch.setattr(cli, "_check_vault_temporary_handoff", _interrupt_before_handoff)
+
+    code = cli.cmd_vault_run(_ns(env=["PROTECTED_INT_BEFORE"], command_argv=["python3", "-c", "pass"]))
+
+    assert code == expected_code
+    deliver.assert_not_called()
+    release_mock.assert_not_called()
+    with cli._open_vault_engine().connect() as conn:
+        active = vault_service.list_grants(conn, status="active", session_id="ses_int_01")
+        matched = [row for row in active if row["id"] == grant["id"]]
+        assert len(matched) == 1
+        assert matched[0]["status"] == "active"
+
+
+def test_run_releases_unused_one_shot_grant_when_trampoline_interpreter_fails(tmp_path, capfd, monkeypatch):
+    from vibe import api
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_int_01")
+    grant = _set_protected_one_shot_grant("PROTECTED_BRIDGE_ERR")
+    deliver = Mock()
+    release_mock = Mock()
+    monkeypatch.setattr(api, "avault_agent_deliver_run", deliver)
+    monkeypatch.setattr(api, "avault_agent_release", release_mock)
+    monkeypatch.setattr(api, "avault_deliver_run", Mock())
+    monkeypatch.setattr(
+        cli,
+        "_trampoline_python_executable",
+        Mock(side_effect=cli.TaskCliError("no interpreter", code="vault_bridge_error")),
+    )
+
+    code = cli.cmd_vault_run(_ns(env=["PROTECTED_BRIDGE_ERR"], command_argv=["python3", "-c", "pass"]))
+    captured = capfd.readouterr()
+
+    assert code == 1
+    assert json.loads(captured.err)["code"] == "vault_bridge_error"
+    deliver.assert_not_called()
+    release_mock.assert_not_called()
+    with cli._open_vault_engine().connect() as conn:
+        active = vault_service.list_grants(conn, status="active", session_id="ses_int_01")
+        matched = [row for row in active if row["id"] == grant["id"]]
+        assert len(matched) == 1
+        assert matched[0]["status"] == "active"
+
+
 def test_run_prefers_common_grant_for_protected_batch(tmp_path, capfd, monkeypatch):
     from vibe import api
 

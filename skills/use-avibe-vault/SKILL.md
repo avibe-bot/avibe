@@ -95,7 +95,7 @@ Run a command with selected static secrets injected as environment variables:
 `vibe vault run --tag deploy -- ./deploy.sh`
 `vibe vault run --skill github-release -- ./release.sh`
 
-`--env-from NAME` expands every field of a multi-field secret directly as uppercase environment variables (for example `database_url` becomes `DATABASE_URL` with no `NAME_` prefix). Fields marked as `totp` automatically receive the live 6/8-digit 2FA code (never the raw seed).
+`--env-from NAME` expands each field as an uppercase env var (e.g. `database_url` becomes `DATABASE_URL`, no `NAME_` prefix), and `totp` fields receive the live 2FA code (never the seed). A protected `vault run` child ends when its caller or terminal closes — the secret lives only as long as the caller.
 
 Get a live one-time 2FA (TOTP) code without seeing the underlying seed:
 `vibe vault totp GITHUB_LOGIN.totp --min-ttl 5 --reason 'Sign into GitHub'`
