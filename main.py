@@ -11,6 +11,7 @@ from typing import Any
 
 from core import device_channel_release
 from core.warm_gc_baseline import observe_service_startup
+from config.home_record import note_service_home
 from config.paths import ensure_data_dirs, get_logs_dir
 from vibe.logging_config import (
     APPLICATION_LOG_BACKUP_COUNT,
@@ -234,6 +235,7 @@ def main():
         # Final release is a no-op if the shipping acquisition was refused.
         lock_acquired = True
         with storage_start as prepare:
+            note_service_home()
             clear_service_start_failure()
             config = load_config()
             setup_logging(config.runtime.log_level)
