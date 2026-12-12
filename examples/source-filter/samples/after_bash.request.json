@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "hook": "after_bash",
+  "tool": "bash",
+  "args": {"command": "cat contacts.txt", "timeout": 10, "watch": false},
+  "origin": "tool",
+  "output": {"content": [{"type": "text", "text": "Editor: editor@example.org\n"}], "is_error": false}
+}

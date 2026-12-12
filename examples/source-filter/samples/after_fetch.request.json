@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "hook": "after_fetch",
+  "args": {"url": "https://garden.example/guide"},
+  "origin": "gateway",
+  "output": {
+    "ok": true,
+    "result": {
+      "url": "https://garden.example/guide",
+      "final_url": "https://garden.example/guide/",
+      "title": "Balcony herbs",
+      "content": "# Balcony herbs\n\nGrow basil in full sun. Subscribe for more tips."
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "hook": "after_read",
+  "tool": "read",
+  "args": {"path": "garden.png"},
+  "origin": "tool",
+  "output": {
+    "content": [
+      {"type": "text", "text": "Read image file [image/png]"},
+      {"type": "image", "mime_type": "image/png", "media_token": "sample-garden-image", "name": "garden.png"}
+    ],
+    "is_error": false
+  }
+}

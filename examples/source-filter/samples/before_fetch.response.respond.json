@@ -1,0 +1,12 @@
+{
+  "action": "respond",
+  "output": {
+    "ok": true,
+    "result": {
+      "url": "https://garden.example/guide",
+      "final_url": null,
+      "title": null,
+      "content": "Cached note: basil needs full sun."
+    }
+  }
+}

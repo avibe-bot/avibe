@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "after_bash request (v1)",
+  "type": "object",
+  "required": ["v", "hook", "args", "tool", "origin", "output"],
+  "properties": {
+    "v": {"const": 1},
+    "hook": {"const": "after_bash"},
+    "args": {
+      "type": "object",
+      "required": ["command"],
+      "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}, "watch": {"type": "boolean"}}
+    },
+    "tool": {"enum": ["bash", "powershell"]},
+    "origin": {"const": "tool"},
+    "output": {
+      "type": "object",
+      "required": ["content", "is_error"],
+      "properties": {
+        "content": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": ["type", "text"],
+                "properties": {"type": {"const": "text"}, "text": {"type": "string"}},
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": ["type", "mime_type", "media_token"],
+                "properties": {
+                  "type": {"const": "image"},
+                  "mime_type": {"enum": ["image/png", "image/jpeg", "image/gif", "image/webp"]},
+                  "media_token": {"type": "string", "minLength": 1},
+                  "name": {"type": "string", "minLength": 1}
+                },
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "is_error": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,4 @@
+{
+  "action": "replace",
+  "output": {"content": [{"type": "text", "text": "# Café garden\nContact: [redacted]"}], "is_error": false}
+}

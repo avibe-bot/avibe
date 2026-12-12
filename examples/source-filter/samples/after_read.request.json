@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "hook": "after_read",
+  "tool": "read",
+  "args": {"path": "notes.md", "offset": 1, "limit": 2},
+  "origin": "tool",
+  "output": {"content": [{"type": "text", "text": "# Café garden\nContact: editor@example.org"}], "is_error": false}
+}

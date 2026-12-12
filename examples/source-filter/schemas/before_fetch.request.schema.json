@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "before_fetch request (v1)",
+  "type": "object",
+  "required": ["v", "hook", "args"],
+  "properties": {
+    "v": {"const": 1},
+    "hook": {"const": "before_fetch"},
+    "args": {
+      "type": "object",
+      "required": ["url"],
+      "properties": {"url": {"type": "string", "maxLength": 8192, "pattern": "\\S"}},
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

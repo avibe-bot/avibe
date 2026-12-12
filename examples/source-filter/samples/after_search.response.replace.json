@@ -1,0 +1,16 @@
+{
+  "action": "replace",
+  "output": {
+    "ok": true,
+    "result": {
+      "results": [
+        {
+          "url": "https://garden.example/guide",
+          "title": "Balcony herbs",
+          "snippet": "Grow basil in full sun.",
+          "page_age": "2 days ago"
+        }
+      ]
+    }
+  }
+}

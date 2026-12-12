@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "after_fetch request (v1)",
+  "type": "object",
+  "required": ["v", "hook", "args", "origin", "output"],
+  "properties": {
+    "v": {"const": 1},
+    "hook": {"const": "after_fetch"},
+    "args": {"type": "object", "$comment": "A gateway refusal can echo invalid replacement arguments."},
+    "origin": {"enum": ["gateway", "before_hook"]},
+    "output": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["ok", "result"],
+          "properties": {"ok": {"const": true}, "result": {"$ref": "#/$defs/result"}},
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["ok", "error"],
+          "properties": {
+            "ok": {"const": false},
+            "error": {
+              "type": "object",
+              "required": ["code", "message"],
+              "properties": {
+                "code": {"type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9_]*(?![\\s\\S])"},
+                "message": {"type": "string", "maxLength": 1000, "pattern": "\\S"}
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "result": {
+      "type": "object",
+      "required": ["url", "final_url", "title", "content"],
+      "properties": {
+        "url": {"type": "string", "maxLength": 8192},
+        "final_url": {"type": ["string", "null"], "maxLength": 8192},
+        "title": {"type": ["string", "null"], "maxLength": 300},
+        "content": {"type": "string"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "if": {
+    "anyOf": [
+      {"properties": {"origin": {"const": "before_hook"}}},
+      {"properties": {"output": {"properties": {"ok": {"const": true}}}}}
+    ]
+  },
+  "then": {
+    "properties": {
+      "args": {
+        "type": "object",
+        "required": ["url"],
+        "properties": {"url": {"type": "string", "maxLength": 8192, "pattern": "\\S"}},
+        "additionalProperties": false
+      }
+    }
+  }
+}
