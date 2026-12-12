@@ -162,6 +162,7 @@ def test_lock_holder_notes_before_controller_or_scheduling(note, tmp_path, monke
     import main
     from config import paths, atomic_io
     from core import controller, managed_skills, process_diagnostics
+    from storage import home_relocation
     from vibe import device_cutover_handoff, runtime, system_secrets
 
     a, b = (tmp_path.resolve() / n for n in 'ab')
@@ -197,7 +198,16 @@ def test_lock_holder_notes_before_controller_or_scheduling(note, tmp_path, monke
 
     monkeypatch.setattr(atomic_io, 'replace_snapshot', replace)
     monkeypatch.setattr(main, 'load_config', on_config)
-    monkeypatch.setattr(main, 'prepare_sqlite_state', lambda _: SimpleNamespace(imported=False, db_path='', backup_path=''))
+    def prepare(_config):
+        events.append('schema')
+        return SimpleNamespace(imported=False, db_path='', backup_path='')
+
+    def relocate(_config):
+        assert runtime.current_process_owns_service_instance()
+        events.append('relocation')
+
+    monkeypatch.setattr(main, 'prepare_sqlite_state', prepare)
+    monkeypatch.setattr(home_relocation, 'relocate_home_stores', relocate)
     monkeypatch.setattr(device_cutover_handoff, 'prepare_device_storage', lambda **_: SimpleNamespace(state='unavailable'))
     monkeypatch.setattr(managed_skills, 'prepare_builtin_skills', lambda: None)
     monkeypatch.setattr(controller, 'Controller', Controller)
@@ -216,7 +226,7 @@ def test_lock_holder_notes_before_controller_or_scheduling(note, tmp_path, monke
         main.main()
     finally:
         state.chmod(0o700)
-    assert events == ([] if failure == 'read-only' else ['replace']) + ['config', 'controller', 'run']
+    assert events == ([] if failure == 'read-only' else ['replace']) + ['config', 'schema', 'relocation', 'controller', 'run']
     warnings = [r for r in caplog.records if r.name == 'config.home_record']
     assert len(warnings) == int(bool(failure))
     if failure:
