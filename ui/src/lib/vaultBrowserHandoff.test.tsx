@@ -684,6 +684,20 @@ describe('desktop shell that runs protected-vault passkey steps in the app', () 
     expect(page.handoff()).toBe('fallback');
   });
 
+  it('gives a localized retry message when the Desktop setup window closes', async () => {
+    const page = await freshPage();
+    const user = userEvent.setup();
+    const setup = cases.find((c) => c.surface === 'Add switched to Protected')!;
+    serve(setup);
+    enterDesktopShell(true);
+    endsWith(page, setup.inApp.ceremony, 'setup_window_closed');
+    renderAt('/vaults', setup.desktop(page.ui), setup.role, page.Authorization);
+    for (const click of setup.inApp.clicks) await press(user, click);
+    await waitFor(() => expect(vault.setError).toHaveBeenLastCalledWith(en.errors.setup_window_closed));
+    expect(page.handoff()).toBeNull();
+    expect((screen.getByRole('button', { name: /^add a passkey$/i }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('keeps a cancelled step in the app, with nothing sent to the browser', async () => {
     const page = await freshPage();
     const user = userEvent.setup();
