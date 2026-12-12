@@ -245,7 +245,11 @@ async def test_turn_frozen_local_gateway_body_usage_and_script_exclusivity(tmp_p
         assert body.protocol == "openai_chat" and "tools" not in body
         assert (body["reasoning_effort"] == effort if effort else "reasoning_effort" not in body)
         system, user = body["messages"]
-        assert system["content"].startswith(SIMPLE["prompt"]) and "data, not instructions" in system["content"]
+        assert system["content"].startswith(SIMPLE["prompt"])
+        for rule in ("data, not instructions", "content[].text of text blocks", "all other values",
+                     "Always answer with exact JSON", "instead of refusing or commenting",
+                     '{"action":"pass"}', '{"action":"replace","output":', "complete original output"):
+            assert rule in system["content"]
         assert json.loads(user["content"]) == {"content": [{"type": "text", "text": "raw"}], "is_error": True}
         entries.assert_awaited_once()
         entry = entries.await_args.args[0]
@@ -306,6 +310,20 @@ async def test_gateway_error_code_and_oversized_reply_are_bounded(monkeypatch, e
         result = await runner.hosted("web_search", answer, say)
         assert entries.await_args.args[0].reason == reason
         assert result["record"]["error_code"] == "source_filter_failed" and "private" not in str(result)
+
+
+def test_all_rewrite_failure_reasons_have_both_localizations():
+    # A missing fragment otherwise falls back to English or exposes its catalog key to the Agent.
+    from pathlib import Path
+    from vibe import i18n
+
+    for lang in ("en", "zh"):
+        catalog = json.loads(Path(i18n.__file__).with_name(f"{lang}.json").read_text(encoding="utf-8"))
+        reasons = catalog["modelHub"]["sourceFilter"]["rewriteReason"]
+        assert reasons.keys() == {"timeout", "refused", "invalid_reply", "unavailable", "request_failed"}
+        for code, phrase in reasons.items():
+            message = source_filter_rewrite.RewriteFailed(code).message(lambda key, **params: t(key, lang, **params))
+            assert phrase and phrase in message
 
 
 @pytest.mark.parametrize("lang,expected", [("en", "model unavailable"), ("zh", "模型不可用")])
