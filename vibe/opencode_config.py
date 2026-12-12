@@ -28,6 +28,7 @@ OPENCODE_REASONING_VARIANTS: Final[tuple[str, ...]] = (
     "xhigh",
     "max",
     "ultra",
+    "persistent",
 )
 # OpenCode's own token for the absence of reasoning. It is a switch, not a
 # level, so Anthropic-compatible providers translate it to a disabled thinking

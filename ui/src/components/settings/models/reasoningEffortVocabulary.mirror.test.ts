@@ -28,6 +28,7 @@ const FROZEN_VOCABULARY = [
   'xhigh',
   'max',
   'ultra',
+  'persistent',
 ] as const;
 
 const FROZEN_PROTOCOL_DEFAULTS: Readonly<Record<string, readonly string[]>> = {

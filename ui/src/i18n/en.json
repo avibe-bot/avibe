@@ -6637,7 +6637,8 @@
         "high": "High",
         "xhigh": "Extra High",
         "max": "Max",
-        "ultra": "Ultra"
+        "ultra": "Ultra",
+        "persistent": "Persistent"
       }
     },
     "compose": {

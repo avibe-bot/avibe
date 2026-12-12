@@ -58,6 +58,7 @@ def test_reasoning_effort_authorities_are_ordered_and_complete() -> None:
         "xhigh",
         "max",
         "ultra",
+        "persistent",
     )
     assert backend_model_catalog.PROTOCOL_REASONING_EFFORT_DEFAULTS == {
         "openai_responses": ("minimal", "low", "medium", "high", "xhigh"),
@@ -65,7 +66,7 @@ def test_reasoning_effort_authorities_are_ordered_and_complete() -> None:
         "anthropic": ("low", "medium", "high", "xhigh", "max"),
     }
     assert all(
-        not {"none", "ultra"}.intersection(efforts)
+        not {"none", "ultra", "persistent"}.intersection(efforts)
         for efforts in backend_model_catalog.PROTOCOL_REASONING_EFFORT_DEFAULTS.values()
     )
 
