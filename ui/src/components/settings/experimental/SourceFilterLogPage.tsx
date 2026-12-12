@@ -45,8 +45,10 @@ import {
   type DiffViewMode,
 } from './SourceFilterDiffView';
 import {
+  formatEffortLabel,
   formatElapsedSeconds,
   formatLogTimestamp,
+  formatRewriteNextStep,
   formatRewriteReason,
   toolDisplayLabel,
 } from './sourceFilterFormat';
@@ -54,13 +56,14 @@ import {
 const LOG_BASE_PATH = '/settings/experimental/source-filter/log';
 const SOURCE_FILTER_SETTINGS_PATH = '/settings/experimental/source-filter';
 
-type OutcomeFilter = 'all' | 'rewritten' | 'unchanged' | 'failed_blocked';
+type OutcomeFilter = 'all' | 'rewritten' | 'unchanged' | 'failed_blocked' | 'failed_passed';
 
 const FILTER_OPTIONS = [
   { id: 'all', labelKey: 'settings.experimental.sourceFilter.log.filterAll' },
   { id: 'rewritten', labelKey: 'settings.experimental.sourceFilter.log.filterRewritten' },
   { id: 'unchanged', labelKey: 'settings.experimental.sourceFilter.log.filterUnchanged' },
   { id: 'failed_blocked', labelKey: 'settings.experimental.sourceFilter.log.filterFailedBlocked' },
+  { id: 'failed_passed', labelKey: 'settings.experimental.sourceFilter.log.filterFailedPassed' },
 ] as const;
 
 const MetaDot: React.FC = () => (
@@ -89,6 +92,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   const loadingMore = loadingMoreFilter === filter;
 
   const [sessionTitles, setSessionTitles] = useState<Record<string, string>>({});
+  const [unavailableSessions, setUnavailableSessions] = useState<Record<string, boolean>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailState, setDetailState] = useState<{
     id: string;
@@ -99,6 +103,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   const [deletingOne, setDeletingOne] = useState(false);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
+  const [clearError, setClearError] = useState(false);
 
   const entries = listState?.filter === filter ? listState.entries : [];
   const nextCursor = listState?.filter === filter ? listState.nextCursor : null;
@@ -122,10 +127,13 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
       .then((status) => {
         if (!active) return;
         const map: Record<string, string> = {};
+        const gone: Record<string, boolean> = {};
         for (const session of status.selected_sessions) {
           if (session.title) map[session.id] = session.title;
+          if (session.status === 'unavailable') gone[session.id] = true;
         }
         setSessionTitles(map);
+        setUnavailableSessions(gone);
       })
       .catch(() => undefined);
     return () => { active = false; };
@@ -301,6 +309,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
 
   const handleConfirmClearAll = async () => {
     setClearingAll(true);
+    setClearError(false);
     retirePendingLogRequests();
     try {
       await sourceFilterLogApi.clearAll();
@@ -317,13 +326,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
       setClearConfirmOpen(false);
       if (entryId) navigate(LOG_BASE_PATH, { replace: true });
     } catch {
-      setListState((prev) => ({
-        filter: prev?.filter ?? filter,
-        entries: prev?.entries ?? [],
-        nextCursor: prev?.nextCursor ?? null,
-        summary: prev?.summary ?? { count: 0, bytes: 0, maxDays: 7 },
-        error: 'failed',
-      }));
+      setClearError(true);
     } finally {
       setClearingAll(false);
     }
@@ -362,6 +365,9 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
     }
 
     const sessionTitle = sessionTitles[detail.session_id] ?? detail.session_id;
+    const sessionUnavailable = Boolean(unavailableSessions[detail.session_id] || !detail.session_id.trim());
+    const localizedEffort = formatEffortLabel(detail.effort, t);
+    const nextStepText = formatRewriteNextStep(detail.reason, t);
     const isFailed = detail.outcome === 'failed_blocked' || detail.outcome === 'failed_passed';
     const isUnchanged = detail.outcome === 'unchanged';
 
@@ -387,15 +393,23 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
               <span className="rounded-md bg-wash px-2 py-0.5 text-[12px] font-semibold text-foreground">
                 {toolDisplayLabel(detail.tool, t)}
               </span>
-              <Link
-                to={`/chat/${encodeURIComponent(detail.session_id)}`}
-                className="inline-flex min-h-8 items-center gap-1 font-medium text-mint-ink hover:underline"
-              >
-                <span className="truncate">
-                  {t('settings.experimental.sourceFilter.log.sessionLabel', { title: sessionTitle })}
+              {sessionUnavailable ? (
+                <span className="inline-flex min-h-8 items-center font-medium text-muted">
+                  <span className="truncate">
+                    {t('settings.experimental.sourceFilter.log.sessionLabel', { title: sessionTitle })}
+                  </span>
                 </span>
-                <ArrowUpRight className="size-3.5 shrink-0" aria-hidden="true" />
-              </Link>
+              ) : (
+                <Link
+                  to={`/chat/${encodeURIComponent(detail.session_id)}`}
+                  className="inline-flex min-h-8 items-center gap-1 font-medium text-mint-ink hover:underline"
+                >
+                  <span className="truncate">
+                    {t('settings.experimental.sourceFilter.log.sessionLabel', { title: sessionTitle })}
+                  </span>
+                  <ArrowUpRight className="size-3.5 shrink-0" aria-hidden="true" />
+                </Link>
+              )}
             </div>
             <RewriteOutcomeBadge outcome={detail.outcome} />
           </div>
@@ -403,10 +417,10 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
             <span>{formatLogTimestamp(detail.created_at, i18n.language)}</span>
             <MetaDot />
             <span className="font-mono">{detail.model}</span>
-            {detail.effort && (
+            {localizedEffort && (
               <>
                 <MetaDot />
-                <span className="font-mono">{detail.effort}</span>
+                <span>{localizedEffort}</span>
               </>
             )}
             <MetaDot />
@@ -448,6 +462,9 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
                 <span>{t(`settings.experimental.sourceFilter.log.outcome.${detail.outcome}`)}</span>
               </div>
               <p>{formatRewriteReason(detail.outcome, detail.reason, t)}</p>
+              {nextStepText && (
+                <p className="mt-2 text-[12.5px] opacity-90">{nextStepText}</p>
+              )}
             </div>
           </div>
         ) : isUnchanged ? (
@@ -523,6 +540,13 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
     );
   };
 
+  const honestLimitBanner = (
+    <p className="flex items-start gap-2 rounded-xl border border-border/70 bg-wash/35 px-3.5 py-2.5 text-[12px] leading-relaxed text-muted">
+      <Info className="mt-0.5 size-3.5 shrink-0 text-muted" aria-hidden="true" />
+      <span>{t('settings.experimental.sourceFilter.simple.honestLimit')}</span>
+    </p>
+  );
+
   // Phone detail-only screen when viewing /log/:entryId on mobile.
   if (!isDesktop && entryId) {
     return (
@@ -534,18 +558,21 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
           <ArrowLeft className="size-4" aria-hidden="true" />
           <span>{t('settings.experimental.sourceFilter.log.backToList')}</span>
         </Link>
+        {honestLimitBanner}
         {renderDetailPane()}
       </div>
     );
   }
 
-  const summaryText = summary.count > 0
-    ? t('settings.experimental.sourceFilter.log.summaryFull', {
-      count: summary.count,
-      bytes: formatRewriteLogBytes(summary.bytes),
-      days: summary.maxDays,
-    })
-    : t('settings.experimental.sourceFilter.log.summaryEmpty');
+  const summaryText = listError === 'unavailable'
+    ? t('settings.experimental.sourceFilter.log.summaryUnavailable')
+    : summary.count > 0
+      ? t('settings.experimental.sourceFilter.log.summaryFull', {
+        count: summary.count,
+        bytes: formatRewriteLogBytes(summary.bytes),
+        days: summary.maxDays,
+      })
+      : t('settings.experimental.sourceFilter.log.summaryEmpty');
 
   const listColumn = (
     <div className="flex min-w-0 flex-col gap-3">
@@ -623,12 +650,12 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
                         {sessionTitle}
                       </span>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[11.5px] text-muted">
-                      <span>{formatLogTimestamp(entry.created_at, i18n.language)}</span>
+                    <div className="mt-1 flex flex-nowrap items-center gap-x-2 text-[11.5px] text-muted">
+                      <span className="shrink-0 whitespace-nowrap">{formatLogTimestamp(entry.created_at, i18n.language)}</span>
                       <MetaDot />
-                      <span className="truncate">{entry.model}</span>
+                      <span className="min-w-0 truncate">{entry.model}</span>
                       <MetaDot />
-                      <span>{formatElapsedSeconds(entry.elapsed_ms, t, 'short')}</span>
+                      <span className="shrink-0 whitespace-nowrap">{formatElapsedSeconds(entry.elapsed_ms, t, 'short')}</span>
                     </div>
                   </div>
                   <RewriteOutcomeBadge outcome={entry.outcome} compact />
@@ -676,13 +703,18 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
           type="button"
           variant="outline"
           disabled={clearingAll || (summary.count === 0 && summary.bytes === 0 && listError !== 'unavailable')}
-          onClick={() => setClearConfirmOpen(true)}
+          onClick={() => {
+            setClearError(false);
+            setClearConfirmOpen(true);
+          }}
           className="min-h-10 gap-1.5 rounded-xl px-3.5"
         >
           <Trash2 className="size-4" aria-hidden="true" />
           <span>{t('settings.experimental.sourceFilter.log.clear')}</span>
         </Button>
       </div>
+
+      {honestLimitBanner}
 
       {isDesktop ? (
         <div className="grid grid-cols-[minmax(300px,360px)_minmax(0,1fr)] items-start gap-6">
@@ -693,7 +725,13 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
         listColumn
       )}
 
-      <Dialog open={clearConfirmOpen} onOpenChange={setClearConfirmOpen}>
+      <Dialog
+        open={clearConfirmOpen}
+        onOpenChange={(open) => {
+          setClearConfirmOpen(open);
+          if (!open) setClearError(false);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('settings.experimental.sourceFilter.log.clearConfirmTitle')}</DialogTitle>
@@ -703,12 +741,20 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
                 : t('settings.experimental.sourceFilter.log.clearConfirmBodyRetained')}
             </DialogDescription>
           </DialogHeader>
+          {clearError && (
+            <p role="alert" className="text-[12.5px] text-destructive-ink">
+              {t('settings.experimental.sourceFilter.log.clearFailed')}
+            </p>
+          )}
           <DialogFooter>
             <Button
               type="button"
               variant="outline"
               disabled={clearingAll}
-              onClick={() => setClearConfirmOpen(false)}
+              onClick={() => {
+                setClearError(false);
+                setClearConfirmOpen(false);
+              }}
             >
               {t('common.cancel')}
             </Button>

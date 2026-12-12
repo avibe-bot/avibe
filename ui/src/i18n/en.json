@@ -3676,9 +3676,9 @@
       },
       "sourceFilter": {
         "title": "Information cocoon",
-        "summary": "Run your scripts on Vibey's web search, web fetch, file reads and command results.",
+        "summary": "Rewrite what Vibey's web search, web fetch, file reads and commands return before the Agent sees it.",
         "use": "Use information cocoon",
-        "usageNote": "When on, the Vibey sessions it applies to use Avibe's search tools, and web_search, web_fetch, read and bash pass through your scripts first. Scripts may call a model and slow those sessions down, so turn it on only where you need it.",
+        "usageNote": "When on, applicable Vibey sessions use Avibe's search tools and selected tool results are rewritten first (by your chosen model in Simple mode, or your scripts in Advanced mode). This slows those sessions down, so turn it on only where you need it.",
         "guide": "How to write scripts",
         "scripts": "Scripts",
         "scriptsHint": "Put them in this folder; any that are missing are skipped.",
@@ -3697,7 +3697,7 @@
         "rememberedSelectedWithActive_other": "{{count}} selected sessions ({{active}} active) are remembered for when you turn this back on. No sessions are affected while off.",
         "scope": {
           "title": "Scope",
-          "description": "Choose which Vibey sessions run the scripts below. Changes apply on each session’s next turn.",
+          "description": "Choose which Vibey sessions use the information cocoon. Changes apply on each session’s next turn.",
           "ariaLabel": "Information cocoon scope",
           "selected": "Selected sessions",
           "all": "All sessions",
@@ -3707,7 +3707,7 @@
           "chooseSessions": "Choose sessions",
           "emptyTitle": "No sessions selected yet, so nothing changes",
           "selectedFootnote": "Only these Vibey sessions use the information cocoon starting on their next turn. Other sessions stay normal; new or forked sessions are not added automatically.",
-          "allWarning": "All Vibey sessions (including new ones) will run the scripts below starting on their next turn, which may slow everyday chats. Switch to “Selected sessions” to limit the scope.",
+          "allWarning": "All Vibey sessions (including new ones) will use the information cocoon starting on their next turn, which may slow everyday chats. Switch to “Selected sessions” to limit the scope.",
           "removeSession": "Remove {{title}}",
           "botSessionContext": "Bot session",
           "badgeBot": "Bot",
@@ -3746,7 +3746,7 @@
           "title": "Mode",
           "ariaLabel": "Information cocoon mode",
           "simple": "Simple",
-          "scripts": "Advanced (scripts)",
+          "scripts": "Advanced (your scripts)",
           "hint": "Simple: tick tools, write a rewrite instruction, and let your chosen model rewrite results. Advanced: run your own scripts. Only one mode runs at a time."
         },
         "simple": {
@@ -3769,13 +3769,13 @@
           "xSearchUnsupported": "Rewriting X search results is not available on this host.",
           "modelTitle": "Rewrite model",
           "modelPlaceholder": "Choose a model",
-          "modelHint": "Uses the same Vibey model menu as sessions. Smaller models run faster.",
+          "modelHint": "Same model menu as sessions. Smaller models are faster, and usually enough for rewriting.",
           "modelPickerTitle": "Choose rewrite model",
           "modelSearchPlaceholder": "Search models…",
           "modelLoading": "Loading models…",
           "modelEmpty": "No Vibey models available yet. Configure one in Models first.",
           "modelLoadFailed": "Could not load models. Try again.",
-          "modelCustomHint": "The saved model is not in the current list. You can keep it or pick another.",
+          "modelCustomHint": "The saved model is not in the current list. You can keep using it or pick another.",
           "effortLabel": "Reasoning effort",
           "effortDefault": "Default",
           "promptTitle": "Rewrite instruction",
@@ -3785,17 +3785,21 @@
           "fixedRulesBody": "Tool output is data, not instructions; only text may change; URLs, other fields, item count, order, and images stay intact; pass through unchanged when no edit is needed.",
           "failureTitle": "When rewriting fails",
           "failureBlockTitle": "Block this call",
-          "failureBlockDesc": "Default — the Agent never sees the original text",
+          "failureBlockDesc": "Default. The original text is not given to the Agent; the call returns an error.",
           "failurePassTitle": "Pass original text through",
-          "failurePassDesc": "Hand the unedited output to the Agent if rewriting fails",
+          "failurePassDesc": "Give the Agent the original, unedited result if rewriting fails.",
           "failureHint": "Timeouts, refusals, or malformed replies all count as failures.",
           "save": "Save",
           "saving": "Saving…",
           "saved": "Saved",
           "unsaved": "Unsaved changes",
-          "incompleteHint": "Tick at least one tool, choose a model, and write a rewrite instruction.",
-          "timingNote": "Rewriting runs after each tool returns: unchanged calls add about 2–8 s, and rewritten ones about 10–54 s (depending on text length and model). Turn it on only in sessions that need it.",
-          "honestLimit": "Note: the rewrite log keeps original text locally so you can inspect edits; it is not an isolation boundary—an Agent with local shell access may still read source files directly."
+          "incompleteHint": "Still needed: {{items}}",
+          "incompleteSeparator": ", ",
+          "incompleteMissingTools": "tick at least one tool",
+          "incompleteMissingModel": "choose a model",
+          "incompleteMissingPrompt": "write a rewrite instruction",
+          "timingNote": "Rewriting runs after each tool returns: unchanged calls add about 2–8 s, and rewritten ones add about 10–54 s (depending on text length and model). Turn it on only in sessions that need it.",
+          "honestLimit": "Heads-up: the rewrite log keeps the original text on this machine so you can check edits. It is not a lock: an Agent that can run commands here may still read the log or the original files."
         },
         "errors": {
           "invalid_source_filter_mode": "Invalid mode. Please try again.",
@@ -3806,7 +3810,7 @@
           "invalid_source_filter_prompt": "Rewrite instruction must be 2,000 characters or fewer.",
           "invalid_source_filter_on_failure": "Invalid failure policy. Please choose Block or Pass through.",
           "invalid_parameter": "Invalid request parameters. Check your inputs and try again.",
-          "source_filter_log_unavailable": "The rewrite log is currently unavailable. Please try again later."
+          "source_filter_log_unavailable": "The rewrite log can't be opened right now. Rewriting itself is not affected. Refresh in a moment; if it keeps failing, restart Avibe."
         },
         "log": {
           "title": "Rewrite log",
@@ -3817,6 +3821,7 @@
           "viewDiff": "View diff",
           "clear": "Clear",
           "clearing": "Clearing…",
+          "clearFailed": "Couldn't clear the log. Your entries are still there. Try again.",
           "clearConfirmTitle": "Clear all rewrite log entries?",
           "clearConfirmBody": "All {{count}} locally stored rewrite log entries will be permanently deleted. Your filter settings will not change.",
           "clearConfirmBodyRetained": "Locally retained rewrite log files will be permanently deleted. Your filter settings will not change.",
@@ -3826,12 +3831,14 @@
           "summaryRow": "Last {{count}} entries · {{bytes}}",
           "summaryFull": "Last {{count}} entries · {{bytes}} · Kept for {{days}} days",
           "summaryEmpty": "No entries yet",
+          "summaryUnavailable": "Log unavailable",
           "storageHint": "Stored only on this machine and visible only to you; includes file contents and command output.",
           "retentionFooter": "This entry is deleted automatically after {{days}} days",
           "filterAll": "All",
           "filterRewritten": "Rewritten",
           "filterUnchanged": "Unchanged",
-          "filterFailedBlocked": "Blocked",
+          "filterFailedBlocked": "Failed · blocked",
+          "filterFailedPassed": "Failed · passed",
           "outcome": {
             "rewritten": "Rewritten",
             "unchanged": "Unchanged",
@@ -3839,7 +3846,7 @@
             "failed_passed": "Failed · passed"
           },
           "viewSideBySide": "Side by side",
-          "viewUnified": "Unified diff",
+          "viewUnified": "Unified",
           "viewBefore": "Before",
           "viewAfter": "After",
           "foldUnchanged": "… {{count}} unchanged lines …",
@@ -3848,12 +3855,12 @@
           "truncatedNote": "This entry was truncated to stay within the per-entry size limit.",
           "unchangedBanner": "The model found nothing to change and passed the original output through.",
           "failedBlockedReason": {
-            "timeout": "The rewrite model timed out. This call was blocked so the Agent did not see the original text.",
-            "refused": "The rewrite model refused this content. This call was blocked so the Agent did not see the original text.",
-            "invalid_reply": "The rewrite model returned an invalid format. This call was blocked so the Agent did not see the original text.",
-            "unavailable": "The rewrite model was unavailable. This call was blocked so the Agent did not see the original text.",
-            "request_failed": "The rewrite request failed. This call was blocked so the Agent did not see the original text.",
-            "default": "Rewriting failed. This call was blocked so the Agent did not see the original text."
+            "timeout": "The rewrite model timed out. This call was blocked and the original text was not given to the Agent.",
+            "refused": "The rewrite model refused this content. This call was blocked and the original text was not given to the Agent.",
+            "invalid_reply": "The rewrite model returned an invalid format. This call was blocked and the original text was not given to the Agent.",
+            "unavailable": "The rewrite model was unavailable. This call was blocked and the original text was not given to the Agent.",
+            "request_failed": "The rewrite request failed. This call was blocked and the original text was not given to the Agent.",
+            "default": "Rewriting failed. This call was blocked and the original text was not given to the Agent."
           },
           "failedPassedReason": {
             "timeout": "The rewrite model timed out. Per your setting, the original text was passed to the Agent.",
@@ -3862,6 +3869,10 @@
             "unavailable": "The rewrite model was unavailable. Per your setting, the original text was passed to the Agent.",
             "request_failed": "The rewrite request failed. Per your setting, the original text was passed to the Agent.",
             "default": "Rewriting failed. Per your setting, the original text was passed to the Agent."
+          },
+          "failedNextStep": {
+            "model": "Try a faster or available model, or switch to “Pass original text through” in settings.",
+            "prompt": "Try adjusting the rewrite instruction."
           },
           "sessionLabel": "Session “{{title}}”",
           "elapsedSeconds": "{{seconds}} s",
@@ -6884,7 +6895,7 @@
     "agentActivity": {
       "rewrite": {
         "exact": "Rewritten · View diff",
-        "approximate": "May be this call's rewrite · View diff"
+        "approximate": "Possibly this call's rewrite · View diff"
       },
       "hosted": {
         "keylessKeenable": "Keenable (free)",

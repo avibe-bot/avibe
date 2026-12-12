@@ -137,17 +137,18 @@ describe.each([
     await page(lng, true);
     await screen.findByRole('heading', { name: title });
     await screen.findByText(use);
-    // Owner-facing trade-off stays visible before enabling, not only beside installed scripts.
-    const note = await screen.findByText(lng === 'en' ? /Vibey sessions it applies to use Avibe's search tools/ : /适用的 Vibey 会话改用 Avibe 的搜索工具/);
-    for (const tool of ['web_search', 'web_fetch', 'read', 'bash']) expect(note.textContent).toContain(tool);
-    expect(note.textContent).toContain(lng === 'en' ? 'Scripts may call a model' : '脚本可能调用模型');
-    expect(note.textContent).toContain(lng === 'en' ? 'slow those sessions down' : '会让这些会话变慢');
+    // Owner-facing trade-off stays visible before enabling, and is mode-neutral.
+    const note = await screen.findByText(lng === 'en' ? /applicable Vibey sessions use Avibe's search tools/ : /适用的会话改用 Avibe 的搜索工具/);
+    expect(note.textContent).toContain(lng === 'en' ? 'Simple mode' : '简单模式');
+    expect(note.textContent).toContain(lng === 'en' ? 'slows those sessions down' : '会让这些会话变慢');
     expect(note.textContent).toContain(lng === 'en' ? 'turn it on only where you need it' : '建议只在需要的会话里开启');
+    expect(screen.queryByRole('link', { name: lng === 'en' ? 'How to write scripts' : '脚本怎么写' })).toBeNull();
     const toggle = await screen.findByRole('switch');
     await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
     expect(screen.queryByText('before_search.py')).toBeNull();
     fireEvent.click(toggle);
     await screen.findByText('before_search.py');
+    await screen.findByRole('link', { name: lng === 'en' ? 'How to write scripts' : '脚本怎么写' });
     expect(note.isConnected).toBe(true);
     await screen.findByText('/home/demo/.avibe/hooks/source_filter');
     const [path, init] = apiFetch.mock.calls[1];

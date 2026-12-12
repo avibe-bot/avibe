@@ -18,6 +18,7 @@ import { RewriteOutcomeBadge, SourceFilterDiffView } from './SourceFilterDiffVie
 import {
   formatElapsedSeconds,
   formatLogTimestamp,
+  formatRewriteNextStep,
   formatRewriteReason,
   toolDisplayLabel,
 } from './sourceFilterFormat';
@@ -85,7 +86,7 @@ export const SourceFilterRecentPanel: React.FC<SourceFilterRecentPanelProps> = (
           </h2>
           <p className="mt-0.5 text-[12px] text-muted">
             {unavailable
-              ? t('settings.experimental.sourceFilter.errors.source_filter_log_unavailable')
+              ? t('settings.experimental.sourceFilter.log.summaryUnavailable')
               : summary && summary.count > 0
                 ? t('settings.experimental.sourceFilter.log.summaryFull', {
                   count: summary.count,
@@ -138,12 +139,12 @@ export const SourceFilterRecentPanel: React.FC<SourceFilterRecentPanelProps> = (
                         {sessionTitle}
                       </span>
                     </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted">
-                      <span>{formatLogTimestamp(entry.created_at, i18n.language)}</span>
+                    <div className="mt-0.5 flex flex-nowrap items-center gap-x-2 text-[11px] text-muted">
+                      <span className="shrink-0 whitespace-nowrap">{formatLogTimestamp(entry.created_at, i18n.language)}</span>
                       <MetaDot />
-                      <span className="truncate">{entry.model}</span>
+                      <span className="min-w-0 truncate">{entry.model}</span>
                       <MetaDot />
-                      <span>{formatElapsedSeconds(entry.elapsed_ms, t, 'short')}</span>
+                      <span className="shrink-0 whitespace-nowrap">{formatElapsedSeconds(entry.elapsed_ms, t, 'short')}</span>
                     </div>
                   </div>
                   <RewriteOutcomeBadge outcome={entry.outcome} compact />
@@ -180,7 +181,12 @@ export const SourceFilterRecentPanel: React.FC<SourceFilterRecentPanelProps> = (
                   <div className="space-y-2.5">
                     <div className="flex items-start gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3 py-2.5 text-[12px] leading-relaxed text-destructive-ink">
                       <ShieldAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                      <span>{formatRewriteReason(detail.outcome, detail.reason, t)}</span>
+                      <div className="space-y-1">
+                        <p>{formatRewriteReason(detail.outcome, detail.reason, t)}</p>
+                        {formatRewriteNextStep(detail.reason, t) && (
+                          <p className="opacity-90">{formatRewriteNextStep(detail.reason, t)}</p>
+                        )}
+                      </div>
                     </div>
                     <SourceFilterDiffView
                       beforeText={detail.original_text}

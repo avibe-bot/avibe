@@ -314,11 +314,24 @@ export const SourceFilterScriptsPanel: React.FC<{
   onCopy: () => void;
   onOpenScript: (file: string) => void;
 }> = ({ dir, hooks, copied, onCopy, onOpenScript }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   return (
     <SettingsPanel
       title={t('settings.experimental.sourceFilter.scripts')}
-      description={t('settings.experimental.sourceFilter.scriptsHint')}
+      description={(
+        <>
+          <span className="mb-1.5 block">{t('settings.experimental.sourceFilter.scriptsHint')}</span>
+          <a
+            href={sourceFilterGuideUrl(i18n.language)}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 font-medium text-cyan-ink hover:underline"
+          >
+            <BookOpen className="size-3.5" />
+            {t('settings.experimental.sourceFilter.guide')}
+          </a>
+        </>
+      )}
     >
       <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-2.5">
         <span className="min-w-0 break-all font-mono text-[12px] text-foreground">{dir}</span>
@@ -398,7 +411,7 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
   defaultModelPickerOpen = false,
   defaultRulesExpanded = false,
 }) => {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const {
     status,
     errorKind,
@@ -510,14 +523,16 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
     }
   };
 
-  const handleClearLog = async () => {
+  const handleClearLog = async (): Promise<boolean> => {
     setClearingLog(true);
     try {
       await sourceFilterLogApi.clearAll();
       setRecentLogs([]);
       setLogSummary((prev) => ({ count: 0, bytes: 0, maxDays: prev?.maxDays ?? 7 }));
+      setLogUnavailable(false);
+      return true;
     } catch {
-      // Best-effort clear; keep current view.
+      return false;
     } finally {
       setClearingLog(false);
     }
@@ -543,20 +558,7 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
       <SettingsPanel
         variant="preference"
         title={t('settings.experimental.sourceFilter.use')}
-        description={(
-          <>
-            <span className="mb-2 block">{t('settings.experimental.sourceFilter.usageNote')}</span>
-            <a
-              href={sourceFilterGuideUrl(i18n.language)}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 font-medium text-cyan-ink hover:underline"
-            >
-              <BookOpen className="size-3.5" />
-              {t('settings.experimental.sourceFilter.guide')}
-            </a>
-          </>
-        )}
+        description={t('settings.experimental.sourceFilter.usageNote')}
         actions={(
           <ToggleSwitch
             enabled={status?.enabled ?? false}

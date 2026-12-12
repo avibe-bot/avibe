@@ -48,6 +48,27 @@ export function formatRewriteReason(
   });
 }
 
+export function formatRewriteNextStep(
+  reason: RewriteLogReason | null,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string | null {
+  if (reason === 'invalid_reply' || reason === 'refused') {
+    return t('settings.experimental.sourceFilter.log.failedNextStep.prompt');
+  }
+  if (reason === 'timeout' || reason === 'unavailable' || reason === 'request_failed') {
+    return t('settings.experimental.sourceFilter.log.failedNextStep.model');
+  }
+  return null;
+}
+
+export function formatEffortLabel(
+  effort: string | null,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string | null {
+  if (!effort) return null;
+  return t(`chat.picker.effortOptions.${effort}`, { defaultValue: effort });
+}
+
 export function formatElapsedSeconds(
   elapsedMs: number,
   t: (key: string, opts?: Record<string, unknown>) => string,

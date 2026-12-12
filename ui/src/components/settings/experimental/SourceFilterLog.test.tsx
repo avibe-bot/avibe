@@ -151,13 +151,69 @@ describe('SettingsSourceFilterLogPage', () => {
     });
 
     await renderLogPage('/settings/experimental/source-filter/log/log_2', 'zh');
-    await screen.findByText(/模型回复不是合法格式，已拦下这次调用/);
+    await screen.findByText(/模型回复不是合法格式，已拦下这次调用，原文没有交给 Agent/);
+    await screen.findByText('可以调整改写要求后再试。');
+    await screen.findByText(/它不是隔离锁/);
     await screen.findByText('raw stdout');
 
     fireEvent.click(screen.getByRole('button', { name: '删除这条' }));
     await waitFor(() => {
       expect(calls).toContain('DELETE /api/settings/experimental/source-filter/log/log_2');
     });
+  });
+
+  it('localizes effort labels, includes failed_passed filter, and keeps clear dialog open on clear failure', async () => {
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/settings/experimental/source-filter') {
+        return jsonResponse({
+          ok: true,
+          enabled: true,
+          mode: 'simple',
+          dir: '',
+          hooks: {},
+          scope: 'selected',
+          session_ids: ['ses_demo_1'],
+          selected_sessions: [{ id: 'ses_demo_1', title: '已删会话', status: 'unavailable' }],
+        });
+      }
+      if (path === '/api/settings/experimental/source-filter/log' && init?.method === 'DELETE') {
+        return jsonResponse({ ok: false, error: 'clear_failed' }, 500);
+      }
+      if (path === '/api/settings/experimental/source-filter/log/log_1') {
+        return jsonResponse({ ok: true, contract_version: 1, entry: SAMPLE_DETAILS.log_1 });
+      }
+      if (path.startsWith('/api/settings/experimental/source-filter/log')) {
+        return jsonResponse({
+          ok: true,
+          contract_version: 1,
+          entries: SAMPLE_ENTRIES,
+          next_cursor: null,
+          count: 2,
+          bytes: 4096,
+          max_entries: 200,
+          max_days: 7,
+        });
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+
+    await renderLogPage('/settings/experimental/source-filter/log/log_1', 'zh');
+    await screen.findByText('低');
+    expect(screen.queryByText('low')).toBeNull();
+    // Deleted/unavailable session renders plain text rather than a dead /chat link.
+    expect(screen.queryByRole('link', { name: /已删会话/ })).toBeNull();
+    await screen.findByText('会话「已删会话」');
+
+    // Navigate to list page to verify failed_passed filter and clear-failure dialog behavior.
+    cleanup();
+    await renderLogPage('/settings/experimental/source-filter/log', 'zh');
+    await screen.findByRole('tab', { name: '失败·已放行' });
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe('没能清空记录，记录还在。请重试。');
+    // Existing list rows remain intact on clear failure.
+    expect(screen.getByText('网页读取')).toBeTruthy();
   });
 
   it('discards stale load-more pagination responses when the outcome filter changes', async () => {
@@ -208,7 +264,7 @@ describe('SettingsSourceFilterLogPage', () => {
     await waitFor(() => expect(resolveLoadMore).not.toBeNull());
 
     // Switch filter before the load-more request resolves.
-    fireEvent.click(screen.getByRole('tab', { name: 'Blocked' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Failed · blocked' }));
     await screen.findByText('Command');
     expect(loadMoreSignal?.aborted).toBe(true);
 
@@ -248,7 +304,9 @@ describe('SettingsSourceFilterLogPage', () => {
 
     await renderLogPage('/settings/experimental/source-filter/log', 'en');
     const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toBe('The rewrite log is currently unavailable. Please try again later.');
+    expect(alert.textContent).toBe(
+      "The rewrite log can't be opened right now. Rewriting itself is not affected. Refresh in a moment; if it keeps failing, restart Avibe.",
+    );
 
     const clearBtn = screen.getByRole('button', { name: 'Clear' }) as HTMLButtonElement;
     expect(clearBtn.disabled).toBe(false);

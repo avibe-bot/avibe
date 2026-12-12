@@ -63,7 +63,7 @@ export interface SourceFilterSimplePanelProps {
   defaultModelPickerOpen?: boolean;
   defaultRulesExpanded?: boolean;
   onSaveSimple: (next: SourceFilterSimpleConfig) => Promise<boolean>;
-  onClearLog: () => Promise<void>;
+  onClearLog: () => Promise<boolean>;
 }
 
 export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = ({
@@ -86,6 +86,7 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
   const [rulesOpen, setRulesOpen] = useState(defaultRulesExpanded);
   const [justSaved, setJustSaved] = useState(false);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [clearError, setClearError] = useState(false);
 
   // Sync draft when server-stored simple config updates (e.g. after save or reload).
   const serverKey = useMemo(
@@ -131,8 +132,13 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
   };
 
   const handleConfirmClear = async () => {
-    await onClearLog();
-    setClearConfirmOpen(false);
+    setClearError(false);
+    const ok = await onClearLog();
+    if (ok) {
+      setClearConfirmOpen(false);
+    } else {
+      setClearError(true);
+    }
   };
 
   const errorMessage = mapSourceFilterError(errorCode, t);
@@ -140,13 +146,27 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
   const logBytes = logSummary?.bytes ?? 0;
   const canClearLog = !clearingLog && (logCount > 0 || logBytes > 0 || logUnavailable);
   const logSummaryLine = logUnavailable
-    ? t('settings.experimental.sourceFilter.errors.source_filter_log_unavailable')
+    ? t('settings.experimental.sourceFilter.log.summaryUnavailable')
     : logSummary && logSummary.count > 0
       ? t('settings.experimental.sourceFilter.log.summaryRow', {
         count: logSummary.count,
         bytes: formatRewriteLogBytes(logSummary.bytes),
       })
       : t('settings.experimental.sourceFilter.log.summaryEmpty');
+
+  const missingItems = useMemo(() => {
+    const items: string[] = [];
+    if (draft.tools.length === 0) {
+      items.push(t('settings.experimental.sourceFilter.simple.incompleteMissingTools'));
+    }
+    if (!draft.model.trim()) {
+      items.push(t('settings.experimental.sourceFilter.simple.incompleteMissingModel'));
+    }
+    if (!draft.prompt.trim()) {
+      items.push(t('settings.experimental.sourceFilter.simple.incompleteMissingPrompt'));
+    }
+    return items;
+  }, [draft.tools.length, draft.model, draft.prompt, t]);
 
   return (
     <div className="space-y-4">
@@ -351,7 +371,10 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
               variant="outline"
               size="sm"
               disabled={!canClearLog}
-              onClick={() => setClearConfirmOpen(true)}
+              onClick={() => {
+                setClearError(false);
+                setClearConfirmOpen(true);
+              }}
               className="min-h-10 gap-1.5 rounded-xl px-3"
             >
               <Trash2 className="size-3.5" aria-hidden="true" />
@@ -376,7 +399,9 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
         <div className="min-w-0 flex-1 text-[12.5px]">
           {!ready ? (
             <span className="text-muted">
-              {t('settings.experimental.sourceFilter.simple.incompleteHint')}
+              {t('settings.experimental.sourceFilter.simple.incompleteHint', {
+                items: missingItems.join(t('settings.experimental.sourceFilter.simple.incompleteSeparator')),
+              })}
             </span>
           ) : dirty ? (
             <span className="font-medium text-gold-ink">
@@ -422,7 +447,13 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
         </p>
       </div>
 
-      <Dialog open={clearConfirmOpen} onOpenChange={setClearConfirmOpen}>
+      <Dialog
+        open={clearConfirmOpen}
+        onOpenChange={(open) => {
+          setClearConfirmOpen(open);
+          if (!open) setClearError(false);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('settings.experimental.sourceFilter.log.clearConfirmTitle')}</DialogTitle>
@@ -432,12 +463,20 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
                 : t('settings.experimental.sourceFilter.log.clearConfirmBodyRetained')}
             </DialogDescription>
           </DialogHeader>
+          {clearError && (
+            <p role="alert" className="text-[12.5px] text-destructive-ink">
+              {t('settings.experimental.sourceFilter.log.clearFailed')}
+            </p>
+          )}
           <DialogFooter>
             <Button
               type="button"
               variant="outline"
               disabled={clearingLog}
-              onClick={() => setClearConfirmOpen(false)}
+              onClick={() => {
+                setClearError(false);
+                setClearConfirmOpen(false);
+              }}
             >
               {t('common.cancel')}
             </Button>

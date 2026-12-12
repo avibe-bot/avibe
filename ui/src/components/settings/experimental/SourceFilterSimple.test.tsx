@@ -118,7 +118,7 @@ describe('SettingsSourceFilterPage simple mode', () => {
     await screen.findByText('当前环境不支持改写 X 搜索结果。');
     // Real timing figures and honest non-lock limit must be visible.
     await screen.findByText(/2–8 秒.*10–54 秒/);
-    await screen.findByText(/不是安全隔离锁/);
+    await screen.findByText(/不是隔离锁/);
   });
 
   it('reuses the Vibey Model Hub catalog, clears effort to null on default, and saves simple config', async () => {
@@ -223,5 +223,31 @@ describe('SettingsSourceFilterPage simple mode', () => {
     fireEvent.click(toggle);
     await waitFor(() => expect(putPayloads).toHaveLength(3));
     expect(putPayloads[2]).toEqual({ enabled: true });
+  });
+
+  it('lists specific missing items when incomplete and keeps the clear dialog open on clear failure', async () => {
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/settings/experimental/source-filter/log' && init?.method === 'DELETE') {
+        return jsonResponse({ ok: false, error: 'source_filter_log_unavailable' }, 503);
+      }
+      if (path.startsWith('/api/settings/experimental/source-filter/log')) {
+        return jsonResponse({ ok: true, contract_version: 1, entries: [], next_cursor: null, count: 4, bytes: 1024, max_entries: 200, max_days: 7 });
+      }
+      return jsonResponse(makeStatus({
+        simple: { tools: [], model: '', effort: null, prompt: '', on_failure: 'block' },
+        simple_ready: false,
+      }));
+    });
+
+    await renderSimplePage('zh');
+    await screen.findByText('还差：勾选至少一个工具、选择改写模型、写下改写要求');
+
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    await screen.findByText('清空全部改写记录？');
+    fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe('没能清空记录，记录还在。请重试。');
+    expect(screen.getByText('清空全部改写记录？')).toBeTruthy();
   });
 });

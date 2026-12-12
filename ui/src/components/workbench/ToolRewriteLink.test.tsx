@@ -4,7 +4,7 @@
 // - Feature off, scripts mode, incomplete simple config, out-of-scope session, or non-owner => ZERO requests.
 // - Live sourceFilterApi.update() saves propagate immediately to a retained ChatPage provider.
 // - Exact match renders "已改写 · 查看对照" / "Rewritten · View diff".
-// - Approximate match (hosted tools) renders "可能是这次调用的改写 · 查看对照" / "May be this call's rewrite · View diff".
+// - Approximate match (hosted tools) renders "可能是这次调用的改写 · 查看对照" / "Possibly this call's rewrite · View diff".
 // - Non-rewritten / missing / ambiguous match renders nothing.
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { createInstance } from 'i18next';
@@ -272,6 +272,40 @@ describe('ToolRewriteLink', () => {
 
     const approxLink = await screen.findByRole('link', { name: '可能是这次调用的改写 · 查看对照' });
     expect(approxLink.getAttribute('href')).toBe('/settings/experimental/source-filter/log/log_approx_2');
+
+    // English approximate copy must read naturally and never claim certainty.
+    cleanup();
+    apiFetch.mockResolvedValueOnce(jsonResponse({
+      ok: true,
+      contract_version: 1,
+      entry: {
+        id: 'log_approx_en',
+        created_at: '2026-12-12T10:01:00Z',
+        tool: 'web_fetch',
+        hook: 'after_fetch',
+        session_id: 'ses_1',
+        turn_id: null,
+        call_ref: null,
+        model: 'deepseek-v4-flash',
+        effort: null,
+        elapsed_ms: 12_000,
+        outcome: 'rewritten',
+        reason: null,
+        usage: null,
+        truncated: false,
+      },
+      match: 'approximate',
+    }));
+    await renderLink({
+      bootstrapConfig: ACTIVE_CONFIG,
+      isOwner: true,
+      sessionId: 'ses_1',
+      tool: 'web_fetch',
+      at: '2026-12-12T10:01:00Z',
+      lng: 'en',
+    });
+    const approxEnLink = await screen.findByRole('link', { name: "Possibly this call's rewrite · View diff" });
+    expect(approxEnLink.getAttribute('href')).toBe('/settings/experimental/source-filter/log/log_approx_en');
   });
 
   it('renders nothing when match is null or outcome is unchanged', async () => {
