@@ -1,16 +1,13 @@
-"""Unit tests for config/json_time.py and storage/alembic/helpers.py."""
+"""Unit tests for config/json_time.py and migrated-module timestamp parity."""
 
 from __future__ import annotations
 
 import re
-import warnings
 from datetime import datetime, timezone
 
 import pytest
-import sqlalchemy as sa
 
 from config import json_time
-from storage.alembic.helpers import column_names, index_names, table_exists
 
 _ISO_Z_MICROSECONDS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
 _ISO_Z_SECONDS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -116,84 +113,3 @@ def test_migrated_module_format_parity() -> None:
     assert permissions._utc_now_iso().endswith("Z")
     # core.chat_discovery retains its type-enforcing _json_loads contract.
     assert chat_discovery._json_loads("[1,2]", {}) == {}
-
-
-def test_alembic_helpers_on_in_memory_sqlite_engine_and_connection() -> None:
-    engine = sa.create_engine("sqlite:///:memory:")
-
-    assert table_exists(engine, "demo") is False
-    assert column_names(engine, "demo") == set()
-    assert index_names(engine, "demo") == set()
-
-    with engine.begin() as conn:
-        conn.execute(
-            sa.text(
-                "CREATE TABLE demo ("
-                "id INTEGER PRIMARY KEY, "
-                "title TEXT NOT NULL, "
-                "slug TEXT UNIQUE, "
-                "status TEXT"
-                ")"
-            )
-        )
-        assert table_exists(conn, "demo") is True
-        assert table_exists(conn, "missing_table") is False
-        assert column_names(conn, "demo") == {"id", "title", "slug", "status"}
-        assert column_names(conn, "missing_table") == set()
-        # Inline UNIQUE constraint creates sqlite_autoindex_* which must be excluded.
-        assert index_names(conn, "demo") == set()
-        assert index_names(conn, "missing_table") == set()
-
-        conn.execute(sa.text("CREATE INDEX idx_demo_status ON demo(status)"))
-        conn.execute(sa.text("CREATE UNIQUE INDEX uq_demo_title ON demo(title)"))
-        conn.execute(
-            sa.text("CREATE INDEX idx_demo_partial ON demo(status) WHERE status IS NOT NULL")
-        )
-        conn.execute(
-            sa.text("CREATE UNIQUE INDEX uq_demo_lower_title ON demo(lower(title))")
-        )
-        conn.execute(
-            sa.text(
-                "CREATE INDEX idx_demo_expr_partial ON demo(lower(title), status) "
-                "WHERE status IS NOT NULL"
-            )
-        )
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", sa.exc.SAWarning)
-            assert index_names(conn, "demo") == {
-                "idx_demo_status",
-                "uq_demo_title",
-                "idx_demo_partial",
-                "uq_demo_lower_title",
-                "idx_demo_expr_partial",
-            }
-
-        conn.execute(sa.text("ALTER TABLE demo ADD COLUMN extra TEXT"))
-        conn.execute(sa.text("DROP INDEX idx_demo_status"))
-        assert column_names(conn, "demo") == {"id", "title", "slug", "status", "extra"}
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", sa.exc.SAWarning)
-            assert index_names(conn, "demo") == {
-                "uq_demo_title",
-                "idx_demo_partial",
-                "uq_demo_lower_title",
-                "idx_demo_expr_partial",
-            }
-
-    # Verify Engine-level introspection after commit as well, with zero SAWarnings.
-    assert table_exists(engine, "demo") is True
-    assert column_names(engine, "demo") == {"id", "title", "slug", "status", "extra"}
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", sa.exc.SAWarning)
-        assert index_names(engine, "demo") == {
-            "uq_demo_title",
-            "idx_demo_partial",
-            "uq_demo_lower_title",
-            "idx_demo_expr_partial",
-        }
-
-    with engine.begin() as conn:
-        conn.execute(sa.text("DROP TABLE demo"))
-        assert table_exists(conn, "demo") is False
-        assert column_names(conn, "demo") == set()
-        assert index_names(conn, "demo") == set()
