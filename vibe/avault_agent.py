@@ -9,6 +9,7 @@ system credential verbs deliver runtime values to their local consumer.
 from __future__ import annotations
 
 import base64
+import contextlib
 from contextlib import contextmanager
 import json
 import logging
@@ -39,6 +40,7 @@ MAX_AGENT_FRAME_BYTES = 1024 * 1024
 DEFAULT_AGENT_SOCKET_TIMEOUT = 20.0
 DEFAULT_AGENT_START_TIMEOUT = 5.0
 DEFAULT_AGENT_IDLE_TIMEOUT_SECS = 3600
+DEFAULT_AGENT_DRAIN_GRACE_SECS = 5.0
 RESET_DEFERRED = object()
 
 
@@ -351,7 +353,10 @@ class AvaultAgentManager:
             if self._process is not None and self._process.poll() is None:
                 if self.socket_path.exists():
                     return
-                self._terminate_process_locked()
+                if self._is_process_draining_locked(self._process):
+                    self._process = None
+                else:
+                    self._terminate_process_locked()
             else:
                 self._process = None
             if _socket_is_connectable(self.socket_path):
@@ -374,6 +379,74 @@ class AvaultAgentManager:
             self._spawned_fingerprint = None
             self.binary_identity_path.unlink(missing_ok=True)
             return reaped
+
+    def detach_for_drain(self) -> bool:
+        """Detach local manager tracking without signaling a draining resident agent."""
+        with self.lifecycle_lock(create_parent=False):
+            if _socket_path_has_untrusted_symlink(self.socket_path):
+                return False
+            if fcntl is not None and self._file_lock_fd is None:
+                return False
+            self._process = None
+            self._spawned_binary = None
+            self._spawned_store_args = None
+            self._spawned_identity = None
+            self._spawned_fingerprint = None
+            self.binary_identity_path.unlink(missing_ok=True)
+            return True
+
+    def quarantine_for_drain(self, *, drain_secs: float = DEFAULT_AGENT_DRAIN_GRACE_SECS) -> bool:
+        """Quarantine ``self.socket_path`` and protect the live agent PID while it drains.
+
+        Records the current socket owner / matching agent PIDs in
+        ``self.draining_state_path`` under the cross-process lifecycle lock BEFORE
+        unlinking ``self.socket_path`` and ``self.binary_identity_path``. That way
+        other processes (such as the service that spawned the agent, or a follow-up
+        CLI) can spawn a clean replacement immediately without killing the old
+        ``avault`` 0.1.18+ process while it finishes escalating child process-group
+        cancellations and zeroizing DEKs.
+        """
+        with self.lifecycle_lock(create_parent=False):
+            if _socket_path_has_untrusted_symlink(self.socket_path):
+                return False
+            if fcntl is not None and self._file_lock_fd is None:
+                return False
+            now = time.time()
+            bounded_grace = min(max(float(drain_secs), 0.0), DEFAULT_AGENT_DRAIN_GRACE_SECS)
+            drain_until = now + bounded_grace
+            discovered: dict[int, float | None] = {}
+            if self._process is not None and self._process.poll() is None:
+                proc_pid = getattr(self._process, "pid", None)
+                if type(proc_pid) is int and proc_pid > 1:
+                    discovered[proc_pid] = _process_create_time(proc_pid)
+            live_pid, _live_or_ambiguous = _probe_socket_owner_pid(self.socket_path)
+            if type(live_pid) is int and live_pid > 1:
+                discovered[live_pid] = _process_create_time(live_pid)
+            for match_pid, match_ct in _matching_agent_processes(self.socket_path):
+                discovered[match_pid] = match_ct
+            entries = self._load_active_draining_entries_locked(now=now)
+            by_pid: dict[int, dict[str, Any]] = {int(entry["pid"]): entry for entry in entries}
+            for pid, create_time in discovered.items():
+                by_pid[pid] = {
+                    "pid": pid,
+                    "create_time": create_time,
+                    "recorded_at": now,
+                    "drain_until": drain_until,
+                }
+            self._save_draining_entries_locked(list(by_pid.values()))
+            try:
+                mode = self.socket_path.lstat().st_mode
+                if stat.S_ISSOCK(mode):
+                    self.socket_path.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+            self.binary_identity_path.unlink(missing_ok=True)
+            self._process = None
+            self._spawned_binary = None
+            self._spawned_store_args = None
+            self._spawned_identity = None
+            self._spawned_fingerprint = None
+            return True
 
     def reap_superseded_agents(self, *, keep_live_owner: bool = True) -> int:
         """Terminate orphaned or superseded ``avault agent`` processes bound to this socket path.
@@ -399,7 +472,7 @@ class AvaultAgentManager:
         # a concurrent first spawn.
         if fcntl is not None and self._file_lock_fd is None:
             return RESET_DEFERRED
-        keep_pids: set[int] = set()
+        keep_pids: set[int] = set(self._active_draining_pids_locked())
         reaped = 0
         socket_exists = False
         try:
@@ -428,7 +501,9 @@ class AvaultAgentManager:
                     # destructive cleanup; propagate deferred status to callers.
                     return RESET_DEFERRED
                 if live_pid is not None:
-                    if _terminate_verified_agent_pid(live_pid, socket_path=self.socket_path):
+                    if live_pid not in keep_pids and _terminate_verified_agent_pid(
+                        live_pid, socket_path=self.socket_path
+                    ):
                         reaped += 1
                     keep_pids.add(live_pid)
 
@@ -484,6 +559,101 @@ class AvaultAgentManager:
     @property
     def binary_identity_path(self) -> Path:
         return self.socket_path.with_name(f"{self.socket_path.name}.binary.json")
+
+    @property
+    def draining_state_path(self) -> Path:
+        return self.socket_path.with_name(f"{self.socket_path.name}.draining.json")
+
+    def _load_active_draining_entries_locked(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        now = time.time() if now is None else now
+        try:
+            raw = json.loads(self.draining_state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError):
+            with contextlib.suppress(OSError):
+                self.draining_state_path.unlink(missing_ok=True)
+            return []
+        if not isinstance(raw, list):
+            with contextlib.suppress(OSError):
+                self.draining_state_path.unlink(missing_ok=True)
+            return []
+        active: list[dict[str, Any]] = []
+        changed = False
+        for item in raw:
+            if not isinstance(item, dict):
+                changed = True
+                continue
+            pid = item.get("pid")
+            recorded_at = item.get("recorded_at")
+            drain_until = item.get("drain_until")
+            create_time = item.get("create_time")
+            if (
+                type(pid) is not int
+                or pid <= 1
+                or not isinstance(recorded_at, (int, float))
+                or not isinstance(drain_until, (int, float))
+                or (create_time is not None and not isinstance(create_time, (int, float)))
+            ):
+                changed = True
+                continue
+            if not (recorded_at - 1.0 <= now < drain_until and (drain_until - now) <= DEFAULT_AGENT_DRAIN_GRACE_SECS + 1.0):
+                changed = True
+                continue
+            active.append(
+                {
+                    "pid": pid,
+                    "create_time": float(create_time) if isinstance(create_time, (int, float)) else None,
+                    "recorded_at": float(recorded_at),
+                    "drain_until": float(drain_until),
+                }
+            )
+        if changed:
+            self._save_draining_entries_locked(active)
+        return active
+
+    def _save_draining_entries_locked(self, entries: list[dict[str, Any]]) -> None:
+        if not entries:
+            with contextlib.suppress(OSError):
+                self.draining_state_path.unlink(missing_ok=True)
+            return
+        tmp = self.draining_state_path.with_name(f"{self.draining_state_path.name}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(entries, handle)
+            os.replace(tmp, self.draining_state_path)
+        except OSError:
+            logger.warning("failed to record draining resident avault agent state", exc_info=True)
+
+    def _active_draining_pids_locked(self) -> set[int]:
+        protected: set[int] = set()
+        for entry in self._load_active_draining_entries_locked():
+            pid = entry["pid"]
+            expected_ct = entry["create_time"]
+            if expected_ct is None:
+                continue
+            actual_ct = _process_create_time(pid)
+            if actual_ct is not None and abs(actual_ct - expected_ct) < 1e-3:
+                protected.add(pid)
+        return protected
+
+    def _is_process_draining_locked(self, proc: subprocess.Popen | None) -> bool:
+        if proc is None or proc.poll() is not None:
+            return False
+        pid = getattr(proc, "pid", None)
+        if type(pid) is not int or pid <= 1:
+            return False
+        for entry in self._load_active_draining_entries_locked():
+            if entry["pid"] != pid:
+                continue
+            expected_ct = entry["create_time"]
+            if expected_ct is None:
+                return True
+            actual_ct = _process_create_time(pid)
+            if actual_ct is not None and abs(actual_ct - expected_ct) < 1e-3:
+                return True
+        return False
 
     def recorded_identity(self) -> dict[str, Any] | None:
         with self.lifecycle_lock(create_parent=False):
@@ -660,6 +830,8 @@ class AvaultAgentManager:
         proc = self._process
         self._process = None
         if proc is None or proc.poll() is not None:
+            return
+        if self._is_process_draining_locked(proc):
             return
         signal_process_tree(proc, signal.SIGTERM, logger, "avault agent")
         try:
@@ -960,23 +1132,37 @@ def _terminate_verified_agent_pid(
         return False
 
 
-def _reap_matching_agent_processes(socket_path: Path, *, keep_pids: set[int]) -> int:
-    if os.name == "nt":
-        return 0
-    if _socket_path_has_untrusted_symlink(socket_path):
-        return 0
+def _process_create_time(pid: int) -> float | None:
+    if os.name == "nt" or type(pid) is not int or pid <= 1:
+        return None
     try:
         import psutil
     except ImportError:
-        return 0
+        return None
+    try:
+        ct = psutil.Process(pid).create_time()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return None
+    return float(ct) if isinstance(ct, (int, float)) and ct > 0 else None
+
+
+def _matching_agent_processes(socket_path: Path) -> list[tuple[int, float]]:
+    if os.name == "nt":
+        return []
+    if _socket_path_has_untrusted_symlink(socket_path):
+        return []
+    try:
+        import psutil
+    except ImportError:
+        return []
     my_uid = os.getuid()
     my_pid = os.getpid()
-    reaped = 0
+    matches: list[tuple[int, float]] = []
     for proc in psutil.process_iter(["pid", "uids", "cmdline", "create_time"]):
         try:
             info = proc.info
             pid = info.get("pid")
-            if type(pid) is not int or pid <= 1 or pid == my_pid or pid in keep_pids:
+            if type(pid) is not int or pid <= 1 or pid == my_pid:
                 continue
             uids = info.get("uids")
             if uids is None or uids.real != my_uid or getattr(uids, "effective", my_uid) != my_uid:
@@ -992,14 +1178,23 @@ def _reap_matching_agent_processes(socket_path: Path, *, keep_pids: set[int]) ->
                     continue
             elif not _exe_matches_avault(info.get("exe")):
                 continue
-            if _terminate_verified_agent_pid(
-                pid,
-                socket_path=socket_path,
-                expected_create_time=create_time,
-            ):
-                reaped += 1
+            matches.append((pid, float(create_time)))
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
             continue
+    return matches
+
+
+def _reap_matching_agent_processes(socket_path: Path, *, keep_pids: set[int]) -> int:
+    reaped = 0
+    for pid, create_time in _matching_agent_processes(socket_path):
+        if pid in keep_pids:
+            continue
+        if _terminate_verified_agent_pid(
+            pid,
+            socket_path=socket_path,
+            expected_create_time=create_time,
+        ):
+            reaped += 1
     return reaped
 
 

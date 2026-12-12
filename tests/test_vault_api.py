@@ -3453,6 +3453,147 @@ def test_release_agent_scope_ignores_absent_agent(monkeypatch):
     manager.reset.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "release_error",
+    [
+        "agent is busy; retry later",
+        "avault agent request failed: [Errno 32] Broken pipe",
+        "avault agent request failed: timed out",
+        "avault agent returned empty response",
+    ],
+)
+def test_release_agent_scope_quarantines_draining_agent_without_killing_supervisor(release_error, monkeypatch):
+    from vibe.avault_agent import AvaultAgentManager
+
+    with tempfile.TemporaryDirectory(prefix="avault-busy-", dir="/tmp") as tmp_dir:
+        socket_path = Path(tmp_dir) / "s"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(socket_path))
+        listener.listen(1)
+
+        monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18"})
+        monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
+        api.create_vault_secret(
+            {"name": "BUSY_GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}}
+        )
+        with api._vault_engine().begin() as conn:
+            req = vault_service.create_access_request(
+                conn,
+                "BUSY_GRANT_KEY",
+                requester={"session_id": "ses_busy"},
+                delivery={"session_id": "ses_busy"},
+            )
+            grant = _grant_from_request(conn, req)
+
+        manager = AvaultAgentManager(socket_path=socket_path)
+        manager.binary_identity_path.write_text(
+            json.dumps({"path": "/bin/avault", "fingerprint": "fp-busy"}),
+            encoding="utf-8",
+        )
+        from tests.fake_pid_helpers import fake_pid
+
+        fake_proc = Mock()
+        fake_proc.poll.return_value = None
+        fake_proc.pid = fake_pid()
+        manager._process = fake_proc
+        reset_spy = Mock(side_effect=AssertionError("drainable release failure must not kill supervisor via reset()"))
+        monkeypatch.setattr(manager, "reset", reset_spy)
+        monkeypatch.setattr(api, "_avault_agent_manager", lambda: manager)
+        monkeypatch.setattr(api, "avault_agent_release", Mock(side_effect=api.AvaultError(release_error)))
+
+        try:
+            api.release_vault_agent_scopes([{"grant_id": grant["id"]}], reason="vault-run-one-shot")
+        finally:
+            listener.close()
+
+        reset_spy.assert_not_called()
+        fake_proc.terminate.assert_not_called()
+        fake_proc.kill.assert_not_called()
+        assert manager._process is None
+        assert not socket_path.exists()
+        assert not manager.binary_identity_path.exists()
+        assert manager.draining_state_path.exists()
+        with api._vault_engine().connect() as conn:
+            status = conn.execute(
+                select(vault_service.vault_grants.c.status).where(vault_service.vault_grants.c.id == grant["id"])
+            ).scalar_one()
+        assert status == "expired"
+
+
+def test_draining_agent_survives_separate_owner_manager_reset_and_followup_spawn(monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from vibe import avault_agent
+    from vibe.avault_agent import AvaultAgentManager
+
+    if os.name == "nt":
+        pytest.skip("Unix process drain coordination")
+
+    with tempfile.TemporaryDirectory(prefix="avault-drain-", dir="/tmp") as tmp_dir:
+        socket_path = Path(tmp_dir) / "s"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(socket_path))
+        listener.listen(1)
+
+        # Spawn a real benign child to act as the draining resident PID across two separate managers.
+        draining_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            service_manager = AvaultAgentManager(socket_path=socket_path)
+            service_manager._process = draining_proc
+            service_manager.binary_identity_path.write_text(
+                json.dumps({"path": "/bin/avault", "fingerprint": "fp-old"}),
+                encoding="utf-8",
+            )
+
+            cli_manager = AvaultAgentManager(socket_path=socket_path)
+            cli2_manager = AvaultAgentManager(socket_path=socket_path)
+            # Attest draining_proc.pid as the socket owner & matching agent process.
+            monkeypatch.setattr(avault_agent, "_probe_socket_owner_pid", lambda _p: (draining_proc.pid, True))
+            monkeypatch.setattr(
+                avault_agent,
+                "_matching_agent_processes",
+                lambda _p: [(draining_proc.pid, avault_agent._process_create_time(draining_proc.pid) or 1.0)],
+            )
+            monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18"})
+            monkeypatch.setattr(api, "_avault_agent_manager", lambda: cli_manager)
+            monkeypatch.setattr(
+                api,
+                "avault_agent_release",
+                Mock(side_effect=api.AvaultError("avault agent request failed: [Errno 32] Broken pipe")),
+            )
+
+            # 1. CLI observes EPIPE on release -> quarantines socket and records draining PID under lock.
+            api.release_vault_agent_scopes([{"grant_id": "vgr_drain"}], reason="vault-run-one-shot")
+            assert not socket_path.exists()
+            assert draining_proc.poll() is None
+
+            # 2. Separate service owner manager handles an immediate follow-up reset() and ensure_running().
+            service_manager.reset()
+            assert draining_proc.poll() is None
+            assert service_manager._process is None
+
+            spawned_fresh: list[bool] = []
+            monkeypatch.setattr(service_manager, "_spawn_locked", lambda: spawned_fresh.append(True))
+            monkeypatch.setattr(service_manager, "_wait_for_socket_locked", lambda: None)
+            monkeypatch.setattr(service_manager, "_record_binary_identity_locked", lambda: None)
+            service_manager.ensure_running()
+            assert spawned_fresh == [True]
+            assert draining_proc.poll() is None
+
+            # 3. A second CLI sweeping via reset() also leaves the draining PID alone during the grace window.
+            cli2_manager.reset()
+            assert draining_proc.poll() is None
+        finally:
+            listener.close()
+            draining_proc.terminate()
+            try:
+                draining_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                draining_proc.kill()
+                draining_proc.wait(timeout=3)
+
+
 def test_agent_grant_rejects_pubkey_mismatch(monkeypatch):
     agent_client = Mock()
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
@@ -3584,6 +3725,7 @@ def test_agent_deliver_fetch_marks_missing_grant_as_pre_handoff(monkeypatch):
 
     monkeypatch.setattr(api, "_require_avault_fetch_surface", lambda _feature, floor=None: None)
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_require_avault_agent_run_surface", lambda _feature, floor=None: None)
 
     for wire_frame in ("grant is missing or expired", "open failed: grant does not cover secret"):
         monkeypatch.setattr(api, "_avault_agent_manager", lambda m=wire_frame: FakeManager(m))
@@ -4066,11 +4208,14 @@ def test_agent_deliver_run_reuses_resident_agent_socket(monkeypatch):
             return {"exit_code": 7}
 
     class FakeManager:
+        def serves_current_binary(self):
+            return True
+
         def client(self, *, timeout=None):
             seen_timeout.append(timeout)
             return FakeClient()
 
-    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_require_avault_agent_run_surface", lambda _feature, floor=None: None)
     monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
 
     result = api.avault_agent_deliver_run(
@@ -4098,14 +4243,63 @@ def test_agent_deliver_run_reuses_resident_agent_socket(monkeypatch):
     ]
 
 
+def test_agent_deliver_run_rejects_old_disk_binary_and_stale_resident_separately(monkeypatch):
+    deliver_calls = []
+
+    class FakeClient:
+        def deliver_run(self, **kwargs):
+            deliver_calls.append(kwargs)
+            return {"exit_code": 0}
+
+    class FakeManager:
+        def __init__(self, *, current: bool) -> None:
+            self._current = current
+
+        def serves_current_binary(self):
+            return self._current
+
+        def client(self, *, timeout=None):
+            return FakeClient()
+
+    reset_calls = []
+    monkeypatch.setattr(api, "_fail_closed_resident_agent_after_release_failure", lambda: reset_calls.append(True))
+
+    # 1. Installed 0.1.17 on disk lacks disconnect cancellation -> pre-handoff rejection before dispatch.
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.17"})
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager(current=True))
+    with pytest.raises(api.AvaultPreHandoffError, match=api.AVAULT_RUN_CANCEL_MIN_VERSION):
+        api.avault_agent_deliver_run(
+            grant_id="vgr_old_disk",
+            secrets=[{"name": "GRANT_KEY", "env": "GRANT_KEY", "envelope": _sealed(), "tier": "protected"}],
+            command=["python3", "-c", "pass"],
+        )
+    assert deliver_calls == []
+    assert reset_calls == []
+
+    # 2. Installed 0.1.18 on disk, but resident agent serves a stale binary -> reset + pre-handoff rejection.
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18"})
+    monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager(current=False))
+    with pytest.raises(api.AvaultPreHandoffError, match="predates"):
+        api.avault_agent_deliver_run(
+            grant_id="vgr_stale_resident",
+            secrets=[{"name": "GRANT_KEY", "env": "GRANT_KEY", "envelope": _sealed(), "tier": "protected"}],
+            command=["python3", "-c", "pass"],
+        )
+    assert deliver_calls == []
+    assert reset_calls == [True]
+
+
 def test_agent_deliver_run_treats_connect_failure_as_pre_handoff(monkeypatch):
     from vibe.avault_agent import AvaultAgentError
 
     class FakeManager:
+        def serves_current_binary(self):
+            return True
+
         def client(self, *, timeout=None):
             raise AvaultAgentError("failed to connect to avault agent: [Errno 2] No such file or directory")
 
-    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_require_avault_agent_run_surface", lambda _feature, floor=None: None)
     monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
 
     with pytest.raises(api.AvaultPreHandoffError):
@@ -4122,10 +4316,13 @@ def test_agent_connect_failure_in_stale_session_preserves_pre_handoff(monkeypatc
     from vibe.avault_agent import AvaultAgentError
 
     class FakeManager:
+        def serves_current_binary(self):
+            return True
+
         def client(self, *, timeout=None):
             raise AvaultAgentError("failed to connect to avault agent: [Errno 2] No such file or directory")
 
-    monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
+    monkeypatch.setattr(api, "_require_avault_agent_run_surface", lambda _feature, floor=None: None)
     monkeypatch.setattr(api, "_avault_agent_manager", lambda: FakeManager())
     monkeypatch.setattr(api, "macos_login_session_state", lambda: "stale_login_session")
 
