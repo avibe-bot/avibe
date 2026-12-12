@@ -82,7 +82,10 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
     error: 'unavailable' | 'failed' | null;
   } | null>(null);
   const [loadingMoreFilter, setLoadingMoreFilter] = useState<OutcomeFilter | null>(null);
+  const listControllerRef = useRef<AbortController | null>(null);
   const loadMoreControllerRef = useRef<AbortController | null>(null);
+  const detailControllerRef = useRef<AbortController | null>(null);
+  const listEpochRef = useRef(0);
   const loadingMore = loadingMoreFilter === filter;
 
   const [sessionTitles, setSessionTitles] = useState<Record<string, string>>({});
@@ -129,9 +132,12 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    listControllerRef.current?.abort();
     loadMoreControllerRef.current?.abort();
     loadMoreControllerRef.current = null;
     const controller = new AbortController();
+    listControllerRef.current = controller;
+    const epoch = ++listEpochRef.current;
     void sourceFilterLogApi
       .list({
         outcome: filter === 'all' ? undefined : (filter as RewriteLogOutcome),
@@ -139,7 +145,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
         signal: controller.signal,
       })
       .then((page) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || epoch !== listEpochRef.current) return;
         setListState({
           filter,
           entries: page.entries,
@@ -149,7 +155,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
         });
       })
       .catch((cause) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || epoch !== listEpochRef.current) return;
         const error = cause instanceof SourceFilterApiError && cause.status === 503
           ? 'unavailable'
           : 'failed';
@@ -163,17 +169,19 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
       });
     return () => {
       controller.abort();
+      if (listControllerRef.current === controller) listControllerRef.current = null;
       loadMoreControllerRef.current?.abort();
       loadMoreControllerRef.current = null;
     };
   }, [filter]);
 
   const handleLoadMore = () => {
-    if (!nextCursor || loadingMore) return;
+    if (!nextCursor || loadingMore || clearingAll) return;
     loadMoreControllerRef.current?.abort();
     const controller = new AbortController();
     loadMoreControllerRef.current = controller;
     const targetFilter = filter;
+    const epoch = listEpochRef.current;
     setLoadingMoreFilter(targetFilter);
     void sourceFilterLogApi
       .list({
@@ -183,7 +191,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
         signal: controller.signal,
       })
       .then((page) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || epoch !== listEpochRef.current) return;
         setListState((prev) => ({
           filter: targetFilter,
           entries: prev?.filter === targetFilter ? [...prev.entries, ...page.entries] : page.entries,
@@ -220,7 +228,9 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
 
   useEffect(() => {
     if (!activeDetailId) return;
+    detailControllerRef.current?.abort();
     const controller = new AbortController();
+    detailControllerRef.current = controller;
     void sourceFilterLogApi
       .detail(activeDetailId, controller.signal)
       .then((entry) => {
@@ -238,6 +248,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
       });
     return () => {
       controller.abort();
+      if (detailControllerRef.current === controller) detailControllerRef.current = null;
     };
   }, [activeDetailId]);
 
@@ -279,8 +290,24 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
 
   const handleConfirmClearAll = async () => {
     setClearingAll(true);
+    listEpochRef.current += 1;
+    listControllerRef.current?.abort();
+    listControllerRef.current = null;
+    loadMoreControllerRef.current?.abort();
+    loadMoreControllerRef.current = null;
+    detailControllerRef.current?.abort();
+    detailControllerRef.current = null;
+    setLoadingMoreFilter(null);
     try {
       await sourceFilterLogApi.clearAll();
+      listEpochRef.current += 1;
+      listControllerRef.current?.abort();
+      listControllerRef.current = null;
+      loadMoreControllerRef.current?.abort();
+      loadMoreControllerRef.current = null;
+      detailControllerRef.current?.abort();
+      detailControllerRef.current = null;
+      setLoadingMoreFilter(null);
       setListState((prev) => ({
         filter: prev?.filter ?? filter,
         entries: [],
