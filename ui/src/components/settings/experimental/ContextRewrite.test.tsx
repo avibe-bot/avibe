@@ -151,14 +151,19 @@ describe('contextRewritePlan pure logic', () => {
     plan = toggleBlockDelete(plan, 'blk_a1');
     expect(buildBackendChanges(conv, plan)).toEqual([{ op: 'delete', id: 'blk_a1' }]);
 
-    // Inserting after middle block anchors before the next original block; tail anchors before null.
-    expect(resolveInsertAnchor(conv, EMPTY_EDIT_PLAN, 'blk_u1')).toEqual({
+    // Inserting after middle block anchors before the next original block; tail anchors before null ONLY when no more pages remain.
+    expect(resolveInsertAnchor(conv, false, EMPTY_EDIT_PLAN, 'blk_u1')).toEqual({
+      known: true,
       before: 'blk_a1',
       afterInsertTempId: null,
     });
-    expect(resolveInsertAnchor(conv, EMPTY_EDIT_PLAN, 'blk_u2')).toEqual({
+    expect(resolveInsertAnchor(conv, false, EMPTY_EDIT_PLAN, 'blk_u2')).toEqual({
+      known: true,
       before: null,
       afterInsertTempId: null,
+    });
+    expect(resolveInsertAnchor(conv, true, EMPTY_EDIT_PLAN, 'blk_u2')).toEqual({
+      known: false,
     });
   });
 
@@ -348,6 +353,161 @@ describe('ContextRewritePage & SessionPicker UI', () => {
     await screen.findByText('Project AGENTS.md body.');
     expect(screen.getByText('复制路径')).toBeTruthy();
     expect(screen.queryByText('打开文件')).toBeNull();
+  });
+
+  it('keeps canonical edits valid during search, resolves multi-page insert successors, and preserves page-2 edits on stale_head refresh', async () => {
+    const page2Block: ContextRewriteBlock = {
+      id: 'blk_a2_page2',
+      kind: 'assistant',
+      editable: true,
+      locked: false,
+      preview: 'Page two assistant reply',
+      chars: 24,
+      estimated_tokens: 90,
+    };
+    let headVersion = 'head_1';
+    const previewPayloads: Array<Record<string, unknown>> = [];
+    let savedBody: Record<string, unknown> | null = null;
+
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/sessions/ses_demo') return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+      if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { offset?: number; query?: string };
+        if (body.query) {
+          return jsonResponse({
+            ok: true,
+            base_head: headVersion,
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: true,
+            blocks: [SAMPLE_BLOCKS[4]], // only blk_a1 (assistant) matches search
+            count: 1,
+            next_offset: null,
+          });
+        }
+        if ((body.offset ?? 0) === 0) {
+          return jsonResponse({
+            ok: true,
+            base_head: headVersion,
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: true,
+            blocks: SAMPLE_BLOCKS,
+            count: SAMPLE_BLOCKS.length + 1,
+            next_offset: SAMPLE_BLOCKS.length,
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          base_head: headVersion,
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          blocks: [page2Block],
+          count: SAMPLE_BLOCKS.length + 1,
+          next_offset: null,
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string };
+        const text =
+          body.id === 'blk_u1'
+            ? 'First user question'
+            : body.id === 'blk_u2'
+              ? 'Second user question'
+              : 'Page two assistant reply';
+        return jsonResponse({
+          ok: true,
+          base_head: headVersion,
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          id: body.id,
+          kind: body.id === 'blk_a2_page2' ? 'assistant' : 'user',
+          parts: [{ type: 'text', role: body.id === 'blk_a2_page2' ? 'assistant' : 'user', editable: true, text }],
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/preview-edit') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        previewPayloads.push(body);
+        return jsonResponse({
+          ok: true,
+          base_head: headVersion,
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          tokens: 600,
+          cost_usd: 0.02,
+          warnings: [],
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/save') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (body.base_head === 'head_1') {
+          headVersion = 'head_2';
+          return jsonResponse({ ok: false, code: 'stale_head' }, 409);
+        }
+        savedBody = body;
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_3',
+          version_id: 'v2',
+          context_seq: 9,
+          saved_point_id: 'pt_auto',
+          context_edited: true,
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    renderEditor();
+    // Edit blk_u1, then search for an assistant-only query: preview still includes blk_u1 and does NOT falsely fail first_must_be_user.
+    const u1Box = await screen.findByRole('textbox', { name: '改后文字' });
+    fireEvent.change(u1Box, { target: { value: 'Edited user one' } });
+    const searchInput = screen.getByLabelText('搜索块内容');
+    fireEvent.change(searchInput, { target: { value: 'Original assistant' } });
+    await waitFor(() => {
+      expect(screen.queryByText('Second user question')).toBeNull();
+    });
+    await waitFor(() => {
+      expect(previewPayloads.some((p) => JSON.stringify(p.changes).includes('blk_u1'))).toBe(true);
+    });
+    expect(screen.queryByText('改写后的第一条对话消息必须是用户消息。')).toBeNull();
+
+    // Clear search, select blk_u2 (last block on page 1 while page 2 exists), and click Insert after -> auto-loads page 2 and anchors before blk_a2_page2!
+    fireEvent.change(searchInput, { target: { value: '' } });
+    fireEvent.click(await screen.findByText('Second user question'));
+    await screen.findByDisplayValue('Second user question');
+    fireEvent.click(document.querySelector('[data-context-insert-after]') as HTMLButtonElement);
+    const insertBox = await screen.findByRole('textbox', { name: '新增消息内容' });
+    fireEvent.change(insertBox, { target: { value: 'Inserted before page two' } });
+    fireEvent.click(document.querySelector('[data-context-insert-submit]') as HTMLButtonElement);
+
+    // Edit page-2 block, hit stale_head on save, refresh -> page-2 edit AND insert anchor before blk_a2_page2 survive!
+    await waitFor(() => expect(document.querySelector('[data-ctx-row="blk_a2_page2"]')).toBeTruthy());
+    fireEvent.click(document.querySelector('[data-ctx-row="blk_a2_page2"]') as HTMLButtonElement);
+    const p2Box = await screen.findByDisplayValue('Page two assistant reply');
+    fireEvent.change(p2Box, { target: { value: 'Edited page two reply' } });
+
+    fireEvent.click(document.querySelector('[data-context-save-trigger]') as HTMLButtonElement);
+    fireEvent.click(document.querySelector('[data-context-save-confirm]') as HTMLButtonElement);
+    await screen.findByText('会话有新内容，请刷新列表后再保存。');
+
+    fireEvent.click(document.querySelector('[data-context-stale-refresh]') as HTMLButtonElement);
+    await waitFor(() => expect(document.querySelector('[data-context-stale-strip]')).toBeNull());
+
+    fireEvent.click(document.querySelector('[data-context-save-trigger]') as HTMLButtonElement);
+    fireEvent.click(document.querySelector('[data-context-save-confirm]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(savedBody).toEqual({
+        base_head: 'head_2',
+        changes: [
+          { op: 'replace', id: 'blk_u1', part: 0, text: 'Edited user one' },
+          { op: 'replace', id: 'blk_a2_page2', part: 0, text: 'Edited page two reply' },
+          { op: 'insert', before: 'blk_a2_page2', role: 'user', text: 'Inserted before page two' },
+        ],
+      });
+    });
   });
 
   it('sends strict {base_head, changes} payload when save is enabled and preserves edits on stale_head refresh', async () => {

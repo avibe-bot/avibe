@@ -46,6 +46,7 @@ import {
   isInsertFirstPosition,
   markBlocksDeleted,
   planCounts,
+  planReferencedBlockIds,
   projectConversation,
   reconcilePlanAfterRefresh,
   removeInsert,
@@ -81,6 +82,7 @@ import {
 } from './ContextRewriteSaveDialog';
 
 const PAGE_LIMIT = 50;
+const RECONCILE_PAGE_LIMIT = 100;
 const SEARCH_DEBOUNCE_MS = 220;
 const PREVIEW_DEBOUNCE_MS = 250;
 const LARGE_BLOCK_THRESHOLD_TOKENS = 1000;
@@ -157,6 +159,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   };
 
   const [sessionTitle, setSessionTitle] = useState<string>('');
+  // Canonical unfiltered context blocks — source of truth for plan serialization,
+  // validation, meter, and insertion anchoring even while search is active.
   const [blocks, setBlocks] = useState<ContextRewriteBlock[]>([]);
   const [totalCount, setTotalCount] = useState<number>(0);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
@@ -164,8 +168,20 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const [restorePointsEnabled, setRestorePointsEnabled] = useState<boolean>(true);
   const [saveEnabled, setSaveEnabled] = useState<boolean>(false);
 
+  // Separate search-result state so searching never replaces the canonical conversation.
+  const [searchState, setSearchState] = useState<{
+    query: string;
+    baseHead: string;
+    blocks: ContextRewriteBlock[];
+    nextOffset: number | null;
+  } | null>(null);
+  // Extra conversation block metadata discovered via search (for pages beyond canonical load).
+  const [discoveredBlocksById, setDiscoveredBlocksById] = useState<
+    Record<string, ContextRewriteBlock>
+  >({});
+
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
-  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
+  const [loadedCanonicalKey, setLoadedCanonicalKey] = useState<string | null>(null);
   const [refreshRequest, setRefreshRequest] = useState<{ nonce: number; preservePlan: boolean }>({
     nonce: 0,
     preservePlan: false,
@@ -186,14 +202,24 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const [checkedIds, setCheckedIds] = useState<string[]>(() => [...(defaultCheckedIds ?? [])]);
   const lastClickedConvIdRef = useRef<string | null>(null);
   const insertCounterRef = useRef<number>(1);
+  const planRef = useRef<ContextEditPlan>(plan);
+  const canonicalCountRef = useRef<number>(0);
 
   const [insertDraft, setInsertDraft] = useState<{
     afterId: string;
+    before: string | null;
+    afterInsertTempId: string | null;
     role: 'user' | 'assistant';
     text: string;
   } | null>(() =>
     defaultInsertAfterId
-      ? { afterId: defaultInsertAfterId, role: defaultInsertRole, text: defaultInsertText }
+      ? {
+          afterId: defaultInsertAfterId,
+          before: null,
+          afterInsertTempId: null,
+          role: defaultInsertRole,
+          text: defaultInsertText,
+        }
       : null,
   );
 
@@ -217,20 +243,33 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const [savedNotice, setSavedNotice] = useState<boolean>(false);
 
   const listControllerRef = useRef<AbortController | null>(null);
+  const searchControllerRef = useRef<AbortController | null>(null);
   const detailControllerRef = useRef<AbortController | null>(null);
   const previewControllerRef = useRef<AbortController | null>(null);
   const mountedRef = useRef<boolean>(true);
   const hasLoadedOnceRef = useRef<boolean>(false);
 
-  const currentListKey = `${sessionId}::${debouncedQuery}::${refreshRequest.nonce}`;
-  const loading = loadedQueryKey === null;
-  const searching = loadedQueryKey !== null && loadedQueryKey !== currentListKey;
+  const currentCanonicalKey = `${sessionId}::${refreshRequest.nonce}`;
+  const isSearchActive = debouncedQuery.length > 0;
+  const loading = loadedCanonicalKey === null;
+  const searching =
+    (loadedCanonicalKey !== null && loadedCanonicalKey !== currentCanonicalKey)
+    || (isSearchActive && (searchState?.query !== debouncedQuery || searchState.baseHead !== baseHead));
+
+  useEffect(() => {
+    planRef.current = plan;
+  }, [plan]);
+
+  useEffect(() => {
+    canonicalCountRef.current = blocks.length;
+  }, [blocks.length]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       listControllerRef.current?.abort();
+      searchControllerRef.current?.abort();
       detailControllerRef.current?.abort();
       previewControllerRef.current?.abort();
     };
@@ -261,6 +300,9 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     return () => window.clearTimeout(timer);
   }, [query]);
 
+  // Load canonical unfiltered blocks. When refreshing with preserved edits, page
+  // through enough of the refreshed snapshot to verify every pending block ID
+  // (or until the end of the conversation) so edits beyond page 1 are never dropped.
   useEffect(() => {
     if (!sessionId) return;
     listControllerRef.current?.abort();
@@ -268,58 +310,177 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     listControllerRef.current = controller;
     const isFirstLoad = !hasLoadedOnceRef.current;
 
-    contextRewriteApi
-      .list(
-        sessionId,
-        { offset: 0, limit: PAGE_LIMIT, query: debouncedQuery || undefined },
-        controller.signal,
-      )
-      .then((res) => {
+    const run = async () => {
+      try {
+        const firstPage = await contextRewriteApi.list(
+          sessionId,
+          { offset: 0, limit: PAGE_LIMIT },
+          controller.signal,
+        );
         if (controller.signal.aborted || !mountedRef.current) return;
+
+        let collected = [...firstPage.blocks];
+        let next = firstPage.next_offset;
+        const head = firstPage.base_head;
+
+        if (refreshRequest.preservePlan) {
+          const neededIds = planReferencedBlockIds(planRef.current);
+          const targetLoaded = Math.max(PAGE_LIMIT, canonicalCountRef.current);
+          const seen = new Set(collected.map((block) => block.id));
+          const hasAllNeeded = () => {
+            for (const id of neededIds) {
+              if (!seen.has(id)) return false;
+            }
+            return true;
+          };
+          while (next !== null && (!hasAllNeeded() || collected.length < targetLoaded)) {
+            const page = await contextRewriteApi.list(
+              sessionId,
+              { offset: next, limit: RECONCILE_PAGE_LIMIT, base_head: head },
+              controller.signal,
+            );
+            if (controller.signal.aborted || !mountedRef.current) return;
+            for (const block of page.blocks) {
+              if (!seen.has(block.id)) {
+                seen.add(block.id);
+                collected = [...collected, block];
+              }
+            }
+            next = page.next_offset;
+          }
+        }
+
         hasLoadedOnceRef.current = true;
-        setBlocks(res.blocks);
-        setTotalCount(res.count);
-        setNextOffset(res.next_offset);
-        setBaseHead(res.base_head);
-        setRestorePointsEnabled(res.restore_points_enabled);
-        setSaveEnabled(res.save_enabled);
+        setBlocks(collected);
+        setTotalCount(firstPage.count);
+        setNextOffset(next);
+        setBaseHead(head);
+        setRestorePointsEnabled(firstPage.restore_points_enabled);
+        setSaveEnabled(firstPage.save_enabled);
         setRunningReadOnly(false);
         setLoadErrorCode(null);
         setStaleHead(defaultStale && isFirstLoad);
         if (refreshRequest.preservePlan) {
-          setPlan((prev) => reconcilePlanAfterRefresh(prev, res.blocks));
+          const seenAfter = new Set(collected.map((block) => block.id));
+          const neededIds = planReferencedBlockIds(planRef.current);
+          const allFound = [...neededIds].every((id) => seenAfter.has(id));
+          setPlan((prev) => reconcilePlanAfterRefresh(prev, collected, next === null || allFound));
         }
         setSelectedId((prev) => {
           if (prev) return prev;
           if (!isDesktop) return null;
-          const firstConv = res.blocks.find((block) => block.kind !== 'system');
-          return firstConv?.id ?? res.blocks[0]?.id ?? null;
+          const firstConv = collected.find((block) => block.kind !== 'system');
+          return firstConv?.id ?? collected[0]?.id ?? null;
         });
-        setLoadedQueryKey(currentListKey);
-      })
-      .catch((cause) => {
+        setLoadedCanonicalKey(currentCanonicalKey);
+      } catch (cause) {
         if (controller.signal.aborted || !mountedRef.current) return;
         const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
         if (code === 'busy') {
           setRunningReadOnly(true);
           setLoadErrorCode(null);
+        } else if (code === 'stale_head') {
+          setStaleHead(true);
         } else {
           setLoadErrorCode(code);
         }
-        setLoadedQueryKey(currentListKey);
+        setLoadedCanonicalKey(currentCanonicalKey);
+      }
+    };
+
+    void run();
+    return () => controller.abort();
+  }, [currentCanonicalKey, defaultStale, isDesktop, refreshRequest.preservePlan, sessionId]);
+
+  // Separate server-side search query pinned to baseHead; never mutates canonical blocks.
+  useEffect(() => {
+    searchControllerRef.current?.abort();
+    if (!sessionId || !debouncedQuery || !baseHead) return;
+    const controller = new AbortController();
+    searchControllerRef.current = controller;
+
+    contextRewriteApi
+      .list(
+        sessionId,
+        { offset: 0, limit: PAGE_LIMIT, query: debouncedQuery, base_head: baseHead },
+        controller.signal,
+      )
+      .then((res) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setSearchState({
+          query: debouncedQuery,
+          baseHead,
+          blocks: res.blocks,
+          nextOffset: res.next_offset,
+        });
+        setDiscoveredBlocksById((prev) => {
+          const nextMap = { ...prev };
+          for (const block of res.blocks) {
+            nextMap[block.id] = block;
+          }
+          return nextMap;
+        });
+      })
+      .catch((cause) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+        if (code === 'stale_head') setStaleHead(true);
+        else if (code === 'busy') setRunningReadOnly(true);
+        setSearchState({ query: debouncedQuery, baseHead, blocks: [], nextOffset: null });
       });
 
     return () => controller.abort();
-  }, [currentListKey, debouncedQuery, defaultStale, isDesktop, refreshRequest.preservePlan, sessionId]);
+  }, [baseHead, debouncedQuery, sessionId]);
 
   const handleLoadMore = async () => {
-    if (!sessionId || nextOffset === null || loadingMore) return;
+    if (!sessionId || loadingMore) return;
+    if (isSearchActive) {
+      const currentSearchNext =
+        searchState?.query === debouncedQuery && searchState.baseHead === baseHead
+          ? searchState.nextOffset
+          : null;
+      if (currentSearchNext === null) return;
+      setLoadingMore(true);
+      try {
+        const res = await contextRewriteApi.list(sessionId, {
+          offset: currentSearchNext,
+          limit: PAGE_LIMIT,
+          query: debouncedQuery,
+          base_head: baseHead || undefined,
+        });
+        if (!mountedRef.current) return;
+        setSearchState((prev) => {
+          if (!prev || prev.query !== debouncedQuery || prev.baseHead !== baseHead) return prev;
+          const seen = new Set(prev.blocks.map((block) => block.id));
+          return {
+            ...prev,
+            blocks: [...prev.blocks, ...res.blocks.filter((block) => !seen.has(block.id))],
+            nextOffset: res.next_offset,
+          };
+        });
+        setDiscoveredBlocksById((prev) => {
+          const nextMap = { ...prev };
+          for (const block of res.blocks) nextMap[block.id] = block;
+          return nextMap;
+        });
+      } catch (cause) {
+        if (!mountedRef.current) return;
+        const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+        if (code === 'stale_head') setStaleHead(true);
+        else if (code === 'busy') setRunningReadOnly(true);
+        else setLoadErrorCode(code);
+      } finally {
+        if (mountedRef.current) setLoadingMore(false);
+      }
+      return;
+    }
+
+    if (nextOffset === null) return;
     setLoadingMore(true);
     try {
       const res = await contextRewriteApi.list(sessionId, {
         offset: nextOffset,
         limit: PAGE_LIMIT,
-        query: debouncedQuery || undefined,
         base_head: baseHead || undefined,
       });
       if (!mountedRef.current) return;
@@ -349,9 +510,29 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     [blocks],
   );
 
-  const systemGroups = useMemo<SystemBlockGroup[]>(() => {
+  const activeSearchBlocks = useMemo(
+    () =>
+      isSearchActive && searchState?.query === debouncedQuery && searchState.baseHead === baseHead
+        ? searchState.blocks
+        : null,
+    [baseHead, debouncedQuery, isSearchActive, searchState],
+  );
+
+  const listSystemBlocks = useMemo(
+    () => (activeSearchBlocks ? activeSearchBlocks.filter((block) => block.kind === 'system') : systemBlocks),
+    [activeSearchBlocks, systemBlocks],
+  );
+  const listConversationBlocks = useMemo(
+    () =>
+      activeSearchBlocks
+        ? activeSearchBlocks.filter((block) => block.kind !== 'system')
+        : conversationBlocks,
+    [activeSearchBlocks, conversationBlocks],
+  );
+
+  const buildSystemGroups = (source: readonly ContextRewriteBlock[]): SystemBlockGroup[] => {
     const buckets = new Map<SystemGroupKey, ContextRewriteBlock[]>();
-    for (const block of systemBlocks) {
+    for (const block of source) {
       const key = classifySystemBlock(block);
       const list = buckets.get(key) ?? [];
       list.push(block);
@@ -363,27 +544,61 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
       const totalTokens = groupBlocks.reduce((sum, block) => sum + Math.max(0, block.estimated_tokens), 0);
       return [{ key, blocks: groupBlocks, totalTokens }];
     });
-  }, [systemBlocks]);
+  };
 
-  const projectedRows = useMemo(
+  const canonicalSystemGroups = useMemo(() => buildSystemGroups(systemBlocks), [systemBlocks]);
+  const listSystemGroups = useMemo(() => buildSystemGroups(listSystemBlocks), [listSystemBlocks]);
+
+  const projectedCanonicalRows = useMemo(
     () => projectConversation(conversationBlocks, plan),
     [conversationBlocks, plan],
   );
+  const projectedListRows = useMemo(() => {
+    if (!activeSearchBlocks) return projectedCanonicalRows;
+    // Overlay pending edit/delete status on search hits without dropping unrelated canonical edits.
+    const matched = projectConversation(listConversationBlocks, {
+      deletedIds: plan.deletedIds,
+      edits: plan.edits,
+      inserts: [],
+    });
+    const lowered = debouncedQuery.toLowerCase();
+    const matchingInserts = plan.inserts
+      .filter((ins) => ins.text.toLowerCase().includes(lowered))
+      .map((ins) => ({
+        kind: 'insert' as const,
+        id: ins.tempId,
+        insert: ins,
+        change: 'inserted' as const,
+        preview: ins.text.slice(0, 160),
+        estimatedTokens: Math.max(1, Math.ceil(ins.text.trim().length / 3)),
+      }));
+    return [...matched, ...matchingInserts];
+  }, [activeSearchBlocks, debouncedQuery, listConversationBlocks, plan, projectedCanonicalRows]);
 
   const filteredConversationRows = useMemo(() => {
     if (filter === 'large') {
-      return projectedRows.filter((row) => row.estimatedTokens >= LARGE_BLOCK_THRESHOLD_TOKENS);
+      return projectedListRows.filter((row) => row.estimatedTokens >= LARGE_BLOCK_THRESHOLD_TOKENS);
     }
     if (filter === 'changed') {
-      return projectedRows.filter((row) => row.change !== null);
+      return projectedListRows.filter((row) => row.change !== null);
     }
-    return projectedRows;
-  }, [filter, projectedRows]);
+    return projectedListRows;
+  }, [filter, projectedListRows]);
+
+  const extraKnownConversationIds = useMemo(
+    () =>
+      new Set(
+        Object.values(discoveredBlocksById)
+          .filter((block) => block.kind !== 'system')
+          .map((block) => block.id),
+      ),
+    [discoveredBlocksById],
+  );
 
   const counts = useMemo(() => planCounts(plan), [plan]);
   const backendChanges = useMemo(
-    () => buildBackendChanges(conversationBlocks, plan),
-    [conversationBlocks, plan],
+    () => buildBackendChanges(conversationBlocks, plan, extraKnownConversationIds),
+    [conversationBlocks, extraKnownConversationIds, plan],
   );
   const validationError = useMemo(
     () => (counts.total > 0 ? validatePlan(conversationBlocks, plan, nextOffset !== null) : null),
@@ -391,10 +606,15 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   );
 
   // Fetch active block detail (never cached across blocks).
-  const activeBlock = useMemo(
-    () => (selectedId ? blocks.find((block) => block.id === selectedId) ?? null : null),
-    [blocks, selectedId],
-  );
+  const activeBlock = useMemo(() => {
+    if (!selectedId) return null;
+    return (
+      blocks.find((block) => block.id === selectedId)
+      ?? activeSearchBlocks?.find((block) => block.id === selectedId)
+      ?? discoveredBlocksById[selectedId]
+      ?? null
+    );
+  }, [activeSearchBlocks, blocks, discoveredBlocksById, selectedId]);
   const activeInsert = useMemo(
     () => (selectedId ? plan.inserts.find((ins) => ins.tempId === selectedId) ?? null : null),
     [plan.inserts, selectedId],
@@ -477,17 +697,17 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
 
   const builtinTokens = useMemo(
     () =>
-      systemGroups
+      canonicalSystemGroups
         .filter((group) => group.key === 'builtin')
         .reduce((sum, group) => sum + group.totalTokens, 0),
-    [systemGroups],
+    [canonicalSystemGroups],
   );
   const ownedSystemTokens = useMemo(
     () =>
-      systemGroups
+      canonicalSystemGroups
         .filter((group) => group.key !== 'builtin')
         .reduce((sum, group) => sum + group.totalTokens, 0),
-    [systemGroups],
+    [canonicalSystemGroups],
   );
   const conversationTokens = useMemo(
     () => conversationBlocks.reduce((sum, block) => sum + Math.max(0, block.estimated_tokens), 0),
@@ -551,7 +771,9 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   };
 
   const handleSelectConversationRow = (id: string, event: React.MouseEvent<HTMLButtonElement>) => {
-    const isOriginalBlock = conversationBlocks.some((block) => block.id === id);
+    const isOriginalBlock =
+      conversationBlocks.some((block) => block.id === id)
+      || listConversationBlocks.some((block) => block.id === id);
     if (!runningReadOnly && isOriginalBlock && (event.metaKey || event.ctrlKey || event.shiftKey)) {
       event.preventDefault();
       if (event.shiftKey && lastClickedConvIdRef.current) {
@@ -591,15 +813,62 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     setSavedNotice(false);
   };
 
-  const handleStartInsertAfter = (afterId: string) => {
-    const firstPos = isInsertFirstPosition(conversationBlocks, plan, afterId);
-    setInsertDraft({ afterId, role: firstPos ? 'user' : 'user', text: '' });
+  const handleStartInsertAfter = async (afterId: string) => {
+    let workingBlocks = blocks;
+    let workingConv = conversationBlocks;
+    let workingNext = nextOffset;
+    let anchor = resolveInsertAnchor(workingConv, workingNext !== null, plan, afterId);
+
+    // If inserting after the last loaded block while more canonical pages exist,
+    // or after a search hit whose canonical page hasn't been loaded yet, fetch
+    // canonical pages until the true immediate successor (or end) is known.
+    while (!anchor.known && workingNext !== null && sessionId) {
+      try {
+        const page = await contextRewriteApi.list(sessionId, {
+          offset: workingNext,
+          limit: RECONCILE_PAGE_LIMIT,
+          base_head: baseHead || undefined,
+        });
+        if (!mountedRef.current) return;
+        const seen = new Set(workingBlocks.map((block) => block.id));
+        workingBlocks = [
+          ...workingBlocks,
+          ...page.blocks.filter((block) => !seen.has(block.id)),
+        ];
+        workingConv = workingBlocks.filter((block) => block.kind !== 'system');
+        workingNext = page.next_offset;
+        setBlocks(workingBlocks);
+        setTotalCount(page.count);
+        setNextOffset(workingNext);
+        anchor = resolveInsertAnchor(workingConv, workingNext !== null, plan, afterId);
+      } catch (cause) {
+        if (!mountedRef.current) return;
+        const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+        if (code === 'stale_head') setStaleHead(true);
+        else if (code === 'busy') setRunningReadOnly(true);
+        else setLoadErrorCode(code);
+        return;
+      }
+    }
+
+    if (!anchor.known) return;
+    setInsertDraft({
+      afterId,
+      before: anchor.before,
+      afterInsertTempId: anchor.afterInsertTempId,
+      role: 'user',
+      text: '',
+    });
     setSelectedId(afterId);
   };
 
   const handleConfirmInsert = () => {
     if (!insertDraft || !insertDraft.text.trim()) return;
-    const anchor = resolveInsertAnchor(conversationBlocks, plan, insertDraft.afterId);
+    const anchor =
+      insertDraft.before !== null || insertDraft.afterInsertTempId !== null
+        ? { known: true as const, before: insertDraft.before, afterInsertTempId: insertDraft.afterInsertTempId }
+        : resolveInsertAnchor(conversationBlocks, nextOffset !== null, plan, insertDraft.afterId);
+    if (!anchor.known) return;
     const firstPos = isInsertFirstPosition(conversationBlocks, plan, insertDraft.afterId);
     const tempId = `ins_${insertCounterRef.current++}`;
     const role: 'user' | 'assistant' = firstPos ? 'user' : insertDraft.role;
@@ -659,8 +928,10 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
 
   const saveSummaryItems = useMemo<SaveSummaryItem[]>(() => {
     const items: SaveSummaryItem[] = [];
-    for (const row of projectedRows) {
+    const seen = new Set<string>();
+    for (const row of projectedCanonicalRows) {
       if (!row.change) continue;
+      seen.add(row.id);
       items.push({
         id: row.id,
         kind: row.kind === 'insert' ? row.insert.role : row.block.kind,
@@ -668,23 +939,49 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         preview: row.preview,
       });
     }
+    // Include pending deletes/edits on blocks discovered via search outside loaded canonical pages.
+    for (const id of plan.deletedIds) {
+      if (seen.has(id)) continue;
+      const discovered = discoveredBlocksById[id];
+      if (!discovered) continue;
+      seen.add(id);
+      items.push({
+        id,
+        kind: discovered.kind,
+        change: 'deleted',
+        preview: discovered.preview,
+      });
+    }
+    for (const [id, parts] of Object.entries(plan.edits)) {
+      if (seen.has(id) || Object.keys(parts).length === 0) continue;
+      const discovered = discoveredBlocksById[id];
+      if (!discovered) continue;
+      seen.add(id);
+      const firstReplacement = Object.values(parts)[0];
+      items.push({
+        id,
+        kind: discovered.kind,
+        change: 'edited',
+        preview: typeof firstReplacement === 'string' ? firstReplacement.slice(0, 160) : discovered.preview,
+      });
+    }
     return items;
-  }, [projectedRows]);
+  }, [discoveredBlocksById, plan.deletedIds, plan.edits, projectedCanonicalRows]);
 
-  // Compute neighbours for the currently selected conversation row or insert slot.
+  // Compute neighbours for the currently selected conversation row or insert slot from canonical order.
   const activeProjectedIndex = useMemo(() => {
     const targetId = insertDraft?.afterId ?? selectedId;
     if (!targetId) return -1;
-    return projectedRows.findIndex((row) => row.id === targetId);
-  }, [insertDraft?.afterId, projectedRows, selectedId]);
+    return projectedCanonicalRows.findIndex((row) => row.id === targetId);
+  }, [insertDraft?.afterId, projectedCanonicalRows, selectedId]);
 
-  const prevNeighbour = activeProjectedIndex > 0 ? projectedRows[activeProjectedIndex - 1] : null;
+  const prevNeighbour = activeProjectedIndex > 0 ? projectedCanonicalRows[activeProjectedIndex - 1] : null;
   const nextNeighbour =
-    activeProjectedIndex >= 0 && activeProjectedIndex < projectedRows.length - 1
-      ? projectedRows[activeProjectedIndex + 1]
+    activeProjectedIndex >= 0 && activeProjectedIndex < projectedCanonicalRows.length - 1
+      ? projectedCanonicalRows[activeProjectedIndex + 1]
       : null;
 
-  const insertPrevNeighbour = activeProjectedIndex >= 0 ? projectedRows[activeProjectedIndex] : null;
+  const insertPrevNeighbour = activeProjectedIndex >= 0 ? projectedCanonicalRows[activeProjectedIndex] : null;
   const insertNextNeighbour = nextNeighbour;
 
   const insertAfterLabel = useMemo(() => {
@@ -752,7 +1049,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
             setSelectedId(null);
             setSavedNotice(false);
           }}
-          onStartInsertAfter={() => handleStartInsertAfter(activeInsert.tempId)}
+          onStartInsertAfter={() => void handleStartInsertAfter(activeInsert.tempId)}
           onBack={onBack}
         />
       );
@@ -816,7 +1113,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
             setPlan((prev) => toggleBlockDelete(prev, activeBlock.id));
             setSavedNotice(false);
           }}
-          onStartInsertAfter={() => handleStartInsertAfter(activeBlock.id)}
+          onStartInsertAfter={() => void handleStartInsertAfter(activeBlock.id)}
           onBack={onBack}
         />
       );
@@ -1046,7 +1343,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
                 onQueryChange={setQuery}
                 filter={filter}
                 onFilterChange={setFilter}
-                systemGroups={systemGroups}
+                systemGroups={listSystemGroups}
                 expandedGroups={expandedGroups}
                 onToggleGroup={handleToggleGroup}
                 conversationRows={filteredConversationRows}
@@ -1059,7 +1356,13 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
                 onClearSelected={() => setCheckedIds([])}
                 ghostAfterId={insertDraft?.afterId ?? null}
                 ghostDraft={insertDraft ? { role: insertDraft.role, text: insertDraft.text } : null}
-                hasMore={nextOffset !== null}
+                hasMore={
+                  isSearchActive
+                    ? (searchState?.query === debouncedQuery && searchState.baseHead === baseHead
+                        ? searchState.nextOffset !== null
+                        : false)
+                    : nextOffset !== null
+                }
                 loadingMore={loadingMore}
                 onLoadMore={() => void handleLoadMore()}
                 searching={searching}
@@ -1074,7 +1377,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
               onQueryChange={setQuery}
               filter={filter}
               onFilterChange={setFilter}
-              systemGroups={systemGroups}
+              systemGroups={listSystemGroups}
               expandedGroups={expandedGroups}
               onToggleGroup={handleToggleGroup}
               conversationRows={filteredConversationRows}
@@ -1087,7 +1390,13 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
               onClearSelected={() => setCheckedIds([])}
               ghostAfterId={insertDraft?.afterId ?? null}
               ghostDraft={insertDraft ? { role: insertDraft.role, text: insertDraft.text } : null}
-              hasMore={nextOffset !== null}
+              hasMore={
+                isSearchActive
+                  ? (searchState?.query === debouncedQuery && searchState.baseHead === baseHead
+                      ? searchState.nextOffset !== null
+                      : false)
+                  : nextOffset !== null
+              }
               loadingMore={loadingMore}
               onLoadMore={() => void handleLoadMore()}
               searching={searching}

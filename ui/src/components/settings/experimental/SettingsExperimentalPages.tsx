@@ -270,13 +270,22 @@ function useRestorePointsSetting(owner: boolean) {
 }
 
 function useContextRewriteSetting(owner: boolean) {
-  const [enabled, setEnabledState] = useState<boolean | null>(null);
+  const [enabled, setEnabledState] = useState<boolean | null>(() =>
+    getCachedContextRewriteEnabled() ? true : null,
+  );
   const [errorKind, setErrorKind] = useState<'load' | 'save' | null>(null);
   const [saving, setSaving] = useState(false);
   const liveRef = useRef(true);
   const mutationChain = useRef<Promise<void>>(Promise.resolve());
   const pendingMutations = useRef(0);
   const mutated = useRef(false);
+
+  useEffect(
+    () => onContextRewriteSettingChanged((next) => {
+      if (liveRef.current) setEnabledState(next.enabled);
+    }),
+    [],
+  );
 
   useEffect(() => {
     if (!owner) return;
@@ -612,13 +621,10 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
   defaultRulesExpanded = false,
 }) => {
   const { t } = useTranslation();
-  const [contextRewriteEnabled, setContextRewriteEnabled] = useState<boolean>(() =>
-    getCachedContextRewriteEnabled(),
-  );
-  useEffect(
-    () => onContextRewriteSettingChanged((next) => setContextRewriteEnabled(next.enabled)),
-    [],
-  );
+  const { capabilities, provisional } = useInstanceAuthorization();
+  const owner = capabilities.is_instance_owner && !provisional;
+  const contextRewrite = useContextRewriteSetting(owner);
+  const contextRewriteEnabled = contextRewrite.enabled === true;
   const {
     status,
     errorKind,

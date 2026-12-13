@@ -200,25 +200,47 @@ export function removeInsert(plan: ContextEditPlan, tempId: string): ContextEdit
 }
 
 /**
- * Given the ordered list of original conversation blocks, compute the backend
- * `before` anchor for inserting immediately after `afterId`.
- * - If `afterId` is an original block, `before` is the next original block's ID, or `null` at the tail.
- * - If `afterId` is a pending insert, `before` reuses that insert's `before` anchor (and inserts after it).
+ * Given the ordered list of unfiltered canonical conversation blocks, compute the
+ * backend `before` anchor for inserting immediately after `afterId`.
+ * - If `afterId` is a pending insert, reuses that insert's `before` anchor.
+ * - If `afterId` has a loaded successor in canonical order, returns `{ known: true, before: successor.id }`.
+ * - If `afterId` is the last canonical block and no more pages exist, returns `{ known: true, before: null }`.
+ * - Otherwise (last loaded block while more pages remain, or a search hit outside loaded canonical pages),
+ *   returns `{ known: false }` so the caller loads canonical pages to resolve the true successor first.
  */
 export function resolveInsertAnchor(
-  conversationBlocks: readonly ContextRewriteBlock[],
+  canonicalConversationBlocks: readonly ContextRewriteBlock[],
+  hasMoreCanonicalPages: boolean,
   plan: ContextEditPlan,
   afterId: string,
-): { before: string | null; afterInsertTempId: string | null } {
+): { known: true; before: string | null; afterInsertTempId: string | null } | { known: false } {
   const existingInsert = plan.inserts.find((item) => item.tempId === afterId);
   if (existingInsert) {
-    return { before: existingInsert.before, afterInsertTempId: existingInsert.tempId };
+    return { known: true, before: existingInsert.before, afterInsertTempId: existingInsert.tempId };
   }
-  const idx = conversationBlocks.findIndex((block) => block.id === afterId);
-  if (idx < 0 || idx === conversationBlocks.length - 1) {
-    return { before: null, afterInsertTempId: null };
+  const idx = canonicalConversationBlocks.findIndex((block) => block.id === afterId);
+  if (idx < 0) {
+    return { known: false };
   }
-  return { before: conversationBlocks[idx + 1].id, afterInsertTempId: null };
+  if (idx < canonicalConversationBlocks.length - 1) {
+    return { known: true, before: canonicalConversationBlocks[idx + 1].id, afterInsertTempId: null };
+  }
+  if (hasMoreCanonicalPages) {
+    return { known: false };
+  }
+  return { known: true, before: null, afterInsertTempId: null };
+}
+
+/** Original conversation block IDs referenced by the current pending plan. */
+export function planReferencedBlockIds(plan: ContextEditPlan): Set<string> {
+  const ids = new Set<string>(plan.deletedIds);
+  for (const [id, parts] of Object.entries(plan.edits)) {
+    if (Object.keys(parts).length > 0) ids.add(id);
+  }
+  for (const ins of plan.inserts) {
+    if (ins.before !== null) ids.add(ins.before);
+  }
+  return ids;
 }
 
 /**
@@ -315,29 +337,43 @@ export function isInsertFirstPosition(
 
 /**
  * Serialize pending conversation edits to backend `Change[]` in deterministic order.
+ * Uses canonical order first, then any additional edited/deleted IDs discovered via
+ * search on pages not yet loaded into the canonical list.
  */
 export function buildBackendChanges(
-  conversationBlocks: readonly ContextRewriteBlock[],
+  canonicalConversationBlocks: readonly ContextRewriteBlock[],
   plan: ContextEditPlan,
+  extraKnownIds?: ReadonlySet<string>,
 ): ContextRewriteChange[] {
-  const knownIds = new Set(conversationBlocks.map((block) => block.id));
+  const knownIds = new Set(canonicalConversationBlocks.map((block) => block.id));
+  if (extraKnownIds) {
+    for (const id of extraKnownIds) knownIds.add(id);
+  }
   const deletedSet = new Set(plan.deletedIds.filter((id) => knownIds.has(id)));
   const changes: ContextRewriteChange[] = [];
 
   for (const id of deletedSet) {
     changes.push({ op: 'delete', id });
   }
-  for (const block of conversationBlocks) {
-    if (deletedSet.has(block.id)) continue;
-    const parts = plan.edits[block.id];
-    if (!parts) continue;
+  const emittedEditIds = new Set<string>();
+  const emitEditsFor = (id: string) => {
+    if (deletedSet.has(id) || emittedEditIds.has(id)) return;
+    const parts = plan.edits[id];
+    if (!parts) return;
+    emittedEditIds.add(id);
     const indices = Object.keys(parts)
       .map((key) => Number(key))
       .filter((num) => Number.isInteger(num) && num >= 0)
       .sort((a, b) => a - b);
     for (const part of indices) {
-      changes.push({ op: 'replace', id: block.id, part, text: parts[part] });
+      changes.push({ op: 'replace', id, part, text: parts[part] });
     }
+  };
+  for (const block of canonicalConversationBlocks) {
+    emitEditsFor(block.id);
+  }
+  for (const id of Object.keys(plan.edits)) {
+    if (knownIds.has(id)) emitEditsFor(id);
   }
   for (const ins of plan.inserts) {
     const anchor = ins.before === null || knownIds.has(ins.before) ? ins.before : null;
@@ -382,14 +418,18 @@ export function validatePlan(
 }
 
 /**
- * Reconcile a pending plan after refreshing the block list on `stale_head`.
- * Keeps edits and deletes for original blocks that still exist, and keeps inserts
- * (re-anchoring to tail if their `before` block vanished).
+ * Reconcile a pending plan after refreshing canonical blocks on `stale_head`.
+ * Only drops edits/deletes or re-anchors inserts when `reachedEnd` is true (all
+ * canonical pages were scanned) OR the ID is confirmed present in `freshBlocks`.
  */
 export function reconcilePlanAfterRefresh(
   plan: ContextEditPlan,
   freshBlocks: readonly ContextRewriteBlock[],
+  reachedEnd = true,
 ): ContextEditPlan {
+  if (!reachedEnd) {
+    return plan;
+  }
   const liveConversationIds = new Set(
     freshBlocks.filter((block) => block.kind !== 'system').map((block) => block.id),
   );
