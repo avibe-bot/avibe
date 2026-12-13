@@ -31,7 +31,7 @@ class Boundary:
         return cls(sid, seq, event, data['version_id'])
 
     def includes(self, mid, seq, epoch, saved) -> bool:
-        return (seq or 0) > self.seq or epoch == self.event_id or mid in saved
+        return (seq or 0) > self.seq or mid in saved or (seq is None and epoch == self.event_id)
 
     def marker(self) -> ContextEntry:
         return ContextEntry(self.session_id, self.seq, "context_return", self.event_id,

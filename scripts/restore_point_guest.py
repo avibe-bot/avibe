@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Disposable Linux guest only. See docs/plans/vibey-restore-points.md.
-
-Use installed binaries in separate processes. The only transport doubles
-are a scripted model/tool and in-process ASGI instead of a running service.
-Never pass a home, real credentials, or a service address to this script.
+"""Restore-point release proof. Run only on a disposable Linux guest.
+Each case keeps a new fixture under /tmp/avibe-restore-*. Never pass a home,
+credentials or a service address. Require exit 0 and a final 'passed' line.
+See docs/plans/vibey-restore-points.md for evidence and stop rules.
 """
 from __future__ import annotations
 
@@ -48,9 +47,15 @@ def ledger(db):
             columns = list(conn.execute(f'PRAGMA table_info({name})'))
             keys = [column[0] for column in columns if column[5]]
             rows = {}
+            names = [column[1] for column in columns]
             for i, row in enumerate(conn.execute(f'SELECT * FROM {name}')):
                 key = repr(tuple(row[j] for j in keys)) if keys else str(i)
-                rows[key] = {column[1]: digest(repr(value).encode()) for column, value in zip(columns, row)}
+                record = {column[1]: digest(repr(value).encode()) for column, value in zip(columns, row)}
+                if table == 'agent_events':
+                    event = dict(zip(names, row))
+                    record['_expirable_trace'] = (event['visibility'] == 'trace' and event['event_type'] == 'tool_call'
+                                                   and event['context_seq'] is None)
+                rows[key] = record
             result[table] = rows
         return result
 
@@ -66,11 +71,12 @@ def changes(stage, before, after):
                 continue
             op = 'insert' if key not in left else 'delete' if key not in right else 'update'
             columns = [k for k, v in left.get(key, {}).items() if right.get(key, {}).get(k) != v]
-            report(stage, table=table, key=key, op=op, changed=columns)
-            if table in protected and op != 'insert':
+            expired = op == 'delete' and table == 'agent_events' and left[key]['_expirable_trace']
+            report(stage, table=table, key=key, op=op, changed=columns, expired_tool_trace=expired)
+            if table in protected and op != 'insert' and not expired:
                 damaged.append((table, key, op, columns))
     if damaged:
-        raise RuntimeError(f'STOP: stored records changed; preserve the guest and investigate: {damaged}')
+        raise RuntimeError(f'STOP: stored records changed: {damaged}')
 
 
 class Scenario:
@@ -159,9 +165,10 @@ class Scenario:
             report('provider', sha256=digest(body), size=len(body),
                    includes=[s for s in (EARLY, LATE, OLD, NEW) if s.encode() in body])
         if failed:
-            report('turn refusal', error=error, terminal=self.h.controller.terminal_errors[-1:], requests=len(sent))
+            marker = value if value in (EARLY, LATE, OLD, NEW) else 'condensing input'
+            report('turn refusal', input=marker, error=error, terminal=self.h.controller.terminal_errors[-1:], requests=len(sent))
             if not legacy:
-                raise RuntimeError('Expected a completed Turn')
+                raise RuntimeError(f'Expected a completed Turn for {marker}')
         return sent
 
     async def forward(self, *, roundtrip):
@@ -266,8 +273,10 @@ class Scenario:
         if not legacy:
             from storage import restore_points
             restore_points.maintain(self.engine)
+        from datetime import datetime, timezone
         from storage import agent_events_retention
-        retention = agent_events_retention.run_retention(self.engine, retention_days=3650)
+        retention = agent_events_retention.run_retention(
+            self.engine, retention_days=1, now=datetime(2099, 1, 1, tzinfo=timezone.utc))
         status = sqlite_slimming.run_slim(self.engine, compact=False)
         report('maintenance', slim=status.get('status'), deleted=retention['deleted_rows'])
         assert status['status'] == 'ok'
@@ -395,6 +404,13 @@ def worker(stage, fixtures, mode, expected, home):
 def run(args):
     root = Path(tempfile.mkdtemp(prefix='avibe-restore-', dir='/tmp'))
     report('guest', evidence=str(root), case=args.case)
+    try:
+        run_case(args, root)
+    except Exception as exc:
+        raise RuntimeError(f'STOP: preserve {root} and report it to the lead. Do not retry.') from exc
+
+
+def run_case(args, root):
     home = root / 'fixture'
     home.mkdir()
     env = runpy.run_path(str(HERE.with_name('sqlite_predecessor_contract.py')))['_probe_env'](home)
@@ -423,7 +439,8 @@ def run(args):
         if before is not None and stage in ('rollback', 'upgrade'):
             changes(stage, before, ledger(db))
         if stage == 'rollback' and mode == 'legacy' and result.returncode == 42:
-            report(stage, unsupported=True, conversation='not opened', send='not possible')
+            report(stage, unsupported=True, conversation='not opened', send='not possible',
+                   note='Record the reader refusal. The forward build must still reopen and run a Turn.')
             return
         if cli.returncode or result.returncode:
             raise RuntimeError(f'{stage} failed; preserve the fixture and inspect the refusal')
@@ -446,7 +463,7 @@ def run(args):
 
 if __name__ == '__main__':
     if not __debug__ or sys.platform != 'linux':
-        raise SystemExit('Use a disposable Linux guest and a non-optimized interpreter')
+        raise SystemExit('Use a disposable Linux guest and run Python without -O.')
     os.umask(0o077)
     if sys.argv[1:2] == ['--worker']:
         home = Path.cwd().resolve()
@@ -454,9 +471,14 @@ if __name__ == '__main__':
         assert home.name == 'fixture' and home == Path(os.environ['AVIBE_HOME']).resolve()
         worker(sys.argv[2], Path(sys.argv[3]), sys.argv[4], sys.argv[5], home)
     else:
-        parser = argparse.ArgumentParser(description=__doc__)
+        parser = argparse.ArgumentParser(
+            description=__doc__,
+            epilog='Example: %(prog)s roundtrip --simulate-flip --forward /proof/forward /src/head VERSION',
+        )
         parser.add_argument('case', choices=('roundtrip', 'stable', 'rc6', 'floor'))
-        parser.add_argument('--simulate-flip', action='store_true')
-        for flag in ('--forward', '--reader'):
-            parser.add_argument(flag, nargs=3, required=flag == '--forward', metavar=('VENV', 'SOURCE', 'VERSION'))
+        parser.add_argument('--simulate-flip', action='store_true',
+                            help='Rehearse the flip in a test worker. Omit for the actual flip candidate.')
+        for flag, role in (('--forward', 'Candidate'), ('--reader', 'Rollback reader (except roundtrip)')):
+            parser.add_argument(flag, nargs=3, required=flag == '--forward', metavar=('VENV', 'SOURCE', 'VERSION'),
+                                help=f'{role}: installed environment, matching checkout and distribution version.')
         run(parser.parse_args())

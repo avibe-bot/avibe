@@ -10,7 +10,7 @@ import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
-from functools import lru_cache, wraps
+from functools import cache, lru_cache, wraps
 
 from sqlalchemy import func
 
@@ -31,7 +31,9 @@ class Membership:
         self.db = db
         self.lookup = False
         self.cut = lru_cache(maxsize=512)(self._cut)
-        self.saved = lru_cache(maxsize=8)(self._saved)
+        # One parse per distinct version, even with interleaved Sessions.
+        # Retain only IDs, bounded by the store budget, never bodies.
+        self.saved = cache(self._saved)
 
     def _one(self, sql, key):
         self.lookup = True
@@ -51,14 +53,29 @@ class Membership:
         document = json.loads(row[0])
         if document['format'] != 1:
             raise ValueError('Invalid context version')
-        return set(document['display'])
+        # A context input (e.g. agent_initiated) can own a Turn without
+        # being a Web transcript row. Keep both proofs, never infer one
+        # from untrusted metadata or from sequence ranges before the cut.
+        units = (*document['units'], document.get('memo_inputs', ()))
+        context = {r['row_id'] for unit in units for r in unit if r['kind'] in ('input', 'response')}
+        return set(document['display']), context
 
-    def message(self, sid, mid, seq):
+    def message(self, sid, mid, seq, *, context=False):
         cut = self.cut(sid)
         if not cut or (seq or 0) > cut.seq:
             return True
+        display, units = self.saved(cut.version_id)
+        if mid in display or (context and mid in units):
+            return True
+        # Epoch-only membership is for display inserts and promotions, not
+        # earlier model entries. The latter are immutable and sequenced.
+        if seq is not None:
+            return False
         epoch = self._one('SELECT event_id FROM main.context_message_epochs WHERE message_id=?', mid)
-        return cut.includes(mid, seq, epoch[0] if epoch else None, self.saved(cut.version_id))
+        return bool(epoch and epoch[0] == cut.event_id)
+
+    def context(self, sid, mid, seq):
+        return self.message(sid, mid, seq, context=True)
 
     def returned(self, sid):
         return self.cut(sid) is not None
@@ -90,9 +107,11 @@ def scope(conn, sid=None):
             yield None
             return
         db.create_function('visible_message', 3, mask.message)
+        db.create_function('visible_context', 3, mask.context)
         try:
             yield mask
         finally:
+            db.create_function('visible_context', 3, None)
             db.create_function('visible_message', 3, None)
             mask.close()
     finally:
@@ -103,10 +122,12 @@ def scope(conn, sid=None):
 def masked(read):
     @wraps(read)
     def wrapped(conn, *args, **kwargs):
-        with scope(conn, kwargs.get('session_id') or kwargs.get('only_session')) as mask:
+        sid = args[0] if args else kwargs.get('session_id') or kwargs.get('only_session')
+        with scope(conn, sid) as mask:
             return read(conn, *args, **kwargs, _mask=mask)
     return wrapped
 
 
-def visible(mask, table):
-    return (func.visible_message(table.c.session_id, table.c.id, table.c.context_seq),) if mask else ()
+def visible(mask, table, *, context=False):
+    check = func.visible_context if context else func.visible_message
+    return (check(table.c.session_id, table.c.id, table.c.context_seq),) if mask else ()

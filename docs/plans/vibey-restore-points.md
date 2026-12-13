@@ -2,16 +2,17 @@
 
 A sequence number cannot preserve an old projection: carry can change and online
 SQLite slimming can remove thinking signatures in place. Save a private copy at
-an idle, settled boundary, without publishing a preview capsule or running a Turn.
+an idle, settled boundary, without writing a preview cache or running a Turn.
 
 ## Format 1 and ownership
 
 - SHA-256 of uncompressed UTF-8 JSON, not a provider request. Preserve ordered
   message fields (including tool argument order), using the transcript codec.
   Store effective units in projection order, each response with **all** results
-  in call order. Include original row identities and sequences, typed input text
-  and type, the complete current compaction payload (memo, mind, now, files,
-  Skills, state, pins, cut), the winning loop-state and effective edit events,
+  in call order. Include the complete current compaction payload (the earlier
+  history summary shown as 「更早内容的摘要」: memo, mind, now, files,
+  Skills, state, pins, cut), original row identities and sequences, typed input
+  text and type, the winning loop-state and effective edit events,
   result details and timestamps used by Skill carry, and response-row hosted
   rendering facts (including signed-successor omission evidence). Remap these
   row references with the calls/results, not independently. There are no
@@ -89,8 +90,8 @@ an idle, settled boundary, without publishing a preview capsule or running a Tur
   the reader's language and time zone. `label_params.target` captures the
   target kind, custom label (if any) and creation time; `target_params` holds
   one more target descriptor for a nested automatic name. Deeper names are
-  abbreviated by time. Custom labels still round-trip as text; LF-prefixed
-  JSON is reserved in storage and cannot be supplied by rename. The Web
+  abbreviated by time. Custom labels cannot contain a newline, so storage
+  reserves JSON starting with a newline for structured defaults. The Web
   catalog owns all three localized defaults, not the backend catalog.
 - A settled, idle return saves the present at most once and appends the switch
   in a single transaction. Invalidate in-memory state under admission after
@@ -104,22 +105,23 @@ an idle, settled boundary, without publishing a preview capsule or running a Tur
 ## B1 isolated guest gate
 
 On a disposable Incus regression guest with this exact checkout and test
-requirements installed, run from the checkout root (no running instance,
-real account, production home or model credentials needed):
+requirements installed, run from the checkout root in its own virtual environment
+(no running instance, real account, production home or model credentials needed):
 
 ```sh
 git rev-parse HEAD
 python -m pytest -q tests/test_context_return.py tests/test_restore_points.py tests/test_bot_conversation_reset.py
 ```
 
-Record the SHA and test summary. Require zero failures, errors or skips.
+Include the SHA and pytest summary in the lane report. Require exit code 0
+and no failures, errors or skipped tests in the summary.
 This runs real SQLite migrations, fork reservation, maintenance and a
 permanent Bot Session against deterministic fake providers. In particular,
 interrupting the auto-save after event insertion must leave the old head,
 labels and roots unchanged on reopen. On success, nested returns and a new
 condensing must preserve the chosen units; the queued input must run against
 the winning state. Detached wire bytes must match on all three protocols;
-no return operation can be dispatched. This is not the B2 end-to-end gate.
+no return operation can be dispatched on B1. This is not the B2 end-to-end gate.
 
 ## Conversation reads and the dormant route (B2)
 
@@ -145,8 +147,12 @@ Inherited context is not a fork's local message list.
   `vibe data query` gets the mask for every returned Session, including the
   example emitted by `earlier_record`. Connection-local views project
   `messages`, `transcript`, `turns`, digests and linked ledger rows. A Turn's
-  dispatch requires its accepted initial Delivery's visible Message. Raw
-  pre-return events (which can differ from the frozen copy) and unsequenced
+  dispatch requires its accepted initial Delivery's message. A saved model
+  input such as `agent_initiated` can anchor a Turn without creating a Chat
+  bubble. SQL recall includes saved model input and response IDs too. Linked
+  Show annotations follow the message; Session parentage uses only the origin
+  Run's lineage columns, even when that Run has no Delivery. Raw pre-return
+  events (which can differ from the frozen copy) and unsequenced
   traces are not exposed for returned Sessions. Direct physical reads of the
   covered tables, blobs and search index are refused while roots exist. Only
   fixed internal cache accounting reads physical observations, never a caller's
@@ -169,33 +175,40 @@ The floor is the **first published release containing both B1 and B2**
 Sessions, but refuses writes with `feature_off` behind the internal constant
 `RESTORE_POINT_RETURN_ENABLED = False`, independent of the Experimental setting.
 Exercise the enabled path only on a test guest. The one-line B3 flip may ship
-only in a **later** release; before cutting its candidate, replace TBD above
-with an existing floor tag. No compatibility epoch change.
+only in a **later** release. The lead replaces TBD with the tag exactly as
+published (`gh-v3.x.yrcN` or `v3.x.y`). **Release lane: stop if the field is
+still TBD or the tag does not exist. Do not cut the flip candidate.** No
+compatibility epoch change.
 
 Never roll back below the floor once a return exists. A pre-B1 binary ignores
 or cannot decode `context_return`, lacks the mask and may collect referenced
-versions. B1 protects roots but has no display/recall mask. Disabling the
+versions. In particular, `gh-v3.2.13rc7` has the 4-A maintenance sweep:
+it checks labels only and **can delete an active unlabelled version**. This
+is a known destructive path from code inspection, not a supported reader
+or a test to try on a real home. B1 protects roots but has no display/recall
+mask. Disabling the
 feature does not undo a return or make such a downgrade safe. Maintenance
 must always count active and fork roots, even without labels or with writes off.
 
-Release lane proofs:
+Release lane proofs (record each version, commit SHA, wheel SHA-256, message
+IDs, return event ID and sequence, version IDs and recomputed body hashes):
 
-- **Floor:** open a DB written by a candidate **with a return event** in the
-  floor binary. Read the Session, run one Turn, tick maintenance and verify
-  the referenced versions are intact.
-- **Flip:** upgrade a floor home to the flip release, return once, then use
-  the launcher to roll back to the floor and verify the restored Session.
-- **Below-floor probe (not a supported path):** start with a 3.2.12 stable
-  guest home, upgrade to the test flip, save, add a distinct Turn and return
-  with the default save. Record row IDs, active event/seq, version IDs and
-  hashes, the conversation list and detached wire. Launcher-rollback to 3.2.12
-  (repeat separately for rc6 if applicable). Record compatible open or refusal,
-  visible list, what a new Turn actually sends or why it fails, maintenance and
-  slimming effects and every inserted, rewritten or deleted row. Unknown
-  non-null context event types may stop a legacy reader before any send; do not
-  assume it projects all messages. Re-upgrade and check original records, both
-  versions, active base plus any new suffix and another working Turn. Stop and
-  report destruction or persistent damage. Never run this on a real home.
+1. **Floor.** Open a candidate DB **with a return event** in the floor
+   binary. Read the Session, run one Turn and tick maintenance.
+   **Pass:** the same messages appear on open, the Turn completes and the
+   referenced version IDs and hashes remain unchanged after maintenance.
+2. **Flip.** Upgrade a floor home to the flip release, return once and use
+   the launcher to roll back to the floor. **Pass:** the restored message
+   list and prepared bytes match, and the floor proof above passes.
+3. **Below floor (unsupported).** Follow steps 2 and 4 below, separately
+   for `stable` (3.2.12) and `rc6`. Save, add a distinct Turn and return once
+   with the default save. On launcher rollback record:
+   - compatible open or refusal and the visible conversation;
+   - what the new Turn sends or why it fails (an unknown event may prevent
+     any send, even if the conversation shows abandoned messages);
+   - all inserts, rewrites and deletions, including maintenance and slimming;
+   - after re-upgrade, the original records, versions, active base and suffix,
+     and the next Turn. Apply the stop rules in step 5. Never use a real home.
 
 ## Disposable guest runbook
 
@@ -205,6 +218,12 @@ Release lane proofs:
    home, a paired account, real provider credentials or the installed service.
    Keep the proof inside the guest. Use Linux, Python 3.12+ without `-O`,
    `git`, and separate non-editable installs with matching source trees.
+   First run the B1 pytest command above on this checkout. It includes
+   `test_fork_cuts_outlive_returns_and_last_label_gc` and
+   `test_slim_and_retention_cannot_break_active_suffix`: deletion of the last
+   label, fork roots and an archived Session with a real signature eligible
+   for slimming without root protection. The installed-wheel cases below
+   deliberately keep both labels; they are not proof of these edge cases.
 2. Record the commit/tag and SHA-256 of every wheel. Use the normal candidate
    wheel from this head for `forward`, a second fresh installation of that
    same dormant wheel for `reader` in the floor rehearsal, and verified
@@ -220,18 +239,20 @@ Release lane proofs:
    source directories supply the matching `tests/` and release probe only.
    Run this head's script from its checkout. Each invocation creates a new
    private fixture in `/tmp`, retains it for diagnosis, and accepts no home
-   or service address. Save the JSON lines and errors separately per case;
-   check the exit status, not just the last line of a pipeline.
+   or service address. Use a private output directory. Give the lead the
+   paths to both logs per case, exit codes, `guest.evidence` paths and wheel
+   hashes. Do not publish raw logs or fixtures.
 
    ```sh
+   umask 077
    python3 scripts/restore_point_guest.py roundtrip --simulate-flip \
-     --forward /proof/forward /src/head VERSION
+     --forward /proof/forward /src/head VERSION >roundtrip.out 2>roundtrip.err; echo $?
    python3 scripts/restore_point_guest.py floor --simulate-flip \
-     --forward /proof/forward /src/head VERSION --reader /proof/reader /src/head VERSION
+     --forward /proof/forward /src/head VERSION --reader /proof/reader /src/head VERSION >floor.out 2>floor.err; echo $?
    python3 scripts/restore_point_guest.py stable --simulate-flip \
-     --forward /proof/forward /src/head VERSION --reader /proof/stable /src/stable 3.2.12
+     --forward /proof/forward /src/head VERSION --reader /proof/stable /src/stable 3.2.12 >stable.out 2>stable.err; echo $?
    python3 scripts/restore_point_guest.py rc6 --simulate-flip \
-     --forward /proof/forward /src/head VERSION --reader /proof/rc6 /src/rc6 3.2.13rc6
+     --forward /proof/forward /src/head VERSION --reader /proof/rc6 /src/rc6 3.2.13rc6 >rc6.out 2>rc6.err; echo $?
    ```
 
    `--simulate-flip` is a test-runner patch scoped to the forward scenario
@@ -253,26 +274,35 @@ Release lane proofs:
    counts or token estimates. A and B must differ, each return must exactly
    reproduce its saved pair, beta must vanish then reappear, and the second
    return must create no duplicate. Verify printed lengths and hashes; do not
-   publish the private request files.
+   publish the private request files. In the output `A` and `returned A`
+   have `earlier-alpha`; `B` and `returned B` also have `abandoned-beta`.
 4. **Rollbacks.** Seed a permanent Bot home in the reader. Use the atomic
    launcher selection for each generation, an isolated interpreter, service
    registry preparation and an actual launcher CLI read. Run through the
    **first** return only. Repoint to the reader, record version, revision,
    event/sequence, roots, hashes, displayed markers, detached preview and
    every request reaching the scripted provider (or terminal refusal and
-   request count). Run retention, version maintenance where available and
-   online slimming. Repoint forward, inspect again, run another Turn and
+   request count). Run retention with a synthetic 2099 clock and one-day
+   cutoff, version maintenance where available and online slimming. Expect
+   expiration of unsequenced tool-call traces, not model events. Repoint
+   forward, inspect again, run another Turn and
    repeat maintenance. Check the per-table/row/column deltas, including
    startup and CLI effects. Inspect unexpected changes even on exit zero.
-5. **Pass** requires exit zero and `passed` for each required case, intact
-   old records, root and both decodable versions, and working restored A plus
+5. **Pass** requires exit zero and a final `passed` line for **all four**
+   cases (`roundtrip`, `floor`, `stable`, `rc6`). An `unsupported` rollback
+   on stable or rc6 still requires the re-upgrade and final `passed` line.
+   Require intact old records, root and both decodable versions, and working restored A plus
    accepted suffix on upgrade, never beta. The floor must open, refuse a new
    return, show A, send A plus the new input, and keep that history through
    maintenance. Below-floor display or send may differ: record exactly what
    happened, including a known incompatible open or an unknown-event refusal
    before send. A refusal is not evidence that beta was sent. A missing proof,
-   unexplained refusal, lost or rewritten history, damaged root or incorrect
-   upgraded request **stops the gate**. Keep the fixture private, report to
-   the lead and investigate; do not edit rows or retry on a real instance.
+   unexplained refusal, lost root, hash mismatch or incorrect upgraded request
+   **stops the gate**. So does any update or deletion of an existing row in
+   `messages`, `agent_events`, `session_turns`, `message_deliveries`,
+   `restore_points`, `context_versions`, `context_roots`, `context_message_epochs`
+   or `payload_blobs`, except deletion of expired unsequenced `tool_call`
+   traces reported as `expired_tool_trace`. Stop, keep the fixture private and intact, and report
+   the evidence path to the lead. Do not edit rows or retry on a real instance.
    If damage is confirmed, document it here before proceeding. Once evidence
    is accepted, release and delete only this temporary target via the runner.

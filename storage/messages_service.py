@@ -1258,10 +1258,15 @@ def list_session_messages(
         authorization_context is not None
         and require_instance_role(authorization_context, "viewer").can_manage_instance
     )
-    membership = context_visibility.visible(_mask, messages)
+    allowed = list(types) if types is not None else None
+    # Activity explicitly requests non-transcript rows. Chat does not. A
+    # kept hidden Turn input may still center the window on its reply.
+    context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
+    membership = context_visibility.visible(_mask, messages, context=context)
+    anchor_membership = context_visibility.visible(_mask, messages, context=True)
     query = select(messages).where(messages.c.session_id == session_id, *membership)
-    if types is not None:
-        query = query.where(messages.c.type.in_(list(types)))
+    if allowed is not None:
+        query = query.where(messages.c.type.in_(allowed))
     effective_limit = min(max(int(limit), 1), 500)
     if around_id or around_native_id or around_turn_id or around_run_id:
         # Window centered on a specific message (deep-link / search jump). Resolve
@@ -1287,7 +1292,7 @@ def list_session_messages(
             if anchor_id is not None:
                 anchor = conn.execute(
                     select(order_value).where(
-                        messages.c.id == anchor_id, messages.c.session_id == session_id, *membership
+                        messages.c.id == anchor_id, messages.c.session_id == session_id, *anchor_membership
                     )
                 ).scalar_one_or_none()
         if anchor is None and around_turn_id:
@@ -1304,7 +1309,7 @@ def list_session_messages(
             if anchor_id is not None:
                 anchor = conn.execute(
                     select(order_value).where(
-                        messages.c.id == anchor_id, messages.c.session_id == session_id, *membership
+                        messages.c.id == anchor_id, messages.c.session_id == session_id, *anchor_membership
                     )
                 ).scalar_one_or_none()
         if anchor is None and around_run_id:
@@ -1332,7 +1337,7 @@ def list_session_messages(
             if anchor_id is not None:
                 anchor = conn.execute(
                     select(order_value).where(
-                        messages.c.id == anchor_id, messages.c.session_id == session_id, *membership
+                        messages.c.id == anchor_id, messages.c.session_id == session_id, *anchor_membership
                     )
                 ).scalar_one_or_none()
         if anchor is None:

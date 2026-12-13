@@ -254,7 +254,12 @@ async def test_dormant_dispatch_busy_and_stale(engine, session, transcript, mana
     pid = _save(engine, session)
     data = {"session_id": session, "action": "return", "payload": {"point_id": pid, "save_present": True},
             "language": "zh", "caller": {"kind": "local"}}
-    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", False)
+    # The shipped build must stay dormant until a published rollback reader
+    # has been named. A later release may exercise both sides of the gate.
+    if 'FLOOR_TAG: TBD' in (Path(__file__).parents[1] / 'docs/plans/vibey-restore-points.md').read_text(encoding='utf-8'):
+        assert service.RESTORE_POINT_RETURN_ENABLED is False
+    else:
+        monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", False)
     monkeypatch.setenv("RESTORE_POINT_RETURN_ENABLED", "true")
     assert (await service.handle(manager, {**data, "caller": None}))["code"] == "not_owner"
     assert (await service.handle(manager, data))["code"] == "feature_off"

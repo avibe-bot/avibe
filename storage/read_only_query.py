@@ -80,7 +80,7 @@ RECALL_VIEWS = {
     "sessions": (
         "SELECT s.id AS session_id, s.title, s.agent_name, s.agent_backend AS backend, s.model, "
         "s.status, s.workdir, s.created_at, s.last_active_at, "
-        "(SELECT r.source_actor FROM agent_runs r WHERE r.session_id = s.id AND r.source_kind = 'agent' "
+        "(SELECT r.source_actor FROM main.agent_runs r WHERE r.session_id = s.id AND r.source_kind = 'agent' "
         "AND r.session_policy IN ('none', 'create', 'fork') ORDER BY r.created_at, r.id LIMIT 1) "
         "AS parent_session_id "
         "FROM agent_sessions s"
@@ -280,7 +280,7 @@ def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
             # agent_events, so roles below Member cannot query that table wholesale.
             if action == sqlite3.SQLITE_FUNCTION and recall.denies_function(arg2, source):
                 verdict = sqlite3.SQLITE_DENY
-            elif action == sqlite3.SQLITE_READ and recall.denies(arg1, db_name, source):
+            elif action == sqlite3.SQLITE_READ and recall.denies(arg1, arg2, db_name, source):
                 verdict = sqlite3.SQLITE_DENY
             elif (not allow_skill_statistics and action == sqlite3.SQLITE_READ
                     and arg1 in {"skill_usage_daily", "skill_catalogs", "agent_events", "payload_blobs"}):
