@@ -51,11 +51,11 @@ Rules:
 
 Common commands:
 
-Generate a password into a new Standard login entry, then use it by name without viewing it. Use generation only when the application accepts a user-chosen random credential; it cannot invent a vendor-issued API key:
+Generate a password into a new Standard entry and use it by name without viewing it (only when the app accepts a user-chosen random credential; never for vendor-issued API keys):
 `vibe vault generate LOGIN --field password --length 32 --no-lookalikes --description 'Automation login' --tag automation`
 `vibe vault run --env PASSWORD=LOGIN.password -- python login.py`
 
-The password default is 24 characters (8..100 for both Agent and user generation); letters are always enabled, digits and symbols are enabled unless `--no-digits` / `--no-symbols` is supplied, and lookalikes are allowed unless `--no-lookalikes` is supplied. No plaintext is printed. `--length` and the three password flags are invalid with hex/base64, even if another caller explicitly sends false for a password-only option.
+Password default: 24 chars (8..100 for Agent and user); letters always on, digits/symbols on unless `--no-digits`/`--no-symbols`, lookalikes allowed unless `--no-lookalikes`. No plaintext is printed; `--length` and those flags are invalid with hex/base64 (even explicit false).
 
 New Avibe requires avault >=0.1.14 for **every** generation recipe, including passwords of 12 or more characters and hex/Base64. An older Avibe keeps its shipped 12-character Agent floor and 0.1.13 capability behavior: updating the binary alone does not relax that Avibe's admission. Wait for the approved Avibe/dependency update, not a script, truncation, or offline fallback.
 
@@ -65,20 +65,22 @@ Add a new random field to that Standard entry, or create a separate Base64 secre
 
 Hex is lowercase; Base64 uses standard padded encoding without line wrapping. Both default to 32 random bytes (16..64), and `--bytes` is invalid for passwords. Metadata flags `--description`, `--tag`, `--skill`, `--allow-host`, `--fetch-auth`, and `--auth-name` use the same replacement/preservation semantics as `vibe vault edit`; omitted metadata is preserved. The result contains the same masked secret row as `list` plus an operation-level `generated` summary. It never returns the generated value.
 
-Request that the user add a missing static secret. `spec-json` may contain only non-secret prefill metadata; the actual secret value is entered by the user in the browser:
+Request a missing static secret (`--spec-json` holds non-secret prefill only; the user enters the value in the browser):
 `vibe vault request OPENAI_API_KEY --reason 'Need OpenAI API access' --spec-json '{"kind":"static","protection":"protected","description":"OpenAI API key","tags":["openai","prod","skill:model-work"],"policy":{"allowed_hosts":["api.openai.com"],"auth":{"type":"bearer"}}}'`
 
-A request may suggest a generator preset for an application that accepts a user-chosen secret. This is only a hint: the user chooses whether to generate and save, for either tier. Passwords default to 24 characters (8–100, chosen by the user); hex and standard padded Base64 default to 32 random bytes (16–64). Do not use a generator to invent a third-party API key:
+A request may suggest a generator preset for a user-chosen secret (same password/hex/Base64 defaults and bounds as `generate`; hint only—the user chooses whether to generate and save, for either tier; never for a third-party API key):
 `vibe vault request APP_SECRET --reason 'Configure the app signing secret' --spec-json '{"generate":{"type":"hex","bytes":32}}'`
 
-Request a multi-field login item with a password default. These are field names only, never values:
+Request a multi-field login item with a password default (field names only, never values):
 `vibe vault request GITHUB_LOGIN --reason 'Log in to GitHub' --spec-json '{"protection":"protected","fields":["username","password","totp"],"default_field":"password"}'`
 
-A `totp` field is ordinary stored secret material in this version, not a generated one-time code.
+A `totp` field stores the secret seed; it is not a generated one-time code.
 
-For a missing keypair/signing key, ask the user to create a keypair secret in the Vault UI; do not request or store private-key material as a static secret.
+Temporary secrets: for a value needed for one job, `vibe vault request NAME --temp [MINUTES]` (5 to 1440, default 15). The user fills a one-time form and the secret deletes itself that many minutes after they save it. Use it with `vault run` or `vault fetch` only; `inject` is refused. After it expires, request it again if the job still needs it; when done early, `vibe vault release NAME`. It is no stronger than a Standard secret and never a substitute for a Protected one.
 
-On Avibe Web chat, a lighter manual prompt can mention the missing secret as a clickable placeholder in your reply, for example `$<OPENAI_API_KEY>`. The user can click it and fill the secret from Web chat. This has no reason or structured prefill metadata; use `vibe vault request` when those are needed.
+For a missing keypair/signing key, ask the user to create one in the Vault UI; never request or store private keys as static secrets.
+
+In Avibe Web chat, `$<OPENAI_API_KEY>` renders a clickable placeholder for manual entry without reason or prefill metadata; use `vibe vault request` when those are needed.
 
 List or find existing Vault entries:
 `vibe vault list`
