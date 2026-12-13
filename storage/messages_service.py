@@ -38,7 +38,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history
+from storage import assistant_history, context_visibility
 from storage.db import escape_sql_like
 from storage.models import (
     agent_runs,
@@ -500,9 +500,11 @@ def _readable_session_filter(conn, scope_ids, include_visible_bots):
     return in_scope
 
 
+@context_visibility.masked
 def search_messages(
     conn: Connection,
     *,
+    _mask=None,
     query: str,
     platform: str = "avibe",
     types: Optional[Iterable[str]] = None,
@@ -589,7 +591,7 @@ def search_messages(
                     .join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
                     .join(scope_settings, scope_settings.c.scope_id == agent_sessions.c.scope_id, isouter=True)
                 )
-                .where(message_rows.c.platform == platform)
+                .where(message_rows.c.platform == platform, *context_visibility.visible(_mask, message_rows))
                 .where(message_rows.c.type.in_(type_list))
                 .where(message_rows.c.content_text.is_not(None))
                 .where(message_rows.c.content_text.ilike(f"%{like}%", escape="\\"))
@@ -785,9 +787,11 @@ def _is_searchable_transcript_row(
     return True
 
 
+@context_visibility.masked
 def find_in_session(
     conn: Connection,
     *,
+    _mask=None,
     session_id: str,
     query: str,
     types: Optional[Iterable[str]] = None,
@@ -821,7 +825,7 @@ def find_in_session(
             messages.c.metadata_json,
         )
         .where(messages.c.session_id == session_id)
-        .where(messages.c.type.in_(type_list))
+        .where(messages.c.type.in_(type_list), *context_visibility.visible(_mask, messages))
         .order_by(order_value.asc(), messages.c.id.asc())
     )
 
@@ -1202,9 +1206,11 @@ def set_quick_reply_chosen(conn: Connection, session_id: str, message_id: str, c
     return True
 
 
+@context_visibility.masked
 def list_session_messages(
     conn: Connection,
     *,
+    _mask=None,
     session_id: str,
     after_id: Optional[str] = None,
     before_id: Optional[str] = None,
@@ -1252,7 +1258,8 @@ def list_session_messages(
         authorization_context is not None
         and require_instance_role(authorization_context, "viewer").can_manage_instance
     )
-    query = select(messages).where(messages.c.session_id == session_id)
+    membership = context_visibility.visible(_mask, messages)
+    query = select(messages).where(messages.c.session_id == session_id, *membership)
     if types is not None:
         query = query.where(messages.c.type.in_(list(types)))
     effective_limit = min(max(int(limit), 1), 500)
@@ -1266,7 +1273,7 @@ def list_session_messages(
         anchor_id = around_id
         anchor = conn.execute(
             select(order_value).where(
-                messages.c.id == anchor_id, messages.c.session_id == session_id
+                messages.c.id == anchor_id, messages.c.session_id == session_id, *membership
             )
         ).scalar_one_or_none()
         if anchor is None and around_native_id:
@@ -1280,7 +1287,7 @@ def list_session_messages(
             if anchor_id is not None:
                 anchor = conn.execute(
                     select(order_value).where(
-                        messages.c.id == anchor_id, messages.c.session_id == session_id
+                        messages.c.id == anchor_id, messages.c.session_id == session_id, *membership
                     )
                 ).scalar_one_or_none()
         if anchor is None and around_turn_id:
@@ -1297,7 +1304,7 @@ def list_session_messages(
             if anchor_id is not None:
                 anchor = conn.execute(
                     select(order_value).where(
-                        messages.c.id == anchor_id, messages.c.session_id == session_id
+                        messages.c.id == anchor_id, messages.c.session_id == session_id, *membership
                     )
                 ).scalar_one_or_none()
         if anchor is None and around_run_id:
@@ -1325,7 +1332,7 @@ def list_session_messages(
             if anchor_id is not None:
                 anchor = conn.execute(
                     select(order_value).where(
-                        messages.c.id == anchor_id, messages.c.session_id == session_id
+                        messages.c.id == anchor_id, messages.c.session_id == session_id, *membership
                     )
                 ).scalar_one_or_none()
         if anchor is None:
@@ -1419,7 +1426,7 @@ def list_session_messages(
     if before_id:
         order_value = transcript_order_value()
         anchor = conn.execute(
-            select(order_value).where(messages.c.id == before_id)
+            select(order_value).where(messages.c.id == before_id, messages.c.session_id == session_id, *membership)
         ).scalar_one_or_none()
         if anchor is not None:
             query = query.where(
@@ -1453,7 +1460,7 @@ def list_session_messages(
     if after_id:
         order_value = transcript_order_value()
         anchor = conn.execute(
-            select(order_value).where(messages.c.id == after_id)
+            select(order_value).where(messages.c.id == after_id, messages.c.session_id == session_id, *membership)
         ).scalar_one_or_none()
         if anchor is not None:
             query = query.where(
@@ -1674,10 +1681,12 @@ def unread_counts_by_session(
     return counts
 
 
+@context_visibility.masked
 def session_unread_summary(
     conn: Connection,
     session_id: str,
     *,
+    _mask=None,
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
     include_visible_bots: bool = False,
@@ -1685,9 +1694,9 @@ def session_unread_summary(
 ) -> dict[str, Any]:
     """Return ``{"unread_count": int, "first_unread_message_id": str | None}`` for one Session.
 
-    Uses the exact same unread predicates, platform filter, archive/visibility
-    exclusions, and reader visibility rules as :func:`unread_counts_by_session`
-    so the jump chip count always matches the Session badge count.
+    Uses the same unread predicates, platform filter, archive/visibility
+    exclusions and reader rules as the Session badge. Restrict the jump
+    target and its count to the current conversation, not Inbox history.
     ``first_unread_message_id`` is the earliest unread message in transcript
     order (``(transcript_order_value(), id)``), even when it lies outside the
     loaded tail window.
@@ -1702,6 +1711,7 @@ def session_unread_summary(
     readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
     base_filters = [
         messages.c.session_id == session_id,
+        *context_visibility.visible(_mask, messages),
         _session_not_excluded(),
         _unread_platform_filter(platform),
     ]

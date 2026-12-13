@@ -5627,6 +5627,7 @@ def _restore_point_path(path: str) -> bool:
 @app.get(_POINTS, include_in_schema=False)
 @app.post(_POINTS, include_in_schema=False)
 @app.post(_POINTS + "/preview-return", include_in_schema=False)
+@app.post(_POINTS + "/return", include_in_schema=False)
 @app.patch(_POINTS + "/{point_id}", include_in_schema=False)
 @app.delete(_POINTS + "/{point_id}", include_in_schema=False)
 async def restore_points_api(starlette_request: FastAPIRequest):
@@ -5658,6 +5659,12 @@ async def restore_points_api(starlette_request: FastAPIRequest):
             action = {"GET": "list", "PATCH": "rename", "DELETE": "delete", "POST": "create"}[request.method]
             if request.method == "POST" and request.path.endswith("/preview-return"):
                 action = "preview-return"
+            elif request.method == "POST" and request.path.endswith("/return"):
+                from core.handlers.restore_points import RESTORE_POINT_RETURN_ENABLED
+
+                if not RESTORE_POINT_RETURN_ENABLED:
+                    return refuse("feature_off")
+                action = "return"
             payload = request.json if request.method in {"POST", "PATCH"} else {}
             if payload is None and action == "create" and not request.has_body:
                 payload = {}

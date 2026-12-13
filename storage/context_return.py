@@ -1,4 +1,4 @@
-"""Internal, transaction-only return engine. No API or IPC entry point."""
+"""Transaction-only return engine. The controller owns authorization and the release gate."""
 from __future__ import annotations
 
 from sqlalchemy.engine import Connection, Engine

@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from config import paths
 from storage.cache_metrics import CACHE_VIEWS, cache_observation, upload_receipts
+from storage.context_recall import Recall
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.models import MESSAGE_TURN_ID_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
@@ -61,7 +62,8 @@ _COLUMNS_HINT = "Read a table's columns with PRAGMA table_info(<table>)."
 # names (a ``sessions`` table, a ``role`` column) and missing the shape of the real
 # tables: an Agent's reply is a ``result`` row, not ``type='agent'``, and a Turn's
 # input lives on ``session_turns``. They are TEMP views of this connection only, so
-# they add nothing to the database, and the raw tables stay queryable.
+# they add nothing to the database. Returned conversations shadow physical
+# rows through context_recall before any of these views bind their sources.
 #
 # ``turns`` compares the indexed turn id with ``+t.id``: a TEXT-affinity column on
 # the right would apply its affinity to the indexed expression and turn every
@@ -196,6 +198,12 @@ def run_read_only_query(
     step_limit: int = DEFAULT_QUERY_STEP_LIMIT,
     user_context=None,
 ) -> QueryResult:
+    return _query(sql, page_request=page_request, db_path=db_path, step_limit=step_limit,
+                  user_context=user_context, conversation=True)
+
+
+def _query(sql: str, *, page_request, db_path, user_context, conversation: bool,
+           step_limit: int = DEFAULT_QUERY_STEP_LIMIT) -> QueryResult:
     from storage.resource_access_service import resolve_resource_access_context
 
     allow_skill_statistics = resolve_resource_access_context(user_context).can_manage_instance
@@ -204,8 +212,9 @@ def run_read_only_query(
     if db_path is None:
         ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
     uri = f"file:{quote(str(resolved_db_path), safe='/')}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, cached_statements=0)
     conn.row_factory = sqlite3.Row
+    recall = None
     steps = 0
     denials: list[tuple[int, str | None]] = []
     function_errors: list[tuple[str, str]] = []
@@ -248,6 +257,9 @@ def run_read_only_query(
         conn.create_function("cache_valuation", 4, reporting("cache_valuation", cache_valuation))
         # TEMP objects live in this connection only, so a read-only database still
         # takes them; they must exist before query_only and the authorizer forbid it.
+        # Pin the presence check, membership lookups and results to one WAL snapshot.
+        conn.execute('BEGIN')
+        recall = Recall(conn, conversation=conversation)
         for name, select in RECALL_VIEWS.items():
             if name == "skill_events" and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_catalogs'"
@@ -257,12 +269,20 @@ def run_read_only_query(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payload_blobs'"
             ).fetchone():
                 select = tool_calls_view(blobs_available=False)
-            conn.execute(f"CREATE TEMP VIEW {name} AS {select}")
+            recall.view(name, select)
         conn.execute("PRAGMA query_only = ON")
+
         def authorize(action, arg1, arg2, db_name, source):
+            if action == sqlite3.SQLITE_READ and recall.lookup(arg1, db_name, source):
+                # Only the mask's fixed, bound main-table seeks, never user SQL.
+                return sqlite3.SQLITE_OK
             # SQL has no resource-row filter. Raw Skill observations share
             # agent_events, so roles below Member cannot query that table wholesale.
-            if (not allow_skill_statistics and action == sqlite3.SQLITE_READ
+            if action == sqlite3.SQLITE_FUNCTION and recall.denies_function(arg2, source):
+                verdict = sqlite3.SQLITE_DENY
+            elif action == sqlite3.SQLITE_READ and recall.denies(arg1, db_name, source):
+                verdict = sqlite3.SQLITE_DENY
+            elif (not allow_skill_statistics and action == sqlite3.SQLITE_READ
                     and arg1 in {"skill_usage_daily", "skill_catalogs", "agent_events", "payload_blobs"}):
                 verdict = sqlite3.SQLITE_DENY
             else:
@@ -298,6 +318,8 @@ def run_read_only_query(
         hint = _error_hint(conn, statement, message, denials)
         raise ReadOnlyQueryError(message, code=code, hint=hint) from exc
     finally:
+        if recall and recall.mask:
+            recall.mask.close()
         conn.close()
 
 

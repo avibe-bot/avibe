@@ -22,6 +22,17 @@ class Boundary:
     event_id: str
     version_id: str
 
+    @classmethod
+    def from_row(cls, sid, row) -> Boundary:
+        event, seq, raw, visibility = row
+        data = json.loads(raw)
+        if visibility != 'context' or data.get('version') != 1 or not isinstance(data.get('version_id'), str):
+            raise ValueError('Invalid context return')
+        return cls(sid, seq, event, data['version_id'])
+
+    def includes(self, mid, seq, epoch, saved) -> bool:
+        return (seq or 0) > self.seq or epoch == self.event_id or mid in saved
+
     def marker(self) -> ContextEntry:
         return ContextEntry(self.session_id, self.seq, "context_return", self.event_id,
                             payload={"version": 1, "version_id": self.version_id})
@@ -36,7 +47,7 @@ class Boundary:
 
 
 _SEEK = (
-    "SELECT id,context_seq,content_json,visibility FROM agent_events INDEXED BY ix_agent_events_session_type_context_seq "
+    "SELECT id,context_seq,content_json,visibility FROM main.agent_events INDEXED BY ix_agent_events_session_type_context_seq "
     "WHERE session_id = ? AND event_type = 'context_return' AND context_seq IS NOT NULL "
 )
 
@@ -49,10 +60,7 @@ def latest(conn: Connection, chain: Iterable[tuple[str, int | None]]) -> Boundar
             (member, bound) if bound is not None else (member,),
         ).first()
         if row:
-            data = json.loads(row.content_json)
-            if row.visibility != "context" or data.get("version") != 1 or not isinstance(data.get("version_id"), str):
-                raise ValueError("Invalid context return")
-            return Boundary(member, row.context_seq, row.id, data["version_id"])
+            return Boundary.from_row(member, row)
     return None
 
 
@@ -107,7 +115,7 @@ def display_rows(conn: Connection, sid: str, types):
         return list(rows.scalars())
     document, _ = boundary.read(conn)
     saved = set(document["display"])
-    return [mid for mid, seq, epoch in rows if mid in saved or (seq or 0) > boundary.seq or epoch == boundary.event_id]
+    return [mid for mid, seq, epoch in rows if boundary.includes(mid, seq, epoch, saved)]
 
 
 def base_rows(conn: Connection, chain, boundary: Boundary) -> dict[int, ContextEntry]:

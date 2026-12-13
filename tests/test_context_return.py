@@ -1,4 +1,4 @@
-"""B1 engine gate: isolated SQLite, fake providers, no callable operation."""
+"""Isolated return engine and dormant dispatch, with deterministic providers."""
 from __future__ import annotations
 
 import asyncio
@@ -105,7 +105,14 @@ async def test_agent_condensing_after_return_offers_only_frozen_and_new_inputs(e
     from tests.agent_core.agent.test_compaction import Host, Model, ROOMY, _fill_mind, _request, _v5, history, reader, tokens
     from tests.agent_core.fakes import FakeJobHost, FakeModelRouter, input_row
 
-    host = Host()
+    from modules.agents.vibey.context import VibeyContextHost
+
+    class RecordingHost(Host):
+        def user_messages(self, ids):
+            self.asked.append(list(ids))
+            return VibeyContextHost(engine, environment=lambda sid: {}).user_messages(ids)
+
+    host = RecordingHost()
     model = Model([*history(), [Done(assistant("after"))]], _fill_mind(tmp_path))
 
     async def run(value):
@@ -243,16 +250,25 @@ async def test_caps_pin_before_evict_and_rollback_after_event(engine, session, t
     assert _capture(engine, session).id == one.id
 
 
-async def test_no_dispatch_busy_and_stale(engine, session, transcript, manager, monkeypatch):
+async def test_dormant_dispatch_busy_and_stale(engine, session, transcript, manager, monkeypatch):
     pid = _save(engine, session)
     data = {"session_id": session, "action": "return", "payload": {"point_id": pid, "save_present": True},
             "language": "zh", "caller": {"kind": "local"}}
-    assert (await service.handle(manager, data))["code"] == "invalid_payload"
+    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", False)
+    monkeypatch.setenv("RESTORE_POINT_RETURN_ENABLED", "true")
+    assert (await service.handle(manager, {**data, "caller": None}))["code"] == "not_owner"
+    assert (await service.handle(manager, data))["code"] == "feature_off"
+    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", True)
+    for change in ({"save_present": 1}, {"save_present": None}, {"other": 0}, {"point_id": False}):
+        response = await service.handle(manager, {**data, "payload": {**data["payload"], **change}})
+        assert response["code"] == "invalid_payload"
+    assert (await service.handle(manager, {**data, "payload": {"point_id": pid}}))["code"] == "invalid_payload"
 
     async def back():
         return await service._return_to_point(manager, session, pid, save_present=True)
 
     owner = manager.in_flight[session] = object()
+    assert (await service.handle(manager, data))["code"] == "busy"
     with pytest.raises(PointError, match="busy"):
         await back()
     assert manager.in_flight.pop(session) is owner

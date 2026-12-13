@@ -1,0 +1,182 @@
+"""Readers are projections, never rewrites of the physical Turn or Delivery."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shlex
+
+import pytest
+
+from core.agent_core.ai.provider import Done
+from modules.agents.vibey.context import VibeyContextHost
+from storage import context_return, message_search_index, messages_service as messages, restore_points
+from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
+from tests.agent_core.fakes import assistant
+from tests.test_context_return import _condense, _turn, fork, transcript  # noqa: F401
+from tests.test_restore_points import _input, _save, engine, session  # noqa: F401
+from tests.test_vibey_agent import _Harness, _owner_settled
+
+
+def sql(engine, statement):
+    return run_read_only_query(statement, db_path=Path(engine.url.database), page_request=None).rows
+
+
+async def test_condensed_bot_roundtrip(engine):
+    from scripts.restore_point_guest import exercise
+    from config import paths
+
+    # Run only the synthetic in-process scenario here, never a launcher.
+    from core.handlers import restore_points as service
+    await exercise(paths.get_vibe_remote_dir(), engine, 'roundtrip', flip=not service.RESTORE_POINT_RETURN_ENABLED)
+
+
+async def test_dormant_floor_exercise(engine, monkeypatch):
+    from config import paths
+    from scripts.restore_point_guest import changes, exercise, ledger
+    from core.handlers import restore_points as service
+
+    db = Path(engine.url.database)
+    for stage in ('seed', 'switch', 'rollback', 'upgrade'):
+        before = ledger(db)
+        with monkeypatch.context() as patch:
+            patch.setattr(service, 'RESTORE_POINT_RETURN_ENABLED', False)
+            await exercise(paths.get_vibe_remote_dir(), engine, stage, flip=stage == 'switch')
+        if stage in ('rollback', 'upgrade'):
+            changes(stage, before, ledger(db))
+
+
+async def test_earlier_record_turn_dispatch_and_raw_ledger_share_membership(engine, session, transcript, tmp_path):
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(label))] for label in ('kept', 'abandoned', 'new')])
+
+    async def send(body):
+        request = h.request(body)
+        await h.agent.handle_message(request)
+        _owner_settled(engine, request)
+        return request.context.platform_specific['turn_token']
+
+    await send('kept input')
+    first = _save(engine, session)
+    turn = await send('abandoned input')
+    with engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO message_answer_operations VALUES (?, 'p', 'op', 'q', 'f', 'abandoned answer', NULL, NULL)", (session,))
+        conn.exec_driver_sql('INSERT INTO session_turn_replies VALUES (?,?,?)', (turn, 'abandoned reply', 'now'))
+        conn.exec_driver_sql('INSERT INTO agent_runs (id,run_type,status,session_id,message,metadata_json,created_at,updated_at) '
+                             "VALUES ('r','agent_run','succeeded',?,'abandoned run','{}','now','now')", (session,))
+    assert 'abandoned' in str(sql(engine, 'SELECT * FROM turns'))
+    switched = context_return.switch(engine, session, first, save_present=True)
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, False)
+    await send('new input')
+    host = VibeyContextHost(engine, environment=lambda sid: {})
+    example = host.earlier_record(session, 100).split('For example:\n')[1]
+    query = shlex.split(example)[4]
+    assert [r['substr(content_text,1,300)'] for r in sql(engine, query)] == ['kept input', 'new input']
+    assert sorted((r['input'], r['reply']) for r in sql(engine, 'SELECT * FROM turns')) == [
+        ('kept input', 'kept'), ('new input', 'new'),
+    ]
+    for name in ('messages', 'transcript', 'turns', 'session_turns', 'session_turn_replies', 'message_deliveries',
+                 'message_answer_operations', 'agent_events', 'agent_runs', 'sessions', 'digests',
+                 'cache_requests', 'tool_calls', 'skill_events'):
+        assert 'abandoned' not in str(sql(engine, f'SELECT * FROM {name}')), name
+    for query in ["SELECT returned('other')", 'SELECT * FROM main.messages', 'SELECT count(*) FROM main.messages',
+                  'WITH messages AS (SELECT * FROM main.messages) SELECT * FROM messages',
+                  'WITH turns AS (SELECT * FROM main.session_turns) SELECT * FROM turns',
+                  'SELECT * FROM main.agent_events', 'SELECT * FROM main.message_deliveries',
+                  'SELECT * FROM main.agent_runs', 'SELECT * FROM payload_blobs', 'SELECT * FROM context_versions',
+                  'SELECT * FROM main.message_answer_operations', 'SELECT * FROM message_search_documents',
+                  'SELECT * FROM context_message_epochs', 'SELECT * FROM context_roots']:
+        with pytest.raises(ReadOnlyQueryError, match='prohibited|authorized'):
+            sql(engine, query)
+    from datetime import datetime, timezone
+    from core.handlers.cache_metrics import report
+    from vibe.authorization import instance_owner_context
+    for creation_window in (False, True):
+        report(since=datetime(2026, 1, 1, tzinfo=timezone.utc), until=datetime(2026, 1, 2, tzinfo=timezone.utc),
+               session_id=session, model=None, user_context=instance_owner_context(),
+               db_path=Path(engine.url.database), creation_window=creation_window)
+    plan = sql(engine, "EXPLAIN QUERY PLAN SELECT reply FROM turns WHERE session_id='x'")
+    assert any('SEARCH' in r['detail'] and 'ix_messages_turn_id' in r['detail'] for r in plan), plan
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql('SELECT dispatch_text FROM session_turns WHERE id=?', (turn,)).scalar() == 'abandoned input'
+        restore_points.set_enabled(conn, True)
+    context_return.switch(engine, session, switched['saved_point_id'], save_present=False)
+    assert sorted(r['input'] for r in sql(engine, 'SELECT * FROM turns')) == ['abandoned input', 'kept input']
+
+
+async def test_display_mask_before_windows_limits_index_fallback_and_fork(engine, session, transcript, fork):
+    await _turn(engine, transcript, session, 'common ancient')
+    await _turn(engine, transcript, session, 'recent')
+    await _condense(transcript, session, 'active memo')
+    first = _save(engine, session)
+    hidden = await _turn(engine, transcript, session, 'common hidden')
+    with engine.begin() as conn:
+        late = messages.append(conn, scope_id=None, session_id=session, platform='avibe', native_message_id='native',
+                               author='agent', message_type='notify', text='hidden notice')['id']
+    saved = context_return.switch(engine, session, first, save_present=True)['saved_point_id']
+    child = fork(session)
+    own = _input(engine, child, 'child local')
+    suffix = _input(engine, session, 'suffix')
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET created_at='2000-01-01T00:00:00Z' WHERE id=?", (suffix,))
+        restore_points.remove(conn, session, first)
+        restore_points.set_enabled(conn, False)
+    for indexed in (False, True):
+        if indexed:
+            for _ in range(8):
+                status = message_search_index.run_batch(engine)
+                if status != 'pending':
+                    break
+            assert status in ('idle', 'unsupported')
+        with engine.connect() as conn:
+            def page(**options):
+                return messages.list_session_messages(conn, session_id=session, types=messages.TRANSCRIPT_TYPES, **options)
+
+            assert [m['text'] for m in page()['messages']] == [
+                'suffix', 'common ancient', 'answer common ancient', 'recent', 'answer recent',
+            ]
+            assert [m['id'] for m in messages.list_session_messages(conn, session_id=child)['messages']] == [own]
+            assert page(tail=True, limit=1)['messages'][0]['text'] == 'answer recent'
+            assert messages.session_unread_summary(conn, session)['first_unread_message_id'] not in (hidden.row_id, late)
+            for anchor in ({'around_id': hidden.row_id}, {'around_id': late}, {'around_native_id': 'native'}):
+                assert page(**anchor) == {'messages': [], 'next_before_id': None, 'next_after_id': None}
+            head = page(limit=2)
+            assert len(page(after_id=head['next_after_id'])['messages']) == 3
+            assert messages.find_in_session(conn, session_id=session, query='hidden')['total'] == 0
+            assert messages.find_in_session(conn, session_id=session, query='common')['total'] == 2
+            assert messages.search_messages(conn, query='hidden')['total'] == 0
+            hits = messages.search_messages(conn, query='common', limit=1)
+            assert hits['total'] == 1 and 'ancient' in json.dumps(hits)
+    assert 'hidden' not in str(sql(engine, 'SELECT * FROM transcript'))
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+    context_return.switch(engine, session, saved, save_present=False)
+    with engine.connect() as conn:
+        assert messages.search_messages(conn, query='hidden')['total'] == 2
+        assert messages.search_messages(conn, query='suffix')['total'] == 0
+        assert messages.search_messages(conn, query='child local')['total'] == 1
+
+
+async def test_read_snapshot_is_pinned_before_first_return_and_never_cached(engine, session, transcript, monkeypatch):
+    from storage import context_visibility
+
+    await _turn(engine, transcript, session, 'first')
+    first = _save(engine, session)
+    await _turn(engine, transcript, session, 'later')
+    original = context_visibility.has_returns
+
+    def switch_after_check(db):
+        result = original(db)
+        assert not result
+        monkeypatch.setattr(context_visibility, 'has_returns', original)
+        context_return.switch(engine, session, first, save_present=False)
+        return result
+
+    with engine.connect() as conn:
+        monkeypatch.setattr(context_visibility, 'has_returns', switch_after_check)
+        assert 'later' in str(messages.list_session_messages(conn, session_id=session))
+        assert 'later' not in str(messages.list_session_messages(conn, session_id=session))
+        # A bad version cannot make the reader fall back to the unfiltered ledger.
+        with engine.begin() as writer:
+            writer.exec_driver_sql("UPDATE context_versions SET body=X'00'")
+        with pytest.raises(ReadOnlyQueryError):
+            sql(engine, 'SELECT * FROM messages')
