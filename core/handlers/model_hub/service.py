@@ -1810,6 +1810,11 @@ class ModelHubService:
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
         self._runtime_resume_task: asyncio.Task[None] | None = None
+        self._runtime_resume_authorized = False
+        self._runtime_resume_failed = False
+        self._runtime_resume_deferred = False
+        self._runtime_resume_retry_requested = False
+        self._runtime_resume_stopped = False
         self._background_discovery_task: asyncio.Task[None] | None = None
         self._background_discovery_stop: asyncio.Event | None = None
         # Process-local schedule state: an unchanged listing persists nothing,
@@ -2619,6 +2624,9 @@ class ModelHubService:
             # writer or native launch. Controller recovery preserves this gate.
             self.migration_blocked_backends.update(MODEL_HUB_NATIVE_BACKENDS)
             raise ModelHubError("migration_item_conflict", status=409) from None
+        if self._runtime_resume_stopped:
+            return
+        self._runtime_resume_authorized = True
         task = self._runtime_resume_task
         if task is None or task.done():
             self._runtime_resume_task = asyncio.create_task(
@@ -2627,24 +2635,51 @@ class ModelHubService:
             )
 
     async def _resume_runtime_intent(self) -> None:
-        try:
-            await self.reconcile_runtime_installation()
-            if not self.store.load().enabled:
-                return
-            # Preparing may download the engine. Like every demand path, it
-            # holds no lifecycle lock, so an explicit start or stop is served
-            # meanwhile instead of after the download.
-            await self._prepare_engine_for_demand()
-            async with self._runtime_lifecycle_lock:
-                # An explicit stop clears the intent; `stop()` retires this
-                # resume. Either way it must not start the engine.
-                if self._runtime_resume_task is not asyncio.current_task():
-                    return
+        while True:
+            self._runtime_resume_retry_requested = False
+            self._runtime_resume_failed = False
+            self._runtime_resume_deferred = False
+            try:
+                await self.reconcile_runtime_installation()
                 if not self.store.load().enabled:
                     return
-                await self._engine_call(self.adapter.start())
-        except Exception:
-            logger.exception("Model Hub runtime resume failed; the engine is prepared on demand")
+                # Preparing may download the engine. Like every demand path, it
+                # holds no lifecycle lock, so an explicit start or stop is served
+                # meanwhile instead of after the download.
+                await self._prepare_engine_for_demand()
+                async with self._runtime_lifecycle_lock:
+                    # An explicit stop clears the intent; `stop()` retires this
+                    # resume. Either way it must not start the engine.
+                    if self._runtime_resume_task is not asyncio.current_task():
+                        return
+                    if not self.store.load().enabled:
+                        return
+                    status = await self._engine_call(self.adapter.start())
+                    self._runtime_resume_retry_requested = False
+                    self._runtime_resume_failed = False
+                    self._runtime_resume_deferred = (
+                        getattr(status, "health", None) is EngineHealth.INSTALLING
+                    )
+                return
+            except Exception:
+                if (
+                    self._runtime_resume_retry_requested
+                    and not self._runtime_resume_stopped
+                    and self._runtime_resume_task is asyncio.current_task()
+                    and self.store.load().enabled
+                ):
+                    logger.info(
+                        "Model Hub runtime resume retrying after startup dependency reconcile"
+                    )
+                    continue
+                if (
+                    not self._runtime_resume_stopped
+                    and self._runtime_resume_task is asyncio.current_task()
+                    and self.store.load().enabled
+                ):
+                    self._runtime_resume_failed = True
+                logger.exception("Model Hub runtime resume failed; the engine is prepared on demand")
+                return
 
     async def _ensure_runtime_dependency(
         self,
@@ -2668,6 +2703,10 @@ class ModelHubService:
                 await await_owned_task(task)
             except Exception:
                 logger.warning("Native takeover remains pending during shutdown")
+        self._runtime_resume_stopped = True
+        self._runtime_resume_failed = False
+        self._runtime_resume_deferred = False
+        self._runtime_resume_retry_requested = False
         resume, self._runtime_resume_task = self._runtime_resume_task, None
         if resume is not None and not resume.done():
             # Drain rather than cancel: the installer runs in a worker thread
@@ -11050,14 +11089,44 @@ class ModelHubService:
         """Repair the lifecycle-required engine without changing run intent or adopting a candidate."""
 
         async with self._runtime_lifecycle_lock:
+            if not offline:
+                from core.avault_verification import clear_avault_verification_cache
+
+                clear_avault_verification_cache()
             await self.reconcile_runtime_installation()
             result = await self._ensure_runtime_dependency(
                 force=force,
                 offline=offline,
             )
+            enabled = self.store.load().enabled
+            result_health = getattr(getattr(result, "status", None), "health", None)
+            if self._runtime_resume_deferred and result_health is EngineHealth.OK:
+                self._runtime_resume_deferred = False
+            # Only retry a startup resume already authorized by custody recovery
+            # (never bypass failed native migration recovery or start an idle
+            # disabled runtime). Covers both UI startup reconcile and earlier
+            # controller-side avault repairs, as well as a deferred INSTALLING
+            # start whose post-install launch did not reach OK.
+            if (
+                not offline
+                and self._runtime_resume_authorized
+                and enabled
+                and not self._runtime_resume_stopped
+            ):
+                task = self._runtime_resume_task
+                if task is not None and not task.done():
+                    self._runtime_resume_retry_requested = True
+                elif self._runtime_resume_failed or (
+                    self._runtime_resume_deferred
+                    and result_health not in {EngineHealth.OK, EngineHealth.INSTALLING}
+                ):
+                    self._runtime_resume_task = asyncio.create_task(
+                        self._resume_runtime_intent(),
+                        name="model-hub-runtime-resume",
+                    )
             return runtime_dependency_payload(
                 result,
-                enabled=self.store.load().enabled,
+                enabled=enabled,
             )
 
     async def runtime_start(self) -> dict:
@@ -11075,6 +11144,10 @@ class ModelHubService:
                 self._engine_synced = False
             await self._prepare_engine_for_demand()
             status = await self._engine_call(self.adapter.start())
+            self._runtime_resume_failed = False
+            self._runtime_resume_deferred = (
+                getattr(status, "health", None) is EngineHealth.INSTALLING
+            )
             return _runtime_payload(status, enabled=True)
 
     async def runtime_stop(self) -> dict:
@@ -11104,6 +11177,9 @@ class ModelHubService:
                 updated.enabled = False
                 updated.runtime_default_applied = True
                 await self._save_projection_neutral(previous, updated)
+                self._runtime_resume_failed = False
+                self._runtime_resume_deferred = False
+                self._runtime_resume_retry_requested = False
                 return _runtime_payload(status, enabled=False)
 
     def migration_scan(self) -> dict:

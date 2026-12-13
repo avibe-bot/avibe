@@ -834,10 +834,24 @@ class EngineLifecycle:
                 # engine is selected without silently starting real-auth CPA.
                 pass
         except Exception as failure:
+            from vibe.model_hub_runtime.state import EngineCredentialHelperUnavailableError
+
             try:
                 self.supervisor.stop_for_activation()
             except Exception:
                 self.recovered = False
+                raise
+            if isinstance(failure, EngineCredentialHelperUnavailableError):
+                # The credential helper (avault) was unavailable before engine
+                # launch; the engine generation itself did not fail, so unwind
+                # the pending confirmation without quarantining or blocking it.
+                value = self._load()
+                if value is not None:
+                    value.update(pending=None, launch=None)
+                    self._save(value)
+                self._ready = True
+                self._status.update(state="idle", last_result=None, reason="avault_unavailable")
+                self.publish_status()
                 raise
             if self._infrastructure_failure(failure):
                 self.recovered = False
@@ -873,7 +887,11 @@ class EngineLifecycle:
                 except Exception:
                     self.recovered = False
                     raise
-                if previous is not None and not self._infrastructure_failure(rollback_failure):
+                if (
+                    previous is not None
+                    and not self._infrastructure_failure(rollback_failure)
+                    and not isinstance(rollback_failure, EngineCredentialHelperUnavailableError)
+                ):
                     self._quarantine(previous, value, type(rollback_failure).__name__)
                 value.update(pending=None, launch=None, blocked="engine_rollback_failed")
                 self._save(value)

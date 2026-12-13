@@ -340,6 +340,7 @@
     "avault": {
       "ready": "avault ready.",
       "missing": "avault is not installed. Build avault locally and put it on PATH, or set agents.avault.cli_path.",
+      "unverified": "The installed avault helper is not trusted by this version of Avibe. Connect to the internet and restart Avibe (or run 'vibe doctor repair avault --yes') to install a verified copy.",
       "installed": "avault {version} installed.",
       "noBuild": "no avault build for {platform}",
       "checksumMismatch": "avault download checksum verification failed.",

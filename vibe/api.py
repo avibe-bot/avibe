@@ -11606,6 +11606,30 @@ def install_avault(force: bool = False) -> dict:
         return result
 
 
+def _managed_avault_is_unverified() -> bool:
+    from core.avault_verification import managed_avault_path_is_unverified
+
+    target, _ = _avault_target()
+    if target is None:
+        return False
+    return managed_avault_path_is_unverified(_avault_managed_bin_path(target), target=target)
+
+
+def _has_unverified_avault_candidate() -> bool:
+    from core.avault_verification import has_unverified_avault_candidate
+
+    target, _ = _avault_target()
+    if target is None:
+        return False
+    return has_unverified_avault_candidate(_configured_avault_cli_path(), target=target)
+
+
+def _avault_missing_or_unverified_message() -> str:
+    if _has_unverified_avault_candidate():
+        return backend_t("dependencies.avault.unverified")
+    return backend_t("dependencies.avault.missing")
+
+
 def ensure_avault_installed(force: bool = False) -> dict:
     """Ensure avault is present.
 
@@ -11626,18 +11650,19 @@ def ensure_avault_installed(force: bool = False) -> dict:
         ready_minimum = _avault_ready_min_version()
         existing_is_ready = _version_at_least(existing_version, ready_minimum)
         can_managed_install_ready = _managed_avault_release_satisfies_ready_minimum()
-        # Never downgrade: keep an existing binary that is strictly newer than the
-        # managed pin, even under ``force``. ``force`` may still reinstall an equal
-        # or older managed version to repair a binary, but it must not replace a
-        # newer user/custom avault (e.g. 0.1.6) with the older managed release. A
-        # genuinely broken binary can't report a version, so it isn't matched here
-        # and still gets repaired below.
+        managed_unverified = _managed_avault_is_unverified()
+        replace_unverified_managed = managed_unverified and can_managed_install_ready
+        # Never downgrade a verified binary that is strictly newer than the
+        # managed pin, even under ``force``. An unverified binary in Avibe's
+        # managed path (e.g. left behind after rolling back from a newer release)
+        # is never treated as current even if another verified copy exists later
+        # on PATH, and is replaced with this release's pinned verified helper.
         existing_newer_than_pin = (
             existing_is_ready
             and _version_at_least(existing_version, AVAULT_VERSION)
             and not _version_at_least(AVAULT_VERSION, existing_version)
         )
-        if existing and existing_newer_than_pin:
+        if existing and existing_newer_than_pin and not replace_unverified_managed:
             return {
                 "ok": True,
                 "installed": True,
@@ -11651,7 +11676,7 @@ def ensure_avault_installed(force: bool = False) -> dict:
                 existing_version=existing_version,
                 required=ready_minimum,
             )
-        if existing and (
+        if existing and not replace_unverified_managed and (
             (existing_is_ready and (not force or not can_managed_install_ready))
             or (not existing_is_ready and not force and not can_managed_install_ready)
         ):
@@ -11663,13 +11688,17 @@ def ensure_avault_installed(force: bool = False) -> dict:
                 "version": existing_version,
             }
         needs_upgrade = bool(existing and not existing_is_ready and can_managed_install_ready)
-        result = install_avault(force=force or needs_upgrade)
+        result = install_avault(force=force or needs_upgrade or replace_unverified_managed)
         resolved, resolved_version = _resolve_avault_uncached()
         installed = bool(resolved)
         result["installed"] = installed
         result["version"] = resolved_version
         if "changed" not in result:
-            result["changed"] = installed and bool(result.get("ok")) and (not existing or force or needs_upgrade)
+            result["changed"] = (
+                installed
+                and bool(result.get("ok"))
+                and (not existing or force or needs_upgrade or replace_unverified_managed)
+            )
         result["path"] = resolved
         if result.get("ok") and not installed:
             result["ok"] = False
@@ -11723,8 +11752,10 @@ def refresh_avault_if_stale() -> dict:
     whole, not of the version alone.
     """
     status = _avault_status_uncached()
+    managed_unverified = _managed_avault_is_unverified()
     current = (
-        bool(status.get("installed"))
+        not managed_unverified
+        and bool(status.get("installed"))
         and status.get("status") == "ready"
         and _version_at_least(status.get("version"), AVAULT_VERSION)
     )
@@ -11772,6 +11803,8 @@ def _version_at_least(current: str | None, minimum: str) -> bool:
 def _require_avault_min_version(feature: str, minimum: str, *, managed_available: bool) -> None:
     status = avault_status()
     if not status.get("installed"):
+        if _has_unverified_avault_candidate():
+            raise AvaultPreHandoffError(backend_t("dependencies.avault.unverified"))
         raise AvaultPreHandoffError(f"avault is required for {feature}")
     version = status.get("version")
     if not _version_at_least(version, minimum):
@@ -11977,7 +12010,7 @@ def _avault_detail(proc: "subprocess.CompletedProcess") -> str:
 def _require_avault_path() -> str:
     path = _resolve_avault_cli_path()
     if not path:
-        raise AvaultPreHandoffError(backend_t("dependencies.avault.missing"))
+        raise AvaultPreHandoffError(_avault_missing_or_unverified_message())
     return path
 
 
@@ -11992,6 +12025,7 @@ def _prepare_verified_avault_launch(
     managed_available: bool = True,
 ):
     from core.avault_verification import (
+        AvaultStagingError,
         AvaultVerificationError,
         AvaultVersionTooOldError,
         prepare_verified_avault_launch,
@@ -12015,8 +12049,10 @@ def _prepare_verified_avault_launch(
         err = AvaultPreHandoffError(detail)
         err.minimum_version = exc.minimum_version  # type: ignore[attr-defined]
         raise err from exc
-    except AvaultVerificationError as exc:
+    except AvaultStagingError as exc:
         raise AvaultPreHandoffError(backend_t("dependencies.avault.missing")) from exc
+    except AvaultVerificationError as exc:
+        raise AvaultPreHandoffError(_avault_missing_or_unverified_message()) from exc
 
 
 def _avault_subprocess_env(
