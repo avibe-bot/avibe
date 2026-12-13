@@ -1254,20 +1254,164 @@ def test_trusted_channel_prepare_reads_untrusted_artifacts_and_uploads_new_trust
     assert "secrets." not in json.dumps(workflow["jobs"]["prepare"])
 
 
-def test_hosted_wire_runs_native_responses_loopback_regression_on_candidate() -> None:
+@pytest.mark.skipif(os.name == "nt", reason="hosted-wire runs bash on ubuntu-latest")
+def test_hosted_wire_runs_native_responses_loopback_regression_on_candidate(tmp_path) -> None:
+    import shlex
+    import subprocess
+    import sys
+
     workflow = _workflow()
     steps = workflow["jobs"]["hosted-wire"]["steps"]
     step = next(
         item for item in steps if item.get("name") == "Run native Responses loopback regression on the candidate"
     )
-    run = step["run"]
-    assert "scripts/model_hub_engine_qualification.py local-manifest" in run
-    assert '--manifest "$candidate_dir/model-hub-engine-manifest.json"' in run
-    assert '--asset-dir "$RUNNER_TEMP/candidate-assets"' in run
-    assert "bash scripts/ci_loopback_only.sh python -m pytest -m e2e_model_hub" in run
-    assert "tests/e2e/test_model_hub_native_responses_e2e.py" in run
-    assert "tests/e2e/test_model_hub_native_responses_e2e.py" in qualification.HARNESS_FILES
     upload_idx = next(i for i, item in enumerate(steps) if item.get("name") == "Upload hosted-wire evidence")
-    native_idx = steps.index(step)
-    assert native_idx < upload_idx
+    assert steps.index(step) < upload_idx
+
+    target = "tests/e2e/qualification_native_responses_e2e.py"
+    assert target in qualification.HARNESS_FILES
+    assert (ROOT / target).is_file()
+    # Non-auto-discovered filename so nightly/released-wheel `tests/e2e` discovery never imports it.
+    name = Path(target).name
+    assert not name.startswith("test_") and not name.endswith("_test.py")
+
+    # Execute the actual workflow step script with stubs to prove the env handoff and skip fail-closed gate.
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    capture_file = tmp_path / "invocations.jsonl"
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+
+    stub_py = tmp_path / "stub_python.py"
+    stub_py.write_text(
+        "import json, os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "rec = {'args': args, 'manifest_env': os.environ.get('VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH')}\n"
+        "with open(os.environ['STUB_CAPTURE'], 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(rec) + '\\n')\n"
+        "if args[:2] == ['scripts/model_hub_engine_qualification.py', 'local-manifest']:\n"
+        "    out = pathlib.Path(args[args.index('--output') + 1])\n"
+        "    out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    out.write_text('{}', encoding='utf-8')\n"
+        "elif args[:2] == ['scripts/model_hub_engine_qualification.py', 'check-junit']:\n"
+        "    sys.path.insert(0, os.environ['REAL_REPO_ROOT'])\n"
+        "    from scripts import model_hub_engine_qualification as q\n"
+        "    raise SystemExit(q.main(args[1:]))\n"
+        "else:\n"
+        "    raise SystemExit(f'unexpected python invocation: {args!r}')\n",
+        encoding="utf-8",
+    )
+    stub_bin = stub_dir / "python"
+    stub_bin.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(stub_py))} \"$@\"\n",
+        encoding="utf-8",
+    )
+    stub_bin.chmod(0o755)
+
+    loopback_stub = scripts_dir / "ci_loopback_only.sh"
+    loopback_stub.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"set -euo pipefail\n"
+        f"{shlex.quote(sys.executable)} - \"$@\" <<'PY'\n"
+        "import json, os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "rec = {'loopback': True, 'args': args, 'manifest_env': os.environ.get('VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH')}\n"
+        "with open(os.environ['STUB_CAPTURE'], 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(rec) + '\\n')\n"
+        "junit = next(a.split('=', 1)[1] for a in args if a.startswith('--junitxml='))\n"
+        "mode = os.environ['STUB_PYTEST_MODE']\n"
+        "tag = '<skipped type=\"pytest.skip\" message=\"no manifest\"/>' if mode == 'skip' else ''\n"
+        "cases = ''.join(f'<testcase classname=\"e2e\" name=\"c{i}\">{tag}</testcase>' for i in range(9))\n"
+        "pathlib.Path(junit).write_text(f'<testsuites><testsuite>{cases}</testsuite></testsuites>', encoding='utf-8')\n"
+        "PY\n",
+        encoding="utf-8",
+    )
+    loopback_stub.chmod(0o755)
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "RUNNER_TEMP": str(runner_temp),
+        "ASSET_RELEASE_TAG": TAG,
+        "STUB_CAPTURE": str(capture_file),
+        "REAL_REPO_ROOT": str(ROOT),
+    }
+
+    # Passing run: env handoff matches local-manifest output and check-junit accepts 9 passed / 0 skipped.
+    res_pass = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env={**base_env, "STUB_PYTEST_MODE": "pass"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_pass.returncode == 0, f"pass run failed: {res_pass.stdout}\n{res_pass.stderr}"
+    calls = [json.loads(line) for line in capture_file.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 3
+    expected_manifest = str(runner_temp / "native-responses-manifest.json")
+    expected_junit = str(runner_temp / "native-responses-junit.xml")
+    assert calls[0]["args"] == [
+        "scripts/model_hub_engine_qualification.py",
+        "local-manifest",
+        "--manifest",
+        f"patches/model-hub-engine-candidates/{TAG}/model-hub-engine-manifest.json",
+        "--asset-dir",
+        str(runner_temp / "candidate-assets"),
+        "--output",
+        expected_manifest,
+    ]
+    assert calls[1]["loopback"] is True
+    assert calls[1]["manifest_env"] == expected_manifest
+    assert target in calls[1]["args"]
+    assert f"--junitxml={expected_junit}" in calls[1]["args"]
+    assert calls[2]["args"] == [
+        "scripts/model_hub_engine_qualification.py",
+        "check-junit",
+        "--junit",
+        expected_junit,
+        "--min-tests",
+        "9",
+    ]
+
+    # Fail-closed on skips: pytest exits 0 with 9 skipped cases, and check-junit must fail the step.
+    res_skip = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env={**base_env, "STUB_PYTEST_MODE": "skip"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_skip.returncode != 0
+    assert "skipped=9" in res_skip.stderr
+
+
+def test_check_junit_fails_closed_on_skips_failures_short_runs_and_missing_reports(tmp_path) -> None:
+    def write_junit(name: str, bodies: list[str]) -> Path:
+        path = tmp_path / f"{name}.xml"
+        cases = "".join(f'<testcase classname="e2e" name="case_{i}">{body}</testcase>' for i, body in enumerate(bodies))
+        path.write_text(f"<testsuites><testsuite>{cases}</testsuite></testsuites>", encoding="utf-8")
+        return path
+
+    ok_report = write_junit("ok", [""] * 9)
+    assert qualification.require_junit_all_passed(ok_report, min_tests=9) == {"tests": 9, "failed": 0, "skipped": 0}
+    assert qualification.main(["check-junit", "--junit", str(ok_report), "--min-tests", "9"]) == 0
+
+    for label, bodies in (
+        ("all_skipped", ['<skipped type="pytest.skip" message="missing manifest"/>'] * 9),
+        ("one_skipped", [""] * 8 + ['<skipped message="skipped"/>']),
+        ("one_failed", [""] * 8 + ['<failure message="boom"/>']),
+        ("too_few", [""] * 8),
+        ("empty", []),
+    ):
+        bad = write_junit(label, bodies)
+        with pytest.raises(QualificationError):
+            qualification.require_junit_all_passed(bad, min_tests=9)
+        assert qualification.main(["check-junit", "--junit", str(bad), "--min-tests", "9"]) == 1
+
+    assert qualification.main(["check-junit", "--junit", str(tmp_path / "missing.xml"), "--min-tests", "9"]) == 1
+
 

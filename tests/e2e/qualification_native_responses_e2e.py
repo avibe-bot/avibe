@@ -1,16 +1,17 @@
-"""Real-engine loopback regressions for Vibey native Responses continuation.
+"""Qualification-only real-engine loopback regressions for Vibey native Responses.
 
-Each case runs the real Model Hub engine binary pinned by
-``VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH`` against a synthetic loopback Responses
-peer (HTTP SSE + WebSocket, no compression) through Avibe's real
-``EngineSupervisor``, ``CLIProxyEngineAdapter``, ``ModelHubTurnGateway``,
-``ModelHubRuntimeRouter``, ``OpenAIResponsesAdapter(gateway=True)``, and SQLite
-Turn/Delivery authorities.
+This file is intentionally named without the ``test_`` prefix so pytest's
+default discovery (including nightly ``model-hub-e2e.yml`` and released-wheel
+rehearsals against older Avibe wheels) never auto-imports or runs it. The
+engine qualification ``hosted-wire`` job passes this path explicitly to pytest
+with ``VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH`` pointing at the candidate engine
+under test, and fails closed if any case is skipped.
 
-Native Responses stays default OFF everywhere: only cases exercising the opt-in
-path create ``enable-responses-continuation`` inside their per-test isolated
-state directory. Cases skip (never fail) when
-``VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH`` is unset or does not exist.
+Local developers invoking this file explicitly without
+``VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH`` see all 9 cases cleanly skip rather
+than fail. Native Responses stays default OFF everywhere: only cases exercising
+the opt-in path create ``enable-responses-continuation`` inside their per-test
+isolated state directory.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter
 from core.agent_core.ai.provider import Done, ProviderError, ThreadObservation
 from core.agent_core.messages import AssistantMessage, Origin, TextBlock, UserMessage
 from core.handlers.model_hub.native_refusal import NativeRefusal
+from core.handlers.model_hub.responses_sockets import NATIVE_PROTOCOL
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from modules.agents.vibey.models import selection_from_hop
@@ -65,6 +67,9 @@ MODEL = "shared-model"
 KEY_PRIMARY = "synthetic-only-key-A"
 KEY_PRIMARY_ROTATED = "synthetic-only-key-A2"
 KEY_BACKUP = "synthetic-only-key-B"
+# FIN=1, opcode=0x1 (text), unmasked server frame declaring payload length 32,
+# truncated to 19 payload bytes before closing the TCP transport.
+_TRUNCATED_WS_TEXT_FRAME = b'\x81\x20{"type":"response.'
 
 
 def _sha256(path: Path) -> str:
@@ -117,6 +122,14 @@ def _sse_body(events: list[dict]) -> bytes:
 
 def _input_texts(items: list[dict]) -> list[str]:
     return [part["text"] for item in items for part in item.get("content", []) if isinstance(part, dict) and "text" in part]
+
+
+def _assert_v2_ready(record: dict, *, expected_count: int = 1) -> None:
+    ready_frames = [frame for frame in record["engine_rx"] if frame["type"] == "native.ready"]
+    assert len(ready_frames) == expected_count, ready_frames
+    for frame in ready_frames:
+        assert frame.get("capability") == NATIVE_PROTOCOL, frame
+        assert isinstance(frame.get("engine_version"), str) and frame["engine_version"].strip(), frame
 
 
 def _prepare_offline_engine_manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> EngineRuntimeManager:
@@ -203,7 +216,9 @@ async def _native_harness(
                 "authorization": req.headers.get("Authorization"),
                 "length": len(raw),
                 "model": body.get("model"),
+                "has_parent": "previous_response_id" in body,
                 "parent": body.get("previous_response_id"),
+                "has_event_id": "event_id" in body,
                 "input": body["input"],
             }
         )
@@ -224,9 +239,10 @@ async def _native_harness(
         async for message in ws:
             assert message.type == WSMsgType.TEXT
             n = captured(req, message.data.encode("utf-8"), "ws")
-            if peer_mode == "abort_on_2" and n == 2:
+            if peer_mode == "truncated_frame_on_2" and n == 2:
                 assert req.transport is not None
-                req.transport.abort()
+                req.transport.write(_TRUNCATED_WS_TEXT_FRAME)
+                req.transport.close()
                 break
             if peer_mode == "previous_response_not_found_on_2" and n == 2:
                 await ws.send_json(
@@ -339,7 +355,9 @@ async def _native_harness(
                     record["engine_tx"].append(
                         {
                             "type": value.get("type"),
+                            "event_id": value.get("event_id"),
                             "model": value.get("model"),
+                            "has_previous": "previous_response_id" in value,
                             "previous": value.get("previous_response_id"),
                         }
                     )
@@ -353,8 +371,10 @@ async def _native_harness(
                             key: value[key]
                             for key in (
                                 "type",
+                                "event_id",
                                 "disposition",
                                 "capability",
+                                "engine_version",
                                 "response_id",
                                 "auth_index",
                                 "generation",
@@ -470,19 +490,24 @@ async def test_default_off_real_engine_two_turns_http_only(engine, tmp_path, mon
         provider = env.record["provider"]
         assert [p["kind"] for p in provider] == ["http", "http"]
         assert all(p["authorization"] == f"Bearer {KEY_PRIMARY}" and p["model"] == MODEL for p in provider)
-        assert not env.record["dials"] and not env.record["upgrades"] and not env.record["engine_tx"]
+        assert not env.record["dials"] and not env.record["ws_upgrade_attempts"] and not env.record["upgrades"]
+        assert not env.record["engine_tx"] and not env.record["engine_rx"]
         assert len(env.record["ordinary"]) == 2
         assert all(not turn["grant"] for turn in env.record["turns"])
         assert [a["mode"] for t in env.record["turns"] for a in t["attempts"]] == ["direct_full", "direct_full"]
         assert all("admission_refusal" not in a for t in env.record["turns"] for a in t["attempts"])
+        assert not provider[0]["has_parent"] and not provider[1]["has_parent"]
+        assert not provider[0]["has_event_id"] and not provider[1]["has_event_id"]
+        assert provider[0]["input"] == env.record["turns"][0]["canonical_input"]
+        assert provider[1]["input"] == env.record["turns"][1]["canonical_input"]
+        assert [item["role"] for item in provider[1]["input"]] == ["user", "assistant", "user"]
         assert _input_texts(provider[0]["input"]) == ["remember violet"]
         assert _input_texts(provider[1]["input"]) == ["remember violet", "violet", "which marker?"]
-        assert provider[0]["parent"] is None and provider[1]["parent"] is None
 
 
 @pytest.mark.asyncio
 async def test_on_real_engine_two_turns_continue_over_one_ws(engine, tmp_path, monkeypatch) -> None:
-    """With the marker enabled, two API-key turns reuse one WS and commit matching provider frame byte counts."""
+    """With the marker enabled, two API-key turns reuse one v2 WS and commit matching provider frame byte counts."""
     sid = "ses_native_e2e_on"
     async with _native_harness(tmp_path, monkeypatch, session_id=sid, enabled=True) as env:
         history: tuple = (UserMessage((TextBlock("remember violet"),)),)
@@ -495,15 +520,18 @@ async def test_on_real_engine_two_turns_continue_over_one_ws(engine, tmp_path, m
         assert isinstance(r2, Done), r2
         await settle(engine, env.router, "turn_on_1")
 
+        _assert_v2_ready(env.record, expected_count=1)
         provider = env.record["provider"]
         assert [p["kind"] for p in provider] == ["ws", "ws"]
         assert all(p["authorization"] == f"Bearer {KEY_PRIMARY}" and p["model"] == MODEL for p in provider)
+        assert all(not p["has_event_id"] for p in provider)
         assert len(env.record["dials"]) == len(env.record["upgrades"]) == 1
         assert len(env.record["engine_tx"]) == 2 and not env.record["ordinary"]
-        assert provider[0]["parent"] is None and provider[1]["parent"] == "resp_1"
+        assert not provider[0]["has_parent"] and provider[1]["parent"] == "resp_1"
         assert _input_texts(provider[1]["input"]) == ["which marker?"]
         commits = [frame for frame in env.record["engine_rx"] if frame["type"] == "native.committed"]
         assert len(commits) == 2
+        assert [c["event_id"] for c in commits] == [tx["event_id"] for tx in env.record["engine_tx"]]
         assert [c["frame_bytes"] for c in commits] == [p["length"] for p in provider]
 
 
@@ -529,14 +557,15 @@ async def test_on_real_engine_local_context_edit_not_sent_hands_back_same_source
         assert isinstance(r2, Done), r2
         await settle(engine, env.router, "turn_ctx_1")
 
+        _assert_v2_ready(env.record, expected_count=1)
         provider = env.record["provider"]
         assert [p["kind"] for p in provider] == ["ws", "http"]
-        assert all(p["authorization"] == f"Bearer {KEY_PRIMARY}" for p in provider)
+        assert all(p["authorization"] == f"Bearer {KEY_PRIMARY}" and not p["has_event_id"] for p in provider)
         assert not any(p["authorization"] == f"Bearer {KEY_BACKUP}" for p in provider)
         assert len(env.record["dials"]) == len(env.record["upgrades"]) == 1
         assert len(env.record["engine_tx"]) == 1 and len(env.record["ordinary"]) == 1
         assert [a["mode"] for a in env.record["turns"][1]["attempts"]] == ["continue", "direct_full"]
-        assert provider[1]["parent"] is None
+        assert not provider[1]["has_parent"]
         assert provider[1]["input"] == env.record["turns"][1]["canonical_input"]
         assert _input_texts(provider[1]["input"]) == ["remember violet", "violet", "which marker?"]
 
@@ -548,8 +577,9 @@ async def test_on_real_engine_ws_upgrade_426_not_sent_hands_back_same_source_htt
     """Engine-originated not_sent: loopback peer refuses WS upgrade (426) after a grant.
 
     The real engine returns ``native.rejected`` with ``disposition="not_sent"`` and
-    Avibe hands back one ordinary HTTP POST carrying the full history on the same
-    primary Source, with no ``previous_response_id`` and zero calls on the backup.
+    matching ``event_id``, and Avibe hands back one ordinary HTTP POST carrying the
+    full history on the same primary Source, with no ``previous_response_id`` and
+    zero calls on the backup.
     """
     sid = "ses_native_e2e_426"
     async with _native_harness(
@@ -573,13 +603,16 @@ async def test_on_real_engine_ws_upgrade_426_not_sent_hands_back_same_source_htt
         assert isinstance(result, Done), result
         await settle(engine, env.router, "turn_426_0")
 
+        _assert_v2_ready(env.record, expected_count=1)
         assert env.record["turns"][0]["grant"] is True
         assert len(env.record["dials"]) == 1
         assert len(env.record["ws_upgrade_attempts"]) == 1
         assert env.record["ws_upgrade_attempts"][0]["authorization"] == f"Bearer {KEY_PRIMARY}"
         assert not env.record["upgrades"]
+        assert len(env.record["engine_tx"]) == 1
+        tx_event_id = env.record["engine_tx"][0]["event_id"]
         rejected = [frame for frame in env.record["engine_rx"] if frame["type"] == "native.rejected"]
-        assert rejected == [{"type": "native.rejected", "disposition": "not_sent"}]
+        assert rejected == [{"type": "native.rejected", "event_id": tx_event_id, "disposition": "not_sent"}]
         assert [a["mode"] for a in obs.attempts] == ["create", "direct_full"]
 
         provider = env.record["provider"]
@@ -587,7 +620,7 @@ async def test_on_real_engine_ws_upgrade_426_not_sent_hands_back_same_source_htt
         assert provider[0]["path"] == "/v1/responses"
         assert provider[0]["authorization"] == f"Bearer {KEY_PRIMARY}"
         assert not any(p["authorization"] == f"Bearer {KEY_BACKUP}" for p in provider)
-        assert provider[0]["parent"] is None
+        assert not provider[0]["has_parent"] and not provider[0]["has_event_id"]
         assert provider[0]["input"] == env.record["turns"][0]["canonical_input"]
         assert _input_texts(provider[0]["input"]) == ["remember violet", "violet", "which marker?"]
         assert len(env.record["ordinary"]) == 1 and env.record["ordinary"][0]["source"] == PRIMARY_SRC
@@ -600,10 +633,13 @@ async def test_on_real_engine_previous_response_not_found_is_terminal_on_v2(
     """Lost parent is terminal on responses.native.v2.
 
     Avibe negotiates only ``responses.native.v2``. In the engine
-    (``sdk/cliproxy/executor/native_turn.go:132-134`` and ``:158-159``), v2 sets
-    ``ProviderScoped=true``, strips local ``event_id`` before sending upstream,
-    and routes frames through ``observeProviderFrame``, which refuses to let an
-    uncorrelated pre-``response.created`` error (including
+    (``avibe-bot/CLIProxyAPI`` @ ``5c828a66``:
+    ``sdk/api/handlers/openai/openai_responses_native.go:130,175,241-256``,
+    ``sdk/cliproxy/executor/native_turn.go:65-81,129-130,154-156,192-200``,
+    ``internal/runtime/executor/codex_websockets_native_reader.go:52-63``), v2
+    sets ``ProviderScoped=true``, strips local ``event_id`` before sending
+    upstream, and routes frames through ``observeProviderFrame``, which refuses
+    to let an uncorrelated pre-``response.created`` error (including
     ``previous_response_not_found``) authorize replay. The real engine therefore
     emits ``native.rejected`` with ``disposition="unknown"`` rather than
     ``parent_rejected``, and Avibe fails closed with a terminal non-retryable,
@@ -631,40 +667,51 @@ async def test_on_real_engine_previous_response_not_found_is_terminal_on_v2(
         assert isinstance(r2, ProviderError), (r2, env.record)
         assert not r2.retryable and not r2.continuable
 
+        _assert_v2_ready(env.record, expected_count=1)
         provider = env.record["provider"]
         assert [p["kind"] for p in provider] == ["ws", "ws"]
-        assert provider[1]["parent"] == "resp_1"
+        assert all(not p["has_event_id"] for p in provider)
+        assert not provider[0]["has_parent"] and provider[1]["parent"] == "resp_1"
         assert len(env.record["dials"]) == len(env.record["upgrades"]) == 1
         assert len(env.record["engine_tx"]) == 2
+        assert env.record["engine_tx"][1]["previous"] == "resp_1"
+        turn2_event_id = env.record["engine_tx"][1]["event_id"]
         assert not env.record["ordinary"]
         assert not any(p["authorization"] == f"Bearer {KEY_BACKUP}" for p in provider)
         rejected = [frame for frame in env.record["engine_rx"] if frame["type"] == "native.rejected"]
-        assert rejected == [{"type": "native.rejected", "disposition": "unknown"}]
+        assert rejected == [{"type": "native.rejected", "event_id": turn2_event_id, "disposition": "unknown"}]
         assert [a["mode"] for a in obs2.attempts] == ["continue"]
 
 
 @pytest.mark.asyncio
-async def test_on_real_engine_uncertain_transport_abort_is_terminal_no_replay(
+async def test_on_real_engine_uncertain_truncated_frame_is_terminal_no_replay(
     engine, tmp_path, monkeypatch
 ) -> None:
-    """Mid-frame TCP abort on Turn 2 fails closed with no replay and no HTTP fallback."""
-    sid = "ses_native_e2e_abort"
+    """Truncated WebSocket text frame mid-payload on Turn 2 fails closed with no replay and no HTTP fallback."""
+    sid = "ses_native_e2e_truncated"
     async with _native_harness(
-        tmp_path, monkeypatch, session_id=sid, enabled=True, peer_mode="abort_on_2"
+        tmp_path, monkeypatch, session_id=sid, enabled=True, peer_mode="truncated_frame_on_2"
     ) as env:
         history: tuple = (UserMessage((TextBlock("remember violet"),)),)
-        _hop1, _obs1, _ev1, r1 = await _run_turn(env, engine, sid, "turn_abort_0", history)
+        _hop1, _obs1, _ev1, r1 = await _run_turn(env, engine, sid, "turn_trunc_0", history)
         assert isinstance(r1, Done), r1
-        await settle(engine, env.router, "turn_abort_0")
+        await settle(engine, env.router, "turn_trunc_0")
 
         history += (r1.message, UserMessage((TextBlock("which marker?"),)))
-        _hop2, _obs2, _ev2, r2 = await _run_turn(env, engine, sid, "turn_abort_1", history)
+        _hop2, obs2, _ev2, r2 = await _run_turn(env, engine, sid, "turn_trunc_1", history)
         assert isinstance(r2, ProviderError) and not r2.retryable and not r2.continuable, (r2, env.record)
 
+        _assert_v2_ready(env.record, expected_count=1)
         provider = env.record["provider"]
         assert [p["kind"] for p in provider] == ["ws", "ws"]
+        assert all(not p["has_event_id"] for p in provider)
         assert provider[1]["parent"] == "resp_1"
         assert len(env.record["dials"]) == len(env.record["upgrades"]) == 1
+        assert len(env.record["engine_tx"]) == 2
+        turn2_event_id = env.record["engine_tx"][1]["event_id"]
+        rejected = [frame for frame in env.record["engine_rx"] if frame["type"] == "native.rejected"]
+        assert rejected == [{"type": "native.rejected", "event_id": turn2_event_id, "disposition": "unknown"}]
+        assert [a["mode"] for a in obs2.attempts] == ["continue"]
         assert not env.record["ordinary"]
 
 
@@ -692,18 +739,21 @@ async def test_on_real_engine_upstream_429_after_partial_text_is_terminal_and_pr
         assert result.partial is not None
         assert result.partial.content[0].text == "partial answer"
 
+        _assert_v2_ready(env.record, expected_count=1)
         provider = env.record["provider"]
         assert [p["kind"] for p in provider] == ["ws"]
-        assert provider[0]["authorization"] == f"Bearer {KEY_PRIMARY}"
+        assert provider[0]["authorization"] == f"Bearer {KEY_PRIMARY}" and not provider[0]["has_event_id"]
         assert not any(p["authorization"] == f"Bearer {KEY_BACKUP}" for p in provider)
         assert len(env.record["dials"]) == len(env.record["upgrades"]) == 1
         assert not env.record["ordinary"]
         assert len(obs.attempts) == 1 and obs.attempts[0]["outcome"] == "upstream_error"
         assert obs.attempts[0]["engine_create_bytes"] is None
+        tx_event_id = env.record["engine_tx"][0]["event_id"]
         upstream_errors = [frame for frame in env.record["engine_rx"] if frame["type"] == "native.upstream_error"]
         assert upstream_errors == [
             {
                 "type": "native.upstream_error",
+                "event_id": tx_event_id,
                 "status": 429,
                 "code": "rate_limited",
                 "message": "Upstream rate limit exceeded.",
@@ -726,24 +776,36 @@ async def test_on_real_engine_oauth_subscription_gets_no_grant_and_zero_ws_dials
         assert result.native_responses_grant is None
         assert result.native_responses_refusal is NativeRefusal.PROJECTION
         assert env.supervisor.native_route(PRIMARY_SRC, MODEL) is None
-        assert not env.record["dials"] and not env.record["upgrades"] and not env.record["provider"]
+        assert not env.record["dials"] and not env.record["ws_upgrade_attempts"] and not env.record["provider"]
 
 
 @pytest.mark.asyncio
 async def test_on_real_engine_key_rotation_and_reload_invalidates_parent(
     engine, tmp_path, monkeypatch
 ) -> None:
-    """Rotating the API key and reloading the supervisor between turns invalidates the prior parent."""
+    """Rotating the API key and reloading the supervisor invalidates a live committed WS parent."""
     sid = "ses_native_e2e_reload"
     async with _native_harness(tmp_path, monkeypatch, session_id=sid, enabled=True) as env:
         initial_pid = env.supervisor._process.pid  # type: ignore[union-attr]
         initial_generation = env.supervisor._config_generation
 
+        # Turn 1 must commit a real reusable WS parent (resp_1) before rotation.
         history: tuple = (UserMessage((TextBlock("remember violet"),)),)
-        _hop1, _obs1, _ev1, r1 = await _run_turn(env, engine, sid, "turn_reload_0", history)
+        _hop1, obs1, _ev1, r1 = await _run_turn(env, engine, sid, "turn_reload_0", history)
         assert isinstance(r1, Done), r1
         await settle(engine, env.router, "turn_reload_0")
+
+        _assert_v2_ready(env.record, expected_count=1)
+        assert len(env.record["provider"]) == 1 and env.record["provider"][0]["kind"] == "ws"
         assert env.record["provider"][0]["authorization"] == f"Bearer {KEY_PRIMARY}"
+        assert not env.record["provider"][0]["has_parent"] and not env.record["provider"][0]["has_event_id"]
+        assert len(env.record["dials"]) == len(env.record["upgrades"]) == 1
+        assert not env.record["ordinary"]
+        assert [a["mode"] for a in obs1.attempts] == ["create"]
+        commits_before = [f for f in env.record["engine_rx"] if f["type"] == "native.committed"]
+        assert len(commits_before) == 1 and commits_before[0]["response_id"] == "resp_1"
+        pool_entry = env.gateway._native.pool._entries.get(sid)
+        assert pool_entry is not None and pool_entry.committed is not None and pool_entry.committed.response == "resp_1"
 
         # Rotate the API key and hot-reload the live supervisor config.
         rotated_ref = env.store.store_api_key(
@@ -759,18 +821,27 @@ async def test_on_real_engine_key_rotation_and_reload_invalidates_parent(
         assert env.supervisor._process.pid == initial_pid  # type: ignore[union-attr]
         assert env.supervisor._config_generation > initial_generation
 
+        # Turn 2 must start a fresh native WS seed under the rotated key without ever
+        # sending resp_1 to the engine or upstream, and without falling back to HTTP.
         history += (r1.message, UserMessage((TextBlock("which marker?"),)))
-        _hop2, _obs2, _ev2, r2 = await _run_turn(env, engine, sid, "turn_reload_1", history)
+        _hop2, obs2, _ev2, r2 = await _run_turn(env, engine, sid, "turn_reload_1", history)
         assert isinstance(r2, Done), r2
         await settle(engine, env.router, "turn_reload_1")
 
+        _assert_v2_ready(env.record, expected_count=2)
         provider = env.record["provider"]
-        assert len(provider) == 2
+        assert [p["kind"] for p in provider] == ["ws", "ws"]
+        assert all(not p["has_event_id"] for p in provider)
+        assert len(env.record["dials"]) == len(env.record["upgrades"]) == 2
+        assert not env.record["ordinary"]
+        assert len(env.record["engine_tx"]) == 2
+        assert not env.record["engine_tx"][1]["has_previous"]
+        assert [a["mode"] for a in obs2.attempts] == ["create"]
+        assert obs2.attempts[0]["reason"] == "route_changed"
         assert provider[0]["authorization"] == f"Bearer {KEY_PRIMARY}"
         assert provider[1]["authorization"] == f"Bearer {KEY_PRIMARY_ROTATED}"
-        assert provider[1]["parent"] is None
+        assert not provider[1]["has_parent"]
         assert _input_texts(provider[1]["input"]) == ["remember violet", "violet", "which marker?"]
         assert provider[1]["input"] == env.record["turns"][1]["canonical_input"]
-        assert all(
-            p["parent"] is None for p in provider if p["authorization"] == f"Bearer {KEY_PRIMARY_ROTATED}"
-        )
+        commits_after = [f for f in env.record["engine_rx"] if f["type"] == "native.committed"]
+        assert len(commits_after) == 2 and commits_after[1]["event_id"] == env.record["engine_tx"][1]["event_id"]

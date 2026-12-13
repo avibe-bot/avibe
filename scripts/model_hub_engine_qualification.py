@@ -94,7 +94,7 @@ HARNESS_FILES = (
     "scripts/model_hub_hosted_wire_gate.py",
     "scripts/release_asset_download.py",
     "tests/e2e/test_model_hub_engine_hosted_passthrough.py",
-    "tests/e2e/test_model_hub_native_responses_e2e.py",
+    "tests/e2e/qualification_native_responses_e2e.py",
 )
 
 # Frozen harness file lists for reviewed producer revisions pinned before later
@@ -541,6 +541,24 @@ def junit_summary(report: Path) -> dict[str, int]:
         1 for case in cases if (node := case.find("skipped")) is not None and node.get("type") != "pytest.xfail"
     )
     return {"tests": len(cases), "failed": failed, "skipped": skipped}
+
+
+def require_junit_all_passed(report: Path, *, min_tests: int = 1) -> dict[str, int]:
+    """Require at least ``min_tests`` executed cases in ``report``, all passing with zero skips."""
+
+    if min_tests < 1:
+        raise QualificationError("min_tests must be at least 1")
+    summary = junit_summary(report)
+    if summary["tests"] < min_tests:
+        raise QualificationError(
+            f"expected at least {min_tests} executed cases, recorded {summary['tests']}"
+        )
+    if summary["failed"] or summary["skipped"]:
+        raise QualificationError(
+            f"cases did not all pass without skips: "
+            f"tests={summary['tests']} failed={summary['failed']} skipped={summary['skipped']}"
+        )
+    return summary
 
 
 def _diagnosed_cases(identity):
@@ -1402,6 +1420,10 @@ def _build_parser() -> argparse.ArgumentParser:
     local.add_argument("--platform", default="linux-amd64")
     local.add_argument("--output", type=Path, required=True)
 
+    check_junit = command("check-junit", "Require every recorded JUnit case to pass with zero skips.", candidate=False)
+    check_junit.add_argument("--junit", type=Path, required=True)
+    check_junit.add_argument("--min-tests", type=int, default=1)
+
     compare = command("compare-released", "Require no new released-wheel case failures.", candidate=False)
     for side in ("baseline", "candidate"):
         compare.add_argument(f"--{side}", type=Path, required=True)
@@ -1508,6 +1530,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "local-manifest":
             write_local_manifest(args.manifest, args.asset_dir, args.platform, args.output)
+            return 0
+        if args.command == "check-junit":
+            print(json.dumps(require_junit_all_passed(args.junit, min_tests=args.min_tests), sort_keys=True))
             return 0
         if args.command == "rehearsal-record":
             record, problems = rehearsal_record(
