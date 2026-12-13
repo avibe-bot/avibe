@@ -26,11 +26,10 @@ async def test_condensed_bot_roundtrip(engine):
     from config import paths
 
     # Run only the synthetic in-process scenario here, never a launcher.
-    from core.handlers import restore_points as service
-    await exercise(paths.get_vibe_remote_dir(), engine, 'roundtrip', flip=not service.RESTORE_POINT_RETURN_ENABLED)
+    await exercise(paths.get_vibe_remote_dir(), engine, 'roundtrip')
 
 
-async def test_dormant_floor_exercise(engine, monkeypatch):
+async def test_return_then_dormant_floor_rollback(engine, monkeypatch):
     from config import paths
     from scripts.restore_point_guest import changes, exercise, ledger
     from core.handlers import restore_points as service
@@ -39,8 +38,9 @@ async def test_dormant_floor_exercise(engine, monkeypatch):
     for stage in ('seed', 'switch', 'rollback', 'upgrade'):
         before = ledger(db)
         with monkeypatch.context() as patch:
-            patch.setattr(service, 'RESTORE_POINT_RETURN_ENABLED', False)
-            await exercise(paths.get_vibe_remote_dir(), engine, stage, flip=stage == 'switch')
+            if stage in ('seed', 'rollback'):
+                patch.setattr(service, 'RESTORE_POINT_RETURN_ENABLED', False)
+            await exercise(paths.get_vibe_remote_dir(), engine, stage)
         if stage in ('rollback', 'upgrade'):
             changes(stage, before, ledger(db))
 

@@ -1,4 +1,4 @@
-"""Isolated return engine and dormant dispatch, with deterministic providers."""
+"""Isolated return engine and dispatch, with deterministic providers."""
 from __future__ import annotations
 
 import asyncio
@@ -250,20 +250,16 @@ async def test_caps_pin_before_evict_and_rollback_after_event(engine, session, t
     assert _capture(engine, session).id == one.id
 
 
-async def test_dormant_dispatch_busy_and_stale(engine, session, transcript, manager, monkeypatch):
+async def test_return_dispatch_busy_and_stale(engine, session, transcript, manager, monkeypatch):
     pid = _save(engine, session)
     data = {"session_id": session, "action": "return", "payload": {"point_id": pid, "save_present": True},
             "language": "zh", "caller": {"kind": "local"}}
-    # The shipped build must stay dormant until a published rollback reader
-    # has been named. A later release may exercise both sides of the gate.
-    if 'FLOOR_TAG: TBD' in (Path(__file__).parents[1] / 'docs/plans/vibey-restore-points.md').read_text(encoding='utf-8'):
-        assert service.RESTORE_POINT_RETURN_ENABLED is False
-    else:
-        monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", False)
-    monkeypatch.setenv("RESTORE_POINT_RETURN_ENABLED", "true")
+    # The floor refuses new returns even with an attempted environment override.
+    with monkeypatch.context() as floor:
+        floor.setattr(service, "RESTORE_POINT_RETURN_ENABLED", False)
+        floor.setenv("RESTORE_POINT_RETURN_ENABLED", "true")
+        assert (await service.handle(manager, data))["code"] == "feature_off"
     assert (await service.handle(manager, {**data, "caller": None}))["code"] == "not_owner"
-    assert (await service.handle(manager, data))["code"] == "feature_off"
-    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", True)
     for change in ({"save_present": 1}, {"save_present": None}, {"other": 0}, {"point_id": False}):
         response = await service.handle(manager, {**data, "payload": {**data["payload"], **change}})
         assert response["code"] == "invalid_payload"

@@ -426,10 +426,6 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
         assert method(url, **options).get_json()["code"] == "feature_off"
     ipc.assert_not_called()
     assert client.put(SETTING, json={"enabled": True}, **options).get_json() == {"enabled": True}
-    assert client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()["restore_points"] == {
-        "enabled": True,
-        "return_available": False,
-    }
     app = create_app(manager.controller)
 
     async def send(data):
@@ -437,6 +433,21 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
             return (await ipc.post("/internal/restore-points", json=data)).json()
 
     monkeypatch.setattr(internal_client, "restore_points", send)
+    # A Session opened while disabled only gets a list read after the toggle,
+    # not another bootstrap. A newly opened Session gets both signals.
+    assert client.get(path, **options).get_json()["return_available"] is True
+    bootstrap = f"/api/sessions/{session}/bootstrap"
+    assert client.get(bootstrap, **options).get_json()["restore_points"] == {
+        "enabled": True, "return_available": True,
+    }
+    with monkeypatch.context() as floor:
+        floor.setattr(service, "RESTORE_POINT_RETURN_ENABLED", False)
+        assert b'"restore_points":{"enabled":true,"return_available":false}' in client.get(bootstrap, **options).content
+        assert client.get(path, **options).content == b'{"ok":true,"present_is_point":false,"busy_reason":null,"points":[]}'
+        floor.setattr(internal_client, "restore_points", ipc)
+        refused = client.post(path + "/return", json={}, **options)
+        assert refused.status_code == 409 and refused.content == b'{"ok":false,"code":"feature_off"}'
+        ipc.assert_not_called()
     _input(engine, session, "private fixture body")
     assert client.post(path, content=b"bad body", **options).status_code == 400
     saved = client.post(path, json={"label": None}, **options).get_json()
@@ -445,9 +456,6 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     item = client.get(path, **options).get_json()["points"][0]
     assert item["label"] is None and item["label_params"] == {} and item["kind"] == "manual" and item["created_at"]
     payload = {"point_id": pid, "save_present": True}
-    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", False)
-    assert client.post(path + "/return", json=payload, **options).get_json() == {"ok": False, "code": "feature_off"}
-    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", True)
     with engine.begin() as conn:
         _insert_session(conn, "ses_other", _SCOPES["avibe"])
     other = "/api/sessions/ses_other/restore-points"
