@@ -120,8 +120,8 @@ const CONVERSATION_BLOCKS: ContextRewriteBlock[] = [
     editable: true,
     locked: false,
     preview: '此前已梳理 3 家云文档产品的免费档位与企业版起始价格，待补充 CloudDoc 的免费版额度与试用期口径。',
-    chars: 1120,
-    estimated_tokens: 2100,
+    chars: 4200,
+    estimated_tokens: 4200,
   },
   {
     id: 'blk_u1',
@@ -130,7 +130,7 @@ const CONVERSATION_BLOCKS: ContextRewriteBlock[] = [
     locked: false,
     preview: '查一下 CloudDoc API 的免费版额度，顺便确认新注册团队的试用期是几天。',
     chars: 38,
-    estimated_tokens: 90,
+    estimated_tokens: 150,
   },
   {
     id: 'blk_tool1',
@@ -139,8 +139,8 @@ const CONVERSATION_BLOCKS: ContextRewriteBlock[] = [
     locked: false,
     tools: ['web_fetch'],
     preview: '# CloudDoc API 定价说明 — 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。',
-    chars: 2400,
-    estimated_tokens: 1850,
+    chars: 5400,
+    estimated_tokens: 4250,
   },
   {
     id: 'blk_a1',
@@ -166,8 +166,8 @@ const CONVERSATION_BLOCKS: ContextRewriteBlock[] = [
     editable: true,
     locked: false,
     preview: '翻到了去年的 v1 公告摘要：v1 接口已于今年一季度停止新申请，现网建议直接以 v2 口径对比。',
-    chars: 52,
-    estimated_tokens: 140,
+    chars: 1800,
+    estimated_tokens: 1400,
   },
   {
     id: 'blk_u3',
@@ -177,6 +177,25 @@ const CONVERSATION_BLOCKS: ContextRewriteBlock[] = [
     preview: '好，那就先按 v2 免费版 1000 次/天、试用期 30 天整理三家入门档对比表。',
     chars: 38,
     estimated_tokens: 110,
+  },
+  {
+    id: 'blk_tool2',
+    kind: 'tool',
+    editable: true,
+    locked: false,
+    tools: ['web_fetch'],
+    preview: '# NoteGrid & SheetFlow API 定价与限流文档 — 含阶梯配额、并发 QPS 与超额返回码说明。',
+    chars: 21_000,
+    estimated_tokens: 16_200,
+  },
+  {
+    id: 'blk_a3',
+    kind: 'assistant',
+    editable: true,
+    locked: false,
+    preview: '整理好了三家入门档与限流对比表（含 CloudDoc、NoteGrid、SheetFlow 的免费日额度、试用期、并发限制与计费口径）。',
+    chars: 16_500,
+    estimated_tokens: 12_990,
   },
 ];
 
