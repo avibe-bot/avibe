@@ -4,8 +4,14 @@ import Network
 /// Whether an instance's unauthenticated `GET <origin>/health` probe reports
 /// that the service is migrating its database.
 enum RuntimeOpenHealthProbeResult: Equatable, Sendable {
+    /// A parsed JSON object on an HTTP answer had `phase == "database_migrating"`.
     case migrating
+    /// A parsed JSON object on an HTTP answer lacked `phase == "database_migrating"`.
     case notMigrating
+    /// No parsed JSON HTTP answer from the origin (transport error, timeout,
+    /// cancellation, redirect refusal, oversized body, `.unavailable` route,
+    /// non-JSON body, or gateway 502/504). Keeps the current migrating state.
+    case unknown
 }
 
 /// Probes an instance's unauthenticated health endpoint during a slow open.
@@ -83,17 +89,19 @@ struct LiveRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
 
     /// Classifies one `/health` response body regardless of HTTP status.
     /// Migrating iff the body is a bounded JSON object with string field
-    /// `phase == "database_migrating"`; every other field is ignored.
+    /// `phase == "database_migrating"`; any other valid JSON object is
+    /// `.notMigrating`; empty, oversized, or non-JSON bodies are `.unknown`.
     static func parseResponse(data: Data) -> RuntimeOpenHealthProbeResult {
         guard !data.isEmpty, data.count <= maxResponseBytes else {
-            return .notMigrating
+            return .unknown
         }
         guard
             let json = try? JSONSerialization.jsonObject(with: data),
-            let object = json as? [String: Any],
-            let phase = object["phase"] as? String,
-            phase == migratingPhaseValue
+            let object = json as? [String: Any]
         else {
+            return .unknown
+        }
+        guard let phase = object["phase"] as? String, phase == migratingPhaseValue else {
             return .notMigrating
         }
         return .migrating
@@ -139,7 +147,7 @@ struct LiveRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
               route != .unavailable,
               let url = Self.healthURL(for: instanceURL)
         else {
-            return .notMigrating
+            return .unknown
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -176,9 +184,11 @@ struct LiveRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
         guard
             !Task.isCancelled,
             let (data, response) = outcome,
-            !(300...399).contains(response.statusCode)
+            !(300...399).contains(response.statusCode),
+            response.statusCode != 502,
+            response.statusCode != 504
         else {
-            return .notMigrating
+            return .unknown
         }
         return Self.parseResponse(data: data)
     }
