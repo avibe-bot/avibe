@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -13104,6 +13105,41 @@ def _request_can_read_media_row(conn, token: str, row: dict[str, Any]) -> bool:
     )
 
 
+def _registered_media_etag(
+    file_stat: os.stat_result,
+    *,
+    canonical_path: str,
+    mime_type: str,
+    disposition: str,
+    filename: str,
+) -> str:
+    hasher = hashlib.sha256()
+    for part in (
+        file_stat.st_dev,
+        file_stat.st_ino,
+        file_stat.st_mtime_ns,
+        file_stat.st_size,
+        canonical_path,
+        mime_type,
+        disposition,
+        filename,
+    ):
+        raw = str(part).encode("utf-8", errors="surrogateescape")
+        hasher.update(f"{len(raw)}:".encode("ascii"))
+        hasher.update(raw)
+        hasher.update(b"\x00")
+    return f'"{hasher.hexdigest()[:24]}"'
+
+
+def _joined_request_header(headers: Any, name: str) -> str | None:
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        values = [value for value in getlist(name) if value]
+        return ", ".join(values) if values else None
+    value = headers.get(name)
+    return value if value else None
+
+
 def _registered_media_response(
     token: str,
     *,
@@ -13172,13 +13208,12 @@ def _registered_media_response(
         require_non_database_file(candidate)
     except OSError:
         return jsonify({"error": "not_found"}), 404
-    response = send_file(candidate, mimetype=mime_type)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    # Authorization is checked on every request and can change independently of
-    # the opaque token. Browser-profile account switching must not reuse bytes
-    # cached under a previous remote identity.
-    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        file_stat = candidate.stat()
+    except OSError:
+        return jsonify({"error": "not_found"}), 404
+    if not stat.S_ISREG(file_stat.st_mode):
+        return jsonify({"error": "not_found"}), 404
     filename = row.get("file_name") or candidate.name
     # Force download for non-allowlisted (active) types even without ?download=1,
     # so previewing an agent-produced HTML/SVG can't run script on this origin.
@@ -13186,6 +13221,43 @@ def _registered_media_response(
     # rendered as exactly the type it was judged by — even when an upload's declared type is wrong.
     force_download = request.args.get("download") == "1" or not is_inline_safe_type(mime_type, _INLINE_SAFE_MEDIA_TYPES)
     disposition = "attachment" if force_download else "inline"
+    etag = _registered_media_etag(
+        file_stat,
+        canonical_path=str(candidate),
+        mime_type=mime_type,
+        disposition=disposition,
+        filename=filename,
+    )
+    if (
+        request.method in {"GET", "HEAD"}
+        and not (request.headers.get("range") or "").strip()
+        and ui_static_compression.if_none_match_matches(
+            _joined_request_header(request.headers, "if-none-match"),
+            etag,
+        )
+    ):
+        return Response(
+            content=b"",
+            status_code=304,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Cache-Control": "private, no-cache",
+                "ETag": etag,
+                "Vary": "Cookie",
+                "Accept-Ranges": "bytes",
+            },
+        )
+    response = send_file(candidate, mimetype=mime_type)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    # Authorization is checked on every request and can change independently of
+    # the opaque token. ``private, no-cache`` prevents shared caching and forces
+    # revalidation on every request so revoked tokens or switched remote
+    # identities cannot reuse bytes without passing the live auth checks above.
+    response.headers["Cache-Control"] = "private, no-cache"
+    response.headers["ETag"] = etag
+    response.headers["Vary"] = "Cookie"
     response.headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''{quote(filename)}"
     return response
 

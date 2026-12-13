@@ -6,11 +6,12 @@ import asyncio
 from urllib.parse import quote
 
 from fastapi import Request as FastAPIRequest
-from fastapi.responses import Response as FastAPIResponse
+from fastapi.responses import Response as FastAPIResponse, StreamingResponse
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 
+from vibe import ui_static_compression
 from vibe.ui_compat import jsonify, request
 
 
@@ -59,33 +60,122 @@ async def files_meta(starlette_request: FastAPIRequest):
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
 
 
+def _joined_header(headers, name: str) -> str | None:
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        values = [value for value in getlist(name) if value]
+        return ", ".join(values) if values else None
+    value = headers.get(name)
+    return value if value else None
+
+
+class _FileContentStreamingResponse(StreamingResponse):
+    """Stream validated file bytes in 64 KB chunks and always close the fd."""
+
+    def __init__(self, stream, *, chunk_size: int, **kwargs) -> None:
+        self._stream = stream
+        self._chunk_size = chunk_size
+        super().__init__(self._iter_chunks(), **kwargs)
+
+    async def _iter_chunks(self):
+        remaining = self._stream.content_length
+        try:
+            while remaining > 0:
+                chunk = await asyncio.to_thread(
+                    self._stream.read_chunk,
+                    min(self._chunk_size, remaining),
+                )
+                if not chunk:
+                    raise RuntimeError("File truncated while streaming")
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            self._stream.close()
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._stream.close()
+
+
 async def files_content(starlette_request: FastAPIRequest):
     async def handler():
         from core import file_browser_service
 
-        headers = {
+        base_headers = {
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
-            "Cache-Control": "private, no-store",
             "Accept-Ranges": "bytes",
         }
+        range_header = starlette_request.headers.get("range")
         try:
-            content = await asyncio.to_thread(
-                file_browser_service.file_content,
+            stream = await asyncio.to_thread(
+                file_browser_service.open_file_content_stream,
                 request.args.get("path") or "",
                 download=request.args.get("download") == "1",
-                range_header=starlette_request.headers.get("range"),
+                range_header=range_header,
+                if_range_header=starlette_request.headers.get("if-range"),
             )
         except file_browser_service.RangeNotSatisfiableError as exc:
-            return FastAPIResponse(status_code=416, headers={**headers, "Content-Range": f"bytes */{exc.size}"})
+            return FastAPIResponse(
+                status_code=416,
+                headers={
+                    **base_headers,
+                    "Cache-Control": "private, no-store",
+                    "Content-Range": f"bytes */{exc.size}",
+                },
+            )
         except Exception as exc:
             return _file_browser_error_response(exc)
-        headers["Content-Disposition"] = f"{content.disposition}; filename*=UTF-8''{quote(content.path.name)}"
-        if content.byte_range is None:
-            return FastAPIResponse(content=content.data, media_type=content.mime, headers=headers)
-        start, end = content.byte_range
-        headers["Content-Range"] = f"bytes {start}-{end}/{content.size}"
-        return FastAPIResponse(content=content.data, status_code=206, media_type=content.mime, headers=headers)
+
+        stream_handed_off = False
+        try:
+            if (
+                starlette_request.method in {"GET", "HEAD"}
+                and not (range_header or "").strip()
+                and ui_static_compression.if_none_match_matches(
+                    _joined_header(starlette_request.headers, "if-none-match"),
+                    stream.etag,
+                )
+            ):
+                return FastAPIResponse(
+                    content=b"",
+                    status_code=304,
+                    headers={
+                        **base_headers,
+                        "Cache-Control": "private, no-cache",
+                        "ETag": stream.etag,
+                        "Vary": "Cookie",
+                    },
+                )
+            headers = {
+                **base_headers,
+                "Cache-Control": "private, no-cache",
+                "ETag": stream.etag,
+                "Vary": "Cookie",
+                "Content-Disposition": f"{stream.disposition}; filename*=UTF-8''{quote(stream.path.name)}",
+                "Content-Length": str(stream.content_length),
+            }
+            status_code = 200
+            if stream.byte_range is not None:
+                start, end = stream.byte_range
+                headers["Content-Range"] = f"bytes {start}-{end}/{stream.size}"
+                status_code = 206
+            if starlette_request.method == "HEAD":
+                return FastAPIResponse(content=b"", status_code=status_code, media_type=stream.mime, headers=headers)
+            response = _FileContentStreamingResponse(
+                stream,
+                chunk_size=file_browser_service.FILE_STREAM_CHUNK_BYTES,
+                status_code=status_code,
+                media_type=stream.mime,
+                headers=headers,
+            )
+            stream_handed_off = True
+            return response
+        finally:
+            if not stream_handed_off:
+                stream.close()
 
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
 
