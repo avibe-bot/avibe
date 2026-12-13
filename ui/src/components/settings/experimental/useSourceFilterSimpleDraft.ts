@@ -13,7 +13,6 @@ import {
   type SourceFilterStatus,
 } from './sourceFilterApi';
 
-const K = 'settings.experimental.sourceFilter';
 const BASE_TOOLS: readonly SourceFilterSimpleTool[] = ['web_search', 'web_fetch', 'read', 'bash'];
 const ALL_TOOLS_WITH_X: readonly SourceFilterSimpleTool[] = ['web_search', 'web_fetch', 'x_search', 'read', 'bash'];
 const EMPTY_SIMPLE: SourceFilterSimpleConfig = {
@@ -122,13 +121,13 @@ export function useSourceFilterSimpleDraft(
   const missingItems = useMemo(() => {
     const items: string[] = [];
     if (draft.tools.length === 0) {
-      items.push(t(`${K}.simple.incompleteMissingTools`));
+      items.push(t('settings.experimental.sourceFilter.simple.incompleteMissingTools'));
     }
     if (!draft.model.trim()) {
-      items.push(t(`${K}.simple.incompleteMissingModel`));
+      items.push(t('settings.experimental.sourceFilter.simple.incompleteMissingModel'));
     }
     if (!draft.prompt.trim()) {
-      items.push(t(`${K}.simple.incompleteMissingPrompt`));
+      items.push(t('settings.experimental.sourceFilter.simple.incompleteMissingPrompt'));
     }
     return items;
   }, [draft.tools.length, draft.model, draft.prompt, t]);

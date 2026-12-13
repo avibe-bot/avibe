@@ -52,7 +52,6 @@ import {
 } from './sourceFilterSelection';
 import { RememberedSelectionNote, SourceFilterSessionBadges } from './SourceFilterScopePanel';
 
-const K = 'settings.experimental.sourceFilter';
 
 /** Frosted card surface over the Settings glow. */
 const GLASS_CARD_CLASS = 'rounded-xl border border-edge bg-surface/80 shadow-elevation-1 backdrop-blur-xl';
@@ -141,13 +140,13 @@ export const SourceFilterHeaderActions: React.FC<SourceFilterHeaderActionsProps>
 }) => {
   const { t } = useTranslation();
   const logTooltip = logUnavailable
-    ? t(`${K}.log.summaryUnavailable`)
+    ? t('settings.experimental.sourceFilter.log.summaryUnavailable')
     : logSummary && logSummary.count > 0
-      ? t(`${K}.log.summaryRow`, {
+      ? t('settings.experimental.sourceFilter.log.summaryRow', {
         count: logSummary.count,
         bytes: formatRewriteLogBytes(logSummary.bytes),
       })
-      : t(`${K}.log.summaryEmpty`);
+      : t('settings.experimental.sourceFilter.log.summaryEmpty');
 
   return (
     <div className="flex items-center gap-3">
@@ -160,14 +159,14 @@ export const SourceFilterHeaderActions: React.FC<SourceFilterHeaderActionsProps>
       >
         <Link to="/settings/experimental/source-filter/log">
           <History className="size-3.5" aria-hidden="true" />
-          <span className="font-semibold text-foreground">{t(`${K}.log.title`)}</span>
+          <span className="font-semibold text-foreground">{t('settings.experimental.sourceFilter.log.title')}</span>
           {logUnavailable ? (
             <Badge variant="secondary" className="px-1.5 py-0">
               <AlertCircle className="size-3" aria-hidden="true" />
             </Badge>
           ) : logSummary !== null ? (
             <Badge variant="secondary" className="px-1.5 py-0 tabular-nums">
-              {t(`${K}.log.countBadge`, { count: logSummary.count })}
+              {t('settings.experimental.sourceFilter.log.countBadge', { count: logSummary.count })}
             </Badge>
           ) : null}
           <ChevronRight className="size-3.5" aria-hidden="true" />
@@ -176,11 +175,11 @@ export const SourceFilterHeaderActions: React.FC<SourceFilterHeaderActionsProps>
       <VDivider />
       <div className="flex items-center gap-3">
         {dirty ? (
-          <span className="text-[12.5px] font-medium text-gold-ink">{t(`${K}.simple.unsaved`)}</span>
+          <span className="text-[12.5px] font-medium text-gold-ink">{t('settings.experimental.sourceFilter.simple.unsaved')}</span>
         ) : ready ? (
           <span className="inline-flex items-center gap-1 text-[12.5px] text-muted">
             <Check className="size-3.5 text-mint-ink" aria-hidden="true" />
-            {t(`${K}.simple.saved`)}
+            {t('settings.experimental.sourceFilter.simple.saved')}
           </span>
         ) : null}
         <Button
@@ -193,10 +192,10 @@ export const SourceFilterHeaderActions: React.FC<SourceFilterHeaderActionsProps>
           {saving ? (
             <span className="inline-flex items-center gap-1.5">
               <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-              <span>{t(`${K}.simple.saving`)}</span>
+              <span>{t('settings.experimental.sourceFilter.simple.saving')}</span>
             </span>
           ) : (
-            t(`${K}.simple.save`)
+            t('settings.experimental.sourceFilter.simple.save')
           )}
         </Button>
       </div>
@@ -213,7 +212,7 @@ const DesktopSessionChip: React.FC<{
   const title = sessionDisplayTitle(entry, t);
   const origin = sessionContextLabel(entry, t);
   const eligible = isEntryEligible(entry);
-  const tooltip = origin ? t(`${K}.scope.metaPair`, { origin, time: entry.id }) : entry.id;
+  const tooltip = origin ? t('settings.experimental.sourceFilter.scope.metaPair', { origin, time: entry.id }) : entry.id;
 
   return (
     <span
@@ -236,7 +235,7 @@ const DesktopSessionChip: React.FC<{
       <button
         type="button"
         disabled={disabled}
-        aria-label={t(`${K}.scope.removeSession`, { title })}
+        aria-label={t('settings.experimental.sourceFilter.scope.removeSession', { title })}
         onClick={() => onRemove(entry.id)}
         className="grid size-6 shrink-0 place-items-center rounded-full text-muted transition hover:bg-wash hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
       >
@@ -277,37 +276,37 @@ export const SourceFilterControlBand: React.FC<SourceFilterControlBandProps> = (
   onRemoveSession,
 }) => {
   const { t } = useTranslation();
-  const scopeHint = `${t(`${K}.scope.description`)} ${t(
-    scope === 'selected' ? `${K}.scope.selectedFootnote` : `${K}.scope.allWarning`,
+  const scopeHint = `${t('settings.experimental.sourceFilter.scope.description')} ${t(
+    scope === 'selected' ? 'settings.experimental.sourceFilter.scope.selectedFootnote' : 'settings.experimental.sourceFilter.scope.allWarning',
   )}`;
 
   return (
     <SourceFilterGlassCard>
       <div className="grid grid-cols-[128px_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-5 py-3.5">
-        <span className="text-[13px] font-semibold text-foreground">{t(`${K}.use`)}</span>
+        <span className="text-[13px] font-semibold text-foreground">{t('settings.experimental.sourceFilter.use')}</span>
         <ToggleSwitch
           enabled={enabled}
           disabled={saving}
           onClick={onToggleEnabled}
-          label={t(`${K}.title`)}
+          label={t('settings.experimental.sourceFilter.title')}
         />
         {enabled && (
           <div className="flex items-center gap-2.5">
-            <QuietLabelHint label={t(`${K}.mode.title`)} hint={t(`${K}.mode.hint`)} />
+            <QuietLabelHint label={t('settings.experimental.sourceFilter.mode.title')} hint={t('settings.experimental.sourceFilter.mode.hint')} />
             <SegmentedRadio<SourceFilterMode>
               value={mode}
               disabled={saving}
               onChange={onModeChange}
-              ariaLabel={t(`${K}.mode.ariaLabel`)}
+              ariaLabel={t('settings.experimental.sourceFilter.mode.ariaLabel')}
               className="w-fit"
               options={[
-                { id: 'simple', label: t(`${K}.mode.simple`) },
-                { id: 'scripts', label: t(`${K}.mode.scripts`) },
+                { id: 'simple', label: t('settings.experimental.sourceFilter.mode.simple') },
+                { id: 'scripts', label: t('settings.experimental.sourceFilter.mode.scripts') },
               ]}
             />
           </div>
         )}
-        <p className="col-span-2 col-start-2 text-[12px] leading-relaxed text-muted">{t(`${K}.usageNote`)}</p>
+        <p className="col-span-2 col-start-2 text-[12px] leading-relaxed text-muted">{t('settings.experimental.sourceFilter.usageNote')}</p>
       </div>
 
       {!enabled && scope === 'selected' && selectedCount > 0 && (
@@ -318,17 +317,17 @@ export const SourceFilterControlBand: React.FC<SourceFilterControlBandProps> = (
 
       {enabled && (
         <div className="grid grid-cols-[128px_minmax(0,1fr)] items-center gap-4 border-t border-border px-5 py-3">
-          <LabelWithHint label={t(`${K}.scope.title`)} hint={scopeHint} />
+          <LabelWithHint label={t('settings.experimental.sourceFilter.scope.title')} hint={scopeHint} />
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <SegmentedRadio<SourceFilterScope>
               value={scope}
               disabled={saving}
               onChange={onScopeChange}
-              ariaLabel={t(`${K}.scope.ariaLabel`)}
+              ariaLabel={t('settings.experimental.sourceFilter.scope.ariaLabel')}
               className="w-fit"
               options={[
-                { id: 'selected', label: t(`${K}.scope.selected`) },
-                { id: 'all', label: t(`${K}.scope.all`) },
+                { id: 'selected', label: t('settings.experimental.sourceFilter.scope.selected') },
+                { id: 'all', label: t('settings.experimental.sourceFilter.scope.all') },
               ]}
             />
             {scope === 'selected' && selectedSessions.map((entry) => (
@@ -349,11 +348,11 @@ export const SourceFilterControlBand: React.FC<SourceFilterControlBandProps> = (
                 className="h-8 rounded-full"
               >
                 <ListChecks className="size-3.5" aria-hidden="true" />
-                {t(`${K}.scope.chooseSessions`)}
+                {t('settings.experimental.sourceFilter.scope.chooseSessions')}
               </Button>
             )}
             {scope === 'selected' && selectedSessions.length === 0 && (
-              <span className="text-[12px] text-muted">{t(`${K}.scope.emptyTitle`)}</span>
+              <span className="text-[12px] text-muted">{t('settings.experimental.sourceFilter.scope.emptyTitle')}</span>
             )}
           </div>
         </div>
@@ -396,7 +395,7 @@ const ToolTile: React.FC<{
         </span>
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate text-[13.5px] font-semibold leading-tight text-foreground">
-            {t(`${K}.simple.toolNames.${tool}`)}
+            {t(`settings.experimental.sourceFilter.simple.toolNames.${tool}`)}
           </span>
           <code className="truncate font-mono text-[10.5px] leading-tight text-muted">{tool}</code>
         </span>
@@ -410,7 +409,7 @@ const ToolTile: React.FC<{
           {selected && <Check className="size-3" strokeWidth={3} />}
         </span>
       </span>
-      <span className="text-[12px] leading-snug text-muted">{t(`${K}.simple.toolDescs.${tool}`)}</span>
+      <span className="text-[12px] leading-snug text-muted">{t(`settings.experimental.sourceFilter.simple.toolDescs.${tool}`)}</span>
     </button>
   );
 };
@@ -443,11 +442,11 @@ export const SourceFilterToolGrid: React.FC<{
       >
         <span className="inline-flex items-start gap-1.5 text-[12px] leading-snug text-muted">
           <Shield className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-          <span>{t(`${K}.simple.toolsFootnote`)}</span>
+          <span>{t('settings.experimental.sourceFilter.simple.toolsFootnote')}</span>
         </span>
         {!xSearchSupported && (
           <span className="pl-5 text-[12px] leading-snug text-muted">
-            {t(`${K}.simple.xSearchUnsupported`)}
+            {t('settings.experimental.sourceFilter.simple.xSearchUnsupported')}
           </span>
         )}
       </div>
@@ -466,11 +465,11 @@ export const SourceFilterFailureSegment: React.FC<{
       value={value}
       disabled={disabled}
       onChange={onChange}
-      ariaLabel={t(`${K}.simple.failureTitle`)}
+      ariaLabel={t('settings.experimental.sourceFilter.simple.failureTitle')}
       className="w-fit"
       options={[
-        { id: 'block', label: t(`${K}.simple.failureBlockTitle`) },
-        { id: 'pass', label: t(`${K}.simple.failurePassTitle`) },
+        { id: 'block', label: t('settings.experimental.sourceFilter.simple.failureBlockTitle') },
+        { id: 'pass', label: t('settings.experimental.sourceFilter.simple.failurePassTitle') },
       ]}
     />
   );
@@ -498,8 +497,8 @@ export const AutoGrowInstructionField: React.FC<{
       value={value}
       disabled={disabled}
       maxLength={SOURCE_FILTER_PROMPT_MAX_LENGTH}
-      aria-label={t(`${K}.simple.promptTitle`)}
-      placeholder={t(`${K}.simple.promptPlaceholder`)}
+      aria-label={t('settings.experimental.sourceFilter.simple.promptTitle')}
+      placeholder={t('settings.experimental.sourceFilter.simple.promptPlaceholder')}
       onChange={(event) => onChange(event.target.value)}
       className="min-h-[84px] resize-none overflow-hidden text-[14px] leading-[1.7] disabled:opacity-60"
     />
@@ -522,15 +521,15 @@ export const SourceFilterInstructionNotes: React.FC = () => {
     <div className="grid grid-cols-2 gap-6">
       <QuietNote icon={Shield}>
         <Trans
-          i18nKey={`${K}.simple.fixedRulesInline`}
+          i18nKey={'settings.experimental.sourceFilter.simple.fixedRulesInline'}
           values={{
-            title: t(`${K}.simple.fixedRulesTitle`),
-            body: t(`${K}.simple.fixedRulesBody`),
+            title: t('settings.experimental.sourceFilter.simple.fixedRulesTitle'),
+            body: t('settings.experimental.sourceFilter.simple.fixedRulesBody'),
           }}
           components={{ title: <span className="font-semibold text-foreground/75" /> }}
         />
       </QuietNote>
-      <QuietNote icon={Clock}>{t(`${K}.simple.timingNote`)}</QuietNote>
+      <QuietNote icon={Clock}>{t('settings.experimental.sourceFilter.simple.timingNote')}</QuietNote>
     </div>
   );
 };
@@ -566,7 +565,7 @@ export const SourceFilterDesktopScriptsCard: React.FC<SourceFilterDesktopScripts
         first
         label={(
           <div className="flex flex-col gap-1.5">
-            <SourceFilterRowLabel>{t(`${K}.scripts`)}</SourceFilterRowLabel>
+            <SourceFilterRowLabel>{t('settings.experimental.sourceFilter.scripts')}</SourceFilterRowLabel>
             <a
               href={sourceFilterGuideUrl(i18n.language)}
               target="_blank"
@@ -574,7 +573,7 @@ export const SourceFilterDesktopScriptsCard: React.FC<SourceFilterDesktopScripts
               className="inline-flex w-fit items-center gap-1 text-[12.5px] font-medium text-cyan-ink hover:underline"
             >
               <BookOpen className="size-3.5" aria-hidden="true" />
-              {t(`${K}.guide`)}
+              {t('settings.experimental.sourceFilter.guide')}
             </a>
           </div>
         )}
@@ -586,14 +585,14 @@ export const SourceFilterDesktopScriptsCard: React.FC<SourceFilterDesktopScripts
               type="button"
               variant="ghost"
               size="icon"
-              aria-label={t(`${K}.copyFolder`)}
+              aria-label={t('settings.experimental.sourceFilter.copyFolder')}
               onClick={onCopy}
               className="size-7 shrink-0 text-muted"
             >
               {copied ? <Check className="size-3.5 text-mint-ink" /> : <Copy className="size-3.5" />}
             </Button>
           </div>
-          <span className="pl-3.5 text-[12px] leading-relaxed text-muted">{t(`${K}.scriptsHint`)}</span>
+          <span className="pl-3.5 text-[12px] leading-relaxed text-muted">{t('settings.experimental.sourceFilter.scriptsHint')}</span>
         </div>
       </SourceFilterRow>
 
@@ -601,11 +600,11 @@ export const SourceFilterDesktopScriptsCard: React.FC<SourceFilterDesktopScripts
         <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-3">
           {HOOK_COLUMNS.map((col) => {
             const headerLabel = col.tools.length === 2
-              ? t(`${K}.scope.metaPair`, {
-                origin: t(`${K}.simple.toolNames.${col.tools[0]}`),
-                time: t(`${K}.simple.toolNames.${col.tools[1]}`),
+              ? t('settings.experimental.sourceFilter.scope.metaPair', {
+                origin: t(`settings.experimental.sourceFilter.simple.toolNames.${col.tools[0]}`),
+                time: t(`settings.experimental.sourceFilter.simple.toolNames.${col.tools[1]}`),
               })
-              : t(`${K}.simple.toolNames.${col.tools[0]}`);
+              : t(`settings.experimental.sourceFilter.simple.toolNames.${col.tools[0]}`);
             return (
               <div
                 key={col.hooks[0]}

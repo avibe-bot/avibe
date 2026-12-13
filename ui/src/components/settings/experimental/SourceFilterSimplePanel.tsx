@@ -40,7 +40,6 @@ import {
 } from './SourceFilterDesktopPrimitives';
 import type { SimpleDraftState } from './useSourceFilterSimpleDraft';
 
-const K = 'settings.experimental.sourceFilter';
 
 export interface SourceFilterSimpleDesktopSheetProps {
   status: SourceFilterStatus;
@@ -72,8 +71,8 @@ export const SourceFilterSimpleDesktopSheet: React.FC<SourceFilterSimpleDesktopS
   } = draftState;
   const errorMessage = mapSourceFilterError(errorCode, t);
   const failureDescKey = draft.on_failure === 'block'
-    ? `${K}.simple.failureBlockDesc`
-    : `${K}.simple.failurePassDesc`;
+    ? 'settings.experimental.sourceFilter.simple.failureBlockDesc'
+    : 'settings.experimental.sourceFilter.simple.failurePassDesc';
 
   return (
     <>
@@ -89,14 +88,14 @@ export const SourceFilterSimpleDesktopSheet: React.FC<SourceFilterSimpleDesktopS
 
       {!ready && (
         <p className="rounded-xl border border-border/80 bg-surface/75 px-4 py-2.5 text-[12.5px] text-muted">
-          {t(`${K}.simple.incompleteHint`, {
-            items: missingItems.join(t(`${K}.simple.incompleteSeparator`)),
+          {t('settings.experimental.sourceFilter.simple.incompleteHint', {
+            items: missingItems.join(t('settings.experimental.sourceFilter.simple.incompleteSeparator')),
           })}
         </p>
       )}
 
       <SourceFilterGlassCard>
-        <SourceFilterRow first label={<SourceFilterRowLabel>{t(`${K}.simple.toolsTitle`)}</SourceFilterRowLabel>}>
+        <SourceFilterRow first label={<SourceFilterRowLabel>{t('settings.experimental.sourceFilter.simple.toolsTitle')}</SourceFilterRowLabel>}>
           <SourceFilterToolGrid
             tools={visibleTools}
             selected={draft.tools}
@@ -107,7 +106,7 @@ export const SourceFilterSimpleDesktopSheet: React.FC<SourceFilterSimpleDesktopS
         </SourceFilterRow>
 
         <SourceFilterRow
-          label={<LabelWithHint label={t(`${K}.simple.modelTitle`)} hint={t(`${K}.simple.modelHint`)} />}
+          label={<LabelWithHint label={t('settings.experimental.sourceFilter.simple.modelTitle')} hint={t('settings.experimental.sourceFilter.simple.modelHint')} />}
         >
           <div className="flex flex-wrap items-start gap-4">
             <SourceFilterModelPicker
@@ -123,8 +122,8 @@ export const SourceFilterSimpleDesktopSheet: React.FC<SourceFilterSimpleDesktopS
               <div className="flex flex-wrap items-center gap-3">
                 <LabelWithHint
                   className="whitespace-nowrap"
-                  label={t(`${K}.simple.failureTitle`)}
-                  hint={t(`${K}.simple.failureHint`)}
+                  label={t('settings.experimental.sourceFilter.simple.failureTitle')}
+                  hint={t('settings.experimental.sourceFilter.simple.failureHint')}
                 />
                 <SourceFilterFailureSegment
                   value={draft.on_failure}
@@ -140,14 +139,14 @@ export const SourceFilterSimpleDesktopSheet: React.FC<SourceFilterSimpleDesktopS
         <SourceFilterRow
           label={(
             <div className="flex flex-col gap-1">
-              <SourceFilterRowLabel>{t(`${K}.simple.promptTitle`)}</SourceFilterRowLabel>
+              <SourceFilterRowLabel>{t('settings.experimental.sourceFilter.simple.promptTitle')}</SourceFilterRowLabel>
               <span
                 className={clsx(
                   'font-mono text-[11.5px] tabular-nums',
                   promptTooLong ? 'font-semibold text-destructive-ink' : 'text-muted',
                 )}
               >
-                {t(`${K}.simple.promptCount`, {
+                {t('settings.experimental.sourceFilter.simple.promptCount', {
                   current: draft.prompt.length,
                   max: SOURCE_FILTER_PROMPT_MAX_LENGTH,
                 })}
