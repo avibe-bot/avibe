@@ -5638,63 +5638,74 @@ final class DirectPathAppTests: XCTestCase {
     func testRuntimeOpenHealthProbeFollowsNativeRouteAndSkipsUnavailable() async throws {
         let timing = RuntimeOpenManualTiming()
         let probe = ControllableRuntimeOpenHealthProbe()
-        var currentRoute: DeviceChannelRoute = .unavailable
+        let transport = StandInDirectTransport()
+        var listening: Set<ListeningSocket> = []
         let app = try await makeApp(
-            directTransport: nil,
+            directTransport: transport,
+            listenerRecoveryPatience: .milliseconds(300),
             runtimeOpenTiming: timing,
             runtimeOpenHealthProbe: probe,
-            runtimeOpenHealthRoute: { _ in currentRoute },
-            runtimeOpenNotificationCenter: NotificationCenter()
-        )
-        _ = try await select("instance-1", in: app)
+            runtimeOpenNotificationCenter: .default
+        ) {
+            listening = try listeningSockets()
+        }
+        let runtime = try await select("instance-1", in: app)
+        let port = try directListenerPort(of: app, since: listening)
+        XCTAssertEqual(app.directLoadGate(for: runtime), .open)
 
-        // When the route is `.unavailable`, AppModel sends nothing to the probe.
+        // Real DirectPathController routes the open through its loopback listener.
         timing.advance(by: .seconds(8))
-        await probe.flush()
-        XCTAssertEqual(probe.calls.count, 0)
-        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isTakingLong)
-        XCTAssertFalse(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
-
-        // Switching to a direct listener route passes that exact route to the probe.
-        currentRoute = .listener(port: 41234, allowsFailover: false)
-        timing.advance(by: AppModel.runtimeOpenMigrationProbeInterval)
         await probe.waitForCallCount(1)
-        XCTAssertEqual(probe.calls[0].route, .listener(port: 41234, allowsFailover: false))
-        let configNoFailover = LiveRuntimeOpenHealthProbe.sessionConfiguration(
-            route: probe.calls[0].route
-        )
-        XCTAssertEqual(configNoFailover.proxyConfigurations.count, 1)
-        XCTAssertEqual(configNoFailover.proxyConfigurations.first?.allowFailover, false)
+        XCTAssertEqual(probe.calls[0].route, .listener(port: port.rawValue, allowsFailover: true))
+        let config = LiveRuntimeOpenHealthProbe.sessionConfiguration(route: probe.calls[0].route)
+        XCTAssertEqual(config.proxyConfigurations.count, 1)
+        XCTAssertEqual(config.proxyConfigurations.first?.allowFailover, true)
         XCTAssertTrue(
-            String(describing: configNoFailover.proxyConfigurations[0]).contains("127.0.0.1:41234")
+            String(describing: config.proxyConfigurations[0]).contains("127.0.0.1:\(port.rawValue)")
         )
 
         probe.resolve(callIndex: 0, with: .migrating)
         await probe.flush()
         XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
 
-        // Route updates (different port / allowFailover) are observed on the next probe.
-        currentRoute = .listener(port: 41235, allowsFailover: true)
+        // Background + port held by a foreign listener drives DirectPathController's
+        // real load gate to `.held`/`.fault` (`nativeRoute == .unavailable`):
+        // AppModel sends nothing to the probe and keeps the migrating state.
+        enterBackground()
+        try await eventually { await !LoopbackClient.canConnect(to: port) }
+        let squatter = try ControlListener(
+            family: AF_INET,
+            address: "127.0.0.1",
+            port: port.rawValue,
+            reuseAddress: true
+        )
+        var squatterIsOpen = true
+        defer {
+            if squatterIsOpen {
+                squatter.close()
+            }
+        }
+        enterForeground()
+        try await eventually { app.directLoadGate(for: runtime) == .fault }
+        timing.advance(by: AppModel.runtimeOpenMigrationProbeInterval)
+        await probe.flush()
+        XCTAssertEqual(probe.calls.count, 1)
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+
+        // Once the port is free and the real listener serves again, probing
+        // resumes over the listener route.
+        squatter.close()
+        squatterIsOpen = false
+        app.retryListenerRecovery()
+        try await eventually(timeout: .seconds(5)) {
+            app.directLoadGate(for: runtime) == .open
+        }
         timing.advance(by: AppModel.runtimeOpenMigrationProbeInterval)
         await probe.waitForCallCount(2)
-        XCTAssertEqual(probe.calls[1].route, .listener(port: 41235, allowsFailover: true))
-        let configAllowFailover = LiveRuntimeOpenHealthProbe.sessionConfiguration(
-            route: probe.calls[1].route
-        )
-        XCTAssertEqual(configAllowFailover.proxyConfigurations.count, 1)
-        XCTAssertEqual(configAllowFailover.proxyConfigurations.first?.allowFailover, true)
-        XCTAssertTrue(
-            String(describing: configAllowFailover.proxyConfigurations[0]).contains("127.0.0.1:41235")
-        )
-        probe.resolve(callIndex: 1, with: .migrating)
+        XCTAssertEqual(probe.calls[1].route, .listener(port: port.rawValue, allowsFailover: true))
+        probe.resolve(callIndex: 1, with: .notMigrating)
         await probe.flush()
-
-        // Returning to `.unavailable` while migrating sends nothing and keeps migrating state.
-        currentRoute = .unavailable
-        timing.advance(by: AppModel.runtimeOpenMigrationProbeInterval)
-        await probe.flush()
-        XCTAssertEqual(probe.calls.count, 2)
-        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+        XCTAssertFalse(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
     }
 
     @MainActor
@@ -9988,7 +9999,6 @@ final class DirectPathAppTests: XCTestCase {
         pushNotificationCenter: PushNotificationCentering? = nil,
         runtimeOpenTiming: RuntimeOpenTiming? = nil,
         runtimeOpenHealthProbe: (any RuntimeOpenHealthProbing)? = nil,
-        runtimeOpenHealthRoute: ((URL) -> DeviceChannelRoute)? = nil,
         runtimeOpenNotificationCenter: NotificationCenter = .default,
         networkPath: NetworkPathReading? = nil,
         systemSchedulePlatform: SystemSchedulePlatforming? = nil,
@@ -10132,7 +10142,6 @@ final class DirectPathAppTests: XCTestCase {
                     runtimeOpenTiming: timing,
                     runtimeOpenHealthProbe: runtimeOpenHealthProbe
                         ?? StaticRuntimeOpenHealthProbe(.notMigrating),
-                    runtimeOpenHealthRoute: runtimeOpenHealthRoute,
                     runtimeOpenNotificationCenter: runtimeOpenNotificationCenter,
                     badgeCenter: SilentBadgeCenter(),
                     networkPath: networkPath,
@@ -10158,7 +10167,6 @@ final class DirectPathAppTests: XCTestCase {
                 runtimeOpenTiming: timing,
                 runtimeOpenHealthProbe: runtimeOpenHealthProbe
                     ?? StaticRuntimeOpenHealthProbe(.notMigrating),
-                runtimeOpenHealthRoute: runtimeOpenHealthRoute,
                 runtimeOpenNotificationCenter: runtimeOpenNotificationCenter,
                 badgeCenter: SilentBadgeCenter(),
                 networkPath: networkPath,

@@ -388,7 +388,6 @@ final class AppModel: ObservableObject {
     private let runtimeOpenBudget: Duration
     private let runtimeOpenLongWait: Duration
     private let runtimeOpenHealthProbe: any RuntimeOpenHealthProbing
-    private let runtimeOpenHealthRoute: ((URL) -> DeviceChannelRoute)?
     private let runtimeOpenMigrationProbeInterval: Duration
     private let runtimeOpenMigrationBudgetCeiling: Duration
     private let runtimeOpenNotificationCenter: NotificationCenter
@@ -916,7 +915,6 @@ final class AppModel: ObservableObject {
         runtimeOpenBudget: Duration = AppModel.runtimeOpenAutomaticBudget,
         runtimeOpenLongWait: Duration = .seconds(8),
         runtimeOpenHealthProbe: (any RuntimeOpenHealthProbing)? = nil,
-        runtimeOpenHealthRoute: ((URL) -> DeviceChannelRoute)? = nil,
         runtimeOpenMigrationProbeInterval: Duration = AppModel.runtimeOpenMigrationProbeInterval,
         runtimeOpenMigrationBudgetCeiling: Duration = AppModel.runtimeOpenMigrationBudgetCeiling,
         runtimeOpenNotificationCenter: NotificationCenter = .default,
@@ -969,7 +967,6 @@ final class AppModel: ObservableObject {
         self.runtimeOpenBudget = runtimeOpenBudget
         self.runtimeOpenLongWait = runtimeOpenLongWait
         self.runtimeOpenHealthProbe = runtimeOpenHealthProbe ?? LiveRuntimeOpenHealthProbe()
-        self.runtimeOpenHealthRoute = runtimeOpenHealthRoute
         self.runtimeOpenMigrationProbeInterval = runtimeOpenMigrationProbeInterval
         self.runtimeOpenMigrationBudgetCeiling = runtimeOpenMigrationBudgetCeiling
         self.runtimeOpenNotificationCenter = runtimeOpenNotificationCenter
@@ -2728,9 +2725,7 @@ final class AppModel: ObservableObject {
         runtimeOpenHealthProbeTimer?.cancel()
         runtimeOpenHealthProbeTimer = nil
         let url = attempt.runtime.instance.url
-        let route = runtimeOpenHealthRoute?(url)
-            ?? directPathController?.nativeRoute(forInstanceURL: url)
-            ?? .normal
+        let route = directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
         guard route != .unavailable else {
             // The route is held or its port may be foreign: send nothing, keep
             // the current migrating state, and try again on the next period.
