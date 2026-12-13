@@ -293,6 +293,7 @@ def candidate_prefix(
     catalog: Mapping[str, Any] | None = None, overrides: Sequence[Override] = (),
 ) -> Prefix:
     """Compose the system and diagnostic components from the same effective sources."""
+    replacements = {}
     if overrides:
         edits = {edit.block_id: edit for edit in overrides}
         active = set()
@@ -302,9 +303,11 @@ def candidate_prefix(
             if edit is None or not file.content.strip():
                 effective_files.append(file)
                 continue
-            active.add(edit.block_id)
-            if edit.action == "replace":
-                effective_files.append(instructions.InstructionFile(file.path, edit.text, file.is_global))
+            if edit.action == "remove":
+                active.add(edit.block_id)
+            else:
+                replacements[file.path] = edit.text
+                effective_files.append(replace(file, source_revision=None))
         files = effective_files
         effective_blocks = []
         for block in blocks:
@@ -322,7 +325,7 @@ def candidate_prefix(
         blocks = effective_blocks
 
     rendered: dict[str, str] = {}
-    context = instructions.project_context(files, components=rendered)
+    context = instructions.project_context(files, components=rendered, replacements=replacements)
     names = [tool.spec.name for tool in tools]
     system = system_prompt(names, join_prompt_blocks(blocks), builtin_agent=builtin_agent, rg=rg, project_context=context)
     hosted_names = {*endpoint.hosted_tools, "image_generate"}
@@ -344,7 +347,9 @@ def candidate_prefix(
     if overrides:
         # Presence participates too: a disappearing path makes the edit inert immediately,
         # and its return must not have to wait for the old file/catalog tier either.
-        marker = json.dumps({"digest": revision([asdict(edit) for edit in overrides]),
+        active.update("file:" + path for path in replacements
+                      if rendered.get(path, "").startswith(instructions.file_frame(path)[0]))
+        marker = json.dumps({"digest": revision([asdict(edits[key]) for key in sorted(edits)]),
                              "inert": sorted(edits.keys() - active)})
         components.append(Component("session-overrides", marker))
     return Prefix(system, tuple(components), specs, hosted, catalog)

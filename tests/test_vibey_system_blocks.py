@@ -5,6 +5,7 @@ transaction ownership or isolation from the read-only query surface.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -238,6 +239,57 @@ def test_store_transaction_privacy_and_tier_one_even_when_system_is_equal(engine
         query = select(agent_sessions.c.id).where(agent_sessions.c.id == session)
         _delete_agent_session_rows(conn, query, reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None)
         assert not store.list_overrides(conn, session)
+
+
+def test_oversubscribed_replacement_is_inert_with_real_omission_size():
+    # A partial edit would direct the model to read a file containing different text.
+    local = InstructionFile("/w/AGENTS.md", "original")
+    edit = store.Override("file:" + local.path, "replace", "edited" * 1000, "now")
+
+    def build(size):
+        files = [InstructionFile("/g/AGENTS.md", "g" * size, True), local]
+        return candidate_prefix((), SimpleNamespace(hosted_tools={}), [], files,
+                                builtin_agent=True, rg=False, overrides=[edit])
+
+    for size in (60000, 70000):
+        prefix = build(size)
+        assert prefix.inert_ids == {edit.block_id}
+        assert edit.block_id not in {b.id for b in split_system(prefix, "en")}
+        assert "/w/AGENTS.md (8 bytes)" in prefix.system and "edited" not in prefix.system
+    prefix = build(20)
+    assert not prefix.inert_ids and edit.text in prefix.system
+
+
+def test_override_write_validation_and_archival(engine, session):
+    with engine.begin() as conn:
+        for key in (None, 4, [], "file:/a\x00b", "file:/a\udc00"):
+            with pytest.raises(ValueError, match="^invalid_change$"):
+                store.set_override(conn, session, key, "remove")
+            with pytest.raises(ValueError, match="^invalid_change$"):
+                store.clear_override(conn, session, key)
+        for body in (None, 4, "a\x00b", "a\ud800"):
+            with pytest.raises(ValueError, match="^invalid_change$"):
+                store.set_override(conn, session, "skills-catalog", "replace", body)
+        with pytest.raises(ValueError, match="^limit$"):
+            store.set_override(conn, session, "skills-catalog", "replace", "é" * 32769)
+        with pytest.raises(ValueError, match="^limit$"):
+            store.set_override(conn, session, "file:/" + "d" * 65536, "remove")
+        store.set_override(conn, session, "skills-catalog", "replace", "é" * 32768)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(status="archived"))
+        with pytest.raises(ValueError, match="^archived$"):
+            store.set_override(conn, session, "skills-catalog", "remove")
+        with pytest.raises(ValueError, match="^archived$"):
+            store.clear_override(conn, session, "skills-catalog")
+        assert store.list_overrides(conn, session)[0].text == "é" * 32768
+
+
+def test_unrecognized_snapshot_boundaries_fail_closed(monkeypatch):
+    tools, files, sections = _shape(monkeypatch, "web")
+    prefix = candidate_prefix(tools, SimpleNamespace(hosted_tools={}), sections, files, builtin_agent=True, rg=True)
+    for key in ("agent-identity", "tool-environment", "quick-replies-prompt"):
+        components = tuple(replace(item, id="unknown") if item.id == key else item for item in prefix.components)
+        with pytest.raises(ValueError, match="^unavailable$"):
+            split_system(replace(prefix, components=components), "en")
 
 
 def test_migration_and_turn_query_plan(tmp_path):

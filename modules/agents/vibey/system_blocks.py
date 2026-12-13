@@ -42,6 +42,14 @@ class SystemBlocks:
 
 def split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:
     """Also works on version-one snapshots written before the editor existed."""
+    try:
+        return _split_system(prefix, language)
+    except (KeyError, ValueError):
+        # Old snapshots can refer to retired modules or lack current component IDs.
+        raise ValueError("unavailable") from None
+
+
+def _split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:
     parts = {item.id: item for item in prefix.components}
     result = []
 

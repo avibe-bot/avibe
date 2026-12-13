@@ -65,15 +65,21 @@ action, text=None)`, `clear_override(conn, session_id, block_id)` and
 `20261213_0113` adds private `session_prompt_overrides` in `vibe.sqlite`:
 primary key `(session_id, block_id)`, `action` (`replace` or `remove`), `text`
 (NULL for removal), UTC `created_at`. No backfill. Downgrade drops these edits.
-Hard deletion releases rows; archive retains them. No inheritance of edits by
-forks. The table is not a generic data-query surface. Store reads for editing
+Set and clear require an active Vibey Session. A replacement is at most 65,536
+UTF-8 bytes, an ID at most 8,192; malformed text and NULs are invalid. Hard
+deletion releases rows; archive retains them. A fork copies the snapshot but
+not the override rows: the missing marker refreshes a rewritten prefix before
+the first child request. The table is not a generic data-query surface. Store reads for editing
 are strict. For running or previewing a Turn, unreadable or missing storage
 logs a warning without payloads and uses ordinary sources.
 
 `candidate_prefix` substitutes only discovered personal sources before normal
 rendering and file budgeting. Paths are keys, never instructions to read a new
 file. A missing source leaves its stored row inert; reappearance at the same
-ID reactivates it. Removing an override follows the current source again.
+ID reactivates it. File replacements must fit in full: an edit with insufficient
+room is inert until it fits. The omission notice describes the file on disk,
+never a fictitious remainder of an edit. Validate fit at save time and reject
+new over-budget replacements with `limit`. Clearing follows the source again.
 Edits never grant tool access or update discovery; a rewritten Skills list is
 not attributed to the live Skills catalog. A nonempty edit set adds a tier-one
 component covering the saved revisions and source presence. It participates in

@@ -10,6 +10,8 @@ from typing import Literal
 from sqlalchemy.engine import Connection
 
 logger = logging.getLogger(__name__)
+MAX_TEXT_BYTES = 65_536
+MAX_ID_BYTES = 8_192
 _PERSON_MODULES = frozenset({"skills-catalog", "mcp-catalog", "agent-instructions"})
 _LIST = (
     "SELECT block_id,action,text,created_at FROM session_prompt_overrides "
@@ -24,6 +26,32 @@ def editable(block_id: str) -> bool:
     )
 
 
+def _check_string(value: object, limit: int) -> None:
+    if not isinstance(value, str) or "\x00" in value or not value.strip():
+        raise ValueError("invalid_change")
+    try:
+        if len(value) > limit or len(value.encode("utf-8")) > limit:
+            raise ValueError("limit")
+    except UnicodeEncodeError:
+        raise ValueError("invalid_change") from None
+
+
+def _check_block(block_id: str) -> None:
+    _check_string(block_id, MAX_ID_BYTES)
+    if not editable(block_id):
+        raise ValueError("locked_block")
+
+
+def _check_target(conn: Connection, session_id: str) -> None:
+    target = conn.exec_driver_sql(
+        "SELECT agent_backend,status FROM agent_sessions WHERE id=?", (session_id,),
+    ).first()
+    if not target or target.agent_backend != "vibey":
+        raise ValueError("not_vibey")
+    if target.status != "active":
+        raise ValueError("archived")
+
+
 @dataclass(frozen=True)
 class Override:
     block_id: str
@@ -32,12 +60,10 @@ class Override:
     created_at: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.created_at, str) or not isinstance(self.block_id, str):
-            raise ValueError("invalid_change")
-        if not editable(self.block_id):
-            raise ValueError("locked_block")
-        if self.action == "replace" and isinstance(self.text, str) and self.text.strip():
-            self.text.encode("utf-8")
+        _check_block(self.block_id)
+        _check_string(self.created_at, 128)
+        if self.action == "replace":
+            _check_string(self.text, MAX_TEXT_BYTES)
         elif self.action != "remove" or self.text is not None:
             raise ValueError("invalid_change")
 
@@ -51,10 +77,7 @@ def set_override(
     conn: Connection, session_id: str, block_id: str, action: Literal["replace", "remove"], text: str | None = None,
 ) -> None:
     row = Override(block_id, action, text, datetime.now(timezone.utc).isoformat())
-    if not conn.exec_driver_sql(
-        "SELECT 1 FROM agent_sessions WHERE id=? AND agent_backend='vibey'", (session_id,),
-    ).first():
-        raise ValueError("not_vibey")
+    _check_target(conn, session_id)
     conn.exec_driver_sql(
         "INSERT INTO session_prompt_overrides(session_id,block_id,action,text,created_at) VALUES (?,?,?,?,?) "
         "ON CONFLICT(session_id,block_id) DO UPDATE SET action=excluded.action,text=excluded.text,"
@@ -64,8 +87,8 @@ def set_override(
 
 
 def clear_override(conn: Connection, session_id: str, block_id: str) -> None:
-    if not editable(block_id):
-        raise ValueError("locked_block")
+    _check_block(block_id)
+    _check_target(conn, session_id)
     conn.exec_driver_sql("DELETE FROM session_prompt_overrides WHERE session_id=? AND block_id=?", (session_id, block_id))
 
 
