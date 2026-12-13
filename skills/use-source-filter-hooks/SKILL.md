@@ -1,7 +1,7 @@
 ---
 name: use-source-filter-hooks
 slug: use-source-filter-hooks
-description: Write, debug, test, or explain Avibe's Information cocoon (信息茧房, source filter) for Vibey — the Simple rewriter in Settings or the Advanced (Scripts) Python hooks for web, read, and bash.
+description: Write, debug, test, or explain Avibe's Information cocoon (信息茧房, source filter) for Vibey — the Simple rewriter in Settings or the Advanced (your scripts) Python hooks for web, read, and bash.
 version: 0.1.0
 ---
 
@@ -11,8 +11,8 @@ version: 0.1.0
 
 Information cocoon applies to **Vibey sessions only** and is not a security sandbox. One mode runs at a time; switching keeps both configurations without deleting anything. X search (`x_search`) is covered by Simple mode only — script hooks never see it (do not create `after_x_search.py`).
 
-- **Simple mode** *(default when newly enabled)*: built-in rewriter configured in **Settings › Experimental › Information cocoon** — check tools (`web_search` and `web_fetch` on by default; `x_search`, `read`, and `bash`/`powershell` off by default, and `read`/`bash` add seconds to every call), pick a Model Hub model and optional reasoning effort, write one prompt (<= 2,000 chars), choose block (default) vs. pass on failure, and inspect the local before/after log. **No code required.** Recommend Simple mode first when the user only wants model-based text rewriting.
-- **Advanced (Scripts)**: optional Python hook scripts in the hooks directory. Use when the user needs `before_*` query/URL rewrites or local cache responses (`respond`), fast regex/deterministic rules without a model, conditional rules per domain/command, or multi-step logic.
+- **Simple** *(default when newly enabled)*: built-in rewriter in **Settings › Experimental › Information cocoon** (toggle **Use information cocoon**) — tick **Tools to rewrite** (**Web search** `web_search` and **Web fetch** `web_fetch` on by default; **X search** `x_search`, **Read file** `read`, and **Command** `bash`/`powershell` off by default, and `read`/`bash` add seconds to every call), pick a **Rewrite model** and optional **Reasoning effort**, write a **Rewrite instruction** (<= 2,000 chars), choose **Block this call** *(default)* vs. **Pass original text through**, and open the local **Rewrite log** page via **View**. **No code required.** Recommend Simple mode first when the user only wants model-based text rewriting.
+- **Advanced (your scripts)**: optional Python hook scripts in the hooks directory. Use when the user needs `before_*` query/URL rewrites or local cache responses (`respond`), fast regex/deterministic rules without a model, conditional rules per domain/command, or multi-step logic.
 
 ## Hook Directory and Setup
 
@@ -89,6 +89,6 @@ Test with **synthetic input only** on a temporary copy outside `$AVIBE_HOME/hook
 
 - Overview & modes: https://docs.avibe.bot/concepts/source-filter
 - Simple mode: https://docs.avibe.bot/concepts/source-filter-simple
-- Advanced (Scripts): https://docs.avibe.bot/concepts/source-filter-scripts
+- Advanced (your scripts): https://docs.avibe.bot/concepts/source-filter-scripts
 - Protocol & limits reference: https://docs.avibe.bot/concepts/source-filter-reference
 - Writing hooks with an Agent: https://docs.avibe.bot/concepts/source-filter-agents
