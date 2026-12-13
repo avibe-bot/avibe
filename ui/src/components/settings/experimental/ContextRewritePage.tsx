@@ -1185,6 +1185,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         <PhoneInsertEditSheet
           insert={activeInsert}
           readOnly={runningReadOnly}
+          saveEnabled={saveEnabled}
           onChangeText={(text) => {
             setPlan((prev) => updateInsertText(prev, activeInsert.tempId, text));
             setSavedNotice(false);
@@ -1272,6 +1273,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         partEdits={blockEdits}
         deleted={blockDeleted}
         readOnly={runningReadOnly}
+        saveEnabled={saveEnabled}
         onEditPart={(partIndex, nextText, originalText) => {
           setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
           setSavedNotice(false);
@@ -1283,6 +1285,11 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
 
   const renderRightPane = () => {
     const onBack = undefined;
+    const paneCostHint = staleHead
+      ? ''
+      : saveEnabled
+        ? t('settings.experimental.contextRewrite.paneCostHint')
+        : t('settings.experimental.contextRewrite.paneCostHintDormant');
 
     if (insertDraft) {
       const firstPos = isInsertFirstPosition(conversationBlocks, plan, insertDraft.afterId);
@@ -1310,7 +1317,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
           readOnly={runningReadOnly}
           prev={prevNeighbour}
           next={nextNeighbour}
-          costHint={staleHead ? '' : t('settings.experimental.contextRewrite.paneCostHint')}
+          costHint={paneCostHint}
           onChangeText={(text) => {
             setPlan((prev) => updateInsertText(prev, activeInsert.tempId, text));
             setSavedNotice(false);
@@ -1370,7 +1377,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
           partEdits={blockEdits}
           deleted={blockDeleted}
           readOnly={runningReadOnly}
-          costHint={staleHead ? '' : t('settings.experimental.contextRewrite.paneCostHint')}
+          costHint={paneCostHint}
           onEditPart={(partIndex, nextText, originalText) => {
             setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
             setSavedNotice(false);
@@ -1394,7 +1401,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         readOnly={runningReadOnly}
         prev={prevNeighbour}
         next={nextNeighbour}
-        costHint={staleHead ? '' : t('settings.experimental.contextRewrite.paneCostHint')}
+        costHint={paneCostHint}
         onEditPart={(partIndex, nextText, originalText) => {
           setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
           setSavedNotice(false);

@@ -665,6 +665,7 @@ export interface PhoneEditSheetProps {
   partEdits: Readonly<Record<number, string>>;
   deleted: boolean;
   readOnly: boolean;
+  saveEnabled: boolean;
   onEditPart: (partIndex: number, nextText: string, originalText: string) => void;
   onClose: () => void;
 }
@@ -675,6 +676,7 @@ export const PhoneEditSheet: React.FC<PhoneEditSheetProps> = ({
   partEdits,
   deleted,
   readOnly,
+  saveEnabled,
   onEditPart,
   onClose,
 }) => {
@@ -783,7 +785,11 @@ export const PhoneEditSheet: React.FC<PhoneEditSheetProps> = ({
             <span>{t('settings.experimental.contextRewrite.assistantReasoningNote')}</span>
           </p>
         )}
-        <SheetHint>{t('settings.experimental.contextRewrite.phoneEditHint')}</SheetHint>
+        <SheetHint>
+          {saveEnabled
+            ? t('settings.experimental.contextRewrite.phoneEditHint')
+            : t('settings.experimental.contextRewrite.paneCostHintDormant')}
+        </SheetHint>
       </div>
     </PhoneSheet>
   );
@@ -1088,6 +1094,7 @@ export const PhoneInsertSheet: React.FC<PhoneInsertSheetProps> = ({
 export interface PhoneInsertEditSheetProps {
   insert: PendingInsert;
   readOnly: boolean;
+  saveEnabled: boolean;
   onChangeText: (text: string) => void;
   onRemove: () => void;
   onStartInsertAfter: () => void;
@@ -1097,6 +1104,7 @@ export interface PhoneInsertEditSheetProps {
 export const PhoneInsertEditSheet: React.FC<PhoneInsertEditSheetProps> = ({
   insert,
   readOnly,
+  saveEnabled,
   onChangeText,
   onRemove,
   onStartInsertAfter,
@@ -1158,7 +1166,11 @@ export const PhoneInsertEditSheet: React.FC<PhoneInsertEditSheetProps> = ({
           </Button>
         </div>
       )}
-      <SheetHint>{t('settings.experimental.contextRewrite.phoneEditHint')}</SheetHint>
+      <SheetHint>
+        {saveEnabled
+          ? t('settings.experimental.contextRewrite.phoneEditHint')
+          : t('settings.experimental.contextRewrite.paneCostHintDormant')}
+      </SheetHint>
     </PhoneSheet>
   );
 };

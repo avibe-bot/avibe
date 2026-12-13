@@ -317,7 +317,9 @@ describe('ContextRewritePage & SessionPicker UI', () => {
       const trigger = document.querySelector('[data-context-save-trigger]') as HTMLButtonElement | null;
       expect(trigger?.disabled).toBe(true);
     });
-    expect(screen.getByText(/保存功能尚未开放/)).toBeTruthy();
+    expect(screen.getByText(/保存功能尚未开放。现在可以查看上下文/)).toBeTruthy();
+    expect(screen.getByText(/保存功能尚未开放，现在可以先试改/)).toBeTruthy();
+    expect(screen.queryByText(/改完需点顶部「保存并生效」/)).toBeNull();
   });
 
   it('distinguishes global instruction files (next turn) from project files (~30 min / condensed) and formats token units and EN plurals', async () => {
