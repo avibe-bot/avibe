@@ -3184,11 +3184,13 @@ class SessionHandler(BaseHandler):
         session_state = self.sessions.get_all_session_mappings()
 
         restored_count = 0
+        debug_enabled = logger.isEnabledFor(logging.DEBUG)
         for user_id, agent_map in session_state.items():
             claude_map = agent_map.get("claude", {}) if isinstance(agent_map, dict) else {}
             for thread_id, claude_session_id in claude_map.items():
                 if isinstance(claude_session_id, str):
-                    logger.info(f"  - {thread_id} -> {claude_session_id} (user {user_id})")
+                    if debug_enabled:
+                        logger.debug("  - %s -> %s (user %s)", thread_id, claude_session_id, user_id)
                     restored_count += 1
 
-        logger.info(f"Session restoration complete. Restored {restored_count} session mappings.")
+        logger.info("Session restoration complete. Restored %d session mappings.", restored_count)

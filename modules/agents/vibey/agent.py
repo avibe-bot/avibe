@@ -856,19 +856,27 @@ class VibeyAgent(BaseAgent):
         return sql_text(
             f"""
             WITH interrupted_sessions AS (
-                SELECT DISTINCT session_id
+                SELECT session_id
                 FROM session_turns
-                WHERE backend = 'vibey'
+                WHERE terminal_outcome = 'failed'
+                  AND backend = 'vibey'
                   AND state = 'terminal'
-                  AND terminal_outcome IN ('failed', 'canceled')
+                UNION
+                SELECT session_id
+                FROM session_turns
+                WHERE terminal_outcome = 'canceled'
+                  AND backend = 'vibey'
+                  AND state = 'terminal'
             ), latest AS (
                 SELECT interrupted_sessions.session_id AS session_id,
                        (
-                           SELECT max(messages.context_seq)
+                           SELECT messages.context_seq
                            FROM messages
                            WHERE messages.session_id = interrupted_sessions.session_id
                              AND messages.context_seq IS NOT NULL
                              AND messages.type IN ('assistant', 'output', 'result', 'error')
+                           ORDER BY messages.context_seq DESC
+                           LIMIT 1
                        ) AS seq
                 FROM interrupted_sessions
             )

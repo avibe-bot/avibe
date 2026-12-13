@@ -986,3 +986,29 @@ def test_claude_teardown_is_intentional_probes_the_callers_client() -> None:
     assert handler.claude_teardown_is_intentional(composite_key, error, client=healthy) is False
     # No client named and nothing marked: an ordinary failure, not a teardown.
     assert handler.claude_teardown_is_intentional(composite_key, error) is False
+
+
+def test_restore_session_mappings_logs_per_mapping_at_debug_and_summary_at_info(caplog) -> None:
+    import logging
+
+    controller = _Controller(platform="slack", dm_threads=False)
+    controller.sessions.get_all_session_mappings = lambda: {
+        "slack::C123": {"claude": {"thread_1": "claude-ses-1", "thread_2": "claude-ses-2"}},
+        "avibe::proj": {"claude": {"ses_3": "claude-ses-3"}},
+    }
+    handler = SessionHandler(controller)
+
+    with caplog.at_level(logging.INFO, logger="core.handlers.session_handler"):
+        handler.restore_session_mappings()
+
+    info_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+    assert any("Restored 3 session mappings." in message for message in info_messages)
+    assert not any("claude-ses-1" in message for message in info_messages)
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="core.handlers.session_handler"):
+        handler.restore_session_mappings()
+
+    debug_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG]
+    assert len(debug_messages) == 3
+    assert any("thread_1 -> claude-ses-1" in message for message in debug_messages)

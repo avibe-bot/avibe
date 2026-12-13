@@ -1533,6 +1533,9 @@ def _pid_reservation_is_fresh(pid_path: Path, pid: int, *, max_age: float = SERV
     return time.time() - latest_signal <= max_age
 
 
+_STOP_PID_POLL_INTERVAL_SECONDS = 0.025
+
+
 def stop_pid(
     pid: int, timeout: float = 5, *, shutdown_reason: str = "stop_pid", process: psutil.Process | None = None,
     pidfd: int | None = None,
@@ -1572,10 +1575,13 @@ def stop_pid(
     except (PermissionError, psutil.AccessDenied):
         return False
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         if not pid_alive(pid):
             return True
-        time.sleep(0.2)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(_STOP_PID_POLL_INTERVAL_SECONDS, remaining))
     try:
         logger.warning("Sending managed SIGKILL to pid=%s command=%s", pid, get_process_command(pid))
         send_signal(signal.SIGKILL)
@@ -1584,10 +1590,13 @@ def stop_pid(
     except (OSError, psutil.AccessDenied):
         return False
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         if not pid_alive(pid):
             return True
-        time.sleep(0.2)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(_STOP_PID_POLL_INTERVAL_SECONDS, remaining))
     logger.error("Managed SIGKILL did not terminate pid=%s command=%s", pid, get_process_command(pid))
     return False
 
