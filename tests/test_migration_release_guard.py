@@ -913,6 +913,68 @@ def test_service_prepares_missing_ordinary_schema_before_background_store_opens(
         assert background_tables_ready(db)
 
 
+def test_served_predecessor_defers_cli_upgrade_to_service(tmp_path, monkeypatch):
+    """A read command used to build both indexes before opening its read-only connection."""
+    import main
+    from alembic.operations import Operations
+    from config import paths
+    from config.v2_config import V2Config
+    from storage import migrations
+    from vibe import runtime
+
+    home = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    db = paths.get_sqlite_state_path()
+    assert db.resolve() == (home / 'state/vibe.sqlite').resolve()
+    migrations.run_migrations(db, revision='20261213_0113')
+    observed = []
+    create_index = Operations.create_index
+
+    def observe(*args, **kwargs):
+        status = json.loads(runtime.render_status(detect_extra_processes=False))
+        assert status['state'] == 'starting' and status['code'] == 'database_migrating'
+        assert status['elapsed_seconds'] >= 0
+        observed.append(status['step'])
+        result = create_index(*args, **kwargs)
+        if status['step'] == '20261213_0115':
+            raise RuntimeError('interrupted index build')
+        return result
+
+    runtime.acquire_service_instance_lock()
+    try:
+        runtime.mark_service_instance_started()
+        result = subprocess.run(
+            [sys.executable, '-c', 'from vibe._fast_cli import main; main()', 'data', 'query', '--sql', 'select 1'],
+            env={k: v for k, v in os.environ.items() if not k.startswith(('VIBE_', 'AVIBE_'))} | {
+                'HOME': str(tmp_path), 'AVIBE_HOME': str(home), 'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
+            }, capture_output=True, text=True, timeout=30,
+        )
+        assert guard.stamped_revision(db) == '20261213_0113'
+        assert result.returncode == 1 and 'service_update_pending' in result.stdout + result.stderr
+        with pytest.raises(migrations.ServiceUpdatePending):
+            migrations.run_migrations(db)
+    finally:
+        runtime.release_service_instance_lock()
+
+    monkeypatch.setattr(Operations, 'create_index', observe)
+    runtime.acquire_service_instance_lock()
+    try:
+        with pytest.raises(RuntimeError, match='interrupted index build'):
+            main.prepare_sqlite_state(V2Config.default())
+        assert observed == ['20261213_0114', '20261213_0115']
+        assert not runtime.service_instance_migrating(os.getpid())
+    finally:
+        runtime.release_service_instance_lock()
+    # DDL and stamp roll back together, not the previous committed revision.
+    from contextlib import closing
+    with closing(sqlite3.connect(db)) as conn:
+        assert guard.stamped_revision(db) == '20261213_0114'
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='ix_messages_unread_scope'").fetchone()
+    monkeypatch.setattr(Operations, 'create_index', create_index)
+    migrations.run_migrations(db, revision='20261213_0115')  # ordinary offline retry
+    assert guard.stamped_revision(db) == '20261213_0115'
+
+
 def test_a_complete_set_of_tables_is_not_by_itself_a_complete_schema(tmp_path):
     """Readiness has to mean what production means by it, columns included.
 
