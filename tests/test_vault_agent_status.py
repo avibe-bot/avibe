@@ -463,11 +463,28 @@ def test_vault_agent_status_does_not_trigger_config_recovery_on_malformed_config
         monkeypatch.setattr(api, "_managed_avault_is_unverified", lambda: False)
         monkeypatch.setattr(avault_verification, "resolve_verified_avault_uncached", lambda **kw: None)
 
+        # 1. Direct helper call.
         status = api.get_vault_agent_status()
-
         assert status["ok"] is True
         assert status["status"] == "binary_missing"
-        # Malformed config must remain untouched with zero backup files created.
+        assert cfg_path.read_text(encoding="utf-8") == malformed
+        assert sorted(p.name for p in cfg_dir.iterdir()) == ["config.json"]
+
+        # 2. Real direct-loopback HTTP GET /api/vault/agent/status.
+        client = ui_server.app.test_client()
+        local_resp = client.get("/api/vault/agent/status")
+        assert local_resp.status_code == 200
+        assert local_resp.get_json()["status"] == "binary_missing"
+        assert cfg_path.read_text(encoding="utf-8") == malformed
+        assert sorted(p.name for p in cfg_dir.iterdir()) == ["config.json"]
+
+        # 3. Real non-loopback HTTP GET /api/vault/agent/status fails closed without recovery writes.
+        remote_resp = client.get(
+            "/api/vault/agent/status",
+            base_url=BASE_URL,
+            environ_base=remote_peer(),
+        )
+        assert remote_resp.status_code == 503
         assert cfg_path.read_text(encoding="utf-8") == malformed
         assert sorted(p.name for p in cfg_dir.iterdir()) == ["config.json"]
     finally:
@@ -477,6 +494,7 @@ def test_vault_agent_status_does_not_trigger_config_recovery_on_malformed_config
 def test_find_existing_staged_avault_identity_respects_primary_root_precedence(monkeypatch):
     home = _make_short_home()
     fallback_parent = _make_short_home()
+    symlink_holder = _make_short_home()
     try:
         monkeypatch.setenv("AVIBE_HOME", str(home))
         _binary, verified, _staged = _seed_verified_binary(home, monkeypatch, stage=False)
@@ -507,9 +525,61 @@ def test_find_existing_staged_avault_identity_respects_primary_root_precedence(m
         primary_root.chmod(0o755)
         assert avault_verification.find_existing_staged_avault_identity(verified) is None
         assert (primary_root.stat().st_mode & 0o777) == 0o755
+
+        # Case 3: Owned 0700 primary rejected by Darwin ACL -> NOT repairable;
+        # must fall through to the valid fallback root.
+        primary_root.chmod(0o700)
+        primary_ino = primary_root.stat().st_ino
+        real_acl = avault_verification._darwin_fd_acl_is_trusted
+
+        def _reject_primary_acl(fd, uid, *, reject_inheritable_mutation=False):
+            if os.fstat(fd).st_ino == primary_ino:
+                return False
+            return real_acl(fd, uid, reject_inheritable_mutation=reject_inheritable_mutation)
+
+        monkeypatch.setattr(avault_verification, "_darwin_fd_acl_is_trusted", _reject_primary_acl)
+        monkeypatch.setattr(
+            avault_verification,
+            "_validate_private_dir_strict",
+            lambda path, *, reject_inheritable_mutation=False: path.lstat().st_ino != primary_ino,
+        )
+        matched_fallback = avault_verification.find_existing_staged_avault_identity(verified)
+        assert matched_fallback == avault_agent._binary_identity(str(gen_bin))
+
+        # Case 4: Positive fallback match through a symlinked OS-owned anchor
+        # (matching macOS /var -> /private/var) when primary is noexec.
+        monkeypatch.undo()
+        monkeypatch.setenv("AVIBE_HOME", str(home))
+        _binary, verified, _staged = _seed_verified_binary(home, monkeypatch, stage=False)
+        anchor_alias = symlink_holder / "var_alias"
+        anchor_alias.symlink_to(fallback_parent)
+        monkeypatch.setattr(
+            avault_verification,
+            "_os_staging_fallback_candidates",
+            lambda: [(anchor_alias / "fallback-stage", anchor_alias)],
+        )
+        real_noexec = avault_verification._path_is_noexec
+        monkeypatch.setattr(
+            avault_verification,
+            "_path_is_noexec",
+            lambda path: True if str(path).startswith(str(home.resolve())) else real_noexec(path),
+        )
+        aliased_identity = avault_verification.find_existing_staged_avault_identity(verified)
+        expected_sidecar_identity = avault_agent._binary_identity(str(gen_bin))
+        assert aliased_identity == expected_sidecar_identity
+
+        socket_path = home / "run" / "avault.sock"
+        _write_sidecar(socket_path, gen_bin, fingerprint="fp_fallback_ok", store_args=["--store", "file"])
+        with _FakeResidentPeer(socket_path, fingerprint="fp_fallback_ok"):
+            status = api.get_vault_agent_status()
+        assert status["status"] == "ready"
+        assert status["sidecar_matches_verified_binary"] is True
+        assert status["peer_matches_verified_binary"] is True
+        assert status["matches_verified_binary"] is True
     finally:
         shutil.rmtree(home, ignore_errors=True)
         shutil.rmtree(fallback_parent, ignore_errors=True)
+        shutil.rmtree(symlink_holder, ignore_errors=True)
 
 
 def test_doctor_http_filters_vault_agent_group_for_members_live_and_cached(tmp_path, monkeypatch):

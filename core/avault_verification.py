@@ -1150,15 +1150,54 @@ def _select_staging_root() -> Path:
     raise AvaultStagingError(last_error)
 
 
+def _owned_staging_dir_is_repairable(candidate: Path) -> bool:
+    """Return True only when ``_ensure_owned_private_staging_dir`` would repair and accept ``candidate``.
+
+    Matches the exact non-mutating preconditions of
+    :func:`_ensure_owned_private_staging_dir`: same-UID directory opened with
+    ``O_NOFOLLOW | O_DIRECTORY``, trusted Darwin ACL, trusted parent chain, and
+    a mode-only difference (``!= 0o700``). Never modifies permissions.
+    """
+    if os.name == "nt":
+        return False
+    if not _validate_trusted_dir_chain(candidate.parent):
+        return False
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(candidate, flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        my_uid = os.getuid()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
+            return False
+        if not _darwin_fd_acl_is_trusted(fd, my_uid, reject_inheritable_mutation=True):
+            return False
+        return stat.S_IMODE(st.st_mode) != 0o700
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def find_existing_staged_avault_identity(verified: VerifiedAvaultBinary) -> dict[str, Any] | None:
     """Passively locate and bind the stat identity of an already-staged executable for ``verified``.
 
     Strictly read-only: never creates directories, lock files, or staged copies,
     and never repairs permissions. Preserves :func:`_select_staging_root` root
     precedence (if an earlier candidate is missing-and-creatable or owned and
-    repairable, stops and returns ``None`` rather than falling through to a
-    lower-precedence fallback root) and returns the ``dev/ino/size/mtime_ns``
-    identity directly from the verified open file descriptor that was hashed.
+    mode-repairable with a trusted ACL, stops and returns ``None`` rather than
+    falling through to a lower-precedence fallback root), canonicalizes only the
+    OS-owned anchor before verifying Avibe-owned components (matching macOS
+    ``/var`` -> ``/private/var`` resolution without following leaf symlinks),
+    and returns the ``dev/ino/size/mtime_ns`` identity directly from the
+    verified open file descriptor that was hashed.
     """
     candidates: list[tuple[Path, Path | None]] = []
     try:
@@ -1174,14 +1213,24 @@ def find_existing_staged_avault_identity(verified: VerifiedAvaultBinary) -> dict
     for candidate, anchor in candidates:
         if anchor is not None and _has_symlink_component_below(anchor, candidate):
             continue
-        existing_parent = candidate.parent
+        if anchor is not None:
+            try:
+                rel = candidate.relative_to(anchor)
+                canonical_anchor = Path(os.path.realpath(os.fspath(anchor)))
+                canonical_candidate = canonical_anchor / rel
+            except (OSError, ValueError):
+                continue
+        else:
+            canonical_candidate = candidate
+
+        existing_parent = canonical_candidate.parent
         while not existing_parent.exists() and existing_parent != existing_parent.parent:
             existing_parent = existing_parent.parent
         if not _validate_trusted_dir_chain(existing_parent):
             continue
         is_shared_tmp_leaf = os.name != "nt" and anchor == Path("/tmp")
         try:
-            st = os.lstat(candidate)
+            st = os.lstat(canonical_candidate)
         except FileNotFoundError:
             # If `_select_staging_root()` would create this earlier root, stop here
             # so a stale fallback generation cannot falsely match.
@@ -1190,21 +1239,22 @@ def find_existing_staged_avault_identity(verified: VerifiedAvaultBinary) -> dict
             continue
         except OSError:
             continue
-        if not stat.S_ISDIR(st.st_mode) or candidate.is_symlink():
+        if not stat.S_ISDIR(st.st_mode) or canonical_candidate.is_symlink():
             continue
-        if _path_is_noexec(candidate):
+        if _path_is_noexec(canonical_candidate):
             continue
         valid_private = (
-            _validate_private_dir_strict(candidate, reject_inheritable_mutation=True)
-            and _validate_trusted_dir_chain(candidate)
+            _validate_private_dir_strict(canonical_candidate, reject_inheritable_mutation=True)
+            and _validate_trusted_dir_chain(canonical_candidate)
         )
         if not valid_private:
-            # An owned directory (outside shared /tmp) would be repaired in place and
-            # selected by `_select_staging_root()`, so do not fall through to a fallback.
-            if os.name != "nt" and not is_shared_tmp_leaf and st.st_uid == os.getuid():
+            # Stop only when `_ensure_owned_private_staging_dir()` would actually
+            # repair this owned directory in place (mode-only, trusted ACL). An
+            # ACL-rejected root fails staging and falls through to the next root.
+            if not is_shared_tmp_leaf and _owned_staging_dir_is_repairable(canonical_candidate):
                 return None
             continue
-        gen_bin = candidate / gen_name / binary_name
+        gen_bin = canonical_candidate / gen_name / binary_name
         verified_st = _verify_staged_avault_path_stat(
             gen_bin,
             expected_sha256=verified.sha256,

@@ -879,8 +879,13 @@ def _ensure_csrf_cookie(response: Response) -> Response:
     return response
 
 
-def _load_remote_access_config() -> V2Config | None:
+def _load_remote_access_config(*, recover: bool = True) -> V2Config | None:
     try:
+        if not recover:
+            config_path = paths.get_config_path()
+            if not config_path.exists():
+                return None
+            return V2Config.load(config_path, persist_migrations=False, recover=False)
         from core.services import settings as settings_service
 
         return settings_service.load_config()
@@ -2646,12 +2651,17 @@ def enforce_remote_access_cookie():
     if http_authorization_policy(request.method, request.path).direct_loopback_only:
         if not _is_direct_loopback_connection():
             return jsonify({"ok": False, "error": "direct_loopback_required"}), 403
-    if request.method == "GET" and request.path == "/health" and _is_direct_loopback_connection():
+    if (
+        request.method == "GET"
+        and request.path in {"/health", "/api/vault/agent/status"}
+        and _is_direct_loopback_connection()
+    ):
         from vibe.authorization import instance_owner_context
 
         g.authorization_context = instance_owner_context()
         return None
-    config = _load_remote_access_config()
+    non_recovering_status_read = request.method == "GET" and request.path == "/api/vault/agent/status"
+    config = _load_remote_access_config(recover=not non_recovering_status_read)
     if request.path == "/remote/claim/callback":
         # Never route a credential-bearing callback through ordinary login's `next` URL.
         from vibe.personal_claim_client import local_origin
@@ -3954,7 +3964,14 @@ class _SetupNetworkMiddleware:
         ):
             scope = {**scope, "scheme": "wss" if scope["type"] == "websocket" else "https"}
 
-        config, state = await asyncio.to_thread(position_snapshot)
+        non_recovering_status_read = (
+            scope["type"] == "http"
+            and scope.get("method") == "GET"
+            and scope.get("path") == "/api/vault/agent/status"
+        )
+        config, state = await asyncio.to_thread(
+            lambda: position_snapshot(recover=not non_recovering_status_read)
+        )
         name = _websocket_normalized_host(conn)
         if state is not BindingState.UNBOUND and config is not None and _remote_access_host_allowed(config, name):
             # The signed route handles its own role, expiry and revocation.
