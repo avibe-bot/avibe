@@ -249,7 +249,7 @@ from .provenance import (
 from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
 from .request import ModelHubRequest, without_opaque_history
-from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
+from .reasoning_tiers import catalog_wire_efforts, is_public_gemini_key, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .member_declarations import annotate_source, display_candidates, member_metadata, record_listing, route_metadata
@@ -1129,7 +1129,7 @@ def _sent_effort(backend: str, source: ModelHubSourceConfig, model_id: str, effo
     """
 
     if backend == "vibey":
-        return sent_effort(source.protocol, model_id, effort)
+        return sent_effort(source.protocol, model_id, effort, provider=source.vendor)
     return effort
 
 
@@ -7704,14 +7704,29 @@ class ModelHubService:
         # One request carries one token to every hop it may try: the one the backend writes for the hop it builds
         # the request on, the first. ``_effort_refused`` reads that same token from the request.
         primary = hops[0]
-        for effort in model.reasoning_efforts:
-            token = _sent_effort(backend, primary.source, primary.model_id, effort)
+        tokens = {
+            effort: _sent_effort(backend, primary.source, primary.model_id, effort)
+            for effort in model.reasoning_efforts
+        }
+        for effort, token in tokens.items():
             refusing = [hop.source.id for hop in hops if self._refuses_effort(hop.source, hop.model_id, token, now)]
             if refusing and len(refusing) == len(hops):
                 omitted.append(effort)
             elif refusing:
                 not_on[effort] = list(dict.fromkeys(refusing))
-        return {"omitted": omitted, "not_on": not_on}
+        menu = {"omitted": omitted, "not_on": not_on}
+        if backend == "vibey" and is_public_gemini_key(primary.source):
+            # Prefer the declared spelling matching the level/budget; otherwise keep the first.
+            # No token means no known control, not evidence that two custom values are equivalent.
+            representatives: dict[str, str] = {}
+            for effort, token in tokens.items():
+                if token is not None and (token not in representatives or effort == token):
+                    representatives[token] = effort
+            aliases = {effort: representatives[token] for effort, token in tokens.items()
+                       if token is not None and effort != representatives[token]}
+            if aliases:
+                menu["aliases"] = aliases
+        return menu
 
     def _effort_capable_hop_may_recover(
         self, backend: str, model_id: str, supply_channel: Any, request: Any

@@ -34,6 +34,7 @@ from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.handlers.model_hub.request import ModelHubRequest
 from core.handlers.model_hub.service import ModelHubError
 from modules.agents.model_hub import ModelHubRuntimeRouter
+from tests.test_vibey_agent import engine, session  # noqa: F401
 from tests.test_model_hub_vibey_consumer import _vibey_service, _validate
 from tests.test_model_hub_l3 import InvokeHandle, LiveInvokeHandle, _outcome, _source
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
@@ -73,6 +74,52 @@ async def _server(handler):
         yield f"http://127.0.0.1:{port}"
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target,level", [("models/gemini-4-neon", "xhigh"), ("models/gemini-4-carbon", "high")])
+async def test_public_key_inherited_effort_survives_projection_and_launch(tmp_path, monkeypatch, target, level, engine, session):
+    """The picker may hide a saved spelling, but first-send inheritance and the loop must not strip it."""
+    from core.handlers.message_handler import MessageHandler
+    from modules.agents.vibey.models import registry_providers
+    from tests.test_message_handler_typing import _StubController
+    from tests.test_model_hub_retry_lifecycle import loopback_engine
+    from tests.test_vibey_agent import _Harness, _TEXT_STREAMS
+    from vibe.api import _hub_route_menu
+    from vibe.model_hub_runtime.state import system_secrets
+
+    monkeypatch.setattr(system_secrets, "live_sealing_enabled", lambda: False)
+    source = _source("src_google001", "Google", vendor="gemini", protocol="google", model_id=target)
+    service = _vibey_service(tmp_path, [source])
+    model = service.store.config.agents["vibey"].models[0]
+    model.reasoning_efforts = ["low", "high", "xhigh"]  # No separate models.dev flag.
+    captured = []
+
+    async def respond(request):
+        captured.append((request.path, await request.json()))
+        return web.Response(text=_TEXT_STREAMS["google"][1], content_type="text/event-stream")
+
+    gateway = ModelHubTurnGateway(service)
+    try:
+        async with loopback_engine(tmp_path, service, respond):
+            [entry] = _hub_route_menu(service.get_agent_sources("vibey"))
+            assert entry["reasoning_efforts"] == (["low", "high", "xhigh"] if level == "xhigh" else ["low", "high"])
+            owner = _StubController(platform="avibe", ack_mode="reaction", typing_result=True)
+            owner.model_hub_service = service
+            effort = await MessageHandler(owner)._inherited_effort_for_model("vibey", model.id, "xhigh")
+            assert effort == "xhigh"
+            harness = _Harness(engine, tmp_path, "avibe", [], session_id=session, providers=registry_providers(media_loader=None))
+            harness.controller.model_hub_runtime = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+            request = harness.request("hello")
+            request.vibe_agent_model = model.id
+            request.vibe_agent_reasoning_effort = effort
+            await harness.agent.handle_message(request)
+            assert captured, harness.controller.terminals
+            [(path, body)] = captured
+            assert path.endswith(f"/{target}:streamGenerateContent")
+            assert body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == level
+    finally:
+        await gateway.close()
 
 
 @pytest.mark.parametrize("suffix", ["", "/v1beta"])

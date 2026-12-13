@@ -75,8 +75,12 @@ conversion table is in `agent-core-contracts/conversion-tables.md` ("Google Gemi
 - **Tool results**: one `user` content holds a step's `functionResponse` parts in call order (Gemini refuses
   interleaving); a result's images ride in `functionResponse.parts` on Gemini 3 and later, else in a following user
   content.
-- **Effort tokens** stay Chat's (`registry.sent_effort`): the menu and the evidence keys Model Hub holds for a
-  `google` hop do not move; the adapter maps the token to `thinkingConfig`.
+- **Effort tokens** follow the actual native request (`registry.sent_effort`), including the budget equivalents.
+  On Gemini API keys the picker offers each level or budget once. `xhigh` is distinct on exactly
+  `gemini-4-hydrogen` and `gemini-4-neon` (also with `models/`), per the
+  [generateContent thinking guide](https://aistudio.google.com/docs/thinking?generate-content=true).
+  Elsewhere a saved equivalent still works. `effort_menu.aliases` marks duplicates, never refusals;
+  the raw ladder survives catalog edits, inheritance and launch even without a separate reasoning flag.
 - **Hop resolution** (`modules/agents/vibey/models.py`) stops rewriting a `google` hop to Chat, so every Vibey path is
   untranslated and `hosted_tools.runs_on` no longer excludes `google` Sources; their native hosted payloads are not
   replayed until §4 adds Gemini to `NATIVE_REPLAY_PROTOCOLS`.

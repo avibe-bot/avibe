@@ -70,6 +70,8 @@ _SIGNATURE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 _LEVEL_MODEL = re.compile(r"^(?:models/)?(?:gemini-(?:[3-9]|\d{2,})(?:\.\d+)?-|gemini-(?:flash|flash-lite|pro)-latest$)")
 _BUDGET_MODEL = re.compile(r"^(?:models/)?gemini-2\.5-")
 _MAJOR_VERSION = re.compile(r"^(?:models/)?gemini-(\d+)")
+# Google generateContent thinking levels: XHIGH is model-specific, not a Gemini 4 default.
+_XHIGH_MODELS = {"gemini-4-hydrogen", "gemini-4-neon"}
 _LEVELS = {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
 # Google's own effort-to-budget table for Gemini 2.5 ("OpenAI compatibility", Thinking).
 _BUDGETS = {"none": 0, "minimal": 1024, "low": 1024, "medium": 8192, "high": 24576, "xhigh": 24576, "max": 24576}
@@ -511,7 +513,7 @@ def build_google_payload(
     if native:
         payload["toolConfig"] = {"includeServerSideToolInvocations": True}
     generation: dict[str, Any] = {"maxOutputTokens": request.max_tokens}
-    thinking = _thinking_config(model, _effort(request.reasoning_effort or ""))
+    thinking = _thinking_config(model, request.reasoning_effort, provider=request.endpoint.provider)
     if thinking is not None:
         generation["thinkingConfig"] = thinking
     payload["generationConfig"] = generation
@@ -674,13 +676,16 @@ def _major_version(model: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _thinking_config(model: str, effort: str | None) -> dict[str, Any] | None:
+def _thinking_config(model: str, effort: str | None, *, provider: str) -> dict[str, Any] | None:
     """Thoughts are always asked for on a thinking model; the effort sets its level or budget."""
 
+    effort = _effort(effort or "")
     name = model.lower()
     if _LEVEL_MODEL.match(name):
         config: dict[str, Any] = {"includeThoughts": True}
         level = _LEVELS.get(effort or "") or ("minimal" if effort == "none" else None)
+        if effort == "xhigh" and provider in {"", "google", "gemini"} and model.removeprefix("models/") in _XHIGH_MODELS:
+            level = "xhigh"
         if level == "minimal" and "flash" not in name:
             # Only the Flash family thinks at MINIMAL; Pro-class models refuse it, so Google's own OpenAI-compatible
             # layer sends LOW for them, and so does this.
@@ -728,12 +733,12 @@ def _effort(effort: str) -> str | None:
     return None if not value or value in {"off", "disabled"} else value
 
 
-def sent_effort(model_id: str, effort: str) -> str | None:
+def sent_effort(model_id: str, effort: str, *, provider: str = "") -> str | None:
     """The effort token a request to ``model_id`` carries for ``effort``: its thinking level, or the effort its thinking
     budget stands for. Model Hub keys effort evidence by it, and the gateway reads it back from the request
     (``wire_effort``), so a refusal governs every effort that sends the same thing."""
 
-    return _wire_effort((_thinking_config(model_id, _effort(effort)) or {}))
+    return _wire_effort(_thinking_config(model_id, effort, provider=provider) or {})
 
 
 def wire_effort(request: Mapping[str, Any]) -> str | None:

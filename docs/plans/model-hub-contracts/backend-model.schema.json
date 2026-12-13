@@ -102,6 +102,11 @@
       "additionalProperties": false,
       "properties": {
         "omitted": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "aliases": {
+          "description": "Duplicate effort spelling to declared menu choice for the same Gemini API-key thinking level or budget. Hide duplicates without rewriting saved efforts. Negative evidence still applies to every spelling.",
+          "type": "object",
+          "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 64}
+        },
         "not_on": {
           "type": "object",
           "additionalProperties": {

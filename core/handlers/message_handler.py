@@ -1998,7 +1998,7 @@ class MessageHandler(BaseHandler):
         offered = list(entry.get("reasoning_efforts") or [])
         if not offered:
             return None
-        if effort in offered:
+        if effort in offered or effort in (entry.get("effort_aliases") or {}):
             return effort
         from core.session_route_succession import _nearest_effort
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Mapping, Sequence
 
+from config.v2_config import ModelHubSourceConfig
 from vibe.backend_model_catalog import (
     PROTOCOL_REASONING_EFFORT_DEFAULTS,
     bundled_catalog_wire_efforts_by_model,
@@ -15,6 +16,10 @@ from vibe.backend_model_catalog import (
 ReasoningEffortsSource = Literal["upstream", "catalog", "user"] | None
 
 _UPSTREAM_REASONING_PARAMETERS = frozenset({"reasoning", "reasoning_effort"})
+
+
+def is_public_gemini_key(source: ModelHubSourceConfig) -> bool:
+    return source.kind == "api_key" and source.vendor == "gemini" and source.protocol == "google"
 
 
 @dataclass(frozen=True)

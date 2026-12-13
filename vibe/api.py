@@ -9758,7 +9758,7 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
     """The Web route picker's menu from Model Hub's Agent payload, or None when Hub does not serve the backend.
 
     Mirrors ``hubCatalogModels`` (``ui/src/lib/backendModels.ts``): routeable models once each, in catalog order;
-    efforts without those every hop would refuse (``effort_menu.omitted``) and none for a model that does not
+    each effort once per wire choice, without those every hop would refuse (``effort_menu.omitted``); none for a model that does not
     reason; ``fast`` where the model's hop is asked for the fast tier, ``unconfirmed`` when its last fast
     response did not run at that tier.
     """
@@ -9774,13 +9774,20 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
         if not row or not row.get("routeable") or not isinstance(model_id, str) or not model_id or model_id in seen:
             continue
         seen.add(model_id)
-        omitted = set((row.get("effort_menu") or {}).get("omitted") or [])
+        menu = row.get("effort_menu") or {}
+        omitted = set(menu.get("omitted") or [])
         efforts = (
             []
             if row.get("supports_reasoning") is False
             else [effort for effort in row.get("family_efforts", row.get("reasoning_efforts")) or [] if effort not in omitted]
         )
-        entry: dict = {"value": model_id, "label": row.get("display_name") or row.get("family_id") or model_id, "reasoning_efforts": efforts}
+        # Only selectable equivalences are valid for existing routes. Never restore a refused effort.
+        aliases = {alias: target for alias, target in (menu.get("aliases") or {}).items()
+                   if alias in efforts and target in efforts}
+        entry: dict = {"value": model_id, "label": row.get("display_name") or row.get("family_id") or model_id,
+                       "reasoning_efforts": [effort for effort in efforts if effort not in aliases]}
+        if aliases:
+            entry["effort_aliases"] = aliases
         if row.get("fast_mode") is True:
             entry["fast"] = "unconfirmed" if row.get("fast_mode_confirmed") is False else "offered"
         models.append(entry)
