@@ -26,4 +26,6 @@ export { SettingsNotificationsPage } from './SettingsNotificationsPage';
 export { SettingsComputerUsePage } from './SettingsComputerUsePage';
 export { SettingsExperimentalPage, SettingsSourceFilterPage } from './experimental/SettingsExperimentalPages';
 export { SettingsSourceFilterLogPage } from './experimental/SourceFilterLogPage';
+export { ContextRewriteSessionPickerPage } from './experimental/ContextRewriteSessionPickerPage';
+export { ContextRewritePage } from './experimental/ContextRewritePage';
 export { SettingsVoiceboxPage } from './experimental/SettingsVoiceboxPage';

@@ -141,6 +141,40 @@ export function formatRestorePointLabel(
   );
 }
 
+/**
+ * Row title without the timestamp (the timeline meta line already renders `time · tokens`).
+ * Named points return the person's label; unnamed points use the short structured kind name
+ * (`手动`, `改写前`, `回到「…」前`, `回到前`).
+ */
+export function formatRestorePointRowName(
+  point: Pick<RestorePointEntry, 'kind' | 'label' | 'label_params' | 'created_at'>,
+  locale: string,
+  t: Translate,
+  nowMs: number = Date.now(),
+): string {
+  if (point.label && point.label.trim()) {
+    return point.label.trim();
+  }
+  if (point.kind === 'manual') {
+    return t('chat.restorePoints.rowLabelManual');
+  }
+  if (point.kind === 'auto_before_edit') {
+    return t('chat.restorePoints.rowLabelBeforeEdit');
+  }
+  const target = point.label_params?.target ?? null;
+  if (target) {
+    const targetLabel = formatDescriptorLabel(
+      target,
+      point.label_params?.target_params ?? null,
+      locale,
+      t,
+      nowMs,
+    );
+    return t('chat.restorePoints.rowLabelBeforeReturn', { label: targetLabel });
+  }
+  return t('chat.restorePoints.rowLabelBeforeReturnFallback');
+}
+
 export function formatRestorePointTokens(tokens: number, locale: string, t: Translate): string {
   const safe = Math.max(0, Math.round(tokens));
   if (locale.startsWith('zh')) {

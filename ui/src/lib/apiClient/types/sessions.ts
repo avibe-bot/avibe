@@ -75,6 +75,8 @@ export type WorkbenchSession = {
   /** Live agent-runtime status driving the sidebar dot: idle (gray) /
    *  running (green) / failed (red). Distinct from the lifecycle ``status``. */
   agent_status: 'idle' | 'running' | 'failed';
+  /** Present and true only when this Session's context has been rewritten. */
+  context_edited?: boolean;
   workdir: string | null;
   native_session_id: string | null;
   created_at: string;
@@ -281,6 +283,8 @@ export type WorkbenchMessage = {
   requires_explicit_retry?: boolean;
   retry_reason?: string | null;
   text: string;
+  /** Present and true only when this message was modified by context rewrite. */
+  edited?: boolean;
   content: Record<string, unknown>;
   metadata: Record<string, unknown>;
   created_at: string;
@@ -406,6 +410,9 @@ export type WorkbenchSessionBootstrap = {
   restore_points?: {
     enabled: boolean;
     return_available?: boolean;
+  };
+  context_rewrite?: {
+    enabled: boolean;
   };
 };
 

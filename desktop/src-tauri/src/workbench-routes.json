@@ -79,6 +79,7 @@
     "/settings/experimental",
     "/settings/experimental/source-filter",
     "/settings/experimental/source-filter/log",
+    "/settings/experimental/source-filter/context",
     "/settings/experimental/voicebox",
     "/remote-access",
     "/doctor",
@@ -88,6 +89,7 @@
     "/apps/show/:sessionId",
     "/chat/:sessionId",
     "/mobile/health/:requestId",
-    "/settings/experimental/source-filter/log/:entryId"
+    "/settings/experimental/source-filter/log/:entryId",
+    "/settings/experimental/source-filter/context/:sessionId"
   ]
 }

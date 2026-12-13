@@ -47,6 +47,7 @@ import {
   type RestorePointReturnResult,
   type RestorePointsSettingStatus,
 } from './restorePointsApi';
+import { onContextRewriteSettingChanged } from '../settings/experimental/contextRewriteApi';
 import { isBotResetSupported, requestResetConversation, resetConversationErrorKey } from '../../lib/botReset';
 import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryRequest';
 import { useFileDrop } from '../../lib/useFileDrop';
@@ -756,6 +757,7 @@ export const ChatPage: React.FC = () => {
     enabled: false,
     return_available: false,
   });
+  const [contextRewriteEnabled, setContextRewriteEnabled] = useState(false);
   const [restoreReturnToast, setRestoreReturnToast] = useState<{ sessionId: string; message: string } | null>(null);
   useEffect(
     () => onRestorePointsSettingChanged((next) => {
@@ -763,6 +765,12 @@ export const ChatPage: React.FC = () => {
         enabled: next.enabled,
         return_available: next.return_available || prev.return_available,
       }));
+    }),
+    [],
+  );
+  useEffect(
+    () => onContextRewriteSettingChanged((next) => {
+      setContextRewriteEnabled(next.enabled);
     }),
     [],
   );
@@ -2273,6 +2281,9 @@ export const ChatPage: React.FC = () => {
           enabled: bootstrap.restore_points.enabled === true,
           return_available: bootstrap.restore_points.return_available === true,
         });
+      }
+      if (bootstrap.context_rewrite) {
+        setContextRewriteEnabled(bootstrap.context_rewrite.enabled === true);
       }
       // Merge (not replace) so a row that arrived over the stream during the
       // load isn't clobbered; the session-change reset keeps prior sessions out.
@@ -4353,6 +4364,18 @@ export const ChatPage: React.FC = () => {
     && writable
     && session,
   );
+  const canUseContextRewrite = Boolean(
+    capabilities.is_instance_owner
+    && !readerProvisional
+    && contextRewriteEnabled
+    && agentBackend === 'vibey'
+    && writable
+    && session,
+  );
+  const openContextRewrite = () => {
+    if (!session) return;
+    void navigate(`/settings/experimental/source-filter/context/${encodeURIComponent(session.id)}`);
+  };
   const restorePointsOpen = canUseRestorePoints && searchParams.get('panel') === 'restore-points';
   const openRestorePoints = () => {
     setSearchParams((prev) => {
@@ -4470,6 +4493,7 @@ export const ChatPage: React.FC = () => {
           sessionActions={sessionActions}
           onOpenFind={chatFind.openFind}
           onOpenRestorePoints={canUseRestorePoints ? openRestorePoints : undefined}
+          onOpenContextRewrite={canUseContextRewrite ? openContextRewrite : undefined}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
           titleFieldRef={titleFieldRef}
         />

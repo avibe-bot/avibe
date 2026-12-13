@@ -39,53 +39,30 @@ const sidebarExtra = {
 const phone = (height = IPHONE_17_PRO.height) => ({ ...IPHONE_17_PRO, height });
 
 const SESSION_POINTS: RestorePointEntry[] = [
+  { id: 'pt_01', label: null, created_at: at(18), kind: 'auto_before_edit', version_id: 'ver_01', tokens: 52_000, bytes: 420_000, current: true },
+  { id: 'pt_02', label: '对比表定稿', created_at: at(115), kind: 'manual', version_id: 'ver_02', tokens: 49_000, bytes: 390_000, current: false },
+  { id: 'pt_03', label: null, created_at: at(280), kind: 'auto_before_edit', version_id: 'ver_03', tokens: 46_000, bytes: 370_000, current: false },
+  { id: 'pt_04', label: null, created_at: at(358), kind: 'manual', version_id: 'ver_04', tokens: 44_000, bytes: 350_000, current: false },
+  { id: 'pt_05', label: null, created_at: at(24 * 60 + 50), kind: 'manual', version_id: 'ver_05', tokens: 41_000, bytes: 330_000, current: false },
   {
-    id: 'pt_01',
+    id: 'pt_06',
     label: null,
-    created_at: at(18),
-    kind: 'auto_before_edit',
-    version_id: 'ver_01',
-    tokens: 52_000,
-    bytes: 420_000,
-    current: true,
-  },
-  {
-    id: 'pt_02',
-    label: null,
-    created_at: at(24 * 60 + 50),
-    kind: 'manual',
-    version_id: 'ver_02',
-    tokens: 41_000,
-    bytes: 330_000,
-    current: false,
-  },
-  {
-    id: 'pt_03',
-    label: null,
-    label_params: {
-      target: {
-        kind: 'manual',
-        label: '调研初稿',
-        created_at: at(24 * 60 + 200),
-      },
-    },
+    label_params: { target: { kind: 'manual', label: '调研初稿', created_at: at(24 * 60 + 200) } },
     created_at: at(24 * 60 + 140),
     kind: 'auto_before_return',
-    version_id: 'ver_03',
+    version_id: 'ver_06',
     tokens: 48_000,
     bytes: 380_000,
     current: false,
   },
-  {
-    id: 'pt_04',
-    label: '首轮搜索后',
-    created_at: at(24 * 60 + 295),
-    kind: 'manual',
-    version_id: 'ver_04',
-    tokens: 19_000,
-    bytes: 160_000,
-    current: false,
-  },
+  { id: 'pt_07', label: '首轮搜索后', created_at: at(24 * 60 + 295), kind: 'manual', version_id: 'ver_07', tokens: 19_000, bytes: 160_000, current: false },
+  { id: 'pt_08', label: null, created_at: at(24 * 60 + 372), kind: 'auto_before_edit', version_id: 'ver_08', tokens: 17_000, bytes: 140_000, current: false },
+  { id: 'pt_09', label: '调研初稿', created_at: at(2 * 24 * 60 + 100), kind: 'manual', version_id: 'ver_09', tokens: 15_000, bytes: 120_000, current: false },
+  { id: 'pt_10', label: null, created_at: at(2 * 24 * 60 + 240), kind: 'auto_before_edit', version_id: 'ver_10', tokens: 12_000, bytes: 98_000, current: false },
+  { id: 'pt_11', label: '限流对比前', created_at: at(3 * 24 * 60 + 80), kind: 'auto_before_edit', version_id: 'ver_11', tokens: 9_800, bytes: 80_000, current: false },
+  { id: 'pt_12', label: null, created_at: at(3 * 24 * 60 + 345), kind: 'manual', version_id: 'ver_12', tokens: 7_600, bytes: 62_000, current: false },
+  { id: 'pt_13', label: null, created_at: at(4 * 24 * 60 + 150), kind: 'auto_before_edit', version_id: 'ver_13', tokens: 4_200, bytes: 35_000, current: false },
+  { id: 'pt_14', label: null, created_at: at(5 * 24 * 60 + 415), kind: 'manual', version_id: 'ver_14', tokens: 2_100, bytes: 18_000, current: false },
 ];
 
 const AFTER_RETURN_POINTS: RestorePointEntry[] = [
@@ -107,11 +84,10 @@ const AFTER_RETURN_POINTS: RestorePointEntry[] = [
     current: false,
   },
   {
-    ...SESSION_POINTS[1],
+    ...SESSION_POINTS[4],
     current: true,
   },
-  SESSION_POINTS[2],
-  SESSION_POINTS[3],
+  ...SESSION_POINTS.slice(5),
 ];
 
 const BOT_POINTS: RestorePointEntry[] = [
@@ -235,7 +211,7 @@ function makeRestoreFixtures(opts: {
       },
       [`${pointsPath}/return`]: {
         ok: true,
-        point_id: 'pt_02',
+        point_id: 'pt_05',
         saved_point_id: 'pt_new',
         context_seq: 12,
         points: AFTER_RETURN_POINTS,
@@ -299,13 +275,15 @@ const botFixtures = makeRestoreFixtures({
   isBot: true,
 });
 
-const openConfirmClick = ['[data-testid="restore-point-return-pt_02"]'];
-const untickConfirmClick = [
-  '[data-testid="restore-point-return-pt_02"]',
+const desktopOpenConfirmClick = ['[data-rp-row-select="pt_05"]', '[data-testid="restore-point-return-pt_05"]'];
+const desktopUntickConfirmClick = [
+  '[data-rp-row-select="pt_05"]',
+  '[data-testid="restore-point-return-pt_05"]',
   '[data-testid="restore-point-autosave-toggle"]',
 ];
-const submitReturnClick = [
-  '[data-testid="restore-point-return-pt_02"]',
+const desktopSubmitReturnClick = [
+  '[data-rp-row-select="pt_05"]',
+  '[data-testid="restore-point-return-pt_05"]',
   '[data-testid="restore-point-confirm-return"]',
 ];
 
@@ -313,23 +291,35 @@ const designFrames: FrameSpec[] = frames([
   // ----- Desktop frames (1440×900) -----
   {
     name: 'desktop-points-panel',
-    title: '桌面 · 会话页 + 右侧「存档点」面板（管理视图，返回功能未开放）',
+    title: '桌面 · 会话页 + 右侧「存档点」时间线面板（管理视图，悬停显示重命名/删除，无「回到这里」）',
     width: 1440,
     height: 900,
     status: 'shipped',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeManageOnlyFixtures,
+    hover: '[data-rp-row="pt_03"]',
     render: chatDesktop,
   },
   {
-    name: 'desktop-point-confirm',
-    title: '桌面 · 回到存档点确认弹窗（默认勾选自动保存当前存档）',
+    name: 'desktop-points-return',
+    title: '桌面 · 存档点时间线面板（开放返回后：悬停一行出现「回到这里」）',
     width: 1440,
     height: 900,
     status: 'proposed',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeReturnFixtures,
-    click: openConfirmClick,
+    hover: '[data-rp-row="pt_05"]',
+    render: chatDesktop,
+  },
+  {
+    name: 'desktop-point-confirm',
+    title: '桌面 · 回到存档点确认弹窗（默认勾选自动保存当前存档，金色圆点费用行）',
+    width: 1440,
+    height: 900,
+    status: 'proposed',
+    route: `/chat/${SES_MAIN}?panel=restore-points`,
+    fixtures: activeReturnFixtures,
+    click: desktopOpenConfirmClick,
     render: chatDesktop,
   },
   {
@@ -340,7 +330,7 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeReturnFixtures,
-    click: untickConfirmClick,
+    click: desktopUntickConfirmClick,
     render: chatDesktop,
   },
   {
@@ -351,7 +341,7 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeReturnPresentFixtures,
-    click: openConfirmClick,
+    click: desktopOpenConfirmClick,
     render: chatDesktop,
   },
   {
@@ -372,7 +362,7 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeReturnFixtures,
-    click: submitReturnClick,
+    click: desktopSubmitReturnClick,
     render: chatDesktop,
   },
   {
@@ -389,11 +379,22 @@ const designFrames: FrameSpec[] = frames([
   // ----- Phone frames (iPhone 17 Pro) -----
   {
     name: 'phone-points-list',
-    title: '手机 · 存档点列表（当前标记 + 手动/自动）',
-    ...phone(1060),
+    title: '手机 · 存档点时间线列表（当前版本只管理；每行 ⋯ 为重命名/删除）',
+    ...phone(IPHONE_17_PRO.height),
     status: 'shipped',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeManageOnlyFixtures,
+    render: chatPhone,
+  },
+  {
+    name: 'phone-points-return',
+    title: '手机 · 存档点时间线（开放返回后：点一行选中，出现「回到这里」）',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'proposed',
+    route: `/chat/${SES_MAIN}?panel=restore-points`,
+    fixtures: activeReturnFixtures,
+    click: ['[data-rp-row-select="pt_05"]'],
     render: chatPhone,
   },
   {
@@ -403,7 +404,7 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeReturnFixtures,
-    click: openConfirmClick,
+    click: desktopOpenConfirmClick,
     render: chatPhone,
   },
   {
@@ -413,7 +414,7 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeReturnFixtures,
-    click: untickConfirmClick,
+    click: desktopUntickConfirmClick,
     render: chatPhone,
   },
   {
@@ -423,13 +424,13 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeReturnPresentFixtures,
-    click: openConfirmClick,
+    click: desktopOpenConfirmClick,
     render: chatPhone,
   },
   {
     name: 'phone-point-busy',
     title: '手机 · 存档点列表（会话运行中）',
-    ...phone(1120),
+    ...phone(IPHONE_17_PRO.height),
     status: 'shipped',
     route: `/chat/${SES_BUSY}?panel=restore-points`,
     fixtures: busyFixtures,
@@ -442,7 +443,7 @@ const designFrames: FrameSpec[] = frames([
     status: 'proposed',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeReturnFixtures,
-    click: submitReturnClick,
+    click: desktopSubmitReturnClick,
     render: chatPhone,
   },
   {

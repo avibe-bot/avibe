@@ -36,6 +36,7 @@ class SystemBlock:
     chars: int
     estimated_tokens: int
     text: str = field(repr=False)
+    global_file: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,12 +61,20 @@ def _split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:
     parts = {item.id: item for item in prefix.components}
     result = []
 
-    def add(key: str, text: str, path: str | None, *, label: str | None = None, kind: SourceKind | None = None):
+    def add(
+        key: str,
+        text: str,
+        path: str | None,
+        *,
+        label: str | None = None,
+        kind: SourceKind | None = None,
+        global_file: bool = False,
+    ):
         message = "systemBlocks." + (label or key)
         result.append(SystemBlock(
             key, "person" if kind else "builtin",
             t(message + ".title", language, name=Path(path).name if path else ""), t(message + ".hint", language),
-            kind, path, len(text), text_tokens(text), text,
+            kind, path, len(text), text_tokens(text), text, global_file=global_file,
         ))
 
     # The diagnostic coding-rules component deliberately uses generic identity
@@ -98,7 +107,7 @@ def _split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:
         add("instruction-contract", opening, source)
         for item in files:
             add(item.id, item.content, item.path, label="global-file" if item.global_file else "project-file",
-                kind="instruction_file")
+                kind="instruction_file", global_file=item.global_file)
             offset += len(item.content)
         add("instruction-close", context[offset:], source)
 

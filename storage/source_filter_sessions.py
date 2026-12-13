@@ -90,10 +90,17 @@ def _projection(*, default_agent_id: str | None = None, runtime_name: str | None
         (or_(sessions.c.status != "active", ~available, backend.is_(None), backend == ""), "unavailable"),
         else_=None,
     )
+    session_meta_valid = func.json_valid(sessions.c.metadata_json) == 1
+    safe_session_meta = case((session_meta_valid, sessions.c.metadata_json), else_="{}")
+    context_edited = case(
+        (and_(session_meta_valid, func.json_type(safe_session_meta, "$.context_edited") == "true"), 1),
+        else_=0,
+    )
     query = select(
         sessions.c.id, sessions.c.title, sessions.c.agent_name, backend.label("backend"),
         sessions.c.scope_id, scopes.c.display_name.label("scope_label"), scopes.c.platform,
         sessions.c.last_active_at, sessions.c.visibility, sessions.c.status,
+        sessions.c.agent_status, context_edited.label("context_edited"),
         bot.label("bot_handle"), reason.label("inactive_reason"),
     ).select_from(
         sessions.outerjoin(agents, agent_join)
@@ -122,6 +129,10 @@ def _settings_projection(conn: Connection):
 def _entry(row) -> dict[str, Any]:
     item = dict(row)
     bot = item.pop("bot_handle")
+    context_edited = bool(item.pop("context_edited", False))
+    item["agent_status"] = item.get("agent_status") or "idle"
+    if context_edited:
+        item["context_edited"] = True
     visibility = item["visibility"]
     item["kind"] = (
         "bot" if item["id"] == "ses_main" or (bot and item["id"] == f"ses_{bot}") else
@@ -139,7 +150,7 @@ def _unavailable(session_id: str) -> dict[str, Any]:
     return {
         "id": session_id, "title": None, "backend": None, "agent_name": None,
         "scope_id": None, "scope_label": None, "platform": None, "last_active_at": None,
-        "visibility": None, "status": "unavailable", "kind": "session",
+        "visibility": None, "status": "unavailable", "agent_status": "idle", "kind": "session",
         "selectable": False, "inactive_reason": "unavailable",
     }
 
