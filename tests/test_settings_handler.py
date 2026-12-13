@@ -796,7 +796,12 @@ def test_gather_routing_modal_data_reads_vibey_menu_from_model_hub() -> None:
         {"id": "model-a", "display_name": "Model A", "routeable": True, "supports_reasoning": True,
          "reasoning_efforts": ["low", "high", "max"], "effort_menu": {"omitted": ["max"], "not_on": {}}},
         {"id": "model-b", "display_name": None, "routeable": True, "supports_reasoning": False,
-         "reasoning_efforts": ["low"], "effort_menu": {"omitted": [], "not_on": {}}},
+         "family_efforts": ["low", "medium"], "reasoning_efforts": ["low"], "effort_menu": {"omitted": [], "not_on": {}}},
+        {"id": "model-c", "display_name": "Model C", "routeable": True, "supports_reasoning": True,
+         "family_efforts": ["low", "medium", "high", "xhigh"], "reasoning_efforts": ["high"],
+         "effort_menu": {"omitted": ["xhigh"], "not_on": {}}},
+        {"id": "model-d", "display_name": "Model D", "routeable": True, "supports_reasoning": True,
+         "family_efforts": [], "reasoning_efforts": ["low", "high"], "effort_menu": {"omitted": [], "not_on": {}}},
         {"id": "selector", "routeable": False, "reasoning_efforts": []},
     ]
     read_agent_sources = AsyncMock(return_value={"backend": "vibey", "catalog_models": catalog})
@@ -810,11 +815,20 @@ def test_gather_routing_modal_data_reads_vibey_menu_from_model_hub() -> None:
     read_agent_sources.assert_awaited_once_with("vibey")
     assert data.current_agent == "id-vibey"
     menu = data.menus["vibey"]
-    assert menu.models == [RouteOption("model-a", "Model A"), RouteOption("model-b", "model-b")]
-    # Model Hub's omitted efforts are not offered.
+    assert menu.models == [
+        RouteOption("model-a", "Model A"),
+        RouteOption("model-b", "model-b"),
+        RouteOption("model-c", "Model C"),
+        RouteOption("model-d", "Model D"),
+    ]
+    # Model Hub's server-ordered family_efforts (including empty) take precedence over narrower
+    # stored reasoning_efforts; absent family_efforts falls back to reasoning_efforts, and omitted
+    # efforts are not offered.
     assert {model: _values(efforts) for model, efforts in menu.efforts.items()} == {
         "model-a": ["low", "high"],
         "model-b": [],
+        "model-c": ["low", "medium", "high"],
+        "model-d": [],
     }
     assert (menu.option_limit, menu.value_limit, data.agent_option_limit) == (25, 100, 25)
     assert server.calls == []
