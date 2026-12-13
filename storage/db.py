@@ -231,6 +231,30 @@ _cached_bindings: dict[tuple[Path, bool, bool, bool], RegistryBinding] = {}
 _checked_sqlite_paths: dict[Path, tuple[int, int]] = {}
 
 
+def is_migration_lock_held_by_current_thread(db_path: Path | None = None) -> bool:
+    """Whether the calling thread holds the SQLite migration lock for ``db_path``.
+
+    Bootstrap and repair flows (such as ``storage.importer.repair_sqlite_state``)
+    must leave no cached engine, idle pooled connection, or ``RegistryBinding``
+    behind when they finish; services opened on the migrating thread therefore
+    use a private engine disposed on close.
+    """
+    from storage import lock as migration_lock
+
+    target = db_path or paths.get_sqlite_state_path()
+    key = migration_lock._state_key(migration_lock.migration_lock_path_for(target))
+    with migration_lock._registry_lock:
+        state = migration_lock._states.get(key)
+    if state is None:
+        return False
+    if not state.gate.acquire(blocking=False):
+        return False
+    try:
+        return state.depth > 0
+    finally:
+        state.gate.release()
+
+
 def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False, binding_read: bool = False) -> Engine:
     """Return a process-local engine with a pool isolated by path and capability.
 

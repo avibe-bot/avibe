@@ -225,7 +225,7 @@ def _request_controller_loop_stop(controller: Any) -> bool:
 
 
 _DEFAULT_CPYTHON_GC_THRESHOLD = (700, 10, 10)
-SERVICE_GC_THRESHOLD = (50_000, 20, 20)
+SERVICE_GC_THRESHOLD = (10_000, 10, 10)
 
 
 def configure_service_gc() -> bool:
@@ -233,10 +233,16 @@ def configure_service_gc() -> bool:
 
     Reference counting still frees acyclic objects immediately; raising the
     default ``(700, 10, 10)`` thresholds cuts redundant full Gen-2 stop-the-world
-    walks of the warm heap under active multi-Agent load while leaving
-    already-customized thresholds and non-default collectors untouched.
+    walks of the warm heap under active multi-Agent load while keeping Gen-2
+    frequent enough for the watchdog's warm freeze/census triggers and leaving
+    already-customized thresholds, free-threaded builds, and non-default
+    collectors untouched.
     """
     if sys.implementation.name != "cpython" or not gc.isenabled():
+        return False
+    from sysconfig import get_config_var
+
+    if get_config_var("Py_GIL_DISABLED"):
         return False
     if gc.get_threshold() != _DEFAULT_CPYTHON_GC_THRESHOLD:
         return False

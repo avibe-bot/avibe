@@ -44,7 +44,12 @@ from storage.agent_session_rows import (
     snapshot_scope_workdir,
 )
 from storage.configured_assistants import configured_id
-from storage.db import SqliteInvalidationProbe, get_cached_sqlite_engine
+from storage.db import (
+    SqliteInvalidationProbe,
+    create_sqlite_engine,
+    get_cached_sqlite_engine,
+    is_migration_lock_held_by_current_thread,
+)
 from storage.models import (
     agents,
     agent_events,
@@ -343,17 +348,27 @@ RESERVED_BY_DEFINITION_METADATA_KEY = "reserved_by_harness_definition"
 class SQLiteSessionsService:
     def __init__(self, db_path: Path):
         self.db_path = db_path
-        self.engine = get_cached_sqlite_engine(db_path)
+        self._owns_engine = is_migration_lock_held_by_current_thread(db_path)
+        self.engine = (
+            create_sqlite_engine(db_path)
+            if self._owns_engine
+            else get_cached_sqlite_engine(db_path)
+        )
         # Preserve explicit-path Session bootstrap on admitted pre-cut schemas.
         # A sealed schedule's old names must never be recreated; bind the cut
         # check and any metadata work to the same physical SQLite transaction.
         from storage.device_migration_target import check_connection_cut
 
-        with self.engine.begin() as conn:
-            with loop_writers.track_autocommit_write(conn):
-                conn.exec_driver_sql('BEGIN')
-                if not check_connection_cut(conn.connection.driver_connection, db_path):
-                    metadata.create_all(conn)
+        try:
+            with self.engine.begin() as conn:
+                with loop_writers.track_autocommit_write(conn):
+                    conn.exec_driver_sql('BEGIN')
+                    if not check_connection_cut(conn.connection.driver_connection, db_path):
+                        metadata.create_all(conn)
+        except BaseException:
+            if self._owns_engine:
+                self.engine.dispose()
+            raise
         self._probe_lock = RLock()
         self._probe: SqliteInvalidationProbe | None = None
         self._session_lookup_probe: SqliteInvalidationProbe | None = None
@@ -366,6 +381,8 @@ class SQLiteSessionsService:
             probe.close()
         if lookup_probe is not None:
             lookup_probe.close()
+        if self._owns_engine:
+            self.engine.dispose()
 
     def _ensure_probe(self) -> SqliteInvalidationProbe:
         with self._probe_lock:
@@ -377,7 +394,7 @@ class SQLiteSessionsService:
         with self._probe_lock:
             if self._probe is None:
                 self._probe = SqliteInvalidationProbe(self.engine)
-                return False
+                return True
             return self._probe.has_external_write()
 
     def has_external_session_lookup_write(self) -> bool:
@@ -385,7 +402,7 @@ class SQLiteSessionsService:
         with self._probe_lock:
             if self._session_lookup_probe is None:
                 self._session_lookup_probe = SqliteInvalidationProbe(self.engine)
-                return False
+                return True
             return self._session_lookup_probe.has_external_write()
 
     def get_agent_session_row_id(

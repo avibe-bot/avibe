@@ -36,7 +36,7 @@ def test_configure_service_gc_raises_default_threshold_and_preserves_warm_freeze
         "assert can_freeze() is True, 'warm freeze baseline broke'\n"
         "if before == (700, 10, 10):\n"
         "    assert changed is True\n"
-        "    assert after == main.SERVICE_GC_THRESHOLD == (50_000, 20, 20)\n"
+        "    assert after == main.SERVICE_GC_THRESHOLD == (10_000, 10, 10)\n"
         "    assert main.configure_service_gc() is False\n"
         "else:\n"
         "    assert changed is False\n"
@@ -45,10 +45,15 @@ def test_configure_service_gc_raises_default_threshold_and_preserves_warm_freeze
     subprocess.run([sys.executable, "-I", "-c", code], check=True, timeout=20)
 
 
-def test_configure_service_gc_respects_custom_threshold_disabled_gc_and_non_cpython(monkeypatch) -> None:
-    """Already-customized thresholds, disabled GC, and non-CPython runtimes are never overridden."""
+def test_configure_service_gc_respects_custom_threshold_disabled_gc_free_threaded_and_non_cpython(
+    monkeypatch,
+) -> None:
+    """Already-customized thresholds, disabled GC, free-threaded builds, and non-CPython are never overridden."""
+    import sysconfig
+
     calls: list[tuple[int, int, int]] = []
     monkeypatch.setattr(service_main.gc, "set_threshold", lambda *args: calls.append(args))
+    monkeypatch.setattr(sysconfig, "get_config_var", lambda name: 0 if name == "Py_GIL_DISABLED" else None)
 
     monkeypatch.setattr(service_main.gc, "isenabled", lambda: True)
     monkeypatch.setattr(service_main.gc, "get_threshold", lambda: (1234, 5, 5))
@@ -66,6 +71,11 @@ def test_configure_service_gc_respects_custom_threshold_disabled_gc_and_non_cpyt
     assert calls == []
 
     monkeypatch.setattr(service_main.sys, "implementation", SimpleNamespace(name="cpython"))
+    monkeypatch.setattr(sysconfig, "get_config_var", lambda name: 1 if name == "Py_GIL_DISABLED" else None)
+    assert service_main.configure_service_gc() is False
+    assert calls == []
+
+    monkeypatch.setattr(sysconfig, "get_config_var", lambda name: 0 if name == "Py_GIL_DISABLED" else None)
     assert service_main.configure_service_gc() is True
     assert calls == [service_main.SERVICE_GC_THRESHOLD]
 
@@ -276,3 +286,86 @@ def test_sessions_store_lazy_probes_still_detect_external_writes_on_shared_engin
         external.close()
         store.close()
         sqlite_db.dispose_cached_sqlite_engines(tmp_path / "vibe.sqlite")
+
+
+def test_direct_sessions_service_lazy_probes_return_true_on_first_check_without_load_state(tmp_path: Path) -> None:
+    """Direct callers that never ran load_state() must not miss an earlier external write on first probe init."""
+    db_path = tmp_path / "direct.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    reader = SQLiteSessionsService(db_path)
+    writer = SQLiteSessionsService(db_path)
+    try:
+        # External write happens before reader ever calls load_state() or has_external_*().
+        writer.save_state(
+            SessionState(
+                active_polls={
+                    "oc-before-probe": ActivePollInfo(
+                        opencode_session_id="oc-before-probe",
+                        base_session_id="base-1",
+                        channel_id="C1",
+                        thread_id="t1",
+                        settings_key="C1",
+                        working_path="/repo",
+                        platform="slack",
+                    ).to_dict()
+                }
+            )
+        )
+
+        # First lazy probe init must conservatively report True, then settle to False.
+        assert reader.has_external_write() is True
+        assert reader.has_external_write() is False
+        assert reader.has_external_session_lookup_write() is True
+        assert reader.has_external_session_lookup_write() is False
+
+        # Subsequent external writes are detected by both probes independently.
+        writer.save_state(
+            SessionState(
+                active_polls={
+                    "oc-after-probe": ActivePollInfo(
+                        opencode_session_id="oc-after-probe",
+                        base_session_id="base-2",
+                        channel_id="C1",
+                        thread_id="t2",
+                        settings_key="C1",
+                        working_path="/repo",
+                        platform="slack",
+                    ).to_dict()
+                }
+            )
+        )
+        assert reader.has_external_write() is True
+        assert reader.has_external_write() is False
+        assert reader.has_external_session_lookup_write() is True
+        assert reader.has_external_session_lookup_write() is False
+    finally:
+        writer.close()
+        reader.close()
+        sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+
+def test_services_opened_under_migration_lock_do_not_populate_cached_engine_pool(tmp_path: Path) -> None:
+    """Bootstrap/repair under MigrationFileLock uses private engines so close() leaves no open handles or bindings."""
+    from storage.lock import MigrationFileLock, migration_lock_path_for
+
+    db_path = tmp_path / "bootstrap.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    with MigrationFileLock(migration_lock_path_for(db_path), timeout_seconds=5.0):
+        assert sqlite_db.is_migration_lock_held_by_current_thread(db_path) is True
+        settings_svc = SQLiteSettingsService(db_path)
+        sessions_svc = SQLiteSessionsService(db_path)
+        try:
+            assert settings_svc._owns_engine is True
+            assert sessions_svc._owns_engine is True
+            assert sqlite_db._cached_engines == {}
+        finally:
+            settings_svc.close()
+            sessions_svc.close()
+
+    assert sqlite_db.is_migration_lock_held_by_current_thread(db_path) is False
+    assert sqlite_db._cached_engines == {}
+    assert sqlite_db._cached_bindings == {}
