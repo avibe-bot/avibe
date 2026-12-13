@@ -615,6 +615,7 @@ def test_outage_held_failure_notice_stays_private_after_recovery(harness, monkey
 @pytest.fixture
 def callback_clock(monkeypatch):
     import core.scheduled_tasks as scheduler
+    import core.scheduled_tasks_models as scheduler_models
 
     clock = SimpleNamespace(now=datetime.fromisoformat(NOW))
 
@@ -624,6 +625,7 @@ def callback_clock(monkeypatch):
             return clock.now.astimezone(tz)
 
     monkeypatch.setattr(scheduler, "datetime", Clock)
+    monkeypatch.setattr(scheduler_models, "datetime", Clock)
     return clock
 
 
