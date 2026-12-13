@@ -793,7 +793,7 @@ describe('ChatPage transcript hydration', () => {
     } else {
       expect(document.querySelector('[data-queue-row]')).toBeNull();
       act(() => mocks.events?.onMessageNew({ ...image, type: 'user' }));
-      expect(document.querySelector('img[src="/api/media/image-token"]')).not.toBeNull();
+      expect(document.querySelector('img[src="/api/media/image-token/thumb?w=800"]')).not.toBeNull();
     }
   });
 

@@ -25,6 +25,7 @@ import {
   previewRenderKind,
 } from '@/lib/filePreview';
 import { FIT_VIEW, type ImageView, clampPan, maxScale, oneToOneScale, toggleScale, zoomPercent, zoomToPoint } from '@/lib/imageZoom';
+import { toMediaPreviewUrl } from '@/lib/mediaUrls';
 import { shouldRenderPdfPages } from '@/lib/pdfPreview';
 import { useLatestRef } from '@/lib/useLatestRef';
 
@@ -411,12 +412,28 @@ PdfView.displayName = 'PdfView';
 // ── Audio / Video ────────────────────────────────────────────────────────────
 // Native players pointed straight at the same-origin content URL (like <img> and the PDF iframe), so
 // the session cookie authenticates and the browser streams with Range requests instead of buffering
-// the whole file into a blob. A decode/load failure falls back to the shared failure message (keyed by
-// `src` at the call site, so a new file starts unfailed).
+// the whole file into a blob. Chat-media videos try the faststart lightweight ``/preview`` endpoint
+// first and automatically fall back once to the original ``src`` on error before showing the shared
+// failure message (keyed by ``src`` at the call site, so a new file starts unfailed).
 const MediaView: React.FC<{ kind: 'audio' | 'video'; src: string; className?: string }> = React.memo(({ kind, src, className }) => {
   const { t } = useTranslation();
-  const [failed, setFailed] = React.useState(false);
-  const handleError = React.useCallback(() => setFailed(true), []);
+  const previewSrc = React.useMemo(
+    () => (kind === 'video' ? toMediaPreviewUrl(src) : src),
+    [kind, src],
+  );
+  const mediaKey = `${kind}:${src}`;
+  const [failedPreviewKey, setFailedPreviewKey] = React.useState<string | null>(null);
+  const [failedOriginalKey, setFailedOriginalKey] = React.useState<string | null>(null);
+  const useOriginal = failedPreviewKey === mediaKey;
+  const failed = failedOriginalKey === mediaKey;
+  const activeSrc = useOriginal ? src : previewSrc;
+  const handleError = React.useCallback(() => {
+    if (!useOriginal && previewSrc !== src) {
+      setFailedPreviewKey(mediaKey);
+      return;
+    }
+    setFailedOriginalKey(mediaKey);
+  }, [useOriginal, previewSrc, src, mediaKey]);
   if (failed) return <Centered className={className}>{t('preview.failed')}</Centered>;
   if (kind === 'audio')
     return (
@@ -426,7 +443,7 @@ const MediaView: React.FC<{ kind: 'audio' | 'video'; src: string; className?: st
     );
   return (
     <div className={clsx('grid h-full min-h-0 place-items-center bg-black', className)}>
-      <video controls playsInline preload="metadata" src={src} onError={handleError} className="max-h-full max-w-full" />
+      <video controls playsInline preload="metadata" src={activeSrc} onError={handleError} className="max-h-full max-w-full" />
     </div>
   );
 });

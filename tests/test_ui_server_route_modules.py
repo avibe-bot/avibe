@@ -245,6 +245,11 @@ EXPECTED_ASR_ROUTES = {
     ("PUT", "/api/asr/consent"),
 }
 
+EXPECTED_MEDIA_PREVIEW_ROUTES = {
+    ("GET", "/api/media/{token}/thumb"),
+    ("GET", "/api/media/{token}/preview"),
+}
+
 ALL_EXTRACTED_ROUTES = (
     EXPECTED_MODEL_HUB_ROUTES
     | EXPECTED_WORKSPACE_ROUTES
@@ -254,6 +259,7 @@ ALL_EXTRACTED_ROUTES = (
     | EXPECTED_AGENTS_BOTS_ROUTES
     | EXPECTED_WEB_PUSH_ROUTES
     | EXPECTED_ASR_ROUTES
+    | EXPECTED_MEDIA_PREVIEW_ROUTES
 )
 
 
@@ -288,7 +294,8 @@ def test_extracted_route_modules_registered_completely_without_duplicates_before
     assert len(EXPECTED_AGENTS_BOTS_ROUTES) == 15
     assert len(EXPECTED_WEB_PUSH_ROUTES) == 18
     assert len(EXPECTED_ASR_ROUTES) == 8
-    assert len(ALL_EXTRACTED_ROUTES) == 190
+    assert len(EXPECTED_MEDIA_PREVIEW_ROUTES) == 2
+    assert len(ALL_EXTRACTED_ROUTES) == 192
 
     spa_indices = [idx for idx, _m, path, _ep in rows if path == "/{path:path}"]
     assert spa_indices, "SPA catch-all route /{path:path} must exist"
@@ -315,6 +322,8 @@ def test_extracted_route_modules_registered_completely_without_duplicates_before
     assert endpoint_names[("GET", "/api/storage/slim")] == "storage_slim_status"
     assert endpoint_names[("POST", "/api/asr/transcribe")] == "asr_transcribe_compat_endpoint"
     assert endpoint_names[("POST", "/api/lark/auth_test")] == "lark_auth_test_compat_endpoint"
+    assert endpoint_names[("GET", "/api/media/{token}/thumb")] == "media_thumb_get"
+    assert endpoint_names[("GET", "/api/media/{token}/preview")] == "media_preview_get"
 
 
 @pytest.mark.parametrize(
@@ -330,6 +339,8 @@ def test_extracted_route_modules_registered_completely_without_duplicates_before
         ("DELETE", "/api/asr/status", 405),
         ("DELETE", "/api/lark/auth_test", 405),
         ("DELETE", "/api/bots", 405),
+        ("DELETE", "/api/media/example/thumb", 405),
+        ("DELETE", "/api/media/example/preview", 405),
         ("GET", "/api/models/__unknown_route__", 404),
         ("POST", "/api/models/__unknown_route__", 404),
         ("GET", "/api/files/__unknown_route__", 404),
@@ -546,6 +557,7 @@ def test_asr_routes_monkeypatch_seams_work_via_ui_server(monkeypatch):
         "vibe.ui_agents_bots_routes",
         "vibe.ui_web_push_routes",
         "vibe.ui_asr_routes",
+        "vibe.ui_media_preview_routes",
     ],
 )
 def test_extracted_route_modules_cold_import_without_circular_errors(module_name: str):

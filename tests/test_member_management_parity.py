@@ -346,7 +346,12 @@ def test_complete_registered_api_management_inventory():
     # + 5 Owner-only source filter rewrite log methods.
     # + 2 Owner-only restore-point settings methods and 5 Session point methods.
     # + 2 Owner-only context editor settings methods and 3 detached Session reads.
-    assert len(endpoints) == 461
+    # + 2 Viewer media derivative reads (GET /api/media/{token}/thumb and /preview; handler enforces per-token media ACL).
+    assert len(endpoints) == 463
+    assert ("GET", "/api/media/{token}/thumb") in endpoints
+    assert http_authorization_policy("GET", "/api/media/tok/thumb").minimum_role == "viewer"
+    assert ("GET", "/api/media/{token}/preview") in endpoints
+    assert http_authorization_policy("GET", "/api/media/tok/preview").minimum_role == "viewer"
     assert ("GET", "/api/harness/tasks/{task_id}") in endpoints
     assert http_authorization_policy("GET", "/api/harness/tasks/task-1").minimum_role == "member"
     assert ("GET", "/api/harness/watches/{watch_id}") in endpoints
@@ -480,6 +485,8 @@ def test_complete_registered_api_management_inventory():
         "PUT /api/web-push/live-activities/example": "viewer",
         "DELETE /api/web-push/live-activities/example": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
+        "GET /api/media/example/thumb": "viewer",
+        "GET /api/media/example/preview": "viewer",
         "POST /api/sessions/example/reset": "editor",
     })
     def concrete_path(raw):

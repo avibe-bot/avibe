@@ -489,7 +489,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/inbox$",
         r"^/api/notifications/preferences$",
         r"^/api/home/preferences$",
-        r"^/api/media/[^/]+(?:/meta)?$",
+        r"^/api/media/[^/]+(?:/(?:meta|thumb|preview))?$",
         r"^/api/permissions$",
         r"^/api/permissions/resources/[^/]+/[^/]+/access$",
         r"^/api/show-pages$",

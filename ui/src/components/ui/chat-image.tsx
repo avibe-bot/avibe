@@ -5,6 +5,7 @@ import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useImageViewer } from '@/components/ui/image-viewer-context';
 import { handleMediaDownloadClick, mediaDownloadHref } from '@/lib/downloadMedia';
+import { toMediaThumbUrl } from '@/lib/mediaUrls';
 import { cn } from '@/lib/utils';
 
 // When a markdown image is wrapped in a link (``[![](media)](href)``),
@@ -95,6 +96,15 @@ export const ChatImage: React.FC<{
   const viewer = useImageViewer();
   const linked = React.useContext(LinkedImageContext);
   const [measured, setMeasured] = React.useState<{ w: number; h: number } | null>(null);
+  const thumbSrc = React.useMemo(() => toMediaThumbUrl(src), [src]);
+  const [failedThumbSrc, setFailedThumbSrc] = React.useState<string | null>(null);
+  const fallbackToOriginal = failedThumbSrc === src;
+  const displaySrc = fallbackToOriginal ? src : thumbSrc;
+  const onError = React.useCallback(() => {
+    if (!fallbackToOriginal && thumbSrc !== src) {
+      setFailedThumbSrc(src);
+    }
+  }, [fallbackToOriginal, thumbSrc, src]);
 
   // Source priority: server-provided > measured-this-mount > cached-from-before.
   const cached = dimsCache.get(src);
@@ -120,10 +130,11 @@ export const ChatImage: React.FC<{
   if (linked) {
     return (
       <img
-        src={src}
+        src={displaySrc}
         alt={alt || ''}
         loading="lazy"
         onLoad={onLoad}
+        onError={onError}
         style={box ?? IMG_BOX}
         className={cn('my-1 align-bottom', box ? IMG_FILL_CLASS : IMG_CLASS, className)}
       />
@@ -133,10 +144,11 @@ export const ChatImage: React.FC<{
   return (
     <span className={cn('group relative my-1 inline-block max-w-full align-bottom', className)} style={box}>
       <img
-        src={src}
+        src={displaySrc}
         alt={alt || ''}
         loading="lazy"
         onLoad={onLoad}
+        onError={onError}
         onClick={() => viewer?.open(src)}
         style={box ? undefined : IMG_BOX}
         className={cn(box ? IMG_FILL_CLASS : IMG_CLASS, viewer ? 'cursor-zoom-in' : '')}
