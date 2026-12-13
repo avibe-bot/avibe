@@ -108,12 +108,13 @@ async def test_ordinary_detached_wire_matches_master(engine, session, tmp_path, 
     monkeypatch.setattr(h.agent, "_avibe_sections", AsyncMock(return_value=(sections, None)))
     monkeypatch.setattr(h.agent, "_turn_environment", lambda *a: {"PATH": ""})
     monkeypatch.setattr("modules.agents.vibey.agent.load_instruction_files", lambda *a, **k: files)
+    monkeypatch.setattr("modules.agents.vibey.agent.current_environment", lambda *a, **k: {"os": "fixture OS", "shell": "/bin/sh"})
     req = h.request("hello")
     h.controller._native_start(req.context)
     await commit_input(SimpleNamespace(harness=h, request=req))
     preview = await h.agent.preview_request(session, req)
     # Full master provider body, including tools, instructions and committed input.
-    assert sha256(preview.wire.body).hexdigest() == "aad7bf3905be86c159285f65a1887902ef8e7c3df288694d4f63741a8ad28bee"
+    assert sha256(preview.wire.body).hexdigest() == "8b18ac9b377af546860f305ca303faf6d694f3cf133ec70838fd36ecf94ab455"
 
 
 async def test_list_uses_detached_selection_and_reports_absent_sources(preview_host, engine, session, tmp_path, monkeypatch):
