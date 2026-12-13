@@ -1520,6 +1520,39 @@ def set_quick_reply_chosen(conn: Connection, session_id: str, message_id: str, c
     return True
 
 
+def _tail_page(conn, query, order_value, limit, include_private_metadata, include_local_error_detail, authorization_context):
+    # Newest rows first, then flip back to chronological for the caller.
+    query = query.order_by(order_value.desc(), messages.c.id.desc()).limit(limit + 1)
+    rows = _attach_transcript_identity(
+        conn,
+        [
+            _row_to_payload(
+                dict(row), include_private_metadata=include_private_metadata,
+                include_local_error_detail=include_local_error_detail, conn=conn,
+            )
+            for row in conn.execute(query).mappings().all()
+        ],
+        authorization_context=authorization_context,
+    )
+    has_older = len(rows) > limit
+    rows = rows[:limit]
+    rows.reverse()
+    return {
+        "messages": rows,
+        "next_after_id": None,
+        "next_before_id": rows[0]["id"] if has_older and rows else None,
+    }
+
+
+def activity_tail(conn, session_id, types, limit, authorization_context, mask):
+    """Inside Activity's pinned snapshot. No change to Chat, search or SQL recall."""
+    local = authorization_context is not None and require_instance_role(authorization_context, "viewer").can_manage_instance
+    query = select(messages).where(messages.c.session_id == session_id, messages.c.type.in_(types),
+                                   *context_visibility.visible_activity(mask, messages))
+    return _tail_page(conn, query, transcript_order_value(), min(max(int(limit), 1), 500), False, local,
+                      authorization_context)["messages"]
+
+
 @context_visibility.masked
 def list_session_messages(
     conn: Connection,
@@ -1573,12 +1606,10 @@ def list_session_messages(
         and require_instance_role(authorization_context, "viewer").can_manage_instance
     )
     allowed = list(types) if types is not None else None
-    # Activity explicitly requests non-transcript rows. Chat does not. A
-    # kept hidden Turn input may still center the window on its reply.
+    # A kept hidden Turn input may still center the window on its reply.
     context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
     membership = context_visibility.visible(_mask, messages, context=context)
     anchor_membership = context_visibility.visible(_mask, messages, context=True)
-    # Activity's summary and expansion both use the physical emission clock.
     order_value = _history_order(None if context else _mask, session_id)
     query = select(messages).where(messages.c.session_id == session_id, *membership)
     if allowed is not None:
@@ -1719,29 +1750,8 @@ def list_session_messages(
             "anchor_id": anchor_id,
         }
     if tail:
-        # Newest ``limit`` rows, then flip back to chronological for the caller.
-        query = query.order_by(order_value.desc(), messages.c.id.desc()).limit(
-            effective_limit + 1
-        )
-        rows = _attach_transcript_identity(
-            conn,
-            [
-                _row_to_payload(
-                    dict(row), include_private_metadata=include_private_metadata,
-                    include_local_error_detail=include_local_error_detail, conn=conn,
-                )
-                for row in conn.execute(query).mappings().all()
-            ],
-            authorization_context=authorization_context,
-        )
-        has_older = len(rows) > effective_limit
-        rows = rows[:effective_limit]
-        rows.reverse()
-        return {
-            "messages": rows,
-            "next_after_id": None,
-            "next_before_id": rows[0]["id"] if has_older and rows else None,
-        }
+        return _tail_page(conn, query, order_value, effective_limit, include_private_metadata, include_local_error_detail,
+                          authorization_context)
     if before_id:
         anchor = conn.execute(
             select(order_value).where(messages.c.id == before_id, messages.c.session_id == session_id, *membership)

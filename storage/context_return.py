@@ -73,7 +73,7 @@ def switch(engine: Engine, sid: str, point_id: str, *, save_present: bool) -> di
         if _point(conn, sid, point_id) != target:
             raise PointError("stale_head")
         saved = None
-        needs_save = present is not None and not any(p["version_id"] == present.id for p in restore_points.points(conn, sid))
+        needs_save = present is not None and not any(present.matches(p["version_id"]) for p in restore_points.points(conn, sid))
         seq = head.head + 1
         activate(conn, session, seq, version_id, document, view)
         if needs_save:

@@ -126,6 +126,12 @@ def append(
         "updated_at": now,
     }
     conn.execute(agent_events.insert().values(**payload))
+    if session_id and event_type in ('tool_call', 'silent_terminal'):
+        # A trace can arrive after the last sequenced response. Invalidate
+        # any in-flight point capture just like a display-only Message.
+        from storage.context_boundary import bump_display
+
+        bump_display(conn, session_id)
     return _row_to_payload(conn, payload)
 
 
