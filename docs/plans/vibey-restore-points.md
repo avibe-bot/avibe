@@ -271,9 +271,12 @@ IDs, return event ID and sequence, version IDs and recomputed body hashes):
    tick, then to the automatic B. At each cut fetch `/messages` and the Owner
    `/internal/debug/request/preview` at the physical head. Compare complete
    ordered IDs, types and text and the private prepared **bytes**, not merely
-   counts or token estimates. A and B must differ, each return must exactly
-   reproduce its saved pair, beta must vanish then reappear, and the second
-   return must create no duplicate. Verify printed lengths and hashes; do not
+   counts or token estimates. From A to B, require unique IDs, every A row
+   unchanged in the same relative order, and exactly the beta input and answer
+   as new rows. Web order uses wall-clock timestamps, so new rows can appear
+   between saved rows. Each return must exactly reproduce its own saved list
+   and bytes. Beta must vanish then reappear, and the second return must
+   create no duplicate. Verify printed lengths and hashes; do not
    publish the private request files. In the output `A` and `returned A`
    have `earlier-alpha`; `B` and `returned B` also have `abandoned-beta`.
 4. **Rollbacks.** Seed a permanent Bot home in the reader. Use the atomic
@@ -291,10 +294,13 @@ IDs, return event ID and sequence, version IDs and recomputed body hashes):
 5. **Pass** requires exit zero and a final `passed` line for **all four**
    cases (`roundtrip`, `floor`, `stable`, `rc6`). An `unsupported` rollback
    on stable or rc6 still requires the re-upgrade and final `passed` line.
-   Require intact old records, root and both decodable versions, and working restored A plus
-   accepted suffix on upgrade, never beta. The floor must open, refuse a new
-   return, show A, send A plus the new input, and keep that history through
-   maintenance. Below-floor display or send may differ: record exactly what
+   Require intact old records, the root, both decodable versions and a working
+   restored A plus the accepted suffix on upgrade, never beta. At an unchanged
+   head require A's exact ordered list and prepared bytes. With a suffix, keep
+   A's rows in relative order and admit only the recorded suffix IDs as new
+   rows. The floor must open, refuse a new return, show A, send A plus the
+   new input, and keep that history through maintenance. Below-floor display
+   or send may differ: record exactly what
    happened, including a known incompatible open or an unknown-event refusal
    before send. A refusal is not evidence that beta was sent. A missing proof,
    unexplained refusal, lost root, hash mismatch or incorrect upgraded request

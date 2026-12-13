@@ -79,6 +79,15 @@ def changes(stage, before, after):
         raise RuntimeError(f'STOP: stored records changed: {damaged}')
 
 
+def added_rows(saved, current):
+    # Web order uses wall time, so a later Turn can interleave with saved rows.
+    saved_ids = {row[0] for row in saved}
+    assert len(saved_ids) == len(saved)
+    assert len({row[0] for row in current}) == len(current)
+    assert [row for row in current if row[0] in saved_ids] == saved
+    return [row for row in current if row[0] not in saved_ids]
+
+
 class Scenario:
     def __init__(self, home, engine, bot, store, h, client, headers):
         self.home, self.engine, self.bot, self.store = home, engine, bot, store
@@ -194,7 +203,9 @@ class Scenario:
         pid = self.point()['point_id']
         await self.send(LATE)
         late = await self.snapshot('B')
-        assert LATE.encode() in late[1] and LATE in str(late[0]) and late[0][:len(early[0])] == early[0]
+        assert LATE.encode() in late[1] and LATE in str(late[0])
+        beta = added_rows(early[0], late[0])
+        assert len(beta) == 2 and {(kind, text) for _, kind, text in beta} == {('user', LATE), ('result', 'beta answer')}
         estimate = self.point('/preview-return', point_id=pid)
         assert not estimate['present_is_point'] and estimate['messages_removed'] == len(late[0]) - len(early[0])
         receipt = self.point('/return', point_id=pid, save_present=True)
@@ -213,6 +224,7 @@ class Scenario:
             assert len(roots) == 1 and len(versions) == 2 and all(digest(raw) == vid for vid, raw in versions)
             fixture.update(event=roots[0][0], active=roots[0][1], versions=sorted(v for v, _ in versions))
             report('switch', event=roots[0][0], active=roots[0][1], seq=receipt['context_seq'], versions=fixture['versions'])
+        (self.home / 'witness.bin').write_bytes(early[1])
         (self.home / 'witness.json').write_text(json.dumps(fixture))
 
     def verify_roots(self, witness):
@@ -239,17 +251,20 @@ class Scenario:
         if not legacy:
             body = before_wire
             self.verify_roots(witness)
-            assert [list(row) for row in before[:len(witness['a'])]] == witness['a']
+            saved = [tuple(row) for row in witness['a']]
+            suffix_ids = set()
             assert LATE not in str(before) and LATE.encode() not in body and EARLY.encode() in body
             suffix = self.home / 'suffix.json'
             if stage == 'upgrade' and suffix.exists():
                 proof = json.loads(suffix.read_text())
                 # Unaccepted input can remain queued; never treat a failed
                 # admission as proof that it should be in model context.
-                assert set(proof['ids']).issubset(r[0] for r in before)
+                suffix_ids = set(proof['ids'])
                 if proof['accepted']:
                     assert OLD.encode() in body
+            assert {row[0] for row in added_rows(saved, before)} == suffix_ids
             if self.head() == witness['seq']:
+                assert before == saved and body == (self.home / 'witness.bin').read_bytes()
                 assert digest(body) == witness['wire']
         value = NEW if stage == 'upgrade' else OLD
         self.h.provider.scripts.append([Done(assistant(value + ' answer'))])
