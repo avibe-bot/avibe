@@ -411,6 +411,16 @@
         }
       }
     },
+    "ContextReturn": {
+      "description": "A context_return event replaces the prefix with this Session's private immutable version. It advances the physical sequence without adding a message (vibey-restore-points.md).",
+      "type": "object",
+      "required": ["version", "version_id"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 1},
+        "version_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
     "AgentState": {
       "description": "`agent_events.content_json` of an `agent_state` row: hook state at a commit point (loop-control.md section 7). Not projected into messages.",
       "type": "object",

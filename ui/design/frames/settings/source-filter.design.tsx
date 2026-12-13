@@ -16,8 +16,20 @@ import { IPHONE_17_PRO } from '../../shell/fixtures';
 import { settingsFixtures, settingsPage } from './fixtures';
 
 const DIR = '/Users/demo/.avibe/hooks/source_filter';
+const EMPTY_SIMPLE = {
+  tools: ['web_search' as const, 'web_fetch' as const],
+  model: '',
+  effort: null,
+  prompt: '',
+  on_failure: 'block' as const,
+};
+
 const off: SourceFilterStatus = {
   enabled: false,
+  mode: 'scripts',
+  simple: EMPTY_SIMPLE,
+  simple_ready: false,
+  x_search_supported: true,
   dir: DIR,
   hooks: {
     before_search: { found: false, last_failure: null },
@@ -36,6 +48,10 @@ const off: SourceFilterStatus = {
 // On, with each state a script shows: found, not found (skipped), and a last run that failed.
 const on: SourceFilterStatus = {
   enabled: true,
+  mode: 'scripts',
+  simple: EMPTY_SIMPLE,
+  simple_ready: false,
+  x_search_supported: true,
   dir: DIR,
   hooks: {
     before_search: { found: true, last_failure: null },

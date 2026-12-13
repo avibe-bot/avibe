@@ -1,6 +1,141 @@
 {
-  "restorePoint": {
-    "manual": "手动 · {time}"
+  "systemBlocks": {
+    "agent-identity": {
+      "title": "Agent 是谁",
+      "hint": "说明 Agent 的身份：Vibey（Avibe 自带的 Agent），或一句中性的话，由该 Agent 自己的指令补全。"
+    },
+    "available-tools": {
+      "title": "Agent 可用的工具",
+      "hint": "列出 Agent 能调用的工具，例如读文件、执行命令、编辑和写文件。"
+    },
+    "coding-rules": {
+      "title": "工具使用规则",
+      "hint": "规定如何用好这些工具：怎样改文件、何时并行调用，以及只有最终回复（启用 reply 工具时还包括用它发出的内容）一定会展示给你。"
+    },
+    "instruction-contract": {
+      "title": "指令文件的使用方式",
+      "hint": "告诉 Agent 你的指令文件如何配合：先读通用的，冲突时更具体的优先，下级文件夹可有自己的文件。"
+    },
+    "instruction-close": {
+      "title": "指令文件结尾",
+      "hint": "结束指令文件部分；若有整份文件因超出大小限制未能载入，会在此列出这些文件。"
+    },
+    "global-file": {
+      "title": "你的全局指令文件",
+      "hint": "你自己的指令文件，对所有 Session 生效，来自你的电脑。"
+    },
+    "project-file": {
+      "title": "指令文件：{name}",
+      "hint": "你的一份指令文件，取自 Agent 工作的文件夹（或其上级文件夹）。"
+    },
+    "base-capabilities-intro": {
+      "title": "Avibe 标题",
+      "hint": "只有「Avibe」这个标题，用来开启介绍平台的部分。"
+    },
+    "agent-working-principles": {
+      "title": "工作原则",
+      "hint": "规定 Agent 的思考与做事方式：理解你的真实需求、凭事实判断、主动行动、坚持做完并核实。"
+    },
+    "gpt-reporting-prompt": {
+      "title": "汇报方式（GPT 模型）",
+      "hint": "仅用于 OpenAI GPT 模型：直白汇报并给出自己的判断，把不确定性当作信息，对结论负责，不一味含糊。"
+    },
+    "bot-identity-prompt": {
+      "title": "Bot 身份",
+      "hint": "仅用于伙伴（Bot）：告诉它自己的名字、代号和唯一的永久对话，并说明其他 Agent 发来的消息不是你说的。"
+    },
+    "bot-memory-prompt": {
+      "title": "Bot 的记忆",
+      "hint": "仅用于伙伴（Bot）：怎样把工作文件夹当作长期记忆，按事项和 Project 分别记笔记。"
+    },
+    "bot-main-prompt": {
+      "title": "主 Bot 说明",
+      "hint": "仅用于你的主伙伴：它是你的第一联系人，能看到本机所有内容，并可建议新增伙伴。"
+    },
+    "bot-harness-prompt": {
+      "title": "Bot 的做事方式",
+      "hint": "仅用于伙伴（Bot）：小事自己办，大块的事交给 Session，并写好交代。"
+    },
+    "base-capabilities-body": {
+      "title": "Avibe 简介与基本能力",
+      "hint": "说明 Avibe 在你的电脑上运行、通过网页或聊天软件使用，并介绍静默回复和发送文件。"
+    },
+    "skills-prompt": {
+      "title": "Skills 使用方法",
+      "hint": "让 Agent 在有帮助时加载合适的 Skill，且不要猜 Skill 名称。"
+    },
+    "show-pages-prompt": {
+      "title": "Show Page 使用说明",
+      "hint": "让 Agent 在可视化页面有助于你理解或决策时使用 Show Page。"
+    },
+    "quick-replies-prompt": {
+      "title": "快捷回复规则",
+      "hint": "让 Agent 在消息末尾附上 2 到 4 个可点击的回复按钮，按你可能的下一步来猜。"
+    },
+    "vault-routing-prompt": {
+      "title": "Vault 使用说明",
+      "hint": "遇到需要密码、密钥或签名的任务时，让 Agent 去用 Vault。"
+    },
+    "harness-routing-prompt": {
+      "title": "Harness 使用说明",
+      "hint": "把定时、重复、等待或交给其他 Agent 的工作交给 Harness，并说明哪些消息不是你写的。"
+    },
+    "harness-agents-prompt": {
+      "title": "与 Bot 和 Agent 协作",
+      "hint": "列出可用的伙伴（Bot）和 Agent，说明如何给它们发消息、开新 Session 和提及它们。"
+    },
+    "projects-prompt": {
+      "title": "Project 列表",
+      "hint": "向 Agent 介绍 Project 并列出你的 Project，便于把工作交给合适的那个。"
+    },
+    "project-context-prompt": {
+      "title": "记录经验与查历史",
+      "hint": "让 Agent 把长期经验写进 AGENTS.md，并在需要历史时去查过往对话。"
+    },
+    "mcp-capabilities-prompt": {
+      "title": "MCP 使用方法",
+      "hint": "说明如何列出 MCP 服务器及其工具，以及如何调用。"
+    },
+    "mcp-pagination-prompt": {
+      "title": "MCP 列表翻页提示",
+      "hint": "说明只在有用时才翻看 MCP 列表的后续页，不必全部浏览。"
+    },
+    "mcp-catalog": {
+      "title": "你的 MCP 列表",
+      "hint": "你已配置的 MCP 服务器（列表第一页），来自你的设置。"
+    },
+    "mcp-more-notice": {
+      "title": "更多 MCP 提示",
+      "hint": "提示还有更多 MCP 服务器，以及如何查看下一页。"
+    },
+    "skills-manual-prompt": {
+      "title": "按名称请求 Skill",
+      "hint": "在不展示 Skills 目录时使用：只有你准确点名某个 Skill 才加载它。"
+    },
+    "skills-catalog-heading": {
+      "title": "Skills 目录标题",
+      "hint": "你的 Skills 目录上方的标题。"
+    },
+    "skills-pagination-prompt": {
+      "title": "Skills 列表翻页提示",
+      "hint": "说明只在有用时才翻看 Skills 的后续页，不必全部浏览。"
+    },
+    "skills-catalog": {
+      "title": "你的 Skills 目录",
+      "hint": "你已安装的 Skills（列表第一页），每个附一句说明。"
+    },
+    "skills-more-notice": {
+      "title": "更多 Skills 提示",
+      "hint": "提示还有更多 Skills，以及如何查看下一页。"
+    },
+    "session-title-prompt": {
+      "title": "Session 标题",
+      "hint": "让 Agent 在话题明确后，悄悄为新的网页对话起一个简短标题。"
+    },
+    "agent-instructions": {
+      "title": "此 Agent 的自定义指令",
+      "hint": "写在这个 Agent 定义里的自定义指令。"
+    }
   },
   "device": {
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
@@ -343,6 +478,7 @@
     "avault": {
       "ready": "avault 已就绪。",
       "missing": "尚未安装 avault。请先在本地构建 avault 并放到 PATH 上，或设置 agents.avault.cli_path。",
+      "unverified": "已安装的 avault 辅助程序不受当前版本 Avibe 信任。请联网后重启 Avibe（或运行 'vibe doctor repair avault --yes'）以安装已校验版本。",
       "installed": "avault {version} 已安装。",
       "noBuild": "没有适用于 {platform} 的 avault 构建。",
       "checksumMismatch": "avault 下载校验失败。",
@@ -467,6 +603,7 @@
       "session_reset_not_bot": "只能重置伙伴的对话。",
       "session_reset_unsupported_backend": "这个伙伴的后端无法重置对话。",
       "session_reset_busy": "对话正在重置，请稍后再试。",
+      "session_reset_point_busy": "正在保存或回到存档点，请稍后再试。",
       "session_reset_stop_failed": "当前轮次未能停止，对话没有重置。",
       "session_reset_unavailable": "暂时无法重置对话，请稍后再试。"
     },

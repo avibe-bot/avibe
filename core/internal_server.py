@@ -2154,6 +2154,15 @@ def create_app(
         asyncio.create_task(_runner(), name="vault-request-notification")
         return {"ok": True, "queued": True}
 
+    @app.post("/internal/context-rewrite")
+    async def _context_rewrite(request: Request) -> Any:
+        from core.handlers.context_rewrite import handle
+
+        # Detail can include a full tool result. Keep JSON work off the controller loop.
+        data = await asyncio.to_thread(_json_object, await request.body())
+        result = await handle(manager, data)
+        return Response(content=await asyncio.to_thread(_json_bytes, result), media_type="application/json")
+
     @app.post("/internal/restore-points")
     async def _restore_points(request: Request) -> Any:
         from core.handlers.restore_points import handle

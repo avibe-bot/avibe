@@ -614,7 +614,9 @@ def test_enqueue_session_callback_uses_callback_source(monkeypatch):
             calls.update(kw)
             return type("R", (), {"id": "run_1"})()
 
-    monkeypatch.setattr(st, "resolve_session_id_target", lambda sid: _Target())
+    from core import scheduled_tasks_models
+
+    monkeypatch.setattr(scheduled_tasks_models, "resolve_session_id_target", lambda sid: _Target())
 
     out = st.enqueue_session_callback(
         _Store(),
@@ -677,7 +679,9 @@ def test_vault_callback_sweep_enqueues_protected_sign_callback(monkeypatch, tmp_
         model=None,
         reasoning_effort=None,
     )
-    monkeypatch.setattr(st, "resolve_session_id_target", lambda session_id: target)
+    from core import scheduled_tasks_models
+
+    monkeypatch.setattr(scheduled_tasks_models, "resolve_session_id_target", lambda session_id: target)
     request_store = st.TaskExecutionStore(tmp_path / "task_requests")
     service = st.ScheduledTaskService(
         controller=SimpleNamespace(platform_settings_managers={}),
@@ -897,7 +901,9 @@ def _callback_service(monkeypatch, tmp_path, *, backend="file"):
         model=None,
         reasoning_effort=None,
     )
-    monkeypatch.setattr(st, "resolve_session_id_target", lambda session_id: target)
+    from core import scheduled_tasks_models
+
+    monkeypatch.setattr(scheduled_tasks_models, "resolve_session_id_target", lambda session_id: target)
     request_store = st.TaskExecutionStore() if backend == "sqlite" else st.TaskExecutionStore(tmp_path / "task_requests")
 
     def service():

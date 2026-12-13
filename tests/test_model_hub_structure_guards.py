@@ -41,7 +41,11 @@ from core.handlers.model_hub.events import RETIRED_PERSISTED_REASON_DEGRADATIONS
 ROOT = Path(__file__).parents[1]
 DEEP_JSON_ARRAY = b"[" * 10_000 + b"0" + b"]" * 10_000
 TURN_GATEWAY = ROOT / "core/handlers/model_hub/turn_gateway.py"
+CONFIG_STORE = ROOT / "core/handlers/model_hub/config_store.py"
 SERVICE = ROOT / "core/handlers/model_hub/service.py"
+SERVICE_HOSTED_TOOLS = ROOT / "core/handlers/model_hub/service_hosted_tools.py"
+SERVICE_USAGE_PROBE = ROOT / "core/handlers/model_hub/service_usage_probe.py"
+SERVICE_MODULES = (SERVICE, SERVICE_HOSTED_TOOLS, SERVICE_USAGE_PROBE, CONFIG_STORE)
 MIGRATION = ROOT / "core/handlers/model_hub/migration.py"
 USAGE = ROOT / "core/handlers/model_hub/usage.py"
 RPC = ROOT / "core/handlers/model_hub/rpc.py"
@@ -550,6 +554,9 @@ def test_settlement_generations_are_reserved_only_at_attempt_start() -> None:
     """Search re-enable is the one explicit non-attempt exception (model-hub.md settlement freshness)."""
     allowed_owners = {
         SERVICE: {"_invoke_admitted", "_reenable_search_service"},
+        SERVICE_HOSTED_TOOLS: set(),
+        SERVICE_USAGE_PROBE: set(),
+        CONFIG_STORE: set(),
         ROUTER: {"resolve"},
         ROOT / "core/handlers/model_hub/search_chain.py": {"invoke", "on_sent"},
     }
@@ -710,16 +717,20 @@ def test_usage_metering_has_one_owner_per_call_population() -> None:
     # two owners over populations split by ``handle.stream is not None``, and a
     # third write anywhere — or a second caller of either owner — would double
     # count or silently drop a billed call.
-    service_tree = _tree(SERVICE)
+    service_trees = tuple(_tree(path) for path in SERVICE_MODULES)
+    service_functions = {
+        name: fn for tree in service_trees for name, fn in _functions(tree).items()
+    }
     gateway_tree = _tree(TURN_GATEWAY)
     recorder = _functions(gateway_tree)["_record_usage"]
-    owners = (_functions(service_tree)["_meter_call"], recorder)
+    owners = (service_functions["_meter_call"], recorder)
     # Reviews 4964754924 / 4964894667: an owner decides *that* a call is metered,
     # but how long that write outlives whoever queued it is a third property and
     # belongs to neither population. `UsageWriter` owns it once, so neither owner
     # may touch the ledger itself and a population added later inherits the
     # lifetime by construction instead of by remembering to.
-    assert not _ledger_writes(service_tree)
+    for service_tree in service_trees:
+        assert not _ledger_writes(service_tree)
     assert not _ledger_writes(gateway_tree)
     writer = next(
         node
@@ -734,7 +745,7 @@ def test_usage_metering_has_one_owner_per_call_population() -> None:
     # either module recording anything at all.
     handoffs = [
         node
-        for tree in (service_tree, gateway_tree)
+        for tree in (*service_trees, gateway_tree)
         for node in ast.walk(tree)
         if _call_name(node) == "record"
     ]
@@ -744,16 +755,19 @@ def test_usage_metering_has_one_owner_per_call_population() -> None:
         len([handoff for handoff in handoffs if handoff in set(ast.walk(owner))]) == 1
         for owner in owners
     )
-    invoke = _functions(service_tree)["_invoke"]
+    invoke = service_functions["_invoke"]
     meter_calls = [
-        node for node in ast.walk(service_tree) if _call_name(node) == "_meter_call"
+        node
+        for tree in service_trees
+        for node in ast.walk(tree)
+        if _call_name(node) == "_meter_call"
     ]
     # Calls a user asked for (the Source test, through `_user_test_call`) and
     # each executor call of a proxied search consume their own response rather
     # than forwarding a Turn to the gateway. They reuse the same metering owner,
     # exactly once.
     consumers = (
-        invoke, _functions(service_tree)["_user_test_call"], _functions(service_tree)["_hosted_upstream_call"],
+        invoke, service_functions["_user_test_call"], service_functions["_hosted_upstream_call"],
     )
     assert len(meter_calls) == len(consumers)
     assert all(
@@ -978,7 +992,7 @@ def test_model_identity_is_decided_only_by_its_owner() -> None:
     assert "usage_ledger_key" in usage_source
     assert "persisted_ledger_key" in usage_source
     assert "canonical_model_id" not in usage_source
-    for path in (SERVICE, USAGE):
+    for path in (*SERVICE_MODULES, USAGE):
         source = path.read_text(encoding="utf-8")
         assert "MODEL_ID_MAX_LENGTH" not in source
     # Review 4960570946: a third admission path had picked up neither half, so
@@ -1016,17 +1030,24 @@ def test_the_ledger_read_is_the_whole_of_what_both_loops_are_told_to_watch() -> 
     # pass both scans. The list is therefore declared once and asserted here to
     # be the whole of what the service exposes -- a new reader fails next to the
     # declaration that has to grow with it, rather than in a review round.
+    service_trees = tuple(_tree(path) for path in SERVICE_MODULES)
     readers = {
-        name for name, fn in _functions(_tree(SERVICE)).items() if any(map(_reaches_the_ledger, ast.walk(fn)))
+        name
+        for tree in service_trees
+        for name, fn in _functions(tree).items()
+        if any(map(_reaches_the_ledger, ast.walk(fn)))
     }
     assert readers == set(LEDGER_READ_NAMES)
     # The quota valuation is a service-internal reader: every reference to it is
     # handed to `to_thread`, never called on the loop.
-    tree = _tree(SERVICE)
-    parents = _parents(tree)
-    uses = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "_quota_values"]
+    uses = []
+    for tree in service_trees:
+        parents = _parents(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "_quota_values":
+                uses.append((node, parents))
     assert uses
-    for use in uses:
+    for use, parents in uses:
         call = parents.get(use)
         assert isinstance(call, ast.Call) and _call_name(call) == "to_thread" and use in call.args
 
@@ -1092,7 +1113,10 @@ def test_a_usage_row_is_labelled_without_its_caller_knowing_how_it_was_keyed() -
                 importers.add(path)
     assert importers == {USAGE}
 
-    reader = _functions(_tree(SERVICE))["usage_summary"]
+    service_functions = {
+        name: fn for path in SERVICE_MODULES for name, fn in _functions(_tree(path)).items()
+    }
+    reader = service_functions["usage_summary"]
     # Subscripting a row is how the fold leaked the first two times: the caller
     # read `row["source_id"]` and looked a label up under an identity the row does
     # not carry, reporting every folded row as unlabelled while it still existed.
@@ -1151,12 +1175,10 @@ def test_no_hub_worker_thread_can_be_waited_on_at_process_exit() -> None:
 
 def test_g4_terminal_projection_has_no_execution_channel() -> None:
     # Adding ``supply_channel`` to a projection helper must fail this scan.
-    for path in (SERVICE, PROVENANCE, ROUTER):
+    for path in (*SERVICE_MODULES, PROVENANCE, ROUTER):
         for fn in _functions(_tree(path)).values():
             calls_producer = any(
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "produce_turn_outcome"
+                _call_name(node) == "produce_turn_outcome"
                 for node in ast.walk(fn)
             )
             if calls_producer:
@@ -1350,7 +1372,7 @@ def test_reasoning_tier_resolver_call_inventory_requires_batch_indexes() -> None
         ("migration.py", "_validated_source"): (True, 2),
     }
     calls_by_owner: dict[tuple[str, str | None], list[ast.Call]] = {}
-    for path in (SERVICE, MIGRATION):
+    for path in (*SERVICE_MODULES, MIGRATION):
         tree = _tree(path)
         parents = _parents(tree)
         for node in ast.walk(tree):

@@ -3,8 +3,10 @@
 // explicit retry after the turn before it failed. The shipped QueueStrip alone draws a message sent while
 // the turn runs, which goes straight into the queue and is drawn as sending until the server queues it.
 import regionUrl from '../../assets/annotation-region.svg';
+import type { PickerCatalogModel } from '@/components/settings/models/types';
 import { QueueStrip } from '@/components/workbench/ChatPage';
 import { frames } from '../../frame';
+import { backendModel, ok } from '../models/fixtures';
 import { agentSays, chatDesktop, chatFixtures, chatPhone, chatRoute, failureApi, failureNotice, message, runningTurn, userSays } from './fixtures';
 
 const messages = [
@@ -38,6 +40,54 @@ const codexRoute = {
   agent_variant: 'codex',
   model: 'gpt-5.6-sol',
   reasoning_effort: 'xhigh',
+};
+
+// A Gemini 4 subscription family whose upstream catalogue declared members strongest-first
+// (xhigh, high, medium, low). Model Hub sorts catalogue-derived effort lists weakest-to-strongest
+// before they leave Hub, so the picker renders Hub's post-fix `family_efforts` verbatim with the
+// exact registered member (`gemini-4-hydrogen-high`) and separate saved `xhigh` active at the end.
+const geminiFamilyRoute = {
+  title: 'Inbox 未读数',
+  agent_id: null,
+  agent_name: 'vibey',
+  agent_backend: 'vibey',
+  agent_variant: 'vibey',
+  model: 'gemini-4-hydrogen-high',
+  reasoning_effort: 'xhigh',
+};
+
+const geminiFamilyCatalog: PickerCatalogModel[] = [
+  {
+    ...backendModel('gemini-4-hydrogen-high', {
+      display_name: 'Gemini 4 Hydrogen',
+      origin: 'provider',
+      supports_reasoning: true,
+      reasoning_efforts: ['high'],
+      family_id: 'gemini-4-hydrogen',
+      family_efforts: ['low', 'medium', 'high', 'xhigh'],
+      family_default: true,
+    }),
+    effort_menu: { omitted: [], not_on: {} },
+  },
+  {
+    ...backendModel('claude-opus-5', {
+      display_name: 'Claude Opus 5',
+      origin: 'provider',
+      supports_reasoning: true,
+      reasoning_efforts: ['low', 'medium', 'high', 'max'],
+    }),
+    effort_menu: { omitted: [], not_on: {} },
+  },
+];
+
+const geminiFamilyApi = {
+  '/api/models/agents/vibey/models': ok({
+    agent: {
+      backend: 'vibey',
+      mode: 'hub',
+      catalog_models: geminiFamilyCatalog,
+    },
+  }),
 };
 
 // Sent while the turn runs, not yet answered: the reader's own row, keyed by its client id.
@@ -170,6 +220,17 @@ const designFrames = frames([
     status: 'shipped',
     route: chatRoute(),
     fixtures: chatFixtures({ session: codexRoute, messages }),
+    click: ['button:has([data-route-trigger-parts])'],
+    render: chatPhone,
+  },
+  {
+    name: 'phone-route-picker-gemini-effort-order',
+    title: '输入框 · Agent 与模型 · Gemini 4 订阅系列思考强度顺序 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: chatRoute(),
+    fixtures: chatFixtures({ session: geminiFamilyRoute, messages, api: geminiFamilyApi }),
     click: ['button:has([data-route-trigger-parts])'],
     render: chatPhone,
   },

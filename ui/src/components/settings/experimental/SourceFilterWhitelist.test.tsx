@@ -60,6 +60,16 @@ function makeStatus(overrides: Partial<SourceFilterStatus> = {}): SourceFilterSt
   return {
     ok: true,
     enabled: true,
+    mode: 'scripts',
+    simple: {
+      tools: ['web_search', 'web_fetch'],
+      model: '',
+      effort: null,
+      prompt: '',
+      on_failure: 'block',
+    },
+    simple_ready: false,
+    x_search_supported: true,
     dir: '/home/demo/.avibe/hooks/source_filter',
     hooks: HOOKS,
     scope: 'selected',
@@ -109,6 +119,7 @@ describe('Experimental list scope badge (selected vs eligible)', () => {
   ])('renders $expected ($lng, enabled=$enabled, scope=$scope, $selected/$eligible)', async ({ lng, enabled, scope, selected, eligible, expected }) => {
     apiFetch.mockImplementation(async (path: string) => {
       if (path === '/api/settings/experimental/bot-replies') return jsonResponse({ enabled: false });
+      if (path === '/api/settings/experimental/restore-points') return jsonResponse({ enabled: false });
       return jsonResponse(makeStatus({
         enabled,
         scope,

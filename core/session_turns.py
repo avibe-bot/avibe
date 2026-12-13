@@ -707,6 +707,8 @@ class SessionTurnManager:
     lives in ``internal_server``).
     """
 
+    POINT_WRITER_WAIT_SECONDS = 3.0
+
     # Backoff for re-sending an interruption notice the transport claimed to be
     # ready for and then failed to deliver. Short enough to catch a blip, long
     # enough that a hard outage does not spin; a class attribute so tests can
@@ -734,6 +736,7 @@ class SessionTurnManager:
         self._engine: Engine | None = None
         self.in_flight: dict[str, Turn] = {}
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
+        self._point_writers: dict[str, asyncio.Event] = {}
         self._resetting_conversations: set[str] = set()
         self._conversation_reset_receipts: dict[str, asyncio.Future[dict[str, Any]]] = {}
         # A busy cut can be retried after its own Stop has finished.
@@ -10346,6 +10349,15 @@ class SessionTurnManager:
 
     async def reset_bot_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
         """Coalesce overlapping requests without stopping work admitted after their cut."""
+        writer = self._point_writers.get(session_id)
+        if writer is not None:
+            try:
+                await asyncio.wait_for(writer.wait(), self.POINT_WRITER_WAIT_SECONDS)
+            except TimeoutError:
+                return {"ok": False, "session_id": session_id, "code": "session_reset_point_busy"}
+            # No retry loop: another writer may already own admission.
+            if session_id in self._point_writers:
+                return {"ok": False, "session_id": session_id, "code": "session_reset_point_busy"}
         if (pending := self._conversation_reset_receipts.get(session_id)) is not None:
             return await asyncio.shield(pending)
         if session_id in self._resetting_conversations:
@@ -10354,7 +10366,7 @@ class SessionTurnManager:
         self._conversation_reset_receipts[session_id] = pending
         receipt: dict[str, Any] = {"ok": False, "session_id": session_id, "code": "session_reset_busy"}
         try:
-            receipt = await self._reset_bot_conversation(session_id, notice=notice)
+            receipt = await self._reset_bot_conversation(session_id, notice=notice, waited=writer is not None)
             return receipt
         finally:
             # A failure requires a fresh, explicit retry too. Never re-stop a
@@ -10362,7 +10374,7 @@ class SessionTurnManager:
             del self._conversation_reset_receipts[session_id]
             pending.set_result(receipt)
 
-    async def _reset_bot_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
+    async def _reset_bot_conversation(self, session_id: str, *, notice: str, waited: bool = False) -> dict[str, Any]:
         """Fence admission, stop the old writer, then append the context cut."""
         from core.bots import BOT_BACKEND
         from modules.agents.vibey.agent import VibeyAgent
@@ -10410,6 +10422,10 @@ class SessionTurnManager:
                 predecessor = str(owner["id"])
             elif turn is not None:
                 predecessor = turn.logical_turn_id
+            # A save/return may have resumed a queued input while Reset waited.
+            # Never stop that successor on the strength of an earlier click.
+            if waited and predecessor:
+                return failure("session_reset_point_busy")
             # Let Stop finish recording its durable interrupt receipt; only the
             # subsequent join is interruptible by the reset deadline.
             deadline = asyncio.get_running_loop().time() + 20

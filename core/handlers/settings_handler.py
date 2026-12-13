@@ -629,7 +629,7 @@ class SettingsHandler(BaseHandler):
             if row.get("supports_reasoning") is False:
                 menu.efforts[model_id] = []
                 continue
-            raw_efforts = list(dict.fromkeys(row.get("reasoning_efforts") or []))
+            raw_efforts = list(dict.fromkeys(row.get("family_efforts", row.get("reasoning_efforts")) or []))
             raw_effort_set = set(raw_efforts)
             duplicate_aliases = {
                 alias: target

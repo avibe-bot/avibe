@@ -2796,10 +2796,10 @@ def test_member_repair_preserves_real_run_diagnostics_and_authorization(member_r
 @pytest.mark.parametrize("kind", ["scheduled", "watch"])
 def test_member_repair_refuses_real_post_cutoff_authorization_update(member_repair_provenance, monkeypatch, tmp_path, kind):
     """PERMISSIONS-014: the user-edit producer replaces authority and advances its clock."""
-    from core import scheduled_tasks, watches
+    from core import scheduled_tasks, scheduled_tasks_store, watches
 
     state = member_repair_provenance
-    module = scheduled_tasks if kind == "scheduled" else watches
+    module = scheduled_tasks_store if kind == "scheduled" else watches
     monkeypatch.setattr(module, "_utc_now_iso", lambda: state.later)
     context = _context("replacement β", organization_id=None, instance_role="member", access_source="email")
     # An old no-kind caller can still save a legacy-shaped snapshot. Its new

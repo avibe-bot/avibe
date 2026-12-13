@@ -85,6 +85,7 @@ export type ResetConversationFailureReason =
   | 'forbidden'
   | 'not_found'
   | 'unsupported'
+  | 'point_busy'
   | 'failed';
 
 export type ResetConversationResult =
@@ -162,6 +163,9 @@ export async function requestResetConversation(sessionId: string): Promise<Reset
   if (response.status === 409 && code && UNSUPPORTED_RESET_CODES.has(code)) {
     return { ok: false, status: 409, code, reason: 'unsupported' };
   }
+  if (response.status === 409 && code === 'session_reset_point_busy') {
+    return { ok: false, status: 409, code, reason: 'point_busy' };
+  }
   return { ok: false, status: response.status, code, reason: 'failed' };
 }
 
@@ -170,6 +174,7 @@ export type ResetConversationErrorKey =
   | 'bots.conversation.resetError.forbidden'
   | 'bots.conversation.resetError.notFound'
   | 'bots.conversation.resetError.unsupported'
+  | 'bots.conversation.resetError.pointBusy'
   | 'bots.conversation.resetError.failed';
 
 export function resetConversationErrorKey(reason: ResetConversationFailureReason): ResetConversationErrorKey {
@@ -182,6 +187,8 @@ export function resetConversationErrorKey(reason: ResetConversationFailureReason
       return 'bots.conversation.resetError.notFound';
     case 'unsupported':
       return 'bots.conversation.resetError.unsupported';
+    case 'point_busy':
+      return 'bots.conversation.resetError.pointBusy';
     default:
       return 'bots.conversation.resetError.failed';
   }

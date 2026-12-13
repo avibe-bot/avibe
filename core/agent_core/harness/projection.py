@@ -234,6 +234,8 @@ _PAYLOAD_SHAPES: dict[str, Check] = {
             "kept_inputs": _list(lambda value: _integer(value) and value > 0),
         },
         {
+            # A private edited base may put synthetic assistant text before the checkpoint.
+            "kept_responses": _list(lambda value: _integer(value) and value > 0),
             "carry_projection": _string,
             "previous_compaction_id": _nullable(_string),
             "summarizer": _nullable(
@@ -267,6 +269,9 @@ _PAYLOAD_SHAPES: dict[str, Check] = {
             "reason": _one_of("clear_old_tool_result", "fit_tool_result"),
         }
     ),
+    # The store already replaced the prefix. Keep a real allocation head even
+    # when the version is empty, without fabricating a message or a reset.
+    "context_return": _object({"version": _one_of(1), "version_id": _string}),
     "agent_state": _object({"version": _one_of(1), "state": lambda value: isinstance(value, dict)}),
     "replay_refusal": _object(
         {
@@ -367,6 +372,8 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
             if is_conversation_reset(row):
                 state = {}
                 reset, reset_answered = row, False
+        elif row.kind == "context_return" and reset is not None:
+            reset_answered = True  # returning to an idle Bot reset must not replay its notice
         elif row.kind == "response" and reset is not None and not reset_answered:
             message = row.message
             if isinstance(message, AssistantMessage) and message.stop_reason not in {"error", "aborted"}:
@@ -403,6 +410,15 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
         kept = list(compaction.payload["kept_inputs"])
         if any(seq not in inputs for seq in kept) or kept != sorted(set(kept)):
             raise ProjectionError(f"compaction row {compaction.row_id} keeps inputs it cannot place: {kept}")
+        if "kept_responses" in compaction.payload:
+            responses = {row.context_seq: row for row in rows if row.kind == "response" and
+                         row.context_seq < first_kept and not row.message.tool_calls}
+            for seq in compaction.payload["kept_responses"]:
+                if seq not in responses or seq in inputs:
+                    raise ProjectionError("invalid edited prefix")
+                inputs[seq] = responses[seq]
+                kept.append(seq)
+            kept.sort()
         units[:0] = [Unit(seq, ((inputs[seq], inputs[seq].message),)) for seq in kept]
     checkpoint = None
     if compaction is not None and not is_conversation_reset(compaction):

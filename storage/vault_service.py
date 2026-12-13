@@ -8849,6 +8849,7 @@ def find_active_grant_for_secret(
     session_id: str | None = None,
     purpose: str | None = None,
     record_name: str | None = None,
+    grant_id: str | None = None,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     reserve_one_shot: bool = False,
 ) -> dict[str, Any] | None:
@@ -8858,6 +8859,7 @@ def find_active_grant_for_secret(
         session_id=session_id,
         purpose=purpose,
         record_names=[record_name] if record_name else None,
+        grant_id=grant_id,
         cache=cache,
         reserve_one_shot=reserve_one_shot,
     )
@@ -8954,6 +8956,7 @@ def find_active_grant_for_secrets(
     session_id: str | None = None,
     purpose: str | None = None,
     record_names: list[str] | None = None,
+    grant_id: str | None = None,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     reserve_one_shot: bool = False,
 ) -> dict[str, Any] | None:
@@ -8966,6 +8969,8 @@ def find_active_grant_for_secrets(
         vault_grants.c.status.in_(ACTIVE_GRANT_STATES),
         or_(vault_grants.c.session_id.is_(None), vault_grants.c.session_id == session_id),
     )
+    if grant_id is not None:
+        query = query.where(vault_grants.c.id == grant_id)
     if purpose is not None:
         query = query.where(vault_grants.c.purpose == purpose)
     rows = [dict(row) for row in conn.execute(query).mappings()]
@@ -9024,6 +9029,8 @@ def resolve_secret_access(
     requester: Any = None,
     delivery: dict[str, Any] | None = None,
     create_request: bool = True,
+    grant_id: str | None = None,
+    require_grant_for_standard: bool = True,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
     reserve_one_shot: bool = False,
     user_context: Any = None,
@@ -9053,7 +9060,7 @@ def resolve_secret_access(
         or _payload_session_id(requester)
     )
     always_ask = _secret_always_ask(row)
-    if row.get("protection") == "standard" and not always_ask:
+    if row.get("protection") == "standard" and not always_ask and (grant_id is None or not require_grant_for_standard):
         return {"status": "standard", "secret": _meta_payload(row), "envelope": record_entry["envelope"]}
     grant = find_active_grant_for_secret(
         conn,
@@ -9061,6 +9068,7 @@ def resolve_secret_access(
         session_id=effective_session_id,
         purpose=purpose,
         record_name=record_name if purpose == "totp" else None,
+        grant_id=grant_id,
         cache=cache,
         reserve_one_shot=reserve_one_shot,
     )
@@ -9072,6 +9080,8 @@ def resolve_secret_access(
             "envelope": record_entry["envelope"],
             "request": None,
         }
+    if grant_id is not None:
+        return {"status": "grant_unavailable", "secret": _meta_payload(row), "grant_id": grant_id, "request": None}
     request_payload = None
     if create_request:
         if effective_session_id is not None:

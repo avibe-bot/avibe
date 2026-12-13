@@ -8,6 +8,7 @@ from typing import Literal, Mapping, Sequence
 from config.v2_config import ModelHubSourceConfig
 from vibe.backend_model_catalog import (
     PROTOCOL_REASONING_EFFORT_DEFAULTS,
+    REASONING_EFFORT_VOCABULARY,
     bundled_catalog_wire_efforts_by_model,
     catalog_row_value,
     without_client_presets,
@@ -16,6 +17,14 @@ from vibe.backend_model_catalog import (
 ReasoningEffortsSource = Literal["upstream", "catalog", "user"] | None
 
 _UPSTREAM_REASONING_PARAMETERS = frozenset({"reasoning", "reasoning_effort"})
+
+
+_EFFORT_RANK = {name: rank for rank, name in enumerate(REASONING_EFFORT_VOCABULARY)}
+
+
+def ordered_efforts(efforts: Sequence[str]) -> list[str]:
+    """Present provider levels weakest first, preserving declaration order among unknowns."""
+    return sorted(efforts, key=lambda effort: _EFFORT_RANK.get(effort, len(_EFFORT_RANK)))
 
 
 def is_public_gemini_key(source: ModelHubSourceConfig) -> bool:

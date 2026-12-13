@@ -1,6 +1,7 @@
 """Optional restore-point namespace in vibe.sqlite. Never required by a Turn or schema readiness."""
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -9,11 +10,11 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection, Engine
 
 from storage import agent_transcript, carry_projection
-from storage.context_versions import PointError, Version, check_idle
+from storage.context_boundary import SETTING_KEY as _KEY, Boundary, latest
+from storage.context_versions import Head, PointError, Version, check_idle, display_head
 from storage.models import agent_sessions, state_meta
 
 logger = logging.getLogger(__name__)
-_KEY = "experimental.restore_points.enabled"
 MAX_POINTS = 20
 MAX_BYTES = 300_000_000
 # Reserve room for a label even when versions deduplicate. Renames never require eviction.
@@ -60,7 +61,16 @@ def points(conn: Connection, sid: str) -> list[dict]:
     rows = conn.exec_driver_sql(_LIST, (sid, MAX_POINTS)).mappings().all()
     if any(row["bytes"] is None for row in rows):
         raise PointError("unavailable")
-    return [dict(row) for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row)
+        if item["label"].startswith("\n"):
+            # A leading LF is impossible in a custom label. Defaults are
+            # descriptors, never localized at write time or live point links.
+            item["label_params"] = json.loads(item["label"][1:])
+            item["label"] = None
+        result.append(item)
+    return result
 
 
 def _charge(conn: Connection, delta: int) -> int:
@@ -70,8 +80,10 @@ def _charge(conn: Connection, delta: int) -> int:
 
 
 def _collect(conn: Connection, version_id: str) -> None:
-    # Future return/fork roots must participate here independently of point labels.
-    if not conn.exec_driver_sql("SELECT 1 FROM restore_points WHERE version_id=? LIMIT 1", (version_id,)).first():
+    if not conn.exec_driver_sql(
+        "SELECT 1 FROM restore_points WHERE version_id=? UNION ALL "
+        "SELECT 1 FROM context_roots WHERE version_id=? LIMIT 1", (version_id, version_id),
+    ).first():
         size = conn.exec_driver_sql(
             "DELETE FROM context_versions WHERE id=? RETURNING length(body)", (version_id,),
         ).scalar()
@@ -107,19 +119,41 @@ def rename(conn: Connection, sid: str, point_id: str, label: str) -> None:
 _OLDEST = "SELECT created_at,id,session_id FROM restore_points WHERE kind=? AND id!=? ORDER BY created_at,id LIMIT 1"
 
 
-def save(conn: Connection, sid: str, version: Version, *, kind: str, label: str) -> str:
-    """Caller holds BEGIN IMMEDIATE. Roll back the entire operation on refusal."""
-    target(conn, sid, writable=True)
+def check_head(conn: Connection, sid: str, version: Head):
+    session = target(conn, sid, writable=True)
     check_idle(conn, sid)
-    if (agent_transcript._next_context_seq(conn, sid) - 1 != version.head or
+    if (agent_transcript._next_context_seq(conn, sid) - 1 != version.head or display_head(conn, sid) != version.display_head or
             carry_projection.read_projection(conn, agent_transcript._ancestry(conn, sid)).identity != version.carry):
         raise PointError("stale_head")
-    label = checked_label(label)
-    if kind not in ("manual", *_AUTO):
-        raise PointError("invalid_payload")
+    return session
+
+
+def save(conn: Connection, sid: str, version: Version, *, kind: str, label: str | None) -> str:
+    """Caller holds BEGIN IMMEDIATE. Roll back the entire operation on refusal."""
+    check_head(conn, sid, version)
+    return insert_point(conn, sid, version, kind=kind, label=label)
+
+
+def stage(conn: Connection, version: Version) -> int:
+    """Store and charge once. Caller must root the version and enforce the budget via insert_point."""
     if len(version.body) + LABEL_BYTES > MAX_BYTES:
         raise PointError("limit")
     conn.exec_driver_sql("INSERT OR IGNORE INTO restore_point_budget VALUES (1,0,'','')")
+    inserted = conn.exec_driver_sql(
+        "INSERT INTO context_versions(id,body,tokens) VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
+        (version.id, version.body, version.tokens),
+    ).rowcount
+    return _charge(conn, inserted * len(version.body))
+
+
+def insert_point(conn: Connection, sid: str, version: Version, *, kind: str, label: str | None,
+                 label_params: dict | None = None) -> str:
+    """Insert inside a transaction that already checked the head, before any switch."""
+    label = checked_label(label) if label is not None else "\n" + json.dumps(label_params or {}, ensure_ascii=False)
+    if len(label.encode()) > LABEL_BYTES:
+        raise PointError("limit")
+    if kind not in ("manual", *_AUTO):
+        raise PointError("invalid_payload")
     existing = points(conn, sid)
     if len(existing) >= MAX_POINTS:
         oldest = next((p for p in reversed(existing) if p["kind"] in _AUTO), None)
@@ -127,16 +161,13 @@ def save(conn: Connection, sid: str, version: Version, *, kind: str, label: str)
             raise PointError("limit")
         remove(conn, sid, oldest["id"])
 
-    inserted = conn.exec_driver_sql(
-        "INSERT INTO context_versions(id,body,tokens) VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
-        (version.id, version.body, version.tokens),
-    ).rowcount
+    stage(conn, version)
     pid = uuid.uuid4().hex
     conn.exec_driver_sql(
         "INSERT INTO restore_points(id,session_id,version_id,kind,label,created_at) VALUES (?,?,?,?,?,?)",
         (pid, sid, version.id, kind, label, datetime.now(timezone.utc).isoformat()),
     )
-    used = _charge(conn, LABEL_BYTES + inserted * len(version.body))
+    used = _charge(conn, LABEL_BYTES)
     # Two indexed seeks per eviction; never sort the instance's history. If this
     # would monopolize the writer, refuse without committing any eviction.
     for _ in range(_BATCH):
@@ -153,18 +184,47 @@ def save(conn: Connection, sid: str, version: Version, *, kind: str, label: str)
     return pid
 
 
+def pin(conn: Connection, sid: str, boundary: Boundary, *, source: str) -> None:
+    old = conn.exec_driver_sql("SELECT version_id FROM context_roots WHERE session_id=?", (sid,)).scalar()
+    conn.exec_driver_sql(
+        "INSERT INTO context_roots(session_id,version_id,event_id,source_id) VALUES (?,?,?,?) "
+        "ON CONFLICT(session_id) DO UPDATE SET version_id=excluded.version_id,event_id=excluded.event_id,"
+        "source_id=excluded.source_id", (sid, boundary.version_id, boundary.event_id, source),
+    )
+    if old and old != boundary.version_id:
+        _collect(conn, old)
+
+
+def pin_fork(conn: Connection, sid: str, source: str) -> None:
+    boundary = latest(conn, agent_transcript._ancestry(conn, sid))
+    if boundary:
+        pin(conn, sid, boundary, source=source)
+
+
+def _unpin(conn: Connection, sid: str) -> None:
+    old = conn.exec_driver_sql("DELETE FROM context_roots WHERE session_id=? RETURNING version_id", (sid,)).scalar()
+    if old:
+        _collect(conn, old)
+
+
 def release_session(conn: Connection, sid: str) -> None:
     # Explicit hard deletion must release even previously saved, now disabled points.
     if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == _KEY)) is None:
         return
     try:
         with conn.begin_nested():
+            _unpin(conn, sid)
+            conn.exec_driver_sql("DELETE FROM context_display_heads WHERE session_id=?", (sid,))
             for pid in conn.exec_driver_sql("SELECT id FROM restore_points WHERE session_id=?", (sid,)).scalars().all():
                 remove(conn, sid, pid)
     except Exception:
         logger.warning("Restore point cleanup deferred")
 
 
+_ROOT_PAGE = (
+    "SELECT r.session_id,s.id FROM context_roots r LEFT JOIN agent_sessions s ON s.id=r.session_id "
+    "WHERE r.session_id>? ORDER BY r.session_id LIMIT ?"
+)
 _LABEL_PAGE = (
     "SELECT p.id,p.session_id,s.id FROM restore_points p LEFT JOIN agent_sessions s ON s.id=p.session_id "
     "WHERE p.id>? ORDER BY p.id LIMIT ?"
@@ -180,6 +240,18 @@ def maintain(engine: Engine) -> None:
         budget = conn.exec_driver_sql("SELECT cursor,point_cursor FROM restore_point_budget WHERE id=1").first()
         if budget is None:
             return
+        cursor_key = "restore_points.root_cursor"
+        cursor = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == cursor_key))
+        roots = conn.exec_driver_sql(_ROOT_PAGE, (json.loads(cursor) if cursor else "", _BATCH)).all()
+        for sid, owner in roots:
+            if owner is None:
+                _unpin(conn, sid)
+        if roots or cursor:
+            conn.exec_driver_sql(
+                "INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                (cursor_key, json.dumps(roots[-1][0] if roots else ""), datetime.now(timezone.utc).isoformat()),
+            )
         labels = conn.exec_driver_sql(_LABEL_PAGE, (budget.point_cursor, _BATCH)).all()
         for pid, sid, owner in labels:
             if owner is None:

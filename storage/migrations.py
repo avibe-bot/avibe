@@ -220,12 +220,14 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
 SEALED_SCHEDULE_TABLES = {
     "device_sealed_system_schedule_operations", "device_sealed_system_schedule_attempts",
 }
-RESTORE_POINT_TABLES = {"restore_points", "context_versions", "restore_point_budget"}
+RESTORE_POINT_TABLES = {
+    "restore_points", "context_versions", "restore_point_budget", "context_roots", "context_message_epochs", "context_display_heads",
+}
 HEAD_TABLES = (
     (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"})
     | SEALED_SCHEDULE_TABLES
     | RESTORE_POINT_TABLES
-    | {"vault_temporary_lifetimes", "payload_blobs"}
+    | {"vault_temporary_lifetimes", "payload_blobs", "session_prompt_overrides"}
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",
@@ -1397,9 +1399,8 @@ def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background
         if background_only:
             # The sealed schedule tables belong to the device boundary. Ordinary
             # post-cut initialization neither creates nor repairs them.
-            # The optional restore-point namespace is in every fresh install,
-            # but an unavailable point store never prevents ordinary startup.
-            expected = expected - SEALED_SCHEDULE_TABLES - RESTORE_POINT_TABLES
+            # Optional context stores ship on fresh installs but are not startup dependencies.
+            expected = expected - SEALED_SCHEDULE_TABLES - RESTORE_POINT_TABLES - {"session_prompt_overrides"}
     if not expected.issubset(tables):
         return False
     required = HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS

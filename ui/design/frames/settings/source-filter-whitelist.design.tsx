@@ -179,6 +179,16 @@ function makeStatus(opts: {
   ).length;
   return {
     enabled: opts.enabled,
+    mode: 'scripts',
+    simple: {
+      tools: ['web_search', 'web_fetch'],
+      model: '',
+      effort: null,
+      prompt: '',
+      on_failure: 'block',
+    },
+    simple_ready: false,
+    x_search_supported: true,
     dir: DIR,
     hooks: opts.enabled ? HOOKS_ON : HOOKS_OFF,
     scope: opts.scope,

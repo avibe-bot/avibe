@@ -83,7 +83,7 @@ _NATIVE_ONLY = {
 def test_every_name_the_pending_notice_can_list_has_a_reader_in_the_instructions_rule():
     blocks = [RenderedPromptBlock(module.id, module.id) for module in PROMPT_MODULES if module.id not in _NATIVE_ONLY]
     components = candidate_prefix(
-        "", (), SimpleNamespace(hosted_tools={}), blocks, (), builtin_agent=True, rg=True,
+        (), SimpleNamespace(hosted_tools={}), blocks, (), builtin_agent=True, rg=True,
     ).components
     # Tier 1 replaces the prefix at once, so only a tier-2 or tier-3 change, or presence change, is ever pending.
     listed = {

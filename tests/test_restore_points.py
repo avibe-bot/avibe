@@ -22,7 +22,7 @@ from core.session_turns import SessionTurnManager
 from modules.agents.vibey.media import MediaSnapshots
 from storage import messages_service, migrations, restore_points as store, sqlite_slimming
 from storage.agent_transcript import SQLiteTranscriptStore
-from storage.context_versions import PointError, _PENDING_INPUT, capture, decode
+from storage.context_versions import PointError, _PENDING_DELIVERY, _PENDING_INPUT, _RECOVERING, capture, decode
 from storage.models import agent_sessions, messages
 from storage.sessions_service import RECLAIM_PAUSE, _delete_agent_session_rows
 from tests.agent_core.fakes import SELECTION, FakeJobHost, FakeModelRouter, FakeTool, ScriptedProvider, assistant
@@ -32,10 +32,11 @@ from tests.test_vibey_agent import _Harness, _SCOPES, _insert_session, _owner_se
 
 
 def test_migration_upgrade_downgrade_and_indexed_eviction(tmp_path):
+    from storage.context_boundary import _SEEK
     from storage.db import create_sqlite_engine
 
     path = tmp_path / "vibe.sqlite"
-    previous, current = "20261209_0110", "20261213_0111"
+    previous, current = "20261209_0110", "20261213_0112"
     migrations.run_migrations(path, revision=previous)
     assert migrations.preflight_database(path, revision=current).backup_omitted
     migrations.run_migrations(path, revision=current)
@@ -45,13 +46,25 @@ def test_migration_upgrade_downgrade_and_indexed_eviction(tmp_path):
         conn.exec_driver_sql("INSERT INTO context_versions VALUES ('v',x'00',1)")
         conn.exec_driver_sql("INSERT INTO restore_points VALUES ('p','s','v','manual','test','now')")
         conn.exec_driver_sql("INSERT INTO restore_point_budget VALUES (1,1025,'','')")
+        conn.exec_driver_sql("INSERT INTO context_roots VALUES ('s','v','evt','s')")
         for query, params in ((store._OLDEST, ("auto_before_edit", "incoming")),
+                              (_SEEK + "AND context_seq<=? ORDER BY context_seq DESC LIMIT 1", ("s", 3)),
+                              ("SELECT 1 FROM context_roots WHERE version_id=? LIMIT 1", ("v",)),
+                              ("SELECT 1 FROM context_roots WHERE source_id=? LIMIT 1", ("s",)),
                               ("SELECT 1 FROM restore_points WHERE version_id=? LIMIT 1", ("v",)),
                               ("SELECT id FROM context_versions WHERE id>? ORDER BY id LIMIT 64", ("",)),
                               (store._LIST, ("s", 20)), (store._LABEL_PAGE, ("", 64)),
+                              (store._ROOT_PAGE, ("", 64)), (_PENDING_DELIVERY, ("s", *_RECOVERING)),
+                              ("SELECT revision FROM context_display_heads WHERE session_id=?", ("s",)),
                               (str(_PENDING_INPUT), {"sid": "s"})):
             plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + query, params))
             assert "SEARCH" in plan and "SCAN " not in plan and "TEMP B-TREE" not in plan
+    command.downgrade(config, "20261213_0111")
+    with db.connect() as conn:
+        assert not conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE name IN "
+                                        "('context_roots','context_message_epochs','context_display_heads')").first()
+        assert conn.exec_driver_sql("SELECT id FROM restore_points").scalar_one() == "p"
+    command.upgrade(config, current)
     command.downgrade(config, previous)
     with db.connect() as conn:
         assert not conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE name IN "
@@ -173,6 +186,22 @@ async def test_effective_copy_round_trips_exact_dry_wire_and_survives_online_sli
     after = await probe.dry_tick(entries=restored, selected=SELECTION, media_loader=snapshots)
     assert after.request.messages == baseline.request.messages
     assert after.wire.body == baseline.wire.body
+    # Now switch in place after the original signatures were removed. Force
+    # another slim after deleting the only label and clearing open connections.
+    from storage.context_return import switch
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET status='active' WHERE id=?", (session,))
+    switch(engine, session, pid, save_present=False)
+    with engine.begin() as conn:
+        store.remove(conn, session, pid)
+    store.maintain(engine)
+    sqlite_slimming.run_slim(engine, compact=False)
+    engine.dispose()
+    assert _capture(engine, session).id == vid
+    replay = await probe.dry_tick(selected=SELECTION, media_loader=snapshots,
+                                  entries=(await transcript.load_for_preview(session)).entries)
+    assert replay.wire.body == baseline.wire.body
 
 
 async def test_legacy_hosted_omission_preserves_signed_successor_wire(engine, session):
@@ -302,7 +331,7 @@ def test_local_price_difference_and_private_query_boundary(engine, session):
         for model, expected in (("fresh", 0.5), ("cached", 0.4)):
             conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(model=model, agent_name=""))
             assert service._estimate(conn, session, 100_000) == expected
-    for table in ("context_versions", "restore_points", "restore_point_budget"):
+    for table in migrations.RESTORE_POINT_TABLES:
         with pytest.raises(ReadOnlyQueryError):
             run_read_only_query(f"select * from {table}", page_request=None, db_path=paths.get_sqlite_state_path(),
                                 user_context=instance_owner_context())
@@ -338,6 +367,8 @@ async def test_healthy_point_stays_visible_if_live_media_is_missing(engine, sess
     preview = await service.handle(manager, {**request, "action": "preview-return", "payload": {"point_id": pid}})
     assert not preview["present_is_point"] and preview["messages_removed"] == 1
     assert (await service.handle(manager, {**request, "action": "create"}))["code"] == "unavailable"
+    await service._return_to_point(manager, session, pid, save_present=False)
+    assert not context_view(await SQLiteTranscriptStore(engine).load(session)).messages
 
 
 def test_auto_eviction_skips_incoming_point_and_rolls_back_at_batch_limit(engine, session, monkeypatch):
@@ -376,19 +407,29 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     client, options = _client(tmp_path, role)
     path = f"/api/sessions/{session}/restore-points"
     routes = [(client.get, path), (client.post, path), (client.post, path + "/preview-return"),
-              (client.patch, path + "/p"), (client.delete, path + "/p")]
+              (client.post, path + "/return"), (client.patch, path + "/p"), (client.delete, path + "/p")]
     if role != "owner":
         for method, url in [*routes, (client.put, SETTING), (client.get, SETTING)]:
             response = method(url, **options)
             assert response.status_code == 403 and response.get_json()["code"] == "not_owner"
+        boot = client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()
+        assert "restore_points" not in boot
         return
     assert client.get(SETTING, **options).get_json() == {"enabled": False}
+    assert client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()["restore_points"] == {
+        "enabled": False,
+        "return_available": False,
+    }
     ipc = AsyncMock(side_effect=AssertionError("no controller call while off"))
     monkeypatch.setattr(internal_client, "restore_points", ipc)
     for method, url in routes:
         assert method(url, **options).get_json()["code"] == "feature_off"
     ipc.assert_not_called()
     assert client.put(SETTING, json={"enabled": True}, **options).get_json() == {"enabled": True}
+    assert client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()["restore_points"] == {
+        "enabled": True,
+        "return_available": False,
+    }
     app = create_app(manager.controller)
 
     async def send(data):
@@ -401,10 +442,16 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     saved = client.post(path, json={"label": None}, **options).get_json()
     assert saved["ok"], saved
     pid = saved["point_id"]
+    item = client.get(path, **options).get_json()["points"][0]
+    assert item["label"] is None and item["label_params"] == {} and item["kind"] == "manual" and item["created_at"]
+    payload = {"point_id": pid, "save_present": True}
+    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", False)
+    assert client.post(path + "/return", json=payload, **options).get_json() == {"ok": False, "code": "feature_off"}
+    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", True)
     with engine.begin() as conn:
         _insert_session(conn, "ses_other", _SCOPES["avibe"])
     other = "/api/sessions/ses_other/restore-points"
-    for route, method, body in (("/preview-return", client.post, {"point_id": pid}),
+    for route, method, body in (("/preview-return", client.post, {"point_id": pid}), ("/return", client.post, payload),
                                 ("/" + pid, client.patch, {"label": "other"}), ("/" + pid, client.delete, {})):
         refused = method(other + route, json=body, **options)
         assert refused.status_code == 404 and refused.get_json()["code"] == "not_found"
@@ -422,6 +469,23 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     manager.in_flight[session] = object()
     assert client.post(path + "/preview-return", json={"point_id": pid}, **options).get_json()["busy_reason"] == "busy"
     manager.in_flight.clear()
+    assert client.post(path + "/return", json={"point_id": pid}, **options).status_code == 400
+    receipt = client.post(path + "/return", json=payload, **options).get_json()
+    assert receipt["ok"] and receipt["saved_point_id"] and receipt["present_is_point"]
+    assert "private fixture" not in json.dumps(receipt) and "second displayed" not in json.dumps(receipt)
+    assert next(p for p in receipt["points"] if p["current"])["id"] == pid
+    listing_path = f"/api/sessions/{session}/messages"
+    def texts():
+        return [m["text"] for m in client.get(listing_path, **options).get_json()["messages"]]
+    assert texts() == ["private fixture body"]
+    assert client.put(SETTING, json={"enabled": False}, **options).status_code == 200
+    assert client.post(path + "/return", json=payload, **options).get_json()["code"] == "feature_off"
+    assert texts() == ["private fixture body"]
+    assert client.put(SETTING, json={"enabled": True}, **options).status_code == 200
+    restored = client.post(path + "/return", json={**payload, "point_id": receipt["saved_point_id"]}, **options).get_json()
+    assert restored["ok"] and restored["saved_point_id"] is None
+    assert texts() == ["private fixture body", "second displayed input"]
+    assert client.delete(path + "/" + receipt["saved_point_id"], **options).get_json()["ok"]
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(status="archived"))
     assert client.get(path, **options).get_json()["points"][0]["id"] == pid

@@ -96,7 +96,7 @@ def preamble(builtin_agent: bool) -> str:
     return VIBEY_PREAMBLE if builtin_agent else AGENT_PREAMBLE
 
 
-def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> str:
+def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> tuple[str, str, str]:
     """The Agent's preamble, then Pi's tool list and rules for the tools actually offered.
 
     ``rg`` is whether the Session's commands find ripgrep; the bash rule names it only then, and ``grep`` otherwise.
@@ -117,13 +117,15 @@ def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -
         rules.append(CONCURRENT_CALLS_RULE)
     final_rule = REPLY_TOOL_FINAL_RULE if "reply" in offered else FINAL_REPLY_RULE
     rules += ["Show file paths clearly when working with files", INSTRUCTIONS_RULE, final_rule]
-    return "\n\n".join(
-        (
-            preamble(builtin_agent),
-            f"Available tools:\n{tools}",
-            "Guidelines:\n" + "\n".join(f"- {rule}" for rule in rules),
-        )
+    return (
+        preamble(builtin_agent),
+        f"Available tools:\n{tools}",
+        "Guidelines:\n" + "\n".join(f"- {rule}" for rule in rules),
     )
+
+
+def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> str:
+    return "\n\n".join(coding_parts(tool_names, builtin_agent=builtin_agent, rg=rg))
 
 
 def system_prompt(
