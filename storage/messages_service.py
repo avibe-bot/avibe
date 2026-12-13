@@ -9,6 +9,7 @@ such as agent output and mirrored IM records.
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import re
@@ -508,6 +509,265 @@ def _readable_session_filter(conn, scope_ids, include_visible_bots):
     return in_scope
 
 
+_SEARCH_FTS_SELECTIVE_LIMIT = 1500
+_SEARCH_KWAY_PAGE_SIZE = 64
+_SEARCH_KWAY_MAX_SCAN_ROWS = 25_000
+_SEARCH_EXTRA_TYPES_MAX_ROWS = 5_000
+
+
+class _ReverseSearchKey:
+    """Max-heap wrapper around ``(ts, rank, id)`` tuples for ``heapq``."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: tuple[str, int, str]) -> None:
+        self.value = value
+
+    def __lt__(self, other: _ReverseSearchKey) -> bool:
+        return self.value > other.value
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _ReverseSearchKey) and self.value == other.value
+
+
+def _search_messages_kway(
+    conn: Connection,
+    *,
+    mask: Any,
+    platform: str,
+    type_list: list[str],
+    like_pattern: str,
+    effective_limit: int,
+    archived_session_filters: tuple[Any, ...],
+    readable_sessions: Any,
+    hidden: list[str],
+) -> list[Mapping[str, Any]] | None:
+    """Exact newest-first K-way merge over eligible sessions via ``ix_messages_inbox_activity``.
+
+    Returns hydrated rows in authoritative ``(coalesce(delivered_at, created_at) DESC, id DESC)``
+    order, or ``None`` if the row-scan budget is exceeded or requested types cannot be
+    covered boundedly (caller falls back to FTS5 or the authoritative SQL query).
+    """
+    inbox_activity_set = frozenset(INBOX_ACTIVITY_TYPES)
+    indexed_types = [t for t in type_list if t in inbox_activity_set]
+    extra_types = [t for t in type_list if t not in inbox_activity_set]
+    if not indexed_types:
+        return None
+
+    # Seed every eligible session with its exact newest activity timestamp from
+    # ix_messages_inbox_activity (covering platform + session_id + order DESC).
+    msg_seed = messages.alias()
+    seed_order = transcript_order_value(msg_seed)
+    max_ts_subq = (
+        select(seed_order)
+        .where(
+            msg_seed.c.platform == platform,
+            msg_seed.c.session_id == agent_sessions.c.id,
+            msg_seed.c.session_id.is_not(None),
+            msg_seed.c.type.in_(
+                bindparam(
+                    "inbox_activity_seed_type",
+                    INBOX_ACTIVITY_TYPES,
+                    expanding=True,
+                    literal_execute=True,
+                    unique=True,
+                )
+            ),
+        )
+        .order_by(seed_order.desc(), msg_seed.c.id.desc())
+        .limit(1)
+        .correlate(agent_sessions)
+        .scalar_subquery()
+    )
+    seed_stmt = (
+        select(agent_sessions.c.id, max_ts_subq.label("max_ts"))
+        .select_from(
+            agent_sessions.join(
+                scope_settings,
+                scope_settings.c.scope_id == agent_sessions.c.scope_id,
+                isouter=True,
+            )
+        )
+        .where(*archived_session_filters)
+        .where(agent_sessions.c.visibility == "foreground")
+        .where(or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0))
+    )
+    if readable_sessions is not None:
+        seed_stmt = seed_stmt.where(readable_sessions)
+    if hidden:
+        seed_stmt = seed_stmt.where(agent_sessions.c.id.not_in(hidden))
+
+    seed_rows = conn.execute(seed_stmt).all()
+    if not seed_rows:
+        # On an empty ledger, fall through to the standard query at zero cost;
+        # on a populated ledger with zero eligible sessions, short-circuit.
+        if conn.execute(select(literal(1)).select_from(messages).limit(1)).first() is None:
+            return None
+        return []
+
+    # Min-heap of exact winning keys: (ts, 0, message_id).
+    # Real messages use rank 0; unpopped session upper bounds use rank 1 so an
+    # unpopped session at max_ts is always expanded before terminating on a tie.
+    top_heap: list[tuple[str, int, str]] = []
+
+    if extra_types:
+        extra_overflow = conn.execute(
+            select(literal(1))
+            .select_from(messages)
+            .where(messages.c.platform == platform, messages.c.type.in_(extra_types))
+            .offset(_SEARCH_EXTRA_TYPES_MAX_ROWS)
+            .limit(1)
+        ).first()
+        if extra_overflow is not None:
+            return None
+        extra_order = transcript_order_value(messages)
+        extra_stmt = (
+            select(messages.c.id, extra_order.label("ts"))
+            .select_from(
+                messages.join(agent_sessions, agent_sessions.c.id == messages.c.session_id)
+                .join(scope_settings, scope_settings.c.scope_id == agent_sessions.c.scope_id, isouter=True)
+            )
+            .where(messages.c.platform == platform, *context_visibility.visible(mask, messages))
+            .where(messages.c.type.in_(extra_types))
+            .where(messages.c.content_text.is_not(None))
+            .where(messages.c.content_text.ilike(like_pattern, escape="\\"))
+            .where(*archived_session_filters)
+            .where(agent_sessions.c.visibility == "foreground")
+            .where(or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0))
+            .order_by(extra_order.desc(), messages.c.id.desc())
+            .limit(effective_limit)
+        )
+        if readable_sessions is not None:
+            extra_stmt = extra_stmt.where(readable_sessions)
+        if hidden:
+            extra_stmt = extra_stmt.where(messages.c.session_id.not_in(hidden))
+        for mid, ts in conn.execute(extra_stmt).all():
+            if not isinstance(ts, str) or not isinstance(mid, str):
+                return None
+            item = (ts, 0, mid)
+            if len(top_heap) < effective_limit:
+                heapq.heappush(top_heap, item)
+            elif item > top_heap[0]:
+                heapq.heapreplace(top_heap, item)
+
+    session_heap: list[tuple[_ReverseSearchKey, str, str | None, str | None]] = []
+    for session_id, max_ts in seed_rows:
+        if max_ts is None:
+            continue
+        if not isinstance(max_ts, str):
+            return None
+        session_heap.append((_ReverseSearchKey((max_ts, 1, "")), session_id, None, None))
+    heapq.heapify(session_heap)
+
+    if session_heap:
+        page_order = transcript_order_value(messages)
+        inbox_type_guard = messages.c.type.in_(
+            bindparam(
+                "inbox_activity_page_type",
+                INBOX_ACTIVITY_TYPES,
+                expanding=True,
+                literal_execute=True,
+                unique=True,
+            )
+        )
+        match_pred = and_(
+            messages.c.type.in_(indexed_types),
+            messages.c.content_text.is_not(None),
+            messages.c.content_text.ilike(like_pattern, escape="\\"),
+            *context_visibility.visible(mask, messages),
+        )
+        first_page_stmt = (
+            select(
+                messages.c.id,
+                page_order.label("ts"),
+                case((match_pred, 1), else_=0).label("is_match"),
+            )
+            .where(
+                messages.c.platform == platform,
+                messages.c.session_id == bindparam("search_session_id"),
+                messages.c.session_id.is_not(None),
+                inbox_type_guard,
+            )
+            .order_by(page_order.desc(), messages.c.id.desc())
+            .limit(_SEARCH_KWAY_PAGE_SIZE)
+        )
+        cursor_ts_param = bindparam("cursor_ts")
+        cursor_id_param = bindparam("cursor_id")
+        # Explicit <= bound lets SQLite range-seek on the DESC expression key of
+        # ix_messages_inbox_activity before tie-breaking on id < cursor_id.
+        next_page_stmt = first_page_stmt.where(
+            page_order <= cursor_ts_param,
+            or_(page_order < cursor_ts_param, messages.c.id < cursor_id_param),
+        )
+
+        scanned_rows = 0
+        while session_heap:
+            top_bound = session_heap[0][0].value
+            if len(top_heap) >= effective_limit and top_heap[0] >= top_bound:
+                break
+            if scanned_rows >= _SEARCH_KWAY_MAX_SCAN_ROWS:
+                return None
+            _, session_id, cursor_ts, cursor_id = heapq.heappop(session_heap)
+            if cursor_ts is None:
+                page_rows = conn.execute(
+                    first_page_stmt, {"search_session_id": session_id}
+                ).all()
+            else:
+                page_rows = conn.execute(
+                    next_page_stmt,
+                    {
+                        "search_session_id": session_id,
+                        "cursor_ts": cursor_ts,
+                        "cursor_id": cursor_id,
+                    },
+                ).all()
+            if not page_rows:
+                continue
+            scanned_rows += len(page_rows)
+            for mid, ts, is_match in page_rows:
+                if not isinstance(ts, str) or not isinstance(mid, str):
+                    return None
+                if is_match:
+                    item = (ts, 0, mid)
+                    if len(top_heap) < effective_limit:
+                        heapq.heappush(top_heap, item)
+                    elif item > top_heap[0]:
+                        heapq.heapreplace(top_heap, item)
+            if len(page_rows) == _SEARCH_KWAY_PAGE_SIZE:
+                last_id, last_ts = page_rows[-1][0], page_rows[-1][1]
+                heapq.heappush(
+                    session_heap,
+                    (_ReverseSearchKey((last_ts, 0, last_id)), session_id, last_ts, last_id),
+                )
+
+    if not top_heap:
+        return []
+
+    winning_ids = [mid for (_, _, mid) in sorted(top_heap, reverse=True)]
+    hydrate_stmt = (
+        select(
+            messages.c.id,
+            messages.c.session_id,
+            messages.c.author,
+            messages.c.source,
+            messages.c.type,
+            messages.c.content_text,
+            messages.c.created_at,
+            agent_sessions.c.title,
+            agent_sessions.c.status,
+            scopes.c.native_id.label("project_id"),
+            scopes.c.display_name.label("project_name"),
+        )
+        .select_from(
+            messages.join(agent_sessions, agent_sessions.c.id == messages.c.session_id)
+            .join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
+        )
+        .where(messages.c.id.in_(winning_ids))
+        .order_by(transcript_order_value(messages).desc(), messages.c.id.desc())
+    )
+    return list(conn.execute(hydrate_stmt).mappings().all())
+
+
 @context_visibility.masked
 def search_messages(
     conn: Connection,
@@ -557,68 +817,110 @@ def search_messages(
     cleaned = (query or "").strip()
     if not cleaned:
         return {"sessions": [], "total": 0, "session_count": 0}
+    type_list = list(dict.fromkeys(types if types is not None else types_with("searchable")))
+    if not type_list:
+        return {"sessions": [], "total": 0, "session_count": 0}
     readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
+    hidden = _hidden_ids(hidden_session_ids)
 
     like = escape_sql_like(cleaned)
-    type_list = list(types if types is not None else types_with("searchable"))
+    like_pattern = f"%{like}%"
     effective_limit = min(max(int(limit), 1), 200)
     # Applied in place below so the default (opt-out) statement keeps exactly the
     # predicates — and the predicate order — it had before the flag existed.
     archived_session_filters = () if include_archived else (agent_sessions.c.status != "archived",)
 
-    from storage.message_search_index import candidate_messages
+    from storage.message_search_index import probe_candidates
 
     index_attempt = False
+
+    def run_sql_query(message_rows: Any) -> list[Mapping[str, Any]]:
+        stmt = (
+            select(
+                message_rows.c.id,
+                message_rows.c.session_id,
+                message_rows.c.author,
+                message_rows.c.source,
+                message_rows.c.type,
+                message_rows.c.content_text,
+                message_rows.c.created_at,
+                agent_sessions.c.title,
+                agent_sessions.c.status,
+                scopes.c.native_id.label("project_id"),
+                scopes.c.display_name.label("project_name"),
+            )
+            .select_from(
+                message_rows.join(agent_sessions, agent_sessions.c.id == message_rows.c.session_id)
+                .join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
+                .join(scope_settings, scope_settings.c.scope_id == agent_sessions.c.scope_id, isouter=True)
+            )
+            .where(message_rows.c.platform == platform, *context_visibility.visible(_mask, message_rows))
+            .where(message_rows.c.type.in_(type_list))
+            .where(message_rows.c.content_text.is_not(None))
+            .where(message_rows.c.content_text.ilike(like_pattern, escape="\\"))
+            .where(*archived_session_filters)
+            # Search is narrower than the inbox: system/background rows are
+            # not conversations a user can open from a search result.
+            .where(agent_sessions.c.visibility == "foreground")
+            # A disabled project never becomes searchable through session
+            # archive opt-in. Legacy scopes without settings are enabled.
+            .where(or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0))
+            .order_by(transcript_order_value(message_rows).desc(), message_rows.c.id.desc())
+            .limit(effective_limit)
+        )
+        if readable_sessions is not None:
+            stmt = stmt.where(readable_sessions)
+        if hidden:
+            stmt = stmt.where(message_rows.c.session_id.not_in(hidden))
+        return list(conn.execute(stmt).mappings().all())
 
     def load_rows(indexed: bool) -> list[Mapping[str, Any]]:
         nonlocal index_attempt
         # Python SQLite does not BEGIN for SELECT in legacy transaction mode.
         # Pin readiness and candidates to one snapshot; preserve caller writes.
         with conn.begin_nested():
-            index_attempt = indexed
-            indexed_source = candidate_messages(conn, cleaned) if indexed else None
-            index_attempt = indexed_source is not None
-            message_rows = messages if indexed_source is None else indexed_source
+            indexed_source = None
+            is_selective = False
+            if indexed:
+                index_attempt = True
+                probed = probe_candidates(
+                    conn,
+                    cleaned,
+                    selective_limit=_SEARCH_FTS_SELECTIVE_LIMIT,
+                )
+                if probed is not None:
+                    indexed_source, is_selective = probed
+                else:
+                    index_attempt = False
+            else:
+                index_attempt = False
 
-            stmt = (
-                select(
-                    message_rows.c.id,
-                    message_rows.c.session_id,
-                    message_rows.c.author,
-                    message_rows.c.source,
-                    message_rows.c.type,
-                    message_rows.c.content_text,
-                    message_rows.c.created_at,
-                    agent_sessions.c.title,
-                    agent_sessions.c.status,
-                    scopes.c.native_id.label("project_id"),
-                    scopes.c.display_name.label("project_name"),
-                )
-                .select_from(
-                    message_rows.join(agent_sessions, agent_sessions.c.id == message_rows.c.session_id)
-                    .join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
-                    .join(scope_settings, scope_settings.c.scope_id == agent_sessions.c.scope_id, isouter=True)
-                )
-                .where(message_rows.c.platform == platform, *context_visibility.visible(_mask, message_rows))
-                .where(message_rows.c.type.in_(type_list))
-                .where(message_rows.c.content_text.is_not(None))
-                .where(message_rows.c.content_text.ilike(f"%{like}%", escape="\\"))
-                .where(*archived_session_filters)
-                # Search is narrower than the inbox: system/background rows are
-                # not conversations a user can open from a search result.
-                .where(agent_sessions.c.visibility == "foreground")
-                # A disabled project never becomes searchable through session
-                # archive opt-in. Legacy scopes without settings are enabled.
-                .where(or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0))
-                .order_by(transcript_order_value(message_rows).desc(), message_rows.c.id.desc())
-                .limit(effective_limit)
+            if indexed_source is not None and is_selective:
+                index_attempt = True
+                return run_sql_query(indexed_source)
+
+            # High-frequency FTS queries, short (< 3 char) queries, or unindexed
+            # databases stream newest-first per eligible session before falling back.
+            index_attempt = False
+            kway_rows = _search_messages_kway(
+                conn,
+                mask=_mask,
+                platform=platform,
+                type_list=type_list,
+                like_pattern=like_pattern,
+                effective_limit=effective_limit,
+                archived_session_filters=archived_session_filters,
+                readable_sessions=readable_sessions,
+                hidden=hidden,
             )
-            if readable_sessions is not None:
-                stmt = stmt.where(readable_sessions)
-            hidden = _hidden_ids(hidden_session_ids)
-            if hidden:
-                stmt = stmt.where(message_rows.c.session_id.not_in(hidden))
-            return list(conn.execute(stmt).mappings().all())
+            if kway_rows is not None:
+                return kway_rows
+
+            if indexed_source is not None:
+                index_attempt = True
+                return run_sql_query(indexed_source)
+            index_attempt = False
+            return run_sql_query(messages)
 
     try:
         rows = load_rows(True)
