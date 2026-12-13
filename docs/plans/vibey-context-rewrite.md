@@ -99,11 +99,11 @@ indexed lookup, private reads and transaction rollback.
 
 ## Detached editor API
 
-The only write here is the Owner's boolean opt-in: `GET` or `PUT`
+The Owner's boolean opt-in is `GET` or `PUT`
 `/api/settings/experimental/context-rewrite` with `{enabled: bool}`. An absent
 `state_meta` key `experimental.context_rewrite.enabled` is off. No migration,
 no setting read on the Turn path. Restore points are independent of these
-reads. There is no save endpoint in this change.
+reads. Saving is separately release-gated below.
 
 Use JSON `POST` under `/api/sessions/{session_id}/context-rewrite/` so that
 search strings and file IDs stay out of URL logs. The Web and controller
@@ -115,7 +115,7 @@ never consume a queue, run hooks, resolve credentials, publish a capsule,
 export an artifact or call a provider. An open tool batch returns `busy`.
 
 All three return `ok`, `base_head`, `version_id` (active base, null if none)
-and `restore_points_enabled`. Send `base_head` back on later reads to detect
+and `restore_points_enabled`, plus `save_enabled` (both gates open). Send `base_head` back on later reads to detect
 movement across pages, detail and preview. It binds the Session, physical
 head, carry and display revisions, active base, selected prefix and route.
 The controller checks the head across detached assembly. A stale read fails
@@ -163,8 +163,52 @@ removes that message's thinking, not call signatures. A hosted result edited
 as text loses the secondary representation of the old result.
 
 `tests/test_context_rewrite.py` exercises Owner and IPC gates, active-base
-membership, privacy, order, cost, file budgets and races. The save layer must
-revalidate under admission, capture **the prior override set** for restore,
-and save overrides with the new active base and automatic point in the same
-transaction. Keep saving dormant until rollback and real-provider gates are
-satisfied; see [restore points](vibey-restore-points.md).
+membership, privacy, order, cost, file budgets and races.
+
+## Fenced save (dormant)
+
+FLOOR_TAG: TBD
+
+`POST .../context-rewrite/save` requires `{base_head, changes, save_overrides}`.
+`save_overrides` is a boolean, not a second set of client-supplied blocks;
+require true for any system changes. Owner checks precede the internal
+`CONTEXT_EDIT_ENABLED = False` gate (`feature_off`, no instance override).
+The editor setting and [restore points](vibey-restore-points.md) must both
+be on (`needs_restore_points` if the latter is off). Revalidate the proposal
+against the detached capture, not a client preview. The same admission fence,
+non-waiting adapter lock, cancellation shield, queue hand-off and cache
+invalidation as return apply. Running Turns, recovery and open calls are
+`busy`; a different head is `stale_head`. Recheck target, settings, physical
+head, carry, display revision and prior overrides under `BEGIN IMMEDIATE`.
+
+One commit publishes the modified copy, new display rows, `context_return`
+boundary, root pin, digest, override set and `auto_before_edit` point of the
+**prior** version. Both bodies count against the existing store budget. An
+exception or refusal rolls back even evictions. No migration: optional private
+format-1 fields, ordinary Message rows and Session metadata. No changes to
+source files or to original Messages. Success returns `ok`, `base_head`,
+`version_id`, `context_seq`, `saved_point_id` and `context_edited: true`.
+The Session list and summary include `context_edited` only when marked; chat
+copies and insertions include `edited: true`. Return restores both markers and
+exact override timestamps. A fork inherits projected history, not override rows.
+
+The edited base reserves new sequence positions above the previous physical
+head (historical replay refusals keep their slots). Remap pins, cut, carried
+memo references and winning result edits as a unit. `kept_responses` allows
+synthetic assistant text amongst pinned inputs before the checkpoint. A
+free-form replacement of the summary supersedes its previous mind, memo and
+checkpoint, not the locked state. Tool-result changes also retire the physical
+response identity because traces may copy its old results. Preserve untouched
+signed payloads and the order of tool arguments. Separate private display
+ranks keep inserts ordered even at equal timestamps; typed input positions
+in guarded recall follow the edited context. Older unlinked traces and Turn
+copies cannot prove their membership on an affected Turn. This is visibility,
+not erasure: the ledger and auto-point still preserve the originals.
+
+`tests/test_context_save.py` exercises fake Anthropic, Responses and Google
+wire replay, restore, interruptions, budget rollback, forks, condensation,
+chat, guarded recall and Activity. Activation requires **a later release**
+after the first published reader with these masks and memo support. Record
+that reader's exact tag above and prove rollback and real-provider acceptance
+on a guest first. The guest runbook and evidence are outstanding; do not flip
+this gate or the separate return gate here.

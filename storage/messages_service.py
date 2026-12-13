@@ -193,6 +193,7 @@ def _row_to_payload(
         "source": row.get("source"),
         "native_message_id": row.get("native_message_id"),
         "parent_native_message_id": row.get("parent_native_message_id"),
+        **({"edited": True} if metadata.get("context_edited") is True else {}),
         "text": row.get("content_text") or content.get("text") or "",
         "content": content,
         "metadata": metadata,
@@ -439,6 +440,13 @@ def transcript_order_value(table: Any = messages) -> Any:
     """
 
     return func.coalesce(table.c.delivered_at, table.c.created_at)
+
+
+def _history_order(mask, session_id):
+    value = transcript_order_value()
+    if mask and mask.rewrite(session_id):
+        return func.transcript_order(messages.c.session_id, messages.c.id, value)
+    return value
 
 
 _WS_RE = re.compile(r"\s+")
@@ -813,7 +821,7 @@ def find_in_session(
     if not type_list:
         return {"matches": [], "total": 0}
 
-    order_value = transcript_order_value()
+    order_value = _history_order(_mask, session_id)
     stmt = (
         select(
             messages.c.id,
@@ -1264,6 +1272,8 @@ def list_session_messages(
     context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
     membership = context_visibility.visible(_mask, messages, context=context)
     anchor_membership = context_visibility.visible(_mask, messages, context=True)
+    # Activity's summary and expansion both use the physical emission clock.
+    order_value = _history_order(None if context else _mask, session_id)
     query = select(messages).where(messages.c.session_id == session_id, *membership)
     if allowed is not None:
         query = query.where(messages.c.type.in_(allowed))
@@ -1274,7 +1284,6 @@ def list_session_messages(
         # yields an empty window. ``query`` already carries the type/metadata
         # filter, so the older/anchor/newer sub-queries inherit it — the anchor
         # only appears if it is itself transcript-visible.
-        order_value = transcript_order_value()
         anchor_id = around_id
         anchor = conn.execute(
             select(order_value).where(
@@ -1405,7 +1414,6 @@ def list_session_messages(
         }
     if tail:
         # Newest ``limit`` rows, then flip back to chronological for the caller.
-        order_value = transcript_order_value()
         query = query.order_by(order_value.desc(), messages.c.id.desc()).limit(
             effective_limit + 1
         )
@@ -1429,7 +1437,6 @@ def list_session_messages(
             "next_before_id": rows[0]["id"] if has_older and rows else None,
         }
     if before_id:
-        order_value = transcript_order_value()
         anchor = conn.execute(
             select(order_value).where(messages.c.id == before_id, messages.c.session_id == session_id, *membership)
         ).scalar_one_or_none()
@@ -1463,7 +1470,6 @@ def list_session_messages(
             "next_before_id": rows[0]["id"] if has_older and rows else None,
         }
     if after_id:
-        order_value = transcript_order_value()
         anchor = conn.execute(
             select(order_value).where(messages.c.id == after_id, messages.c.session_id == session_id, *membership)
         ).scalar_one_or_none()
@@ -1474,7 +1480,6 @@ def list_session_messages(
                     and_(order_value == anchor, messages.c.id > after_id),
                 )
             )
-    order_value = transcript_order_value()
     query = query.order_by(order_value.asc(), messages.c.id.asc()).limit(
         effective_limit + 1
     )
@@ -1725,7 +1730,7 @@ def session_unread_summary(
             messages.c.session_id.in_(select(agent_sessions.c.id).where(readable_sessions))
         )
 
-    order_value = transcript_order_value()
+    order_value = _history_order(_mask, session_id)
     total = 0
     first_key: tuple[str, str] | None = None
     first_id: str | None = None

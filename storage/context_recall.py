@@ -17,7 +17,7 @@ from storage.context_visibility import Membership, has_returns
 # that its input belongs to this branch. Use the initial accepted Delivery.
 _FILTERS = {
     'messages': 'visible_context(r.session_id,r.id,r.context_seq)',
-    'message_deliveries': '''NOT returned(r.session_id) OR EXISTS (
+    'message_deliveries': '''NOT returned(r.session_id) OR intact_turn(r.session_id,r.turn_id) AND EXISTS (
         SELECT 1 FROM temp.messages m WHERE m.id=r.message_id AND m.session_id=r.session_id)''',
     'session_turns': '''NOT returned(r.session_id) OR EXISTS (
         SELECT 1 FROM temp.message_deliveries d WHERE d.id=r.initial_delivery_id
@@ -47,8 +47,17 @@ class Recall:
             db.create_function('visible_context', 3, self.mask.context)
             db.create_function('visible_suffix', 2, self.mask.suffix)
             db.create_function('returned', 1, self.mask.returned)
+            db.create_function('intact_turn', 2, self.mask.intact_turn)
+            db.create_function('context_position', 3, self.mask.position)
             for table, predicate in _FILTERS.items():
-                self._view(table, f'SELECT r.* FROM main.{table} r WHERE {predicate}')
+                columns = 'r.*'
+                if table == 'messages':
+                    columns = ','.join(
+                        'context_position(r.session_id,r.id,r.context_seq) AS context_seq' if name == 'context_seq'
+                        else 'r."' + name.replace('"', '""') + '"'
+                        for _, name, *_ in db.execute('PRAGMA main.table_info(messages)')
+                    )
+                self._view(table, f'SELECT {columns} FROM main.{table} r WHERE {predicate}')
 
     def _view(self, name, select):
         private = 'recall_' + secrets.token_hex(16)
@@ -73,7 +82,7 @@ class Recall:
                 and table in {'agent_events', 'context_versions', 'context_message_epochs'})
 
     def denies_function(self, name, source):
-        return (self.mask and name in ('visible_context', 'visible_suffix', 'returned')
+        return (self.mask and name in ('visible_context', 'visible_suffix', 'returned', 'intact_turn', 'context_position')
                 and source not in self.sources.values())
 
     def denies(self, table, column, database, source):

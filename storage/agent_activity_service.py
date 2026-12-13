@@ -547,7 +547,8 @@ _VISIBLE_EVENT = f"""
     (agent_events.turn_id IS NULL OR EXISTS (
         SELECT 1 FROM session_turns WHERE session_turns.id = agent_events.turn_id
           AND session_turns.session_id = agent_events.session_id AND {_VISIBLE_TURN}
-    )) AND CASE WHEN {_OWNER} IS NULL THEN agent_events.turn_id IS NOT NULL ELSE EXISTS (
+    )) AND CASE WHEN {_OWNER} IS NULL THEN agent_events.turn_id IS NOT NULL
+          AND intact_turn(agent_events.session_id, agent_events.turn_id) ELSE EXISTS (
         SELECT 1 FROM messages owner WHERE owner.id = {_OWNER}
           AND owner.session_id = agent_events.session_id
           AND owner.id = coalesce({_PRECEDES}, owner.id)

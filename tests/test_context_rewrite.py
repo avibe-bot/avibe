@@ -52,7 +52,7 @@ async def request(host, sid, action="list", **payload):
 def test_owner_only_web_and_ipc_default_off_no_save(preview_host, session, engine, tmp_path, monkeypatch, role):
     client, options = _client(tmp_path, role)
     base = f"/api/sessions/{session}/context-rewrite/"
-    routes = [base + action for action in ("list", "detail", "preview-edit")]
+    routes = [base + action for action in ("list", "detail", "preview-edit", "save")]
     ipc = AsyncMock(side_effect=AssertionError("must not contact the controller"))
     monkeypatch.setattr(internal_client, "context_rewrite", ipc)
     if role != "owner":
@@ -83,7 +83,7 @@ def test_owner_only_web_and_ipc_default_off_no_save(preview_host, session, engin
     assert client.post(routes[1], json={"id": item["id"]}, **options).get_json()["text"].startswith(item["preview"])
     body = {"changes": [{"op": "delete", "id": item["id"]}]}
     assert client.post(routes[2], json=body, **options).get_json()["code"] == "locked_block"
-    assert client.post(base + "save", json=body, **options).status_code in (404, 405)
+    assert client.post(routes[3], json=body, **options).get_json()["code"] == "feature_off"
     assert client.put(SETTING, json={"enabled": False}, **options).get_json() == {"enabled": False}
     assert asyncio.run(request(preview_host, session))["code"] == "feature_off"
 

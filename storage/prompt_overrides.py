@@ -92,6 +92,19 @@ def clear_override(conn: Connection, session_id: str, block_id: str) -> None:
     conn.exec_driver_sql("DELETE FROM session_prompt_overrides WHERE session_id=? AND block_id=?", (session_id, block_id))
 
 
+def restore(conn: Connection, session_id: str, overrides: tuple[Override, ...]) -> None:
+    """Restore exactly the saved marker (including timestamps), never a caller-supplied set."""
+    _check_target(conn, session_id)
+    if list_overrides(conn, session_id) == overrides:
+        return
+    conn.exec_driver_sql("DELETE FROM session_prompt_overrides WHERE session_id=?", (session_id,))
+    if overrides:
+        conn.exec_driver_sql(
+            "INSERT INTO session_prompt_overrides(session_id,block_id,action,text,created_at) VALUES (?,?,?,?,?)",
+            [(session_id, row.block_id, row.action, row.text, row.created_at) for row in overrides],
+        )
+
+
 def release_session(conn: Connection, session_id: str) -> None:
     try:
         conn.exec_driver_sql("DELETE FROM session_prompt_overrides WHERE session_id=?", (session_id,))
