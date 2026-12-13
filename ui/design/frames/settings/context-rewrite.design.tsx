@@ -654,7 +654,7 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'phone-context-edit-message',
-    title: '手机 · 上下文改写 · 编辑助手回复',
+    title: '手机 · 上下文改写 · 编辑助手回复（底部抽屉）',
     ...phone(IPHONE_17_PRO.height),
     status: 'shipped',
     route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
@@ -668,9 +668,122 @@ const designFrames: FrameSpec[] = frames([
     ),
   },
   {
+    name: 'phone-context-row-menu',
+    title: '手机 · 上下文改写 · 对话块 ⋯ 菜单（在后面添加消息 / 删除这块）',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultMobileRowMenuId="blk_u1"
+        defaultPlan={DEMO_PLAN}
+      />,
+    ),
+  },
+  {
+    name: 'phone-context-insert',
+    title: '手机 · 上下文改写 · 添加消息（底部抽屉）',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultInsertAfterId="blk_memo"
+        defaultInsertRole="user"
+        defaultInsertText="先确认口径：免费版按每天 1000 次请求、试用期按 30 天计。"
+        defaultPlan={DEMO_PLAN}
+      />,
+    ),
+  },
+  {
+    name: 'phone-context-tool-pair',
+    title: '手机 · 上下文改写 · 工具调用 + 结果（底部抽屉）',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_TOOL_PAIR),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultSelectedId="blk_tool1"
+        defaultPlan={DEMO_PLAN}
+      />,
+    ),
+  },
+  {
+    name: 'phone-context-system-owned',
+    title: '手机 · 上下文改写 · 自己的系统提示词（项目说明文件 · 只读指向）',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_LOCKED_OWNED),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultSelectedId="file:/Users/demo/competitor-notes/AGENTS.md"
+        defaultPlan={DEMO_PLAN}
+      />,
+    ),
+  },
+  {
+    name: 'phone-context-save-confirm',
+    title: '手机 · 上下文改写 · 保存并生效确认（底部抽屉）',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultPlan={DEMO_PLAN}
+        defaultSaveConfirmOpen
+        defaultAutoPointPreviewName="改写前 · 今天 02:31"
+      />,
+    ),
+  },
+  {
+    name: 'phone-context-stale',
+    title: '手机 · 上下文改写 · 保存被拒（会话有新消息）',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultPlan={DEMO_PLAN}
+        defaultStale
+      />,
+    ),
+  },
+  {
+    name: 'phone-context-running',
+    title: '手机 · 上下文改写 · 会话运行中只读态',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${RUNNING_SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT, { running: true }),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage />,
+    ),
+  },
+  {
     name: 'phone-context-locked',
     title: '手机 · 上下文改写 · 锁定的内置规则只读视图',
     ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
     status: 'shipped',
     route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
     fixtures: editorFixtures(DETAIL_LOCKED_BUILTIN),

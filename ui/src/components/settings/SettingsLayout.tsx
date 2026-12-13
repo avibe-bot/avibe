@@ -409,7 +409,12 @@ export const SettingsLayout: React.FC = () => {
           gets narrower than the rail breakpoint, so the rail's own Back to Avibe
           row is always on screen to leave by. */}
       {!desktopShell && (
-      <header className="flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b border-border bg-surface px-4 pt-[env(safe-area-inset-top)] md:h-14 md:pt-0">
+      <header
+        className={clsx(
+          'flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b border-border bg-surface px-4 pt-[env(safe-area-inset-top)] md:h-14 md:pt-0',
+          isContextRewriteEditor && 'max-md:hidden',
+        )}
+      >
         <div className="flex min-w-0 items-center gap-2 text-[13px] font-semibold text-foreground">
           {/* Leaving Settings for the Workbench is the same action whichever
               control triggers it, so the phone's root back goes through
@@ -512,18 +517,18 @@ export const SettingsLayout: React.FC = () => {
         <section
           className={clsx(
             'min-w-0 flex-1 overflow-y-auto md:mt-[var(--shell-titlebar-inset)]',
-            isContextRewriteEditor && 'md:flex md:flex-col md:overflow-hidden',
+            isContextRewriteEditor && 'flex flex-col overflow-hidden',
             atRoot && 'hidden md:block',
           )}
         >
           <div
             key={location.pathname}
             className={clsx(
-              'w-full px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] pt-5 motion-safe:animate-in motion-safe:slide-in-from-right-4 motion-safe:duration-200 md:animate-none',
+              'w-full motion-safe:animate-in motion-safe:slide-in-from-right-4 motion-safe:duration-200 md:animate-none',
               isModelHub && 'min-h-full',
               isContextRewriteEditor
-                ? 'md:flex md:min-h-0 md:flex-1 md:flex-col md:p-0'
-                : 'md:px-8 md:pb-7 md:pt-7',
+                ? 'flex min-h-0 flex-1 flex-col p-0'
+                : 'px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] pt-5 md:px-8 md:pb-7 md:pt-7',
               !isFluidContent && 'mx-auto max-w-[944px]',
             )}
           >

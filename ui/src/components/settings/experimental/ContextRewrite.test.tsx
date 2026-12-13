@@ -683,7 +683,7 @@ describe('ContextRewritePage & SessionPicker UI', () => {
               preview: 'search_web',
               chars: 180,
               estimated_tokens: 450,
-              tool_names: ['search_web'],
+              tools: ['search_web'],
               edited: false,
             },
           ],
@@ -701,7 +701,7 @@ describe('ContextRewritePage & SessionPicker UI', () => {
           id: 'blk_tp1',
           kind: 'tool',
           parts: [
-            { type: 'toolCall', role: 'assistant', editable: false, name: 'search_web', arguments: { q: 'test' } },
+            { type: 'call', name: 'search_web', arguments: { q: 'test' } },
             { type: 'text', role: 'tool_result', editable: true, text: 'Raw search output' },
           ],
         });
@@ -714,7 +714,7 @@ describe('ContextRewritePage & SessionPicker UI', () => {
     expect(screen.queryByText('伴随文字（可编辑）')).toBeNull();
   });
 
-  it('preserves mobile back navigation when block detail fails without losing pending edits', async () => {
+  it('supports phone sheets, row ⋯ menu, and dismissing a failed detail sheet without losing edits', async () => {
     viewportState.isDesktop = false;
 
     try {
@@ -736,6 +736,7 @@ describe('ContextRewritePage & SessionPicker UI', () => {
                 locked: false,
                 editable: true,
                 preview: 'First user question',
+                chars: 20,
                 estimated_tokens: 120,
                 edited: false,
               },
@@ -745,6 +746,7 @@ describe('ContextRewritePage & SessionPicker UI', () => {
                 locked: false,
                 editable: true,
                 preview: 'Second user question',
+                chars: 21,
                 estimated_tokens: 140,
                 edited: false,
               },
@@ -785,22 +787,154 @@ describe('ContextRewritePage & SessionPicker UI', () => {
       });
 
       renderEditor();
-      // Edit blk_u1 first, then navigate back to list.
+      // Edit blk_u1 in the phone bottom sheet, then dismiss via close button.
       fireEvent.click(await screen.findByText('First user question'));
       const textarea = await screen.findByRole('textbox', { name: '改后文字' });
       fireEvent.change(textarea, { target: { value: 'Edited first question' } });
-      fireEvent.click(screen.getByRole('button', { name: '返回' }));
+      fireEvent.click(screen.getByRole('button', { name: '关闭' }));
 
-      // Open blk_u2 whose detail fails -> error pane renders with Back button and returns to list with edit preserved.
+      // Open blk_u2 whose detail fails -> error sheet can be closed without losing edits.
       fireEvent.click(await screen.findByText('Second user question'));
       await screen.findByText('上下文改写服务暂时不可用，请稍后重试。');
-      fireEvent.click(screen.getByRole('button', { name: '返回' }));
+      fireEvent.click(screen.getByRole('button', { name: '关闭' }));
 
       await screen.findByText('Edited first question');
-      await screen.findByText('Second user question');
-      expect(document.querySelector('[data-context-save-trigger]')).not.toBeNull();
+      expect(document.querySelector('[data-context-phone-save-bar]')).not.toBeNull();
+
+      // Open ⋯ row menu on blk_u2 and mark it deleted.
+      const menuBtn = document.querySelector('[data-context-row-menu="blk_u2"]') as HTMLButtonElement;
+      expect(menuBtn.getAttribute('aria-label')).toBe('更多操作');
+      fireEvent.click(menuBtn);
+      fireEvent.click(await screen.findByRole('button', { name: '删除这块' }));
+      await screen.findByText('2 处修改');
     } finally {
       viewportState.isDesktop = true;
+    }
+  });
+
+  it('keeps the phone edit sheet and pinned Save bar above the soft keyboard when visualViewport shrinks', async () => {
+    viewportState.isDesktop = false;
+    const prevInnerHeight = window.innerHeight;
+    const prevVisualViewport = window.visualViewport;
+    const prevMatchMedia = window.matchMedia;
+    const listeners: Record<string, Set<() => void>> = { resize: new Set(), scroll: new Set() };
+    const mockVV = {
+      width: 390,
+      height: 844,
+      offsetTop: 0,
+      offsetLeft: 0,
+      scale: 1,
+      addEventListener: (type: string, cb: () => void) => listeners[type]?.add(cb),
+      removeEventListener: (type: string, cb: () => void) => listeners[type]?.delete(cb),
+    };
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 844 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, writable: true, value: mockVV });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('max-width'),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    try {
+      apiFetch.mockImplementation(async (path: string) => {
+        if (path === '/api/sessions/ses_demo') {
+          return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+        }
+        if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: true,
+            blocks: [
+              {
+                id: 'blk_u1',
+                kind: 'user',
+                locked: false,
+                editable: true,
+                preview: 'First user question',
+                chars: 20,
+                estimated_tokens: 120,
+              },
+            ],
+            count: 1,
+            next_offset: null,
+          });
+        }
+        if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: true,
+            id: 'blk_u1',
+            kind: 'user',
+            parts: [{ type: 'text', role: 'user', editable: true, text: 'First user question' }],
+          });
+        }
+        if (path === '/api/sessions/ses_demo/context-rewrite/preview-edit') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: true,
+            tokens: 120,
+            cost_usd: 0.01,
+            warnings: [],
+          });
+        }
+        return jsonResponse({ ok: false, code: 'not_found' }, 404);
+      });
+
+      renderEditor();
+      fireEvent.click(await screen.findByText('First user question'));
+      const textarea = await screen.findByRole('textbox', { name: '改后文字' });
+      fireEvent.change(textarea, { target: { value: 'Edited while keyboard up' } });
+
+      // Simulate iOS Safari soft keyboard raising (visualViewport shrinks from 844 -> 460).
+      mockVV.height = 460;
+      listeners.resize.forEach((cb) => cb());
+
+      await waitFor(() => {
+        const sheet = document.querySelector('[data-context-phone-sheet]') as HTMLElement | null;
+        expect(sheet).not.toBeNull();
+        expect(sheet?.style.bottom).toBe('384px');
+        expect(sheet?.style.maxHeight).toBe('444px');
+      });
+
+      const pageRoot = document.querySelector('[data-context-rewrite-page]') as HTMLElement;
+      expect(pageRoot.style.height).toBe('460px');
+      expect(document.querySelector('[data-context-phone-save-bar]')).not.toBeNull();
+      expect(document.querySelector('[data-context-save-trigger]')).not.toBeNull();
+
+      // Closing the sheet while the viewport is still shrunk keeps 保存并生效 reachable inside 460px.
+      fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+      expect(screen.getByRole('button', { name: '保存并生效' })).not.toBeNull();
+      expect(pageRoot.style.height).toBe('460px');
+
+      // Dismiss keyboard -> visualViewport restores to 844 -> inline overrides clear cleanly.
+      mockVV.height = 844;
+      listeners.resize.forEach((cb) => cb());
+      await waitFor(() => {
+        expect(pageRoot.style.height).toBe('');
+      });
+    } finally {
+      viewportState.isDesktop = true;
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight });
+      Object.defineProperty(window, 'visualViewport', { configurable: true, writable: true, value: prevVisualViewport });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia });
     }
   });
 });

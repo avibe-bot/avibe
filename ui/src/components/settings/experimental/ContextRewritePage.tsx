@@ -4,7 +4,6 @@
 // Phone renders single-column list -> full-pane detail/edit/insert with sticky save bar.
 // Never logs, persists, or caches block bodies across sessions or page navigations.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import clsx from 'clsx';
 import { Link, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -21,6 +20,7 @@ import { Button } from '@/components/ui/button';
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { FilesApiError, fileBrowserErrorMessage, fileMeta } from '@/lib/filesApi';
+import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import {
   contextRewriteApi,
@@ -81,6 +81,20 @@ import {
   ContextRewriteSaveDialog,
   type SaveSummaryItem,
 } from './ContextRewriteSaveDialog';
+import {
+  PhoneContextHead,
+  PhoneContextList,
+  PhoneDetailErrorSheet,
+  PhoneDetailLoadingSheet,
+  PhoneEditSheet,
+  PhoneInsertEditSheet,
+  PhoneInsertSheet,
+  PhoneRowMenuSheet,
+  PhoneSaveBar,
+  PhoneSystemSheet,
+  PhoneToolPairSheet,
+} from './ContextRewritePhone';
+import { usePhoneKeyboardViewport } from './usePhoneKeyboardViewport';
 
 const PAGE_LIMIT = 50;
 const RECONCILE_PAGE_LIMIT = 100;
@@ -99,6 +113,7 @@ const SYSTEM_GROUP_ORDER: readonly SystemGroupKey[] = [
 export interface ContextRewritePageProps {
   /** Optional initial UI states used exclusively by design frames and focused tests. */
   defaultSelectedId?: string | null;
+  defaultMobileRowMenuId?: string | null;
   defaultExpandedGroups?: Readonly<Record<string, boolean>>;
   defaultPlan?: ContextEditPlan;
   defaultCheckedIds?: readonly string[];
@@ -112,6 +127,7 @@ export interface ContextRewritePageProps {
 
 export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   defaultSelectedId = null,
+  defaultMobileRowMenuId = null,
   defaultExpandedGroups,
   defaultPlan,
   defaultCheckedIds,
@@ -130,6 +146,9 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const { sessionId = '' } = useParams<{ sessionId: string }>();
   const [openFileError, setOpenFileError] = useState<string | null>(null);
   const openFileRequestRef = useRef(0);
+  const phoneRootRef = useRef<HTMLDivElement | null>(null);
+  const phoneKeyboard = usePhoneKeyboardViewport();
+  useIosKeyboardInset(phoneRootRef);
   const canOpenLocalFile = isDesktop && !remote;
 
   const handleOpenOwnedFile = async (filePath: string) => {
@@ -200,6 +219,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
 
   const [plan, setPlan] = useState<ContextEditPlan>(() => defaultPlan ?? EMPTY_EDIT_PLAN);
   const [selectedId, setSelectedId] = useState<string | null>(defaultSelectedId);
+  const [mobileRowMenuId, setMobileRowMenuId] = useState<string | null>(defaultMobileRowMenuId);
   const [checkedIds, setCheckedIds] = useState<string[]>(() => [...(defaultCheckedIds ?? [])]);
   const lastClickedConvIdRef = useRef<string | null>(null);
   const insertCounterRef = useRef<number>(1);
@@ -889,7 +909,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
       addInsert(prev, { tempId, before: anchor.before, role, text: insertDraft.text }, anchor.afterInsertTempId),
     );
     setInsertDraft(null);
-    setSelectedId(tempId);
+    setSelectedId(isDesktop ? tempId : null);
     setSavedNotice(false);
   };
 
@@ -897,6 +917,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     setPlan(EMPTY_EDIT_PLAN);
     setCheckedIds([]);
     setInsertDraft(null);
+    setMobileRowMenuId(null);
     setSaveErrorCode(null);
     setSavedNotice(false);
     setSelectedId((prev) => (prev && blocks.some((block) => block.id === prev) ? prev : null));
@@ -1017,15 +1038,172 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const canOpenSave =
     counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
 
-  const mobileShowingPane = !isDesktop && Boolean(insertDraft || activeBlock || activeInsert);
+  const resolvedTitle =
+    sessionTitle
+    || t('settings.experimental.contextRewrite.sessionFallbackTitle', {
+      suffix: sessionId.slice(-6),
+    });
+
+  const mobileRowMenuRow = useMemo(
+    () => (mobileRowMenuId ? projectedCanonicalRows.find((row) => row.id === mobileRowMenuId) ?? null : null),
+    [mobileRowMenuId, projectedCanonicalRows],
+  );
+
+  const activeSystemGroup = useMemo(() => {
+    if (!activeBlock || activeBlock.kind !== 'system') return null;
+    const groupKey = classifySystemBlock(activeBlock);
+    return canonicalSystemGroups.find((group) => group.key === groupKey) ?? null;
+  }, [activeBlock, canonicalSystemGroups]);
+
+  const closePhoneSheet = () => {
+    setInsertDraft(null);
+    setSelectedId(null);
+    setMobileRowMenuId(null);
+  };
+
+  const renderPhoneSheet = () => {
+    if (saveConfirmOpen) return null;
+
+    if (mobileRowMenuRow) {
+      return (
+        <PhoneRowMenuSheet
+          row={mobileRowMenuRow}
+          onInsertAfter={() => void handleStartInsertAfter(mobileRowMenuRow.id)}
+          onToggleDeleteOrRemove={() => {
+            if (mobileRowMenuRow.kind === 'insert') {
+              setPlan((prev) => removeInsert(prev, mobileRowMenuRow.id));
+              if (selectedId === mobileRowMenuRow.id) setSelectedId(null);
+            } else {
+              setPlan((prev) => toggleBlockDelete(prev, mobileRowMenuRow.id));
+            }
+            setSavedNotice(false);
+          }}
+          onClose={() => setMobileRowMenuId(null)}
+        />
+      );
+    }
+
+    if (insertDraft) {
+      const firstPos = isInsertFirstPosition(conversationBlocks, plan, insertDraft.afterId);
+      return (
+        <PhoneInsertSheet
+          afterLabel={insertAfterLabel}
+          role={insertDraft.role}
+          firstPosition={firstPos}
+          text={insertDraft.text}
+          prev={insertPrevNeighbour}
+          next={insertNextNeighbour}
+          onRoleChange={(role) => setInsertDraft((prev) => (prev ? { ...prev, role } : null))}
+          onTextChange={(text) => setInsertDraft((prev) => (prev ? { ...prev, text } : null))}
+          onCancel={closePhoneSheet}
+          onAdd={handleConfirmInsert}
+        />
+      );
+    }
+
+    if (activeInsert) {
+      return (
+        <PhoneInsertEditSheet
+          insert={activeInsert}
+          readOnly={runningReadOnly}
+          onChangeText={(text) => {
+            setPlan((prev) => updateInsertText(prev, activeInsert.tempId, text));
+            setSavedNotice(false);
+          }}
+          onRemove={() => {
+            setPlan((prev) => removeInsert(prev, activeInsert.tempId));
+            setSelectedId(null);
+            setSavedNotice(false);
+          }}
+          onStartInsertAfter={() => void handleStartInsertAfter(activeInsert.tempId)}
+          onClose={closePhoneSheet}
+        />
+      );
+    }
+
+    if (!activeBlock) return null;
+
+    if (activeBlock.kind === 'system') {
+      const detailLoading =
+        !activeDetailState || (!activeDetailState.detail && !activeDetailState.errorCode);
+      return (
+        <PhoneSystemSheet
+          block={activeBlock}
+          groupBlocks={activeSystemGroup?.blocks ?? [activeBlock]}
+          text={activeDetailState?.detail?.text ?? activeBlock.preview}
+          loading={detailLoading}
+          errorMessage={
+            activeDetailState?.errorCode ? formatContextError(activeDetailState.errorCode, t) : null
+          }
+          canOpenFile={canOpenLocalFile}
+          openFileError={openFileError}
+          onSelectBlock={(id) => setSelectedId(id)}
+          onOpenFile={(path) => void handleOpenOwnedFile(path)}
+          onRetry={handleRefresh}
+          onClose={closePhoneSheet}
+        />
+      );
+    }
+
+    if (!activeDetailState || (!activeDetailState.detail && !activeDetailState.errorCode)) {
+      return <PhoneDetailLoadingSheet onClose={closePhoneSheet} />;
+    }
+
+    if (activeDetailState.errorCode) {
+      return (
+        <PhoneDetailErrorSheet
+          message={formatContextError(activeDetailState.errorCode, t)}
+          onRetry={handleRefresh}
+          onClose={closePhoneSheet}
+        />
+      );
+    }
+
+    const detail = activeDetailState.detail!;
+    const parts = detail.parts ?? [];
+    const blockDeleted = isBlockDeleted(plan, activeBlock.id);
+    const blockEdits = plan.edits[activeBlock.id] ?? {};
+
+    if (activeBlock.kind === 'tool') {
+      return (
+        <PhoneToolPairSheet
+          block={activeBlock}
+          parts={parts}
+          partEdits={blockEdits}
+          deleted={blockDeleted}
+          readOnly={runningReadOnly}
+          onEditPart={(partIndex, nextText, originalText) => {
+            setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
+            setSavedNotice(false);
+          }}
+          onToggleDelete={() => {
+            setPlan((prev) => toggleBlockDelete(prev, activeBlock.id));
+            setSavedNotice(false);
+          }}
+          onStartInsertAfter={() => void handleStartInsertAfter(activeBlock.id)}
+          onClose={closePhoneSheet}
+        />
+      );
+    }
+
+    return (
+      <PhoneEditSheet
+        block={activeBlock}
+        parts={parts}
+        partEdits={blockEdits}
+        deleted={blockDeleted}
+        readOnly={runningReadOnly}
+        onEditPart={(partIndex, nextText, originalText) => {
+          setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
+          setSavedNotice(false);
+        }}
+        onClose={closePhoneSheet}
+      />
+    );
+  };
 
   const renderRightPane = () => {
-    const onBack = !isDesktop
-      ? () => {
-          setInsertDraft(null);
-          setSelectedId(null);
-        }
-      : undefined;
+    const onBack = undefined;
 
     if (insertDraft) {
       const firstPos = isInsertFirstPosition(conversationBlocks, plan, insertDraft.afterId);
@@ -1156,13 +1334,200 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     );
   };
 
+  if (!isDesktop) {
+    const phoneRootStyle: React.CSSProperties | undefined =
+      phoneKeyboard.visibleHeight !== null
+        ? {
+            height: `${phoneKeyboard.visibleHeight}px`,
+            maxHeight: `${phoneKeyboard.visibleHeight}px`,
+          }
+        : undefined;
+
+    return (
+      <div
+        ref={phoneRootRef}
+        data-context-rewrite-page=""
+        style={phoneRootStyle}
+        className="page-glow-settings flex h-full max-h-[var(--app-vvh,100dvh)] min-h-0 flex-1 flex-col"
+      >
+        <PhoneContextHead
+          title={resolvedTitle}
+          meta={!loading && !loadErrorCode ? summaryMeta : ''}
+          segments={meterSegments}
+          changeAt={runningReadOnly ? null : changeAt}
+        />
+
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {runningReadOnly && (
+            <div
+              role="alert"
+              data-context-running-banner=""
+              className="mx-3 mt-3 flex flex-col gap-2.5 rounded-xl border border-gold/40 bg-gold/10 px-3.5 py-2.5 text-[13px] leading-relaxed text-gold-ink"
+            >
+              <span className="flex items-start gap-2">
+                <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span>{t('settings.experimental.contextRewrite.phoneRunningBanner')}</span>
+              </span>
+              {blocks.length === 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="w-fit"
+                  onClick={handleRefresh}
+                >
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  {t('settings.experimental.contextRewrite.refresh')}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {!loading && !loadErrorCode && !restorePointsEnabled && (
+            <div
+              role="status"
+              data-context-needs-restore-points=""
+              className="mx-3 mt-3 flex flex-col gap-1.5 rounded-xl border border-gold/40 bg-gold/10 px-3.5 py-2.5 text-[12.5px] text-gold-ink"
+            >
+              <span className="flex items-start gap-2">
+                <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span>{t('settings.experimental.contextRewrite.errors.needsRestorePoints')}</span>
+              </span>
+              <Link
+                to="/settings/experimental"
+                className="w-fit font-medium text-cyan-ink hover:underline"
+              >
+                {t('settings.experimental.contextRewrite.openExperimentalSettings')}
+              </Link>
+            </div>
+          )}
+
+          {validationError && (
+            <div
+              role="alert"
+              className="mx-3 mt-3 flex items-start gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-[12.5px] text-destructive-ink"
+            >
+              <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <span>{formatValidationError(validationError, t)}</span>
+            </div>
+          )}
+
+          {savedNotice && (
+            <div
+              role="status"
+              className="mx-3 mt-3 flex items-center gap-2 rounded-xl border border-mint/35 bg-mint-soft/60 px-3.5 py-2 text-[12.5px] text-mint-ink"
+            >
+              <Info className="size-4 shrink-0" aria-hidden="true" />
+              <span>{t('settings.experimental.contextRewrite.savedNotice')}</span>
+            </div>
+          )}
+
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-muted">
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+              <span>{t('settings.experimental.contextRewrite.loadingList')}</span>
+            </div>
+          ) : loadErrorCode ? (
+            <div
+              role="alert"
+              className="mx-3 mt-3 flex flex-col items-start gap-3 rounded-xl border border-destructive/35 bg-destructive/10 p-4 text-[13px] text-destructive-ink"
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+                <span>{formatContextError(loadErrorCode, t)}</span>
+              </span>
+              <div className="flex items-center gap-3">
+                <Button type="button" variant="outline" size="xs" onClick={handleRefresh}>
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  {t('settings.experimental.contextRewrite.refresh')}
+                </Button>
+                {loadErrorCode === 'feature_off' && (
+                  <Link
+                    to="/settings/experimental"
+                    className="text-[12.5px] font-medium text-cyan-ink hover:underline"
+                  >
+                    {t('settings.experimental.contextRewrite.openExperimentalSettings')}
+                  </Link>
+                )}
+              </div>
+            </div>
+          ) : runningReadOnly && blocks.length === 0 ? null : (
+            <>
+              <PhoneContextList
+                systemGroups={canonicalSystemGroups}
+                conversationRows={projectedCanonicalRows}
+                activeId={mobileRowMenuId ?? selectedId}
+                activeSystemGroupKey={activeSystemGroup?.key ?? null}
+                readOnly={runningReadOnly}
+                hasMore={nextOffset !== null}
+                loadingMore={loadingMore}
+                onSelectSystemGroup={(group) => {
+                  const first = group.blocks[0];
+                  if (!first) return;
+                  setMobileRowMenuId(null);
+                  setInsertDraft(null);
+                  setSelectedId(first.id);
+                }}
+                onSelectRow={(id) => {
+                  setMobileRowMenuId(null);
+                  setInsertDraft(null);
+                  setSelectedId(id);
+                }}
+                onOpenRowMenu={(row) => {
+                  setInsertDraft(null);
+                  setMobileRowMenuId(row.id);
+                }}
+                onLoadMore={() => void handleLoadMore()}
+              />
+              {!runningReadOnly && counts.total === 0 && !staleHead && !saveEnabled && (
+                <p className="px-5 pb-4 text-[12px] leading-relaxed text-muted">
+                  {t('settings.experimental.contextRewrite.saveDormantNote')}
+                </p>
+              )}
+            </>
+          )}
+        </div>
+
+        {!loading && !loadErrorCode && !runningReadOnly && (counts.total > 0 || staleHead) && (
+          <PhoneSaveBar
+            pendingCount={counts.total}
+            counts={counts}
+            costLine={costLine ?? t('settings.experimental.contextRewrite.costMinimal')}
+            stale={staleHead}
+            canSave={canOpenSave}
+            saveEnabled={saveEnabled}
+            onDiscard={handleDiscard}
+            onRefresh={handleRefresh}
+            onOpenSave={() => {
+              setSaveErrorCode(null);
+              setSaveConfirmOpen(true);
+            }}
+          />
+        )}
+
+        {renderPhoneSheet()}
+
+        <ContextRewriteSaveDialog
+          open={saveConfirmOpen}
+          onOpenChange={setSaveConfirmOpen}
+          items={saveSummaryItems}
+          costLine={costLine ?? t('settings.experimental.contextRewrite.costMinimal')}
+          warnings={preview?.warnings ?? []}
+          restorePointsEnabled={restorePointsEnabled}
+          saveEnabled={saveEnabled}
+          saving={saving}
+          errorMessage={saveErrorCode ? formatContextError(saveErrorCode, t) : null}
+          autoPointPreviewName={defaultAutoPointPreviewName}
+          onConfirm={() => void handleConfirmSave()}
+        />
+      </div>
+    );
+  }
+
   return (
     <div
       data-context-rewrite-page=""
-      className={clsx(
-        'page-glow-settings flex min-h-0 flex-1 flex-col gap-3',
-        isDesktop ? 'h-full px-6 pb-5 pt-5' : 'pb-20',
-      )}
+      className="page-glow-settings flex h-full min-h-0 flex-1 flex-col gap-3 px-6 pb-5 pt-5"
     >
       {/* Header */}
       <div className="flex shrink-0 flex-wrap items-end justify-between gap-4">
@@ -1176,10 +1541,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
           </Link>
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
             <h1 className="truncate text-[22px] font-bold leading-tight tracking-[-0.3px] text-foreground md:text-[24px]">
-              {sessionTitle
-                || t('settings.experimental.contextRewrite.sessionFallbackTitle', {
-                  suffix: sessionId.slice(-6),
-                })}
+              {resolvedTitle}
             </h1>
             {!loading && !loadErrorCode && (
               <span className="shrink-0 text-[13px] tabular-nums text-muted">{summaryMeta}</span>
@@ -1351,42 +1713,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
             }
           />
 
-          {isDesktop ? (
-            <div className="grid min-h-0 flex-1 grid-cols-[380px_minmax(0,1fr)] gap-3">
-              <ContextRewriteList
-                query={query}
-                onQueryChange={setQuery}
-                filter={filter}
-                onFilterChange={setFilter}
-                systemGroups={listSystemGroups}
-                expandedGroups={expandedGroups}
-                onToggleGroup={handleToggleGroup}
-                conversationRows={filteredConversationRows}
-                activeId={selectedId}
-                checkedIds={checkedIds}
-                readOnly={runningReadOnly}
-                onSelectBlock={handleSelectConversationRow}
-                onSelectSystemBlock={handleSelectSystemBlock}
-                onDeleteSelected={handleDeleteSelected}
-                onClearSelected={() => setCheckedIds([])}
-                ghostAfterId={insertDraft?.afterId ?? null}
-                ghostDraft={insertDraft ? { role: insertDraft.role, text: insertDraft.text } : null}
-                hasMore={
-                  isSearchActive
-                    ? (searchState?.query === debouncedQuery && searchState.baseHead === baseHead
-                        ? searchState.nextOffset !== null
-                        : false)
-                    : nextOffset !== null
-                }
-                loadingMore={loadingMore}
-                onLoadMore={() => void handleLoadMore()}
-                searching={searching}
-              />
-              {renderRightPane()}
-            </div>
-          ) : mobileShowingPane ? (
-            <div className="flex min-h-0 flex-1 flex-col">{renderRightPane()}</div>
-          ) : (
+          <div className="grid min-h-0 flex-1 grid-cols-[380px_minmax(0,1fr)] gap-3">
             <ContextRewriteList
               query={query}
               onQueryChange={setQuery}
@@ -1416,28 +1743,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
               onLoadMore={() => void handleLoadMore()}
               searching={searching}
             />
-          )}
-
-          {/* Mobile sticky bottom save bar */}
-          {!isDesktop && counts.total > 0 && (
-            <div className="fixed inset-x-0 bottom-0 z-20 flex items-center justify-between gap-2 border-t border-border bg-surface/95 px-4 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))] backdrop-blur-xl">
-              <Button type="button" variant="ghost" size="sm" onClick={handleDiscard}>
-                {t('settings.experimental.contextRewrite.discard')}
-              </Button>
-              <Button
-                type="button"
-                variant="brand"
-                size="sm"
-                disabled={!canOpenSave}
-                onClick={() => {
-                  setSaveErrorCode(null);
-                  setSaveConfirmOpen(true);
-                }}
-              >
-                {t('settings.experimental.contextRewrite.saveAndApply')}
-              </Button>
-            </div>
-          )}
+            {renderRightPane()}
+          </div>
         </>
       )}
 

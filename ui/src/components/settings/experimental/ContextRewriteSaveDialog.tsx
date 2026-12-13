@@ -61,8 +61,13 @@ export const ContextRewriteSaveDialog: React.FC<ContextRewriteSaveDialogProps> =
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[520px]" data-context-save-dialog="">
-        <DialogHeader>
+      <DialogContent
+        closeLabel={t('common.close')}
+        mobileSheetHeight="content"
+        className="content-start gap-3 sm:max-w-[520px]"
+        data-context-save-dialog=""
+      >
+        <DialogHeader className="text-left">
           <DialogTitle>{t('settings.experimental.contextRewrite.saveConfirmTitle')}</DialogTitle>
           <DialogDescription>
             {t('settings.experimental.contextRewrite.saveConfirmSubtitle')}
@@ -149,11 +154,12 @@ export const ContextRewriteSaveDialog: React.FC<ContextRewriteSaveDialogProps> =
           )}
         </div>
 
-        <DialogFooter>
+        <DialogFooter className="flex-row gap-2.5 pt-1 sm:justify-end">
           <Button
             type="button"
-            variant="ghost"
+            variant="outline"
             size="sm"
+            className="h-12 flex-1 sm:h-8 sm:flex-none sm:border-transparent sm:bg-transparent sm:hover:bg-wash"
             disabled={saving}
             onClick={() => onOpenChange(false)}
           >
@@ -163,6 +169,7 @@ export const ContextRewriteSaveDialog: React.FC<ContextRewriteSaveDialogProps> =
             type="button"
             variant="brand"
             size="sm"
+            className="h-12 flex-1 sm:h-8 sm:flex-none"
             data-context-save-confirm=""
             disabled={confirmDisabled}
             onClick={onConfirm}
