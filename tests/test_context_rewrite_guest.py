@@ -1,6 +1,7 @@
 """The dormant Save tests don't cover the standalone proof's admission, egress or verdict."""
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 import re
@@ -24,39 +25,67 @@ ARGS = ['--owner', 'qa', '--commit', COMMIT, '--base-url', 'https://example.inva
         '--model', 'test', '--version', '1', '--simulate-flip']
 
 
-@pytest.mark.parametrize('flags,extra,stage', [
-    (['-IB'], [], 'guest'), (['-IOB'], [], 'guest'), (['-B'], [], 'guest'),
-    (['-IB'], ['--home', '/tmp'], 'arguments'), (['-IB'], ['--worker', KEY], 'arguments'),
-    (['-IB'], ['--version', '3.2.13rc8'], 'arguments'),  # Only the pinned pre-retirement probe may run against rc8.
-    (['-IB'], ['--base-url', 'https://example.invalid/?token=' + KEY], 'arguments'),
+@pytest.mark.parametrize('flags,extra,fail', [
+    (['-IB'], [], None), (['-IOB'], [], 'guest-runtime'), (['-B'], [], 'guest-runtime'),
+    (['-IB'], ['--home', '/tmp'], 'invalid-arguments'), (['-IB'], ['--worker', KEY], 'invalid-arguments'),
+    (['-IB'], ['--case', KEY], 'invalid-arguments'),
+    (['-IB'], ['--version', '3.2.13rc8'], 'rc8-probe-required'),
+    (['-IB'], ['--base-url', 'https://example.invalid/?token=' + KEY], 'invalid-base-url'),
 ])
-def test_normal_instance_refuses_before_setup(tmp_path, flags, extra, stage):
+def test_normal_instance_refuses_before_setup(tmp_path, flags, extra, fail):
     result = subprocess.run([sys.executable, *flags, str(proof.HERE), '--route', 'claude', *ARGS, *extra],
                             cwd=tmp_path, env={'AVIBE_HOME': str(tmp_path), 'CONTEXT_PROOF_TOKEN': KEY,
                                                'CONTEXT_EDIT_ENABLED': 'true', 'VIBE_DEPLOYMENT_ENV': 'regression'},
                             text=True, capture_output=True)
     assert result.returncode == 1 and not result.stderr and not list(tmp_path.iterdir())
-    assert json.loads(result.stdout) == {'status': 'STOP', 'stage': stage}
+    row = json.loads(result.stdout)
+    if fail is None:  # An isolated non-root Linux interpreter reaches the script path check.
+        assert row['fail'] in ('guest-runtime', 'guest-script-path')
+        fail = row['fail']
+    assert row == {'status': 'STOP', 'stage': 'arguments' if extra else 'guest', 'fail': fail}
 
 
-def test_post_guard_noise_and_exception_cannot_reach_output(tmp_path):
+def test_failure_codes_are_unique_content_free_literals():
+    # Output allowlist: even guard and wire failures that are difficult to induce
+    # must not interpolate a URL, key, provider payload or exception into STOP.
+    codes = set()
+    for node in ast.walk(ast.parse(proof.HERE.read_text())):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'require':
+            arg = node.args[1]
+            assert isinstance(arg, ast.Constant) and re.fullmatch('[a-z0-9]+(?:-[a-z0-9]+)+', arg.value)
+            assert arg.value not in codes
+            codes.add(arg.value)
+    assert {'seed-signature-missing', 'answer-mismatch'} <= codes
+
+
+@pytest.mark.parametrize('unsigned', [False, True])
+def test_post_guard_noise_and_exception_cannot_reach_output(tmp_path, unsigned):
     # Exercise the actual fd boundary, including code which bypasses logging.
     # Fail before setup: no wheel, DB, guest command or transport is invoked.
     child = '''
 import os, runpy, sys
 main = runpy.run_path(sys.argv.pop(1))['main']
-def noisy(_):
+def noisy(args):
     secret = os.environ['CONTEXT_PROOF_TOKEN']
     print(secret, flush=True)
     os.write(2, secret.encode())
+    if args.case:
+        main.__globals__['require'](False, 'seed-signature-missing')
     raise RuntimeError(secret)
 main.__globals__['guard'] = noisy
 sys.exit(main())
 '''
-    result = subprocess.run([sys.executable, '-IB', '-c', child, str(proof.HERE), '--route', 'gemini', *ARGS],
+    extra = ['--case', 'edit-assistant'] if unsigned else []
+    result = subprocess.run([sys.executable, '-IB', '-c', child, str(proof.HERE), '--route', 'gemini', *ARGS, *extra],
                             cwd=tmp_path, env={'CONTEXT_PROOF_TOKEN': KEY}, text=True, capture_output=True)
     assert result.returncode == 1 and not result.stderr and not list(tmp_path.iterdir())
-    assert json.loads(result.stdout) == {'status': 'STOP', 'stage': 'guest'}
+    fields = {'fail': 'unexpected-error'}
+    if unsigned:
+        fields = {'fail': 'seed-signature-missing', 'hint': 'use --reasoning-effort high or a thinking-capable model'}
+    lines = result.stdout.splitlines()
+    if unsigned:
+        assert lines.pop() == 'filtered cases=edit-assistant'
+    assert len(lines) == 1 and json.loads(lines[0]) == {'status': 'STOP', 'stage': 'guest', **fields}
 
 
 @pytest.mark.parametrize('bad', ['master', 'dirty', 'commit', 'instance', 'metadata', 'seeded', 'switching', 'hold',
@@ -167,6 +196,8 @@ async def test_actual_adapter_post_and_answer_for_each_saved_case(engine, tmp_pa
             code = '12560'
         if not code and b'Call fixture_lookup' not in wire.content:
             errors.append('missing code')
+        if match and route == 'claude':
+            code = 'Here is the answer: ' + code + '.'
         return httpx.Response(200, text=stream(route, code))
 
     monkeypatch.setattr(proof, 'guard', lambda _: None)
@@ -183,9 +214,17 @@ async def test_actual_adapter_post_and_answer_for_each_saved_case(engine, tmp_pa
     assert all(signature in p.content for p in (posts[2], posts[-1]))
 
 
-@pytest.mark.parametrize('failure', ['damage', 'empty', 'wrong', 'refused', 'unreachable'])
-async def test_first_failure_stops_before_next_case(engine, tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize('failure,expected', [
+    ('damage', 'integrity-point-count'), ('empty', 'answer-mismatch'), ('wrong', 'answer-mismatch'),
+    ('refused', 'provider-http-error'), ('unreachable', 'provider-network-error'),
+    ('unsigned', 'seed-signature-missing'), ('private', 'wire-forbidden-content'), ('truncated', 'seed-not-final'),
+])
+async def test_first_failure_stops_before_next_case(engine, tmp_path, monkeypatch, failure, expected):
     args = proof.options(['--route', 'gemini', *ARGS])
+    if failure in ('unsigned', 'truncated'):
+        args = proof.options(['--route', 'gemini', *ARGS, '--case', 'edit-assistant', '--case', 'adjacent'])
+    if failure == 'private':
+        monkeypatch.setattr(proof, 'PRIVATE', 'Follow the fixture instructions')
     posts, results, stages = [], [], []
 
     def reply(wire):
@@ -193,6 +232,10 @@ async def test_first_failure_stops_before_next_case(engine, tmp_path, monkeypatc
         if failure == 'unreachable':
             raise httpx.ConnectError('unreachable')
         body = stream('gemini', 'incorrect')
+        if failure in ('unsigned', 'truncated'):
+            body = 'data: {"candidates":[{"content":{"parts":[{"text":"12560"}]},"finishReason":"STOP"}]}\n\n'
+            if failure == 'truncated':
+                body = body.replace('STOP', 'MAX_TOKENS')
         if failure == 'empty':
             body = 'data: {"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}\n\n'
         return httpx.Response(403, text=KEY) if failure == 'refused' else httpx.Response(200, text=body)
@@ -205,8 +248,69 @@ async def test_first_failure_stops_before_next_case(engine, tmp_path, monkeypatc
 
     monkeypatch.setattr(proof, 'guard', lambda _: None)
     monkeypatch.setattr(httpx.AsyncClient, '_init_transport', lambda *a, **kw: httpx.MockTransport(reply))
-    with pytest.raises(RuntimeError, match='proof failed'):
+    with pytest.raises(proof.ProofFailure) as caught:
         await proof.matrix(args, engine, tmp_path, KEY, lambda **row: results.append(row), phase)
+    fields = {'fail': expected}
+    if failure == 'unsigned':
+        fields['hint'] = 'use --reasoning-effort high or a thinking-capable model'
+        fields['stop_reason'] = 'stop'
+    if failure == 'truncated':
+        fields['stop_reason'] = 'length'
+    if failure in ('empty', 'wrong'):
+        fields.update(stop_reason='stop', answer_len=0 if failure == 'empty' else 9, nonce_in_answer=False)
+    assert proof.failure_fields(caught.value) == fields
     assert not results and api.CONTEXT_EDIT_ENABLED is False
-    assert stages[-1] == ('integrity' if failure == 'damage' else 'answer')
-    assert len(posts) == (0 if failure == 'damage' else 1)
+    assert stages[-1] == {'damage': 'integrity', 'unsigned': 'seed', 'truncated': 'seed'}.get(failure, 'answer')
+    assert len(posts) == (0 if failure in ('damage', 'private') else 1)
+
+
+@pytest.mark.parametrize('reason,prefix,fail', [
+    ('end_turn', 'Extra: ', None), ('end_turn', 'x' * 500, None),
+    ('end_turn', ' ' * 501, 'answer-too-long'), ('end_turn', 'retired-4173: ', 'answer-retired-marker'),
+    ('max_tokens', 'Extra: ', 'answer-not-final'),
+])
+async def test_claude_selected_edit_assistant_nonce_in_longer_answer(engine, tmp_path, monkeypatch, reason, prefix, fail):
+    args = proof.options(['--route', 'claude', *ARGS, '--case', 'edit-assistant', '--reasoning-effort', 'high'])
+    args.model = 'claude-opus-4-6'
+    posts, results = [], []
+
+    def reply(wire):
+        posts.append(wire)
+        if len(posts) == 1:
+            return httpx.Response(200, text=stream('claude', '12560'))
+        nonce = re.search(rb'Code: ([0-9a-f]{12})', wire.content)[1].decode()
+        reply = _response(_thinking(), _text(prefix + nonce), stop_reason=reason, input_tokens=10, output_tokens=5)
+        return httpx.Response(200, text=reply)
+
+    monkeypatch.setattr(proof, 'guard', lambda _: None)
+    monkeypatch.setattr(httpx.AsyncClient, '_init_transport', lambda *a, **kw: httpx.MockTransport(reply))
+    run = proof.matrix(args, engine, tmp_path, KEY, lambda **row: results.append(row), lambda *args: None)
+    if fail:
+        with pytest.raises(proof.ProofFailure) as caught:
+            await run
+        assert not results
+        assert proof.failure_fields(caught.value) == dict(fail=fail, answer_len=len(prefix) + 12, nonce_in_answer=True,
+                                                         stop_reason='length' if reason == 'max_tokens' else 'stop')
+    else:
+        await run
+        row, = results
+        assert re.fullmatch('[0-9a-f]{64}', row.pop('wire_sha256'))
+        assert row == {'route': 'claude', 'case': 'edit-assistant', 'status': 'ANSWER'}
+    assert len(posts) == 2
+    assert proof.failure_fields(proof.ProofFailure('answer-mismatch', stop_reason=KEY))['stop_reason'] == 'unknown'
+
+
+async def test_selected_cases_run_once_without_unselected_seed_posts(engine, tmp_path, monkeypatch):
+    args = proof.options(['--route', 'gemini', *ARGS, '--case', 'adjacent', '--case', 'insert-first', '--case', 'adjacent'])
+    posts, results = [], []
+
+    def reply(wire):
+        posts.append(wire)
+        match = re.search(rb'Code: ([0-9a-f]{12})', wire.content)
+        return httpx.Response(200, text=stream('gemini', match[1].decode()))
+
+    monkeypatch.setattr(proof, 'guard', lambda _: None)
+    monkeypatch.setattr(httpx.AsyncClient, '_init_transport', lambda *a, **kw: httpx.MockTransport(reply))
+    await proof.matrix(args, engine, tmp_path, KEY, lambda **row: results.append(row), lambda *args: None)
+    assert len(posts) == 2 and [r['case'] for r in results] == ['insert-first', 'adjacent']
+    assert all(r['status'] == 'ANSWER' for r in results)
