@@ -296,15 +296,18 @@ def test_posix_watch_worker_leaves_identity_anchor_if_supervisor_is_killed(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX identity anchor")
+@pytest.mark.parametrize("use_fallback", [False, True])
 def test_posix_identity_anchor_writes_no_bytecode_into_its_tree(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    use_fallback: bool,
 ) -> None:
     # A desktop Runtime verifies its installed tree byte for byte, so one .pyc
     # written by a helper makes the next launch repair it. The anchor's
     # environment is replaced by the marker alone, so it cannot inherit the
-    # caller's PYTHONDONTWRITEBYTECODE. Run it from a scratch tree whose own
-    # psutil stub stands in for the modules it would cache next to itself.
+    # caller's PYTHONDONTWRITEBYTECODE. Verify both the native sleep anchor and
+    # the isolated Python fallback expose the marker while writing zero bytecode
+    # into a scratch runtime tree.
     tree = tmp_path / "runtime"
     tree.mkdir()
     script = tree / "watch_worker.py"
@@ -316,17 +319,23 @@ def test_posix_identity_anchor_writes_no_bytecode_into_its_tree(
     )
     monkeypatch.setattr(watch_worker, "__file__", str(script))
     monkeypatch.setenv(PROCESS_IDENTITY_ENV, "bytecode-free-anchor")
+    if use_fallback:
+        monkeypatch.setattr(watch_worker, "_find_posix_sleep_binary", lambda: None)
 
     anchor = watch_worker._start_posix_identity_anchor()
     try:
         assert anchor is not None
         deadline = time.monotonic() + 10
-        while not imported.exists() and time.monotonic() < deadline:
+        marker_seen = False
+        while time.monotonic() < deadline:
             assert anchor.poll() is None
+            with suppress(psutil.Error, OSError):
+                if psutil.Process(anchor.pid).environ().get(PROCESS_IDENTITY_ENV) == "bytecode-free-anchor":
+                    marker_seen = True
+                    break
             time.sleep(0.05)
-        # Bytecode is cached before a module runs, so the stub's side effect
-        # proves any write would already have happened.
-        assert imported.exists()
+        assert marker_seen
+        assert not imported.exists()
         assert not (tree / "__pycache__").exists()
     finally:
         watch_worker._stop_posix_identity_anchor(anchor)

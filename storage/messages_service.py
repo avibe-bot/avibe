@@ -922,8 +922,12 @@ def search_messages(
             index_attempt = False
             return run_sql_query(messages)
 
+    # FTS5 indexes only types_with("searchable"); custom callers requesting
+    # non-searchable types (e.g. assistant/notify) bypass FTS5 for exactness.
+    allow_fts_index = set(type_list).issubset(types_with("searchable"))
+
     try:
-        rows = load_rows(True)
+        rows = load_rows(allow_fts_index)
     except DatabaseError as exc:
         if not index_attempt:
             raise

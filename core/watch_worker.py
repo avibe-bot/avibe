@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -11,13 +12,23 @@ import threading
 import time
 from typing import Any, BinaryIO
 
-import psutil
-
 PROCESS_IDENTITY_ENV = "AVIBE_PROCESS_IDENTITY"
 HIDE_CONSOLE_ENV = "AVIBE_SUPERVISOR_HIDE_CONSOLE"
 WATCH_WORKER_PROTOCOL_VERSION = 1
 WATCH_WORKER_ERROR_PREFIX = "AVIBE_WATCH_WORKER_ERROR:"
 _MAX_SPEC_BYTES = 16 * 1024 * 1024
+# ~3.17 years: portable positive integer accepted by GNU, BSD, and BusyBox sleep.
+_POSIX_IDENTITY_ANCHOR_SLEEP_SECONDS = "100000000"
+# macOS SIP strips KERN_PROCARGS2 / environ() for system binaries under these
+# prefixes, which breaks process_group_identity_status() when inspecting the
+# anchor's AVIBE_PROCESS_IDENTITY marker.
+_DARWIN_SIP_PREFIXES = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/System/")
+_POSIX_PYTHON_ANCHOR_SCRIPT = (
+    "import signal\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "while True:\n"
+    "    signal.pause()\n"
+)
 
 
 class WatchWorkerProtocolError(ValueError):
@@ -213,6 +224,8 @@ def _install_posix_supervisor_signal_handlers() -> None:
 def _posix_process_group_has_other_members(identity_anchor_pid: int | None = None) -> bool:
     if os.name == "nt":
         return False
+    import psutil
+
     own_pid = os.getpid()
     try:
         own_pgid = os.getpgrp()
@@ -250,19 +263,122 @@ def _run_posix_identity_anchor() -> int:
         signal.pause()
 
 
+def _is_macos_sip_protected_path(path: str) -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return True
+    return any(resolved.startswith(prefix) for prefix in _DARWIN_SIP_PREFIXES)
+
+
+def _is_shebang_script(path: str) -> bool:
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(2) == b"#!"
+    except OSError:
+        return True
+
+
+def _find_posix_sleep_binary() -> str | None:
+    """Return a native non-SIP sleep binary suitable as a POSIX identity anchor."""
+    candidates: list[str] = []
+    if sys.platform == "darwin":
+        for name in ("gsleep", "sleep"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+        candidates.extend(
+            (
+                "/opt/homebrew/bin/gsleep",
+                "/opt/homebrew/opt/coreutils/libexec/gnubin/sleep",
+                "/usr/local/bin/gsleep",
+                "/usr/local/opt/coreutils/libexec/gnubin/sleep",
+            )
+        )
+    else:
+        found = shutil.which("sleep")
+        if found:
+            candidates.append(found)
+        candidates.extend(("/bin/sleep", "/usr/bin/sleep"))
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            resolved = os.path.realpath(candidate)
+        except OSError:
+            continue
+        if _is_macos_sip_protected_path(resolved):
+            continue
+        if not (os.path.isfile(resolved) and os.access(resolved, os.X_OK)):
+            continue
+        # On macOS, reject #! wrapper scripts because they commonly exec /bin/sh
+        # or /bin/sleep, which are SIP-protected and hide environ().
+        if sys.platform == "darwin" and _is_shebang_script(resolved):
+            continue
+        return resolved
+    return None
+
+
+def _spawn_posix_anchor(argv: list[str], env: dict[str, str]) -> subprocess.Popen[bytes]:
+    """Spawn an identity anchor with SIGTERM ignored from execve onward.
+
+    Inheriting SIG_IGN across execve eliminates the startup window where a
+    group SIGTERM could kill the anchor before it installs its own handler.
+    """
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            return subprocess.Popen(
+                argv,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+    return subprocess.Popen(
+        argv,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def _start_posix_identity_anchor() -> subprocess.Popen[bytes] | None:
     marker = os.environ.get(PROCESS_IDENTITY_ENV)
     if os.name == "nt" or not marker:
         return None
-    # The anchor's environment carries only the marker, so the caller's
-    # PYTHONDONTWRITEBYTECODE is gone; -B keeps it from writing bytecode into
-    # the interpreter's tree, which a desktop Runtime verifies before each use.
-    return subprocess.Popen(
-        [sys.executable, "-B", os.path.abspath(__file__), "--identity-anchor"],
-        env={PROCESS_IDENTITY_ENV: marker},
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    anchor_env = {PROCESS_IDENTITY_ENV: marker}
+
+    # Prefer a tiny native non-SIP sleep binary (~1 MB RSS vs ~20 MB for a full
+    # Python process). Inheriting SIG_IGN for SIGTERM across execve ensures the
+    # anchor survives graceful group SIGTERM so recovery can re-verify the
+    # marker before escalating to SIGKILL.
+    sleep_binary = _find_posix_sleep_binary()
+    if sleep_binary is not None and threading.current_thread() is threading.main_thread():
+        try:
+            return _spawn_posix_anchor(
+                [sleep_binary, _POSIX_IDENTITY_ANCHOR_SLEEP_SECONDS],
+                anchor_env,
+            )
+        except (OSError, ValueError):
+            pass
+
+    # Fallback when no non-SIP sleep binary is available (e.g. macOS without
+    # Homebrew coreutils): isolated, site-free, bytecode-free Python pausing on
+    # signal.pause() with SIGTERM ignored. -B/-S/-I prevent writing .pyc files
+    # into the interpreter's tree, which a desktop Runtime verifies before use.
+    return _spawn_posix_anchor(
+        [sys.executable, "-S", "-I", "-B", "-c", _POSIX_PYTHON_ANCHOR_SCRIPT],
+        anchor_env,
     )
 
 

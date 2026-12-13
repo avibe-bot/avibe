@@ -18,6 +18,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 
 from storage.db import _is_sqlite_busy
+from vibe.message_types import types_with
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,8 @@ BATCH_SIZE = 16
 # index. Bound tokenization and Python allocations even for pathological rows.
 MAX_INDEX_CHARACTERS = 64 * 1024
 _TEXT_PREFIX = f"lower(substr(content_text, 1, {MAX_INDEX_CHARACTERS + 1}))"
+_SEARCHABLE_TYPES = types_with("searchable")
+_SEARCHABLE_PLACEHOLDERS = ", ".join("?" for _ in _SEARCHABLE_TYPES)
 PASS_SECONDS = 5.0
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _FTS_DDL = """CREATE VIRTUAL TABLE message_search_fts USING fts5(
@@ -93,8 +96,10 @@ def _build_candidates_subquery(expression: str) -> Subquery:
 
 
 def candidate_messages(conn: Connection, query: str) -> Subquery | None:
-    """Return candidate ledger rows, or None for the original LIKE scan.
+    """Return candidate ledger rows for ``types_with("searchable")``, or None.
 
+    Only searchable message types are indexed in FTS5; callers querying custom
+    non-searchable types must bypass FTS5 and read the authoritative ledger.
     MATCH uses quoted *individual trigrams*, never user query syntax. detail=none
     permits only three-character tokens. The original escaped ILIKE remains the
     final authority for adjacency, punctuation, Unicode and literal wildcards.
@@ -113,10 +118,12 @@ def probe_candidates(
 ) -> tuple[Subquery, bool] | None:
     """Return ``(candidates_subquery, is_selective)`` when FTS5 is ready, else ``None``.
 
-    Performs a bounded ``LIMIT (selective_limit + 1)`` probe on ``message_search_fts``
-    so callers can keep selective 3+ char queries on FTS5 while routing high-frequency
-    queries (which would randomly fetch tens of thousands of heap rows before sorting)
-    through the newest-first K-way merge first.
+    Covers ``types_with("searchable")`` only; callers requesting non-searchable
+    types must bypass FTS5. Performs a bounded ``LIMIT (selective_limit + 1)``
+    probe on ``message_search_fts`` so callers can keep selective 3+ char queries
+    on FTS5 while routing high-frequency queries (which would randomly fetch tens
+    of thousands of heap rows before sorting) through the newest-first K-way merge
+    first.
     """
     expression = _prepare_match_expression(conn, query)
     if expression is None:
@@ -214,12 +221,15 @@ def run_batch(engine: Engine, *, cancel_event: Event | None = None) -> str:
             if state.ready != 1:
                 if state.cursor is None:
                     rows = conn.exec_driver_sql(
-                        f"SELECT id, {_TEXT_PREFIX} FROM messages ORDER BY id LIMIT ?", (BATCH_SIZE,)
+                        f"SELECT id, CASE WHEN type IN ({_SEARCHABLE_PLACEHOLDERS}) "
+                        f"THEN {_TEXT_PREFIX} ELSE NULL END FROM messages ORDER BY id LIMIT ?",
+                        (*_SEARCHABLE_TYPES, BATCH_SIZE),
                     ).all()
                 else:
                     rows = conn.exec_driver_sql(
-                        f"SELECT id, {_TEXT_PREFIX} FROM messages WHERE id > ? ORDER BY id LIMIT ?",
-                        (state.cursor, BATCH_SIZE),
+                        f"SELECT id, CASE WHEN type IN ({_SEARCHABLE_PLACEHOLDERS}) "
+                        f"THEN {_TEXT_PREFIX} ELSE NULL END FROM messages WHERE id > ? ORDER BY id LIMIT ?",
+                        (*_SEARCHABLE_TYPES, state.cursor, BATCH_SIZE),
                     ).all()
                 for message_id, content in rows:
                     _index_message(conn, message_id, content)
@@ -228,12 +238,18 @@ def run_batch(engine: Engine, *, cancel_event: Event | None = None) -> str:
                     (rows[-1][0] if rows else state.cursor, int(len(rows) < BATCH_SIZE)),
                 )
             else:
-                rows = conn.exec_driver_sql(f"""
-                    SELECT q.message_id, lower(substr(m.content_text, 1, {MAX_INDEX_CHARACTERS + 1}))
+                rows = conn.exec_driver_sql(
+                    f"""
+                    SELECT q.message_id,
+                           CASE WHEN m.type IN ({_SEARCHABLE_PLACEHOLDERS})
+                                THEN lower(substr(m.content_text, 1, {MAX_INDEX_CHARACTERS + 1}))
+                                ELSE NULL END
                     FROM message_search_dirty AS q
                     LEFT JOIN messages AS m ON m.id = q.message_id
                     ORDER BY q.message_id LIMIT ?
-                """, (BATCH_SIZE,)).all()
+                """,
+                    (*_SEARCHABLE_TYPES, BATCH_SIZE),
+                ).all()
                 for message_id, content in rows:
                     _index_message(conn, message_id, content)
             if cancel_event is not None and cancel_event.is_set():
