@@ -1368,18 +1368,16 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
                 <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                 <span>{t('settings.experimental.contextRewrite.phoneRunningBanner')}</span>
               </span>
-              {blocks.length === 0 && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  className="w-fit"
-                  onClick={handleRefresh}
-                >
-                  <RefreshCw className="size-3.5" aria-hidden="true" />
-                  {t('settings.experimental.contextRewrite.refresh')}
-                </Button>
-              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="w-fit"
+                onClick={handleRefresh}
+              >
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                {t('settings.experimental.contextRewrite.refresh')}
+              </Button>
             </div>
           )}
 
