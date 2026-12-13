@@ -29,7 +29,11 @@ vi.mock('./SettingsPageShell', () => ({
 
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
-import { MIGRATING_SERVICE_READINESS, type ServiceReadiness } from '@/lib/useServiceReadiness';
+import {
+  MIGRATING_SERVICE_READINESS,
+  UNREACHABLE_SERVICE_READINESS,
+  type ServiceReadiness,
+} from '@/lib/useServiceReadiness';
 import { SettingsServicePage } from './SettingsServicePage';
 
 const renderPage = (lng: 'en' | 'zh' = 'en') => {
@@ -246,6 +250,7 @@ describe('database migrating state in Settings > Service', () => {
   it('shows Starting, the exact shared sentence in en and zh, no Start button, and disabled Restart', async () => {
     api.getConfig.mockResolvedValue({ ui: {} });
     statusContext.status = { state: 'starting' } as typeof statusContext.status;
+    statusContext.readiness = MIGRATING_SERVICE_READINESS;
 
     renderPage('en');
     expect(await screen.findByText(en.common.starting)).toBeTruthy();
@@ -261,6 +266,29 @@ describe('database migrating state in Settings > Service', () => {
     expect(screen.getByRole('status').textContent).toBe(zh.common.databaseMigrating);
     expect(screen.queryByRole('button', { name: zh.common.start })).toBeNull();
     expect((screen.getByRole('button', { name: zh.common.restart }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows Starting without the database-migrating sentence for an ordinary non-migrating start', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = { state: 'starting' } as typeof statusContext.status;
+    statusContext.readiness = undefined;
+
+    renderPage('en');
+    expect(await screen.findByText(en.common.starting)).toBeTruthy();
+    expect(screen.queryByText(en.common.databaseMigrating)).toBeNull();
+    expect((screen.getByRole('button', { name: en.common.restart }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('shows Stopped and keeps Start visible when cached status is restarting but readiness is unreachable', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = { state: 'restarting' } as typeof statusContext.status;
+    statusContext.readiness = UNREACHABLE_SERVICE_READINESS;
+
+    renderPage('en');
+    expect(await screen.findByText(en.common.stopped)).toBeTruthy();
+    expect(screen.queryByText(en.common.starting)).toBeNull();
+    expect(screen.queryByText(en.common.databaseMigrating)).toBeNull();
+    expect(screen.getByRole('button', { name: en.common.start })).toBeTruthy();
   });
 
   it('overrides a stale cached running status when readiness reports database_migrating', async () => {

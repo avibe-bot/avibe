@@ -154,10 +154,13 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './com
 import { Button } from './components/ui/button';
 import { StatusDot } from './components/SidebarStatusRow';
 import {
+    MIGRATING_CEILING_MS,
     probeServiceReadiness,
     SERVICE_READINESS_FAST_POLL_MS,
     useServiceReadiness,
 } from './lib/useServiceReadiness';
+
+const SERVICE_STARTING_GATE_CEILING_MS = 2 * 60_000;
 import { legacySettingsRedirectTarget, LEGACY_SETTINGS_REDIRECTS } from './lib/settingsRoutes';
 import { installNavigationMotion } from './lib/navigationMotion';
 import { VoiceInputFallbackNotice } from './components/voice/VoiceInputFallbackNotice';
@@ -399,6 +402,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const observedReadiness = useServiceReadiness();
     const observedReadinessRef = useRef(observedReadiness);
     const prevObservedStateRef = useRef(observedReadiness.state);
+    // Set when a startup/migration gate reaches its wall-clock ceiling so the
+    // follow-up auth check falls back to normal AuthGuard behaviour instead of
+    // re-entering the gate indefinitely.
+    const startupGateTimedOutRef = useRef(false);
     const location = useLocation();
     const guardTarget = location.pathname + location.search;
     // A cold start with a recent confirmed outcome renders the shell from it
@@ -573,6 +580,8 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         // stays through it, and is replaced only by what the check answers.
         const signalAsked = signalRecheckRef.current;
         signalRecheckRef.current = false;
+        const startupGateTimedOut = startupGateTimedOutRef.current;
+        startupGateTimedOutRef.current = false;
         // What a signal asks about is the state after it. A read already on its
         // way may carry the answer from before, so this check never joins one.
         if (signalAsked) invalidateInFlightGets();
@@ -618,7 +627,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 return null;
             }
             if (unavailable) {
-                if (!behindShell && observedReadinessRef.current.migrating) {
+                if (!behindShell && !startupGateTimedOut && observedReadinessRef.current.migrating) {
                     setGuardStatus('service-migrating');
                     return null;
                 }
@@ -706,7 +715,7 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 return;
             }
             if (retryUnavailable) {
-                if (!behindShell && observedReadinessRef.current.migrating) {
+                if (!behindShell && !startupGateTimedOut && observedReadinessRef.current.migrating) {
                     setGuardStatus('service-migrating');
                     return;
                 }
@@ -737,9 +746,12 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             }
             // A 5xx or network error while the service is starting or migrating
             // its database is not an unconfigured instance: stay out of /setup
-            // and re-run the auth/setup check once startup settles.
-            const directStartup = startupErrorKind(error) ?? startupErrorKind(retryFailure);
-            if (directStartup || isUnreachable(error)) {
+            // and re-run the auth/setup check once startup settles (bounded by
+            // the gate ceiling so a hung startup eventually falls back).
+            const directStartup = startupGateTimedOut
+                ? null
+                : (startupErrorKind(error) ?? startupErrorKind(retryFailure));
+            if (!startupGateTimedOut && (directStartup || isUnreachable(error))) {
                 const currentReadiness = observedReadinessRef.current;
                 let startupKind: 'migrating' | 'starting' | null = directStartup
                     ?? (currentReadiness.migrating
@@ -839,8 +851,17 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         if (guardStatus !== 'service-migrating' && guardStatus !== 'service-starting') return undefined;
         let cancelled = false;
         let timer: number | undefined;
+        const startedAt = Date.now();
+        const ceilingMs = guardStatus === 'service-migrating'
+            ? MIGRATING_CEILING_MS
+            : SERVICE_STARTING_GATE_CEILING_MS;
         const poll = async () => {
             if (cancelled) return;
+            if (Date.now() - startedAt >= ceilingMs) {
+                startupGateTimedOutRef.current = true;
+                setAuthCheckVersion((version) => version + 1);
+                return;
+            }
             const probed = await probeServiceReadiness();
             if (cancelled) return;
             if (probed.migrating) {
@@ -851,7 +872,13 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 setAuthCheckVersion((version) => version + 1);
                 return;
             }
-            timer = window.setTimeout(() => void poll(), SERVICE_READINESS_FAST_POLL_MS);
+            const remainingMs = ceilingMs - (Date.now() - startedAt);
+            if (remainingMs <= 0) {
+                startupGateTimedOutRef.current = true;
+                setAuthCheckVersion((version) => version + 1);
+                return;
+            }
+            timer = window.setTimeout(() => void poll(), Math.min(SERVICE_READINESS_FAST_POLL_MS, remainingMs));
         };
         timer = window.setTimeout(() => void poll(), SERVICE_READINESS_FAST_POLL_MS);
         const onWake = () => {

@@ -17,7 +17,7 @@ export function ChatOfflineNotice({ migrating = false }: { migrating?: boolean }
       <div
         role="status"
         data-database-migrating=""
-        className="mx-auto mt-3 flex w-full max-w-[1080px] items-center gap-2 rounded-md border border-edge bg-surface-2 px-3 py-2 text-[12px] text-foreground shadow-elevation-0"
+        className="mx-auto flex w-full max-w-[1080px] items-center gap-2 rounded-md border border-edge bg-surface-2 px-3 py-2 text-[12px] text-foreground shadow-elevation-0"
       >
         <StatusDot tone="connecting" />
         <span>{t('common.databaseMigrating')}</span>
@@ -27,7 +27,7 @@ export function ChatOfflineNotice({ migrating = false }: { migrating?: boolean }
   return (
     <div
       role="status"
-      className="mx-auto mt-3 flex w-full max-w-[1080px] items-center gap-2 rounded-md border border-edge bg-surface-2 px-3 py-2 text-[12px] text-muted shadow-elevation-0"
+      className="mx-auto flex w-full max-w-[1080px] items-center gap-2 rounded-md border border-edge bg-surface-2 px-3 py-2 text-[12px] text-muted shadow-elevation-0"
     >
       <CloudOff aria-hidden className="size-3.5 shrink-0" />
       {t('chat.offline.notice')}

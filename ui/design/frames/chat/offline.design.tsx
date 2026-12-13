@@ -20,7 +20,7 @@ const designFrames = frames([
     height: 120,
     status: 'shipped',
     render: () => (
-      <div className="px-4">
+      <div className="px-4 pt-3">
         <ChatOfflineNotice />
       </div>
     ),
@@ -32,7 +32,7 @@ const designFrames = frames([
     height: 120,
     status: 'shipped',
     render: () => (
-      <div className="px-4">
+      <div className="px-4 pt-3">
         <ChatOfflineNotice migrating />
       </div>
     ),
@@ -44,7 +44,7 @@ const designFrames = frames([
     height: 120,
     status: 'shipped',
     render: () => (
-      <div className="px-3">
+      <div className="px-3 pt-3">
         <ChatOfflineNotice migrating />
       </div>
     ),
@@ -68,7 +68,7 @@ const designFrames = frames([
     height: 140,
     status: 'shipped',
     render: () => (
-      <div className="flex flex-col gap-3 px-3">
+      <div className="flex flex-col gap-3 px-3 pt-3">
         <ChatOfflineNotice />
         <HistoryGapMarker onRetry={noop} />
       </div>

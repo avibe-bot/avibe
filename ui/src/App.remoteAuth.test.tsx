@@ -1122,4 +1122,82 @@ describe('AuthGuard during service startup and database migration', () => {
     renderRoutes();
     expect(await screen.findByText('setup wizard')).toBeTruthy();
   });
+
+  it('caps the service-starting gate at 2 minutes and falls back when startup stays stuck', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/health') return jsonRes({ status: 'ok' }, 200);
+      if (url === '/ready') return jsonRes({ schema_version: 1, product: 'avibe', ready: false, code: 'service_starting' }, 503);
+      return jsonRes({ state: 'starting' }, 200);
+    });
+    const starting503 = Object.assign(new Error('Service starting'), { status: 503, code: 'service_starting' });
+    api.getAuthSession.mockRejectedValue(starting503);
+
+    renderRoutes();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Held on the silent starting gate (not /setup and no migrating sentence).
+    expect(screen.queryByText('setup wizard')).toBeNull();
+    expect(screen.queryByText('common.databaseMigrating')).toBeNull();
+
+    // Still held before 2 minutes.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(118_000);
+    });
+    expect(screen.queryByText('setup wizard')).toBeNull();
+
+    // At 2 minutes: falls back to existing AuthGuard behavior instead of holding forever.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('setup wizard')).toBeTruthy();
+    fetchSpy.mockRestore();
+  });
+
+  it('caps the service-migrating gate at 30 minutes and falls back when a migration hangs', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/health') return jsonRes({ status: 'ok', phase: 'database_migrating' }, 200);
+      if (url === '/ready') return jsonRes({ schema_version: 1, product: 'avibe', ready: false, code: 'database_migrating' }, 503);
+      return jsonRes({ state: 'starting' }, 200);
+    });
+    const migrating503 = Object.assign(new Error('Database migrating'), { status: 503, code: 'database_migrating' });
+    api.getAuthSession.mockRejectedValue(migrating503);
+
+    renderRoutes();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('common.databaseMigrating')).toBeTruthy();
+    expect(screen.queryByText('setup wizard')).toBeNull();
+
+    // Still held right before 30 minutes.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30 * 60_000 - 2_000);
+    });
+    expect(screen.getByText('common.databaseMigrating')).toBeTruthy();
+    expect(screen.queryByText('setup wizard')).toBeNull();
+
+    // At 30 minutes: exits the migrating gate and falls back.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('setup wizard')).toBeTruthy();
+    fetchSpy.mockRestore();
+  });
 });

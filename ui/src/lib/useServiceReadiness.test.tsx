@@ -7,11 +7,18 @@ import { StatusProvider } from '../context/StatusProvider';
 import en from '../i18n/en.json';
 import zh from '../i18n/zh.json';
 import {
+  deriveReadinessFromStatus,
+  isServiceMigratingNow,
+  MIGRATING_CEILING_MS,
   MIGRATING_SERVICE_READINESS,
+  NON_MIGRATING_FAST_POLL_WINDOW_MS,
   probeServiceReadiness,
   resolveServiceDisplayState,
+  RESTARTING_SERVICE_READINESS,
   SERVICE_READINESS_FAST_POLL_MS,
   SERVICE_READINESS_IDLE_POLL_MS,
+  STOPPED_SERVICE_READINESS,
+  UNREACHABLE_SERVICE_READINESS,
   useServiceReadiness,
 } from './useServiceReadiness';
 
@@ -54,13 +61,33 @@ describe('shared database_migrating copy contract', () => {
   });
 });
 
-describe('resolveServiceDisplayState', () => {
+describe('resolveServiceDisplayState and deriveReadinessFromStatus', () => {
   it('lets migrating readiness override a stale cached running status', () => {
     expect(resolveServiceDisplayState({ state: 'running' }, MIGRATING_SERVICE_READINESS)).toEqual({
       isRunning: false,
       isMigrating: true,
       isStarting: true,
     });
+  });
+
+  it('never maps plain /status state=starting to migrating', () => {
+    expect(deriveReadinessFromStatus({ state: 'starting' })).toEqual(RESTARTING_SERVICE_READINESS);
+    expect(deriveReadinessFromStatus({ state: 'starting' }).migrating).toBe(false);
+  });
+
+  it('ignores stale cached starting/restarting/running status when readiness is unreachable or stopped', () => {
+    for (const staleState of ['starting', 'restarting', 'running'] as const) {
+      expect(resolveServiceDisplayState({ state: staleState }, UNREACHABLE_SERVICE_READINESS)).toEqual({
+        isRunning: false,
+        isMigrating: false,
+        isStarting: false,
+      });
+      expect(resolveServiceDisplayState({ state: staleState }, STOPPED_SERVICE_READINESS)).toEqual({
+        isRunning: false,
+        isMigrating: false,
+        isStarting: false,
+      });
+    }
   });
 });
 
@@ -130,7 +157,7 @@ describe('probeServiceReadiness', () => {
     expect(result.elapsedSeconds).toBeNull();
   });
 
-  it('falls back to GET /status state=starting when /ready is unavailable', async () => {
+  it('falls back to restarting (never migrating) on GET /status state=starting when /ready is unavailable', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url === '/health') return jsonResponse({ status: 'ok' }, 200);
@@ -140,8 +167,8 @@ describe('probeServiceReadiness', () => {
     });
 
     const result = await probeServiceReadiness();
-    expect(result.state).toBe('migrating');
-    expect(result.migrating).toBe(true);
+    expect(result.state).toBe('restarting');
+    expect(result.migrating).toBe(false);
   });
 
   it('classifies service_starting as restarting (not migrating)', async () => {
@@ -248,5 +275,130 @@ describe('useServiceReadiness through StatusProvider polling', () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
     expect(statusPolls).toBe(pollsAtReady + 1);
+  });
+
+  it('stops reporting migrating and drops to 30 s idle polling after the 30-minute ceiling', async () => {
+    vi.useFakeTimers();
+    let statusPolls = 0;
+    let hung = true;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/status') {
+        statusPolls += 1;
+        return jsonResponse({ state: hung ? 'starting' : 'running' }, 200);
+      }
+      if (url === '/health') {
+        return jsonResponse(hung ? { status: 'ok', phase: 'database_migrating' } : { status: 'ok' }, 200);
+      }
+      if (url === '/ready') {
+        return hung
+          ? jsonResponse({ schema_version: 1, product: 'avibe', ready: false, code: 'database_migrating' }, 503)
+          : jsonResponse({ schema_version: 1, product: 'avibe', ready: true }, 200);
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const { result, unmount } = renderHook(() => useServiceReadiness(), { wrapper: withStatusProvider });
+    await flushMicrotasks();
+    expect(result.current.migrating).toBe(true);
+    expect(isServiceMigratingNow()).toBe(true);
+
+    // Just before 30 min: still migrating and polling fast.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MIGRATING_CEILING_MS - SERVICE_READINESS_FAST_POLL_MS);
+    });
+    expect(result.current.migrating).toBe(true);
+    expect(isServiceMigratingNow()).toBe(true);
+
+    // At 30 min: stops reporting migrating and drops back to 30 s idle polling.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SERVICE_READINESS_FAST_POLL_MS);
+    });
+    expect(result.current.migrating).toBe(false);
+    expect(result.current.state).toBe('unreachable');
+    expect(isServiceMigratingNow()).toBe(false);
+
+    const pollsAtCeiling = statusPolls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SERVICE_READINESS_IDLE_POLL_MS - 1_000);
+    });
+    expect(statusPolls).toBe(pollsAtCeiling);
+
+    // When the backend finally recovers on the 30 s poll, readiness returns to ready.
+    hung = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(statusPolls).toBe(pollsAtCeiling + 1);
+    expect(result.current.state).toBe('ready');
+    expect(result.current.migrating).toBe(false);
+    unmount();
+    expect(isServiceMigratingNow()).toBe(false);
+  });
+
+  it('bounds fast 2 s polling for unreachable instances to 3 minutes, then falls back to 30 s idle polling', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let statusPolls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input) === '/status') statusPolls += 1;
+      throw new TypeError('Failed to fetch');
+    });
+
+    const { result } = renderHook(() => useServiceReadiness(), { wrapper: withStatusProvider });
+    await flushMicrotasks();
+    expect(result.current.state).toBe('unreachable');
+
+    // Fast-polls through the 3-minute window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NON_MIGRATING_FAST_POLL_WINDOW_MS);
+    });
+    const pollsAtWindowEnd = statusPolls;
+    expect(pollsAtWindowEnd).toBeGreaterThanOrEqual(NON_MIGRATING_FAST_POLL_WINDOW_MS / SERVICE_READINESS_FAST_POLL_MS);
+
+    // Past the window: drops to 30 s idle polling instead of 2 s forever.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SERVICE_READINESS_IDLE_POLL_MS - 1_000);
+    });
+    expect(statusPolls).toBe(pollsAtWindowEnd);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(statusPolls).toBe(pollsAtWindowEnd + 1);
+  });
+
+  it('demotes a stuck non-migrating restarting state to unreachable after 3 minutes so Start recovers', async () => {
+    vi.useFakeTimers();
+    let statusPolls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/status') {
+        statusPolls += 1;
+        return jsonResponse({ state: 'restarting' }, 200);
+      }
+      if (url === '/health') return jsonResponse({ status: 'ok' }, 200);
+      if (url === '/ready') return jsonResponse({ ready: false, code: 'service_unavailable' }, 503);
+      return new Response('', { status: 404 });
+    });
+
+    const { result } = renderHook(() => useServiceReadiness(), { wrapper: withStatusProvider });
+    await flushMicrotasks();
+    expect(result.current.state).toBe('restarting');
+    expect(result.current.migrating).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NON_MIGRATING_FAST_POLL_WINDOW_MS);
+    });
+    expect(result.current.state).toBe('unreachable');
+    expect(result.current.migrating).toBe(false);
+
+    const pollsAtCap = statusPolls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SERVICE_READINESS_IDLE_POLL_MS - 1_000);
+    });
+    expect(statusPolls).toBe(pollsAtCap);
   });
 });

@@ -70,4 +70,25 @@ describe('scheduleUpgradeReload', () => {
       vi.useRealTimers();
     }
   });
+
+  it('supersedes an earlier pending reload when scheduled again', async () => {
+    vi.useFakeTimers();
+    const firstReload = vi.fn();
+    const secondReload = vi.fn();
+    try {
+      scheduleUpgradeReload(firstReload);
+      await vi.advanceTimersByTimeAsync(10_000);
+      scheduleUpgradeReload(secondReload);
+
+      await vi.advanceTimersByTimeAsync(UPGRADE_RELOAD_DELAY_MS - 1);
+      expect(firstReload).not.toHaveBeenCalled();
+      expect(secondReload).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(firstReload).not.toHaveBeenCalled();
+      expect(secondReload).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

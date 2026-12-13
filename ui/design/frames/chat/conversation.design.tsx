@@ -3,10 +3,13 @@
 // named senders of an Organization instance's shared transcript, a message the reader just sent (on
 // screen at once as sending, then the server's row in its place), what waits for a Bot's Turn with
 // "Hide details" on and off, and the phone app drawn edge to edge.
+import en from '@/i18n/en.json';
 import { MIGRATING_SERVICE_READINESS } from '@/lib/useServiceReadiness';
 import { frames } from '../../frame';
 import { IOS_APP_CAPABILITIES, IPHONE_17_PRO, botConversationApi, demoBots, viewer } from '../../shell/fixtures';
 import { UNANSWERED } from '../../shell/network';
+import { copyFor } from '../desktop/instances-fixtures';
+import { settingsConfig } from '../settings/fixtures';
 import { workbenchFixtures } from '../workbench/fixtures';
 import { CHAT_ID, agentSays, at, chatDesktop, chatFixtures, chatPhone, chatRoute, chatSession, message, runningTurn, userSays } from './fixtures';
 
@@ -88,6 +91,14 @@ const shared = [
   agentSays('阻塞项有 2 个：\n\n1. Composer 语音输入在 iOS 上丢第一段（#912）\n2. Show Page 分享弹层在手机上被裁切（#941）\n\n其余 6 项都已合并。', 46),
   userSays('#941 我来修，今天下班前提 PR。', 20, { author_id: 'remote:u_zhou', sender_label: 'zhou@acme.dev' }),
   userSays('好，#912 先标成发版后修复。', 8, { author_id: 'remote:u_me', sender_label: 'me@acme.dev' }),
+];
+
+const englishMigratingMessages = [
+  userSays('Why does Avibe take a few minutes to start right after an upgrade?', 18),
+  agentSays(
+    'Two new SQLite indexes are built during startup. While that runs, Avibe shows this notice instead of Stopped and opens the chat again once ready.',
+    12,
+  ),
 ];
 
 const designFrames = frames([
@@ -314,8 +325,27 @@ const designFrames = frames([
     status: 'shipped',
     route: chatRoute(),
     fixtures: chatFixtures({
-      messages,
+      messages: messages.slice(0, 2),
       extra: { status: { state: 'starting' }, readiness: MIGRATING_SERVICE_READINESS },
+    }),
+    render: chatPhone,
+  },
+  {
+    name: 'database-migrating-phone-en',
+    title: '会话 · 正在更新数据库 · 手机 · 英文',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: chatRoute(),
+    fixtures: chatFixtures({
+      session: { title: 'Upgrade Startup Notes' },
+      messages: englishMigratingMessages,
+      api: { '/api/config': { ...settingsConfig, language: 'en' } },
+      extra: {
+        status: { state: 'starting' },
+        readiness: MIGRATING_SERVICE_READINESS,
+        copy: copyFor(en),
+      },
     }),
     render: chatPhone,
   },

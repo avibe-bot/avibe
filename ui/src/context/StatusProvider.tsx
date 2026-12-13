@@ -3,13 +3,17 @@ import { apiFetch } from '../lib/apiFetch';
 import { onPageReactivated } from '../lib/pageActivity';
 import {
   isFastPollReadiness,
+  MIGRATING_CEILING_MS,
+  NON_MIGRATING_FAST_POLL_WINDOW_MS,
   probeServiceReadiness,
+  publishLiveServiceMigrating,
   READY_SERVICE_READINESS,
   sameServiceReadiness,
   SERVICE_READINESS_FAST_POLL_MS,
   SERVICE_READINESS_IDLE_POLL_MS,
   ServiceReadinessContext,
   STOPPED_SERVICE_READINESS,
+  UNREACHABLE_SERVICE_READINESS,
   type ServiceReadiness,
 } from '../lib/useServiceReadiness';
 import { StatusContext, type RuntimeStatus } from './StatusContext';
@@ -47,8 +51,8 @@ const isDocumentVisible = (): boolean =>
 // by event-driven refreshes (control actions wake the poller; tab focus and
 // visibility changes refresh immediately).
 const IDLE_POLL_MS = SERVICE_READINESS_IDLE_POLL_MS;
-// Poll fast (2 s) whenever the service is migrating, starting/restarting, or
-// unreachable so recovery is noticed promptly without a 45 s cutoff.
+// Poll fast (2 s) while migrating (up to MIGRATING_CEILING_MS) and for the first
+// NON_MIGRATING_FAST_POLL_WINDOW_MS of unreachable or non-migrating restarting states.
 const FAST_POLL_MS = SERVICE_READINESS_FAST_POLL_MS;
 // Short grace window right after a UI-triggered restart/upgrade while the old
 // process may still report "running" before the supervisor cycles it.
@@ -59,6 +63,12 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [health, setHealth] = useState(false);
   const [readiness, setReadiness] = useState<ServiceReadiness>(READY_SERVICE_READINESS);
   const readinessRef = useRef<ServiceReadiness>(READY_SERVICE_READINESS);
+  // Wall-clock bounds for continuous migrating (30 min, matching Desktop) and
+  // unreachable/non-migrating restarting (3 min) so a hung migration or down host
+  // cannot trap surfaces, timers, or 2 s polling indefinitely.
+  const migratingSinceRef = useRef<number | null>(null);
+  const nonMigratingFastSinceRef = useRef<number | null>(null);
+  const fastPollCappedRef = useRef(false);
   const [controlPending, setControlPending] = useState<string | null>(null);
   const controlInFlightRef = useRef(false);
   // Set by the polling effect; lets out-of-effect callers (control actions,
@@ -66,9 +76,38 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // immediately instead of waiting out the current idle interval.
   const wakePollRef = useRef<((enterRestartGrace?: boolean) => void) | null>(null);
 
-  const applyReadiness = useCallback((next: ServiceReadiness) => {
-    readinessRef.current = next;
-    setReadiness((prev) => (sameServiceReadiness(prev, next) ? prev : next));
+  const applyReadiness = useCallback((raw: ServiceReadiness) => {
+    const now = Date.now();
+    let effective = raw;
+    if (raw.migrating) {
+      nonMigratingFastSinceRef.current = null;
+      if (migratingSinceRef.current === null) migratingSinceRef.current = now;
+      if (now - migratingSinceRef.current >= MIGRATING_CEILING_MS) {
+        effective = UNREACHABLE_SERVICE_READINESS;
+        fastPollCappedRef.current = true;
+      } else {
+        fastPollCappedRef.current = false;
+      }
+    } else {
+      migratingSinceRef.current = null;
+      if (raw.state === 'restarting' || raw.state === 'unreachable') {
+        if (nonMigratingFastSinceRef.current === null) nonMigratingFastSinceRef.current = now;
+        if (now - nonMigratingFastSinceRef.current >= NON_MIGRATING_FAST_POLL_WINDOW_MS) {
+          fastPollCappedRef.current = true;
+          if (raw.state === 'restarting') {
+            effective = UNREACHABLE_SERVICE_READINESS;
+          }
+        } else {
+          fastPollCappedRef.current = false;
+        }
+      } else {
+        nonMigratingFastSinceRef.current = null;
+        fastPollCappedRef.current = false;
+      }
+    }
+    readinessRef.current = effective;
+    publishLiveServiceMigrating(effective.migrating);
+    setReadiness((prev) => (sameServiceReadiness(prev, effective) ? prev : effective));
   }, []);
 
   const refreshStatus = useCallback(async (): Promise<RuntimeStatus | null> => {
@@ -182,7 +221,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const nextDelayFor = (readinessState: ServiceReadiness['state']): number => {
       if (isFastPollReadiness(readinessState)) {
         restartGraceUntil = null;
-        return FAST_POLL_MS;
+        return fastPollCappedRef.current ? IDLE_POLL_MS : FAST_POLL_MS;
       }
       if (restartGraceUntil !== null && Date.now() < restartGraceUntil) {
         return FAST_POLL_MS;
@@ -226,7 +265,11 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const refreshNow = (enterRestartGrace = false) => {
-      if (enterRestartGrace) restartGraceUntil = Date.now() + POST_RESTART_GRACE_MS;
+      if (enterRestartGrace) {
+        restartGraceUntil = Date.now() + POST_RESTART_GRACE_MS;
+        nonMigratingFastSinceRef.current = null;
+        fastPollCappedRef.current = false;
+      }
       void tick();
     };
     wakePollRef.current = refreshNow;
@@ -261,6 +304,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => {
       cancelled = true;
       wakePollRef.current = null;
+      publishLiveServiceMigrating(false);
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       stopReactivation();

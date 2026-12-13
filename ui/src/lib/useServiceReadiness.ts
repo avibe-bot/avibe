@@ -3,6 +3,22 @@ import type { RuntimeStatus } from '../context/StatusContext';
 
 export const SERVICE_READINESS_FAST_POLL_MS = 2_000;
 export const SERVICE_READINESS_IDLE_POLL_MS = 30_000;
+/** Match Desktop's 30-minute ceiling so a hung migration never traps surfaces or timers forever. */
+export const MIGRATING_CEILING_MS = 30 * 60_000;
+/** Bound fast 2 s polling for unreachable or non-migrating restarting states before returning to 30 s idle polls. */
+export const NON_MIGRATING_FAST_POLL_WINDOW_MS = 3 * 60_000;
+
+let liveServiceMigrating = false;
+
+/** Publish the active provider's migrating verdict for page-lifetime callbacks (e.g. post-upgrade reload). */
+export function publishLiveServiceMigrating(migrating: boolean): void {
+  liveServiceMigrating = migrating;
+}
+
+/** Read the latest migrating verdict published by `<StatusProvider>`. */
+export function isServiceMigratingNow(): boolean {
+  return liveServiceMigrating;
+}
 
 export type ServiceReadinessState =
   | 'ready'
@@ -54,7 +70,7 @@ export const STOPPED_SERVICE_READINESS: ServiceReadiness = {
   readyCode: null,
 };
 
-const UNREACHABLE_SERVICE_READINESS: ServiceReadiness = {
+export const UNREACHABLE_SERVICE_READINESS: ServiceReadiness = {
   state: 'unreachable',
   migrating: false,
   step: null,
@@ -70,7 +86,7 @@ export const MIGRATING_SERVICE_READINESS: ServiceReadiness = {
   readyCode: 'database_migrating',
 };
 
-const RESTARTING_SERVICE_READINESS: ServiceReadiness = {
+export const RESTARTING_SERVICE_READINESS: ServiceReadiness = {
   state: 'restarting',
   migrating: false,
   step: null,
@@ -94,31 +110,33 @@ export function isFastPollReadiness(state: ServiceReadinessState): boolean {
   return state === 'migrating' || state === 'restarting' || state === 'unreachable';
 }
 
-/** Fallback classification from GET /status when neither /health nor /ready gave a verdict. */
+/** Fallback classification from GET /status when neither /health nor /ready gave a verdict.
+ *  Plain `/status` `state: "starting"` covers ordinary spawns and restarts, never implies a database migration. */
 export function deriveReadinessFromStatus(status: RuntimeStatus | null | undefined): ServiceReadiness {
   const state = status?.state;
   if (state === 'running' || state === 'ready') return READY_SERVICE_READINESS;
-  if (state === 'starting') return MIGRATING_SERVICE_READINESS;
-  if (state === 'restarting') return RESTARTING_SERVICE_READINESS;
+  if (state === 'starting' || state === 'restarting') return RESTARTING_SERVICE_READINESS;
   if (state === 'stopped') return STOPPED_SERVICE_READINESS;
   return READY_SERVICE_READINESS;
 }
 
 /**
- * Resolve what service-status surfaces display, giving live migration/restarting
- * readiness precedence over a stale cached `status.state === 'running'` when
- * `/status` fails while `/health` or `/ready` reports an active startup/migration.
+ * Resolve what service-status surfaces display, giving live readiness precedence
+ * over stale cached `/status` values:
+ * - active migration/restarting overrides a stale cached `status.state === 'running'`
+ * - unreachable/stopped readiness ignores a stale cached `starting`/`restarting`/`running`
+ *   so a lost or failed startup falls back to Stopped and keeps Start reachable.
  */
 export function resolveServiceDisplayState(
   status: RuntimeStatus | null | undefined,
   readiness: ServiceReadiness,
 ): ServiceDisplayState {
   const isMigrating = readiness.migrating;
+  const unreachableOrStopped = readiness.state === 'unreachable' || readiness.state === 'stopped';
   const isStarting = isMigrating
     || readiness.state === 'restarting'
-    || status?.state === 'starting'
-    || status?.state === 'restarting';
-  const isRunning = !isStarting && status?.state === 'running';
+    || (!unreachableOrStopped && (status?.state === 'starting' || status?.state === 'restarting'));
+  const isRunning = !isStarting && !unreachableOrStopped && status?.state === 'running';
   return { isRunning, isMigrating, isStarting };
 }
 
@@ -167,7 +185,8 @@ export interface ProbeServiceReadinessOptions {
  * 1. GET /health optional `phase: "database_migrating"` (unauthenticated, works through tunnels)
  * 2. GET /ready `code: "database_migrating"` / `ready: true` / `service_starting` / `controller_unavailable`
  *    (tolerates optional future `step`/`step_name` and `elapsed_seconds` fields)
- * 3. GET /status `state: "starting"` as the fallback when neither /health nor /ready gave an authoritative verdict.
+ * 3. GET /status `state: "starting"` / `"restarting"` as a neutral `restarting` fallback
+ *    (never `migrating`) when neither /health nor /ready gave an authoritative verdict.
  */
 export async function probeServiceReadiness(
   options: ProbeServiceReadinessOptions = {},
@@ -229,12 +248,15 @@ export async function probeServiceReadiness(
   }
 
   // 3. Fallback to GET /status when /health did not signal migration and /ready did not give a verdict.
+  // Plain `/status` `state: "starting"` can mean an ordinary spawn before readiness settles, so it never
+  // implies `migrating`; only `/health` `phase: "database_migrating"` or `/ready` `code: "database_migrating"` does.
   const status = options.status !== undefined
     ? options.status
     : await fetchStatusFallback();
   if (status?.state === 'running') return READY_SERVICE_READINESS;
-  if (status?.state === 'starting') return healthOk ? { ...MIGRATING_SERVICE_READINESS, healthOk: true } : MIGRATING_SERVICE_READINESS;
-  if (status?.state === 'restarting') return healthOk ? { ...RESTARTING_SERVICE_READINESS, healthOk: true } : RESTARTING_SERVICE_READINESS;
+  if (status?.state === 'starting' || status?.state === 'restarting') {
+    return healthOk ? { ...RESTARTING_SERVICE_READINESS, healthOk: true } : RESTARTING_SERVICE_READINESS;
+  }
   if (status?.state === 'stopped') return STOPPED_SERVICE_READINESS;
   return healthOk ? { ...UNREACHABLE_SERVICE_READINESS, healthOk: true } : UNREACHABLE_SERVICE_READINESS;
 }

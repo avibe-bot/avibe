@@ -4564,7 +4564,9 @@ export const ChatPage: React.FC = () => {
           </div>
         )}
         {(serviceMigrating || offlineSessionId === sessionId) && (
-          <ChatOfflineNotice migrating={serviceMigrating} />
+          <div className="shrink-0 px-3 pt-3 pb-2 md:px-8">
+            <ChatOfflineNotice migrating={serviceMigrating} />
+          </div>
         )}
         <ToolRewriteProvider
           bootstrapConfig={cachedBootstrapConfig}

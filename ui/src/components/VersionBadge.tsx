@@ -12,7 +12,7 @@ import { VersionChip } from './VersionChip';
 import { cn } from '@/lib/utils';
 import { setConfigField } from '@/lib/configMutations';
 import { scheduleUpgradeReload } from '../lib/upgradeReload';
-import { useServiceReadiness } from '../lib/useServiceReadiness';
+import { isServiceMigratingNow, useServiceReadiness } from '../lib/useServiceReadiness';
 import { reportNativePageReloadReason } from '../lib/native';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
@@ -83,11 +83,7 @@ export const VersionBadge: React.FC<{
   const statusContext = React.useContext(StatusContext);
   const { migrating: serviceMigrating } = useServiceReadiness();
   const serviceMigratingRef = React.useRef(serviceMigrating);
-  const cancelUpgradeReloadRef = React.useRef<(() => void) | null>(null);
   const remoteReconnectControllerRef = React.useRef<{ pause: () => void; resume: () => void } | null>(null);
-  React.useEffect(() => () => {
-    cancelUpgradeReloadRef.current?.();
-  }, []);
   React.useEffect(() => {
     serviceMigratingRef.current = serviceMigrating;
     if (serviceMigrating) remoteReconnectControllerRef.current?.pause();
@@ -600,14 +596,13 @@ export const VersionBadge: React.FC<{
         if (result.ok && result.restarting) {
           setRestarting(true);
           statusContext?.notifyRestarting?.();
-          cancelUpgradeReloadRef.current?.();
-          cancelUpgradeReloadRef.current = scheduleUpgradeReload(
+          scheduleUpgradeReload(
             () => {
               reportNativePageReloadReason('upgrade_reload');
               window.location.reload();
             },
             undefined,
-            { isMigrating: () => serviceMigratingRef.current },
+            { isMigrating: isServiceMigratingNow },
           );
         } else if (result.ok) {
           void checkVersion(true);
@@ -656,14 +651,13 @@ export const VersionBadge: React.FC<{
     setRestartRefused(false);
     try {
       await statusContext.control('restart');
-      cancelUpgradeReloadRef.current?.();
-      cancelUpgradeReloadRef.current = scheduleUpgradeReload(
+      scheduleUpgradeReload(
         () => {
           reportNativePageReloadReason('upgrade_reload');
           window.location.reload();
         },
         undefined,
-        { isMigrating: () => serviceMigratingRef.current },
+        { isMigrating: isServiceMigratingNow },
       );
     } catch (error) {
       console.error('Failed to restart Avibe:', error);
