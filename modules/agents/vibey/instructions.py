@@ -15,7 +15,7 @@ import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional, Sequence
+from typing import Optional, Sequence
 
 from core.agent_core.harness.context import escape
 
@@ -215,10 +215,7 @@ def file_frame(path: str) -> tuple[str, str]:
     return f'\n\n<project_instructions path="{_attribute(path)}">\n', "\n</project_instructions>"
 
 
-def project_context(
-    files: Sequence[InstructionFile], *, components: dict[str, str] | None = None,
-    replacements: Mapping[str, str] | None = None,
-) -> str:
+def project_context(files: Sequence[InstructionFile], *, components: dict[str, str] | None = None) -> str:
     """The ``<project_context>`` section, at most ``LIMIT`` bytes, all of it counted; with no file, only ``SUBTREE``.
 
     The room goes first to the global file, then to the files from the cwd upward, so the most specific one is the last
@@ -237,13 +234,7 @@ def project_context(
         start, end = file_frame(file.path)
         room = left - _bytes(start) - _bytes(end)
         text, size = file.content, file.byte_size
-        if replacements and file.path in replacements:
-            # A Session edit is not on disk. Never cut it and suggest reading the file
-            # for the rest. Keep the real file size for the omission notice below.
-            text = replacements[file.path]
-            if _bytes(text) > room:
-                continue
-        elif size > room or _bytes(text) > room:
+        if size > room or _bytes(text) > room:
             # The notice's own bytes come out of the room first; its count can only shrink after the cut.
             room -= _bytes("\n" + TRUNCATED.format(shown=max(room, 0), size=size))
             if room <= 0:

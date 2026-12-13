@@ -6,7 +6,7 @@ import json
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_core.harness.projection import context_view, open_tool_calls
-from storage import agent_events_service, agent_transcript, prompt_overrides, restore_points
+from storage import agent_events_service, agent_transcript, restore_points
 from storage.context_boundary import Boundary
 from storage.context_versions import PointError, capture, decode, settled
 from storage.models import session_cache_state, session_digests
@@ -34,7 +34,6 @@ def activate(conn, session, seq, version_id, document, view):
     # Acquire before eviction: the target itself may be the oldest auto.
     link = agent_transcript.fork_link(conn, sid)
     restore_points.pin(conn, sid, Boundary(sid, seq, event["id"], version_id), source=link[0] if link else sid)
-    prompt_overrides.restore(conn, sid, tuple(prompt_overrides.Override(**r) for r in document.get("overrides", ())))
     metadata = json.loads(session["metadata_json"] or "{}")
     if "rewrite" in document or "context_edited" in metadata:
         metadata.pop("context_edited", None)
@@ -60,7 +59,6 @@ def switch(engine: Engine, sid: str, point_id: str, *, save_present: bool) -> di
         version_id = target["version_id"]
         body = conn.exec_driver_sql("SELECT body FROM context_versions WHERE id=?", (version_id,)).scalar_one()
         document, entries = decode(version_id, body)
-        overrides = prompt_overrides.list_overrides(conn, sid)
         view = context_view(entries)
         if open_tool_calls(entries):
             raise PointError("unavailable")
@@ -72,7 +70,7 @@ def switch(engine: Engine, sid: str, point_id: str, *, save_present: bool) -> di
     with engine.begin() as conn:
         conn.exec_driver_sql("BEGIN IMMEDIATE")
         session = restore_points.check_head(conn, sid, head)
-        if _point(conn, sid, point_id) != target or prompt_overrides.list_overrides(conn, sid) != overrides:
+        if _point(conn, sid, point_id) != target:
             raise PointError("stale_head")
         saved = None
         needs_save = present is not None and not any(p["version_id"] == present.id for p in restore_points.points(conn, sid))

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from sqlalchemy.engine import Connection
 
 from core.agent_core.harness.projection import context_view, open_tool_calls
-from storage import agent_transcript, carry_projection, context_boundary, prompt_overrides, restore_points
+from storage import agent_transcript, carry_projection, context_boundary, restore_points
 from storage.agent_runtime_transcript import read_runtime
 from storage.context_versions import Head, PointError, display_head
 
@@ -41,8 +41,8 @@ def head(conn: Connection, sid: str) -> Head:
     return Head(agent_transcript._next_context_seq(conn, sid) - 1, carry.identity, display_head(conn, sid))
 
 
-def read(conn: Connection, sid: str, expected: Head, overrides: tuple[prompt_overrides.Override, ...]):
-    if head(conn, sid) != expected or prompt_overrides.list_overrides(conn, sid) != overrides:
+def read(conn: Connection, sid: str, expected: Head):
+    if head(conn, sid) != expected:
         raise PointError("stale_head")
     runtime, _ = read_runtime(conn, sid)
     if open_tool_calls(runtime.entries):

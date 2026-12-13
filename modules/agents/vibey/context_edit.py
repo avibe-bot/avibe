@@ -18,7 +18,6 @@ from core.agent_core.messages import (
 )
 from modules.agents.vibey.system_blocks import SystemBlock, SystemBlocks
 from storage.context_versions import PointError
-from storage.prompt_overrides import Override
 
 
 @dataclass(frozen=True, repr=False)
@@ -61,7 +60,7 @@ class Block:
 
     def detail(self) -> dict:
         if self.system:
-            return {"text": self.system.text, "edit_text": self.system.edit_text}
+            return {"text": self.system.text}
         return {"parts": [part for _, _, part in self._parts()]}
 
     def describe(self, query: str) -> dict | None:
@@ -69,10 +68,10 @@ class Block:
         data = self.detail()
         if source:
             body = source.text
-            editable = source.edit_text is not None
+            editable = False
             names = [source.label, source.source_path or ""]
             extra = {"label": source.label, "hint": source.hint, "source_path": source.source_path,
-                     "origin": source.origin}
+                     "origin": source.origin, "source_kind": source.source_kind}
         else:
             parts = data["parts"]
             if not parts:  # private-only assistant message
@@ -84,7 +83,7 @@ class Block:
             extra = {"tools": [part["name"] for part in parts if part["type"] in ("call", "hosted")]}
         if query and not any(query in value.casefold() for value in (self.kind, *names, body)):
             return None
-        return {"id": self.id, "kind": self.kind, "editable": editable, "locked": bool(source and not editable),
+        return {"id": self.id, "kind": self.kind, "editable": editable, "locked": source is not None,
                 "preview": body[:160], "chars": len(body), "estimated_tokens": self.tokens, **extra}
 
     @property
@@ -146,7 +145,6 @@ class Insertion:
 @dataclass(frozen=True, repr=False)
 class Plan:
     conversation: list[Block | Insertion]
-    overrides: tuple[Override, ...]
     warnings: list[dict]
     tokens: int
     total: int
@@ -172,15 +170,15 @@ def plan(system: SystemBlocks, history: list[Block], changes: list) -> Plan:
     _check(len(changes) <= 1024, "limit")
     _check(sum(len(c["text"].encode("utf-8", "surrogatepass")) for c in changes
                if isinstance(c, dict) and isinstance(c.get("text"), str)) <= 4_000_000, "limit")
-    sources = {item.id: item for item in system.blocks}
-    overrides = {item.block_id: item for item in system.overrides}
+    locked = {item.id for item in system.blocks}
     addressable = {block.id for block in history if block.visible}
     deleted = set()
     replacements = defaultdict(dict)
     before = defaultdict(list)
-    updates = set()
     for change in changes:
         _check(isinstance(change, dict))
+        for target in (change.get("id"), change.get("before")):
+            _check(not isinstance(target, str) or target not in locked, "locked_block")
         op = change.get("op")
         if op == "insert":
             _check(set(change) == {"op", "before", "role", "text"})
@@ -190,22 +188,8 @@ def plan(system: SystemBlocks, history: list[Block], changes: list) -> Plan:
             before[anchor].append(Insertion(role, _body(change)))
             continue
         key = change.get("id")
-        _check(isinstance(key, str) and key not in deleted and key not in updates)
-        if key in sources or key in overrides:
-            _check(key not in sources or sources[key].edit_text is not None, "locked_block")
-            updates.add(key)
-            if op == "clear":
-                _check(set(change) == {"op", "id"} and key in overrides)
-                del overrides[key]
-                continue
-            _check(key in sources and op in ("replace", "delete"))
-            _check(set(change) == ({"op", "id", "text"} if op == "replace" else {"op", "id"}))
-            try:
-                overrides[key] = Override(key, "replace" if op == "replace" else "remove",
-                                          _body(change) if op == "replace" else None, "preview")
-            except ValueError as error:
-                raise PointError(str(error)) from None
-        elif op == "delete":
+        _check(isinstance(key, str) and key not in deleted)
+        if op == "delete":
             _check(set(change) == {"op", "id"} and key in addressable and key not in replacements)
             deleted.add(key)
         else:
@@ -214,23 +198,14 @@ def plan(system: SystemBlocks, history: list[Block], changes: list) -> Plan:
             _check(type(part) is int and part >= 0 and part not in replacements[key])
             replacements[key][part] = _body(change)
 
-    proposed = tuple(overrides.values())
-    prefix = system.candidate(proposed) if updates else system.selected
-    if updates:
-        # Never silently omit an existing rendered replacement to fit a new one.
-        # An inert edit can also mean the selected warm snapshot still
-        # mentions a source that has since disappeared or become empty.
-        for key in prefix.inert_ids:
-            if key in updates or key not in system.inert_ids:
-                omitted = any(c.id == key and c.path and c.content for c in prefix.components)
-                raise PointError("limit" if omitted else "stale_head")
+    prefix = system.selected
     native = {
         name: HostedToolRoute(mode="native", replay=False, declaration=raw["declaration"], include=tuple(raw["include"]))
         for name, raw in prefix.hosted.items() if raw["mode"] == "native"
     }
     total = request_tokens(prefix.system, prefix.tools, (), native)
-    unchanged = 0 if updates else total
-    changed = bool(updates)
+    unchanged = total
+    changed = False
     ordered = []
     warnings = []
     for block in history:
@@ -270,7 +245,5 @@ def plan(system: SystemBlocks, history: list[Block], changes: list) -> Plan:
             warnings.append({"code": "adjacent_role", "index": position, "role": role})
         previous = "tool_result" if isinstance(item, Block) and len(item.messages) > 1 else role
         position += 1
-    # Before the first Turn or just after a reset, system-only edits need
-    # no conversation. Never allow deleting the entire existing conversation.
-    _check(position > 0 or not history)
-    return Plan(ordered, proposed, warnings, total - unchanged, total)
+    _check(position > 0)
+    return Plan(ordered, warnings, total - unchanged, total)

@@ -44,7 +44,7 @@ def _page(blocks, payload):
 def _read(engine, sid, expected, system, action, payload):
     with engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
-        view, version_id, points = store.read(conn, sid, expected, system.overrides)
+        view, version_id, points = store.read(conn, sid, expected)
     base = base_head(sid, expected, version_id, system)
     if "base_head" in payload and payload["base_head"] != base:
         raise PointError("stale_head")
@@ -69,10 +69,7 @@ def _read(engine, sid, expected, system, action, payload):
         if not block:
             raise PointError("not_found")
         return {**result, "id": key, "kind": block.kind, **block.detail()}
-    return {**result, **_page(blocks, payload), "overrides": [
-        {"id": edit.block_id, "action": edit.action, "inert": edit.block_id in system.inert_ids}
-        for edit in system.overrides
-    ]}
+    return {**result, **_page(blocks, payload)}
 
 
 async def handle(manager, data: dict) -> dict:
@@ -82,13 +79,13 @@ async def handle(manager, data: dict) -> dict:
         if action == "save" and not CONTEXT_EDIT_ENABLED:
             raise PointError("feature_off")
         fields = {"list": {"query", "offset", "limit"}, "detail": {"id"}, "preview-edit": {"changes"},
-                  "save": {"changes", "save_overrides"}}
+                  "save": {"changes"}}
         if (not isinstance(action, str) or action not in fields or not isinstance(payload, dict) or
                 set(payload) - fields[action] - {"base_head"} or not isinstance(sid, str) or not sid):
             raise PointError("invalid_payload")
         if "base_head" in payload and (not isinstance(payload["base_head"], str) or not payload["base_head"].strip()):
             raise PointError("invalid_payload")
-        if action == "save" and (not {"base_head", "changes"} <= payload.keys() or type(payload.get("save_overrides")) is not bool):
+        if action == "save" and set(payload) != {"base_head", "changes"}:
             raise PointError("invalid_payload")
         engine = manager._sqlite_engine()
 

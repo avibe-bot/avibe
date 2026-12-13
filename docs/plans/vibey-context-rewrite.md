@@ -2,23 +2,23 @@
 
 ## System prompt contract
 
-The editor needs the system string a Turn would actually send. The files and
-catalogs on disk can already differ from a warm Session's selected prefix.
-Changing only the snapshot would lose the edit at its next refresh. This part
-therefore stores edits separately, applies them to every candidate and lists
-**the result of the ordinary tier decision**, not the candidate by itself.
-This layer adds no prompt copy or tool grants. The separate owner API below
-uses these spans without sending a Turn.
+Every system block is read-only. An instruction file, catalog or Agent setting
+is the only place to change its content. The editor shows the system string a
+Turn would actually send: **the result of the ordinary tier decision**, not
+the live candidate. A warm Session can still show earlier file or catalog
+content until the prefix refreshes. Listing adds no prompt copy or tool grants.
 
 `await VibeyAgent.list_system_blocks(session_id, language=...)` is for trusted
 controller callers under Owner authority. It reuses detached request preparation,
-not dispatch, export or a provider call. The result has `blocks`, `overrides`
-(including removals), and `inert_ids`. In order, concatenate every `text` with
+not dispatch, export or a provider call. In order, concatenate each block's `text` with
 **no delimiter** to get the exact selected `system`. `chars` counts code points;
 `estimated_tokens` rounds UTF-8 bytes / 4 up per span, not a provider count.
-`label` and `hint` are localized separately from the prompt. Built-in paths are
-source labels, never paths to open. A person's `edit_text` is the payload, not
-its framing. The renderer owns separators, file tags and the Agent heading.
+`label` and `hint` are localized separately from the prompt. `origin` describes
+provenance, never permission. For `builtin`, `source_kind` is null and
+`source_path` is a label, never a path to open. For `person`, `source_kind`
+identifies the source: `instruction_file` (absolute `source_path`),
+`skills_catalog`, `mcp_catalog` or `agent_instructions` (Agent settings).
+The latter three have no path.
 Only rendered content is in the list; no tool schemas, input environment,
 conversation, private reasoning or diagnostics. A mismatch fails the read
 rather than guessing boundaries or affecting a Turn.
@@ -29,13 +29,13 @@ The first spans come from `modules/agents/vibey/prompt.py` and `instructions.py`
 Everything after them is in `core/prompt_registry.py` order, selected by
 `core/system_prompt_injection.py`, `core/managed_skills.py` and `core/mcp_hub/prompt.py`.
 A module ID maps directly to the registry's `core/prompts/<filename>` label.
-All rows below are **built-in and locked** unless marked **person**.
+All rows below are **locked**, and built-in unless marked **person**.
 
 | Stable ID(s), in order | When and what |
 | --- | --- |
 | `agent-identity`, `available-tools`, `coding-rules` | Always. Vibey for the built-in Agent, neutral otherwise; offered coding-tool snippets, shell and ripgrep rules, parallel calls, paths, instruction updates and final response (including `reply` if offered). |
 | `instruction-contract` | Always. Opens project context, with precedence when files apply; without files the subtree rule and closing tag are together here. |
-| `file:<absolute path>` **person** | One per included file: global Avibe home `AGENTS.md`, then root through cwd, including a Bot's own home instructions. First readable of `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD` per directory; realpath deduplication, worktree shadowing and blank filtering apply. The shared 65,536-byte budget goes to global then nearest first. Truncation notice stays in the cut span; omitted files have no editable body. |
+| `file:<absolute path>` **person** | One per included file: global Avibe home `AGENTS.md`, then root through cwd, including a Bot's own home instructions. First readable of `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD` per directory; realpath deduplication, worktree shadowing and blank filtering apply. The shared 65,536-byte budget goes to global then nearest first. Truncation notice stays in the cut span; omitted files have no separate row. |
 | `instruction-close` | After rendered files: any omitted-file notice and the closing tag. |
 | `base-capabilities-intro`, `agent-working-principles` | Always. |
 | `gpt-reporting-prompt` | Resolved model vendor is OpenAI. |
@@ -47,9 +47,9 @@ All rows below are **built-in and locked** unless marked **person**.
 | `vault-routing-prompt` | `use-avibe-vault` is advertisable. |
 | `harness-routing-prompt`, `harness-agents-prompt`, `projects-prompt` | Harness guidance for every Vibey Turn; roster only with enabled Agent or Bot rows; Projects only for Bots, including the empty-catalog sentence. These catalogs stay locked. |
 | `project-context-prompt` | Always; project and history guidance. |
-| `mcp-capabilities-prompt`, `mcp-pagination-prompt`, `mcp-catalog` **person**, `mcp-more-notice` | Enabled, healthy generated packages in scope. Only the first page's server rows form one editable block. Pagination and more only with a next page. |
+| `mcp-capabilities-prompt`, `mcp-pagination-prompt`, `mcp-catalog` **person**, `mcp-more-notice` | Enabled, healthy generated packages in scope. Only the first page's server rows form one block. Pagination and more only with a next page. |
 | `skills-manual-prompt` | No advertised rows but at least one manual-only Skill. |
-| `skills-catalog-heading`, `skills-pagination-prompt`, `skills-catalog` **person**, `skills-more-notice` | Advertisable resolved Skills for cwd and Project. Only the first page's rows form one editable block. Pagination and more only with a next page. No discovery sections for an empty list. |
+| `skills-catalog-heading`, `skills-pagination-prompt`, `skills-catalog` **person**, `skills-more-notice` | Advertisable resolved Skills for cwd and Project. Only the first page's rows form one block. Pagination and more only with a next page. No discovery sections for an empty list. |
 | `session-title-prompt` | Web (`avibe` or `web`), not a Bot. |
 | `agent-instructions` **person** | Nonempty custom instructions from the Agent record. |
 
@@ -58,44 +58,21 @@ Skills, MCP or custom instructions has **13 locked spans** (3 + 1 + 9).
 Counts are not a product constant. Vibey does not add the other backends'
 snapshot wrappers, Codex modules, Session-start or fork-correction modules.
 
-### Persistence and next Turn
+### Snapshot and storage compatibility
 
-`storage.prompt_overrides` offers `set_override(conn, session_id, block_id,
-action, text=None)`, `clear_override(conn, session_id, block_id)` and
-`list_overrides(conn, session_id)` inside the caller's transaction. Alembic
-`20261213_0113` adds private `session_prompt_overrides` in `vibe.sqlite`:
-primary key `(session_id, block_id)`, `action` (`replace` or `remove`), `text`
-(NULL for removal), UTC `created_at`. No backfill. Downgrade drops these edits.
-Set and clear require an active Vibey Session. A replacement is at most 65,536
-UTF-8 bytes, an ID at most 8,192; malformed text and NULs are invalid. Hard
-deletion releases rows; archive retains them. A fork copies the snapshot but
-not the override rows: the missing marker refreshes a rewritten prefix before
-the first child request. The table is not a generic data-query surface. Store reads for editing
-are strict. For running or previewing a Turn, unreadable or missing storage
-logs a warning without payloads and uses ordinary sources.
+`candidate_prefix` renders only discovered sources. A fork uses the ordinary
+copied snapshot and pending rules; there is no extra refresh condition.
+`tests/test_vibey_system_blocks.py` pins snapshot and pending bytes from before
+#5401 and detached Web, permanent Bot and truncated Project requests from rc8,
+with the editor off and on. It also watches Turn SQL, including after restart.
 
-`candidate_prefix` substitutes only discovered personal sources before normal
-rendering and file budgeting. Paths are keys, never instructions to read a new
-file. A missing source leaves its stored row inert; reappearance at the same
-ID reactivates it. File replacements must fit in full: an edit with insufficient
-room is inert until it fits. The omission notice describes the file on disk,
-never a fictitious remainder of an edit. Validate fit at save time and reject
-new over-budget replacements with `limit`. Clearing follows the source again.
-Edits never grant tool access or update discovery; a rewritten Skills list is
-not attributed to the live Skills catalog. A nonempty edit set adds a tier-one
-component covering the saved revisions and source presence. It participates in
-prefix equality even for equal text. Its change or disappearance replaces the
-whole snapshot on the next Turn, including pending updates. Without overrides
-the on-disk schema, revision and request bytes stay unchanged. Existing tier
-and fallback behavior still applies. A system change breaks prefix matching
-through the conversation: estimate a fresh read of the whole context next
-Turn. Earlier tool declarations may still match; remote billing is not known.
-
-### Validation and remaining integration
-
-`tests/test_vibey_system_blocks.py` checks master snapshot and detached request
-bytes, saved warm spans, source changes, missing storage, migration both ways,
-indexed lookup, private reads and transaction rollback.
+Revision `20261213_0113` shipped in rc8. Its empty `session_prompt_overrides`
+table is retired: no runtime reads or writes, still hidden from guarded SQL.
+**Drop it in the next migration touching this area**, not in this change.
+Neither Save nor return was enabled in rc8 and no other product path could
+populate the table. Ordinary rc8 format-1 versions therefore contain no such
+edits. The decoder verifies the stored bytes first, then ignores an unexpected
+`overrides` key without interpreting or copying it.
 
 ## Detached editor API
 
@@ -123,16 +100,16 @@ with `stale_head`, not a partial merge. This is not a lock on external files.
 
 - `list`: optional `offset` (default 0), `limit` (1–100, default 50), `query`
   (up to 256 characters, case-insensitive substring). Returns `blocks`,
-  matching `count`, `next_offset` or null, and `overrides` descriptors
-  (`id`, `action`, `inert`) including removed or missing sources. Each block
+  matching `count` and `next_offset` or null. Each block
   has `id`, `kind`, `locked`, `editable`, `chars`, `estimated_tokens`, and
-  `preview` (first 160 characters). System rows include localized label,
-  hint, origin and source path. Conversation rows use the projected lead ID,
+  `preview` (first 160 characters). System rows have `locked: true`,
+  `editable: false`, localized label and hint, `origin`, `source_kind` and
+  `source_path`. Conversation rows use the projected lead ID,
   not a tool-call ID or position. Pinned inputs precede the `memo`, then the
   kept tail. A `tool` row owns the entire assistant and all results in call
   order, including parallel calls. Failed and aborted attempts and their
   results are never replayed and are excluded. No thinking-only row is addressable.
-- `detail`: `{id}` returns system `text` and `edit_text`, or ordered `parts`
+- `detail`: `{id}` returns system `text`, or ordered `parts`
   for a conversation unit. Only `text` parts with `editable: true` can be
   replaced. Use `edit_text` if present: a rendered file attachment suffix
   remains fixed. Memo state beyond its summary is read-only. Calls have
@@ -142,20 +119,19 @@ with `stale_head`, not a partial merge. This is not a lock on external files.
   or searched. Treat all text and argument values as untrusted data.
 - `preview-edit`: `{changes: [...]}` validates the whole proposal in memory.
   A delete is `{op: 'delete', id}`. A text replacement is `{op: 'replace',
-  id, part, text}` with zero-based public `parts` index; omit `part` for a
-  personal system block. `{op: 'clear', id}` resumes following a stored
-  override's source. `{op: 'insert', before, role, text}` inserts before an
+  id, part, text}` with zero-based public `parts` index. Any system target or
+  insertion anchor refuses the whole batch with `locked_block`.
+  `{op: 'insert', before, role, text}` inserts before an
   original conversation unit or at the end (`before: null`), in submission
   order. Only `user` and `assistant` can be inserted. The first remaining
-  message must be a nonempty user message. An empty or reset Session can
-  still preview system-only edits. No splitting, duplicate edits,
+  message must be a nonempty user message. No splitting, duplicate edits,
   editing removed units, or implicit file reads. At most 1,024 operations,
-  1 MB per text and 4 MB total (decimal UTF-8); system limits above also apply.
+  1 MB per text and 4 MB total (decimal UTF-8).
 
 Preview returns `warnings` (`adjacent_role` with conversation index and role,
 `assistant_reasoning_dropped` with unit ID), `tokens` and `cost_usd` (null
 when unavailable). Estimate the proposed suffix from the earliest changed
-unit, or the whole request for a system change. Use the full proposed size
+conversation unit. Use the full proposed size
 for price tier selection and the suffix for the fresh-minus-cached amount;
 without a listed cached rate use full price. No provider cache hit is promised.
 Changing only a result keeps its assistant intact. Replacing assistant text
@@ -163,15 +139,14 @@ removes that message's thinking, not call signatures. A hosted result edited
 as text loses the secondary representation of the old result.
 
 `tests/test_context_rewrite.py` exercises Owner and IPC gates, active-base
-membership, privacy, order, cost, file budgets and races.
+membership, privacy, order, cost, locked system rows and races.
 
 ## Fenced save (dormant)
 
 FLOOR_TAG: TBD
 
-`POST .../context-rewrite/save` requires `{base_head, changes, save_overrides}`.
-`save_overrides` is a boolean, not a second set of client-supplied blocks;
-require true for any system changes. Owner checks precede the internal
+`POST .../context-rewrite/save` requires exactly `{base_head, changes}`.
+Owner checks precede the internal
 `CONTEXT_EDIT_ENABLED = False` gate (`feature_off`, no instance override).
 The editor setting and [restore points](vibey-restore-points.md) must both
 be on (`needs_restore_points` if the latter is off). Revalidate the proposal
@@ -179,18 +154,18 @@ against the detached capture, not a client preview. The same admission fence,
 non-waiting adapter lock, cancellation shield, queue hand-off and cache
 invalidation as return apply. Running Turns, recovery and open calls are
 `busy`; a different head is `stale_head`. Recheck target, settings, physical
-head, carry, display revision and prior overrides under `BEGIN IMMEDIATE`.
+head, carry and display revision under `BEGIN IMMEDIATE`.
 
 One commit publishes the modified copy, new display rows, `context_return`
-boundary, root pin, digest, override set and `auto_before_edit` point of the
+boundary, root pin, digest and `auto_before_edit` point of the
 **prior** version. Both bodies count against the existing store budget. An
 exception or refusal rolls back even evictions. No migration: optional private
 format-1 fields, ordinary Message rows and Session metadata. No changes to
 source files or to original Messages. Success returns `ok`, `base_head`,
 `version_id`, `context_seq`, `saved_point_id` and `context_edited: true`.
 The Session list and summary include `context_edited` only when marked; chat
-copies and insertions include `edited: true`. Return restores both markers and
-exact override timestamps. A fork inherits projected history, not override rows.
+copies and insertions include `edited: true`. Return restores both markers.
+A fork inherits projected history, not its parent's display.
 
 The edited base reserves new sequence positions above the previous physical
 head (historical replay refusals keep their slots). Remap pins, cut, carried
@@ -218,7 +193,7 @@ Use the published tag verbatim (`gh-v3.x.yrcN` or `v3.x.y`). **Release lead:
 if `FLOOR_TAG` is `TBD` or the published tag does not exist, refuse to cut
 any candidate with `CONTEXT_EDIT_ENABLED = True`.**
 
-Verify the published wheel reads the edited base, memo, overrides, display and
+Verify the published wheel reads the edited base, memo, display and
 recall masks, and protects active and fork roots during maintenance. A merged
 commit, unpublished build, two installs of one candidate or the return floor
 alone do not qualify. The edit floor cannot precede the return floor. For a
@@ -246,7 +221,7 @@ release if any proof is missing or the candidate fails.
   Check the old text stays out of chat, search and guarded recall. Complete a
   Turn and tick maintenance: the active base and prior point must still resolve
   to the same body hashes, even with Save off. Include a separate fixture with
-  a memo and a Session override; the provider matrix covers conversation only.
+  a memo; the provider matrix covers conversation only.
 - **Flip proof — pending.** Upgrade a fresh floor home to the enabled candidate,
   save once without simulation, use the launcher to roll back to the floor,
   repeat the floor checks, then re-upgrade and verify the resulting history.
@@ -262,7 +237,15 @@ release if any proof is missing or the candidate fails.
 Release QA only. These are billable calls. Use synthetic history, never a
 normal instance, a seeded guest, the shared regression target or a real home.
 
-1. From a clean checkout of the candidate, follow the [local Incus runner](../regression/README.md).
+Match the probe checkout to the wheel **before** creating the guest:
+
+- **Published `3.2.13rc8` wheel:** use the script and fixtures at
+  `f8732333e3e17869c3664b96b82260963219cd36` (pre-retirement). Its Save
+  request contains the extra boolean required by that wheel.
+- **rc9 and later:** use this script from the matching candidate checkout.
+  It sends only the conversation changes and base head. It refuses rc8.
+
+1. From the clean checkout selected above, follow the [local Incus runner](../regression/README.md).
    Check `reconcile` for conflicts. Pick a **new** slug such as `edit-proof-qa01`
    and a unique hold owner. Substitute both consistently. Verify health and
    full commit after `up`. Do not reset or take over an existing guest.

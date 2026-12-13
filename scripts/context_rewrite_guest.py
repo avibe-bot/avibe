@@ -81,6 +81,9 @@ def argument_parser():
 def options(argv):
     args = argument_parser().parse_args(argv)
     require(re.fullmatch(r'https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:/[a-zA-Z0-9._~-]+)*/?', args.base_url))
+    # The published rc8 wheel requires the pre-retirement probe at f8732333.
+    # install_fixture also requires an exact match with the installed wheel.
+    require(args.version != '3.2.13rc8')
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', args.model))
     return args
 
@@ -328,7 +331,6 @@ async def exercise(args, engine, turns, client, endpoint, case, phase):
     if op == 'insert':
         require('adjacent_role' in warnings)
     phase('save')
-    payload['save_overrides'] = False
     guard(args)
     scope = nullcontext()
     if args.simulate_flip:
