@@ -376,11 +376,11 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
             data-restore-point-id={point.id}
             className={clsx(
               'group relative flex items-center gap-3 rounded-lg pr-2 transition-colors',
-              isPhone ? 'min-h-[58px] pl-2' : 'min-h-[48px] pl-1.5',
+              isPhone ? 'min-h-14 pl-2' : 'min-h-12 pl-1.5',
               isSelected
                 ? 'bg-mint-soft/70'
                 : point.current
-                  ? 'bg-mint/[0.06]'
+                  ? 'bg-mint-soft/50'
                   : 'hover:bg-surface-wash',
             )}
           >
