@@ -114,15 +114,17 @@ from modules.agents.vibey.context import (
     mark_skill_loads,
 )
 from modules.agents.vibey.errors import error_text
-from core.prompt_registry import RenderedPromptBlock, join_prompt_blocks
-from modules.agents.vibey.instructions import load_instruction_files, project_context
+from core.prompt_registry import RenderedPromptBlock
+from modules.agents.vibey.instructions import InstructionFile, load_instruction_files
 from modules.agents.vibey.prompt_snapshot import State as PromptState, SnapshotStore, candidate_prefix, decide, frozen_tools, route_identity
 from modules.agents.vibey.media import MediaSnapshots
 from modules.agents.vibey.models import HubModelRouter, ProviderFactory, registry_providers, selection_from_hop
 from modules.agents.vibey.native_search_recovery import (
     SEARCH_TOOLS, interrupted_native_searches, response_recovery_metadata, should_switch, turn_recovery_facts,
 )
-from modules.agents.vibey.prompt import EnvironmentValue, current_environment, system_prompt
+from modules.agents.vibey.prompt import EnvironmentValue, current_environment
+from modules.agents.vibey.system_blocks import SystemBlocks, split_system
+from storage.prompt_overrides import Override, list_overrides
 from modules.agents.vibey.source_filter import (
     LOCAL_TOOL_HOOKS, RECOVERY_MARKER, LocalFilter, filter_local_tools, filters_jobs, interrupted_local_result,
 )
@@ -431,10 +433,8 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
-        self._start_agent(turn, cwd, join_prompt_blocks(sections), environment,
-                          offer_reply=await asyncio.to_thread(self._offer_reply, session_id),
-                          builtin_agent=builtin_agent, instructions=project_context(files))
-        prompt_state = await self._prepare_prompt(
+        self._start_agent(turn, cwd, environment, offer_reply=await asyncio.to_thread(self._offer_reply, session_id))
+        prompt_state, _ = await self._prepare_prompt(
             turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
         )
         turn.instructions_notice = prompt_state.notice
@@ -1168,7 +1168,7 @@ class VibeyAgent(BaseAgent):
         that dispatch resolved from the Session's row follows it, by dispatch's own rule over
         the row as it is now: a setting the row does not name is the one the Session inherits,
         and an explicit subagent model or effort is the request's own. The tool list, the
-        hosted-tool declarations, and the system prompt stay the Turn's (``_build_agent``).
+        hosted-tool declarations, and the system prompt stay the Turn's (``_prepare_prompt``).
         """
         request, route = turn.request, turn.route
         target = (request.context.platform_specific or {}).get("agent_session_target")
@@ -1311,18 +1311,15 @@ class VibeyAgent(BaseAgent):
         self,
         turn: _Run,
         cwd: str,
-        sections: str,
         environment: Mapping[str, str],
         *,
-        builtin_agent: bool,
         offer_reply: bool = False,
-        instructions: str = "",
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
-            turn.request, turn.session_id, turn.router, cwd, sections, environment,
-            builtin_agent=builtin_agent, instructions=instructions, source_filter_hooks=hooks, offer_reply=offer_reply,
+            turn.request, turn.session_id, turn.router, cwd, environment,
+            source_filter_hooks=hooks, offer_reply=offer_reply,
         )
         turn.cwd = cwd
 
@@ -1332,17 +1329,14 @@ class VibeyAgent(BaseAgent):
         session_id: str,
         router: HubModelRouter,
         cwd: str,
-        sections: str,
         environment: Mapping[str, str],
         *,
-        builtin_agent: bool,
-        instructions: str = "",
         offer_reply: bool = False,
         source_filter_hooks: LocalFilter | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
 
-        The bash rule names ``rg`` only when the command environment's PATH finds it.
+        _prepare_prompt binds the system and frozen declarations together before use.
         """
         suite = self._tools()
 
@@ -1399,21 +1393,13 @@ class VibeyAgent(BaseAgent):
 
             tools = (*tools, ReplyTool(send))
         agent.set_tools(tools)
-        finds_rg = shutil.which("rg", path=environment.get("PATH", "")) is not None
-        agent.system = system_prompt(
-            [tool.spec.name for tool in tools],
-            sections,
-            builtin_agent=builtin_agent,
-            rg=finds_rg,
-            project_context=instructions,
-        )
         return agent
 
     async def _prepare_prompt(
         self, agent: Agent, request: AgentRequest, router: HubModelRouter,
-        blocks: Sequence[RenderedPromptBlock], files: Sequence[Any], environment: Mapping[str, str], *,
+        blocks: Sequence[RenderedPromptBlock], files: Sequence[InstructionFile], environment: Mapping[str, str], *,
         builtin_agent: bool, persist: bool = True, catalog: Optional[dict] = None,
-    ) -> PromptState:
+    ) -> tuple[PromptState, tuple[Override, ...] | None]:
         """Read, compare and publish optional prefix state off the loop, once per Turn."""
         # Preview uses the same carry-aware prefix decisions without publishing a capsule.
         runtime = (await self.store.load_for_run(agent.session_id) if persist
@@ -1422,8 +1408,15 @@ class VibeyAgent(BaseAgent):
         endpoint = router.preflight.endpoint
 
         def prepare():
+            try:
+                with self._engine.connect() as conn:
+                    overrides = list_overrides(conn, agent.session_id)
+            except Exception:
+                # Do not let optional storage disable Turns or report a lost edit as cleared to the editor.
+                logger.warning("Optional Session prompt overrides unavailable; using source instructions")
+                overrides = None
             candidate = candidate_prefix(
-                agent.system, agent.tools, endpoint, blocks, files, builtin_agent=builtin_agent,
+                agent.tools, endpoint, blocks, files, builtin_agent=builtin_agent, overrides=overrides or (),
                 rg=shutil.which("rg", path=environment.get("PATH", "")) is not None, catalog=catalog,
             )
             previous = self.prompt_snapshots.load(agent.session_id)
@@ -1451,9 +1444,9 @@ class VibeyAgent(BaseAgent):
                                        applied=failed.applied or failed.state.pending)
             if persist and (decision.detected or decision.reason):
                 self._record_prompt_events(request, agent.session_id, decision, now)
-            return decision
+            return decision, overrides
 
-        decision = await to_thread_joined(prepare)
+        decision, overrides = await to_thread_joined(prepare)
         state = decision.state
         agent.cache_causes = (({"kind": "prompt_applied", "reason": decision.reason},) if decision.reason else ())
         agent.prompt_pending = bool(state.pending)
@@ -1461,7 +1454,7 @@ class VibeyAgent(BaseAgent):
         agent.system = state.snapshot.prefix.system
         agent.set_tools(frozen_tools(state.snapshot.prefix.tools, agent.tools))
         router.prefix_declarations = (route_identity(endpoint), state.snapshot.prefix.hosted)
-        return state
+        return state, overrides
 
     def _record_prompt_events(self, request: AgentRequest, session_id: str, decision, now: float) -> None:
         """Worker-only diagnostics: a failed metrics write cannot fail a Turn."""
@@ -1493,6 +1486,27 @@ class VibeyAgent(BaseAgent):
         self, session_id: str, request: AgentRequest, *, context_seq: int | None = None,
     ) -> RequestPreview:
         """Reconstruct from current configuration without binding a runtime, consuming input, or activating supply."""
+        agent, router, _, _ = await self._preview_prompt(session_id, request)
+        return await agent.dry_tick(
+            selected=router.prompt_route(router.preflight), context_seq=context_seq, gateway=True, media_loader=self.media,
+        )
+
+    async def list_system_blocks(self, session_id: str, *, language: str | None = None) -> SystemBlocks:
+        """Internal only. Like preview_request, the caller must establish Owner authority."""
+        from core.handlers.request_preview import build_preview_request
+        from core.internal_server import _build_session_context
+
+        context = await asyncio.to_thread(_build_session_context, session_id)
+        request = await asyncio.to_thread(build_preview_request, self.controller, context)
+        _, _, state, overrides = await self._preview_prompt(session_id, request)
+        if overrides is None:
+            raise ValueError("unavailable")
+        blocks = await asyncio.to_thread(split_system, state.snapshot.prefix, language or self._language())
+        return SystemBlocks(blocks, overrides, state.snapshot.prefix.inert_ids)
+
+    async def _preview_prompt(
+        self, session_id: str, request: AgentRequest,
+    ) -> tuple[Agent, HubModelRouter, PromptState, tuple[Override, ...] | None]:
         model = request.subagent_model or request.vibe_agent_model
         if not model:
             raise ValueError("request_preview_model_unset")
@@ -1509,15 +1523,11 @@ class VibeyAgent(BaseAgent):
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
-            request, session_id, router, cwd, join_prompt_blocks(sections), environment,
-            offer_reply=await asyncio.to_thread(self._offer_reply, session_id),
-            builtin_agent=builtin_agent, instructions=project_context(files),
+            request, session_id, router, cwd, environment, offer_reply=await asyncio.to_thread(self._offer_reply, session_id),
         )
-        await self._prepare_prompt(agent, request, router, sections, files, environment,
-                                   builtin_agent=builtin_agent, persist=False)
-        return await agent.dry_tick(
-            selected=router.prompt_route(selected), context_seq=context_seq, gateway=True, media_loader=self.media,
-        )
+        state, overrides = await self._prepare_prompt(agent, request, router, sections, files, environment,
+                                                      builtin_agent=builtin_agent, persist=False)
+        return agent, router, state, overrides
 
     async def _on_event(self, run: _Run, event: AgentEvent) -> None:
         if isinstance(event, MessageCommitted):

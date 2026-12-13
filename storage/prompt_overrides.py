@@ -1,0 +1,76 @@
+"""Private, Session-scoped edits. The caller owns the transaction and edit fence."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import logging
+from pathlib import PurePosixPath, PureWindowsPath
+from typing import Literal
+
+from sqlalchemy.engine import Connection
+
+logger = logging.getLogger(__name__)
+_PERSON_MODULES = frozenset({"skills-catalog", "mcp-catalog", "agent-instructions"})
+_LIST = (
+    "SELECT block_id,action,text,created_at FROM session_prompt_overrides "
+    "WHERE session_id=? ORDER BY block_id"
+)
+
+
+def editable(block_id: str) -> bool:
+    # A file ID is only ever compared with discovered paths. Never open one from storage.
+    return block_id in _PERSON_MODULES or (
+        block_id.startswith("file:") and (PurePosixPath(block_id[5:]).is_absolute() or PureWindowsPath(block_id[5:]).is_absolute())
+    )
+
+
+@dataclass(frozen=True)
+class Override:
+    block_id: str
+    action: Literal["replace", "remove"]
+    text: str | None = field(repr=False)
+    created_at: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.created_at, str) or not isinstance(self.block_id, str):
+            raise ValueError("invalid_change")
+        if not editable(self.block_id):
+            raise ValueError("locked_block")
+        if self.action == "replace" and isinstance(self.text, str) and self.text.strip():
+            self.text.encode("utf-8")
+        elif self.action != "remove" or self.text is not None:
+            raise ValueError("invalid_change")
+
+
+def list_overrides(conn: Connection, session_id: str) -> tuple[Override, ...]:
+    """Strict read for editing. A failed read must not look like an empty edit set."""
+    return tuple(Override(*row) for row in conn.exec_driver_sql(_LIST, (session_id,)))
+
+
+def set_override(
+    conn: Connection, session_id: str, block_id: str, action: Literal["replace", "remove"], text: str | None = None,
+) -> None:
+    row = Override(block_id, action, text, datetime.now(timezone.utc).isoformat())
+    if not conn.exec_driver_sql(
+        "SELECT 1 FROM agent_sessions WHERE id=? AND agent_backend='vibey'", (session_id,),
+    ).first():
+        raise ValueError("not_vibey")
+    conn.exec_driver_sql(
+        "INSERT INTO session_prompt_overrides(session_id,block_id,action,text,created_at) VALUES (?,?,?,?,?) "
+        "ON CONFLICT(session_id,block_id) DO UPDATE SET action=excluded.action,text=excluded.text,"
+        "created_at=excluded.created_at",
+        (session_id, block_id, action, text, row.created_at),
+    )
+
+
+def clear_override(conn: Connection, session_id: str, block_id: str) -> None:
+    if not editable(block_id):
+        raise ValueError("locked_block")
+    conn.exec_driver_sql("DELETE FROM session_prompt_overrides WHERE session_id=? AND block_id=?", (session_id, block_id))
+
+
+def release_session(conn: Connection, session_id: str) -> None:
+    try:
+        conn.exec_driver_sql("DELETE FROM session_prompt_overrides WHERE session_id=?", (session_id,))
+    except Exception:
+        logger.warning("Optional Session prompt store unavailable during cleanup")
