@@ -77,6 +77,10 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
   const isDesktop = useIsDesktop();
 
   const [filter, setFilter] = useState<OutcomeFilter>('all');
+  const activeFilterRef = useRef<OutcomeFilter>(filter);
+  useEffect(() => {
+    activeFilterRef.current = filter;
+  }, [filter]);
   const [listState, setListState] = useState<{
     filter: OutcomeFilter;
     entries: RewriteLogMetadata[];
@@ -314,7 +318,7 @@ export const SettingsSourceFilterLogPage: React.FC = () => {
       await sourceFilterLogApi.clearAll();
       retirePendingLogRequests();
       setListState((prev) => ({
-        filter: prev?.filter ?? filter,
+        filter: activeFilterRef.current,
         entries: [],
         nextCursor: null,
         summary: { count: 0, bytes: 0, maxDays: prev?.summary.maxDays ?? summary.maxDays },

@@ -376,4 +376,45 @@ describe('SettingsSourceFilterLogPage', () => {
       expect(calls).toContain('DELETE /api/settings/experimental/source-filter/log');
     });
   });
+
+  it('associates the cleared list with the active filter when Clear finishes before a switched filter request resolves', async () => {
+    let resolveFilteredList: ((value: Response) => void) | null = null;
+    apiFetch.mockImplementation((path: string, init?: RequestInit) => {
+      if (path === '/api/settings/experimental/source-filter') {
+        return Promise.resolve(jsonResponse({ ok: true, enabled: true, mode: 'simple', dir: '', hooks: {}, scope: 'all', session_ids: [], selected_sessions: [] }));
+      }
+      if (path === '/api/settings/experimental/source-filter/log' && init?.method === 'DELETE') {
+        return Promise.resolve(jsonResponse({ ok: true, deleted: 2 }));
+      }
+      if (path.includes('outcome=failed_blocked')) {
+        return new Promise<Response>((resolve) => {
+          resolveFilteredList = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({
+        ok: true,
+        contract_version: 1,
+        entries: SAMPLE_ENTRIES,
+        next_cursor: null,
+        count: 2,
+        bytes: 4096,
+        max_entries: 200,
+        max_days: 7,
+      }));
+    });
+
+    await renderLogPage('/settings/experimental/source-filter/log', 'zh');
+    await screen.findByText('网页读取');
+
+    // Switch filter so the new filter's list request stays pending, then confirm Clear.
+    fireEvent.click(screen.getByRole('tab', { name: '失败·已拦下' }));
+    await waitFor(() => expect(resolveFilteredList).not.toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: '清空' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
+
+    // Cleared state must bind to the active filter and show the empty state (never hang on a spinner).
+    await screen.findByText('当前筛选条件下没有记录。');
+    expect(screen.queryByText('正在加载改写详情…')).toBeNull();
+  });
 });
