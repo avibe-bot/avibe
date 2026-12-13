@@ -8,6 +8,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from modules.im import MessageContext
@@ -493,6 +494,20 @@ class BaseAgent(ABC):
         if not working_path:
             return
 
+        db_path: Optional[Path] = None
+        try:
+            from config import paths as config_paths
+            from core.session_titles import preload_backfill_imports
+
+            preload_backfill_imports(self.name)
+            db_path = config_paths.get_sqlite_state_path()
+        except Exception:
+            logger.debug(
+                "session-title: failed to prepare off-loop backfill for agent=%s",
+                self.name,
+                exc_info=True,
+            )
+
         tasks = getattr(self, "_title_backfill_tasks", None)
         if tasks is None:
             tasks = set()
@@ -515,6 +530,7 @@ class BaseAgent(ABC):
                 native_session_id=str(native_session_id),
                 working_path=working_path,
                 fallback_first_user_message=request.user_message,
+                db_path=db_path,
             )
             controller = getattr(self, "controller", None)
             supervisor = getattr(controller, "runtime_work_supervisor", None)
@@ -554,6 +570,7 @@ class BaseAgent(ABC):
         native_session_id: str,
         working_path: str,
         fallback_first_user_message: str = "",
+        db_path: Optional[Path] = None,
     ) -> Optional[dict[str, Any]]:
         try:
             from core.session_titles import backfill_agent_session_title
@@ -564,6 +581,7 @@ class BaseAgent(ABC):
                 native_session_id=native_session_id,
                 working_path=working_path,
                 fallback_first_user_message=fallback_first_user_message,
+                db_path=db_path,
             )
         except Exception:
             logger.debug(

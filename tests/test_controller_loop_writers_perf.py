@@ -923,3 +923,82 @@ def test_schedule_session_bind_survives_cancelled_predecessor_and_drains(
         assert ctrl._pending_session_binds == {}
 
     asyncio.run(_exercise())
+
+
+def test_title_backfill_preloads_imports_skips_cli_providers_for_vibey_and_pins_db_path(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """Off-loop title backfill skips native CLI provider loading for vibey, snapshots db_path
+    at schedule time so later AVIBE_HOME changes cannot redirect it, and avoids creating missing DBs."""
+    import sys
+
+    from core.session_titles import preload_backfill_imports
+    from modules.agents.native_sessions.providers import DEFAULT_PROVIDER_SPECS
+    from modules.agents.native_sessions.service import AgentNativeSessionService
+
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_title_pin", backend="vibey", workdir=str(tmp_path))
+
+    missing_db = tmp_path / "never-created.sqlite"
+    assert (
+        backfill_agent_session_title(
+            agent_session_id="ses_title_pin",
+            backend="vibey",
+            native_session_id="vibey-native-missing",
+            working_path=str(tmp_path),
+            fallback_first_user_message="Should not create file",
+            db_path=missing_db,
+        )
+        is None
+    )
+    assert not missing_db.exists()
+
+    def _forbid_native_providers(self):
+        raise AssertionError("non-CLI backend must not load native CLI session providers")
+
+    monkeypatch.setattr(AgentNativeSessionService, "get_title", _forbid_native_providers)
+
+    class _VibeyBackfillAgent(BaseAgent):
+        name = "vibey"
+
+        async def handle_message(self, request: AgentRequest) -> None:
+            return None
+
+    other_home = tmp_path / "other-home"
+    other_home.mkdir()
+    ctrl = SimpleNamespace(
+        config=SimpleNamespace(),
+        im_client=SimpleNamespace(),
+        settings_manager=SimpleNamespace(sessions=None),
+        runtime_work_supervisor=None,
+    )
+    agent = _VibeyBackfillAgent(ctrl)
+    request = AgentRequest(
+        context=_context("ses_title_pin", backend="vibey"),
+        message="Pin title",
+        user_message="Pin title",
+        working_path=str(tmp_path),
+        base_session_id="ses_title_pin",
+        composite_session_id=f"ses_title_pin:{tmp_path}",
+        session_key="avibe::scope_perf",
+    )
+
+    async def _exercise() -> None:
+        agent._maybe_backfill_session_title(request, "vibey-native-pin")
+        # Mutate AVIBE_HOME immediately after scheduling (simulating test teardown).
+        monkeypatch.setenv("AVIBE_HOME", str(other_home))
+        pending = list(getattr(agent, "_title_backfill_tasks", ()))
+        assert len(pending) == 1
+        await asyncio.wait_for(asyncio.gather(*pending), timeout=2.0)
+
+    asyncio.run(_exercise())
+
+    with engine.connect() as conn:
+        assert get_session(conn, "ses_title_pin")["title"] == "Pin title"
+    assert not (other_home / "state" / "vibe.sqlite").exists()
+
+    # Preloading for a CLI backend warms provider modules on the caller thread.
+    preload_backfill_imports("claude")
+    for spec in DEFAULT_PROVIDER_SPECS:
+        assert spec.module_path in sys.modules
