@@ -652,17 +652,17 @@
       },
       "assistant_settings_required": {
         "message": "Agent `{agent}` 由「设置 → 后端」管理，请前往那里重命名、启用、停用或移除。",
-        "hint": "前往「设置 → 后端」管理此助手；仍可在这里调整它的模型、Effort、描述与系统提示词。"
+        "hint": "前往「设置 → 后端」管理此助手；仍可在这里调整它的模型、推理强度、描述与系统提示词。"
       }
     },
     "agentLifecycle": {
       "agent_is_bot": {
         "message": "Agent `{agent}` 是伙伴：保持启用、保留名称，也不能设为默认 Agent。",
-        "hint": "请先将它移出伙伴；仍可调整它的模型、Effort、描述与系统提示词。"
+        "hint": "请先将它移出伙伴；仍可调整它的模型、推理强度、描述与系统提示词。"
       },
       "agent_always_enabled": {
         "message": "Agent `{agent}` 是内置 Agent，始终启用。",
-        "hint": "仍可调整它的模型、Effort 与系统提示词。"
+        "hint": "仍可调整它的模型、推理强度与系统提示词。"
       },
       "agent_archived_read_only": {
         "message": "Agent `{agent}` 已归档，无法编辑。",
@@ -674,7 +674,7 @@
       },
       "assistant_settings_required": {
         "message": "Agent `{agent}` 由「设置 → 后端」管理，请前往那里重命名、启用、停用或移除。",
-        "hint": "前往「设置 → 后端」管理此助手；仍可在这里调整它的模型、Effort、描述与系统提示词。"
+        "hint": "前往「设置 → 后端」管理此助手；仍可在这里调整它的模型、推理强度、描述与系统提示词。"
       }
     },
     "bots": {
@@ -2205,8 +2205,8 @@
   },
   "antigravityNotice": {
       "summaryFork": "此分支从对话摘要开始，不包含完整历史。",
-      "effortAdjusted": "{model} 使用思考强度「{effort}」。",
-      "noEffort": "{model} 不支持设置思考强度。"
+      "effortAdjusted": "{model} 使用推理强度「{effort}」。",
+      "noEffort": "{model} 不支持设置推理强度。"
   },
   "antigravityAuth": {
     "invalidPayload": "请以对象格式提交 Antigravity 设置。",

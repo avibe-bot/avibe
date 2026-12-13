@@ -198,7 +198,7 @@ const highlightedModel = () =>
   document.querySelector<HTMLElement>('[data-highlighted="true"]')?.getAttribute('data-model') ?? null;
 
 const checkedEffort = () => {
-  const group = screen.queryByRole('radiogroup', { name: /Effort|思考强度/ });
+  const group = screen.queryByRole('radiogroup', { name: /Effort|推理强度/ });
   if (!group) return null;
   const radio = within(group).getAllByRole('radio').find((el) => el.getAttribute('aria-checked') === 'true');
   return radio?.textContent ?? null;
