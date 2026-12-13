@@ -249,13 +249,7 @@ from .provenance import (
 from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
 from .request import ModelHubRequest, without_opaque_history
-from .reasoning_tiers import (
-    catalog_wire_efforts,
-    is_public_gemini_key,
-    ordered_efforts,
-    rederive_persisted_tiers,
-    resolve_reasoning_tiers,
-)
+from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .member_declarations import annotate_source, display_candidates, member_metadata, record_listing, route_metadata
@@ -599,7 +593,7 @@ def _sent_effort(backend: str, source: ModelHubSourceConfig, model_id: str, effo
     """
 
     if backend == "vibey":
-        return sent_effort(source.protocol, model_id, effort, provider=source.vendor)
+        return sent_effort(source.protocol, model_id, effort)
     return effort
 
 
@@ -6435,7 +6429,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             elif refusing:
                 not_on[effort] = list(dict.fromkeys(refusing))
         menu = {"omitted": omitted, "not_on": not_on}
-        if backend == "vibey" and is_public_gemini_key(primary.source):
+        if (
+            backend == "vibey"
+            and primary.source.kind == "api_key"
+            and primary.source.vendor == "gemini"
+            and primary.source.protocol == "google"
+        ):
             # Prefer the declared spelling matching the level/budget; otherwise keep the first.
             # No token means no known control, not evidence that two custom values are equivalent.
             representatives: dict[str, str] = {}

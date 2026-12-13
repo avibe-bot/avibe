@@ -77,9 +77,19 @@ async def _server(handler):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target,level", [("models/gemini-4-neon", "xhigh"), ("models/gemini-4-carbon", "high")])
-async def test_public_key_inherited_effort_survives_projection_and_launch(tmp_path, monkeypatch, target, level, engine, session):
-    """The picker may hide a saved spelling, but first-send inheritance and the loop must not strip it."""
+@pytest.mark.parametrize(
+    "target,supports_reasoning,level",
+    [
+        ("models/gemini-4-neon", True, "high"),
+        ("models/gemini-4-hydrogen", True, "high"),
+        ("models/gemini-4-carbon", True, "high"),
+        ("models/gemini-4-neon", None, None),
+    ],
+)
+async def test_public_key_inherited_effort_survives_projection_and_launch(
+    tmp_path, monkeypatch, target, supports_reasoning, level, engine, session,
+):
+    """Hide the duplicate without rewriting the inherited effort or enabling a new wire control."""
     from core.handlers.message_handler import MessageHandler
     from modules.agents.vibey.models import registry_providers
     from tests.test_message_handler_typing import _StubController
@@ -92,7 +102,8 @@ async def test_public_key_inherited_effort_survives_projection_and_launch(tmp_pa
     source = _source("src_google001", "Google", vendor="gemini", protocol="google", model_id=target)
     service = _vibey_service(tmp_path, [source])
     model = service.store.config.agents["vibey"].models[0]
-    model.reasoning_efforts = ["low", "high", "xhigh"]  # No separate models.dev flag.
+    model.supports_reasoning = supports_reasoning
+    model.reasoning_efforts = ["low", "high", "xhigh"]
     captured = []
 
     async def respond(request):
@@ -103,7 +114,8 @@ async def test_public_key_inherited_effort_survives_projection_and_launch(tmp_pa
     try:
         async with loopback_engine(tmp_path, service, respond):
             [entry] = _hub_route_menu(service.get_agent_sources("vibey"))
-            assert entry["reasoning_efforts"] == (["low", "high", "xhigh"] if level == "xhigh" else ["low", "high"])
+            assert entry["reasoning_efforts"] == ["low", "high"]
+            assert entry["effort_aliases"] == {"xhigh": "high"}
             owner = _StubController(platform="avibe", ack_mode="reaction", typing_result=True)
             owner.model_hub_service = service
             effort = await MessageHandler(owner)._inherited_effort_for_model("vibey", model.id, "xhigh")
@@ -117,7 +129,8 @@ async def test_public_key_inherited_effort_survives_projection_and_launch(tmp_pa
             assert captured, harness.controller.terminals
             [(path, body)] = captured
             assert path.endswith(f"/{target}:streamGenerateContent")
-            assert body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == level
+            thinking = body["generationConfig"]["thinkingConfig"]
+            assert thinking == ({"includeThoughts": True, "thinkingLevel": level} if level else {"includeThoughts": True})
     finally:
         await gateway.close()
 

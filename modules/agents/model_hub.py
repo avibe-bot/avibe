@@ -48,7 +48,6 @@ from core.handlers.model_hub.provenance import (
     render_turn_outcome_copy,
     supply_interruption_reason,
 )
-from core.handlers.model_hub.reasoning_tiers import is_public_gemini_key
 from core.handlers.model_hub.resolver import (
     OPENROUTER_MAX_OUTPUT_TOKENS,
     BackendName,
@@ -1340,11 +1339,6 @@ class ModelHubRuntimeRouter:
             max_output_tokens = min(max_output_tokens, OPENROUTER_MAX_OUTPUT_TOKENS)
         # Capability read only: the resolver already chose this exact Source and transport member.
         levels = route_metadata(resolution).get("family_efforts") if hub else None
-        # A public Gemini row can declare levels without a separate models.dev flag.
-        # The loop requires both; retain all saved spellings, not just the menu representatives.
-        if (backend == "vibey" and hub and is_public_gemini_key(source)
-                and model is not None and model.supports_reasoning is not False):
-            levels = model.reasoning_efforts
         return ModelHubLaunch(
             backend=backend, channel="hub" if hub else "native_cli",
             requested_model=requested_model, target_model=resolution.target_model,

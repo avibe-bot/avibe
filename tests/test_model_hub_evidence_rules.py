@@ -467,14 +467,14 @@ MENU_CASES = [
         {"omitted": ["minimal"], "not_on": {}},
     ),
     (
-        "distinct-public-levels-behind-a-menu-alias",
+        "one-refusal-covers-every-spelling-of-high",
         [("src_menuhop07", "google", "models/gemini-4-neon")],
-        [("src_menuhop07", "xhigh")],
+        [("src_menuhop07", "high")],
         ["high", "xhigh", "max"],
-        {"omitted": ["xhigh"], "not_on": {}, "aliases": {"max": "high"}},
+        {"omitted": ["high", "xhigh", "max"], "not_on": {}, "aliases": {"xhigh": "high", "max": "high"}},
     ),
     (
-        "capped-levels-with-a-distinct-fallback",
+        "high-still-available-on-the-fallback",
         [("src_menuhop08", "google", "gemini-4-carbon"), ("src_menuhop09", "google", "gemini-4-hydrogen")],
         [("src_menuhop08", "high")],
         ["minimal", "low", "xhigh", "high"],

@@ -122,12 +122,9 @@ async def test_the_request_is_native_gemini_at_the_stream_endpoint() -> None:
 @pytest.mark.parametrize(
     ("model", "effort", "thinking"),
     [
-        ("models/gemini-4-hydrogen", "high", {"includeThoughts": True, "thinkingLevel": "high"}),
-        ("models/gemini-4-hydrogen", "xhigh", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
-        ("gemini-4-neon", "high", {"includeThoughts": True, "thinkingLevel": "high"}),
-        ("gemini-4-neon", "xhigh", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
+        ("models/gemini-4-hydrogen", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
+        ("gemini-4-neon", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
         ("gemini-4-neon", None, {"includeThoughts": True}),
-        ("gemini-4-neon-preview", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
         ("models/gemini-4-carbon", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
         ("gemini-3.8-flash", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
         ("models/gemini-2.5-pro", "xhigh", {"includeThoughts": True, "thinkingBudget": 24576}),
@@ -151,12 +148,6 @@ async def test_the_effort_becomes_the_models_thinking_control(model: str, effort
     from core.handlers.model_hub.evidence_rules import wire_effort
 
     assert sent_effort("google", model, effort or "") == wire_effort(body, "google")
-
-
-async def test_custom_google_endpoint_keeps_its_existing_level() -> None:
-    request = _request(model="gemini-4-neon", effort="xhigh")
-    body = await _body(replace(request, endpoint=replace(request.endpoint, provider="custom")))
-    assert body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "high"
 
 
 async def test_signatures_go_back_on_the_parts_they_came_on_and_only_as_base64() -> None:

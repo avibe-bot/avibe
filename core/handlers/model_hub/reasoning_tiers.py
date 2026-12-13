@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Mapping, Sequence
 
-from config.v2_config import ModelHubSourceConfig
 from vibe.backend_model_catalog import (
     PROTOCOL_REASONING_EFFORT_DEFAULTS,
     REASONING_EFFORT_VOCABULARY,
@@ -25,10 +24,6 @@ _EFFORT_RANK = {name: rank for rank, name in enumerate(REASONING_EFFORT_VOCABULA
 def ordered_efforts(efforts: Sequence[str]) -> list[str]:
     """Present provider levels weakest first, preserving declaration order among unknowns."""
     return sorted(efforts, key=lambda effort: _EFFORT_RANK.get(effort, len(_EFFORT_RANK)))
-
-
-def is_public_gemini_key(source: ModelHubSourceConfig) -> bool:
-    return source.kind == "api_key" and source.vendor == "gemini" and source.protocol == "google"
 
 
 @dataclass(frozen=True)
