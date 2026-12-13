@@ -200,7 +200,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     Record<string, ContextRewriteBlock>
   >({});
 
-  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [loadingMoreKey, setLoadingMoreKey] = useState<string | null>(null);
   const [loadedCanonicalKey, setLoadedCanonicalKey] = useState<string | null>(null);
   const [refreshRequest, setRefreshRequest] = useState<{ nonce: number; preservePlan: boolean }>({
     nonce: 0,
@@ -265,6 +265,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const [savedNotice, setSavedNotice] = useState<boolean>(false);
 
   const listControllerRef = useRef<AbortController | null>(null);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
+  const insertAnchorControllerRef = useRef<AbortController | null>(null);
   const searchControllerRef = useRef<AbortController | null>(null);
   const detailControllerRef = useRef<AbortController | null>(null);
   const previewControllerRef = useRef<AbortController | null>(null);
@@ -272,6 +274,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const hasLoadedOnceRef = useRef<boolean>(false);
 
   const currentCanonicalKey = `${sessionId}::${refreshRequest.nonce}`;
+  const canonicalKeyRef = useRef<string>(currentCanonicalKey);
+  const loadingMore = loadingMoreKey === currentCanonicalKey;
   const isSearchActive = debouncedQuery.length > 0;
   const loading = loadedCanonicalKey === null;
   const searching =
@@ -295,6 +299,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     return () => {
       mountedRef.current = false;
       listControllerRef.current?.abort();
+      loadMoreControllerRef.current?.abort();
+      insertAnchorControllerRef.current?.abort();
       searchControllerRef.current?.abort();
       detailControllerRef.current?.abort();
       previewControllerRef.current?.abort();
@@ -331,7 +337,10 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   // (or until the end of the conversation) so edits beyond page 1 are never dropped.
   useEffect(() => {
     if (!sessionId) return;
+    canonicalKeyRef.current = currentCanonicalKey;
     listControllerRef.current?.abort();
+    loadMoreControllerRef.current?.abort();
+    insertAnchorControllerRef.current?.abort();
     const controller = new AbortController();
     listControllerRef.current = controller;
     const isFirstLoad = !hasLoadedOnceRef.current;
@@ -460,23 +469,39 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
 
   const handleLoadMore = async () => {
     if (!sessionId || loadingMore) return;
+    const requestCanonicalKey = currentCanonicalKey;
+    const requestBaseHead = baseHead;
     if (isSearchActive) {
       const currentSearchNext =
         searchState?.query === debouncedQuery && searchState.baseHead === baseHead
           ? searchState.nextOffset
           : null;
       if (currentSearchNext === null) return;
-      setLoadingMore(true);
+      loadMoreControllerRef.current?.abort();
+      const controller = new AbortController();
+      loadMoreControllerRef.current = controller;
+      setLoadingMoreKey(requestCanonicalKey);
       try {
-        const res = await contextRewriteApi.list(sessionId, {
-          offset: currentSearchNext,
-          limit: PAGE_LIMIT,
-          query: debouncedQuery,
-          base_head: baseHead || undefined,
-        });
-        if (!mountedRef.current) return;
+        const res = await contextRewriteApi.list(
+          sessionId,
+          {
+            offset: currentSearchNext,
+            limit: PAGE_LIMIT,
+            query: debouncedQuery,
+            base_head: requestBaseHead || undefined,
+          },
+          controller.signal,
+        );
+        if (
+          controller.signal.aborted
+          || !mountedRef.current
+          || canonicalKeyRef.current !== requestCanonicalKey
+          || (requestBaseHead && res.base_head !== requestBaseHead)
+        ) {
+          return;
+        }
         setSearchState((prev) => {
-          if (!prev || prev.query !== debouncedQuery || prev.baseHead !== baseHead) return prev;
+          if (!prev || prev.query !== debouncedQuery || prev.baseHead !== requestBaseHead) return prev;
           const seen = new Set(prev.blocks.map((block) => block.id));
           return {
             ...prev,
@@ -490,26 +515,48 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
           return nextMap;
         });
       } catch (cause) {
-        if (!mountedRef.current) return;
+        if (
+          controller.signal.aborted
+          || !mountedRef.current
+          || canonicalKeyRef.current !== requestCanonicalKey
+        ) {
+          return;
+        }
         const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
         if (code === 'stale_head') setStaleHead(true);
         else if (code === 'busy') setRunningReadOnly(true);
         else setLoadErrorCode(code);
       } finally {
-        if (mountedRef.current) setLoadingMore(false);
+        if (mountedRef.current) {
+          setLoadingMoreKey((prev) => (prev === requestCanonicalKey ? null : prev));
+        }
       }
       return;
     }
 
     if (nextOffset === null) return;
-    setLoadingMore(true);
+    loadMoreControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreControllerRef.current = controller;
+    setLoadingMoreKey(requestCanonicalKey);
     try {
-      const res = await contextRewriteApi.list(sessionId, {
-        offset: nextOffset,
-        limit: PAGE_LIMIT,
-        base_head: baseHead || undefined,
-      });
-      if (!mountedRef.current) return;
+      const res = await contextRewriteApi.list(
+        sessionId,
+        {
+          offset: nextOffset,
+          limit: PAGE_LIMIT,
+          base_head: requestBaseHead || undefined,
+        },
+        controller.signal,
+      );
+      if (
+        controller.signal.aborted
+        || !mountedRef.current
+        || canonicalKeyRef.current !== requestCanonicalKey
+        || (requestBaseHead && res.base_head !== requestBaseHead)
+      ) {
+        return;
+      }
       setBlocks((prev) => {
         const seen = new Set(prev.map((block) => block.id));
         return [...prev, ...res.blocks.filter((block) => !seen.has(block.id))];
@@ -517,13 +564,21 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
       setTotalCount(res.count);
       setNextOffset(res.next_offset);
     } catch (cause) {
-      if (!mountedRef.current) return;
+      if (
+        controller.signal.aborted
+        || !mountedRef.current
+        || canonicalKeyRef.current !== requestCanonicalKey
+      ) {
+        return;
+      }
       const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
       if (code === 'stale_head') setStaleHead(true);
       else if (code === 'busy') setRunningReadOnly(true);
       else setLoadErrorCode(code);
     } finally {
-      if (mountedRef.current) setLoadingMore(false);
+      if (mountedRef.current) {
+        setLoadingMoreKey((prev) => (prev === requestCanonicalKey ? null : prev));
+      }
     }
   };
 
@@ -847,6 +902,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   };
 
   const handleStartInsertAfter = async (afterId: string) => {
+    const requestCanonicalKey = currentCanonicalKey;
+    const requestBaseHead = baseHead;
     let workingBlocks = blocks;
     let workingConv = conversationBlocks;
     let workingNext = nextOffset;
@@ -855,36 +912,58 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     // If inserting after the last loaded block while more canonical pages exist,
     // or after a search hit whose canonical page hasn't been loaded yet, fetch
     // canonical pages until the true immediate successor (or end) is known.
-    while (!anchor.known && workingNext !== null && sessionId) {
-      try {
-        const page = await contextRewriteApi.list(sessionId, {
-          offset: workingNext,
-          limit: RECONCILE_PAGE_LIMIT,
-          base_head: baseHead || undefined,
-        });
-        if (!mountedRef.current) return;
-        const seen = new Set(workingBlocks.map((block) => block.id));
-        workingBlocks = [
-          ...workingBlocks,
-          ...page.blocks.filter((block) => !seen.has(block.id)),
-        ];
-        workingConv = workingBlocks.filter((block) => block.kind !== 'system');
-        workingNext = page.next_offset;
-        setBlocks(workingBlocks);
-        setTotalCount(page.count);
-        setNextOffset(workingNext);
-        anchor = resolveInsertAnchor(workingConv, workingNext !== null, plan, afterId);
-      } catch (cause) {
-        if (!mountedRef.current) return;
-        const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
-        if (code === 'stale_head') setStaleHead(true);
-        else if (code === 'busy') setRunningReadOnly(true);
-        else setLoadErrorCode(code);
-        return;
+    if (!anchor.known && workingNext !== null && sessionId) {
+      insertAnchorControllerRef.current?.abort();
+      const controller = new AbortController();
+      insertAnchorControllerRef.current = controller;
+      while (!anchor.known && workingNext !== null) {
+        try {
+          const page = await contextRewriteApi.list(
+            sessionId,
+            {
+              offset: workingNext,
+              limit: RECONCILE_PAGE_LIMIT,
+              base_head: requestBaseHead || undefined,
+            },
+            controller.signal,
+          );
+          if (
+            controller.signal.aborted
+            || !mountedRef.current
+            || canonicalKeyRef.current !== requestCanonicalKey
+            || (requestBaseHead && page.base_head !== requestBaseHead)
+          ) {
+            return;
+          }
+          const seen = new Set(workingBlocks.map((block) => block.id));
+          workingBlocks = [
+            ...workingBlocks,
+            ...page.blocks.filter((block) => !seen.has(block.id)),
+          ];
+          workingConv = workingBlocks.filter((block) => block.kind !== 'system');
+          workingNext = page.next_offset;
+          setBlocks(workingBlocks);
+          setTotalCount(page.count);
+          setNextOffset(workingNext);
+          anchor = resolveInsertAnchor(workingConv, workingNext !== null, plan, afterId);
+        } catch (cause) {
+          if (
+            controller.signal.aborted
+            || !mountedRef.current
+            || canonicalKeyRef.current !== requestCanonicalKey
+          ) {
+            return;
+          }
+          const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+          if (code === 'stale_head') setStaleHead(true);
+          else if (code === 'busy') setRunningReadOnly(true);
+          else setLoadErrorCode(code);
+          return;
+        }
       }
     }
 
-    if (!anchor.known) return;
+    if (canonicalKeyRef.current !== requestCanonicalKey || !anchor.known) return;
     setInsertDraft({
       afterId,
       before: anchor.before,
