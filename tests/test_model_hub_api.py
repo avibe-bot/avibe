@@ -5502,14 +5502,20 @@ async def _confirm_guard(call):
 
 
 def test_public_mutation_surface_has_one_engine_projection_owner(tmp_path):
-    service_node = next(
-        node
-        for node in ast.parse(Path("core/handlers/model_hub/service.py").read_text(encoding="utf-8")).body
-        if isinstance(node, ast.ClassDef) and node.name == "ModelHubService"
-    )
-    methods = {
-        node.name: node for node in service_node.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    methods = {}
+    for rel_path, class_name in (
+        ("core/handlers/model_hub/service.py", "ModelHubService"),
+        ("core/handlers/model_hub/service_hosted_tools.py", "_ModelHubHostedToolsMixin"),
+        ("core/handlers/model_hub/service_usage_probe.py", "_ModelHubUsageAndProbeMixin"),
+    ):
+        class_node = next(
+            node
+            for node in ast.parse(Path(rel_path).read_text(encoding="utf-8")).body
+            if isinstance(node, ast.ClassDef) and node.name == class_name
+        )
+        for node in class_node.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                methods[node.name] = node
 
     def called_service_methods(method: ast.AST) -> set[str]:
         calls = set()
