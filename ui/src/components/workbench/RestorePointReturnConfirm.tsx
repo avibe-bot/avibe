@@ -161,7 +161,7 @@ export const RestorePointReturnConfirm: React.FC<RestorePointReturnConfirmProps>
             <p className="text-xs text-muted">
               {t('chat.restorePoints.confirmScopeNote')}
             </p>
-            <p className="flex items-center gap-2 pt-0.5 text-[12.5px] font-medium text-gold-ink">
+            <p className="flex items-center gap-2 pt-0.5 text-xs font-medium text-gold-ink">
               <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
               <span>{formatRestorePointCostLine(preview.tokens, preview.cost_usd, i18n.language, t)}</span>
             </p>

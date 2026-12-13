@@ -463,12 +463,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                   className="flex min-w-0 flex-1 flex-col gap-0.5 py-1.5 text-left"
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
-                    <span
-                      className={clsx(
-                        'truncate font-semibold text-foreground',
-                        isPhone ? 'text-[14.5px]' : 'text-[13px]',
-                      )}
-                    >
+                    <span className="truncate text-sm font-semibold text-foreground">
                       {rowName}
                     </span>
                     {hasCustomLabel && (
@@ -487,12 +482,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                       </Badge>
                     )}
                   </span>
-                  <span
-                    className={clsx(
-                      'flex items-center gap-1.5 tabular-nums text-muted',
-                      isPhone ? 'text-[12.5px]' : 'text-[11.5px]',
-                    )}
-                  >
+                  <span className="flex items-center gap-1.5 text-xs tabular-nums text-muted">
                     <span>{timeText}</span>
                     <MetaDot />
                     <span>{tokensText}</span>
@@ -618,10 +608,10 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
         >
           <DialogHeader className="text-left">
             <DialogTitle asChild>
-              <div className="flex flex-wrap items-center gap-2 pr-8 text-[15px]">
+              <div className="flex flex-wrap items-center gap-2 pr-8 text-sm">
                 <span className="truncate font-semibold text-foreground">{menuPointName}</span>
                 {menuPointTime && (
-                  <span className="text-[12.5px] font-normal tabular-nums text-muted">
+                  <span className="text-xs font-normal tabular-nums text-muted">
                     {menuPointTime}
                   </span>
                 )}
@@ -633,7 +623,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
               <button
                 type="button"
                 onClick={() => startRename(menuPoint)}
-                className="flex min-h-12 items-center gap-3 border-b border-border px-4 text-left text-[15px] text-foreground active:bg-surface-wash"
+                className="flex min-h-12 items-center gap-3 border-b border-border px-4 text-left text-sm text-foreground active:bg-surface-wash"
               >
                 <Pencil className="size-4 text-muted" aria-hidden="true" />
                 <span>{t('chat.restorePoints.rename')}</span>
@@ -646,7 +636,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                   setDeleteErrorCode(null);
                   setDeleteTarget(target);
                 }}
-                className="flex min-h-12 items-center gap-3 px-4 text-left text-[15px] text-destructive-ink active:bg-surface-wash"
+                className="flex min-h-12 items-center gap-3 px-4 text-left text-sm text-destructive-ink active:bg-surface-wash"
               >
                 <Trash2 className="size-4" aria-hidden="true" />
                 <span>{t('chat.restorePoints.delete')}</span>
@@ -750,7 +740,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
           </Button>
           <span className="flex min-w-0 flex-1 flex-col">
             <span className="flex min-w-0 items-center gap-1.5">
-              <h1 className="shrink-0 text-[16px] font-bold leading-tight text-foreground">
+              <h1 className="shrink-0 text-base font-bold leading-tight text-foreground">
                 {t('chat.restorePoints.title')}
               </h1>
               <InfoHint
@@ -758,7 +748,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                 label={t('chat.restorePoints.footerLimit')}
               />
             </span>
-            <span className="flex min-w-0 items-center gap-1.5 text-[12px] text-muted">
+            <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
               <span className="truncate">{sessionTitle}</span>
               {isBot && (
                 <Badge variant="info" className="shrink-0 px-1.5 py-0 text-2xs">
@@ -789,7 +779,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
         </header>
 
         <main className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 pb-[calc(1.5rem+env(safe-area-inset-bottom))] pt-3">
-          <p className="px-1.5 text-[12.5px] leading-relaxed text-muted">
+          <p className="px-1.5 text-xs leading-relaxed text-muted">
             {t('chat.restorePoints.scopeNote')}
           </p>
           {statusBanners}
@@ -817,10 +807,10 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
           <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-mint-soft text-mint-ink shadow-decor-sm-mint">
             <History className="size-3.5" aria-hidden="true" />
           </span>
-          <h2 className="shrink-0 text-[14px] font-bold text-foreground">
+          <h2 className="shrink-0 text-sm font-bold text-foreground">
             {t('chat.restorePoints.title')}
           </h2>
-          <span className="shrink-0 text-[11.5px] text-muted">
+          <span className="shrink-0 text-xs text-muted">
             {t('chat.restorePoints.experimental')}
           </span>
           <InfoHint
@@ -858,7 +848,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
         </span>
       </div>
 
-      <p className="shrink-0 px-4 pb-1 pt-3 text-[12px] leading-relaxed text-muted">
+      <p className="shrink-0 px-4 pb-1 pt-3 text-xs leading-relaxed text-muted">
         {t('chat.restorePoints.scopeNote')}
       </p>
       {statusBanners}
