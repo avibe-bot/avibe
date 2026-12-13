@@ -1,0 +1,593 @@
+"""Focused tests for Perf Round 2 PR-3: controller-loop SQLite writer offloading & cache tuning."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from core.controller import Controller
+from core.runtime_work import RuntimeWorkSupervisor
+from core.session_titles import backfill_agent_session_title, persist_and_publish_session_title
+from core.session_turns import DeliveryRequest, SessionTurnManager
+from core.services.agent_steering import SteerOutcome, result as steer_result
+from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN, AgentRequest, BaseAgent
+from modules.agents.service import AgentService
+from modules.im import MessageContext
+from storage import loop_writers, message_deliveries as delivery_store
+from storage.agent_session_rows import create_agent_session_row
+from storage.db import (
+    SQLITE_CACHE_SIZE_PRAGMA,
+    create_sqlite_engine,
+    dispose_cached_sqlite_engines,
+    get_cached_sqlite_engine,
+)
+from storage.importer import ensure_sqlite_state
+from storage.lock import MigrationFileLock, migration_lock_path_for
+from storage.sessions_service import SQLiteSessionsService
+from storage.workbench_sessions_service import get_session
+
+
+@pytest.fixture
+def isolated_loop_census(monkeypatch, tmp_path: Path):
+    """Prepare a clean isolated SQLite state DB and loop-writer census bound to the test loop thread."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    dispose_cached_sqlite_engines()
+    ensure_sqlite_state()
+    # Warm the pooled writable engine once before starting the census, matching
+    # steady-state controller runtime after boot.
+    warm_engine = get_cached_sqlite_engine()
+    with warm_engine.connect() as conn:
+        conn.exec_driver_sql("SELECT 1").scalar_one()
+
+    monkeypatch.setattr(loop_writers, "_totals", {})
+    monkeypatch.setattr(loop_writers, "_changed_since_summary", False)
+    monkeypatch.setattr(loop_writers, "_last_summary_at", float("inf"))
+    monkeypatch.setattr(loop_writers, "_loop_thread", None)
+    loop_writers.bind_loop_thread()
+    try:
+        yield tmp_path, warm_engine
+    finally:
+        loop_writers.unbind_loop_thread()
+        dispose_cached_sqlite_engines()
+
+
+def _seed_session(engine, session_id: str, *, backend: str = "vibey", workdir: str = "/tmp") -> None:
+    with engine.begin() as conn:
+        create_agent_session_row(
+            conn,
+            session_id=session_id,
+            scope_id=None,
+            session_anchor=f"anchor-{session_id}",
+            agent_backend=backend,
+            agent_variant=backend,
+            workdir=workdir,
+        )
+
+
+def _minimal_controller(*, supervisor: RuntimeWorkSupervisor | None = None) -> Controller:
+    ctrl = Controller.__new__(Controller)
+    ctrl.runtime_work_supervisor = supervisor
+    ctrl._agent_status_seq_lock = threading.Lock()
+    ctrl._agent_status_seq = {}
+    ctrl._pending_session_binds = {}
+    return ctrl
+
+
+def _context(session_id: str, *, backend: str = "vibey") -> MessageContext:
+    return MessageContext(
+        user_id="U_perf",
+        channel_id=session_id,
+        platform="avibe",
+        platform_specific={
+            "agent_session_id": session_id,
+            "agent_session_target": {
+                "id": session_id,
+                "agent_backend": backend,
+                "session_anchor": f"anchor-{session_id}",
+            },
+        },
+    )
+
+
+def _site_names() -> set[str]:
+    return {
+        frames[0][2]
+        for frames in loop_writers._totals
+        if frames
+    }
+
+
+def test_sqlite_cache_size_pragma_on_writable_and_readonly_connections(isolated_loop_census) -> None:
+    """PRAGMA cache_size = -16384 applies to rw and ro engines without loop-writer accounting."""
+    _tmp_path, rw_engine = isolated_loop_census
+    loop_writers._totals.clear()
+
+    with rw_engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA cache_size").scalar_one() == SQLITE_CACHE_SIZE_PRAGMA == -16384
+
+    ro_engine = create_sqlite_engine(read_only=True)
+    try:
+        with ro_engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA query_only").scalar_one() == 1
+            assert conn.exec_driver_sql("PRAGMA cache_size").scalar_one() == -16384
+    finally:
+        ro_engine.dispose()
+
+    assert loop_writers._totals == {}
+
+
+def test_set_agent_status_uses_cached_engine_and_async_offload_preserves_latest_order(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """set_agent_status reuses the cached engine; async offload writes off-loop and latest status wins."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_status_order", workdir=str(tmp_path))
+
+    # Sync set_agent_status must not create/dispose fresh engines outside migration lock.
+    def _forbid_fresh_engine(*_args, **_kwargs):
+        raise AssertionError("set_agent_status must reuse get_cached_sqlite_engine")
+
+    monkeypatch.setattr("storage.db.create_sqlite_engine", _forbid_fresh_engine)
+    ctrl = _minimal_controller()
+    ctrl.set_agent_status("ses_status_order", "running")
+    with engine.connect() as conn:
+        assert get_session(conn, "ses_status_order")["agent_status"] == "running"
+
+    # Now verify async off-loop path records 0 loop writes and preserves latest-status-wins order.
+    loop_writers._totals.clear()
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    real_write = ctrl._write_agent_status
+    write_order: list[str] = []
+
+    def _gated_write(session_id: str, status: str, *, expected_seq: int | None = None) -> None:
+        if status == "running":
+            first_entered.set()
+            assert release_first.wait(timeout=2.0)
+        write_order.append(status)
+        real_write(session_id, status, expected_seq=expected_seq)
+
+    monkeypatch.setattr(ctrl, "_write_agent_status", _gated_write)
+
+    async def _exercise() -> None:
+        # Reset to idle first so both writes would otherwise mutate.
+        await ctrl.set_agent_status_async("ses_status_order", "idle")
+        write_order.clear()
+        t_running = asyncio.create_task(ctrl.set_agent_status_async("ses_status_order", "running"))
+        await asyncio.to_thread(first_entered.wait, 2.0)
+        t_idle = asyncio.create_task(ctrl.set_agent_status_async("ses_status_order", "idle"))
+        await asyncio.sleep(0.02)
+        release_first.set()
+        await asyncio.gather(t_running, t_idle)
+
+    asyncio.run(_exercise())
+
+    with engine.connect() as conn:
+        assert get_session(conn, "ses_status_order")["agent_status"] == "idle"
+    assert loop_writers._totals == {}
+    assert write_order[-1] == "idle"
+
+
+def test_session_titles_use_cached_engine_and_backfill_offloads_non_cli_backends(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """Both persist/backfill reuse cached engines and _maybe_backfill_session_title offloads non-CLI backends."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_title_vibey", backend="vibey", workdir=str(tmp_path))
+    _seed_session(engine, "ses_title_direct", backend="vibey", workdir=str(tmp_path))
+
+    def _forbid_fresh_engine(*_args, **_kwargs):
+        raise AssertionError("session_titles must reuse get_cached_sqlite_engine outside migration lock")
+
+    monkeypatch.setattr("core.session_titles.create_sqlite_engine", _forbid_fresh_engine)
+
+    class _DummyVibeyAgent(BaseAgent):
+        name = "vibey"
+
+        async def handle_message(self, request: AgentRequest) -> None:
+            return None
+
+    ctrl = _minimal_controller()
+    ctrl.config = SimpleNamespace()
+    ctrl.im_client = SimpleNamespace()
+    ctrl.settings_manager = SimpleNamespace(sessions=None)
+    agent = _DummyVibeyAgent(ctrl)
+    request = AgentRequest(
+        context=_context("ses_title_vibey", backend="vibey"),
+        message="Fix SQLite",
+        user_message="Fix SQLite",
+        working_path=str(tmp_path),
+        base_session_id="ses_title_vibey",
+        composite_session_id=f"ses_title_vibey:{tmp_path}",
+        session_key="avibe::scope-perf",
+    )
+
+    loop_writers._totals.clear()
+
+    async def _run() -> None:
+        before = set(asyncio.all_tasks())
+        agent._maybe_backfill_session_title(request, "vibey-native-1")
+        created = [t for t in asyncio.all_tasks() if t not in before]
+        assert created
+        await asyncio.gather(*created)
+
+    asyncio.run(_run())
+
+    assert loop_writers._totals == {}
+    with engine.connect() as conn:
+        assert get_session(conn, "ses_title_vibey")["title"] == "Fix SQLite"
+
+    # Also verify migration-lock safety: under sqlite_migration_lock, session_titles uses private engine.
+    monkeypatch.undo()
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    db_path = tmp_path / "state" / "vibe.sqlite"
+    with MigrationFileLock(migration_lock_path_for(db_path), timeout_seconds=5.0):
+        updated = persist_and_publish_session_title(
+            agent_session_id="ses_title_direct",
+            backend="vibey",
+            native_session_id="vibey-native-2",
+            title="Migrated Title",
+            db_path=db_path,
+        )
+        assert updated is not None and updated["title"] == "Migrated Title"
+    assert backfill_agent_session_title(
+        agent_session_id="ses_title_direct",
+        backend="vibey",
+        native_session_id="vibey-native-2",
+        working_path=str(tmp_path),
+        fallback_first_user_message="Ignored",
+    ) is None
+
+
+def test_bind_agent_session_by_id_offloads_with_strict_per_session_fifo_order(
+    isolated_loop_census,
+) -> None:
+    """Reserved-session binds run off-loop with 0 loop writes and strict per-session FIFO ordering."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_bind_1", backend="vibey", workdir=str(tmp_path))
+    service = SQLiteSessionsService(tmp_path / "state" / "vibe.sqlite")
+    try:
+        ctrl = _minimal_controller()
+        ctrl.config = SimpleNamespace()
+        ctrl.im_client = SimpleNamespace()
+        ctrl.settings_manager = SimpleNamespace(sessions=service)
+
+        class _BindAgent(BaseAgent):
+            name = "vibey"
+
+            async def handle_message(self, request: AgentRequest) -> None:
+                return None
+
+        agent = _BindAgent(ctrl)
+        agent.sessions = SimpleNamespace(
+            bind_agent_session_by_id=lambda sid, native, **kw: service.bind_agent_session_by_id(
+                session_id=sid,
+                native_session_id=native,
+                **kw,
+            )
+        )
+
+        # Verify 0 loop writes on real SQLite bind_agent_session_by_id.
+        loop_writers._totals.clear()
+        ctx = _context("ses_bind_1", backend="vibey")
+
+        async def _run_real_bind() -> None:
+            ret = agent._bind_reserved_workbench_session(
+                ctx,
+                "native-offloop-1",
+                working_path=str(tmp_path),
+                vibe_agent_backend="vibey",
+            )
+            assert ret == "ses_bind_1"
+            assert ctx.platform_specific["agent_session_id"] == "ses_bind_1"
+            await ctrl.flush_session_bind("ses_bind_1")
+
+        asyncio.run(_run_real_bind())
+        assert loop_writers._totals == {}
+        with engine.connect() as conn:
+            assert get_session(conn, "ses_bind_1")["native_session_id"] == "native-offloop-1"
+
+        # Verify strict per-session FIFO ordering when two binds overlap.
+        first_started = threading.Event()
+        release_first = threading.Event()
+        order: list[str] = []
+
+        def _op1() -> None:
+            order.append("op1-start")
+            first_started.set()
+            assert release_first.wait(timeout=2.0)
+            order.append("op1-end")
+
+        def _op2() -> None:
+            order.append("op2-start")
+            order.append("op2-end")
+
+        async def _run_ordered() -> None:
+            ctrl.schedule_session_bind("ses_bind_1", _op1)
+            await asyncio.to_thread(first_started.wait, 2.0)
+            ctrl.schedule_session_bind("ses_bind_1", _op2)
+            await asyncio.sleep(0.02)
+            assert order == ["op1-start"]
+            release_first.set()
+            await ctrl.flush_session_bind("ses_bind_1")
+
+        asyncio.run(_run_ordered())
+        assert order == ["op1-start", "op1-end", "op2-start", "op2-end"]
+    finally:
+        service.close()
+
+
+def test_session_turn_manager_hot_writers_record_zero_loop_writes(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """Full P1 start + validate_start + _run status + on_native_start + P1 steer + _finish_steer + P3 queue
+    records ZERO controller-loop SQLite writes for every offloaded hot site."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_hot_loop", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend="vibey"))
+    ctrl.session_turns = manager
+    agent_service = AgentService(ctrl)
+    ctrl.agent_service = agent_service
+
+    # Stub _run's inner dispatch so the turn stays open until we release it.
+    import core.session_turns as session_turns_module
+    from core.services.dispatch import TurnDispatchOutcome
+
+    dispatch_entered = asyncio.Event()
+    release_dispatch = asyncio.Event()
+    dispatched_contexts: list[MessageContext] = []
+
+    async def _fake_dispatch(controller_arg, context, text, **kwargs):
+        dispatched_contexts.append(context)
+        dispatch_entered.set()
+        await release_dispatch.wait()
+        return TurnDispatchOutcome(error=None, settled_by="terminal_result")
+
+    monkeypatch.setattr(session_turns_module, "dispatch_turn_with_outcome", _fake_dispatch)
+
+    # Stub active steer identity + steer execution for the active Turn.
+    manager._active_identity = lambda _backend, _sid, tid: (tid, f"native-{tid}")
+
+    async def _accept_steer(_backend, _req):
+        return steer_result(SteerOutcome.ACCEPTED, reason="steered")
+
+    monkeypatch.setattr(manager, "_attempt_steer", _accept_steer)
+
+    loop_writers._totals.clear()
+
+    async def _exercise() -> None:
+        # 1. P1 admission -> _start_persisted_turn -> validate_start -> _run -> set_agent_status_async
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id="ses_hot_loop", priority="p1", content="first turn"),
+            context=_context("ses_hot_loop", backend="vibey"),
+        )
+        assert admitted.turn_id
+        turn_id = admitted.turn_id
+        await asyncio.wait_for(dispatch_entered.wait(), timeout=2.0)
+
+        # 2. AgentService.mark_runtime_turn_started -> SessionTurnManager.schedule_native_start
+        turn_ctx = dispatched_contexts[0]
+        turn_ctx.platform_specific[AGENT_RUNTIME_TURN_KEY] = "rt-key-hot"
+        turn_ctx.platform_specific[AGENT_RUNTIME_TURN_TOKEN] = "rt-tok-hot"
+        gate = agent_service._get_turn_gate("rt-key-hot")
+        gate.token = "rt-tok-hot"
+        gate.backend = "vibey"
+        gate.context = turn_ctx
+        agent_service.mark_runtime_turn_started(turn_ctx)
+        await manager._join_pending_native_start(turn_id)
+
+        with engine.connect() as conn:
+            active = delivery_store.get_turn(conn, turn_id)
+            assert active is not None and active["state"] == "active"
+
+        # 3. P1 steer onto active turn -> _admit_p1 -> _dispatch_steer_batch -> _finish_steer
+        steered = await manager.deliver(
+            DeliveryRequest(session_id="ses_hot_loop", priority="p1", content="steer now"),
+            context=_context("ses_hot_loop", backend="vibey"),
+        )
+        assert steered.state == "accepted"
+
+        # 4. P3 queue behind active turn -> _admit_p3
+        queued = await manager.deliver(
+            DeliveryRequest(session_id="ses_hot_loop", priority="p3", content="queued next"),
+            context=_context("ses_hot_loop", backend="vibey"),
+        )
+        assert queued.state == "queued"
+
+        # Cleanly end the running task without running terminalization inside this census check.
+        offloaded_sites_before_end = set(_site_names())
+        assert offloaded_sites_before_end == set(), (
+            f"Unexpected controller-loop SQLite writes on offloaded hot paths: {loop_writers._totals}"
+        )
+
+        # Cancel and clean up the fake runner task.
+        in_flight = manager.in_flight.get("ses_hot_loop")
+        release_dispatch.set()
+        if in_flight is not None:
+            await asyncio.wait_for(in_flight.task, timeout=2.0)
+
+    asyncio.run(_exercise())
+
+
+def test_schedule_native_start_enforces_happens_before_with_fast_terminal_and_steer(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """A fast terminal result or P1 steer arriving while on_native_start is in flight must wait for
+    native start to commit before terminalizing or steering (no start_acceptance_unproven or deadlock)."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_hb_term", backend="vibey", workdir=str(tmp_path))
+    _seed_session(engine, "ses_hb_steer", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend="vibey"))
+    ctrl.session_turns = manager
+    agent_service = AgentService(ctrl)
+    ctrl.agent_service = agent_service
+
+    # Avoid spawning real backend dispatches.
+    async def _noop_run(session_id, context, text, **kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+    manager._active_identity = lambda _backend, _sid, tid: (tid, f"native-{tid}")
+
+    real_commit = manager._commit_native_start_db
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _paused_commit(**kwargs):
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return real_commit(**kwargs)
+
+    monkeypatch.setattr(manager, "_commit_native_start_db", _paused_commit)
+
+    async def _exercise_fast_terminal() -> None:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id="ses_hb_term", priority="p1", content="fast turn"),
+            context=_context("ses_hb_term", backend="vibey"),
+        )
+        turn_id = str(admitted.turn_id)
+        ctx = _context("ses_hb_term", backend="vibey")
+        ctx.platform_specific["turn_token"] = turn_id
+        ctx.platform_specific[AGENT_RUNTIME_TURN_KEY] = "rt-key-term"
+        ctx.platform_specific[AGENT_RUNTIME_TURN_TOKEN] = "rt-tok-term"
+        gate = agent_service._get_turn_gate("rt-key-term")
+        gate.token = "rt-tok-term"
+        gate.backend = "vibey"
+        gate.context = ctx
+
+        agent_service.mark_runtime_turn_started(ctx)
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        # Terminal result lands BEFORE on_native_start's off-loop DB commit finishes!
+        manager._finish_durable_terminal_result(
+            "ses_hb_term",
+            turn_id,
+            is_error=False,
+            settled_by="terminal_result",
+        )
+        assert turn_id in manager._pending_terminals
+        release.set()
+        result = await asyncio.wait_for(manager._join_terminal_cleanup(turn_id), timeout=2.0)
+        assert result.get("changed") is True
+        with engine.connect() as conn:
+            row = delivery_store.get_turn(conn, turn_id)
+            assert row is not None
+            assert row["state"] == "terminal"
+            assert row["terminal_outcome"] == "completed"
+            assert row["start_receipt_outcome"] == "accepted"
+
+    asyncio.run(_exercise_fast_terminal())
+
+    # Now test P1 steer arriving while on_native_start is in flight.
+    entered.clear()
+    release.clear()
+
+    async def _accept_steer(_backend, _req):
+        return steer_result(SteerOutcome.ACCEPTED, reason="ok")
+
+    monkeypatch.setattr(manager, "_attempt_steer", _accept_steer)
+
+    async def _exercise_steer_join() -> None:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id="ses_hb_steer", priority="p1", content="base turn"),
+            context=_context("ses_hb_steer", backend="vibey"),
+        )
+        turn_id = str(admitted.turn_id)
+        ctx = _context("ses_hb_steer", backend="vibey")
+        ctx.platform_specific["turn_token"] = turn_id
+        ctx.platform_specific[AGENT_RUNTIME_TURN_KEY] = "rt-key-steer"
+        ctx.platform_specific[AGENT_RUNTIME_TURN_TOKEN] = "rt-tok-steer"
+        gate = agent_service._get_turn_gate("rt-key-steer")
+        gate.token = "rt-tok-steer"
+        gate.backend = "vibey"
+        gate.context = ctx
+
+        agent_service.mark_runtime_turn_started(ctx)
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        steer_task = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id="ses_hb_steer", priority="p1", content="mid-start steer"),
+                context=_context("ses_hb_steer", backend="vibey"),
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert not steer_task.done()
+        release.set()
+        steer_res = await asyncio.wait_for(steer_task, timeout=2.0)
+        assert steer_res.state == "accepted"
+        assert steer_res.turn_id == turn_id
+
+    asyncio.run(_exercise_steer_join())
+
+
+def test_concurrent_same_session_p3_admissions_preserve_fifo_without_deadlock(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """Concurrent P3 admissions on the same session serialize cleanly and do not deadlock with start."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_fifo_lock", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend="vibey"))
+    ctrl.session_turns = manager
+
+    started_texts: list[str] = []
+
+    async def _capture_run(session_id, context, text, **kwargs):
+        started_texts.append(text)
+        # Re-enter deliver() concurrently while starting would have deadlocked if
+        # _session_delivery_lock were still held across _start_persisted_turn.
+        return None
+
+    monkeypatch.setattr(manager, "_run", _capture_run)
+
+    real_insert = manager._insert_delivery
+    first_inserted = threading.Event()
+    release_first = threading.Event()
+
+    def _gated_insert(conn, request, *, priority, state):
+        row = real_insert(conn, request, priority=priority, state=state)
+        if request.content == "first-msg":
+            first_inserted.set()
+            assert release_first.wait(timeout=2.0)
+        return row
+
+    monkeypatch.setattr(manager, "_insert_delivery", _gated_insert)
+
+    async def _exercise() -> None:
+        t1 = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id="ses_fifo_lock", priority="p3", content="first-msg"),
+                context=_context("ses_fifo_lock", backend="vibey"),
+            )
+        )
+        await asyncio.to_thread(first_inserted.wait, 2.0)
+        t2 = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id="ses_fifo_lock", priority="p3", content="second-msg"),
+                context=_context("ses_fifo_lock", backend="vibey"),
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert not t2.done()
+        release_first.set()
+        r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+        assert r1.state == "claimed"
+        assert r2.state == "queued"
+        assert started_texts == ["first-msg"]
+
+    asyncio.run(_exercise())

@@ -29,6 +29,11 @@ _SQLITE_BUSY = 5
 #: every checkin. QueuePool opens connections lazily on concurrent demand.
 SQLITE_POOL_SIZE = 16
 SQLITE_MAX_OVERFLOW = 16
+#: Per-connection SQLite page cache budget (negative = KiB, so -16384 = 16 MiB).
+#: Doubles SQLite's 2000-page (~8 MiB) default to keep hot B-tree index pages
+#: resident on multi-GB databases while staying bounded across QueuePool(16, 16)
+#: and working on both read-only and writable connections with zero write I/O.
+SQLITE_CACHE_SIZE_PRAGMA = -16384
 
 
 @contextmanager
@@ -176,6 +181,7 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
                     cursor.execute("PRAGMA journal_mode = WAL")
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA busy_timeout = 5000")
+        cursor.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_PRAGMA}")
         cursor.close()
 
     loop_writers.watch_engine(engine)

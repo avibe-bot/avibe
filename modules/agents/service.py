@@ -508,7 +508,14 @@ class AgentService:
             # no workbench session id and are skipped.
             manager = getattr(self.controller, "session_turns", None)
             if manager is not None:
-                manager.on_running(request.context)
+                on_running_async = getattr(manager, "on_running_async", None)
+                if (
+                    inspect.iscoroutinefunction(on_running_async)
+                    and "on_running" not in getattr(manager, "__dict__", {})
+                ):
+                    await on_running_async(request.context)
+                else:
+                    manager.on_running(request.context)
             # Turn-start work runs HERE — after the gate/on_running confirm the
             # turn is actually running — not while it was queued behind another
             # turn. Claiming the shared per-turn trigger id and posting the
@@ -556,6 +563,7 @@ class AgentService:
             if admitted_adapter is not None:
                 await self.controller.backend_restart_coordinator.admit_configured(agent)
             await agent.handle_message(request)
+            await self._flush_pending_session_bind(request.context)
         except asyncio.CancelledError:
             # Shutdown / SIGTERM / supersede cancels the turn mid-flight. Without a
             # terminal emit the concise status bubble stays stuck on its last
@@ -658,6 +666,7 @@ class AgentService:
                 self.release_runtime_turn(request.context)
             raise
         except Exception as error:
+            await self._flush_pending_session_bind(request.context)
             # The caller owns the user-facing failure copy. Invoke that shared
             # reporter while this runtime Turn is still current, so its notify
             # receipt is part of the terminal failure contract before the gate is
@@ -784,14 +793,27 @@ class AgentService:
             gate.exit_failure_probe = self._capture_backend_exit_failure(gate, context)
             self._start_runtime_liveness_monitor(runtime_key, gate, runtime_token)
             manager = getattr(self.controller, "session_turns", None)
-            bind_native = getattr(manager, "on_native_start", None)
-            if callable(bind_native):
-                bind_native(
+            schedule_native = (
+                getattr(manager, "schedule_native_start", None)
+                if manager is not None and hasattr(type(manager), "schedule_native_start")
+                else None
+            )
+            if callable(schedule_native) and "on_native_start" not in getattr(manager, "__dict__", {}):
+                schedule_native(
                     context,
                     backend=str(gate.backend or ""),
                     runtime_key=runtime_key,
                     runtime_turn_id=runtime_token,
                 )
+            else:
+                bind_native = getattr(manager, "on_native_start", None)
+                if callable(bind_native):
+                    bind_native(
+                        context,
+                        backend=str(gate.backend or ""),
+                        runtime_key=runtime_key,
+                        runtime_turn_id=runtime_token,
+                    )
             self._record_runtime_turn_start(
                 gate,
                 runtime_key=runtime_key,
@@ -814,6 +836,22 @@ class AgentService:
                 activation_identity.resource_key,
                 activation_identity.generation,
             )
+
+    async def _flush_pending_session_bind(self, context: Any) -> None:
+        flush = getattr(self.controller, "flush_session_bind", None)
+        if not inspect.iscoroutinefunction(flush):
+            return
+        session_id_getter = getattr(self.controller, "_session_id_from_context", None)
+        session_id = session_id_getter(context) if callable(session_id_getter) else None
+        if not session_id:
+            spec = getattr(context, "platform_specific", None) or {}
+            target = spec.get("agent_session_target")
+            if isinstance(target, dict) and target.get("id"):
+                session_id = str(target["id"]).strip() or None
+            elif isinstance(spec.get("agent_run_target"), dict) and spec["agent_run_target"].get("agent_session_id"):
+                session_id = str(spec["agent_run_target"]["agent_session_id"]).strip() or None
+        if session_id:
+            await flush(session_id)
 
     @staticmethod
     def _record_runtime_turn_start(

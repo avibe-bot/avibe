@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+from contextlib import contextmanager
 import json
 import logging
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+import weakref
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Optional
 from config import paths
 from config.atomic_io import read_snapshot
 from config.platform_registry import get_platform_descriptor
@@ -234,6 +236,12 @@ class Controller:
         self.primary_platform = getattr(getattr(config, "platforms", None), "primary", config.platform)
         self._reconcile_lock: Optional[asyncio.Lock] = None
         self._removed_im_clients: Dict[str, BaseIMClient] = {}
+        self._agent_status_seq_lock = threading.Lock()
+        self._agent_status_seq: Dict[str, int] = {}
+        self._agent_status_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+        self._pending_session_binds: Dict[str, asyncio.Task[None]] = {}
 
         # Session tracking (must be initialized before handlers)
         self.claude_sessions: Dict[str, Any] = {}
@@ -1818,6 +1826,82 @@ class Controller:
         sid = spec.get("agent_session_id")
         return sid if isinstance(sid, str) and sid else None
 
+    @staticmethod
+    @contextmanager
+    def _sqlite_engine_scope() -> Iterator[Any]:
+        """Reuse the process-local pooled SQLite engine outside migration locks."""
+        from storage.db import (
+            create_sqlite_engine,
+            get_cached_sqlite_engine,
+            is_migration_lock_held_by_current_thread,
+        )
+
+        owns_engine = is_migration_lock_held_by_current_thread()
+        engine = create_sqlite_engine() if owns_engine else get_cached_sqlite_engine()
+        try:
+            yield engine
+        finally:
+            if owns_engine:
+                engine.dispose()
+
+    def _run_off_loop(self, operation: Callable[[], Any]):
+        supervisor = getattr(self, "runtime_work_supervisor", None)
+        if isinstance(supervisor, RuntimeWorkSupervisor):
+            return supervisor.run_sync(operation)
+        return asyncio.to_thread(operation)
+
+    def _agent_status_state(
+        self,
+    ) -> tuple[threading.Lock, Dict[str, int], weakref.WeakValueDictionary[str, asyncio.Lock]]:
+        seq_lock = getattr(self, "_agent_status_seq_lock", None)
+        if seq_lock is None:
+            seq_lock = threading.Lock()
+            self._agent_status_seq_lock = seq_lock
+        seq_map = getattr(self, "_agent_status_seq", None)
+        if seq_map is None:
+            seq_map = {}
+            self._agent_status_seq = seq_map
+        locks = getattr(self, "_agent_status_locks", None)
+        if locks is None:
+            locks = weakref.WeakValueDictionary()
+            self._agent_status_locks = locks
+        return seq_lock, seq_map, locks
+
+    def _bump_agent_status_seq(self, session_id: str) -> int:
+        seq_lock, seq_map, _locks = self._agent_status_state()
+        with seq_lock:
+            seq = seq_map.get(session_id, 0) + 1
+            seq_map[session_id] = seq
+            return seq
+
+    def _current_agent_status_seq(self, session_id: str) -> int:
+        seq_lock, seq_map, _locks = self._agent_status_state()
+        with seq_lock:
+            return seq_map.get(session_id, 0)
+
+    def _write_agent_status(
+        self,
+        session_id: str,
+        status: str,
+        *,
+        expected_seq: int | None = None,
+    ) -> None:
+        if expected_seq is not None and self._current_agent_status_seq(session_id) != expected_seq:
+            return
+        from core.services import sessions as workbench_sessions_service
+
+        with self._sqlite_engine_scope() as engine:
+            if expected_seq is not None and self._current_agent_status_seq(session_id) != expected_seq:
+                return
+            with engine.begin() as conn:
+                changed = workbench_sessions_service.set_agent_status(conn, session_id, status)
+        if changed and (
+            expected_seq is None or self._current_agent_status_seq(session_id) == expected_seq
+        ):
+            from core.inbox_events import bus
+
+            bus.publish("session.status", {"session_id": session_id, "agent_status": status})
+
     def set_agent_status(self, session_id: Optional[str], status: str) -> None:
         """Persist a session's agent_status and broadcast ``session.status``.
 
@@ -1829,25 +1913,101 @@ class Controller:
 
         if not session_id:
             return
+        self._bump_agent_status_seq(session_id)
         try:
-            from core.services import sessions as workbench_sessions_service
-            from storage.db import create_sqlite_engine
-
-            engine = create_sqlite_engine()
-            try:
-                with engine.begin() as conn:
-                    changed = workbench_sessions_service.set_agent_status(conn, session_id, status)
-            finally:
-                # Dispose the per-turn engine promptly: this fires on every
-                # workbench turn start/end, so leaking it would pin SQLite
-                # connections/FDs until GC under active Chat use (Codex P3).
-                engine.dispose()
-            if changed:
-                from core.inbox_events import bus
-
-                bus.publish("session.status", {"session_id": session_id, "agent_status": status})
+            self._write_agent_status(session_id, status)
         except Exception:
             logger.debug("set_agent_status failed for session=%s", session_id, exc_info=True)
+
+    async def set_agent_status_async(self, session_id: Optional[str], status: str) -> None:
+        """Persist a session's agent_status off the controller event loop.
+
+        Serialized per ``session_id`` with a monotonic sequence guard so an
+        older ``running`` write can never overtake or overwrite a newer ``idle``
+        or ``failed`` write for the same session.
+        """
+
+        if not session_id:
+            return
+        if "set_agent_status" in getattr(self, "__dict__", {}):
+            self.set_agent_status(session_id, status)
+            return
+        seq = self._bump_agent_status_seq(session_id)
+        _seq_lock, _seq_map, locks = self._agent_status_state()
+        lock = locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[session_id] = lock
+        async with lock:
+            if self._current_agent_status_seq(session_id) != seq:
+                return
+            try:
+                await self._run_off_loop(
+                    lambda: self._write_agent_status(session_id, status, expected_seq=seq)
+                )
+            except Exception:
+                logger.debug("set_agent_status_async failed for session=%s", session_id, exc_info=True)
+
+    def schedule_session_bind(
+        self,
+        session_id: Optional[str],
+        operation: Callable[[], Any],
+    ) -> asyncio.Task[None] | None:
+        """Run a reserved-session native bind off-loop in strict per-session FIFO order.
+
+        Returns the scheduled task when an event loop is running, or ``None``
+        when no loop is active so synchronous callers fall back inline.
+        """
+
+        if not session_id:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        pending = getattr(self, "_pending_session_binds", None)
+        if pending is None:
+            pending = {}
+            self._pending_session_binds = pending
+        previous = pending.get(session_id)
+
+        async def _run_bind() -> None:
+            if previous is not None and not previous.done():
+                try:
+                    await asyncio.shield(previous)
+                except Exception:
+                    pass
+            try:
+                await self._run_off_loop(operation)
+            except Exception:
+                logger.debug("bind_agent_session_by_id failed; keeping reserved id", exc_info=True)
+
+        task = loop.create_task(_run_bind(), name=f"session-bind:{session_id}")
+        pending[session_id] = task
+
+        def _cleanup(finished: asyncio.Task[None]) -> None:
+            if pending.get(session_id) is finished:
+                pending.pop(session_id, None)
+
+        task.add_done_callback(_cleanup)
+        return task
+
+    async def flush_session_bind(self, session_id: Optional[str]) -> None:
+        """Wait for any scheduled off-loop bind for ``session_id`` to finish."""
+
+        if not session_id:
+            return
+        pending = getattr(self, "_pending_session_binds", None)
+        if not pending:
+            return
+        while True:
+            task = pending.get(session_id)
+            if task is None or task.done():
+                return
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                return
 
     def get_settings_manager_for_context(self, context: Optional[MessageContext] = None) -> SettingsManager:
         if context is None:
@@ -1865,7 +2025,6 @@ class Controller:
 
         from core.services import sessions as workbench_sessions_service
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_reserved_bot_session
-        from storage.db import create_sqlite_engine
 
         if (
             not isinstance(raw_session_id, str)
@@ -1878,12 +2037,9 @@ class Controller:
         if is_bot_session_id(raw_session_id):
 
             def owned_by_bot() -> bool:
-                engine = create_sqlite_engine()
-                try:
+                with self._sqlite_engine_scope() as engine:
                     with engine.connect() as conn:
                         return is_reserved_bot_session(conn, raw_session_id)
-                finally:
-                    engine.dispose()
 
             if await asyncio.to_thread(owned_by_bot):
                 raise workbench_sessions_service.ReservedSessionError(raw_session_id)
@@ -1912,15 +2068,12 @@ class Controller:
                 )
 
         def read_session() -> dict[str, Any]:
-            engine = create_sqlite_engine()
-            try:
+            with self._sqlite_engine_scope() as engine:
                 with engine.connect() as conn:
                     return workbench_sessions_service.get_session(
                         conn,
                         raw_session_id,
                     )
-            finally:
-                engine.dispose()
 
         existing = await asyncio.to_thread(read_session)
         if existing.get("status") == "archived":
@@ -1936,15 +2089,12 @@ class Controller:
             return existing
 
         def archive_session() -> dict[str, Any]:
-            engine = create_sqlite_engine()
-            try:
+            with self._sqlite_engine_scope() as engine:
                 with engine.begin() as conn:
                     return workbench_sessions_service.archive_session(
                         conn,
                         raw_session_id,
                     )
-            finally:
-                engine.dispose()
 
         async def archive_operation() -> dict[str, Any]:
             return await run_blocking(archive_session)
