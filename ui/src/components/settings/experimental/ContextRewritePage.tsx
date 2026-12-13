@@ -204,6 +204,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const insertCounterRef = useRef<number>(1);
   const planRef = useRef<ContextEditPlan>(plan);
   const canonicalCountRef = useRef<number>(0);
+  const isDesktopRef = useRef<boolean>(isDesktop);
 
   const [insertDraft, setInsertDraft] = useState<{
     afterId: string;
@@ -263,6 +264,10 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   useEffect(() => {
     canonicalCountRef.current = blocks.length;
   }, [blocks.length]);
+
+  useEffect(() => {
+    isDesktopRef.current = isDesktop;
+  }, [isDesktop]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -368,7 +373,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         }
         setSelectedId((prev) => {
           if (prev) return prev;
-          if (!isDesktop) return null;
+          if (!isDesktopRef.current) return null;
           const firstConv = collected.find((block) => block.kind !== 'system');
           return firstConv?.id ?? collected[0]?.id ?? null;
         });
@@ -390,7 +395,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
 
     void run();
     return () => controller.abort();
-  }, [currentCanonicalKey, defaultStale, isDesktop, refreshRequest.preservePlan, sessionId]);
+  }, [currentCanonicalKey, defaultStale, refreshRequest.preservePlan, sessionId]);
 
   // Separate server-side search query pinned to baseHead; never mutates canonical blocks.
   useEffect(() => {
