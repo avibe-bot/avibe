@@ -3113,6 +3113,8 @@ private final class Harness {
     private(set) var announcements = 0
     /// How many times the controller said a load gate may have changed.
     private(set) var availabilityChanges = 0
+    /// How many times a selection-keeping account operation returned to `.ready`.
+    private(set) var selectionKeepingOperationEnds = 0
     private(set) var lastOpened: MobileRuntimeContext?
     /// What the shell answers when asked whether the page's document is
     /// still loading, and the runtimes it was told to load again.
@@ -3176,6 +3178,10 @@ private final class Harness {
         onPrepareAccountTransition: { [unowned self] in
             self.controller.runtimeDidStop()
             return []
+        },
+        onSelectionKeepingOperationEnded: { [unowned self] in
+            self.selectionKeepingOperationEnds += 1
+            self.controller.recomputePreference()
         }
     )
 
@@ -3894,5 +3900,89 @@ extension DirectPathControllerTests {
         // Nothing of all this told the transport a path had failed.
         XCTAssertTrue(harness.transport.failedTags.isEmpty)
         XCTAssertEqual(harness.transport.openedTags.values.count, 1)
+    }
+
+    /// A non-selection-keeping exclusive operation never invokes the callback,
+    /// and back-to-back selection-keeping operations do not publish duplicate
+    /// `direct` changes once preference has already been recomputed.
+    @MainActor
+    func testNonSelectionKeepingOperationDoesNotInvokeCallbackAndQuickOperationsDoNotDoublePublish()
+        async throws
+    {
+        let harness = try Harness(test: self)
+        try await harness.signIn()
+        // `bootstrap()` is a non-selection-keeping exclusive operation.
+        XCTAssertEqual(harness.selectionKeepingOperationEnds, 0)
+
+        try await harness.select("instance-1")
+        let target = try XCTUnwrap(harness.transport.selections.last)
+        let announcementsBefore = harness.announcements
+        let sequenceBefore = harness.status("instance-1").sequence
+
+        // Another non-selection-keeping exclusive operation: callback must not run.
+        harness.coordinator.activateAccountSurface()
+        let nonKeeping = Task { @MainActor in
+            _ = try await harness.coordinator.verifySecondFactor(
+                method: .totp,
+                code: "123456"
+            )
+        }
+        _ = await nonKeeping.result
+        harness.coordinator.deactivateAccountSurface()
+        XCTAssertEqual(harness.selectionKeepingOperationEnds, 0)
+        XCTAssertEqual(harness.announcements, announcementsBefore)
+        XCTAssertEqual(harness.status("instance-1").preferred, .tunnel)
+
+        // Selection-keeping operation overlaps `.usable`: ending it publishes once.
+        let hold = harness.account.holdPushManagement()
+        defer { hold.resume() }
+        let firstOp = Task { @MainActor in
+            _ = try await harness.coordinator.pushManagementRequest(
+                PushManagementRequest(
+                    method: "PATCH",
+                    path: "/api/push/1",
+                    headers: [:],
+                    body: nil
+                )
+            )
+        }
+        try await eventually { harness.account.isHoldingPushManagement }
+        XCTAssertTrue(harness.coordinator.isHeldBySelectionKeepingOperation)
+
+        harness.transport.currentPath = .ipv4
+        harness.transport.report(.usable(generation: "g1"), for: target)
+        XCTAssertEqual(harness.status("instance-1").preferred, .tunnel)
+        XCTAssertEqual(harness.announcements, announcementsBefore)
+
+        hold.resume()
+        try await firstOp.value
+        XCTAssertEqual(harness.selectionKeepingOperationEnds, 1)
+        XCTAssertEqual(harness.status("instance-1").preferred, .direct)
+        XCTAssertEqual(harness.status("instance-1").path, .ipv4)
+        XCTAssertEqual(harness.status("instance-1").sequence, sequenceBefore + 1)
+        XCTAssertEqual(harness.announcements, announcementsBefore + 1)
+
+        // Two quick back-to-back selection-keeping operations must not publish again.
+        _ = try await harness.coordinator.pushManagementRequest(
+            PushManagementRequest(
+                method: "PATCH",
+                path: "/api/push/2",
+                headers: [:],
+                body: nil
+            )
+        )
+        _ = try await harness.coordinator.pushManagementRequest(
+            PushManagementRequest(
+                method: "PATCH",
+                path: "/api/push/3",
+                headers: [:],
+                body: nil
+            )
+        )
+        XCTAssertEqual(harness.selectionKeepingOperationEnds, 3)
+        XCTAssertEqual(harness.announcements, announcementsBefore + 1)
+        XCTAssertEqual(harness.status("instance-1").sequence, sequenceBefore + 1)
+        XCTAssertEqual(harness.status("instance-1").preferred, .direct)
+        XCTAssertEqual(harness.status("instance-1").path, .ipv4)
     }
 }
