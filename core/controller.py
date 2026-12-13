@@ -9,7 +9,7 @@ import logging
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Optional, Dict, Any
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 from config import paths
 from config.atomic_io import read_snapshot
 from config.platform_registry import get_platform_descriptor
@@ -2309,9 +2309,14 @@ class Controller:
         if callable(drain_activity):
             await drain_activity()
 
+        pre_stops = []
         if refresh := getattr(self, "native_inventory_refresh", None):
-            await refresh.stop()
-        await self._stop_model_hub_snapshot_reconciliation()
+            pre_stops.append(refresh.stop())
+        pre_stops.append(self._stop_model_hub_snapshot_reconciliation())
+        if len(pre_stops) == 1:
+            await pre_stops[0]
+        else:
+            await asyncio.gather(*pre_stops)
 
         service_stops: list[tuple[str, asyncio.Task[None]]] = []
         for service_name in (
@@ -2880,36 +2885,136 @@ class Controller:
         cleanup_started_at = time.monotonic()
         logger.info("Shutdown phase=controller_cleanup_sync start")
 
-        def _stop_loop_coroutine(coro, label: str, *, timeout: float | None = 5) -> bool:
+        def _run_loop_coroutines(
+            factories: list[tuple[str, Callable[[], Any], float | None]],
+        ) -> dict[str, bool]:
+            results: dict[str, bool] = {}
+            if not factories:
+                return results
+            loop = self._loop
+            if not loop or loop.is_closed():
+                for label, _factory, _timeout in factories:
+                    results[label] = False
+                return results
+            running = loop.is_running()
+
+            async def _guarded(label: str, factory: Callable[[], Any], timeout: float | None) -> tuple[str, bool]:
+                try:
+                    coro = factory()
+                    if running and timeout is not None:
+                        await asyncio.wait_for(coro, timeout=timeout)
+                    else:
+                        await coro
+                    return label, True
+                except Exception as e:
+                    logger.debug(f"{label} cleanup skipped: {e}")
+                    return label, False
+
+            async def _gather_all() -> list[tuple[str, bool]]:
+                return list(
+                    await asyncio.gather(
+                        *(_guarded(label, factory, timeout) for label, factory, timeout in factories)
+                    )
+                )
+
             try:
-                loop = self._loop
-                if not loop or loop.is_closed():
-                    coro.close()
-                    return False
-                if loop.is_running():
-                    future = asyncio.run_coroutine_threadsafe(coro, loop)
-                    future.result(timeout=timeout)
+                if running:
+                    future = asyncio.run_coroutine_threadsafe(_gather_all(), loop)
+                    pairs = future.result()
                 else:
-                    loop.run_until_complete(coro)
-                return True
+                    pairs = loop.run_until_complete(_gather_all())
+                for label, ok in pairs:
+                    results[label] = ok
             except Exception as e:
-                logger.debug(f"{label} cleanup skipped: {e}")
-                return False
+                for label, _factory, _timeout in factories:
+                    if label not in results:
+                        logger.debug(f"{label} cleanup skipped: {e}")
+                        results[label] = False
+            return results
+
+        bg_threads: list[threading.Thread] = []
+
+        def _start_bg(name: str, target: Callable[[], None]) -> None:
+            thread = threading.Thread(target=target, name=name, daemon=True)
+            thread.start()
+            bg_threads.append(thread)
 
         mcp_runtime = getattr(self, "mcp_runtime", None)
         if mcp_runtime is not None:
-            mcp_runtime.stop()
+            def _stop_mcp() -> None:
+                try:
+                    mcp_runtime.stop()
+                except Exception as e:
+                    logger.debug(f"MCP runtime cleanup skipped: {e}")
 
-        # Stop update checker
+            _start_bg("cleanup-mcp-runtime", _stop_mcp)
+
+        def _stop_im_client_and_thread() -> None:
+            # Attempt to call stop if it's a plain function; skip if coroutine to avoid cross-loop awaits
+            try:
+                stop_attr = getattr(self.im_client, "stop", None)
+                if callable(stop_attr):
+                    import inspect
+
+                    if not inspect.iscoroutinefunction(stop_attr):
+                        stop_attr()
+            except Exception as e:
+                logger.warning("Failed to stop IM client: %s", e)
+
+            # Best-effort async shutdown for IM clients
+            try:
+                shutdown_attr = getattr(self.im_client, "shutdown", None)
+                if callable(shutdown_attr):
+                    import inspect
+
+                    if inspect.iscoroutinefunction(shutdown_attr):
+                        loop = self._loop
+                        if loop and loop.is_running():
+                            try:
+                                future = asyncio.run_coroutine_threadsafe(shutdown_attr(), loop)
+                                future.result(timeout=5)
+                            except Exception:
+                                pass
+                    else:
+                        shutdown_attr()
+            except Exception as e:
+                logger.warning("Failed to shutdown IM client: %s", e)
+
+            im_thread = getattr(self, "_im_thread", None)
+            if im_thread and im_thread.is_alive():
+                im_thread.join(timeout=5)
+            self._im_thread = None
+
+        post_drain_started = False
+
+        def _start_post_drain_sync_teardowns() -> None:
+            nonlocal post_drain_started
+            if post_drain_started:
+                return
+            post_drain_started = True
+            show_git_checkpoint_service = getattr(self, "show_git_checkpoint_service", None)
+            if show_git_checkpoint_service is not None:
+                def _stop_show_git() -> None:
+                    try:
+                        show_git_checkpoint_service.stop()
+                    except Exception as e:
+                        logger.debug(f"Show Git checkpoint cleanup skipped: {e}")
+
+                _start_bg("cleanup-show-git", _stop_show_git)
+            if getattr(self, "im_client", None) is not None or getattr(self, "_im_thread", None) is not None:
+                _start_bg("cleanup-im-client", _stop_im_client_and_thread)
+
+        # When _shutdown_on_loop already drained runtime work (the normal
+        # controller.run() shutdown path), IM disconnect and Show Git drain can
+        # overlap immediately with the remaining loop cleanups.
+        runtime_work_task = getattr(self, "_runtime_work_shutdown_task", None)
+        if runtime_work_task is not None and runtime_work_task.done():
+            _start_post_drain_sync_teardowns()
+
+        # Stop update checker (sync signal; wait_stopped runs concurrently in phase 1)
+        update_task = None
         try:
             update_task = self.update_checker.stop()
-            if update_task and not update_task.done():
-                loop = self._loop
-                if loop and not loop.is_running() and not loop.is_closed():
-                    try:
-                        loop.run_until_complete(self.update_checker.wait_stopped(update_task))
-                    except Exception:
-                        pass
         except Exception as e:
             logger.debug(f"Update checker cleanup skipped: {e}")
 
@@ -2999,11 +3104,38 @@ class Controller:
             if server is not None:
                 await server.close()
 
-        # Without this the task is never settled, so the done callback that
-        # records "stopped" never runs and internal-server.json keeps saying
-        # "ready" after the service exits.
-        _stop_loop_coroutine(_cancel_internal_server_task(), "Internal dispatch server")
-        _stop_loop_coroutine(_close_computer_use_server(), "Computer Use server")
+        # Phase 1: independent background tasks, internal server, computer use,
+        # runtime work stack drain, and watchers run concurrently on the loop.
+        phase1_coroutines: list[tuple[str, Callable[[], Any], float | None]] = [
+            # Without this the task is never settled, so the done callback that
+            # records "stopped" never runs and internal-server.json keeps saying
+            # "ready" after the service exits.
+            ("Internal dispatch server", _cancel_internal_server_task, 5),
+            ("Computer Use server", _close_computer_use_server, 5),
+            ("Idle cleanup task", _cancel_cleanup_task, 5),
+            ("Vibey model supply seed", _cancel_vibey_model_supply_task, 5),
+            ("MCP Hub discovery", _cancel_mcp_discovery_task, 5),
+            ("Web UI watchdog task", _cancel_web_ui_watchdog_task, 5),
+            # Retention cancellation is cooperative at a delete-batch boundary;
+            # wait for that bounded join instead of abandoning the worker after
+            # the generic five-second cleanup timeout.
+            ("Agent trace retention task", _cancel_trace_retention_task, None),
+            ("Runtime work stack", self._join_runtime_work_stack_shutdown, 5),
+        ]
+        if update_task and not update_task.done() and self._loop and not self._loop.is_running():
+            phase1_coroutines.append(
+                ("Update checker", lambda: self.update_checker.wait_stopped(update_task), 5)
+            )
+        live_activity_service = getattr(self, "live_activity_service", None)
+        if live_activity_service is not None:
+            phase1_coroutines.append(("Live Activity publisher", live_activity_service.close, None))
+        # Vibey's recovery retries end with the service; the next start recovers again.
+        vibey_recovery = getattr(self, "vibey_recovery", None)
+        if vibey_recovery is not None:
+            phase1_coroutines.append(("Vibey recovery", vibey_recovery.stop, 5))
+
+        _run_loop_coroutines(phase1_coroutines)
+
         try:
             from core import internal_server as _internal_server
 
@@ -3011,71 +3143,70 @@ class Controller:
         except Exception as e:
             logger.debug(f"Internal dispatch server status write skipped: {e}")
 
-        live_activity_service = getattr(self, "live_activity_service", None)
-        if live_activity_service is not None:
-            _stop_loop_coroutine(live_activity_service.close(), "Live Activity publisher", timeout=None)
-        _stop_loop_coroutine(_cancel_cleanup_task(), "Idle cleanup task")
-        _stop_loop_coroutine(_cancel_vibey_model_supply_task(), "Vibey model supply seed")
-        _stop_loop_coroutine(_cancel_mcp_discovery_task(), "MCP Hub discovery")
-        _stop_loop_coroutine(_cancel_web_ui_watchdog_task(), "Web UI watchdog task")
-        # Retention cancellation is cooperative at a delete-batch boundary;
-        # wait for that bounded join instead of abandoning the worker after
-        # the generic five-second cleanup timeout.
-        _stop_loop_coroutine(
-            _cancel_trace_retention_task(),
-            "Agent trace retention task",
-            timeout=None,
-        )
-        _stop_loop_coroutine(
-            self._join_runtime_work_stack_shutdown(),
-            "Runtime work stack",
-        )
-        _stop_loop_coroutine(self.runtime_command_watcher.stop(), "Runtime command watcher")
+        # Now that runtime work has definitely joined, start IM / Show Git
+        # teardown if they were not already started above.
+        _start_post_drain_sync_teardowns()
+
+        # Phase 2: stop runtime command watcher and close Model Hub turn gateway
+        # once runtime work has settled.
         # Reconciliation, capture cancellation, accepted destructive work, and
         # runtime close share one deadline so no stage can block service exit or
         # starve the stages behind it.
+        phase2_coroutines: list[tuple[str, Callable[[], Any], float | None]] = [
+            ("Runtime command watcher", self.runtime_command_watcher.stop, 5),
+        ]
         model_hub_turn_gateway = getattr(self, "model_hub_turn_gateway", None)
         if model_hub_turn_gateway is not None:
-            _stop_loop_coroutine(model_hub_turn_gateway.close(), "Model Hub turn gateway")
+            phase2_coroutines.append(("Model Hub turn gateway", model_hub_turn_gateway.close, 5))
+        _run_loop_coroutines(phase2_coroutines)
+
         # Turns settled up to here queued their mode stamps on the stamp writer.
         # Wait at most 2 s, then abandon what is left; the writer is a daemon
         # thread, so even a stamp blocked on a locked database cannot hold exit.
-        from modules.agents.model_hub import drain_turn_mode_stamps
+        def _drain_mode_stamps() -> None:
+            try:
+                from modules.agents.model_hub import drain_turn_mode_stamps
 
-        drain_turn_mode_stamps(timeout=2.0)
-        show_git_checkpoint_service = getattr(self, "show_git_checkpoint_service", None)
-        if show_git_checkpoint_service is not None:
-            show_git_checkpoint_service.stop()
+                drain_turn_mode_stamps(timeout=2.0)
+            except Exception as e:
+                logger.debug(f"Turn mode stamp drain skipped: {e}")
 
-        # Vibey's recovery retries end with the service; the next start recovers again.
-        vibey_recovery = getattr(self, "vibey_recovery", None)
-        if vibey_recovery is not None:
-            _stop_loop_coroutine(vibey_recovery.stop(), "Vibey recovery")
+        _start_bg("cleanup-turn-mode-stamps", _drain_mode_stamps)
 
+        # Phase 3: shut down backend runtimes concurrently.
+        from core import configured_backend_runtime as configured
+
+        phase3_coroutines: list[tuple[str, Callable[[], Any], float | None]] = []
         try:
             codex_agent = self.agent_service.agents.get("codex")
             if codex_agent and hasattr(codex_agent, "shutdown_runtime"):
-                _stop_loop_coroutine(codex_agent.shutdown_runtime(), "Codex runtime")
+                phase3_coroutines.append(("Codex runtime", codex_agent.shutdown_runtime, 5))
         except Exception as e:
             logger.debug(f"Codex runtime cleanup skipped: {e}")
         try:
             antigravity_agent = self.agent_service.agents.get("antigravity")
             if antigravity_agent and hasattr(antigravity_agent, "shutdown_runtime"):
-                _stop_loop_coroutine(antigravity_agent.shutdown_runtime(), "Antigravity runtime")
+                phase3_coroutines.append(("Antigravity runtime", antigravity_agent.shutdown_runtime, 5))
         except Exception as e:
             logger.debug(f"Antigravity runtime cleanup skipped: {e}")
-        from core import configured_backend_runtime as configured
-
-        if not _stop_loop_coroutine(
-            configured.shutdown_all(self), "Configured ACP runtimes", timeout=configured.CONTROLLER_SHUTDOWN_SECONDS
-        ):
+        phase3_coroutines.append(
+            (
+                "Configured ACP runtimes",
+                lambda: configured.shutdown_all(self),
+                configured.CONTROLLER_SHUTDOWN_SECONDS,
+            )
+        )
+        phase3_results = _run_loop_coroutines(phase3_coroutines)
+        if not phase3_results.get("Configured ACP runtimes", False):
             logger.error("Configured ACP shutdown unconfirmed; service lock is not safe to release")
             self._shutdown_tainted = True
+
+        # Phase 4: retry any pending disabled-backend teardowns.
         try:
             # A disabled backend whose stop failed has no other owner: its
             # agent is out of routing and the idle sweep that retries it is
             # already cancelled, so shutdown makes the last attempt.
-            _stop_loop_coroutine(self.agent_service.retry_pending(), "Pending backend teardowns")
+            _run_loop_coroutines([("Pending backend teardowns", self.agent_service.retry_pending, 5)])
         except Exception as e:
             logger.debug(f"Pending backend teardowns skipped: {e}")
 
@@ -3092,40 +3223,6 @@ class Controller:
         # Do not attempt to await SessionHandler cleanup here to avoid cross-loop issues.
         # Active connections will be closed by process exit; mappings are persisted separately.
 
-        # Attempt to call stop if it's a plain function; skip if coroutine to avoid cross-loop awaits
-        try:
-            stop_attr = getattr(self.im_client, "stop", None)
-            if callable(stop_attr):
-                import inspect
-
-                if not inspect.iscoroutinefunction(stop_attr):
-                    stop_attr()
-        except Exception as e:
-            logger.warning("Failed to stop IM client: %s", e)
-
-        # Best-effort async shutdown for IM clients
-        try:
-            shutdown_attr = getattr(self.im_client, "shutdown", None)
-            if callable(shutdown_attr):
-                import inspect
-
-                if inspect.iscoroutinefunction(shutdown_attr):
-                    loop = self._loop
-                    if loop and loop.is_running():
-                        try:
-                            future = asyncio.run_coroutine_threadsafe(shutdown_attr(), loop)
-                            future.result(timeout=5)
-                        except Exception:
-                            pass
-                else:
-                    shutdown_attr()
-        except Exception as e:
-            logger.warning("Failed to shutdown IM client: %s", e)
-
-        if self._im_thread and self._im_thread.is_alive():
-            self._im_thread.join(timeout=5)
-        self._im_thread = None
-
         # An explicit Avibe stop/restart must not leave any OpenCode generation
         # of this controller behind; another desktop Runtime's are not ours.
         # Active turns have already reached shutdown cleanup.
@@ -3135,6 +3232,12 @@ class Controller:
             stop_owned_generations_sync()
         except Exception as e:
             logger.warning("OpenCode server cleanup failed: %s", e)
+
+        # Wait for all concurrent background teardowns (IM disconnect, MCP,
+        # Show Git drain, mode stamp drain) before reporting cleanup complete
+        # and allowing the caller to mark the service lock safe to release.
+        for thread in bg_threads:
+            thread.join()
 
         loop_writers.log_summary(final=True)
         logger.info(

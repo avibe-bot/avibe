@@ -9,6 +9,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -54,6 +55,7 @@ from vibe.upgrade import (
 logger = logging.getLogger(__name__)
 _RESTART_LOG_RETENTION = 10
 _SERVICE_LOCK_RELEASE_TIMEOUT_SECONDS = 30.0
+_SERVICE_LOCK_RELEASE_POLL_INTERVAL_SECONDS = 0.025
 # What the desktop launcher stamps on a Runtime it starts. The launch set adds
 # what that Runtime resolves its own tools through; the interpreter's `PYTHON*`
 # settings travel with it too.
@@ -563,13 +565,35 @@ def _stop_runtime_for_restart(
 
 def _wait_for_service_lock_release(timeout: float = _SERVICE_LOCK_RELEASE_TIMEOUT_SECONDS) -> bool:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         available, _holder_pid = runtime.service_instance_lock_available()
         if available:
             return True
-        time.sleep(0.2)
-    available, _holder_pid = runtime.service_instance_lock_available()
-    return available
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_SERVICE_LOCK_RELEASE_POLL_INTERVAL_SECONDS, remaining))
+
+
+def _start_runtime_environment_prewarm() -> threading.Thread | None:
+    """Resolve login-shell PATH concurrently with stopping the old runtime.
+
+    Populates ``vibe.login_path._runtime_path``'s process cache so
+    ``start_service`` and ``start_ui`` hit cache instead of spawning an
+    interactive login shell serially after the old service exits.
+    """
+    if os.name == "nt" or is_desktop_managed_runtime(os.environ):
+        return None
+
+    def _prewarm() -> None:
+        try:
+            runtime.runtime_environment()
+        except Exception:  # noqa: BLE001 - best-effort cache warm; start_service retries cleanly
+            logger.debug("Background runtime environment pre-warm failed", exc_info=True)
+
+    thread = threading.Thread(target=_prewarm, name="avibe-login-path-prewarm", daemon=True)
+    thread.start()
+    return thread
 
 
 def _run_restart_job(
@@ -671,6 +695,7 @@ def _run_restart_job(
         if refusal is not None:
             return fail(f"restart refused: {refusal}", 3, started_at=restart_started_at)
         write(f"relaunching {_carry_desktop_identity()}")
+        env_prewarm = _start_runtime_environment_prewarm()
         write("stopping UI and service" if restart_ui else "stopping service (Web UI kept running)")
         stop_runtime_started_at = time.monotonic()
         try:
@@ -753,6 +778,8 @@ def _run_restart_job(
             return failure
 
         try:
+            if env_prewarm is not None:
+                env_prewarm.join()
             started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start)
             new_pid, ui_pid = started.service_pid, started.ui_pid
         except runtime.DesktopRuntimeClaimRefused as exc:

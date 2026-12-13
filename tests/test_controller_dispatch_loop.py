@@ -938,3 +938,82 @@ def test_cleanup_sync_makes_a_last_attempt_at_pending_backend_teardowns() -> Non
 
     assert attempts == ["stop", "stop"]
     assert controller.agent_service._pending_operations == {}
+
+
+def test_cleanup_sync_overlaps_independent_teardowns_after_runtime_work_drains(monkeypatch) -> None:
+    """IM, MCP, Show Git, and backend teardowns overlap while respecting drain ordering."""
+
+    controller = Controller.__new__(Controller)
+    loop = asyncio.new_event_loop()
+    controller._loop = loop
+    monkeypatch.setattr("modules.agents.opencode.server.stop_owned_generations_sync", lambda: None)
+    monkeypatch.setattr("modules.agents.model_hub.drain_turn_mode_stamps", lambda timeout=2.0: None)
+
+    order: list[str] = []
+    # Both MCP stop and IM stop must enter concurrently; a serial implementation
+    # deadlocks this barrier until timeout.
+    bg_barrier = threading.Barrier(2, timeout=3.0)
+    # Both backend shutdowns must overlap on the loop; a serial implementation
+    # cannot meet this barrier.
+    backend_barrier = asyncio.Event()
+    backends_entered = 0
+
+    class _Stopper:
+        async def stop(self) -> None:
+            return None
+
+    class _DoneTask:
+        def done(self) -> bool:
+            return True
+
+        def __await__(self):
+            async def _noop():
+                return None
+
+            return _noop().__await__()
+
+    class _McpRuntime:
+        def stop(self) -> None:
+            order.append("mcp_enter")
+            bg_barrier.wait()
+            order.append("mcp_exit")
+
+    class _ImClient:
+        def stop(self) -> None:
+            order.append("im_enter")
+            bg_barrier.wait()
+            order.append("im_exit")
+
+    class _Backend:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def shutdown_runtime(self) -> None:
+            nonlocal backends_entered
+            backends_entered += 1
+            if backends_entered == 2:
+                backend_barrier.set()
+            await asyncio.wait_for(backend_barrier.wait(), timeout=3.0)
+            order.append(f"backend:{self.name}")
+
+    controller._runtime_work_shutdown_task = _DoneTask()
+    controller.scheduled_task_service = _Stopper()
+    controller.watch_service = _Stopper()
+    controller.runtime_command_watcher = _Stopper()
+    controller.update_checker = type("UpdateChecker", (), {"stop": lambda self: None})()
+    controller.mcp_runtime = _McpRuntime()
+    controller.im_client = _ImClient()
+    controller._im_thread = None
+    controller.receiver_tasks = {}
+    controller.agent_service = SimpleNamespace(
+        agents={"codex": _Backend("codex"), "antigravity": _Backend("antigravity")},
+        retry_pending=AsyncMock(),
+    )
+
+    try:
+        controller.cleanup_sync()
+    finally:
+        loop.close()
+
+    assert {"mcp_exit", "im_exit", "backend:codex", "backend:antigravity"} <= set(order)
+    controller.agent_service.retry_pending.assert_awaited_once()

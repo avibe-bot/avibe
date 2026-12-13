@@ -1819,3 +1819,114 @@ def test_hand_over_to_service_never_spawns_duplicate_supervisor_for_offline_acti
     assert local_spawns == []
     assert res_b["handed_over"] is True
     assert res_b["job_id"] == "remote-1"
+
+
+def test_stop_pid_polls_at_short_interval_and_checks_alive_before_sigkill(monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX stop_pid polling test")
+
+    sent_signals: list[int] = []
+    sleeps: list[float] = []
+    alive_checks = 0
+    now = [100.0]
+
+    def fake_alive(_pid: int) -> bool:
+        nonlocal alive_checks
+        alive_checks += 1
+        # Alive on entry check (1), alive on first poll (2), exited right as deadline hits (3)
+        return alive_checks <= 2
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(runtime, "pid_alive", fake_alive)
+    monkeypatch.setattr(runtime, "write_shutdown_intent", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runtime, "get_process_command", lambda _pid: "fake-service")
+    monkeypatch.setattr(runtime.os, "kill", lambda _pid, sig: sent_signals.append(sig))
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(runtime.time, "sleep", fake_sleep)
+
+    assert runtime.stop_pid(43210, timeout=0.02) is True
+    assert sent_signals == [runtime.signal.SIGTERM]
+    assert sleeps == [pytest.approx(0.02)]
+
+
+def test_wait_for_service_lock_release_uses_short_poll_interval(monkeypatch):
+    checks = 0
+    sleeps: list[float] = []
+    now = [50.0]
+
+    def fake_available():
+        nonlocal checks
+        checks += 1
+        return (checks >= 2, None if checks >= 2 else 1234)
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(runtime, "service_instance_lock_available", fake_available)
+    monkeypatch.setattr(restart_supervisor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(restart_supervisor.time, "sleep", fake_sleep)
+
+    assert restart_supervisor._wait_for_service_lock_release(timeout=1.0) is True
+    assert sleeps == [pytest.approx(restart_supervisor._SERVICE_LOCK_RELEASE_POLL_INTERVAL_SECONDS)]
+
+
+def test_restart_supervisor_prewarms_login_path_concurrently_with_stop(monkeypatch, tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX login-shell prewarm test")
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(restart_supervisor.DESKTOP_MANAGED_RUNTIME_ENV, raising=False)
+    paths.ensure_data_dirs()
+
+    # Both prewarm and stop must run concurrently; a serial flow deadlocks this barrier.
+    overlap_barrier = threading.Barrier(2, timeout=3.0)
+    events: list[str] = []
+
+    def fake_runtime_env():
+        events.append("prewarm_enter")
+        overlap_barrier.wait()
+        events.append("prewarm_done")
+        return dict(os.environ)
+
+    def fake_stop_runtime(**kwargs):
+        events.append("stop_enter")
+        overlap_barrier.wait()
+        events.append("stop_done")
+        return (True, {}, 0.01, None, True, 0.01)
+
+    def fake_start_runtime(start_ui=True, **kwargs):
+        assert "prewarm_done" in events
+        events.append("start_runtime")
+        runtime.write_status("running", "pid=222", 222, 333)
+        return restart_supervisor.StartedRuntime(222, 333)
+
+    monkeypatch.setattr(runtime, "runtime_environment", fake_runtime_env)
+    monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "desktop_caller_provenance", lambda: frozenset())
+    monkeypatch.setattr(runtime, "desktop_provenance_refusal", lambda **kwargs: None)
+    monkeypatch.setattr(restart_supervisor, "_carry_desktop_identity", lambda: "without a desktop identity")
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", fake_stop_runtime)
+    monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", fake_start_runtime)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in {222, 333})
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: True)
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, **kwargs: pid)
+    monkeypatch.setattr(runtime, "claim_ready_service", lambda pid, **kwargs: None)
+    monkeypatch.setattr("vibe.install_generations.collect_install_generations", lambda *args, **kwargs: None)
+    monkeypatch.setattr("vibe.desktop_backends.reap_abandoned_desktop_backend_installs", lambda *args: True)
+
+    code = restart_supervisor._run_restart_job(
+        job_id="job-prewarm-overlap",
+        delay_seconds=0.0,
+        vibe_path=None,
+        trigger="cli",
+        scope="all",
+    )
+
+    assert code == 0
+    assert events.index("prewarm_done") < events.index("start_runtime")

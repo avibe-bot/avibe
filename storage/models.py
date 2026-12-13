@@ -1164,6 +1164,13 @@ session_turns = Table(
         "id",
     ),
     Index(
+        "ix_session_turns_vibey_interrupted",
+        "terminal_outcome",
+        "backend",
+        "state",
+        "session_id",
+    ),
+    Index(
         "uq_session_turns_live_session",
         "session_id",
         unique=True,

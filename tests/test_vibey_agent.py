@@ -722,6 +722,14 @@ def test_vibey_recovery_candidate_query_plan_stays_on_durable_work_tables(engine
         ]
 
     assert not any("SCAN messages" in detail for detail in interrupted_details)
+    assert (
+        sum(
+            "SEARCH session_turns USING COVERING INDEX ix_session_turns_vibey_interrupted" in detail
+            for detail in interrupted_details
+        )
+        == 2
+    ), interrupted_details
+    assert not any("ix_session_turns_recovery_owner" in detail for detail in interrupted_details), interrupted_details
 
 
 def test_vibey_recovery_excludes_ten_thousand_settled_interrupted_turns(engine, session):
