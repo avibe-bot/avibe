@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import html
+import json
 import logging
 import os
 import re
@@ -1019,11 +1020,45 @@ def resolve_skills(
     return sorted((_with_availability(skill) for skill in winners.values()), key=lambda skill: skill.name)
 
 
+def _source_filter_enabled() -> bool:
+    """Whether Information cocoon (source filter) is enabled on this instance.
+
+    Reads the same ``model_hub.hosted_tools.web_search`` policy as Settings,
+    without heavy imports or recovery disk writes. Missing, unreadable, or
+    damaged config keeps the Skill unadvertised.
+    """
+    try:
+        payload = json.loads(paths.get_config_path().read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    model_hub = payload.get("model_hub")
+    if not isinstance(model_hub, dict):
+        return False
+    hosted_tools = model_hub.get("hosted_tools")
+    if not isinstance(hosted_tools, dict):
+        return False
+    web_search = hosted_tools.get("web_search")
+    if not isinstance(web_search, dict):
+        return False
+    if "source_filter_policy" in web_search:
+        from config.v2_config import ModelHubSourceFilterPolicy
+
+        try:
+            return ModelHubSourceFilterPolicy.from_payload(web_search["source_filter_policy"]).enabled
+        except ValueError:
+            return False
+    return web_search.get("source_filter") is True
+
+
 #: Capabilities a built-in Skill may declare with ``requires:``. An unmet or unknown
 #: requirement keeps the Skill loadable by name but out of every advertised catalog;
 #: the check runs whenever a catalog is resolved, so a prompt built for the next Turn
-#: reflects pairing changes.
-BUILTIN_SKILL_REQUIREMENTS: dict[str, Callable[[], bool]] = {}
+#: reflects configuration changes.
+BUILTIN_SKILL_REQUIREMENTS: dict[str, Callable[[], bool]] = {
+    "source-filter": _source_filter_enabled,
+}
 
 
 def _with_availability(skill: ManagedSkill) -> ManagedSkill:

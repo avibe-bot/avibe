@@ -2142,5 +2142,5 @@ def test_packaged_builtin_requirements_are_known_capabilities() -> None:
         assert skill is not None
         if skill.requires:
             declared[skill.name] = skill.requires
-    assert declared == {}  # the thin device Skills declare no requirement and are always listed
+    assert declared == {"use-source-filter-hooks": "source-filter"}
     assert set(declared.values()) <= set(BUILTIN_SKILL_REQUIREMENTS)

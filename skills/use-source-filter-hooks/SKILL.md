@@ -2,6 +2,7 @@
 name: use-source-filter-hooks
 slug: use-source-filter-hooks
 description: Write, debug, test, or explain Avibe's Information cocoon (信息茧房, source filter) for Vibey — the Simple rewriter in Settings or the Advanced (your scripts) Python hooks for web, read, and bash.
+requires: source-filter
 version: 0.1.0
 ---
 
