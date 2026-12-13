@@ -1369,6 +1369,28 @@ async def test_resume_settles_open_calls_and_admits_unconsumed_inputs_before_the
     assert only.messages == project(rows[:6]).messages
 
 
+async def test_resume_keeps_an_accepted_backend_handoff_before_input_commit(engine, session, tmp_path, published):
+    from core.agent_input import AgentInputMetadata
+
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))]])
+    first = harness.request("continue the work")
+    handoff = "[Avibe handoff]\nPreviously on Codex\n[End of Avibe handoff]"
+    first.input_metadata = AgentInputMetadata(handoff=handoff)
+    # Crash after the native-start receipt, before the loop consumes the input.
+    harness.agent._accept_native_start(first, SESSION)
+    turn_id = _turn(first.context)
+    steer, attempt = harness.open_steer("one extra detail", turn_id, harness.controller.started[-1])
+    harness.accept_steer(steer, attempt, turn_id)
+    harness.new_agent()
+    await harness.agent.handle_message(harness.request("next question"))
+
+    [request] = harness.provider.requests
+    blocks = [block.text for msg in request.messages for block in msg.content if isinstance(block, TextBlock)]
+    assert sum(body.count(handoff) for body in blocks) == 1
+    assert any(body.startswith(handoff) and "continue the work" in body for body in blocks)
+    assert any("one extra detail" in body for body in blocks)
+
+
 async def test_resume_renders_a_recovered_steer_as_the_live_path_would(engine, session, tmp_path, published) -> None:
     from types import MethodType
 

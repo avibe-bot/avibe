@@ -875,10 +875,6 @@ def insert_superseded_native_snapshot(
     return snapshot_id
 
 
-#: The backend a bound session can switch to but never away from
-#: (``docs/plans/2026-10-22-session-backend-switch.md``).
-TERMINAL_SWITCH_BACKEND = "vibey"
-
 #: ``metadata_json`` key a cross-backend switch leaves on the active row. It names the
 #: binding the switch replaced and stays until BOTH a turn that carried the handoff was
 #: accepted by the new backend (its native-start receipt) AND the row is bound to the

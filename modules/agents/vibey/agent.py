@@ -675,12 +675,15 @@ class VibeyAgent(BaseAgent):
         # The native start records the request this Turn runs with, which a restart rerun keeps.
         if request.context.platform_specific is None:
             request.context.platform_specific = {}
+        handoff = request.input_metadata.handoff if request.input_metadata else None
         request.context.platform_specific["vibey_execution"] = {
             "agent_id": request.vibe_agent_id,
             "agent_name": request.vibe_agent_name,
             "model": request.vibe_agent_model,
             "reasoning_effort": request.vibe_agent_reasoning_effort,
             "system_prompt": request.vibe_agent_system_prompt,
+            # Acceptance spends the switch marker before the input enters the transcript.
+            **({"handoff": handoff} if handoff else {}),
         }
         self.bind_agent_session_id(request, session_id)
         mark_backend_dispatch_attempted(request.context)
@@ -1842,8 +1845,12 @@ class VibeyAgent(BaseAgent):
 
     async def _recovered_inputs(self, session_id: str, *, turn_id: str | None = None) -> tuple[AgentInput, ...]:
         inputs = []
-        for message_id, text_value, files, delivery in await asyncio.to_thread(self._unconsumed_inputs, session_id, turn_id=turn_id):
-            message = await self._render_input(session_id, text_value, files, await self._input_metadata(delivery))
+        pending = await asyncio.to_thread(self._unconsumed_inputs, session_id, turn_id=turn_id)
+        for message_id, text_value, files, delivery, handoff in pending:
+            metadata = await self._input_metadata(delivery)
+            if handoff:
+                metadata = replace(metadata or AgentInputMetadata(), handoff=handoff)
+            message = await self._render_input(session_id, text_value, files, metadata)
             inputs.append(AgentInput(message_id, message))
         return tuple(inputs)
 
@@ -2160,7 +2167,7 @@ class VibeyAgent(BaseAgent):
 
     def _unconsumed_inputs(
         self, session_id: str, *, turn_id: str | None = None,
-    ) -> list[tuple[str, str, list[FileAttachment], dict[str, Any]]]:
+    ) -> list[tuple[str, str, list[FileAttachment], dict[str, Any], str | None]]:
         """Inputs accepted into a ``vibey`` Turn but never consumed, in acceptance order.
 
         Only Turns this backend ran count, so history from an earlier backend of the
@@ -2176,7 +2183,7 @@ class VibeyAgent(BaseAgent):
                 sql_text(
                     "select messages.id, messages.content_text, messages.content_json, "
                     "message_deliveries.id as delivery_id, message_deliveries.turn_role, "
-                    "session_turns.dispatch_text as turn_dispatch_text "
+                    "session_turns.dispatch_text as turn_dispatch_text, session_turns.start_receipt_json "
                     "from messages cross join message_deliveries "
                     "on message_deliveries.message_id = messages.id "
                     "cross join session_turns on session_turns.id = message_deliveries.turn_id "
@@ -2209,7 +2216,10 @@ class VibeyAgent(BaseAgent):
                     if row["turn_role"] == "initial" and row["turn_dispatch_text"]
                     else row["content_text"] or ""
                 )
-                inputs.append((row["id"], text_value, list(file_attachments_from_specs(specs) or ()), delivery))
+                handoff = None
+                if row["turn_role"] == "initial":
+                    handoff = delivery_store.recorded_execution(dict(row)).get("handoff")
+                inputs.append((row["id"], text_value, list(file_attachments_from_specs(specs) or ()), delivery, handoff))
         return inputs
 
     # --- rendering ---------------------------------------------------------------
