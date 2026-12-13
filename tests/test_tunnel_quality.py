@@ -238,6 +238,18 @@ def test_tail_latency_candidate_ignores_live_traffic_request_errors_but_enforces
     }
     with_packet_loss = {**promoted_quic_with_live_client_cancels, "packet_loss_per_minute": 1}
     with_partial_ha = {**promoted_quic_with_live_client_cancels, "ha_connections": 3}
+    with_probe_failure = {
+        **promoted_quic_with_live_client_cancels,
+        "request_path": tunnel_quality.summarize_request_path_samples(
+            [
+                tunnel_quality.RequestPathSample(
+                    sampled_at=3,
+                    latency_ms=tuple([205.0] * 19 + [250.0]),
+                    successes=tuple([True] * 19 + [False]),
+                )
+            ]
+        ),
+    }
 
     assert (
         tunnel_quality.candidate_is_better(
@@ -247,6 +259,7 @@ def test_tail_latency_candidate_ignores_live_traffic_request_errors_but_enforces
     )
     assert tunnel_quality.candidate_is_better(active, with_packet_loss, trigger="tail_latency") is False
     assert tunnel_quality.candidate_is_better(active, with_partial_ha, trigger="tail_latency") is False
+    assert tunnel_quality.candidate_is_better(active, with_probe_failure, trigger="tail_latency") is False
 
 
 def test_error_candidate_requires_error_or_loss_improvement_not_rtt_improvement() -> None:

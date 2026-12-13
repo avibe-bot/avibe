@@ -134,6 +134,7 @@ STATUS_REPORT_DRAIN_SECONDS = 1.0
 RECOVERY_READY_TIMEOUT_SECONDS = 30.0
 START_PREFERRED_READY_TIMEOUT_SECONDS = 8.0
 PREFERRED_PROTOCOL_TTL_SECONDS = 12 * 60 * 60
+PREFERRED_PROTOCOL_MAX_FUTURE_SKEW_SECONDS = 300
 CONNECTOR_RESTART_MAX_DELAY_SECONDS = 120.0
 AVAILABILITY_RECOVERY_MAX_DELAY_SECONDS = 60.0
 # Outlasts a start's worst-case hold: 8 s readiness + 8 s stop_pid + the respawn.
@@ -622,7 +623,12 @@ def _wall_clock_now() -> float:
 
 
 def _preferred_protocol_expired(recorded_at: float | None, *, now: float) -> bool:
-    return recorded_at is not None and (now - recorded_at) >= PREFERRED_PROTOCOL_TTL_SECONDS
+    if recorded_at is None:
+        return False
+    return (
+        (now - recorded_at) >= PREFERRED_PROTOCOL_TTL_SECONDS
+        or (recorded_at - now) > PREFERRED_PROTOCOL_MAX_FUTURE_SKEW_SECONDS
+    )
 
 
 def _stored_preferred_protocol(*, now: float | None = None) -> str | None:
@@ -1788,6 +1794,7 @@ def apply_settings(payload: dict[str, Any], *, operation_id: str | None = None, 
                 )
 
     candidate_pid: int | None = None
+    used_auto_fallback = False
     try:
         page_auto = operation_id is not None and _configured_protocol(candidate_config) == 'auto'
         if page_auto:
@@ -1795,7 +1802,11 @@ def apply_settings(payload: dict[str, Any], *, operation_id: str | None = None, 
                 "transport_protocol" in payload
                 and _configured_protocol(current_config) in {"quic", "http2"}
             )
-            observed_live = _effective_protocol(None, None) if returning_to_auto else "unknown"
+            observed_live = (
+                _effective_protocol(_state_connector("active"), None)
+                if returning_to_auto
+                else "unknown"
+            )
             requested_protocol = (
                 observed_live
                 if observed_live in {"quic", "http2"}
@@ -1821,6 +1832,7 @@ def apply_settings(payload: dict[str, Any], *, operation_id: str | None = None, 
             if not fallback_to_auto:
                 raise RuntimeError("candidate_not_ready")
             fallback = _other_transport(requested_protocol) if page_auto else 'auto'
+            used_auto_fallback = not page_auto
             started_candidate = start_settings_candidate(fallback)
             if started_candidate is None:
                 return {
@@ -1855,6 +1867,11 @@ def apply_settings(payload: dict[str, Any], *, operation_id: str | None = None, 
                             api.save_config({"remote_access": {"vibe_cloud": restore}}, validate_remote_access_network=False)
                 raise
             candidate_pid = None  # now active; a journal I/O failure must never discard it as a candidate
+            if used_auto_fallback:
+                try:
+                    _set_preferred_protocol(None)
+                except OSError:
+                    logger.debug("Could not clear unready preferred protocol after settings fallback", exc_info=True)
             with config_file_lock():
                 if operation_id is not None:
                     journal.verifying(candidate_config, operation_id, connector_generation())

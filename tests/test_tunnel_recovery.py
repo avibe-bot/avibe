@@ -2608,6 +2608,16 @@ def test_preferred_protocol_expires_after_ttl_across_storage_monitor_and_snapsho
     assert persisted["preferred_protocol"] is None
     assert persisted["preferred_protocol_at"] is None
 
+    # A future timestamp beyond clock-skew tolerance also expires rather than pinning indefinitely.
+    future_ts = remote_access.tunnel_quality.utc_timestamp(
+        now[0] + remote_access.PREFERRED_PROTOCOL_MAX_FUTURE_SKEW_SECONDS + 60
+    )
+    runtime.write_json(
+        remote_access._quality_history_path(),
+        {"schema_version": 2, "preferred_protocol": "http2", "preferred_protocol_at": future_ts},
+    )
+    assert remote_access._stored_preferred_protocol() is None
+
     # Legacy schema-v2 files without preferred_protocol_at respect file mtime TTL.
     history_path = remote_access._quality_history_path()
     runtime.write_json(history_path, {"schema_version": 2, "preferred_protocol": "http2"})

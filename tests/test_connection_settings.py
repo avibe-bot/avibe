@@ -23,6 +23,8 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(cs, 'journal', cs.Journal(lambda: clock[0]))
     monkeypatch.setattr(cr, '_probe', None)
     monkeypatch.setattr(cr, '_probe_window', None)
+    monkeypatch.setattr(ra, '_PREFERRED_PROTOCOL', None)
+    monkeypatch.setattr(ra, '_PREFERRED_PROTOCOL_RECORD', None)
     active = {'pid': 111, 'started_at': 1, 'metrics_url': 'fixture-active'}
     monkeypatch.setattr(ra, '_state_connector', lambda key: active if key == 'active' else None)
     monkeypatch.setattr(ra, '_is_cloudflared_pid', lambda pid: pid == active['pid'])
@@ -776,7 +778,10 @@ def test_returning_from_pinned_quic_to_auto_prefers_live_quic_over_stale_http2_p
     rig.cfg.remote_access.vibe_cloud.transport_protocol = 'quic'
     rig.cfg.save()
     ra._set_preferred_protocol('http2')
-    monkeypatch.setattr(ra, 'tunnel_quality_snapshot', lambda: {'protocol': 'quic'})
+    # Active connector is already running pinned QUIC even while the cached monitor
+    # snapshot still reports the prior HTTP/2 sample before the next 15 s tick.
+    pin_fleet.slots['active']['requested_protocol'] = 'quic'
+    monkeypatch.setattr(ra, 'tunnel_quality_snapshot', lambda: {'protocol': 'http2'})
     monkeypatch.setattr(ra, 'status', lambda *a, **kw: {'running': True, 'pid_state': 'cloudflared'})
     monkeypatch.setattr(ra, '_connector_ready_now', lambda *args: True)
     monkeypatch.setattr(cr, '_public_check', lambda url: True)

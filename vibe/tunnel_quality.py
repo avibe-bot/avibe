@@ -690,6 +690,8 @@ def request_path_is_better(active: dict[str, Any], candidate: dict[str, Any]) ->
     candidate_slow = float((candidate.get("slow_request_rate") or {}).get("over_1000_ms") or 0)
     active_failure = float(active.get("failure_rate") or 0)
     candidate_failure = float(candidate.get("failure_rate") or 0)
+    if candidate_failure > active_failure:
+        return False
     p95_improved = active_p95 > 0 and candidate_p95 <= active_p95 * 0.80
     tail_improved = (
         active_p95 > 0
