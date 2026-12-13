@@ -190,7 +190,7 @@ In the `Ubuntu terminal`, run:
 curl -fsSL https://avibe.bot/install.sh | bash
 ```
 
-Open source — view the [script on GitHub](https://github.com/avibe-bot/avibe/blob/master/install.sh). The short URL is a 307 redirect to that file.
+Open source — view the [script on GitHub](https://github.com/avibe-bot/avibe/blob/install-stable/install.sh). The short URL redirects to the `install-stable` tag, the same file.
 
 After installation finishes, still in the same Ubuntu terminal, run:
 

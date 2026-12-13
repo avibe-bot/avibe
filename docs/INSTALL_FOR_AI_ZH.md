@@ -35,7 +35,7 @@ macOS / Linux：
 curl -fsSL https://avibe.bot/install.sh | bash
 ```
 
-开源脚本，源码在 [GitHub](https://github.com/avibe-bot/avibe/blob/master/install.sh) 上；该短链只是到这个文件的 307 重定向。
+开源脚本，源码在 [GitHub](https://github.com/avibe-bot/avibe/blob/install-stable/install.sh) 上；短链会重定向到 `install-stable` 标签下的同一个文件。
 
 Windows（推荐）：让用户从 [avibe.bot](https://avibe.bot/?lang=zh#download) 下载桌面 App（Windows x64 直链：[Avibe_x86_64-pc-windows-msvc.exe](https://dl.avibe.bot/latest/Avibe_x86_64-pc-windows-msvc.exe)）。
 
