@@ -16,13 +16,13 @@ from core.agent_core.messages import AssistantMessage, Origin, ThinkingBlock, To
 from core.handlers import context_rewrite as api, restore_points as points_api
 from core.session_turns import SessionTurnManager
 from modules.agents.vibey import context_save
-from storage import context_return, context_rewrite, messages_service, prompt_overrides, restore_points
+from storage import context_return, context_rewrite, context_versions, messages_service, restore_points
 from storage import workbench_sessions_service as sessions
 from tests.agent_core.fakes import assistant
 from tests.test_context_return import _condense, _turn, _view, fork, transcript  # noqa: F401
 from tests.test_context_rewrite import editor, request  # noqa: F401
 from tests.test_context_visibility import sql
-from tests.test_restore_points import _capture, _input
+from tests.test_restore_points import _capture, _input, _save
 from tests.test_session_request_preview import commit_input, preview_host  # noqa: F401
 from tests.test_vibey_agent import _owner_settled, engine, session  # noqa: F401
 
@@ -47,9 +47,9 @@ def change(key, body, part=0):
     return {'op': 'replace', 'id': key, 'part': part, 'text': body}
 
 
-async def save(host, sid, *changes, base=None, overrides=False):
+async def save(host, sid, *changes, base=None):
     base = base or (await request(host, sid))['base_head']
-    return await request(host, sid, 'save', base_head=base, save_overrides=overrides, changes=list(changes))
+    return await request(host, sid, 'save', base_head=base, changes=list(changes))
 
 
 async def back(host, sid, point, monkeypatch):
@@ -126,30 +126,39 @@ async def test_order_mask_and_round_trip(ready, engine, session, transcript, mon
     assert _capture(engine, session).id == current.id
 
 
-async def test_system_changes_restore_exact_sets(ready, session, engine, tmp_path, monkeypatch):
+async def test_system_target_refuses_entire_save_before_publication(ready, session, engine, tmp_path):
     path = tmp_path / 'AGENTS.md'
     path.write_text('fixture file')
-    key = 'file:' + str(path)
-    update = {'id': key, 'op': 'replace', 'text': 'local only'}
-    assert (await save(ready, session, update))['code'] == 'invalid_payload'
-    first = await save(ready, session, update, overrides=True)
-    assert first['ok']
+    before = _capture(engine, session)
+    base = (await request(ready, session))['base_head']
+    obsolete = await request(ready, session, 'save', base_head=base, changes=[insert('new')], save_overrides=False)
+    assert obsolete['code'] == 'invalid_payload'
+    for update in ({'op': 'replace', 'id': 'file:' + str(path), 'text': 'local only'},
+                   {'op': 'delete', 'id': 'agent-identity'}, insert('misplaced', 'agent-instructions')):
+        assert (await save(ready, session, insert('new'), update, base=base))['code'] == 'locked_block'
+    assert _capture(engine, session) == before and path.read_text() == 'fixture file'
     with engine.connect() as conn:
-        overrides = prompt_overrides.list_overrides(conn, session)
-        assert overrides[0].text == 'local only'
-    assert first['base_head'] == (await request(ready, session))['base_head']
-    assert (await request(ready, session, 'detail', id=key))['edit_text'] == 'local only'
-    second = await save(ready, session, {'id': key, 'op': 'delete'}, overrides=True)
-    assert second['ok'] and path.read_text() == 'fixture file'
+        assert not restore_points.points(conn, session)
+
+
+async def test_return_ignores_retired_field_after_verifying_format_one_body(ready, session, engine, monkeypatch):
+    # rc8 never enabled the writer. Even an unexpected field must not be
+    # interpreted, activated, copied into another version or bypass the hash.
+    before = _capture(engine, session)
+    doc = json.loads(before.body)
+    assert 'overrides' not in doc
+    doc['overrides'] = [{'unexpected': True}]
+    extra = context_versions.pack(before, doc, before.tokens)
+    with pytest.raises(context_versions.PointError, match='unavailable'):
+        context_versions.decode(before.id, extra.body)
+    assert 'overrides' not in context_versions.decode(extra.id, extra.body)[0]
+    pid = _save(engine, session, version=extra)
+    assert (await save(ready, session, insert('next')))['ok']
+    assert (await back(ready, session, pid, monkeypatch))['ok']
+    assert _capture(engine, session).body == before.body
     with engine.connect() as conn:
-        assert prompt_overrides.list_overrides(conn, session)[0].action == 'remove'
-    assert (await back(ready, session, second['saved_point_id'], monkeypatch))['ok']
-    with engine.connect() as conn:
-        assert prompt_overrides.list_overrides(conn, session) == overrides
-    assert _capture(engine, session).id == first['version_id']
-    assert (await back(ready, session, first['saved_point_id'], monkeypatch))['ok']
-    with engine.connect() as conn:
-        assert prompt_overrides.list_overrides(conn, session) == ()
+        assert all('overrides' not in json.loads(body) for body, in conn.exec_driver_sql(
+            'SELECT body FROM context_versions WHERE id<>?', (extra.id,)))
 
 
 @pytest.mark.parametrize(('provider', 'protocol', 'signature', 'proof'), [
@@ -398,7 +407,9 @@ async def test_stale_busy_gates_and_atomicity(ready, engine, session, transcript
     def race(*args):
         candidate = original(*args)
         with engine.begin() as conn:
-            prompt_overrides.set_override(conn, session, 'agent-instructions', 'replace', 'raced')
+            # Invalidate the captured display revision before BEGIN IMMEDIATE.
+            restore_points.set_enabled(conn, False)
+            restore_points.set_enabled(conn, True)
         return candidate
 
     with monkeypatch.context() as patch:
@@ -407,8 +418,7 @@ async def test_stale_busy_gates_and_atomicity(ready, engine, session, transcript
     before = _capture(engine, session)
     with monkeypatch.context() as patch:
         patch.setattr(restore_points, 'MAX_BYTES', len(before.body) + restore_points.LABEL_BYTES + 1200)
-        update = {'op': 'replace', 'id': 'agent-instructions', 'text': 'never committed'}
-        assert (await save(ready, session, insert('x'), update, overrides=True))['code'] == 'limit'
+        assert (await save(ready, session, insert('x')))['code'] == 'limit'
     assert before == _capture(engine, session)
     with engine.connect() as conn:
         for table in ('restore_points', 'context_roots', 'context_versions', 'restore_point_budget'):

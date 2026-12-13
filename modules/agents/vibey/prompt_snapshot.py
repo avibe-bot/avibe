@@ -20,10 +20,9 @@ from config.atomic_io import write_atomic
 from core.agent_core.ai.provider import HostedToolRoute, ModelEndpoint
 from core.agent_core.messages import TextBlock
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
-from core.prompt_registry import RenderedPromptBlock, join_prompt_blocks, prompt_module, render_prompt_block
+from core.prompt_registry import RenderedPromptBlock, join_prompt_blocks, prompt_module
 from modules.agents.vibey import instructions
 from modules.agents.vibey.prompt import coding_prompt, preamble, system_prompt
-from storage.prompt_overrides import Override
 
 logger = logging.getLogger(__name__)
 DEADLINE_S = 30 * 60
@@ -33,7 +32,6 @@ VERSION = 1
 # Presence changes of optional static modules describe configuration, not upgrades.
 COMPONENT_TIERS = {
     "agent-identity": 1,
-    "session-overrides": 1,
     "coding-rules": 1,
     "instruction-contract": 1,
     "prefix-contract": 1,
@@ -133,16 +131,8 @@ class Prefix:
     catalog: Mapping[str, Any] | None = None
 
     @property
-    def inert_ids(self) -> frozenset[str]:
-        marker = next((item for item in self.components if item.id == "session-overrides"), None)
-        return frozenset(json.loads(marker.content)["inert"]) if marker else frozenset()
-
-    @property
     def revision(self) -> str:
-        # An edit to the exact cached text still pins it (and must flush deferred changes).
-        # Do not change the revision or serialized schema for an unedited Session.
-        markers = [item.content for item in self.components if item.id == "session-overrides"]
-        return revision([self.system, [asdict(tool) for tool in self.tools], self.hosted, *markers])
+        return revision([self.system, [asdict(tool) for tool in self.tools], self.hosted])
 
 
 @dataclass(frozen=True)
@@ -290,42 +280,11 @@ def _strings(value: Any) -> dict[str, str]:
 def candidate_prefix(
     tools: Sequence[Tool], endpoint: ModelEndpoint, blocks: Sequence[RenderedPromptBlock],
     files: Sequence[instructions.InstructionFile], *, builtin_agent: bool, rg: bool,
-    catalog: Mapping[str, Any] | None = None, overrides: Sequence[Override] = (),
+    catalog: Mapping[str, Any] | None = None,
 ) -> Prefix:
-    """Compose the system and diagnostic components from the same effective sources."""
-    replacements = {}
-    if overrides:
-        edits = {edit.block_id: edit for edit in overrides}
-        active = set()
-        effective_files = []
-        for file in files:
-            edit = edits.get("file:" + file.path)
-            if edit is None or not file.content.strip():
-                effective_files.append(file)
-                continue
-            if edit.action == "remove":
-                active.add(edit.block_id)
-            else:
-                replacements[file.path] = edit.text
-                effective_files.append(replace(file, source_revision=None))
-        files = effective_files
-        effective_blocks = []
-        for block in blocks:
-            edit = edits.get(block.module_id)
-            if edit is None:
-                effective_blocks.append(block)
-                continue
-            active.add(edit.block_id)
-            if edit.block_id == "skills-catalog":
-                # Rewritten prose is not evidence the discovered Skills were offered.
-                catalog = None
-            if edit.action == "replace":
-                (slot,) = prompt_module(block.module_id).placeholders
-                effective_blocks.append(render_prompt_block(block.module_id, **{slot: edit.text}))
-        blocks = effective_blocks
-
+    """Compose the system and diagnostic components from the same sources."""
     rendered: dict[str, str] = {}
-    context = instructions.project_context(files, components=rendered, replacements=replacements)
+    context = instructions.project_context(files, components=rendered)
     names = [tool.spec.name for tool in tools]
     system = system_prompt(names, join_prompt_blocks(blocks), builtin_agent=builtin_agent, rg=rg, project_context=context)
     hosted_names = {*endpoint.hosted_tools, "image_generate"}
@@ -344,14 +303,6 @@ def candidate_prefix(
         *(Component("file:" + file.path, rendered.get(file.path, ""), file.path, file.is_global, file.source_revision) for file in files),
         *(Component(block.module_id, block.text, contract_revision=revision(prompt_module(block.module_id).source())) for block in blocks),
     ]
-    if overrides:
-        # Presence participates too: a disappearing path makes the edit inert immediately,
-        # and its return must not have to wait for the old file/catalog tier either.
-        active.update("file:" + path for path in replacements
-                      if rendered.get(path, "").startswith(instructions.file_frame(path)[0]))
-        marker = json.dumps({"digest": revision([asdict(edits[key]) for key in sorted(edits)]),
-                             "inert": sorted(edits.keys() - active)})
-        components.append(Component("session-overrides", marker))
     return Prefix(system, tuple(components), specs, hosted, catalog)
 
 

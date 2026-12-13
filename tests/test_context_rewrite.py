@@ -20,7 +20,7 @@ from core.agent_core.messages import ImageBlock, ThinkingBlock, ToolCallBlock, T
 from core.handlers import context_rewrite as api
 from core.handlers.model_hub.pricing import PRICE_OVERRIDE_FILENAME
 from modules.agents.vibey.context_edit import conversation, plan
-from storage import context_rewrite as store, prompt_overrides, restore_points
+from storage import context_rewrite as store, restore_points
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.context_versions import PointError
 from storage.models import agent_sessions
@@ -140,20 +140,29 @@ async def test_detached_public_order_private_search_and_parallel_pair(editor, en
     assert (await request(editor, session, base_head=page["base_head"]))["code"] == "stale_head"
 
 
-async def test_system_only_before_first_message_and_vanished_sources(editor, session, tmp_path):
-    # The selected snapshot can still show a source the next fresh prefix lacks.
+async def test_system_rows_are_sources_not_edit_targets(editor, session, tmp_path):
     path = tmp_path / "AGENTS.md"
-    path.write_text("active")
-    change = {"id": "file:" + str(path), "op": "replace", "text": "new"}
-    result = await request(editor, session, "preview-edit", changes=[change])
-    assert result["ok"] and result["tokens"] > 1000 and not result["warnings"]
-    selected = await editor.harness.agent.list_system_blocks(session)
-    path.write_text("")
-    fresh = await editor.harness.agent.list_system_blocks(session)
-    with pytest.raises(PointError, match="stale_head"):
-        plan(replace(selected, candidate=fresh.candidate), [], [change])
+    path.write_text("active rules")
+    key = "file:" + str(path)
+    page = await request(editor, session)
+    assert page["ok"] and "overrides" not in page
+    rows = {row["id"]: row for row in page["blocks"]}
+    assert all(row["locked"] and not row["editable"] and row["kind"] == "system" for row in rows.values())
+    assert rows["agent-identity"]["origin"] == "builtin" and rows["agent-identity"]["source_kind"] is None
+    assert rows[key]["origin"] == "person" and rows[key]["source_kind"] == "instruction_file"
+    assert rows[key]["source_path"] == str(path)
+    assert rows["agent-instructions"]["source_kind"] == "agent_instructions"
+    assert (await request(editor, session, query=str(path)))["blocks"] == [rows[key]]
+    detail = await request(editor, session, "detail", id=key)
+    assert "active rules" in detail["text"] and "edit_text" not in detail
     insert = {"op": "insert", "role": "assistant", "text": "first", "before": None}
+    for change in ({"id": key, "op": "replace", "text": "new"}, {"id": key, "op": "delete"},
+                   {"id": key, "op": "clear"}, {"id": key, "op": "remove"}, {**insert, "before": key},
+                   {"id": "agent-instructions", "op": "replace", "part": 0, "text": "new"}):
+        refused = await request(editor, session, "preview-edit", changes=[change])
+        assert refused == {"ok": False, "code": "locked_block"}
     assert (await request(editor, session, "preview-edit", changes=[insert]))["code"] == "invalid_change"
+    assert (await request(editor, session, "preview-edit", changes=[{**insert, "role": "user"}]))["ok"]
 
 
 async def test_failed_responses_are_not_replayed_or_charged(editor, session, engine):
@@ -174,7 +183,7 @@ async def test_failed_responses_are_not_replayed_or_charged(editor, session, eng
     ]))["code"] == "invalid_change"
 
 
-async def test_preview_cost_evaluates_edited_suffix_and_live_file_budget(editor, session, engine, tmp_path):
+async def test_preview_cost_evaluates_edited_suffix_and_full_request_tier(editor, session, engine, tmp_path):
     transcript = SQLiteTranscriptStore(engine)
     mid = _input(engine, session, "hello")
     await transcript.consume_input(session, mid, UserMessage((text("hello"),)))
@@ -209,20 +218,13 @@ async def test_preview_cost_evaluates_edited_suffix_and_live_file_budget(editor,
     assert (await check({**new, "before": aid}))["tokens"] == 4
     assert (await check({**new, "before": None}))["tokens"] == 2
     system = {"op": "replace", "id": key, "text": "Session only"}
-    assert (await check(system))["tokens"] > 1000
-    assert (await check({**system, "text": "a" * 65535}))["code"] == "limit"
-    assert (await check({"op": "delete", "id": key}))["tokens"] > 1000
+    assert (await check(first, system))["code"] == "locked_block"
     assert path.read_text() == "source"
+    path.write_text("new source")
     with engine.begin() as conn:
-        assert not prompt_overrides.list_overrides(conn, session)
-        prompt_overrides.set_override(conn, session, key, "remove")
         restore_points.set_enabled(conn, True)
     assert (await check(last))["code"] == "stale_head"
-    page = await request(editor, session)
-    base = page["base_head"]
-    assert page["restore_points_enabled"] and page["overrides"] == [{"id": key, "action": "remove", "inert": False}]
-    assert (await check({"op": "clear", "id": key}))["tokens"] > 1000
-    assert (await check(system))["code"] == "invalid_change"
+    assert (await request(editor, session))["restore_points_enabled"]
 
 
 async def test_unit_validation_memo_and_opaque_preservation(editor, session, engine):

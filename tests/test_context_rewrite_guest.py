@@ -27,6 +27,7 @@ ARGS = ['--owner', 'qa', '--commit', COMMIT, '--base-url', 'https://example.inva
 @pytest.mark.parametrize('flags,extra,stage', [
     (['-IB'], [], 'guest'), (['-IOB'], [], 'guest'), (['-B'], [], 'guest'),
     (['-IB'], ['--home', '/tmp'], 'arguments'), (['-IB'], ['--worker', KEY], 'arguments'),
+    (['-IB'], ['--version', '3.2.13rc8'], 'arguments'),  # Only the pinned pre-retirement probe may run against rc8.
     (['-IB'], ['--base-url', 'https://example.invalid/?token=' + KEY], 'arguments'),
 ])
 def test_normal_instance_refuses_before_setup(tmp_path, flags, extra, stage):

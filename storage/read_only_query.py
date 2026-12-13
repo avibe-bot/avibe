@@ -28,6 +28,7 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # Sibling vault tables (requests/links/grants/audit) stay queryable for inspection.
 # Normalized historical ACL evidence is internal to the authorized audit reader.
 # Configured assistant commands are settings-only, not Agent-visible query data.
+# The retired 0113 table stays private until the next related migration drops it.
 _DENIED_TABLES = frozenset({"configured_assistants", "vault_secrets", "vault_audit_access_snapshots", "remote_account_refs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",

@@ -6,7 +6,6 @@ never search for boundaries in the contents of a person's files or instructions.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -16,8 +15,14 @@ from core.prompt_registry import prompt_module
 from modules.agents.vibey.instructions import file_frame, project_opening
 from modules.agents.vibey.prompt import VIBEY_PREAMBLE, coding_parts
 from modules.agents.vibey.prompt_snapshot import Prefix
-from storage.prompt_overrides import Override, editable
 from vibe.i18n import t
+
+SourceKind = Literal["instruction_file", "skills_catalog", "mcp_catalog", "agent_instructions"]
+_PERSON_MODULES: dict[str, SourceKind] = {
+    "skills-catalog": "skills_catalog",
+    "mcp-catalog": "mcp_catalog",
+    "agent-instructions": "agent_instructions",
+}
 
 
 @dataclass(frozen=True)
@@ -26,22 +31,18 @@ class SystemBlock:
     origin: Literal["builtin", "person"]
     label: str
     hint: str
+    source_kind: SourceKind | None
     source_path: str | None
     chars: int
     estimated_tokens: int
     text: str = field(repr=False)
-    # Payload without its frame, suitable for set_override; None for locked blocks.
-    edit_text: str | None = field(repr=False)
 
 
 @dataclass(frozen=True)
 class SystemBlocks:
     blocks: tuple[SystemBlock, ...]
-    overrides: tuple[Override, ...]
-    inert_ids: frozenset[str]
-    # Rebuild from the same detached source set, including omitted files, for a
-    # hypothetical override set. No caller-supplied path is ever opened.
-    candidate: Callable[[Sequence[Override]], Prefix] = field(repr=False)
+    # A return resets route clocks, so Save needs the fresh prefix as well as the selected one.
+    candidate: Prefix = field(repr=False)
     selected: Prefix = field(repr=False)
     route: tuple[str, ...] = field(repr=False)
 
@@ -59,12 +60,12 @@ def _split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:
     parts = {item.id: item for item in prefix.components}
     result = []
 
-    def add(key: str, text: str, path: str | None = None, *, label: str | None = None, body: str | None = None):
+    def add(key: str, text: str, path: str | None, *, label: str | None = None, kind: SourceKind | None = None):
         message = "systemBlocks." + (label or key)
         result.append(SystemBlock(
-            key, "person" if editable(key) else "builtin",
+            key, "person" if kind else "builtin",
             t(message + ".title", language, name=Path(path).name if path else ""), t(message + ".hint", language),
-            path, len(text), text_tokens(text), text, body,
+            kind, path, len(text), text_tokens(text), text,
         ))
 
     # The diagnostic coding-rules component deliberately uses generic identity
@@ -96,25 +97,20 @@ def _split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:
         offset = len(opening)
         add("instruction-contract", opening, source)
         for item in files:
-            opening, closing = file_frame(item.path)
             add(item.id, item.content, item.path, label="global-file" if item.global_file else "project-file",
-                body=item.content[len(opening):-len(closing)])
+                kind="instruction_file")
             offset += len(item.content)
         add("instruction-close", context[offset:], source)
 
     for index, item in enumerate(modules):
         module = prompt_module(item.id)
+        kind = _PERSON_MODULES.get(item.id)
         text = item.content
-        body = None
-        if editable(item.id):
-            (slot,) = module.placeholders
-            before, after = module.text().split("{" + slot + "}")
-            body = text.removeprefix(before).removesuffix(after)
         if index == 0:
             text = "\n\n" + text.lstrip()
         if index == len(modules) - 1:
             text = text.rstrip()
-        add(item.id, text, None if body is not None else module.source_path, body=body)
+        add(item.id, text, None if kind else module.source_path, kind=kind)
     if "".join(item.text for item in result) != prefix.system:
         raise ValueError("unavailable")
     return tuple(result)

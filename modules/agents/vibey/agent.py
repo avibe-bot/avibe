@@ -36,10 +36,9 @@ import traceback
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Mapping, Optional, Sequence
 
 import httpx
 from sqlalchemy import and_, literal_column, or_, select, text as sql_text, union
@@ -127,7 +126,6 @@ from modules.agents.vibey.native_search_recovery import (
 )
 from modules.agents.vibey.prompt import EnvironmentValue, current_environment
 from modules.agents.vibey.system_blocks import SystemBlocks, split_system
-from storage.prompt_overrides import Override, list_overrides
 from modules.agents.vibey.source_filter import (
     LOCAL_TOOL_HOOKS, RECOVERY_MARKER, LocalFilter, filter_local_tools, filters_jobs, interrupted_local_result,
 )
@@ -196,8 +194,7 @@ def _hub_error_kind(kind: Optional[str]) -> Optional[str]:
 @dataclass(frozen=True, repr=False)
 class _PreparedPrompt:
     state: PromptState
-    overrides: tuple[Override, ...] | None
-    build: Callable[..., Prefix] | None
+    candidate: Prefix
 
 
 @dataclass(frozen=True)
@@ -444,10 +441,9 @@ class VibeyAgent(BaseAgent):
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         self._start_agent(turn, cwd, environment, offer_reply=await asyncio.to_thread(self._offer_reply, session_id))
-        prepared = await self._prepare_prompt(
+        prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
-        )
-        prompt_state = prepared.state
+        )).state
         turn.instructions_notice = prompt_state.notice
         runtime.cwd = cwd
         # Prepared before anything is dispatched (``core.native_dispatch_phase``).
@@ -1419,18 +1415,10 @@ class VibeyAgent(BaseAgent):
         endpoint = router.preflight.endpoint
 
         def prepare():
-            try:
-                with self._engine.connect() as conn:
-                    overrides = list_overrides(conn, agent.session_id)
-            except Exception:
-                # Do not let optional storage disable Turns or report a lost edit as cleared to the editor.
-                logger.warning("Optional Session prompt overrides unavailable; using source instructions")
-                overrides = None
-            build = partial(
-                candidate_prefix, tuple(agent.tools), endpoint, blocks, files, builtin_agent=builtin_agent,
+            candidate = candidate_prefix(
+                tuple(agent.tools), endpoint, blocks, files, builtin_agent=builtin_agent,
                 rg=shutil.which("rg", path=environment.get("PATH", "")) is not None, catalog=catalog,
             )
-            candidate = build(overrides=overrides or ())
             previous = self.prompt_snapshots.load(agent.session_id)
             prefix = previous.snapshot.prefix if previous is not None else candidate
             probe = ModelRequest(endpoint=endpoint, system=prefix.system, tools=prefix.tools, messages=(), max_tokens=1)
@@ -1456,9 +1444,9 @@ class VibeyAgent(BaseAgent):
                                        applied=failed.applied or failed.state.pending)
             if persist and (decision.detected or decision.reason):
                 self._record_prompt_events(request, agent.session_id, decision, now)
-            return decision, overrides, None if persist else build
+            return decision, candidate
 
-        decision, overrides, build = await to_thread_joined(prepare)
+        decision, candidate = await to_thread_joined(prepare)
         state = decision.state
         agent.cache_causes = (({"kind": "prompt_applied", "reason": decision.reason},) if decision.reason else ())
         agent.prompt_pending = bool(state.pending)
@@ -1466,7 +1454,7 @@ class VibeyAgent(BaseAgent):
         agent.system = state.snapshot.prefix.system
         agent.set_tools(frozen_tools(state.snapshot.prefix.tools, agent.tools))
         router.prefix_declarations = (route_identity(endpoint), state.snapshot.prefix.hosted)
-        return _PreparedPrompt(state, overrides, build)
+        return _PreparedPrompt(state, candidate)
 
     def _record_prompt_events(self, request: AgentRequest, session_id: str, decision, now: float) -> None:
         """Worker-only diagnostics: a failed metrics write cannot fail a Turn."""
@@ -1511,14 +1499,10 @@ class VibeyAgent(BaseAgent):
         context = await asyncio.to_thread(_build_session_context, session_id)
         request = await asyncio.to_thread(build_preview_request, self.controller, context)
         _, _, prepared = await self._preview_prompt(session_id, request)
-        build = prepared.build
-        if prepared.overrides is None or build is None:
-            raise ValueError("unavailable")
         snapshot = prepared.state.snapshot
         prefix = snapshot.prefix
         blocks = await asyncio.to_thread(split_system, prefix, language or self._language())
-        return SystemBlocks(blocks, prepared.overrides, prefix.inert_ids, lambda edits: build(overrides=edits),
-                            prefix, snapshot.route)
+        return SystemBlocks(blocks, prepared.candidate, prefix, snapshot.route)
 
     async def _preview_prompt(
         self, session_id: str, request: AgentRequest,

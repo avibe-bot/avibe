@@ -19,7 +19,7 @@ from core.agent_core.messages import AssistantMessage, Origin, TextBlock, UserMe
 from modules.agents.vibey.context_edit import Block, Insertion, conversation, plan
 from modules.agents.vibey.prompt_snapshot import revision
 from storage import agent_transcript, context_boundary, context_return, context_rewrite, message_deliveries, messages_service
-from storage import prompt_overrides, restore_points
+from storage import restore_points
 from storage.context_versions import PointError, capture, decode, pack
 from storage.models import messages
 
@@ -282,11 +282,7 @@ def _compile(conn, sid, present, doc, history, proposal, now):
         if 'hosted_render_omitted' in render:
             render['hosted_render_omitted'] = [renamed.get(mid, mid) for mid in render['hosted_render_omitted']
                                                if mid not in altered or mid in renamed]
-    doc.pop('overrides', None)
     rows, scope_id = _display(conn, sid, doc, altered, layout, messages_service.canonical_message_timestamp(now))
-    overrides = [replace(o, created_at=now.isoformat()) if o.created_at == 'preview' else o for o in proposal.overrides]
-    if overrides:
-        doc['overrides'] = [asdict(o) for o in sorted(overrides, key=lambda o: o.block_id)]
     # Mirror capture order, including unsummarized inputs outside the
     # current projection. References alone do not grant media access.
     media = doc['media']
@@ -314,7 +310,7 @@ def save(engine, sid, expected, system, payload):
     with engine.connect() as conn:
         conn.exec_driver_sql('BEGIN')
         _check(conn, sid)
-        if context_rewrite.head(conn, sid) != expected or system.overrides != prompt_overrides.list_overrides(conn, sid):
+        if context_rewrite.head(conn, sid) != expected:
             raise PointError('stale_head')
         present = capture(conn, sid)
         boundary = context_boundary.latest(conn, agent_transcript._ancestry(conn, sid))
@@ -323,19 +319,15 @@ def save(engine, sid, expected, system, payload):
         doc, entries = decode(present.id, present.body)
         history = conversation(context_view(entries))
         proposal = plan(system, history, payload['changes'])
-        if proposal.overrides != system.overrides and not payload['save_overrides']:
-            raise PointError('invalid_payload')
         version, view, rows, seq, scope_id = _compile(conn, sid, present, doc, history, proposal, datetime.now(timezone.utc))
-        updated = tuple(prompt_overrides.Override(**row) for row in doc.get('overrides', ()))
-        # The return boundary resets route clocks. The next detached read
-        # selects the fresh candidate even for a conversation-only change.
-        fresh = replace(system, selected=system.candidate(updated))
+        # A return resets route clocks. The next detached read selects the fresh candidate.
+        fresh = replace(system, selected=system.candidate)
         new_base = base_head(sid, replace(expected, head=seq, carry=''), version.id, fresh)
     with engine.begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         _check(conn, sid)
         session = restore_points.check_head(conn, sid, present)
-        if session['scope_id'] != scope_id or system.overrides != prompt_overrides.list_overrides(conn, sid):
+        if session['scope_id'] != scope_id:
             raise PointError('stale_head')
         restore_points.stage(conn, version)
         if rows:

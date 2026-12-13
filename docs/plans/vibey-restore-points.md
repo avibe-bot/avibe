@@ -15,8 +15,7 @@ an idle, settled boundary, without writing a preview cache or running a Turn.
   text and type, the winning loop-state and effective edit events,
   result details and timestamps used by Skill carry, and response-row hosted
   rendering facts (including signed-successor omission evidence). Remap these
-  row references with the calls/results, not independently. Optional `overrides`
-  records the Session's exact personal prompt edits (absent means empty).
+  row references with the calls/results, not independently.
   Optional `rewrite` records edited display ranks, effective positions and
   affected Turns; see [context rewriting](vibey-context-rewrite.md) for its
   separate release gate and reader floor. Include the Session's Web
