@@ -48,13 +48,8 @@ def _has_table(conn: Connection, name: str) -> bool:
     ).first() is not None
 
 
-def candidate_messages(conn: Connection, query: str) -> Subquery | None:
-    """Return candidate ledger rows, or None for the original LIKE scan.
-
-    MATCH uses quoted *individual trigrams*, never user query syntax. detail=none
-    permits only three-character tokens. The original escaped ILIKE remains the
-    final authority for adjacency, punctuation, Unicode and literal wildcards.
-    """
+def _prepare_match_expression(conn: Connection, query: str) -> str | None:
+    """Validate FTS5 readiness and build a safe trigram MATCH expression, or None."""
     if len(query) < 3 or "\x00" in query or not _available(conn):
         return None
     if not _has_table(conn, "message_search_fts"):
@@ -75,6 +70,10 @@ def candidate_messages(conn: Connection, query: str) -> Subquery | None:
         if _unsupported(exc):
             return None
         raise
+    return expression
+
+
+def _build_candidates_subquery(expression: str) -> Subquery:
     from storage.models import messages
 
     # CROSS JOIN is intentional: without it SQLite can scan the entire platform
@@ -91,6 +90,43 @@ def candidate_messages(conn: Connection, query: str) -> Subquery | None:
         ) AS candidates
         CROSS JOIN messages ON messages.id = candidates.message_id
     """).bindparams(message_search_match=expression).columns(*messages.c).subquery("search_messages")
+
+
+def candidate_messages(conn: Connection, query: str) -> Subquery | None:
+    """Return candidate ledger rows, or None for the original LIKE scan.
+
+    MATCH uses quoted *individual trigrams*, never user query syntax. detail=none
+    permits only three-character tokens. The original escaped ILIKE remains the
+    final authority for adjacency, punctuation, Unicode and literal wildcards.
+    """
+    expression = _prepare_match_expression(conn, query)
+    if expression is None:
+        return None
+    return _build_candidates_subquery(expression)
+
+
+def probe_candidates(
+    conn: Connection,
+    query: str,
+    *,
+    selective_limit: int,
+) -> tuple[Subquery, bool] | None:
+    """Return ``(candidates_subquery, is_selective)`` when FTS5 is ready, else ``None``.
+
+    Performs a bounded ``LIMIT (selective_limit + 1)`` probe on ``message_search_fts``
+    so callers can keep selective 3+ char queries on FTS5 while routing high-frequency
+    queries (which would randomly fetch tens of thousands of heap rows before sorting)
+    through the newest-first K-way merge first.
+    """
+    expression = _prepare_match_expression(conn, query)
+    if expression is None:
+        return None
+    cap = max(int(selective_limit), 0) + 1
+    hits = conn.exec_driver_sql(
+        "SELECT rowid FROM message_search_fts WHERE message_search_fts MATCH ? LIMIT ?",
+        (expression, cap),
+    ).all()
+    return _build_candidates_subquery(expression), len(hits) < cap
 
 
 def _unsupported(exc: OperationalError) -> bool:
