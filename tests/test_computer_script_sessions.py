@@ -205,7 +205,8 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
     from core.computer_cli import COMPUTER_CLI_TOOLS, COMPUTER_SHARED_TOOLS
 
     cli_only = set(COMPUTER_CLI_TOOLS.values()) - set(COMPUTER_SHARED_TOOLS.values())
-    assert {"get_session_state", "set_agent_cursor_enabled", "set_agent_cursor_theme"} <= cli_only
+    assert {"get_session_state", "set_agent_cursor_theme"} <= cli_only
+    assert "set_agent_cursor_enabled" not in cli_only
 
     async def exercise() -> tuple[str, str, str]:
         controller = SimpleNamespace(
@@ -223,7 +224,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
         manager = ComputerScriptSessionManager(turn_manager)
         token = manager.open("ses-script", 30)["connection_token"]
         try:
-            for tool in sorted(cli_only):
+            for tool in sorted({*cli_only, "set_agent_cursor_enabled"}):
                 with pytest.raises(ComputerScriptSessionError) as refusal:
                     manager.prepare_tool_request(token, tool, {})
                 assert refusal.value.code == "invalid_computer_script_tool", tool

@@ -191,7 +191,6 @@ on-demand `computer-use` Skill:
 
 ```text
 vibe computer observe session
-vibe computer cursor enabled --arg enabled=true
 vibe computer cursor theme --arg theme_id=cua.default
 vibe computer observe apps
 vibe computer observe windows
@@ -212,14 +211,16 @@ survives Turn boundaries until the Session is ended or archived.
 On a Desktop with these tools, `observe session` reports the Session’s capture
 policy, effective scope, desktop capture authorization, and any escalation
 reason and detail. `desktop_unlocked` refers to capture authorization, not the
-host lock screen. The cursor settings change the Session’s overlay, not the
-real pointer. No new screen or input permission is requested.
+host lock screen. `cursor theme` changes the Session’s overlay, not the
+real pointer, and whether the overlay is shown stays with the person. No new
+screen or input permission is requested.
 
-The Desktop shell enables these three commands only when the Runtime it
+The Desktop shell enables these commands only when the Runtime it
 connects to advertises the `session-display-v1` profile; the Runtime bundled
 with the same Desktop always does. A separately installed Runtime without that
 profile keeps the tool list it was released with: on macOS the shell reads its
-version once, uses the menu-capable list for 3.2.12rc1–rc9 and the released
+version once, uses the menu-capable list for every published menu-approved
+release (3.2.12rc1–rc15, 3.2.12, 3.2.13rc1–rc8) and the released
 29-tool list otherwise; on Windows every released Runtime uses the 29-tool
 list. In those combinations `observe apps` works and the newer commands report
 `unknown_tool`. A Runtime version the shell cannot read or does not recognize

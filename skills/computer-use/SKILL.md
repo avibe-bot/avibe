@@ -258,7 +258,6 @@ commands concern the caller's overlay only; they do not move the real pointer.
 
 ```text
 vibe computer observe session
-vibe computer cursor enabled --arg enabled=true
 vibe computer cursor theme --arg theme_id=cua.default
 vibe computer observe apps
 vibe computer observe windows --json

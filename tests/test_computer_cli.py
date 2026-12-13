@@ -67,7 +67,6 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         (["computer", "observe", "windows"], ("observe", "windows")),
         (["computer", "observe", "window"], ("observe", "window")),
         (["computer", "observe", "session"], ("observe", "session")),
-        (["computer", "cursor", "enabled"], ("cursor", "enabled")),
         (["computer", "cursor", "theme"], ("cursor", "theme")),
         (["computer", "zoom"], ("zoom",)),
         (["computer", "activate"], ("activate",)),
@@ -799,18 +798,27 @@ async def test_session_commands_bind_only_public_settings_to_the_admitted_sessio
                 return status, json.loads(capsys.readouterr().out)
 
             expected = []
-            for sid, enabled in zip(sessions, (True, False)):
+            for sid, theme_id in zip(sessions, ("cua.default", "ses-two-theme")):
                 monkeypatch.setenv("AVIBE_SESSION_ID", sid)
                 status, body = await invoke("observe", "session")
                 assert status == 0 and body["result"]["structuredContent"] == states[sid]
-                assert (await invoke("cursor", "enabled", "--arg", f"enabled={json.dumps(enabled)}"))[0] == 0
-                assert (await invoke("cursor", "theme", "--arg", "theme_id=cua.default"))[0] == 0
+                assert (await invoke("cursor", "theme", "--arg", f"theme_id={sid}-theme"))[0] == 0
                 expected.extend([
                     ("start_session", {"session": sid}),
                     ("get_session_state", {"session": sid}),
-                    ("set_agent_cursor_enabled", {"session": sid, "enabled": enabled}),
-                    ("set_agent_cursor_theme", {"session": sid, "theme_id": "cua.default"}),
+                    ("set_agent_cursor_theme", {"session": sid, "theme_id": f"{sid}-theme"}),
                 ])
+
+            with pytest.raises(SystemExit):
+                parser.parse_args(["computer", "cursor", "enabled"])
+            denied = await asyncio.to_thread(
+                computer_use_sync,
+                caller_session_id=sessions[0],
+                tool="set_agent_cursor_enabled",
+                arguments={"enabled": True},
+            )
+            assert denied["status_code"] == 400
+            assert denied["body"]["error"] == "invalid_computer_use_request"
 
             with pytest.raises(cli.TaskCliError) as refused:
                 await invoke("observe", "session", "--args-json", '{"session":"ses-one"}')
@@ -818,7 +826,7 @@ async def test_session_commands_bind_only_public_settings_to_the_admitted_sessio
             for key in ("_session_id", "_transport_session_id", "cursor_id", "capture_scope"):
                 status, body = await invoke("observe", "session", "--arg", f"{key}=ses-one")
                 assert (status, body["error"]) == (1, "invalid_arguments")
-            for tool in ("get_session_state", "set_agent_cursor_enabled", "set_agent_cursor_theme"):
+            for tool in ("get_session_state", "set_agent_cursor_theme"):
                 for key, error in (("session", "session_argument_forbidden"), ("_session_id", "invalid_arguments")):
                     reply = await asyncio.to_thread(computer_use_sync, caller_session_id=sessions[1],
                                                     tool=tool, arguments={key: sessions[0]})
@@ -934,7 +942,6 @@ async def test_shipped_snapshots_keep_an_existing_command_and_gate_the_new_one(
             else:
                 assert status == 1
                 assert body["result"]["structuredContent"]["code"] == "unknown_tool"
-                assert body["result"]["structuredContent"]["dispatched"] is False
             assert [params for _method, params in driver.calls] == [
                 {"name": name, "arguments": {"session": "ses_cli_caller"}} for name in expected_calls
             ]

@@ -15745,18 +15745,17 @@ def build_parser():
 
     computer_cursor_parser = computer_subparsers.add_parser(
         "cursor",
-        help="Show, hide, or restyle this Session's agent cursor",
-        description="Control only the overlay cursor owned by this Avibe Session. It delivers no input and cannot address another Session.",
+        help="Restyle this Session's agent cursor",
+        description="Select the overlay cursor theme for this Avibe Session. It delivers no input and cannot address another Session. Visibility belongs to the user.",
         error_help_command="vibe computer cursor --help",
         error_hint="Check the command syntax and run `vibe computer --help` for the Computer Use contract.",
     )
     computer_cursor_subparsers = computer_cursor_parser.add_subparsers(
         dest="computer_cursor_command",
-        metavar="{enabled,theme}",
+        metavar="{theme}",
     )
     computer_cursor_subparsers.required = True
     for name, help_text in (
-        ("enabled", "Show or hide this Session's agent cursor"),
         ("theme", "Select an installed theme for this Session's cursor"),
     ):
         leaf = computer_cursor_subparsers.add_parser(
@@ -18078,7 +18077,6 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("computer", "observe", "windows"): "member",
     ("computer", "observe", "window"): "member",
     ("computer", "observe", "session"): "member",
-    ("computer", "cursor", "enabled"): "member",
     ("computer", "cursor", "theme"): "member",
     ("computer", "run"): "member",
     ("computer", "js"): "member",

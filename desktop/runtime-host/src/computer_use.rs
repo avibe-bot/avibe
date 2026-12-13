@@ -20,9 +20,9 @@ pub const COMPUTER_USE_STATE_FILE: &str = "computer-use.json";
 pub const COMPUTER_USE_LOCK_FILE: &str = "computer-use.lock";
 pub const COMPUTER_USE_SOCKET_FILE: &str = "cua-driver.sock";
 pub const COMPUTER_USE_DRIVER_VERSION: &str = "0.31.0";
-pub const COMPUTER_USE_TOOL_SNAPSHOT_SHA256: &str = "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25";
+pub const COMPUTER_USE_TOOL_SNAPSHOT_SHA256: &str = "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4";
 pub const COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256: &str =
-    "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb";
+    "06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7";
 pub const COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256: &[&str] = &[
     COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
     "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97",
@@ -72,8 +72,8 @@ impl ToolProfile {
             (Self::Legacy, _) => Some("8960af7f5151efdbf214ab154e47c5231b9683d2f9b9b5c9c6612df1f24e347b"),
             (Self::MenuV1, false) => Some("0e11b194cf279d08921d4c4802aa31b62a047538e4dc2d370015cc521b9508f6"),
             (Self::MenuV1, true) => None,
-            (Self::SessionDisplayV1, false) => Some("cb476b280f141ff1d478a8fdc99587a73b08b4ebf5096f280695a5dc7e79dee7"),
-            (Self::SessionDisplayV1, true) => Some("364c37cfd7d859da7a167d97b414c898184886772077754a2d9d3c32027e67cb"),
+            (Self::SessionDisplayV1, false) => Some("3983ba757395b56960899df97e8703d668f7087301200139ad6bc278bd96874d"),
+            (Self::SessionDisplayV1, true) => Some("da442e8f1800eec2bba69b8177a1ababe28ba4ff57a008651911ae08c2255418"),
         }
     }
 
@@ -86,8 +86,8 @@ impl ToolProfile {
             (Self::MenuV1, true) => None,
             // Frozen with the `session-display-v1` marker, independent of the
             // moving current constants.
-            (Self::SessionDisplayV1, false) => Some("3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25"),
-            (Self::SessionDisplayV1, true) => Some("c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb"),
+            (Self::SessionDisplayV1, false) => Some("e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4"),
+            (Self::SessionDisplayV1, true) => Some("06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7"),
         }
     }
 
@@ -111,15 +111,46 @@ impl ToolProfile {
         let Some(current) = current else {
             return (Self::Legacy, VERSION_UNAVAILABLE_REASON);
         };
+        if MENU_V1_RELEASES.contains(&current) {
+            return (Self::MenuV1, VERSION_MAPPED_REASON);
+        }
         match parse_release_version(current) {
             Some((release, _)) if release < (3, 2, 12) => (Self::Legacy, VERSION_MAPPED_REASON),
-            // Published 3.2.12rc1-rc9 approve the menu pair and do not advertise a
-            // profile. Add a newer release only after reading its own manifest.
-            Some(((3, 2, 12), Some(1..=9))) => (Self::MenuV1, VERSION_MAPPED_REASON),
             _ => (Self::Legacy, VERSION_UNMAPPED_REASON),
         }
     }
 }
+
+/// Published releases that approve the menu pair (3fe24ebf and 45e30d82) and
+/// advertise no tool profile, each read from that release's own
+/// `sources.json` and `core/computer_use.py`. Exact strings only: add a
+/// release after reading its manifest, never by range.
+const MENU_V1_RELEASES: &[&str] = &[
+    "3.2.12rc1",
+    "3.2.12rc2",
+    "3.2.12rc3",
+    "3.2.12rc4",
+    "3.2.12rc5",
+    "3.2.12rc6",
+    "3.2.12rc7",
+    "3.2.12rc8",
+    "3.2.12rc9",
+    "3.2.12rc10",
+    "3.2.12rc11",
+    "3.2.12rc12",
+    "3.2.12rc13",
+    "3.2.12rc14",
+    "3.2.12rc15",
+    "3.2.12",
+    "3.2.13rc1",
+    "3.2.13rc2",
+    "3.2.13rc3",
+    "3.2.13rc4",
+    "3.2.13rc5",
+    "3.2.13rc6",
+    "3.2.13rc7",
+    "3.2.13rc8",
+];
 
 /// Exactly `^(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?$`; anything else is `None`.
 fn parse_release_version(value: &str) -> Option<((u64, u64, u64), Option<u64>)> {
@@ -1201,15 +1232,15 @@ mod tests {
                 false,
                 include_bytes!("../../cua-driver/policy-macos.yaml").as_slice(),
                 include_bytes!("../../cua-driver/tools-v0.31.0.json").as_slice(),
-                "cb476b280f141ff1d478a8fdc99587a73b08b4ebf5096f280695a5dc7e79dee7",
-                "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25",
+                "3983ba757395b56960899df97e8703d668f7087301200139ad6bc278bd96874d",
+                "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4",
             ),
             (
                 true,
                 include_bytes!("../../cua-driver/policy.yaml").as_slice(),
                 include_bytes!("../../cua-driver/tools-windows-v0.31.0.json").as_slice(),
-                "364c37cfd7d859da7a167d97b414c898184886772077754a2d9d3c32027e67cb",
-                "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb",
+                "da442e8f1800eec2bba69b8177a1ababe28ba4ff57a008651911ae08c2255418",
+                "06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7",
             ),
         ] {
             assert_eq!(ToolProfile::SessionDisplayV1.policy_sha256(windows), Some(policy_v1));
@@ -1234,7 +1265,9 @@ mod tests {
 
     #[test]
     fn unmarked_macos_version_maps_only_published_releases() {
-        let menu: Vec<String> = (1..=9).map(|rc| format!("3.2.12rc{rc}")).collect();
+        let mut menu: Vec<String> = (1..=15).map(|rc| format!("3.2.12rc{rc}")).collect();
+        menu.push("3.2.12".to_owned());
+        menu.extend((1..=8).map(|rc| format!("3.2.13rc{rc}")));
         for version in &menu {
             assert_eq!(
                 ToolProfile::for_unmarked_macos_version(Some(version)),
@@ -1254,10 +1287,14 @@ mod tests {
             );
         }
         for version in [
-            "3.2.12rc10",
+            "3.2.12rc16",
             "3.2.12rc0",
-            "3.2.12",
-            "3.2.13rc1",
+            "3.2.12rc01",
+            "3.2.13rc9",
+            "3.2.13rc0",
+            "3.2.13",
+            "3.2.14rc1",
+            "3.2.14",
             "3.3.0",
             "4.0.0",
             "3.2.12rc3.dev1",

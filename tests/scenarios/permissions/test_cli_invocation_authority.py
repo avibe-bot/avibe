@@ -736,8 +736,6 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("owner", ["remote", "direct", "off"], ("remote", "direct", "off"), True),
         ("viewer", ["computer", "observe", "session"], ("computer", "observe", "session"), False),
         ("member", ["computer", "observe", "session"], ("computer", "observe", "session"), True),
-        ("viewer", ["computer", "cursor", "enabled"], ("computer", "cursor", "enabled"), False),
-        ("member", ["computer", "cursor", "enabled"], ("computer", "cursor", "enabled"), True),
         ("viewer", ["computer", "cursor", "theme"], ("computer", "cursor", "theme"), False),
         ("member", ["computer", "cursor", "theme"], ("computer", "cursor", "theme"), True),
         ("member", ["remote", "direct", "install"], ("remote", "direct", "install"), False),

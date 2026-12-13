@@ -102,7 +102,8 @@ def test_mac_only_extension_preserves_every_released_digest_and_old_metadata() -
     ] == old_names - {"bring_to_front"}
     added = frozenset(COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES)
     current_tools = json.loads(Path("desktop/cua-driver/tools-v0.31.0.json").read_bytes())["tools"]
-    assert len(current_tools) == 33
+    assert len(current_tools) == 32
+    assert "set_agent_cursor_enabled" not in {tool["name"] for tool in current_tools}
     assert [tool for tool in current_tools if tool["name"] not in {"invoke_menu", *added}] == old_tools
     # The menu-only snapshot of gh-v3.2.12rc1-rc9 is shipped again as a selectable pair.
     menu_bytes = Path("desktop/cua-driver/menu/tools-v0.31.0.json").read_bytes()

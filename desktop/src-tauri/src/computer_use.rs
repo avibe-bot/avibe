@@ -649,12 +649,24 @@ impl RuntimeState {
         }
         self.origin = Some(origin.clone());
         let probe = probe_capabilities(&origin, &self.version).await;
-        let support = self.capabilities.observe(probe);
+        let observed = observe_runtime(
+            &mut self.capabilities,
+            &mut self.version,
+            &mut self.lifecycle,
+            self.profile,
+            probe,
+        );
+        let support = observed.support;
         if support == RuntimeSupport::Supported {
             self.update_view(|view| view.runtime_refused = false);
         }
-        if let Some(revoke) = profile_revocation(&mut self.lifecycle, self.profile, self.capabilities.profile()) {
+        if observed.replaced {
+            self.deferred_spawn = false;
+        }
+        if let Some(revoke) = observed.revoke {
             self.invalidate_start_retry();
+            // A daemon that does not stop stays owned (retried before any
+            // spawn) and nothing Ready is published for the new Controller.
             if !self.apply_state(revoke).await {
                 return;
             }
@@ -1224,6 +1236,47 @@ fn profile_revocation(
     negotiated
         .filter(|next| *next != active)
         .map(|_| lifecycle.capabilities(RuntimeSupport::Unknown, Grants::all()))
+}
+
+#[derive(Debug, PartialEq)]
+struct RuntimeObservation {
+    support: RuntimeSupport,
+    /// The same origin now answers for a different Controller (an in-place
+    /// Runtime restart or replacement without a loss event).
+    replaced: bool,
+    /// Retire the running driver and publish non-ready before any start.
+    revoke: Option<LifecycleDirective>,
+}
+
+/// Applies one capability probe to the shell's selection.
+///
+/// A new Controller is a new Runtime process: its version evidence starts
+/// over, and a driver started for the previous one is retired even when the
+/// profile is unchanged, so the new Controller only ever sees a driver (and a
+/// record) chosen for it. A changed profile retires the driver as before.
+fn observe_runtime(
+    capabilities: &mut CapabilityCache,
+    version: &mut UnmarkedVersion,
+    lifecycle: &mut ComputerUseLifecycle,
+    active: ToolProfile,
+    probe: CapabilityProbe,
+) -> RuntimeObservation {
+    let previous = capabilities.controller_id().map(str::to_owned);
+    let support = capabilities.observe(probe);
+    let replaced = previous.is_some()
+        && capabilities
+            .controller_id()
+            .is_some_and(|id| previous.as_deref() != Some(id));
+    if replaced {
+        version.reset();
+    }
+    let revoke = profile_revocation(lifecycle, active, capabilities.profile())
+        .or_else(|| replaced.then(|| lifecycle.capabilities(RuntimeSupport::Unknown, Grants::all())));
+    RuntimeObservation {
+        support,
+        replaced,
+        revoke,
+    }
 }
 
 async fn runtime_reprobe_directive(
@@ -4238,6 +4291,14 @@ esac
         capability: String,
         versions: Vec<Option<(&'static str, String)>>,
     ) -> (LoopbackOrigin, Arc<std::sync::atomic::AtomicUsize>, JoinHandle<()>) {
+        serve_runtime_at(Arc::new(std::sync::Mutex::new(capability)), versions).await
+    }
+
+    /// Like `serve_runtime`, with a capability answer the test can replace.
+    async fn serve_runtime_at(
+        capability: Arc<std::sync::Mutex<String>>,
+        versions: Vec<Option<(&'static str, String)>>,
+    ) -> (LoopbackOrigin, Arc<std::sync::atomic::AtomicUsize>, JoinHandle<()>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = LoopbackOrigin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -4253,7 +4314,7 @@ esac
                     let read = stream.read(&mut request).await.unwrap();
                     let request = String::from_utf8_lossy(&request[..read]).into_owned();
                     let (status, body) = if request.starts_with("GET /api/desktop/capabilities ") {
-                        ("200 OK", capability)
+                        ("200 OK", capability.lock().unwrap().clone())
                     } else if request.starts_with("GET /api/version ") {
                         let index = reads.fetch_add(1, Ordering::SeqCst).min(versions.len() - 1);
                         match versions[index].clone() {
@@ -4488,7 +4549,7 @@ esac
         assert_eq!(v1.path, paths.snapshot);
         assert_eq!(
             v1.sha256,
-            "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25"
+            "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4"
         );
         assert_eq!(
             lower_hex(&Sha256::digest(std::fs::read(&v1.path).unwrap())),
@@ -4651,6 +4712,352 @@ esac
         for running in [ToolProfile::Legacy, ToolProfile::MenuV1, ToolProfile::SessionDisplayV1] {
             assert_eq!(record_profile(Ready, running, &none, &unsettled), running);
         }
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn same_controller_or_an_unidentified_answer_is_not_a_replacement() {
+        let mut capabilities = CapabilityCache::default();
+        let mut version = UnmarkedVersion::default();
+        let mut lifecycle = ComputerUseLifecycle::off();
+        let probe = |id: Option<&str>, verdict| CapabilityProbe {
+            controller_id: id.map(str::to_owned),
+            verdict,
+        };
+        let first = observe_runtime(
+            &mut capabilities,
+            &mut version,
+            &mut lifecycle,
+            ToolProfile::Legacy,
+            probe(Some("a"), CapabilityVerdict::Supported),
+        );
+        assert_eq!(
+            (first.replaced, first.revoke),
+            (false, None),
+            "first sight is not a replacement"
+        );
+        let read = version.begin("a", Instant::now()).unwrap();
+        version.finish(read, VersionOutcome::Answered(Some("3.2.11".into())), Instant::now());
+        assert!(
+            lifecycle
+                .toggle_on(RuntimeSupport::Supported, Grants::all())
+                .spawn_daemon
+        );
+        lifecycle.startup_health(HealthResult::Pass, Duration::ZERO);
+        for answer in [
+            probe(Some("a"), CapabilityVerdict::Supported),
+            probe(None, CapabilityVerdict::Transient),
+            probe(None, CapabilityVerdict::Supported),
+        ] {
+            let observed = observe_runtime(
+                &mut capabilities,
+                &mut version,
+                &mut lifecycle,
+                ToolProfile::Legacy,
+                answer,
+            );
+            assert_eq!((observed.replaced, observed.revoke), (false, None));
+            assert_eq!(lifecycle.phase(), ComputerUsePhase::Ready);
+            assert!(version.settled_for(Some("a")), "the answer survives");
+        }
+    }
+
+    /// A Ready Legacy driver for Controller A, then the same origin answers for
+    /// Controller B: the driver is retired and a non-ready record published
+    /// before B gets anything, B's version is read afresh, and B's driver
+    /// starts only once its own profile is settled.
+    async fn replace_controller_in_place(b_capability: &str, b_version: &str, expected: ToolProfile, reads: usize) {
+        let temporary = tempfile::Builder::new()
+            .prefix("avibe-cua-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = temporary.path();
+        let paths = recovery_paths(root);
+        let diagnostics = BootstrapLog::at(root.join(BOOTSTRAP_LOG_NAME));
+        let capability = Arc::new(std::sync::Mutex::new(
+            r#"{"controller_id":"runtime-a","computer_use_schema":1}"#.to_owned(),
+        ));
+        let current = |version: &str| Some(("200 OK", format!(r#"{{"current":"{version}"}}"#)));
+        let (origin, version_reads, server) =
+            serve_runtime_at(capability.clone(), vec![current("3.2.11"), current(b_version)]).await;
+        let launches = || {
+            std::fs::read_to_string(root.join("launches"))
+                .unwrap_or_default()
+                .lines()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        };
+        let record = |lifecycle: &ComputerUseLifecycle, running, cache: &CapabilityCache, version: &UnmarkedVersion| {
+            paths.tool_snapshot(record_profile(lifecycle.phase(), running, cache, version))
+        };
+        let (mut cache, mut version, mut lifecycle) = (
+            CapabilityCache::default(),
+            UnmarkedVersion::default(),
+            ComputerUseLifecycle::off(),
+        );
+        let (mut daemon, shutdown) = (None, AtomicBool::new(false));
+        let mut active = ToolProfile::Legacy;
+
+        // Controller A settles on Legacy and runs Ready.
+        let probe = probe_capabilities(&origin, &version).await;
+        let observed = observe_runtime(&mut cache, &mut version, &mut lifecycle, active, probe);
+        assert!(!observed.replaced && observed.revoke.is_none());
+        assert!(
+            lifecycle
+                .toggle_on(RuntimeSupport::Supported, Grants::all())
+                .spawn_daemon
+        );
+        let read = version.begin("runtime-a", Instant::now()).unwrap();
+        let outcome = runtime_version(&origin, VERSION_TIMEOUT).await;
+        version.finish(read, outcome, Instant::now());
+        assert!(spawn_admitted(&cache, &version));
+        let health = start_driver_once(
+            &paths,
+            active,
+            "bot.avibe.desktop.test",
+            &mut daemon,
+            &shutdown,
+            &diagnostics,
+        )
+        .await;
+        lifecycle.startup_health(health, Duration::ZERO);
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::Ready);
+        assert_eq!(
+            record(&lifecycle, active, &cache, &version),
+            paths.tool_snapshot(ToolProfile::Legacy)
+        );
+        let old_pid = daemon.as_ref().and_then(|daemon: &Daemon| daemon.child.id()).unwrap();
+
+        // Same origin, same Legacy selection on the cache side, new Controller.
+        *capability.lock().unwrap() = b_capability.to_owned();
+        let probe = probe_capabilities(&origin, &version).await;
+        let observed = observe_runtime(&mut cache, &mut version, &mut lifecycle, active, probe);
+        assert!(observed.replaced);
+        let revoke = observed.revoke.expect("the old driver is retired");
+        assert!(revoke.write_state && revoke.stop_daemon && !revoke.spawn_daemon);
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::NeedsRuntime);
+        assert!(!version.settled_for(Some("runtime-a")), "A's evidence is gone");
+        // The retraction is written (non-ready) before the stop; it names no
+        // pair a released Runtime would accept for an unsettled B.
+        assert_eq!(
+            record(&lifecycle, active, &cache, &version),
+            paths.tool_snapshot(ToolProfile::SessionDisplayV1)
+        );
+        assert!(process_alive(old_pid));
+        assert!(
+            stop_daemon_process(
+                daemon.take().unwrap(),
+                &paths.socket,
+                &diagnostics,
+                PROCESS_STOP_TIMEOUT
+            )
+            .await
+        );
+        assert!(!process_alive(old_pid), "A's driver is gone before B starts");
+        assert_eq!(launches(), vec![ToolProfile::Legacy.asset_path(&paths.policy)]);
+
+        // B's start waits for B's own profile.
+        let start = lifecycle.capabilities(RuntimeSupport::Supported, Grants::all());
+        assert!(start.spawn_daemon);
+        if !spawn_admitted(&cache, &version) {
+            let read = version.begin("runtime-b", Instant::now()).expect("B is read afresh");
+            let outcome = runtime_version(&origin, VERSION_TIMEOUT).await;
+            version.finish(read, outcome, Instant::now());
+            assert!(launches().len() == 1, "nothing launched before B settled");
+            let probe = probe_capabilities(&origin, &version).await;
+            let observed = observe_runtime(&mut cache, &mut version, &mut lifecycle, active, probe);
+            assert!(!observed.replaced);
+            if let Some(revoke) = observed.revoke {
+                assert!(!revoke.spawn_daemon && daemon.is_none());
+                assert!(
+                    lifecycle
+                        .capabilities(RuntimeSupport::Supported, Grants::all())
+                        .spawn_daemon
+                );
+            }
+        }
+        assert!(spawn_admitted(&cache, &version));
+        active = cache.profile().unwrap();
+        assert_eq!(active, expected);
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::Starting);
+        assert_eq!(
+            record(&lifecycle, active, &cache, &version),
+            paths.tool_snapshot(expected)
+        );
+        let health = start_driver_once(
+            &paths,
+            active,
+            "bot.avibe.desktop.test",
+            &mut daemon,
+            &shutdown,
+            &diagnostics,
+        )
+        .await;
+        assert_eq!(health, HealthResult::Pass);
+        lifecycle.startup_health(health, Duration::ZERO);
+        assert_eq!(lifecycle.phase(), ComputerUsePhase::Ready);
+        assert_eq!(
+            launches(),
+            vec![
+                ToolProfile::Legacy.asset_path(&paths.policy),
+                expected.asset_path(&paths.policy)
+            ]
+        );
+        assert_eq!(version_reads.load(Ordering::SeqCst), reads);
+        assert!(
+            stop_daemon_process(
+                daemon.take().unwrap(),
+                &paths.socket,
+                &diagnostics,
+                PROCESS_STOP_TIMEOUT
+            )
+            .await
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn in_place_controller_replacement_retires_the_old_driver_first() {
+        let unmarked_b = r#"{"controller_id":"runtime-b","computer_use_schema":1}"#;
+        // Same profile on both sides: B still gets its own driver.
+        replace_controller_in_place(unmarked_b, "3.2.11", ToolProfile::Legacy, 2).await;
+        // B is a newer published release: its menu pair, never A's.
+        replace_controller_in_place(unmarked_b, "3.2.13rc8", ToolProfile::MenuV1, 2).await;
+        // B carries the marker: no version read for B.
+        replace_controller_in_place(
+            r#"{"controller_id":"runtime-b","computer_use_schema":1,"computer_use_tool_profile":"session-display-v1"}"#,
+            "unused",
+            ToolProfile::SessionDisplayV1,
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_driver_that_will_not_stop_stays_owned_and_blocks_the_replacement() {
+        let temporary = tempfile::Builder::new()
+            .prefix("avibe-cua-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = temporary.path();
+        let paths = recovery_paths(root);
+        let diagnostics = BootstrapLog::at(root.join(BOOTSTRAP_LOG_NAME));
+        let (mut daemon, shutdown) = (None, AtomicBool::new(false));
+        let mut lifecycle = ComputerUseLifecycle::off();
+        assert!(
+            lifecycle
+                .toggle_on(RuntimeSupport::Supported, Grants::all())
+                .spawn_daemon
+        );
+        let health = start_driver_once(
+            &paths,
+            ToolProfile::Legacy,
+            "bot.avibe.desktop.test",
+            &mut daemon,
+            &shutdown,
+            &diagnostics,
+        )
+        .await;
+        lifecycle.startup_health(health, Duration::ZERO);
+        let old_pid = daemon.as_ref().and_then(|daemon: &Daemon| daemon.child.id()).unwrap();
+
+        let mut cache = CapabilityCache::default();
+        let mut version = UnmarkedVersion::default();
+        let answer = |id: &str| CapabilityProbe {
+            controller_id: Some(id.to_owned()),
+            verdict: CapabilityVerdict::SupportedSessionDisplayV1,
+        };
+        observe_runtime(
+            &mut cache,
+            &mut version,
+            &mut lifecycle,
+            ToolProfile::SessionDisplayV1,
+            answer("a"),
+        );
+        let observed = observe_runtime(
+            &mut cache,
+            &mut version,
+            &mut lifecycle,
+            ToolProfile::SessionDisplayV1,
+            answer("b"),
+        );
+        assert!(observed.replaced && observed.revoke.unwrap().stop_daemon);
+        assert_eq!(
+            lifecycle.phase(),
+            ComputerUsePhase::NeedsRuntime,
+            "nothing Ready while the stop fails"
+        );
+
+        daemon.as_mut().unwrap().stop_failures = 2;
+        assert!(
+            !stop_daemon_retaining(
+                daemon.as_mut().unwrap(),
+                &paths.socket,
+                &diagnostics,
+                PROCESS_STOP_TIMEOUT
+            )
+            .await
+        );
+        assert!(
+            daemon.is_some() && process_alive(old_pid),
+            "the failed stop keeps the handle"
+        );
+        // The next start retries the stop first and launches nothing while it fails.
+        assert!(
+            lifecycle
+                .capabilities(RuntimeSupport::Supported, Grants::all())
+                .spawn_daemon
+        );
+        let health = start_driver_once(
+            &paths,
+            ToolProfile::SessionDisplayV1,
+            "bot.avibe.desktop.test",
+            &mut daemon,
+            &shutdown,
+            &diagnostics,
+        )
+        .await;
+        assert_eq!(health, HealthResult::Unhealthy("health_failed".to_owned()));
+        assert!(process_alive(old_pid));
+        let launches = std::fs::read_to_string(root.join("launches")).unwrap();
+        assert_eq!(launches.lines().count(), 1);
+        // Once it stops, B's driver is the only one.
+        let health = start_driver_once(
+            &paths,
+            ToolProfile::SessionDisplayV1,
+            "bot.avibe.desktop.test",
+            &mut daemon,
+            &shutdown,
+            &diagnostics,
+        )
+        .await;
+        assert_eq!(health, HealthResult::Pass);
+        assert!(!process_alive(old_pid));
+        let launches = std::fs::read_to_string(root.join("launches")).unwrap();
+        assert_eq!(
+            launches.lines().map(PathBuf::from).collect::<Vec<_>>(),
+            vec![
+                ToolProfile::Legacy.asset_path(&paths.policy),
+                ToolProfile::SessionDisplayV1.asset_path(&paths.policy)
+            ]
+        );
+        assert!(
+            stop_daemon_process(
+                daemon.take().unwrap(),
+                &paths.socket,
+                &diagnostics,
+                PROCESS_STOP_TIMEOUT
+            )
+            .await
+        );
     }
 
     #[tokio::test]

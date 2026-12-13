@@ -118,7 +118,7 @@ def test_windows_snapshot_keeps_legacy_policy_but_not_macos_input_schemas() -> N
     manifest = json.loads(_SCRIPT["SOURCES"].read_text(encoding="utf-8"))
     snapshot = _SCRIPT["load_windows_snapshot"](manifest)
     tools = {tool["name"]: tool for tool in snapshot["tools"]}
-    assert len(tools) == 32
+    assert len(tools) == 31
     assert "invoke_menu" not in tools
     assert set(SESSION_DISPLAY_TOOLS) <= set(tools)
     assert "delivery_mode" in tools["click"]["inputSchema"]["properties"]

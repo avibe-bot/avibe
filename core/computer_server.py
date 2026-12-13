@@ -33,7 +33,9 @@ if __package__ in {None, ""}:
 from core.agent_core.ai.errors import redact_provider_text
 from core.computer_cli import translate_computer_error
 from vibe.i18n import t as i18n_t
+from core.computer_cli import session_cli_arguments_allowed
 from core.computer_use import (
+    COMPUTER_USE_AGENT_FORBIDDEN_TOOLS,
     COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS,
     ComputerUseState,
     ComputerUseStateError,
@@ -528,6 +530,13 @@ class _ToolSurface:
     names: frozenset[str]
 
 
+def _require_state(state_path: Path) -> ComputerUseState:
+    state = read_computer_use_state(state_path)
+    if state is None:
+        raise RuntimeError("computer-use state is missing")
+    return state
+
+
 def _load_snapshot(state: ComputerUseState) -> _ToolSurface:
     try:
         snapshot_bytes = state.tool_snapshot.path.read_bytes()
@@ -554,6 +563,11 @@ def _load_snapshot(state: ComputerUseState) -> _ToolSurface:
             raise RuntimeError("computer-use tool snapshot contains a non-object tool")
         tool = deepcopy(source)
         name = str(tool["name"])
+        if name in COMPUTER_USE_AGENT_FORBIDDEN_TOOLS:
+            # The driver may still ship a user-owned control, such as cursor
+            # visibility. An Agent reaches this server only, so it is never
+            # advertised or callable from any entry.
+            continue
         if name == "invoke_menu" and _windows_host():
             continue
         schema = tool.get("inputSchema")
@@ -1104,10 +1118,9 @@ class ComputerUseServer:
     ) -> None:
         self._state_path = state_path or computer_use_state_path()
         _remove_legacy_lease_files(self._state_path.parent)
-        initial = read_computer_use_state(self._state_path)
-        if initial is None:
-            raise RuntimeError("computer-use state is missing")
-        self._surface = _load_snapshot(initial)
+        # Construction is synchronous, so this first read is the only one that
+        # may block its caller. Every later read happens off the event loop.
+        self._surface = _load_snapshot(_require_state(self._state_path))
         self._status_reader = status_reader or (
             lambda: effective_computer_use_status(state_path=self._state_path)
         )
@@ -1120,19 +1133,26 @@ class ComputerUseServer:
         self._sessions: dict[str, _SessionState] = {}
 
     def _surface_for(self, state: ComputerUseState) -> _ToolSurface:
+        """Reload the checked snapshot when the published daemon changes.
+
+        Blocking: reads and hashes the snapshot file, so call it from a worker
+        thread, never directly on the event loop.
+        """
         surface = self._surface
         if surface.key != (state.daemon_key, state.tool_snapshot):
             surface = self._surface = _load_snapshot(state)
         return surface
 
-    @property
-    def tools(self) -> list[dict[str, Any]]:
-        # Discovery needs the published surface, not a live socket or proxy.
+    def _published_tools(self) -> list[dict[str, Any]]:
+        """Blocking. Discovery reads the published file, not a live proxy."""
         try:
             state = read_computer_use_state(self._state_path)
             return deepcopy(self._surface_for(state).tools) if state is not None else []
         except (OSError, RuntimeError, ComputerUseStateError):
             return []
+
+    async def tools(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._published_tools)
 
     def _revalidate_daemon_key(self, expected: _SurfaceKey) -> None:
         status = self._status_reader()
@@ -1341,6 +1361,12 @@ class ComputerUseServer:
                 "Tool arguments must be an object.",
                 dispatched=False,
             )
+        # The same allowlist the HTTP route rejects with, so an MCP or direct
+        # caller cannot pass fields the CLI route already denies. It never
+        # applies to legacy tools, and the trusted session proved above is not
+        # one of its fields.
+        if not session_cli_arguments_allowed(name, arguments):
+            return _error_result("invalid_arguments", dispatched=False)
         parsed_handle = None
         if handle_descriptor is not _NO_SCRIPT_HANDLE:
             try:
@@ -1384,9 +1410,10 @@ class ComputerUseServer:
                             reason=status.reason,
                         )
                     state = status.state
-                    # Pin membership and wire schema together on every attempt.
+                    # Pin membership and wire schema together on every attempt,
+                    # including a reconnect or a driver-session revival.
                     try:
-                        surface = self._surface_for(state)
+                        surface = await asyncio.to_thread(self._surface_for, state)
                     except RuntimeError:
                         return _error_result(
                             "computer_use_unavailable",
@@ -1664,7 +1691,7 @@ class ComputerUseServer:
             return {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "result": {"tools": self.tools},
+                "result": {"tools": await self.tools()},
             }
         if method == "tools/call":
             params = message.get("params")

@@ -32,7 +32,6 @@ COMPUTER_SHARED_TOOLS: dict[tuple[str, ...], str] = {
 # supplies session identity; metadata and legacy cursor aliases are not settings.
 _SESSION_COMMANDS = {
     ("observe", "session"): ("get_session_state", ()),
-    ("cursor", "enabled"): ("set_agent_cursor_enabled", ("enabled",)),
     ("cursor", "theme"): ("set_agent_cursor_theme", ("theme_id", "reduced_motion")),
 }
 COMPUTER_CLI_TOOLS = {
@@ -43,8 +42,18 @@ _SESSION_CLI_FIELDS = dict(_SESSION_COMMANDS.values())
 
 
 def session_cli_arguments_allowed(tool: str, arguments: Mapping[str, Any]) -> bool:
+    """Whether every caller-supplied field is a public setting of this tool.
+
+    Both callers run this before admission, when no session identity exists,
+    and the server runs it again on the bound request, where the Controller
+    has already attached the trusted ``session``. That key is identity, not a
+    setting, so it is never counted against the public field list.
+    """
+
     fields = _SESSION_CLI_FIELDS.get(tool)
-    return fields is None or all(key in fields for key in arguments)
+    if fields is None:
+        return True
+    return all(key in fields for key in arguments if key != "session")
 
 
 OBSERVATION_TOOLS = frozenset(

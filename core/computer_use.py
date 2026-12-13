@@ -42,15 +42,15 @@ COMPUTER_USE_TOOL_PROFILE = "session-display-v1"
 # current snapshot may change only together with a new marker.
 COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS: Mapping[str, Mapping[str, str]] = {
     "session-display-v1": {
-        "macos": "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25",
-        "windows": "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb",
+        "macos": "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4",
+        "windows": "06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7",
     },
 }
 # Windows Preview's single availability/rollback guard. Setting this to zero
 # disables admission, JS and Settings without changing macOS or saved opt-in.
 COMPUTER_USE_WINDOWS_SCHEMA_VERSION = 1
 COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256 = (
-    "c5f50fec2b23ef918e8b38f22db3f747cbeaa549140c8fa817c3a7c66484abbb"
+    "06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7"
 )
 _WINDOWS_RELEASED_29_SHA256 = "73bfd2054d93bbc57e8ee3a6bb99d5ddda0e25cc08a1d0713c5902eb599e9d15"
 COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256 = frozenset(
@@ -65,7 +65,7 @@ COMPUTER_USE_STATE_DIR_ENV = "AVIBE_COMPUTER_USE_STATE_DIR"
 COMPUTER_USE_STATE_FILE = "computer-use.json"
 COMPUTER_USE_LOCK_FILE = "computer-use.lock"
 COMPUTER_USE_TOOL_SNAPSHOT_SHA256 = (
-    "3a8b0f0c6a365601fe197ff0b49fdc117334e3ea4ee27637390f36a172835a25"
+    "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4"
 )
 
 # Released 29-tool surface, also used by Windows. Never widen this tuple when
@@ -102,13 +102,16 @@ COMPUTER_USE_TOOL_NAMES = (
     "health_report",
 )
 COMPUTER_USE_MACOS_TOOL_NAMES = (*COMPUTER_USE_TOOL_NAMES, "invoke_menu")
-# Session-owned overlay controls and capture-policy read, added on both
-# platforms by the session-display-v1 profile. They deliver no input.
+# Session-owned overlay theme and capture-policy read, added on both platforms
+# by the session-display-v1 profile. They deliver no input. Whether the
+# overlay cursor is shown stays with the person: `set_agent_cursor_enabled`
+# is deliberately not in an Agent-callable pair.
 COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES = (
-    "set_agent_cursor_enabled",
     "set_agent_cursor_theme",
     "get_session_state",
 )
+# Driver tools an Agent must never call through Avibe, whatever pair it is in.
+COMPUTER_USE_AGENT_FORBIDDEN_TOOLS = frozenset({"set_agent_cursor_enabled"})
 
 # Each approved snapshot digest and its exact tool set. A newer Runtime adopted
 # by an older desktop keeps its original surface, without menu invocation or
