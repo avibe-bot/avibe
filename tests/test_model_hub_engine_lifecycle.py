@@ -1171,3 +1171,90 @@ def test_required_reuse_does_not_reopen_a_durable_running_binary_for_writes(tmp_
     assert supervisor.running == generation
     value = owner.journal.load()
     assert value["active"] == generation and value["staged"] == []
+
+
+def test_avault_unavailable_during_preflight_confirmation_does_not_quarantine_generation(tmp_path, monkeypatch):
+    """Transient avault unavailability before launch unwinds confirmation without quarantining."""
+    from vibe import system_secrets
+    from vibe.model_hub_runtime.state import (
+        EngineCredentialHelperUnavailableError,
+        EngineStateError,
+        EngineStateStore,
+    )
+
+    # First prove EngineStateStore maps avault_unavailable -> EngineCredentialHelperUnavailableError,
+    # while corrupt_envelope stays ordinary EngineStateError.
+    state_dir = tmp_path / "state-check"
+    store = EngineStateStore(state_dir)
+    monkeypatch.setattr(system_secrets, "live_sealing_enabled", lambda: True)
+    monkeypatch.setattr(
+        system_secrets,
+        "_verify",
+        lambda key, value: {"v": 1, "alg": "x", "ct": "c", "nonce": "n", "key": key},
+    )
+    ref = store.store_api_key("sk-test-secret-1234", vendor="openai", protocol="openai_chat")
+
+    monkeypatch.setattr(
+        system_secrets,
+        "_unseal",
+        lambda items: [{"key": item["key"], "ok": False, "code": "avault_unavailable"} for item in items],
+    )
+    with pytest.raises(EngineCredentialHelperUnavailableError):
+        store.read_api_keys([ref])
+
+    monkeypatch.setattr(
+        system_secrets,
+        "_unseal",
+        lambda items: [{"key": item["key"], "ok": False, "code": "corrupt_envelope"} for item in items],
+    )
+    with pytest.raises(EngineStateError) as corrupt_exc:
+        store.read_api_keys([ref])
+    assert not isinstance(corrupt_exc.value, EngineCredentialHelperUnavailableError)
+
+    # Now exercise real EngineLifecycle confirmation (preflight_only, no previous target).
+    transient_dir = tmp_path / "transient"
+    transient_dir.mkdir()
+    owner, supervisor, baseline = owner_fixture(transient_dir, monkeypatch)
+    assert owner.journal.load()["health"] == "preflight_only"
+    real_ensure = supervisor.ensure_running
+    fail_once = {"flag": True}
+
+    def transient_helper_failure():
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise EngineCredentialHelperUnavailableError("API key credential is unavailable")
+        return real_ensure()
+
+    monkeypatch.setattr(supervisor, "ensure_running", transient_helper_failure)
+    with pytest.raises(EngineCredentialHelperUnavailableError):
+        owner.ensure_running()
+
+    journal_after_failure = owner.journal.load()
+    assert journal_after_failure["quarantine"] == {}
+    assert journal_after_failure["blocked"] is None
+    assert journal_after_failure["pending"] is None
+    assert journal_after_failure["health"] == "preflight_only"
+    assert owner.stage_required()["ok"] is True
+
+    # Once avault is repaired, confirmation succeeds cleanly without restart.
+    owner.ensure_running()
+    journal_after_recovery = owner.journal.load()
+    assert journal_after_recovery["health"] == "confirmed"
+    assert journal_after_recovery["quarantine"] == {}
+    assert journal_after_recovery["blocked"] is None
+    assert supervisor.running == baseline["generation"]
+
+    # Control: an ordinary EngineStateError (e.g. corrupt envelope) still quarantines.
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    control_owner, control_supervisor, control_baseline = owner_fixture(corrupt_dir, monkeypatch)
+    monkeypatch.setattr(
+        control_supervisor,
+        "ensure_running",
+        lambda: (_ for _ in ()).throw(EngineStateError("API key credential is unavailable")),
+    )
+    with pytest.raises(EngineStateError):
+        control_owner.ensure_running()
+    corrupt_journal = control_owner.journal.load()
+    assert control_baseline["generation"]["asset_release_tag"] in corrupt_journal["quarantine"]
+    assert corrupt_journal["blocked"] == "engine_rollback_failed"

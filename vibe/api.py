@@ -13672,7 +13672,6 @@ def ensure_model_hub_engine_installed(
     *,
     force: bool = False,
     offline: bool | None = None,
-    resume_if_enabled: bool = False,
 ) -> dict:
     """Repair required files through the owner, or stage only if no owner exists."""
 
@@ -13692,18 +13691,10 @@ def ensure_model_hub_engine_installed(
     try:
         from vibe.model_hub_client import ModelHubRemoteService
 
-        remote = ModelHubRemoteService()
-        if resume_if_enabled:
-            runtime = remote.ensure_runtime_dependency(
-                force=force,
-                offline=offline is True,
-                resume_if_enabled=True,
-            )
-        else:
-            runtime = remote.ensure_runtime_dependency(
-                force=force,
-                offline=offline is True,
-            )
+        runtime = ModelHubRemoteService().ensure_runtime_dependency(
+            force=force,
+            offline=offline is True,
+        )
     except ModelHubError as exc:
         if exc.code == "runtime_platform_unsupported":
             return _model_hub_engine_ensure_result(
@@ -14054,14 +14045,7 @@ def reconcile_startup_dependencies() -> dict:
 
         _set_startup_dependency_reconciling("model-hub-engine", True)
         try:
-            resume_model_hub = bool(avault.get("ok") and avault.get("changed"))
-            if resume_model_hub:
-                model_hub_engine = ensure_model_hub_engine_installed(
-                    force=False,
-                    resume_if_enabled=True,
-                )
-            else:
-                model_hub_engine = ensure_model_hub_engine_installed(force=False)
+            model_hub_engine = ensure_model_hub_engine_installed(force=False)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Startup dependency reconcile failed to ensure the Model Hub engine: %s",

@@ -2491,13 +2491,9 @@ def test_reconcile_startup_dependencies_moves_avault_below_the_pin_to_the_pin(
     monkeypatch.setenv("VIBE_RIPGREP_OFFLINE", "1")
     _stub_tmux_install(monkeypatch)
     monkeypatch.setattr(api, "ensure_askill_installed", lambda force=False: {"ok": True, "installed": True})
-    model_hub_resumes: list[bool] = []
-
-    def fake_ensure_model_hub(force=False, *, resume_if_enabled=False):
-        model_hub_resumes.append(resume_if_enabled)
-        return {"ok": True, "installed": True}
-
-    monkeypatch.setattr(api, "ensure_model_hub_engine_installed", fake_ensure_model_hub)
+    monkeypatch.setattr(
+        api, "ensure_model_hub_engine_installed", lambda force=False: {"ok": True, "installed": True}
+    )
     status = (
         {"id": "avault", "installed": True, "version": installed_version, "status": "ready", "path": "/x/avault"}
         if installed_version
@@ -2516,38 +2512,7 @@ def test_reconcile_startup_dependencies_moves_avault_below_the_pin_to_the_pin(
     out = api.reconcile_startup_dependencies()
 
     assert avault_calls == [expected_force]
-    assert model_hub_resumes == [True]
     assert out["avault"]["version"] == api.AVAULT_VERSION
-
-
-def test_reconcile_startup_dependencies_only_resumes_model_hub_when_avault_changed(monkeypatch):
-    monkeypatch.setenv("VIBE_RIPGREP_OFFLINE", "1")
-    _stub_tmux_install(monkeypatch)
-    monkeypatch.setattr(api, "ensure_askill_installed", lambda force=False: {"ok": True, "installed": True})
-    seen: list[dict] = []
-
-    def fake_ensure_model_hub(force=False, **kwargs):
-        seen.append({"force": force, **kwargs})
-        return {"ok": True, "installed": True}
-
-    monkeypatch.setattr(api, "ensure_model_hub_engine_installed", fake_ensure_model_hub)
-    monkeypatch.setattr(
-        api,
-        "refresh_avault_if_stale",
-        lambda: {"ok": True, "installed": True, "changed": False, "version": api.AVAULT_VERSION},
-    )
-
-    api.reconcile_startup_dependencies()
-    assert seen == [{"force": False}]
-
-    monkeypatch.setattr(
-        api,
-        "refresh_avault_if_stale",
-        lambda: {"ok": True, "installed": True, "changed": True, "version": api.AVAULT_VERSION},
-    )
-
-    api.reconcile_startup_dependencies()
-    assert seen == [{"force": False}, {"force": False, "resume_if_enabled": True}]
 
 
 def test_refresh_and_ensure_avault_replace_unverified_managed_binary_even_with_verified_path_copy(

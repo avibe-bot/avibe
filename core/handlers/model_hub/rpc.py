@@ -279,7 +279,6 @@ async def dispatch_model_hub_rpc(
         return await service.runtime_ensure_dependency(
             force=payload.get("force") is True,
             offline=payload.get("offline") is True,
-            resume_if_enabled=payload.get("resume_if_enabled") is True,
         )
     if operation == "runtime_start":
         return await service.runtime_start()

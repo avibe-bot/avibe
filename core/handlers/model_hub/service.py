@@ -1810,6 +1810,8 @@ class ModelHubService:
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
         self._runtime_resume_task: asyncio.Task[None] | None = None
+        self._runtime_resume_authorized = False
+        self._runtime_resume_failed = False
         self._runtime_resume_retry_requested = False
         self._runtime_resume_stopped = False
         self._background_discovery_task: asyncio.Task[None] | None = None
@@ -2621,6 +2623,9 @@ class ModelHubService:
             # writer or native launch. Controller recovery preserves this gate.
             self.migration_blocked_backends.update(MODEL_HUB_NATIVE_BACKENDS)
             raise ModelHubError("migration_item_conflict", status=409) from None
+        if self._runtime_resume_stopped:
+            return
+        self._runtime_resume_authorized = True
         task = self._runtime_resume_task
         if task is None or task.done():
             self._runtime_resume_task = asyncio.create_task(
@@ -2631,6 +2636,7 @@ class ModelHubService:
     async def _resume_runtime_intent(self) -> None:
         while True:
             self._runtime_resume_retry_requested = False
+            self._runtime_resume_failed = False
             try:
                 await self.reconcile_runtime_installation()
                 if not self.store.load().enabled:
@@ -2648,6 +2654,7 @@ class ModelHubService:
                         return
                     await self._engine_call(self.adapter.start())
                     self._runtime_resume_retry_requested = False
+                    self._runtime_resume_failed = False
                 return
             except Exception:
                 if (
@@ -2657,9 +2664,15 @@ class ModelHubService:
                     and self.store.load().enabled
                 ):
                     logger.info(
-                        "Model Hub runtime resume retrying after startup dependency reconcile updated avault"
+                        "Model Hub runtime resume retrying after startup dependency reconcile"
                     )
                     continue
+                if (
+                    not self._runtime_resume_stopped
+                    and self._runtime_resume_task is asyncio.current_task()
+                    and self.store.load().enabled
+                ):
+                    self._runtime_resume_failed = True
                 logger.exception("Model Hub runtime resume failed; the engine is prepared on demand")
                 return
 
@@ -2686,6 +2699,7 @@ class ModelHubService:
             except Exception:
                 logger.warning("Native takeover remains pending during shutdown")
         self._runtime_resume_stopped = True
+        self._runtime_resume_failed = False
         self._runtime_resume_retry_requested = False
         resume, self._runtime_resume_task = self._runtime_resume_task, None
         if resume is not None and not resume.done():
@@ -11065,12 +11079,11 @@ class ModelHubService:
         *,
         force: bool = False,
         offline: bool = False,
-        resume_if_enabled: bool = False,
     ) -> dict:
         """Repair the lifecycle-required engine without changing run intent or adopting a candidate."""
 
         async with self._runtime_lifecycle_lock:
-            if resume_if_enabled:
+            if not offline:
                 from core.avault_verification import clear_avault_verification_cache
 
                 clear_avault_verification_cache()
@@ -11080,15 +11093,24 @@ class ModelHubService:
                 offline=offline,
             )
             enabled = self.store.load().enabled
-            if resume_if_enabled and enabled and not self._runtime_resume_stopped:
+            # Only retry a startup resume already authorized by custody recovery
+            # (never bypass failed native migration recovery or start an idle
+            # disabled runtime). Covers both UI startup reconcile and earlier
+            # controller-side avault repairs.
+            if (
+                not offline
+                and self._runtime_resume_authorized
+                and enabled
+                and not self._runtime_resume_stopped
+            ):
                 task = self._runtime_resume_task
-                if task is None or task.done():
+                if task is not None and not task.done():
+                    self._runtime_resume_retry_requested = True
+                elif self._runtime_resume_failed:
                     self._runtime_resume_task = asyncio.create_task(
                         self._resume_runtime_intent(),
                         name="model-hub-runtime-resume",
                     )
-                else:
-                    self._runtime_resume_retry_requested = True
             return runtime_dependency_payload(
                 result,
                 enabled=enabled,
@@ -11109,6 +11131,7 @@ class ModelHubService:
                 self._engine_synced = False
             await self._prepare_engine_for_demand()
             status = await self._engine_call(self.adapter.start())
+            self._runtime_resume_failed = False
             return _runtime_payload(status, enabled=True)
 
     async def runtime_stop(self) -> dict:
@@ -11138,6 +11161,8 @@ class ModelHubService:
                 updated.enabled = False
                 updated.runtime_default_applied = True
                 await self._save_projection_neutral(previous, updated)
+                self._runtime_resume_failed = False
+                self._runtime_resume_retry_requested = False
                 return _runtime_payload(status, enabled=False)
 
     def migration_scan(self) -> dict:

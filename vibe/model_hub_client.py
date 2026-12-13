@@ -492,12 +492,11 @@ class ModelHubRemoteService:
         *,
         force: bool = False,
         offline: bool = False,
-        resume_if_enabled: bool = False,
     ) -> dict:
-        payload: dict[str, Any] = {"force": force, "offline": offline}
-        if resume_if_enabled:
-            payload["resume_if_enabled"] = True
-        return _rpc_sync("runtime_ensure_dependency", payload)
+        return _rpc_sync(
+            "runtime_ensure_dependency",
+            {"force": force, "offline": offline},
+        )
 
     async def runtime_start(self) -> dict:
         return await _rpc("runtime_start")
