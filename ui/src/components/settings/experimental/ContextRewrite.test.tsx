@@ -54,7 +54,7 @@ const SAMPLE_BLOCKS: ContextRewriteBlock[] = [
     origin: 'builtin',
     source_kind: null,
     label: '快捷回复',
-    source_path: 'core/prompts/quick-replies.md',
+    source_path: 'internal/builtin-rules/quick-replies.md',
     preview: 'Quick replies rule preview',
     chars: 120,
     estimated_tokens: 200,
@@ -289,7 +289,7 @@ describe('ContextRewritePage & SessionPicker UI', () => {
     fireEvent.click(screen.getByRole('button', { name: /Avibe 内置规则/ }));
     fireEvent.click(await screen.findByText('快捷回复'));
     await screen.findByText('Built-in quick reply instructions.');
-    expect(screen.queryByText(/core\/prompts\/quick-replies\.md/)).toBeNull();
+    expect(screen.queryByText(/internal\/builtin-rules\/quick-replies\.md/)).toBeNull();
 
     // Expand owned AGENTS.md group and verify read-only pointer with Copy path + Open file (desktop local), no edit textarea.
     fireEvent.click(screen.getByRole('button', { name: /项目说明 · AGENTS\.md/ }));
