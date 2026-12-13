@@ -2491,9 +2491,13 @@ def test_reconcile_startup_dependencies_moves_avault_below_the_pin_to_the_pin(
     monkeypatch.setenv("VIBE_RIPGREP_OFFLINE", "1")
     _stub_tmux_install(monkeypatch)
     monkeypatch.setattr(api, "ensure_askill_installed", lambda force=False: {"ok": True, "installed": True})
-    monkeypatch.setattr(
-        api, "ensure_model_hub_engine_installed", lambda force=False: {"ok": True, "installed": True}
-    )
+    model_hub_resumes: list[bool] = []
+
+    def fake_ensure_model_hub(force=False, *, resume_if_enabled=False):
+        model_hub_resumes.append(resume_if_enabled)
+        return {"ok": True, "installed": True}
+
+    monkeypatch.setattr(api, "ensure_model_hub_engine_installed", fake_ensure_model_hub)
     status = (
         {"id": "avault", "installed": True, "version": installed_version, "status": "ready", "path": "/x/avault"}
         if installed_version
@@ -2512,7 +2516,115 @@ def test_reconcile_startup_dependencies_moves_avault_below_the_pin_to_the_pin(
     out = api.reconcile_startup_dependencies()
 
     assert avault_calls == [expected_force]
+    assert model_hub_resumes == [True]
     assert out["avault"]["version"] == api.AVAULT_VERSION
+
+
+def test_reconcile_startup_dependencies_only_resumes_model_hub_when_avault_changed(monkeypatch):
+    monkeypatch.setenv("VIBE_RIPGREP_OFFLINE", "1")
+    _stub_tmux_install(monkeypatch)
+    monkeypatch.setattr(api, "ensure_askill_installed", lambda force=False: {"ok": True, "installed": True})
+    seen: list[dict] = []
+
+    def fake_ensure_model_hub(force=False, **kwargs):
+        seen.append({"force": force, **kwargs})
+        return {"ok": True, "installed": True}
+
+    monkeypatch.setattr(api, "ensure_model_hub_engine_installed", fake_ensure_model_hub)
+    monkeypatch.setattr(
+        api,
+        "refresh_avault_if_stale",
+        lambda: {"ok": True, "installed": True, "changed": False, "version": api.AVAULT_VERSION},
+    )
+
+    api.reconcile_startup_dependencies()
+    assert seen == [{"force": False}]
+
+    monkeypatch.setattr(
+        api,
+        "refresh_avault_if_stale",
+        lambda: {"ok": True, "installed": True, "changed": True, "version": api.AVAULT_VERSION},
+    )
+
+    api.reconcile_startup_dependencies()
+    assert seen == [{"force": False}, {"force": False, "resume_if_enabled": True}]
+
+
+def test_refresh_and_ensure_avault_replace_unverified_managed_binary_even_with_verified_path_copy(
+    tmp_path, monkeypatch
+):
+    """Rollback self-heal: an unlisted managed helper is replaced even if another verified copy sits on PATH."""
+    import core.avault_verification as av
+
+    verified_bytes = b"#!/bin/sh\necho pinned-verified\n"
+    unlisted_bytes = b"#!/bin/sh\necho newer-unlisted-after-rollback\n"
+    target = "macos-arm64"
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("platform.machine", lambda: "arm64")
+    monkeypatch.setattr(av, "avault_platform_target", lambda: (target, "Darwin-arm64"))
+    monkeypatch.setattr(api, "_avault_target", lambda: (target, "Darwin-arm64"))
+
+    _installable_avault_release(
+        monkeypatch,
+        target=target,
+        content=verified_bytes,
+        version=api.AVAULT_VERSION,
+    )
+
+    managed = Path.home() / ".local" / "bin" / "avault"
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    managed.write_bytes(unlisted_bytes)
+    managed.chmod(0o755)
+
+    # Place a second verified copy later in PATH (case d).
+    other_bin_dir = tmp_path / "other-bin"
+    other_bin_dir.mkdir()
+    other_bin = other_bin_dir / "avault"
+    other_bin.write_bytes(verified_bytes)
+    other_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{managed.parent}{os.pathsep}{other_bin_dir}")
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(managed))
+
+    persisted: list[str] = []
+    resets: list[str] = []
+    monkeypatch.setattr(api, "_persist_avault_cli_path", lambda path: persisted.append(path))
+    monkeypatch.setattr(api, "_reset_avault_agent_after_binary_change", lambda *, reason: resets.append(reason))
+    monkeypatch.setattr(api, "_check_avault_keychain_authorization_after_upgrade", lambda: None)
+
+    # First: refresh_avault_if_stale() must NOT treat the PATH fallback as current; it replaces managed.
+    out = api.refresh_avault_if_stale()
+    assert out["ok"] is True
+    assert out["changed"] is True
+    assert out["version"] == api.AVAULT_VERSION
+    assert managed.read_bytes() == verified_bytes
+    assert persisted == [str(managed)]
+    assert resets == ["install_avault"]
+
+    # Second: once replaced, refresh_avault_if_stale() is a no-op (no redownload).
+    monkeypatch.setattr(api, "install_avault", lambda force=False: pytest.fail("already current; must not reinstall"))
+    again = api.refresh_avault_if_stale()
+    assert again["ok"] is True
+    assert again["changed"] is False
+    assert again["version"] == api.AVAULT_VERSION
+
+    # Third: direct ensure_avault_installed(force=False) also replaces an unverified managed binary.
+    managed.write_bytes(unlisted_bytes)
+    managed.chmod(0o755)
+    install_calls: list[bool] = []
+
+    def fake_install(force=False):
+        install_calls.append(force)
+        managed.write_bytes(verified_bytes)
+        managed.chmod(0o755)
+        av.clear_avault_verification_cache()
+        return {"ok": True, "changed": True, "path": str(managed)}
+
+    monkeypatch.setattr(api, "install_avault", fake_install)
+    repaired = api.ensure_avault_installed(force=False)
+    assert install_calls == [True]
+    assert repaired["ok"] is True
+    assert repaired["changed"] is True
+    assert managed.read_bytes() == verified_bytes
 
 
 def test_reconcile_startup_dependencies_honors_the_avault_install_opt_out(monkeypatch):

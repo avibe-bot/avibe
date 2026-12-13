@@ -1810,6 +1810,8 @@ class ModelHubService:
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
         self._runtime_resume_task: asyncio.Task[None] | None = None
+        self._runtime_resume_retry_requested = False
+        self._runtime_resume_stopped = False
         self._background_discovery_task: asyncio.Task[None] | None = None
         self._background_discovery_stop: asyncio.Event | None = None
         # Process-local schedule state: an unchanged listing persists nothing,
@@ -2627,24 +2629,39 @@ class ModelHubService:
             )
 
     async def _resume_runtime_intent(self) -> None:
-        try:
-            await self.reconcile_runtime_installation()
-            if not self.store.load().enabled:
-                return
-            # Preparing may download the engine. Like every demand path, it
-            # holds no lifecycle lock, so an explicit start or stop is served
-            # meanwhile instead of after the download.
-            await self._prepare_engine_for_demand()
-            async with self._runtime_lifecycle_lock:
-                # An explicit stop clears the intent; `stop()` retires this
-                # resume. Either way it must not start the engine.
-                if self._runtime_resume_task is not asyncio.current_task():
-                    return
+        while True:
+            self._runtime_resume_retry_requested = False
+            try:
+                await self.reconcile_runtime_installation()
                 if not self.store.load().enabled:
                     return
-                await self._engine_call(self.adapter.start())
-        except Exception:
-            logger.exception("Model Hub runtime resume failed; the engine is prepared on demand")
+                # Preparing may download the engine. Like every demand path, it
+                # holds no lifecycle lock, so an explicit start or stop is served
+                # meanwhile instead of after the download.
+                await self._prepare_engine_for_demand()
+                async with self._runtime_lifecycle_lock:
+                    # An explicit stop clears the intent; `stop()` retires this
+                    # resume. Either way it must not start the engine.
+                    if self._runtime_resume_task is not asyncio.current_task():
+                        return
+                    if not self.store.load().enabled:
+                        return
+                    await self._engine_call(self.adapter.start())
+                    self._runtime_resume_retry_requested = False
+                return
+            except Exception:
+                if (
+                    self._runtime_resume_retry_requested
+                    and not self._runtime_resume_stopped
+                    and self._runtime_resume_task is asyncio.current_task()
+                    and self.store.load().enabled
+                ):
+                    logger.info(
+                        "Model Hub runtime resume retrying after startup dependency reconcile updated avault"
+                    )
+                    continue
+                logger.exception("Model Hub runtime resume failed; the engine is prepared on demand")
+                return
 
     async def _ensure_runtime_dependency(
         self,
@@ -2668,6 +2685,8 @@ class ModelHubService:
                 await await_owned_task(task)
             except Exception:
                 logger.warning("Native takeover remains pending during shutdown")
+        self._runtime_resume_stopped = True
+        self._runtime_resume_retry_requested = False
         resume, self._runtime_resume_task = self._runtime_resume_task, None
         if resume is not None and not resume.done():
             # Drain rather than cancel: the installer runs in a worker thread
@@ -11046,18 +11065,33 @@ class ModelHubService:
         *,
         force: bool = False,
         offline: bool = False,
+        resume_if_enabled: bool = False,
     ) -> dict:
         """Repair the lifecycle-required engine without changing run intent or adopting a candidate."""
 
         async with self._runtime_lifecycle_lock:
+            if resume_if_enabled:
+                from core.avault_verification import clear_avault_verification_cache
+
+                clear_avault_verification_cache()
             await self.reconcile_runtime_installation()
             result = await self._ensure_runtime_dependency(
                 force=force,
                 offline=offline,
             )
+            enabled = self.store.load().enabled
+            if resume_if_enabled and enabled and not self._runtime_resume_stopped:
+                task = self._runtime_resume_task
+                if task is None or task.done():
+                    self._runtime_resume_task = asyncio.create_task(
+                        self._resume_runtime_intent(),
+                        name="model-hub-runtime-resume",
+                    )
+                else:
+                    self._runtime_resume_retry_requested = True
             return runtime_dependency_payload(
                 result,
-                enabled=self.store.load().enabled,
+                enabled=enabled,
             )
 
     async def runtime_start(self) -> dict:

@@ -1506,6 +1506,108 @@ def test_runtime_dependency_ensure_crosses_the_controller_rpc_boundary(monkeypat
         ("runtime_ensure_dependency", {"force": True, "offline": True})
     ]
 
+    resumed = ModelHubRemoteService().ensure_runtime_dependency(
+        force=False,
+        offline=False,
+        resume_if_enabled=True,
+    )
+    assert resumed["changed"] is True
+    assert calls[-1] == (
+        "runtime_ensure_dependency",
+        {"force": False, "offline": False, "resume_if_enabled": True},
+    )
+
+
+def test_runtime_ensure_dependency_resumes_model_hub_after_avault_reconcile(tmp_path, monkeypatch):
+    """Startup race: if initial resume failed or is failing on unverified avault, reconcile kicks resume."""
+    import core.avault_verification as av
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+    from core.handlers.model_hub.service import EngineUnavailableError
+
+    cache_clears: list[int] = []
+    real_clear = av.clear_avault_verification_cache
+
+    def _track_clear():
+        cache_clears.append(1)
+        real_clear()
+
+    monkeypatch.setattr(av, "clear_avault_verification_cache", _track_clear)
+
+    class FlakyAvaultAdapter(FakeAdapter):
+        def __init__(self, *, fail_before_reconcile: bool = True):
+            super().__init__()
+            self.fail_before_reconcile = fail_before_reconcile
+            self.in_first_attempt = asyncio.Event()
+            self.release_first_attempt = asyncio.Event()
+            self.block_first_attempt = False
+
+        async def ensure_installed(self, *, force=False, offline=False):
+            if self.block_first_attempt:
+                self.block_first_attempt = False
+                self.in_first_attempt.set()
+                await self.release_first_attempt.wait()
+                raise EngineUnavailableError("avault unverified during startup race")
+            if self.fail_before_reconcile:
+                raise EngineUnavailableError("avault unverified during startup")
+            return await super().ensure_installed(force=force, offline=offline)
+
+    # Case 1: initial resume already failed before startup reconcile repaired avault.
+    async def run_completed_failure_case():
+        adapter = FlakyAvaultAdapter(fail_before_reconcile=True)
+        service, _store, _ = _service(tmp_path / "case1", adapter)
+        await _recover_runtime(service)
+        assert adapter.start_calls == 0
+        assert service._engine_preparation_failed is True
+
+        adapter.fail_before_reconcile = False
+        payload = await dispatch_model_hub_rpc(
+            service,
+            "runtime_ensure_dependency",
+            {"force": False, "offline": False, "resume_if_enabled": True},
+        )
+        assert payload["enabled"] is True
+        assert service._runtime_resume_task is not None
+        await asyncio.wait_for(service._runtime_resume_task, 1)
+        assert adapter.start_calls == 1
+        assert service._engine_preparation_failed is False
+        await service.stop()
+
+    asyncio.run(run_completed_failure_case())
+    assert len(cache_clears) == 1
+
+    # Case 2: initial resume is still in-flight and fails after reconcile runs -> retries once and starts.
+    async def run_inflight_race_case():
+        adapter = FlakyAvaultAdapter(fail_before_reconcile=False)
+        adapter.block_first_attempt = True
+        service, _store, _ = _service(tmp_path / "case2", adapter)
+        await service.recover_runtime_intent()
+        await asyncio.wait_for(adapter.in_first_attempt.wait(), 1)
+        assert adapter.start_calls == 0
+
+        await service.runtime_ensure_dependency(force=False, offline=False, resume_if_enabled=True)
+        assert service._runtime_resume_retry_requested is True
+        adapter.release_first_attempt.set()
+        await asyncio.wait_for(service._runtime_resume_task, 1)
+        assert adapter.start_calls == 1
+        assert service._engine_preparation_failed is False
+        await service.stop()
+
+    asyncio.run(run_inflight_race_case())
+    assert len(cache_clears) == 2
+
+    # Case 3: disabled Model Hub stays disabled and is NOT started.
+    async def run_disabled_intent_case():
+        adapter = FlakyAvaultAdapter(fail_before_reconcile=False)
+        service, store, _ = _service(tmp_path / "case3", adapter)
+        store.config.enabled = False
+        payload = await service.runtime_ensure_dependency(force=False, offline=False, resume_if_enabled=True)
+        assert payload["enabled"] is False
+        assert service._runtime_resume_task is None
+        assert adapter.start_calls == 0
+        await service.stop()
+
+    asyncio.run(run_disabled_intent_case())
+
 
 def test_reenable_client_and_controller_rpc_forward_payload(monkeypatch):
     from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
