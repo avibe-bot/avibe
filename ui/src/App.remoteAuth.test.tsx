@@ -1025,7 +1025,7 @@ describe('AuthGuard during service startup and database migration', () => {
     </MemoryRouter>,
   );
 
-  it('never routes a 503 database_migrating response to /setup and enters the shell once migration finishes', async () => {
+  it('AUTH-SETUP-941 never routes a 503 database_migrating response to /setup and enters the shell once migration finishes', async () => {
     vi.useFakeTimers();
     let migrating = true;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -1077,7 +1077,7 @@ describe('AuthGuard during service startup and database migration', () => {
     fetchSpy.mockRestore();
   });
 
-  it('keeps a generic 503/network failure out of /setup when GET /health reports phase=database_migrating and rechecks when phase clears even if /ready is 401', async () => {
+  it('AUTH-SETUP-941 keeps a generic 503/network failure out of /setup when GET /health reports phase=database_migrating and rechecks when phase clears even if /ready is 401', async () => {
     vi.useFakeTimers();
     let migrating = true;
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -1115,7 +1115,7 @@ describe('AuthGuard during service startup and database migration', () => {
     fetchSpy.mockRestore();
   });
 
-  it('still routes a truly unconfigured instance (setup_state.needs_setup=true) to /setup', async () => {
+  it('AUTH-SETUP-941 still routes a truly unconfigured instance (setup_state.needs_setup=true) to /setup', async () => {
     api.getAuthSession.mockResolvedValue(localOwner);
     api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: true } });
 

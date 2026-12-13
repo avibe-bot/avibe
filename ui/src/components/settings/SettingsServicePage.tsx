@@ -17,7 +17,7 @@ import { consoleOriginAfterSave, formatListenAddress, isListenableHost } from '@
 import { applyAppTitle } from '@/lib/documentTitle';
 import { formatStartupRefusalMessage } from '@/lib/startupRefusal';
 import { useServiceControlAction } from '@/lib/useServiceControlAction';
-import { deriveReadinessFromStatus } from '@/lib/useServiceReadiness';
+import { deriveReadinessFromStatus, resolveServiceDisplayState } from '@/lib/useServiceReadiness';
 
 // ui/design: settings/service/default. Two cards:
 // run control: header [16, 20] + value rows [12, 20] with bottom borders;
@@ -56,14 +56,7 @@ export const SettingsServicePage: React.FC = () => {
     }).catch(() => {});
   }, [api]);
 
-  const isRunning = status.state === 'running';
-  const isMigrating = !isRunning && readiness.migrating;
-  const isStarting = !isRunning && (
-    isMigrating
-    || readiness.state === 'restarting'
-    || status.state === 'starting'
-    || status.state === 'restarting'
-  );
+  const { isRunning, isMigrating, isStarting } = resolveServiceDisplayState(status, readiness);
   const startupRefusalMessage = !isMigrating ? formatStartupRefusalMessage(status, t) : null;
   // Where the server listens decides who can reach this computer: the Owner's to change.
   const { capabilities } = useInstanceAuthorization();

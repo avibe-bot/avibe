@@ -7,7 +7,7 @@ import { useApi } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useStatus } from '../../context/StatusContext';
 import { formatStartupRefusalMessage } from '../../lib/startupRefusal';
-import { deriveReadinessFromStatus } from '../../lib/useServiceReadiness';
+import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../../lib/useServiceReadiness';
 import { useAuthAccount } from '../../lib/useAuthAccount';
 import { hasNativeCapability, nativeShowAccount } from '../../lib/native';
 import { accountDrawerAvatarClassName, accountInitialFor } from '../AccountAvatar';
@@ -101,14 +101,7 @@ export const MoreConnectionSection: React.FC = () => {
     api.getConfig().then(setConfig).catch(() => {});
   }, [api]);
 
-  const isRunning = status.state === 'running';
-  const isMigrating = !isRunning && readiness.migrating;
-  const isStarting = !isRunning && (
-    isMigrating
-    || readiness.state === 'restarting'
-    || status.state === 'starting'
-    || status.state === 'restarting'
-  );
+  const { isRunning, isMigrating, isStarting } = resolveServiceDisplayState(status, readiness);
   const startupRefusalMessage = !isMigrating ? formatStartupRefusalMessage(status, t) : null;
   const hostname = config?.runtime?.hostname;
 

@@ -1,11 +1,15 @@
 /* @vitest-environment jsdom */
 
+import type { ReactNode } from 'react';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { StatusProvider } from '../context/StatusProvider';
 import en from '../i18n/en.json';
 import zh from '../i18n/zh.json';
 import {
+  MIGRATING_SERVICE_READINESS,
   probeServiceReadiness,
+  resolveServiceDisplayState,
   SERVICE_READINESS_FAST_POLL_MS,
   SERVICE_READINESS_IDLE_POLL_MS,
   useServiceReadiness,
@@ -16,6 +20,10 @@ const jsonResponse = (body: unknown, status = 200) =>
     status,
     headers: { 'content-type': 'application/json' },
   });
+
+const withStatusProvider = ({ children }: { children: ReactNode }) => (
+  <StatusProvider>{children}</StatusProvider>
+);
 
 async function flushMicrotasks() {
   await act(async () => {
@@ -46,26 +54,36 @@ describe('shared database_migrating copy contract', () => {
   });
 });
 
+describe('resolveServiceDisplayState', () => {
+  it('lets migrating readiness override a stale cached running status', () => {
+    expect(resolveServiceDisplayState({ state: 'running' }, MIGRATING_SERVICE_READINESS)).toEqual({
+      isRunning: false,
+      isMigrating: true,
+      isStarting: true,
+    });
+  });
+});
+
 describe('probeServiceReadiness', () => {
   it('returns migrating from auth-exempt GET /health phase=database_migrating without requiring /ready', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url === '/health') return jsonResponse({ status: 'ok', phase: 'database_migrating' }, 200);
       if (url === '/ready') return jsonResponse({ error: 'unauthorized' }, 401);
       return jsonResponse({ error: 'unauthorized' }, 401);
     });
 
-    const result = await probeServiceReadiness({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const result = await probeServiceReadiness();
     expect(result.state).toBe('migrating');
     expect(result.migrating).toBe(true);
     expect(result.step).toBeNull();
     expect(result.elapsedSeconds).toBeNull();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith('/health', expect.objectContaining({ cache: 'no-store' }));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledWith('/health', expect.objectContaining({ cache: 'no-store' }));
   });
 
   it('reads migrating and optional step/elapsed_seconds from GET /ready when /health has no phase', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url === '/health') return jsonResponse({ status: 'ok' }, 200);
       if (url === '/ready') {
@@ -84,7 +102,7 @@ describe('probeServiceReadiness', () => {
       return jsonResponse({ state: 'starting' }, 200);
     });
 
-    const result = await probeServiceReadiness({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const result = await probeServiceReadiness();
     expect(result).toEqual({
       state: 'migrating',
       migrating: true,
@@ -96,7 +114,7 @@ describe('probeServiceReadiness', () => {
   });
 
   it('tolerates absent step and elapsed_seconds on GET /ready database_migrating', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url === '/health') return jsonResponse({ status: 'ok' }, 200);
       if (url === '/ready') {
@@ -105,7 +123,7 @@ describe('probeServiceReadiness', () => {
       return jsonResponse({ state: 'starting' }, 200);
     });
 
-    const result = await probeServiceReadiness({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const result = await probeServiceReadiness();
     expect(result.state).toBe('migrating');
     expect(result.migrating).toBe(true);
     expect(result.step).toBeNull();
@@ -113,7 +131,7 @@ describe('probeServiceReadiness', () => {
   });
 
   it('falls back to GET /status state=starting when /ready is unavailable', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url === '/health') return jsonResponse({ status: 'ok' }, 200);
       if (url === '/ready') return new Response('Not Found', { status: 404 });
@@ -121,13 +139,13 @@ describe('probeServiceReadiness', () => {
       return new Response('', { status: 404 });
     });
 
-    const result = await probeServiceReadiness({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const result = await probeServiceReadiness();
     expect(result.state).toBe('migrating');
     expect(result.migrating).toBe(true);
   });
 
   it('classifies service_starting as restarting (not migrating)', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
       if (url === '/health') return jsonResponse({ status: 'ok' }, 200);
       if (url === '/ready') {
@@ -136,32 +154,37 @@ describe('probeServiceReadiness', () => {
       return jsonResponse({ state: 'starting' }, 200);
     });
 
-    const result = await probeServiceReadiness({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const result = await probeServiceReadiness();
     expect(result.state).toBe('restarting');
     expect(result.migrating).toBe(false);
   });
 
   it('classifies network failures across all probes as unreachable', async () => {
-    const fetchMock = vi.fn(async () => {
-      throw new TypeError('Failed to fetch');
-    });
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'));
 
-    const result = await probeServiceReadiness({ fetchImpl: fetchMock as unknown as typeof fetch });
+    const result = await probeServiceReadiness();
     expect(result.state).toBe('unreachable');
     expect(result.migrating).toBe(false);
   });
 });
 
-describe('useServiceReadiness hook states and fast polling', () => {
+describe('useServiceReadiness through StatusProvider polling', () => {
   it('reports ready, migrating, restarting, and unreachable states and keeps fast 2 s polling past 45 s until ready', async () => {
     vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     let mode: 'migrating' | 'restarting' | 'unreachable' | 'ready' = 'migrating';
-    let ticks = 0;
+    let statusPolls = 0;
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
+      if (url === '/status') {
+        statusPolls += 1;
+        if (mode === 'unreachable') throw new TypeError('Failed to fetch');
+        if (mode === 'ready') return jsonResponse({ state: 'running' }, 200);
+        if (mode === 'migrating') return jsonResponse({ state: 'starting' }, 200);
+        return jsonResponse({ state: 'restarting' }, 200);
+      }
       if (url === '/health') {
-        ticks += 1;
         if (mode === 'unreachable') throw new TypeError('Failed to fetch');
         if (mode === 'migrating') return jsonResponse({ status: 'ok', phase: 'database_migrating' }, 200);
         return jsonResponse({ status: 'ok' }, 200);
@@ -171,44 +194,41 @@ describe('useServiceReadiness hook states and fast polling', () => {
         if (mode === 'restarting') return jsonResponse({ ready: false, code: 'service_starting' }, 503);
         return jsonResponse({ schema_version: 1, product: 'avibe', ready: true }, 200);
       }
-      if (mode === 'unreachable') throw new TypeError('Failed to fetch');
-      return jsonResponse({ state: mode === 'ready' ? 'running' : 'restarting' }, 200);
+      return new Response('', { status: 404 });
     });
 
-    const { result } = renderHook(() =>
-      useServiceReadiness({ standalone: true, fetchImpl: fetchMock as unknown as typeof fetch }),
-    );
+    const { result } = renderHook(() => useServiceReadiness(), { wrapper: withStatusProvider });
     await flushMicrotasks();
     expect(result.current.state).toBe('migrating');
     expect(result.current.migrating).toBe(true);
-    expect(ticks).toBe(1);
+    expect(statusPolls).toBe(1);
 
     // Keeps polling every 2 s well past the old 45 s window (60 s = 30 polls).
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
-    expect(ticks).toBeGreaterThanOrEqual(30);
+    expect(statusPolls).toBeGreaterThanOrEqual(30);
     expect(result.current.state).toBe('migrating');
 
     // Transitions to restarting -> still fast-polls every 2 s and migrating becomes false.
     mode = 'restarting';
-    const ticksBeforeRestart = ticks;
+    const pollsBeforeRestart = statusPolls;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(SERVICE_READINESS_FAST_POLL_MS);
     });
     expect(result.current.state).toBe('restarting');
     expect(result.current.migrating).toBe(false);
-    expect(ticks).toBe(ticksBeforeRestart + 1);
+    expect(statusPolls).toBe(pollsBeforeRestart + 1);
 
     // Transitions to unreachable -> still fast-polls every 2 s and migrating is false.
     mode = 'unreachable';
-    const ticksBeforeUnreachable = ticks;
+    const pollsBeforeUnreachable = statusPolls;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(SERVICE_READINESS_FAST_POLL_MS);
     });
     expect(result.current.state).toBe('unreachable');
     expect(result.current.migrating).toBe(false);
-    expect(ticks).toBe(ticksBeforeUnreachable + 1);
+    expect(statusPolls).toBe(pollsBeforeUnreachable + 1);
 
     // Transitions to ready -> drops back to idle 30 s cadence.
     mode = 'ready';
@@ -217,16 +237,16 @@ describe('useServiceReadiness hook states and fast polling', () => {
     });
     expect(result.current.state).toBe('ready');
     expect(result.current.migrating).toBe(false);
-    const ticksAtReady = ticks;
+    const pollsAtReady = statusPolls;
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(SERVICE_READINESS_IDLE_POLL_MS - 1_000);
     });
-    expect(ticks).toBe(ticksAtReady);
+    expect(statusPolls).toBe(pollsAtReady);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
-    expect(ticks).toBe(ticksAtReady + 1);
+    expect(statusPolls).toBe(pollsAtReady + 1);
   });
 });

@@ -12,7 +12,7 @@ import { VersionChip } from './VersionChip';
 import { cn } from '@/lib/utils';
 import { setConfigField } from '@/lib/configMutations';
 import { scheduleUpgradeReload } from '../lib/upgradeReload';
-import { useObservedServiceReadiness } from '../lib/useServiceReadiness';
+import { useServiceReadiness } from '../lib/useServiceReadiness';
 import { reportNativePageReloadReason } from '../lib/native';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
@@ -81,7 +81,7 @@ export const VersionBadge: React.FC<{
   const { t } = useTranslation();
   const api = useApi();
   const statusContext = React.useContext(StatusContext);
-  const { migrating: serviceMigrating } = useObservedServiceReadiness();
+  const { migrating: serviceMigrating } = useServiceReadiness();
   const serviceMigratingRef = React.useRef(serviceMigrating);
   const cancelUpgradeReloadRef = React.useRef<(() => void) | null>(null);
   const remoteReconnectControllerRef = React.useRef<{ pause: () => void; resume: () => void } | null>(null);

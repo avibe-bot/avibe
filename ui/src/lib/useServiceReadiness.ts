@@ -1,13 +1,5 @@
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext } from 'react';
 import type { RuntimeStatus } from '../context/StatusContext';
-import { onPageReactivated } from './pageActivity';
-
-/**
- * Dedicated context populated by `<StatusProvider>` and `<DesignShell>` so
- * readiness consumers share the single provider polling loop without coupling
- * to `StatusContext` module mocks in isolated unit tests.
- */
-export const ServiceReadinessContext = createContext<ServiceReadiness | undefined>(undefined);
 
 export const SERVICE_READINESS_FAST_POLL_MS = 2_000;
 export const SERVICE_READINESS_IDLE_POLL_MS = 30_000;
@@ -32,6 +24,19 @@ export interface ServiceReadiness {
   /** True when auth-exempt GET /health answered 200 ok on this probe. */
   healthOk?: boolean;
 }
+
+export interface ServiceDisplayState {
+  isRunning: boolean;
+  isMigrating: boolean;
+  isStarting: boolean;
+}
+
+/**
+ * Dedicated context populated by `<StatusProvider>` and `<DesignShell>` so
+ * readiness consumers share the single provider polling loop without coupling
+ * to `StatusContext` module mocks in isolated unit tests.
+ */
+export const ServiceReadinessContext = createContext<ServiceReadiness | undefined>(undefined);
 
 export const READY_SERVICE_READINESS: ServiceReadiness = {
   state: 'ready',
@@ -99,6 +104,24 @@ export function deriveReadinessFromStatus(status: RuntimeStatus | null | undefin
   return READY_SERVICE_READINESS;
 }
 
+/**
+ * Resolve what service-status surfaces display, giving live migration/restarting
+ * readiness precedence over a stale cached `status.state === 'running'` when
+ * `/status` fails while `/health` or `/ready` reports an active startup/migration.
+ */
+export function resolveServiceDisplayState(
+  status: RuntimeStatus | null | undefined,
+  readiness: ServiceReadiness,
+): ServiceDisplayState {
+  const isMigrating = readiness.migrating;
+  const isStarting = isMigrating
+    || readiness.state === 'restarting'
+    || status?.state === 'starting'
+    || status?.state === 'restarting';
+  const isRunning = !isStarting && status?.state === 'running';
+  return { isRunning, isMigrating, isStarting };
+}
+
 interface JsonProbeResponse {
   ok: boolean;
   status: number;
@@ -107,11 +130,10 @@ interface JsonProbeResponse {
 
 async function fetchJsonProbe(
   url: string,
-  fetchImpl: typeof fetch,
   signal?: AbortSignal,
 ): Promise<JsonProbeResponse | null> {
   try {
-    const res = await fetchImpl(url, { cache: 'no-store', signal });
+    const res = await fetch(url, { cache: 'no-store', signal });
     const raw = await res.json().catch(() => null);
     const body = raw && typeof raw === 'object' && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
@@ -140,7 +162,6 @@ function parseOptionalElapsedSeconds(body: Record<string, unknown>): number | nu
 export interface ProbeServiceReadinessOptions {
   /** Pre-fetched GET /status payload (avoids a duplicate /status request when StatusProvider already read it). */
   status?: RuntimeStatus | null;
-  fetchImpl?: typeof fetch;
   signal?: AbortSignal;
 }
 
@@ -155,29 +176,26 @@ export interface ProbeServiceReadinessOptions {
 export async function probeServiceReadiness(
   options: ProbeServiceReadinessOptions = {},
 ): Promise<ServiceReadiness> {
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const { signal } = options;
 
   // 1. Auth-exempt GET /health: only `phase === "database_migrating"` means migrating.
-  const healthProbe = await fetchJsonProbe('/health', fetchImpl, signal);
+  const healthProbe = await fetchJsonProbe('/health', signal);
   const healthOk = Boolean(healthProbe?.ok);
   if (healthOk && healthProbe?.body?.phase === 'database_migrating') {
     return { ...MIGRATING_SERVICE_READINESS, healthOk: true };
   }
 
   // 2. Same-origin GET /ready (signed-in / loopback).
-  const readyProbe = await fetchJsonProbe('/ready', fetchImpl, signal);
+  const readyProbe = await fetchJsonProbe('/ready', signal);
   if (readyProbe?.body) {
     const { body } = readyProbe;
     const code = typeof body.code === 'string' ? body.code : null;
     if (code === 'database_migrating') {
-      const step = parseOptionalStep(body);
-      const elapsedSeconds = parseOptionalElapsedSeconds(body);
       return {
         state: 'migrating',
         migrating: true,
-        step,
-        elapsedSeconds,
+        step: parseOptionalStep(body),
+        elapsedSeconds: parseOptionalElapsedSeconds(body),
         readyCode: code,
         healthOk,
       };
@@ -198,7 +216,7 @@ export async function probeServiceReadiness(
     if (code === 'service_unavailable') {
       const status = options.status !== undefined
         ? options.status
-        : await fetchStatusFallback(fetchImpl, signal);
+        : await fetchStatusFallback(signal);
       if (status?.state === 'restarting' || status?.state === 'starting') {
         return {
           state: 'restarting',
@@ -219,7 +237,7 @@ export async function probeServiceReadiness(
   // 3. Fallback to GET /status when /health did not signal migration and /ready did not give a verdict.
   const status = options.status !== undefined
     ? options.status
-    : await fetchStatusFallback(fetchImpl, signal);
+    : await fetchStatusFallback(signal);
   if (status?.state === 'running') return READY_SERVICE_READINESS;
   if (status?.state === 'starting') return healthOk ? { ...MIGRATING_SERVICE_READINESS, healthOk: true } : MIGRATING_SERVICE_READINESS;
   if (status?.state === 'restarting') return healthOk ? { ...RESTARTING_SERVICE_READINESS, healthOk: true } : RESTARTING_SERVICE_READINESS;
@@ -227,116 +245,17 @@ export async function probeServiceReadiness(
   return healthOk ? { ...UNREACHABLE_SERVICE_READINESS, healthOk: true } : UNREACHABLE_SERVICE_READINESS;
 }
 
-async function fetchStatusFallback(
-  fetchImpl: typeof fetch,
-  signal?: AbortSignal,
-): Promise<RuntimeStatus | null> {
-  const res = await fetchJsonProbe('/status', fetchImpl, signal);
+async function fetchStatusFallback(signal?: AbortSignal): Promise<RuntimeStatus | null> {
+  const res = await fetchJsonProbe('/status', signal);
   if (!res?.ok || !res.body) return null;
   return res.body as RuntimeStatus;
 }
 
-const isDocumentVisible = (): boolean =>
-  typeof document === 'undefined' || document.visibilityState === 'visible';
-
-export interface UseServiceReadinessOptions {
-  /** Run an isolated polling loop instead of reading from StatusContext. */
-  standalone?: boolean;
-  fetchImpl?: typeof fetch;
-}
-
 /**
- * Read service readiness from the nearest `<StatusProvider>` without starting
- * a standalone polling loop when rendered outside a provider (e.g. in isolated
- * component tests).
+ * Read service readiness from `<StatusProvider>` (or `<DesignShell>`), sharing
+ * the single provider polling loop. Falls back to `READY_SERVICE_READINESS`
+ * when rendered outside a provider.
  */
-export function useObservedServiceReadiness(): ServiceReadiness {
-  const readiness = useContext(ServiceReadinessContext);
-  return readiness ?? READY_SERVICE_READINESS;
-}
-
-/**
- * Subscribe to the service's readiness state (`ready` / `migrating` / `restarting` / `unreachable` / `stopped`).
- * Inside `<StatusProvider>`, shares the provider's single polling loop; outside it (or with `standalone: true`),
- * polls `/health`, `/ready`, and `/status` directly every 2 s while not ready/stopped and every 30 s otherwise.
- */
-export function useServiceReadiness(options: UseServiceReadinessOptions = {}): ServiceReadiness {
-  const providerReadiness = useContext(ServiceReadinessContext);
-  const useProvider = !options.standalone && providerReadiness !== undefined;
-  const fetchImpl = options.fetchImpl;
-  const [polled, setPolled] = useState<ServiceReadiness>(READY_SERVICE_READINESS);
-
-  useEffect(() => {
-    if (useProvider) return undefined;
-    let cancelled = false;
-    let inFlight = false;
-    let pendingWake = false;
-    let timer: number | undefined;
-
-    const tick = async () => {
-      if (cancelled) return;
-      if (inFlight) {
-        pendingWake = true;
-        return;
-      }
-      inFlight = true;
-      window.clearTimeout(timer);
-      timer = undefined;
-      let next: ServiceReadiness = UNREACHABLE_SERVICE_READINESS;
-      try {
-        next = await probeServiceReadiness({ fetchImpl });
-        if (!cancelled) {
-          setPolled((prev) => (sameServiceReadiness(prev, next) ? prev : next));
-        }
-      } finally {
-        inFlight = false;
-      }
-      if (cancelled) return;
-      if (pendingWake) {
-        pendingWake = false;
-        void tick();
-        return;
-      }
-      if (!isDocumentVisible()) return;
-      const delay = isFastPollReadiness(next.state)
-        ? SERVICE_READINESS_FAST_POLL_MS
-        : SERVICE_READINESS_IDLE_POLL_MS;
-      timer = window.setTimeout(() => void tick(), delay);
-    };
-
-    if (isDocumentVisible()) {
-      void tick();
-    }
-
-    const onVisibilityChange = () => {
-      if (cancelled) return;
-      if (!isDocumentVisible()) {
-        window.clearTimeout(timer);
-        timer = undefined;
-        return;
-      }
-      if (!inFlight && timer === undefined) {
-        timer = window.setTimeout(() => {
-          timer = undefined;
-          if (!cancelled && isDocumentVisible()) void tick();
-        }, 0);
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    const stopReactivation = onPageReactivated(() => {
-      if (!cancelled) void tick();
-    });
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      stopReactivation();
-    };
-  }, [useProvider, fetchImpl]);
-
-  if (useProvider) {
-    return providerReadiness;
-  }
-  return polled;
+export function useServiceReadiness(): ServiceReadiness {
+  return useContext(ServiceReadinessContext) ?? READY_SERVICE_READINESS;
 }

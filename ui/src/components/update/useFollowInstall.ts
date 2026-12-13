@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useApi, type VersionInfo } from '../../context/ApiContext';
 import { reportNativePageReloadReason } from '../../lib/native';
-import { useObservedServiceReadiness } from '../../lib/useServiceReadiness';
+import { useServiceReadiness } from '../../lib/useServiceReadiness';
 import { installRunning, normalizeVersion, RECONNECT_LIMIT_MS } from './versions';
 
 export { RECONNECT_LIMIT_MS };
@@ -90,7 +90,7 @@ export function useFollowInstall(
   resetOutage: () => void;
 } {
   const readVersion = useCoalescedVersionRead();
-  const observedReadiness = useObservedServiceReadiness();
+  const observedReadiness = useServiceReadiness();
   const migrating = options?.migrating ?? observedReadiness.migrating;
   const migratingRef = useRef(migrating);
   const reconnectControllerRef = useRef<{ pause: () => void; resume: () => void } | null>(null);

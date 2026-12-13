@@ -31,7 +31,7 @@ import { useHasOpenWindows } from '../context/WindowManagerContext';
 import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarStatusRow';
 import { ServiceStartButton } from './ServiceStartButton';
 import { formatStartupRefusalMessage } from '../lib/startupRefusal';
-import { deriveReadinessFromStatus } from '../lib/useServiceReadiness';
+import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../lib/useServiceReadiness';
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
@@ -260,14 +260,7 @@ const SidebarStatusFooter: React.FC<{
   const { t } = useTranslation();
   const { status, readiness: contextReadiness } = useStatus();
   const readiness = contextReadiness ?? deriveReadinessFromStatus(status);
-  const isRunning = status.state === 'running';
-  const isMigrating = !isRunning && readiness.migrating;
-  const isStarting = !isRunning && (
-    isMigrating
-    || readiness.state === 'restarting'
-    || status.state === 'starting'
-    || status.state === 'restarting'
-  );
+  const { isRunning, isMigrating, isStarting } = resolveServiceDisplayState(status, readiness);
   const startupRefusalNotice = !isMigrating ? formatStartupRefusalMessage(status, t) : null;
   return (
     <SidebarStatusRow

@@ -76,7 +76,7 @@ import { ImageViewerProvider } from '../ui/image-viewer';
 import { FileViewerProvider } from '../ui/file-viewer';
 import { MediaSessionContext } from '../ui/media-session-context';
 import { ChatOfflineNotice } from './ChatOfflineState';
-import { useObservedServiceReadiness } from '../../lib/useServiceReadiness';
+import { useServiceReadiness } from '../../lib/useServiceReadiness';
 import { readLocalStoreAround, readLocalStoreOlder } from '../../lib/localStore';
 import { VaultApprovalFloat, VaultChatRequests } from '../ui/vault-chat-requests';
 import { VaultProvisionDialogProvider } from '../ui/vault-request-card';
@@ -2419,7 +2419,7 @@ export const ChatPage: React.FC = () => {
       if (requestIsCurrent()) setLoading(false);
     }
   }, [api, sessionId, markWorking, scheduleActivityRefresh, refreshSessionRow, beginTranscriptSnapshotRead, beginQueueSnapshotRead, installServerSession, beginChatSnapshotBootstrap, showQueuedSends, isSavedChatPainted, whenChatSnapshotRead, setOfflineSessionId, setCachedBootstrapConfig]);
-  const { migrating: serviceMigrating } = useObservedServiceReadiness();
+  const { migrating: serviceMigrating } = useServiceReadiness();
   const wasMigratingRef = useRef(serviceMigrating);
   useEffect(() => {
     const finished = wasMigratingRef.current && !serviceMigrating;

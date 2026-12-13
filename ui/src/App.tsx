@@ -156,7 +156,7 @@ import { StatusDot } from './components/SidebarStatusRow';
 import {
     probeServiceReadiness,
     SERVICE_READINESS_FAST_POLL_MS,
-    useObservedServiceReadiness,
+    useServiceReadiness,
 } from './lib/useServiceReadiness';
 import { legacySettingsRedirectTarget, LEGACY_SETTINGS_REDIRECTS } from './lib/settingsRoutes';
 import { installNavigationMotion } from './lib/navigationMotion';
@@ -396,7 +396,7 @@ function isUnreachable(failure: unknown): boolean {
 export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const { getConfig, getAuthSession } = useApi();
     const { t } = useTranslation();
-    const observedReadiness = useObservedServiceReadiness();
+    const observedReadiness = useServiceReadiness();
     const observedReadinessRef = useRef(observedReadiness);
     const prevObservedStateRef = useRef(observedReadiness.state);
     const location = useLocation();
