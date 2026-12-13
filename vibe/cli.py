@@ -10567,6 +10567,14 @@ def _vault_agent_doctor_items(*, language: str = "en") -> list[dict]:
                 code="vault.agent.peer_unattested",
                 **resident_details,
             )
+        elif state == "probe_failed":
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.vaultAgentPeerProbeFailed", language, pid=pid),
+                code="vault.agent.peer_probe_failed",
+                **resident_details,
+            )
         elif not binary_verified:
             _add_doctor_item(
                 items,

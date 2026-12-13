@@ -1020,6 +1020,7 @@ def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dic
             "pid": None,
             "uid_matches": False,
             "fingerprint": None,
+            "pubkey_status": None,
         }
     try:
         mode = socket_path.lstat().st_mode
@@ -1031,6 +1032,7 @@ def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dic
             "pid": None,
             "uid_matches": None,
             "fingerprint": None,
+            "pubkey_status": None,
         }
     except OSError:
         return {
@@ -1040,6 +1042,7 @@ def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dic
             "pid": None,
             "uid_matches": None,
             "fingerprint": None,
+            "pubkey_status": None,
         }
     if not stat.S_ISSOCK(mode):
         return {
@@ -1049,6 +1052,7 @@ def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dic
             "pid": None,
             "uid_matches": None,
             "fingerprint": None,
+            "pubkey_status": None,
         }
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -1057,6 +1061,7 @@ def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dic
             peer_pid, peer_uid = _socket_peer_credentials(sock)
             uid_matches = (peer_uid == os.getuid()) if peer_uid is not None else None
             fingerprint: str | None = None
+            pubkey_status = "unavailable"
             try:
                 _write_frame(sock, json.dumps({"type": "pubkey"}).encode("utf-8"))
                 response = _read_json_frame(sock)
@@ -1066,8 +1071,12 @@ def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dic
                         fp = result.get("fingerprint")
                         if isinstance(fp, str) and fp:
                             fingerprint = fp
+                            pubkey_status = "ok"
+                elif isinstance(response, dict) and "agent is busy" in str(response.get("error") or "").lower():
+                    pubkey_status = "busy"
             except (OSError, AvaultAgentError):
                 fingerprint = None
+                pubkey_status = "unavailable"
             return {
                 "status": "listening",
                 "socket_present": True,
@@ -1075,6 +1084,7 @@ def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dic
                 "pid": peer_pid,
                 "uid_matches": uid_matches,
                 "fingerprint": fingerprint,
+                "pubkey_status": pubkey_status,
             }
     except (FileNotFoundError, ConnectionRefusedError):
         return {
@@ -1084,6 +1094,7 @@ def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dic
             "pid": None,
             "uid_matches": None,
             "fingerprint": None,
+            "pubkey_status": None,
         }
     except OSError:
         return {
@@ -1093,6 +1104,7 @@ def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dic
             "pid": None,
             "uid_matches": None,
             "fingerprint": None,
+            "pubkey_status": None,
         }
 
 
@@ -1100,12 +1112,18 @@ def inspect_resident_agent_status(
     *,
     socket_path: Path,
     verified_binary: Any | None,
-    staged_binary_path: Path | None,
+    staged_binary_identity: dict[str, Any] | None,
     expected_store_args: list[str],
     managed_unverified: bool = False,
     timeout: float = 0.5,
 ) -> dict[str, Any]:
-    """Assemble a strictly read-only status report for the resident ``avault`` helper."""
+    """Assemble a strictly read-only status report for the resident ``avault`` helper.
+
+    Note: ``peer_matches_verified_binary`` proves same-UID ephemeral-pubkey
+    consistency against the recorded sidecar for the staged binary, not kernel
+    executable-image attestation; callers must never treat this diagnostic flag
+    as an authorization boundary.
+    """
     binary_verified = verified_binary is not None
     verified_version = str(verified_binary.version) if verified_binary is not None else None
     verified_sha256 = str(verified_binary.sha256) if verified_binary is not None else None
@@ -1154,7 +1172,7 @@ def inspect_resident_agent_status(
 
     sidecar = read_resident_agent_sidecar(socket_path)
     sidecar_present = bool(sidecar["present"])
-    expected_identity = _binary_identity(str(staged_binary_path)) if staged_binary_path is not None else None
+    expected_identity = dict(staged_binary_identity) if isinstance(staged_binary_identity, dict) else None
 
     if not sidecar_present:
         sidecar_matches_verified: bool | None = None
@@ -1170,6 +1188,7 @@ def inspect_resident_agent_status(
     peer_pid = peer["pid"]
     peer_uid_matches = peer["uid_matches"]
     peer_fingerprint = peer["fingerprint"]
+    pubkey_status = peer.get("pubkey_status")
 
     if not running:
         peer_matches_sidecar: bool | None = None
@@ -1181,18 +1200,33 @@ def inspect_resident_agent_status(
             overall_status = "binary_unverified" if managed_unverified else "binary_missing"
         else:
             overall_status = "not_running"
+    elif (
+        not binary_verified
+        or not sidecar_present
+        or not sidecar["valid"]
+        or sidecar_matches_verified is not True
+        or peer_uid_matches is False
+    ):
+        # Confirmed sidecar, binary, or peer-UID mismatch.
+        if pubkey_status == "ok" and sidecar["valid"] and peer_uid_matches is True:
+            peer_matches_sidecar = peer_fingerprint == sidecar["fingerprint"]
+        elif peer_uid_matches is False or not sidecar["valid"]:
+            peer_matches_sidecar = False
+        else:
+            peer_matches_sidecar = None
+        peer_matches_verified = False
+        matches_verified = False
+        overall_status = "mismatch"
+    elif peer_pid is None or peer_uid_matches is not True or pubkey_status != "ok":
+        # Sidecar matches the verified binary and peer UID did not contradict it,
+        # but the peer PID/UID or ephemeral pubkey probe was busy or unavailable.
+        peer_matches_sidecar = None
+        peer_matches_verified = None
+        matches_verified = None
+        overall_status = "probe_failed"
     else:
-        peer_matches_sidecar = bool(
-            sidecar["valid"]
-            and peer_fingerprint is not None
-            and peer_fingerprint == sidecar["fingerprint"]
-            and peer_uid_matches is True
-        )
-        peer_matches_verified = bool(
-            peer_pid is not None
-            and sidecar_matches_verified is True
-            and peer_matches_sidecar is True
-        )
+        peer_matches_sidecar = peer_fingerprint == sidecar["fingerprint"]
+        peer_matches_verified = bool(peer_matches_sidecar)
         matches_verified = peer_matches_verified
         overall_status = "ready" if matches_verified else "mismatch"
 

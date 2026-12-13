@@ -1692,6 +1692,7 @@
       "vaultAgentSidecarMissing": "Resident avault helper PID {pid} is listening, but its socket sidecar record is missing",
       "vaultAgentSidecarMismatch": "Resident avault helper PID {pid} is listening, but its socket sidecar does not match the currently verified binary",
       "vaultAgentPeerMismatch": "Resident avault helper PID {pid} is listening, but the listening peer does not match its socket sidecar",
+      "vaultAgentPeerProbeFailed": "Resident avault helper PID {pid} is listening, but its identity probe could not complete",
       "vaultAgentPeerUnattested": "A peer is listening on the resident avault socket, but its PID could not be verified",
       "vaultAgentStatusFailed": "Resident avault helper status could not be inspected: {reason}",
       "nodeNotReady": "{label} is missing or unsupported",

@@ -3144,13 +3144,14 @@ def get_vault_agent_status() -> dict:
     """Strictly read-only status of the resident ``avault`` helper.
 
     Never starts, replaces, resets, or unlocks the helper, never creates staging
-    or runtime directories, and never touches credentials or Vault grants.
+    or runtime directories, never triggers config recovery writes, and never
+    touches credentials or Vault grants.
     """
-    from core.avault_verification import find_existing_staged_avault_path, resolve_verified_avault_uncached
+    from core.avault_verification import find_existing_staged_avault_identity, resolve_verified_avault_uncached
     from vibe.avault_agent import default_agent_socket_path, inspect_resident_agent_status
 
-    verified = resolve_verified_avault_uncached(configured_path=_configured_avault_cli_path())
-    staged_path = find_existing_staged_avault_path(verified) if verified is not None else None
+    verified = resolve_verified_avault_uncached(configured_path=_configured_avault_cli_path_readonly())
+    staged_identity = find_existing_staged_avault_identity(verified) if verified is not None else None
     managed_unverified = _managed_avault_is_unverified()
     with _AVAULT_AGENT_MANAGER_LOCK:
         existing_manager = _AVAULT_AGENT_MANAGER
@@ -3162,7 +3163,7 @@ def get_vault_agent_status() -> dict:
     return inspect_resident_agent_status(
         socket_path=socket_path,
         verified_binary=verified,
-        staged_binary_path=staged_path,
+        staged_binary_identity=staged_identity,
         expected_store_args=_avault_store_args(),
         managed_unverified=managed_unverified,
     )
@@ -11382,6 +11383,19 @@ def askill_status() -> dict:
     except Exception:  # noqa: BLE001
         version = None
     return {"id": "askill", "installed": True, "version": version, "status": "ready", "path": path}
+
+
+def _configured_avault_cli_path_readonly() -> str:
+    """Read ``agents.avault.cli_path`` without triggering config recovery or backup writes."""
+    try:
+        config_path = paths.get_config_path()
+        if not config_path.exists():
+            return "avault"
+        return str(
+            V2Config.load(config_path, persist_migrations=False, recover=False).agents.avault.cli_path or "avault"
+        )
+    except Exception:  # noqa: BLE001
+        return "avault"
 
 
 def _configured_avault_cli_path() -> str:

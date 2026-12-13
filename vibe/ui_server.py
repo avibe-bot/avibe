@@ -5544,13 +5544,61 @@ async def _proxy_show_runtime_websocket(
                 await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _can_read_vault_agent_status() -> bool:
+    """Admit only direct loopback callers or signed-in remote Owners.
+
+    Rejects synthetic Owner contexts granted to unauthenticated public-origin
+    proxy visitors or unbound LAN setup hosts.
+    """
+    authorization_context = _request_authorization_context()
+    if authorization_context is None or not authorization_context.is_instance_owner:
+        return False
+    if authorization_context.is_remote:
+        return bool(authorization_context.subject)
+    return _is_direct_loopback_connection()
+
+
+def _filter_doctor_report_for_caller(report: Any, *, allow_vault_agent: bool) -> Any:
+    """Strip Owner-only resident helper diagnostics from Doctor reports for other callers."""
+    if allow_vault_agent or not isinstance(report, dict) or not isinstance(report.get("groups"), list):
+        return report
+    filtered_groups: list[dict[str, Any]] = []
+    summary = {"pass": 0, "warn": 0, "fail": 0}
+    for group in report["groups"]:
+        if not isinstance(group, dict):
+            continue
+        raw_items = group.get("items")
+        if not isinstance(raw_items, list):
+            filtered_groups.append(group)
+            continue
+        kept_items = [
+            item
+            for item in raw_items
+            if not (isinstance(item, dict) and str(item.get("code") or "").startswith("vault.agent."))
+        ]
+        if not kept_items and raw_items:
+            continue
+        for item in kept_items:
+            if isinstance(item, dict):
+                status = item.get("status")
+                if status in summary:
+                    summary[status] += 1
+        filtered_groups.append({**group, "items": kept_items})
+    return {
+        **report,
+        "groups": filtered_groups,
+        "summary": summary,
+        "ok": summary["fail"] == 0,
+    }
+
+
 @app.route("/api/doctor", methods=["GET"])
 def doctor_get():
     payload = {}
     doctor_path = paths.get_runtime_doctor_path()
     if doctor_path.exists():
         payload = json.loads(doctor_path.read_text(encoding="utf-8"))
-    return jsonify(payload)
+    return jsonify(_filter_doctor_report_for_caller(payload, allow_vault_agent=_can_read_vault_agent_status()))
 
 
 @app.route("/api/config", methods=["GET"])
@@ -6261,8 +6309,7 @@ def vault_agent_pubkey_get():
 def vault_agent_status_get():
     from vibe import api
 
-    authorization_context = _request_authorization_context()
-    if authorization_context is None or not authorization_context.is_instance_owner:
+    if not _can_read_vault_agent_status():
         return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
     response = jsonify(api.get_vault_agent_status())
     response.headers["Cache-Control"] = "no-store"
@@ -10924,7 +10971,7 @@ def doctor_post():
     payload = request.json or {}
     deep = _parse_explicit_bool(payload.get("deep")) or _parse_explicit_bool(request.args.get("deep"))
     result = _doctor(deep=deep, language=settings_service.load_config_or_default().language)
-    return jsonify(result)
+    return jsonify(_filter_doctor_report_for_caller(result, allow_vault_agent=_can_read_vault_agent_status()))
 
 
 @app.route("/api/logs", methods=["POST"])

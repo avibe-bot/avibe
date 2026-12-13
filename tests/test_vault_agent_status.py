@@ -16,7 +16,7 @@ import pytest
 
 from core import avault_verification
 from storage.importer import ensure_sqlite_state
-from tests.ui_server_test_helpers import _save_config, remote_peer, remote_session_cookie
+from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer, remote_session_cookie
 from vibe import api, avault_agent, cli, remote_access, ui_server
 from vibe.authorization import http_authorization_policy
 
@@ -27,9 +27,16 @@ BASE_URL = "https://alex.avibe.bot"
 class _FakeResidentPeer:
     """Minimal local AF_UNIX server responding only to ``{"type": "pubkey"}``."""
 
-    def __init__(self, socket_path: Path, fingerprint: str | None = "fp_live_001") -> None:
+    def __init__(
+        self,
+        socket_path: Path,
+        fingerprint: str | None = "fp_live_001",
+        *,
+        error: str | None = None,
+    ) -> None:
         self.socket_path = socket_path
         self.fingerprint = fingerprint
+        self.error = error
         self.requests: list[dict[str, Any]] = []
         self._ready = threading.Event()
         self._stop = threading.Event()
@@ -67,7 +74,9 @@ class _FakeResidentPeer:
                     length = int.from_bytes(raw_len, "big")
                     payload = json.loads(conn.recv(length).decode("utf-8"))
                     self.requests.append(payload)
-                    if self.fingerprint is not None:
+                    if self.error is not None:
+                        resp = {"ok": False, "error": self.error}
+                    elif self.fingerprint is not None:
                         resp = {"ok": True, "result": {"public_key": "pk_ephemeral", "fingerprint": self.fingerprint}}
                     else:
                         resp = {"ok": False, "error": "malformed"}
@@ -106,6 +115,7 @@ def _seed_verified_binary(
     monkeypatch.setattr(avault_verification, "_load_digest_table", lambda: table)
     avault_verification.clear_avault_verification_cache()
     monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(binary_path))
+    monkeypatch.setattr(api, "_configured_avault_cli_path_readonly", lambda: str(binary_path))
     monkeypatch.setattr(api, "_managed_avault_is_unverified", lambda: False)
     monkeypatch.setattr(api, "_avault_store_args", lambda: ["--store", "file"])
     monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
@@ -389,6 +399,7 @@ def test_vault_agent_status_stale_socket_and_unverified_binary_not_mutated(monke
         bad_bin.write_bytes(b"#!/bin/sh\necho untrusted\n")
         bad_bin.chmod(0o755)
         monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(bad_bin))
+        monkeypatch.setattr(api, "_configured_avault_cli_path_readonly", lambda: str(bad_bin))
         monkeypatch.setattr(api, "_managed_avault_is_unverified", lambda: True)
         monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
         monkeypatch.setattr(avault_verification, "resolve_verified_avault_uncached", lambda **kw: None)
@@ -411,3 +422,247 @@ def test_vault_agent_status_stale_socket_and_unverified_binary_not_mutated(monke
         assert socket_path.exists()
     finally:
         shutil.rmtree(home, ignore_errors=True)
+
+
+def test_vault_agent_status_busy_pubkey_reports_probe_failed_not_mismatch(monkeypatch):
+    home = _make_short_home()
+    try:
+        monkeypatch.setenv("AVIBE_HOME", str(home))
+        _binary, _verified, staged = _seed_verified_binary(home, monkeypatch, stage=True)
+        assert staged is not None
+        socket_path = home / "run" / "avault.sock"
+        _write_sidecar(socket_path, staged, fingerprint="fp_busy_ok", store_args=["--store", "file"])
+
+        with _FakeResidentPeer(socket_path, error="agent is busy"):
+            status = api.get_vault_agent_status()
+            doctor_items = cli._vault_agent_doctor_items(language="en")
+
+        assert status["status"] == "probe_failed"
+        assert status["running"] is True
+        assert status["pid"] == os.getpid()
+        assert status["sidecar_matches_verified_binary"] is True
+        assert status["peer_matches_sidecar"] is None
+        assert status["peer_matches_verified_binary"] is None
+        assert status["matches_verified_binary"] is None
+        assert [item["code"] for item in doctor_items] == ["vault.agent.binary.verified", "vault.agent.peer_probe_failed"]
+        assert doctor_items[1]["status"] == "warn"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_vault_agent_status_does_not_trigger_config_recovery_on_malformed_config(monkeypatch):
+    home = _make_short_home()
+    try:
+        monkeypatch.setenv("AVIBE_HOME", str(home))
+        cfg_dir = home / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = cfg_dir / "config.json"
+        malformed = "{not valid json"
+        cfg_path.write_text(malformed, encoding="utf-8")
+        monkeypatch.setattr(api, "_AVAULT_AGENT_MANAGER", None)
+        monkeypatch.setattr(api, "_managed_avault_is_unverified", lambda: False)
+        monkeypatch.setattr(avault_verification, "resolve_verified_avault_uncached", lambda **kw: None)
+
+        status = api.get_vault_agent_status()
+
+        assert status["ok"] is True
+        assert status["status"] == "binary_missing"
+        # Malformed config must remain untouched with zero backup files created.
+        assert cfg_path.read_text(encoding="utf-8") == malformed
+        assert sorted(p.name for p in cfg_dir.iterdir()) == ["config.json"]
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_find_existing_staged_avault_identity_respects_primary_root_precedence(monkeypatch):
+    home = _make_short_home()
+    fallback_parent = _make_short_home()
+    try:
+        monkeypatch.setenv("AVIBE_HOME", str(home))
+        _binary, verified, _staged = _seed_verified_binary(home, monkeypatch, stage=False)
+        fallback_root = fallback_parent / "fallback-stage"
+        fallback_root.mkdir(mode=0o700)
+        fallback_root.chmod(0o700)
+        gen_dir = fallback_root / f"{verified.version}-{verified.sha256[:16]}"
+        gen_dir.mkdir(mode=0o700)
+        gen_dir.chmod(0o700)
+        gen_bin = gen_dir / avault_verification.avault_binary_name_for_target(verified.target)
+        gen_bin.write_bytes(Path(verified.resolved_path).read_bytes())
+        gen_bin.chmod(0o500)
+        monkeypatch.setattr(
+            avault_verification,
+            "_os_staging_fallback_candidates",
+            lambda: [(fallback_root, fallback_parent)],
+        )
+
+        # Case 1: Primary root (home/run/verified-avault) is absent but creatable ->
+        # must stop at primary without creating it and must NOT match the fallback copy.
+        assert avault_verification.find_existing_staged_avault_identity(verified) is None
+        assert not (home / "run").exists()
+
+        # Case 2: Primary root exists as owned 0755 (repairable by _select_staging_root) ->
+        # must stop at primary without chmodding it and must NOT match the fallback copy.
+        primary_root = home / "run" / "verified-avault"
+        primary_root.mkdir(parents=True, mode=0o755)
+        primary_root.chmod(0o755)
+        assert avault_verification.find_existing_staged_avault_identity(verified) is None
+        assert (primary_root.stat().st_mode & 0o777) == 0o755
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(fallback_parent, ignore_errors=True)
+
+
+def test_doctor_http_filters_vault_agent_group_for_members_live_and_cached(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _save_config(tmp_path, paired=True, instance_kind="organization")
+    ensure_sqlite_state()
+
+    fake_report = {
+        "mode": "fast",
+        "groups": [
+            {"name": "Runtime", "items": [{"status": "pass", "message": "ok", "code": "runtime.ok"}]},
+            {
+                "name": "Vault Resident Helper",
+                "items": [
+                    {
+                        "status": "pass",
+                        "message": "Verified avault binary: 0.1.18 (sha256 " + "b" * 64 + ")",
+                        "code": "vault.agent.binary.verified",
+                        "verified_sha256": "b" * 64,
+                    },
+                    {
+                        "status": "warn",
+                        "message": "Resident avault helper PID 42424 is listening",
+                        "code": "vault.agent.sidecar_mismatch",
+                        "pid": 42424,
+                    },
+                ],
+            },
+        ],
+        "summary": {"pass": 2, "warn": 1, "fail": 0},
+        "ok": True,
+    }
+
+    def _fake_doctor(*, deep=False, language="en"):
+        from config import paths
+
+        doctor_path = paths.get_runtime_doctor_path()
+        doctor_path.parent.mkdir(parents=True, exist_ok=True)
+        doctor_path.write_text(json.dumps(fake_report), encoding="utf-8")
+        return fake_report
+
+    monkeypatch.setattr(cli, "_doctor", _fake_doctor)
+
+    def _connect(role: str):
+        client = ui_server.app.test_client()
+        client.set_cookie(
+            remote_access.SESSION_COOKIE_NAME,
+            remote_session_cookie(
+                config,
+                f"{role}@example.com",
+                role,
+                role=role,
+                access_source="owner" if role == "owner" else "organization_group",
+                organization_id="org-1",
+                organization_member_id=f"membership-{role}",
+                organization_role="owner" if role == "owner" else "member",
+                group_ids=[],
+            ),
+            domain="alex.avibe.bot",
+        )
+        headers = csrf_headers(client, base_url=BASE_URL)
+        return client, headers
+
+    owner_client, owner_headers = _connect("owner")
+    member_client, member_headers = _connect("member")
+
+    # 1. Owner POST sees Vault Resident Helper group and persists full report.
+    owner_post = owner_client.post(
+        "/api/doctor", json={}, headers=owner_headers, base_url=BASE_URL, environ_base=remote_peer()
+    )
+    assert owner_post.status_code == 200
+    assert any(g["name"] == "Vault Resident Helper" for g in owner_post.get_json()["groups"])
+
+    # 2. Member GET reading the cached Owner report MUST NOT see Vault Resident Helper or PID/digest.
+    member_get = member_client.get("/api/doctor", base_url=BASE_URL, environ_base=remote_peer())
+    assert member_get.status_code == 200
+    member_get_body = member_get.get_json()
+    assert [g["name"] for g in member_get_body["groups"]] == ["Runtime"]
+    assert member_get_body["summary"] == {"pass": 1, "warn": 0, "fail": 0}
+    assert member_get_body["ok"] is True
+    assert "42424" not in json.dumps(member_get_body)
+    assert ("b" * 64) not in json.dumps(member_get_body)
+
+    # 3. Member POST live response MUST also omit Vault Resident Helper and recompute summary.
+    member_post = member_client.post(
+        "/api/doctor", json={}, headers=member_headers, base_url=BASE_URL, environ_base=remote_peer()
+    )
+    assert member_post.status_code == 200
+    member_post_body = member_post.get_json()
+    assert [g["name"] for g in member_post_body["groups"]] == ["Runtime"]
+    assert member_post_body["summary"] == {"pass": 1, "warn": 0, "fail": 0}
+    assert "42424" not in json.dumps(member_post_body)
+
+    # 4. Owner GET still sees full cached report.
+    owner_get = owner_client.get("/api/doctor", base_url=BASE_URL, environ_base=remote_peer())
+    assert owner_get.status_code == 200
+    assert any(g["name"] == "Vault Resident Helper" for g in owner_get.get_json()["groups"])
+
+
+def test_vault_agent_status_rejects_anonymous_public_proxy_synthetic_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _save_config(tmp_path, paired=True, instance_kind="personal")
+    config.ui.trusted_public_origins = ["https://panel.example.com"]
+    config.save()
+    monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, "192.0.2.10")
+    monkeypatch.delenv(ui_server.TRUSTED_PUBLIC_ORIGINS_ENV, raising=False)
+    ensure_sqlite_state()
+
+    # An unauthenticated declared public-origin proxy request receives a synthetic
+    # non-remote Owner context in general Workbench access, but is NOT direct loopback
+    # and MUST be denied on /api/vault/agent/status and stripped from /api/doctor.
+    client = ui_server.app.test_client()
+    proxy_headers = {
+        "X-Forwarded-Host": "panel.example.com",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-For": "203.0.113.10",
+    }
+    resp = client.get(
+        "/api/vault/agent/status",
+        base_url="http://127.0.0.1:5123",
+        headers=proxy_headers,
+        environ_base={"REMOTE_ADDR": "192.0.2.10"},
+    )
+    assert resp.status_code == 403
+    assert resp.get_json()["error"] == "instance_access_forbidden"
+
+    from config import paths
+
+    doctor_path = paths.get_runtime_doctor_path()
+    doctor_path.parent.mkdir(parents=True, exist_ok=True)
+    doctor_path.write_text(
+        json.dumps(
+            {
+                "mode": "fast",
+                "groups": [
+                    {"name": "Runtime", "items": [{"status": "pass", "message": "ok", "code": "runtime.ok"}]},
+                    {
+                        "name": "Vault Resident Helper",
+                        "items": [{"status": "pass", "message": "PID 9999", "code": "vault.agent.ready", "pid": 9999}],
+                    },
+                ],
+                "summary": {"pass": 2, "warn": 0, "fail": 0},
+                "ok": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc_resp = client.get(
+        "/api/doctor",
+        base_url="http://127.0.0.1:5123",
+        headers=proxy_headers,
+        environ_base={"REMOTE_ADDR": "192.0.2.10"},
+    )
+    assert doc_resp.status_code == 200
+    assert [g["name"] for g in doc_resp.get_json()["groups"]] == ["Runtime"]
+    assert "9999" not in json.dumps(doc_resp.get_json())
