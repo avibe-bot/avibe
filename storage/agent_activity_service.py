@@ -524,17 +524,18 @@ def _classify_message_item(
 
 # A physical terminal or trace can close or start a group all by itself. Use the
 # same ownership proof as guarded SQL, not event timestamps or metadata.turn_id.
-_VISIBLE_TURN = """EXISTS (
+_TURN_INPUT = """
     SELECT 1 FROM message_deliveries d JOIN messages m ON m.id = d.message_id
     WHERE d.id = session_turns.initial_delivery_id AND d.state = 'accepted'
       AND d.turn_id = session_turns.id AND d.session_id = session_turns.session_id
-      AND m.session_id = d.session_id AND visible_context(m.session_id, m.id, m.context_seq)
-)"""
+      AND m.session_id = d.session_id AND visible_activity(m.session_id, m.id, m.context_seq, m.type)
+"""
+_VISIBLE_TURN = f"EXISTS ({_TURN_INPUT})"
 
 
 # Compatibility traces can name a response *outside* the message tail. Check
-# every owner before LIMIT and before either reader follows a late alias. No
-# provable owner on a returned branch means no safe chronological fallback.
+# every owner before LIMIT and before either reader follows a late alias.
+# An unlinked IM boundary needs explicit membership, not chronology.
 def _event_link(column: str, path: str) -> str:
     return f"CASE WHEN json_valid(agent_events.{column}) THEN json_extract(agent_events.{column}, '$.{path}') END"
 
@@ -543,19 +544,37 @@ _SOURCE = _event_link("metadata_json", f"{SOURCE_KEY}.response_id")
 _PRECEDES = _event_link("metadata_json", "precedes_message_id")
 _HOSTED = _event_link("content_json", "hosted.response_id")
 _OWNER = f"coalesce({_SOURCE}, {_PRECEDES}, {_HOSTED})"
+_TRACE_TURN = f"EXISTS ({_TURN_INPUT} AND activity_trace(agent_events.session_id, agent_events.id, m.id, m.context_seq))"
 _VISIBLE_EVENT = f"""
     (agent_events.turn_id IS NULL OR EXISTS (
         SELECT 1 FROM session_turns WHERE session_turns.id = agent_events.turn_id
-          AND session_turns.session_id = agent_events.session_id AND {_VISIBLE_TURN}
-    )) AND CASE WHEN {_OWNER} IS NULL THEN agent_events.turn_id IS NOT NULL
-          AND intact_turn(agent_events.session_id, agent_events.turn_id) ELSE EXISTS (
+          AND session_turns.session_id = agent_events.session_id AND {_TRACE_TURN}
+    )) AND CASE WHEN {_OWNER} IS NULL THEN CASE WHEN agent_events.turn_id IS NULL
+          THEN activity_trace(agent_events.session_id, agent_events.id, NULL, NULL)
+          ELSE intact_turn(agent_events.session_id, agent_events.turn_id) END ELSE EXISTS (
         SELECT 1 FROM messages owner WHERE owner.id = {_OWNER}
           AND owner.session_id = agent_events.session_id
           AND owner.id = coalesce({_PRECEDES}, owner.id)
           AND owner.id = coalesce({_HOSTED}, owner.id)
-          AND visible_context(owner.session_id, owner.id, owner.context_seq)
+          AND visible_activity(owner.session_id, owner.id, owner.context_seq, owner.type)
+          AND activity_trace(agent_events.session_id, agent_events.id, owner.id, owner.context_seq)
     ) END
 """
+
+
+def snapshot_trace_ids(conn, sid, mask):
+    """Unsequenced compatibility events. Store identities, never trace text.
+
+    Carry existing IDs forward even after expiry or an edit: retention may
+    remove rows and ownership can narrow, but neither creates a new event.
+    """
+    saved = mask.trace_ids(sid) if mask else None
+    query = select(agent_events.c.id).where(
+        agent_events.c.session_id == sid, agent_events.c.event_type.in_(('tool_call', 'silent_terminal')),
+    )
+    if mask:
+        query = query.where(text(_VISIBLE_EVENT))
+    return sorted(set(saved or ()).union(conn.scalars(query)))
 
 
 def _terminal_turn_items(conn, session_id: str, mask) -> list[dict[str, Any]]:
@@ -818,7 +837,7 @@ def _timeline_summary(conn, session_id: str, *, _mask=None) -> list[dict[str, An
         )
         .where(messages.c.session_id == session_id)
         .where(messages.c.type.in_(_RELEVANT_MESSAGE_TYPES))
-        .where(*context_visibility.visible(_mask, messages, context=True))
+        .where(*context_visibility.visible_activity(_mask, messages))
         .order_by(order_value.desc(), messages.c.id.desc())
         .limit(effective_limit)
     )
@@ -1039,22 +1058,14 @@ def _timeline(
     tool calls and retaining legacy/non-Vibey trace readers."""
     if not include_text and authorization_context is None:
         return _timeline_summary(conn, session_id)
-    # Keep the existing authorized, masked message reader. Pin its snapshot
-    # through the independent event, projection and terminal reads as well.
-    with conn.begin_nested():
-        msgs = messages_service.list_session_messages(
-            conn,
-            session_id=session_id,
-            limit=MESSAGE_SCAN_LIMIT,
-            tail=True,
-            types=_RELEVANT_MESSAGE_TYPES,
-            authorization_context=authorization_context,
-        )["messages"]
-        return _timeline_detail(conn, session_id, msgs, include_text=include_text)
+    return _timeline_detail(conn, session_id, include_text=include_text, authorization_context=authorization_context)
 
 
 @context_visibility.masked
-def _timeline_detail(conn, session_id: str, msgs, *, include_text: bool, _mask=None) -> list[dict[str, Any]]:
+def _timeline_detail(conn, session_id: str, *, include_text: bool, authorization_context, _mask=None) -> list[dict[str, Any]]:
+    msgs = messages_service.activity_tail(
+        conn, session_id, _RELEVANT_MESSAGE_TYPES, MESSAGE_SCAN_LIMIT, authorization_context, _mask,
+    )
     message_ids = tuple(
         str(message["id"])
         for message in msgs

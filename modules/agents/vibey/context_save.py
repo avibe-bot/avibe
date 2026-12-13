@@ -20,7 +20,7 @@ from modules.agents.vibey.context_edit import Block, Insertion, conversation, pl
 from modules.agents.vibey.prompt_snapshot import revision
 from storage import agent_transcript, context_boundary, context_return, context_rewrite, message_deliveries, messages_service
 from storage import restore_points
-from storage.context_versions import PointError, capture, decode, pack
+from storage.context_versions import PointError, capture, decode, pack, save_activity
 from storage.models import messages
 
 
@@ -138,7 +138,9 @@ def _display(conn, sid, doc, altered, layout, now):
     for row in rows:
         stamps[row['id']] = (row['created_at'], row['created_at'])
     doc['display'] = sorted(result, key=lambda mid: (stamps[mid][0], mid))
-    doc['rewrite'] = {'turns': sorted(affected), 'order': result, 'positions': positions}
+    doc['rewrite'] = {'turns': sorted(affected), 'order': result, 'positions': positions,
+                      'removed': sorted(set(previous.get('removed', ())) | altered)}
+    save_activity(conn, sid, doc)
     return rows, home.scope_id
 
 

@@ -166,6 +166,17 @@ Inherited context is not a fork's local message list.
 - Activity is part of Chat (B2.1, required before B3). Its summary and detail
   follow the same returned Turns as the conversation. Discarded groups vanish
   from both reads; the stored rows remain available on return to another point.
+  Condensing shortens model input, not Activity. For original-branch points
+  (including released format 1), the checkpoint's `first_kept_seq` proves
+  the folded prefix for hidden assistant responses and internal Turn starts.
+  Never extend that range across a local return or use editor positions as
+  physical cuts. New versions add `activity` IDs only for otherwise unproven
+  hidden rows, `rewrite.removed` for retired originals and `activity_events`
+  for unsequenced trace IDs (even an empty set excludes late aliases). These
+  private keys change neither the model nor Chat/search/SQL membership.
+  Trace ownership still applies; old points without event IDs rely on ownership
+  alone. Existing retention still applies. Check full summary and each expansion
+  on both returns, not just Chat rows and detached request bytes.
 - This is conversation projection, not data erasure or a sandbox for a local
   shell. It does not roll back Inbox notifications, work records, delivery,
   files, tools or independent copies. Turning the setting off does not remove

@@ -486,9 +486,33 @@ async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, ses
     assert groups() == original
     saved = await save(ready, session, {'op': 'delete', 'id': lead.row_id})
     assert saved['ok'] and not groups()
+    assert json.loads(_capture(engine, session).body)['rewrite']['removed'] == [lead.row_id]
+    # Deleting just the pair leaves a real terminal and the accepted input.
+    # Neither a later edit nor folding the shortened Turn can revive its work.
+    await _turn(engine, transcript, session, 'tail')
+    await _condense(transcript, session, 'after deletion')
+    assert (await save(ready, session, insert('unrelated')))['ok'] and not groups()
+    assert json.loads(_capture(engine, session).body)['rewrite']['removed'] == [lead.row_id]
     with engine.connect() as conn:
         assert activity.get_turn_group(conn, session_id=session, group_id=original[0][0]['id']) is None
     for table in ('messages', 'session_turn_replies', 'session_turns', 'tool_calls', 'turns', 'agent_events'):
         assert 'removed' not in str(sql(engine, f'SELECT * FROM {table}'))
     assert (await back(ready, session, saved['saved_point_id'], monkeypatch))['ok']
+    assert groups() == original
+    # A rewrite moves the checkpoint to a synthetic interval. Earlier
+    # condensed work and both its linked and Turn-only aliases still belong.
+    tail = await _turn(engine, transcript, session, 'new tail')
+    await _condense(transcript, session, 'unrelated checkpoint')
+    assert groups() == original
+    edited = await save(ready, session, change(tail.row_id, 'corrected tail'))
+    assert edited['ok'] and groups() == original
+    from tests.fixtures import restore_rc8
+    from core.agent_core.harness.projection import context_view
+
+    version = _capture(engine, session)
+    assert version.id == edited['version_id']
+    doc, entries = restore_rc8.decode(version.id, version.body)
+    assert doc['rewrite']['removed'] == [tail.row_id] and lead.row_id in doc['activity']
+    assert doc['activity_events'] and context_view(entries).messages == (await _view(transcript, session)).messages
+    assert (await back(ready, session, edited['saved_point_id'], monkeypatch))['ok']
     assert groups() == original

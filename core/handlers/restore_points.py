@@ -69,7 +69,7 @@ def _read(conn, sid, point_id, busy):
             # selected version is verified separately; writes still fail closed.
             logger.warning("Live context comparison unavailable: %s", type(error).__name__)
     for row in rows:
-        row["current"] = bool(current and current.id == row["version_id"])
+        row["current"] = bool(current and current.matches(row["version_id"]))
     result = {"present_is_point": any(row["current"] for row in rows), "busy_reason": "busy" if busy else None}
     if not target:
         return {**result, "points": rows}

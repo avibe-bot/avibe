@@ -71,9 +71,9 @@ def bump_display(conn: Connection, sid: str | None) -> None:
     # A PK seek under BEGIN IMMEDIATE, not a count over the Session's lifetime.
     # Even an in-place promotion can change membership with no new context_seq.
     if sid and conn.exec_driver_sql(
-        "SELECT 1 FROM state_meta WHERE key=? AND value_json='true'", (SETTING_KEY,)
-    ).first() and conn.exec_driver_sql(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_display_heads'"
+    ).first() and conn.exec_driver_sql(
+        "SELECT 1 FROM state_meta WHERE key=? AND value_json='true'", (SETTING_KEY,)
     ).first():
         conn.exec_driver_sql(
             "INSERT INTO context_display_heads SELECT id,1 FROM agent_sessions WHERE id=? AND agent_backend='vibey' "
