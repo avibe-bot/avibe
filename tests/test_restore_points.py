@@ -487,6 +487,7 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
         return [m["text"] for m in client.get(listing_path, **options).get_json()["messages"]]
     assert texts() == ["private fixture body"]
     assert client.put(SETTING, json={"enabled": False}, **options).status_code == 200
+    assert client.get(bootstrap, **options).get_json()["restore_points"]["return_available"] is False
     assert client.post(path + "/return", json=payload, **options).get_json()["code"] == "feature_off"
     assert texts() == ["private fixture body"]
     assert client.put(SETTING, json={"enabled": True}, **options).status_code == 200
@@ -496,7 +497,10 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     assert client.delete(path + "/" + receipt["saved_point_id"], **options).get_json()["ok"]
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(status="archived"))
-    assert client.get(path, **options).get_json()["points"][0]["id"] == pid
+    archived = client.get(path, **options).get_json()
+    assert archived["points"][0]["id"] == pid and not archived.get("return_available")
+    assert client.get(bootstrap, **options).get_json()["restore_points"]["return_available"] is False
+    assert client.post(path + "/return", json=payload, **options).get_json()["code"] == "archived"
     for method, url in ((client.post, path), (client.patch, path + "/" + pid), (client.delete, path + "/" + pid)):
         assert method(url, json={"label": "test"}, **options).get_json()["code"] == "archived"
     with engine.begin() as conn:
