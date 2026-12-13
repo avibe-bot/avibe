@@ -888,7 +888,7 @@
       },
       "switchModel": {
         "title": "切换对话模型",
-        "description": "在对话中打开模型选择器，快速切换模型和思考强度。"
+        "description": "在对话中打开模型选择器，快速切换模型和推理强度。"
       },
       "showPageAnnotation": {
         "title": "Show Page 标注模式",
@@ -3782,7 +3782,7 @@
           "modelEmpty": "还没有可用的 Vibey 模型，请先在「模型」中配置。",
           "modelLoadFailed": "加载模型列表失败，请重试。",
           "modelCustomHint": "已保存的模型不在当前列表里。可以继续使用，也可以重新选择。",
-          "effortLabel": "思考深度",
+          "effortLabel": "推理强度",
           "effortDefault": "默认",
           "promptTitle": "改写要求",
           "promptCount": "{{current}}/{{max}}",
@@ -3813,7 +3813,7 @@
           "invalid_source_filter_simple": "简单模式配置格式无效，请检查后重试。",
           "invalid_source_filter_tools": "所选工具无效或重复，请重新勾选。",
           "invalid_source_filter_model": "改写模型名称无效，请重新选择。",
-          "invalid_source_filter_effort": "所选思考深度无效，请重新选择。",
+          "invalid_source_filter_effort": "所选推理强度无效，请重新选择。",
           "invalid_source_filter_prompt": "改写要求不能超过 2000 个字符。",
           "invalid_source_filter_on_failure": "失败处理方式无效，请重新选择。",
           "invalid_parameter": "参数无效，请检查后重试。",
@@ -5986,7 +5986,7 @@
     },
     "create": {
       "title": "新建 Agent",
-      "body": "选择后端,命名 Agent,微调模型与 Effort。后端在创建后不可更改。",
+      "body": "选择后端,命名 Agent,微调模型与推理强度。后端在创建后不可更改。",
       "backend": "后端",
       "name": "名称",
       "namePlaceholder": "Agent 名称（例如 reviewer）",
@@ -5994,9 +5994,9 @@
       "descriptionPlaceholder": "这个 Agent 用来做什么…",
       "model": "模型",
       "modelPlaceholder": "例如 claude-sonnet-4-6",
-      "effort": "Effort",
-      "effortRefused": "当前没有供应商支持 {{effort}}，Agent 未创建。请确认 Effort 后重新创建。",
-      "effortUnconfirmed": "模型网关暂时无法确认 Effort，Agent 未创建。请重试。",
+      "effort": "推理强度",
+      "effortRefused": "当前没有供应商支持 {{effort}}，Agent 未创建。请确认推理强度后重新创建。",
+      "effortUnconfirmed": "模型网关暂时无法确认推理强度，Agent 未创建。请重试。",
       "systemPrompt": "系统提示词",
       "systemPromptHint": "可选",
       "systemPromptPlaceholder": "可选。会拼接到使用本 Agent 的每一段对话前。",
@@ -6807,7 +6807,7 @@
       "agent": "Agent",
       "sheetTitle": "Agent 与模型",
       "model": "模型",
-      "effort": "思考强度",
+      "effort": "推理强度",
       "effortDefault": "默认",
       "effortDefaultHint": "使用模型自己的设置",
       "effortDefaultNamed": "默认（{{effort}}）",
