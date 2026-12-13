@@ -401,7 +401,21 @@ def test_hybrid_fts_routing_selective_high_frequency_and_budget_fallback(engine,
                 msg_id=f"r_{i:04d}",
             )
         # Bury a high-frequency term behind non-matching assistant rows in a newer session.
+        # Seed 25 searchable matches in an archived session so FTS sees > 20 hits
+        # (non-searchable assistant rows are no longer FTS-indexed), routing the query
+        # to K-way where the 70 newer assistant rows exhaust the 32-row scan budget.
         _seed_session(conn, scope, "ses_buried", "Buried")
+        _seed_session(conn, scope, "ses_buried_archived", "Buried Archived", status="archived")
+        for i in range(25):
+            _insert_msg(
+                conn,
+                scope,
+                "ses_buried_archived",
+                "user",
+                f"buriedterm archived match {i}",
+                f"2026-09-01T10:00:{i:02d}.000000Z",
+                msg_id=f"b_arch_{i:04d}",
+            )
         for i in range(70):
             _insert_msg(
                 conn,

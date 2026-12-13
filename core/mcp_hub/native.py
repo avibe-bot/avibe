@@ -16,10 +16,12 @@ the Codex transport and :func:`opencode_disabled_mcp`.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -64,29 +66,166 @@ def antigravity_path() -> Path:
 # ---------------------------------------------------------------------------
 
 
-def _unreadable(source: str, path: Path, exc: Exception) -> McpHubError:
-    return McpHubError("invalid_native_config", f"{source} config {path} could not be parsed: {type(exc).__name__}")
+_LOAD_CACHE_MAX_ENTRIES = 64
+_LOAD_CACHE_LOCK = threading.Lock()
+# Bounded LRU cache keyed by (source, resolved_path, mtime_ns, size, ino).
+# Stores either (parsed_dict, None) or (None, (error_type, error_message)).
+_LOAD_CACHE: OrderedDict[
+    tuple[str, str, int, int, int],
+    tuple[dict[str, Any] | None, tuple[str, str] | None],
+] = OrderedDict()
+# Tracks the last unreadable fingerprint logged by read_all() per (source, path)
+# so repeated polls against an unchanged malformed file log WARNING only once.
+_LOGGED_UNREADABLE: OrderedDict[tuple[str, str], tuple[Any, ...]] = OrderedDict()
 
 
-def _load(source: str) -> tuple[Path, dict[str, Any]]:
-    path = {
+def _source_path(source: str) -> Path:
+    return {
         CLAUDE: claude_path,
         CODEX: codex_path,
         OPENCODE: opencode_path,
         ANTIGRAVITY: antigravity_path,
     }[source]()
+
+
+def _cache_put(
+    cache_key: tuple[str, str, int, int, int],
+    data: dict[str, Any] | None,
+    error_info: tuple[str, str] | None,
+) -> None:
+    with _LOAD_CACHE_LOCK:
+        _LOAD_CACHE[cache_key] = (data, error_info)
+        _LOAD_CACHE.move_to_end(cache_key)
+        while len(_LOAD_CACHE) > _LOAD_CACHE_MAX_ENTRIES:
+            _LOAD_CACHE.popitem(last=False)
+
+
+def _invalidate_cache_for(source: str, path: Path) -> None:
     try:
-        text = path.read_text(encoding="utf-8")
+        resolved_str = str(path.resolve())
+    except OSError:
+        resolved_str = str(path)
+    path_str = str(path)
+    with _LOAD_CACHE_LOCK:
+        stale = [key for key in _LOAD_CACHE if key[0] == source and key[1] in (resolved_str, path_str)]
+        for key in stale:
+            _LOAD_CACHE.pop(key, None)
+        _LOGGED_UNREADABLE.pop((source, path_str), None)
+
+
+def _clear_logged_unreadable(source: str, path_str: str) -> None:
+    with _LOAD_CACHE_LOCK:
+        _LOGGED_UNREADABLE.pop((source, path_str), None)
+
+
+def _should_log_unreadable(source: str, fingerprint: tuple[Any, ...]) -> bool:
+    if len(fingerprint) < 2:
+        return True
+    slot = (source, str(fingerprint[1]))
+    with _LOAD_CACHE_LOCK:
+        if _LOGGED_UNREADABLE.get(slot) == fingerprint:
+            _LOGGED_UNREADABLE.move_to_end(slot)
+            return False
+        _LOGGED_UNREADABLE[slot] = fingerprint
+        _LOGGED_UNREADABLE.move_to_end(slot)
+        while len(_LOGGED_UNREADABLE) > _LOAD_CACHE_MAX_ENTRIES:
+            _LOGGED_UNREADABLE.popitem(last=False)
+        return True
+
+
+def _unreadable(source: str, path: Path, exc: Exception) -> McpHubError:
+    return McpHubError("invalid_native_config", f"{source} config {path} could not be parsed: {type(exc).__name__}")
+
+
+def _with_fingerprint(err: McpHubError, fingerprint: tuple[Any, ...]) -> McpHubError:
+    err._native_error_fingerprint = fingerprint  # type: ignore[attr-defined]
+    return err
+
+
+def _load(source: str) -> tuple[Path, dict[str, Any]]:
+    """Return ``(path, parsed_dict)`` for ``source``, stat-cached across unchanged reads.
+
+    Callers inside this module must treat the returned dict as read-only so cached
+    entries cannot be mutated across polls.
+    """
+    path = _source_path(source)
+    path_str = str(path)
+    try:
+        st = path.stat()
     except FileNotFoundError:
+        _clear_logged_unreadable(source, path_str)
         return path, {}
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise _unreadable(source, path, exc) from None
+    except (OSError, ValueError) as exc:
+        err = _unreadable(source, path, exc)
+        raise _with_fingerprint(
+            err, (source, path_str, "stat", type(exc).__name__, getattr(exc, "errno", None))
+        ) from None
+
+    try:
+        resolved_str = str(path.resolve())
+    except OSError:
+        resolved_str = path_str
+    cache_key = (source, resolved_str, st.st_mtime_ns, st.st_size, st.st_ino)
+
+    with _LOAD_CACHE_LOCK:
+        cached = _LOAD_CACHE.get(cache_key)
+        if cached is not None:
+            _LOAD_CACHE.move_to_end(cache_key)
+    if cached is not None:
+        cached_data, cached_err = cached
+        if cached_err is not None:
+            err = McpHubError(cached_err[0], cached_err[1])
+            raise _with_fingerprint(err, (source, path_str, cache_key))
+        assert cached_data is not None
+        _clear_logged_unreadable(source, path_str)
+        return path, cached_data
+
+    fst = st
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            fst = os.fstat(handle.fileno())
+            text = handle.read()
+    except FileNotFoundError:
+        _clear_logged_unreadable(source, path_str)
+        return path, {}
+    except OSError as exc:
+        # Do not cache OS-level read failures (e.g. PermissionError) because
+        # chmod / transient OS errors do not alter (mtime_ns, size, ino).
+        err = _unreadable(source, path, exc)
+        raise _with_fingerprint(
+            err,
+            (
+                source,
+                path_str,
+                "io",
+                st.st_mtime_ns,
+                st.st_size,
+                st.st_ino,
+                st.st_mode,
+                type(exc).__name__,
+                exc.errno,
+            ),
+        ) from None
+    except (UnicodeDecodeError, ValueError) as exc:
+        final_key = (source, resolved_str, fst.st_mtime_ns, fst.st_size, fst.st_ino)
+        err = _unreadable(source, path, exc)
+        _cache_put(final_key, None, (err.type, err.message))
+        raise _with_fingerprint(err, (source, path_str, final_key)) from None
+
+    final_key = (source, resolved_str, fst.st_mtime_ns, fst.st_size, fst.st_ino)
     try:
         data = _parse(source, text)
     except Exception as exc:
-        raise _unreadable(source, path, exc) from None
+        err = _unreadable(source, path, exc)
+        _cache_put(final_key, None, (err.type, err.message))
+        raise _with_fingerprint(err, (source, path_str, final_key)) from None
     if not isinstance(data, dict):
-        raise _unreadable(source, path, TypeError("not an object"))
+        err = _unreadable(source, path, TypeError("not an object"))
+        _cache_put(final_key, None, (err.type, err.message))
+        raise _with_fingerprint(err, (source, path_str, final_key)) from None
+
+    _cache_put(final_key, data, None)
+    _clear_logged_unreadable(source, path_str)
     return path, data
 
 
@@ -251,7 +390,9 @@ def read_all() -> dict[str, NativeServer]:
             path, data = _load(source)
         except McpHubError as exc:
             # An unparseable file hides only its own servers and is never rewritten.
-            logger.warning("%s", exc.message)
+            fingerprint = getattr(exc, "_native_error_fingerprint", None)
+            if fingerprint is None or _should_log_unreadable(source, fingerprint):
+                logger.warning("%s", exc.message)
             continue
         for name, entry in _servers(source, data).items():
             if name in servers:
@@ -313,7 +454,7 @@ def read_project(root: Path) -> dict[str, NativeServer]:
                     raise McpHubError("invalid_definition", f"{source} entry {name!r} is not an object.")
                 if not _native_enabled(source, entry):
                     continue
-                raw = _READERS[source](entry)
+                raw = copy.deepcopy(_READERS[source](entry))
                 if isinstance(raw.get("cwd"), str) and raw["cwd"].strip():
                     raw["cwd"] = _resolve_cwd(path, raw["cwd"])
                 definition = definition_from_provider(str(name), raw)
@@ -322,7 +463,16 @@ def read_project(root: Path) -> dict[str, NativeServer]:
                     raw["cwd"] = str(root)
                 result[str(name)] = NativeServer(str(name), source, path, definition, None, "cwd" in entry, True, raw)
             except McpHubError as exc:
-                result[str(name)] = NativeServer(str(name), source, path, None, exc, isinstance(entry, dict) and "cwd" in entry, True, entry if isinstance(entry, dict) else None)
+                result[str(name)] = NativeServer(
+                    str(name),
+                    source,
+                    path,
+                    None,
+                    exc,
+                    isinstance(entry, dict) and "cwd" in entry,
+                    True,
+                    copy.deepcopy(entry) if isinstance(entry, dict) else None,
+                )
 
     # Claude local scope is keyed by canonical project root.
     try:
@@ -509,6 +659,7 @@ def _remove_entry_locked(source: str, name: str, *, path: Optional[Path] = None,
             raise McpHubError("native_config_changed", f"{path} changed while removing {name!r}; try again.")
 
     write_atomic(path, updated, follow_symlinks=True, mode=path.stat().st_mode & 0o777, before_replace=unchanged)
+    _invalidate_cache_for(source, path)
     return True
 
 
@@ -546,7 +697,7 @@ def opencode_disabled_mcp() -> dict[str, Any]:
     except McpHubError:
         return {}
     return {
-        name: {**entry, "enabled": False}
+        name: {**copy.deepcopy(entry), "enabled": False}
         for name, entry in _servers(OPENCODE, data).items()
         if isinstance(entry, dict)
     }
