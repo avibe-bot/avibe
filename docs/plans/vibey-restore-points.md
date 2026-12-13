@@ -161,10 +161,13 @@ Inherited context is not a fork's local message list.
   Session. Saved units include their typed provenance; the host only fills
   missing inputs. Filtering that host by a parent's *current* display set
   would incorrectly remove inputs from forks made before the parent returned.
+- Activity is part of Chat (B2.1, required before B3). Its summary and detail
+  follow the same returned Turns as the conversation. Discarded groups vanish
+  from both reads; the stored rows remain available on return to another point.
 - This is conversation projection, not data erasure or a sandbox for a local
-  shell. It does not roll back Inbox notifications, Activity, work records,
-  delivery, files, tools or independent copies. Turning the setting off does
-  not remove the mask.
+  shell. It does not roll back Inbox notifications, work records, delivery,
+  files, tools or independent copies. Turning the setting off does not remove
+  the mask.
 
 ## ROLLBACK FLOOR
 

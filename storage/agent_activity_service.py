@@ -57,7 +57,7 @@ from core.tool_activity import (
     object_value,
     project_response_summary,
 )
-from storage import agent_events_service, messages_service, tool_activity_service
+from storage import agent_events_service, context_visibility, messages_service, tool_activity_service
 from storage.db import try_read_index
 from storage.models import agent_events, messages, session_turns
 from vibe.message_types import (
@@ -522,7 +522,42 @@ def _classify_message_item(
     }
 
 
-def _terminal_turn_items(conn, session_id: str) -> list[dict[str, Any]]:
+# A physical terminal or trace can close or start a group all by itself. Use the
+# same ownership proof as guarded SQL, not event timestamps or metadata.turn_id.
+_VISIBLE_TURN = """EXISTS (
+    SELECT 1 FROM message_deliveries d JOIN messages m ON m.id = d.message_id
+    WHERE d.id = session_turns.initial_delivery_id AND d.state = 'accepted'
+      AND d.turn_id = session_turns.id AND d.session_id = session_turns.session_id
+      AND m.session_id = d.session_id AND visible_context(m.session_id, m.id, m.context_seq)
+)"""
+
+
+# Compatibility traces can name a response *outside* the message tail. Check
+# every owner before LIMIT and before either reader follows a late alias. No
+# provable owner on a returned branch means no safe chronological fallback.
+def _event_link(column: str, path: str) -> str:
+    return f"CASE WHEN json_valid(agent_events.{column}) THEN json_extract(agent_events.{column}, '$.{path}') END"
+
+
+_SOURCE = _event_link("metadata_json", f"{SOURCE_KEY}.response_id")
+_PRECEDES = _event_link("metadata_json", "precedes_message_id")
+_HOSTED = _event_link("content_json", "hosted.response_id")
+_OWNER = f"coalesce({_SOURCE}, {_PRECEDES}, {_HOSTED})"
+_VISIBLE_EVENT = f"""
+    (agent_events.turn_id IS NULL OR EXISTS (
+        SELECT 1 FROM session_turns WHERE session_turns.id = agent_events.turn_id
+          AND session_turns.session_id = agent_events.session_id AND {_VISIBLE_TURN}
+    )) AND CASE WHEN {_OWNER} IS NULL THEN agent_events.turn_id IS NOT NULL ELSE EXISTS (
+        SELECT 1 FROM messages owner WHERE owner.id = {_OWNER}
+          AND owner.session_id = agent_events.session_id
+          AND owner.id = coalesce({_PRECEDES}, owner.id)
+          AND owner.id = coalesce({_HOSTED}, owner.id)
+          AND visible_context(owner.session_id, owner.id, owner.context_seq)
+    ) END
+"""
+
+
+def _terminal_turn_items(conn, session_id: str, mask) -> list[dict[str, Any]]:
     terminal_items: list[dict[str, Any]] = []
     for turn in conn.execute(
         select(
@@ -534,6 +569,7 @@ def _terminal_turn_items(conn, session_id: str) -> list[dict[str, Any]]:
         .where(session_turns.c.state == "terminal")
         .where(session_turns.c.terminal_outcome != "not_written")
         .where(session_turns.c.terminal_at.is_not(None))
+        .where(text(_VISIBLE_TURN) if mask else True)
         # The Session's latest Turns in index order (``ix_session_turns_session_created``):
         # a Session runs its Turns one at a time, so the latest created are the latest
         # ended, and the scan stops at the window instead of sorting the whole history.
@@ -564,19 +600,24 @@ def _terminal_turn_items(conn, session_id: str) -> list[dict[str, Any]]:
     return terminal_items
 
 
-def _summary_event_rows(
+def _activity_event_rows(
     conn,
     session_id: str,
     *,
+    mask,
     limit: int,
     min_created_at: Optional[str],
+    detail: bool = False,
 ) -> list[dict[str, Any]]:
-    """Bounded, minimal-column read of ``tool_call`` + ``silent_terminal`` events."""
+    """The same two indexed event tails for summary and expansion; only expansion needs bodies."""
     cutoff_clause = "AND created_at >= :cutoff" if min_created_at is not None else ""
+    if mask:
+        cutoff_clause += f" AND ({_VISIBLE_EVENT})"
     params: dict[str, Any] = {"sid": session_id, "limit": limit}
     if min_created_at is not None:
         params["cutoff"] = min_created_at
-    outer_select = """
+    columns = "*" if detail else "id, event_type, turn_id, created_at, metadata_json, content_json"
+    outer_select = "SELECT * FROM (" if detail else """
         SELECT id, event_type, turn_id, created_at, metadata_json,
                CASE WHEN content_json LIKE '%"activity"%'
                          AND json_valid(content_json) = 1
@@ -599,11 +640,11 @@ def _summary_event_rows(
     """
     hinted_sql = text(f"""
         {outer_select}
-            SELECT id, event_type, turn_id, created_at, metadata_json, content_json
+            SELECT {columns}
             FROM agent_events INDEXED BY {_EVENT_TAIL_INDEX}
             WHERE session_id = :sid AND event_type = 'tool_call' {cutoff_clause}
             UNION ALL
-            SELECT id, event_type, turn_id, created_at, metadata_json, content_json
+            SELECT {columns}
             FROM agent_events INDEXED BY {_EVENT_TAIL_INDEX}
             WHERE session_id = :sid AND event_type = 'silent_terminal' {cutoff_clause}
             ORDER BY created_at DESC, id DESC LIMIT :limit
@@ -665,6 +706,10 @@ def _summary_event_rows(
             .order_by(agent_events.c.created_at.desc(), agent_events.c.id.desc())
             .limit(limit)
         )
+        if detail:
+            fallback = fallback.with_only_columns(agent_events)
+        if mask:
+            fallback = fallback.where(text(_VISIBLE_EVENT))
         if min_created_at is not None:
             fallback = fallback.where(agent_events.c.created_at >= min_created_at)
         rows = [dict(row) for row in conn.execute(fallback).mappings().all()]
@@ -721,7 +766,8 @@ def _extra_summary_responses(conn, session_id: str, response_ids: tuple[str, ...
         return [dict(row) for row in conn.execute(fallback).mappings().all()]
 
 
-def _timeline_summary(conn, session_id: str) -> list[dict[str, Any]]:
+@context_visibility.masked
+def _timeline_summary(conn, session_id: str, *, _mask=None) -> list[dict[str, Any]]:
     """Fast, stateless summary timeline for ``list_turn_groups`` (no text/result hydration).
 
     Produces the exact same group chronology, identities, step counts, anchors,
@@ -771,6 +817,7 @@ def _timeline_summary(conn, session_id: str) -> list[dict[str, Any]]:
         )
         .where(messages.c.session_id == session_id)
         .where(messages.c.type.in_(_RELEVANT_MESSAGE_TYPES))
+        .where(*context_visibility.visible(_mask, messages, context=True))
         .order_by(order_value.desc(), messages.c.id.desc())
         .limit(effective_limit)
     )
@@ -825,9 +872,10 @@ def _timeline_summary(conn, session_id: str) -> list[dict[str, Any]]:
 
     oldest_msg_sort = min((item["sort"] for item in items), default=None)
     events_cutoff = _event_window_cutoff(oldest_msg_sort, min_msg_ts, all_utc_iso)
-    ev_rows = _summary_event_rows(
+    ev_rows = _activity_event_rows(
         conn,
         session_id,
+        mask=_mask,
         limit=EVENT_SCAN_LIMIT,
         min_created_at=events_cutoff,
     )
@@ -973,7 +1021,7 @@ def _timeline_summary(conn, session_id: str) -> list[dict[str, Any]]:
             }
         )
 
-    items.extend(_terminal_turn_items(conn, session_id))
+    items.extend(_terminal_turn_items(conn, session_id, _mask))
     items.sort(key=lambda item: (item["sort"], item["rank"], item.get("order_index", 0), item["id"]))
     return items
 
@@ -990,14 +1038,22 @@ def _timeline(
     tool calls and retaining legacy/non-Vibey trace readers."""
     if not include_text and authorization_context is None:
         return _timeline_summary(conn, session_id)
-    msgs = messages_service.list_session_messages(
-        conn,
-        session_id=session_id,
-        limit=MESSAGE_SCAN_LIMIT,
-        tail=True,
-        types=_RELEVANT_MESSAGE_TYPES,
-        authorization_context=authorization_context,
-    )["messages"]
+    # Keep the existing authorized, masked message reader. Pin its snapshot
+    # through the independent event, projection and terminal reads as well.
+    with conn.begin_nested():
+        msgs = messages_service.list_session_messages(
+            conn,
+            session_id=session_id,
+            limit=MESSAGE_SCAN_LIMIT,
+            tail=True,
+            types=_RELEVANT_MESSAGE_TYPES,
+            authorization_context=authorization_context,
+        )["messages"]
+        return _timeline_detail(conn, session_id, msgs, include_text=include_text)
+
+
+@context_visibility.masked
+def _timeline_detail(conn, session_id: str, msgs, *, include_text: bool, _mask=None) -> list[dict[str, Any]]:
     message_ids = tuple(
         str(message["id"])
         for message in msgs
@@ -1035,13 +1091,21 @@ def _timeline(
     # dropped too.
     oldest_msg_sort = min((item["sort"] for item in items), default=None)
 
-    events = agent_events_service.list_session_events(
-        conn,
-        session_id=session_id,
-        event_types=("tool_call", "silent_terminal"),
-        limit=EVENT_SCAN_LIMIT,
-        newest_first=True,
-    )
+    # Use the same coarse cutoff as the summary on returned branches. It
+    # bounds the two indexed seeks even when all recent traces were discarded.
+    cutoff = None
+    if _mask:
+        cutoff = _event_window_cutoff(
+            oldest_msg_sort,
+            min((item["ts"] for item in items), default=None),
+            all(_is_utc_iso_timestamp(row.get("created_at")) for row in (*msgs, *items)),
+        )
+    events = [
+        agent_events_service._row_to_payload(conn, row)
+        for row in _activity_event_rows(
+            conn, session_id, mask=_mask, limit=EVENT_SCAN_LIMIT, min_created_at=cutoff, detail=True,
+        )
+    ]
     events = _project_native_traces(conn, session_id, events, message_ids)
     projection_ids = set(message_ids)
     # Validate bounded transitional aliases even when their source just fell out
@@ -1116,7 +1180,7 @@ def _timeline(
                 **{key: value for key, value in facts.items() if key in ACTIVITY_FIELDS},
             }
         )
-    items.extend(_terminal_turn_items(conn, session_id))
+    items.extend(_terminal_turn_items(conn, session_id, _mask))
     # Canonical steps supply their response anchor and block order explicitly;
     # legacy rows retain decoded emission order. Rank only breaks phase ties.
     items.sort(key=lambda item: (item["sort"], item["rank"], item.get("order_index", 0), item["id"]))
