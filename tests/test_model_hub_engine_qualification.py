@@ -1252,3 +1252,22 @@ def test_trusted_channel_prepare_reads_untrusted_artifacts_and_uploads_new_trust
     assert "REHEARSAL_RUN_ID: ${{ inputs.rehearsal_run_id }}" in text
     assert "persist-credentials: false" in text
     assert "secrets." not in json.dumps(workflow["jobs"]["prepare"])
+
+
+def test_hosted_wire_runs_native_responses_loopback_regression_on_candidate() -> None:
+    workflow = _workflow()
+    steps = workflow["jobs"]["hosted-wire"]["steps"]
+    step = next(
+        item for item in steps if item.get("name") == "Run native Responses loopback regression on the candidate"
+    )
+    run = step["run"]
+    assert "scripts/model_hub_engine_qualification.py local-manifest" in run
+    assert '--manifest "$candidate_dir/model-hub-engine-manifest.json"' in run
+    assert '--asset-dir "$RUNNER_TEMP/candidate-assets"' in run
+    assert "bash scripts/ci_loopback_only.sh python -m pytest -m e2e_model_hub" in run
+    assert "tests/e2e/test_model_hub_native_responses_e2e.py" in run
+    assert "tests/e2e/test_model_hub_native_responses_e2e.py" in qualification.HARNESS_FILES
+    upload_idx = next(i for i, item in enumerate(steps) if item.get("name") == "Upload hosted-wire evidence")
+    native_idx = steps.index(step)
+    assert native_idx < upload_idx
+

@@ -94,6 +94,7 @@ HARNESS_FILES = (
     "scripts/model_hub_hosted_wire_gate.py",
     "scripts/release_asset_download.py",
     "tests/e2e/test_model_hub_engine_hosted_passthrough.py",
+    "tests/e2e/test_model_hub_native_responses_e2e.py",
 )
 
 # Frozen harness file lists for reviewed producer revisions pinned before later
