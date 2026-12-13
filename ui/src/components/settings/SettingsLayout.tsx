@@ -268,13 +268,11 @@ export const SettingsLayout: React.FC = () => {
   const [channelSettingsVisible, setChannelSettingsVisible] = useState(false);
   const atRoot = location.pathname === '/settings' || location.pathname === '/settings/';
   const isModelHub = pathMatches(location.pathname, '/settings/models');
-  const currentSettingsPath = normalizedSettingsPath(location.pathname);
-  const isSourceFilterFluid = currentSettingsPath === '/settings/experimental/source-filter'
-    || pathMatches(location.pathname, '/settings/experimental/source-filter/log');
+  const isSourceFilterLogFluid = pathMatches(location.pathname, '/settings/experimental/source-filter/log');
   // Settings is a standalone page: ordinary sections use one 944px outer
   // frame with an 880px content column after 32px desktop padding. Model Hub
-  // and the source-filter / rewrite-log workspace keep the full route-pane width.
-  const isFluidContent = isModelHub || isSourceFilterFluid;
+  // and the rewrite-log page keep the full route-pane width.
+  const isFluidContent = isModelHub || isSourceFilterLogFluid;
 
   useEffect(() => {
     if (!capabilities.can_manage_instance) return;

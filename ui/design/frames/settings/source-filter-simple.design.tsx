@@ -422,7 +422,7 @@ const designFrames: FrameSpec[] = frames([
   {
     name: 'phone-simple-filled',
     title: '手机 · 信息茧房 · 简单模式（已填写）',
-    ...phone(2580),
+    ...phone(2720),
     status: 'shipped',
     route: '/settings/experimental/source-filter',
     fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),
@@ -431,7 +431,7 @@ const designFrames: FrameSpec[] = frames([
   {
     name: 'phone-simple-empty',
     title: '手机 · 信息茧房 · 简单模式（首次进入空状态）',
-    ...phone(2680),
+    ...phone(2580),
     status: 'shipped',
     route: '/settings/experimental/source-filter',
     fixtures: simpleFixtures(SIMPLE_EMPTY_STATUS, { emptyLog: true }),
@@ -494,9 +494,9 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'desktop-simple-filled',
-    title: '桌面 · 信息茧房 · 简单模式（左表单 + 右实时最近改写对照）',
+    title: '桌面 · 信息茧房 · 简单模式（已填写）',
     width: 1440,
-    height: 2440,
+    height: 2380,
     status: 'shipped',
     route: '/settings/experimental/source-filter',
     fixtures: simpleFixtures(SIMPLE_FILLED_STATUS),

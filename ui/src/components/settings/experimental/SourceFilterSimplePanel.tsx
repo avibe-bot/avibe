@@ -1,8 +1,8 @@
 // Simple-mode configuration panel for Settings › Experimental › Information cocoon.
 // Covers tools (including conditional x_search), Vibey model + effort picker,
 // rewrite prompt (<=2000 chars + fixed rules disclosure), failure policy,
-// rewrite log summary row, sticky save bar with field-specific 400 error mapping,
-// timing note, and honest non-lock limit.
+// quiet rewrite log link row, sticky save bar with field-specific 400 error mapping,
+// and timing footnote.
 import React, { useMemo, useState } from 'react';
 import clsx from 'clsx';
 import { Link } from 'react-router-dom';
@@ -13,22 +13,11 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  FileText,
-  Info,
   Loader2,
   Shield,
-  Trash2,
 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { SettingsPanel } from '../SettingsPrimitives';
 import {
   formatRewriteLogBytes,
@@ -59,11 +48,9 @@ export interface SourceFilterSimplePanelProps {
   errorCode: string | null;
   logSummary: { count: number; bytes: number; maxDays: number } | null;
   logUnavailable?: boolean;
-  clearingLog?: boolean;
   defaultModelPickerOpen?: boolean;
   defaultRulesExpanded?: boolean;
   onSaveSimple: (next: SourceFilterSimpleConfig) => Promise<boolean>;
-  onClearLog: () => Promise<boolean>;
 }
 
 export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = ({
@@ -72,11 +59,9 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
   errorCode,
   logSummary,
   logUnavailable = false,
-  clearingLog = false,
   defaultModelPickerOpen = false,
   defaultRulesExpanded = false,
   onSaveSimple,
-  onClearLog,
 }) => {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<SourceFilterSimpleConfig>(() => ({
@@ -85,8 +70,6 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
   }));
   const [rulesOpen, setRulesOpen] = useState(defaultRulesExpanded);
   const [justSaved, setJustSaved] = useState(false);
-  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
-  const [clearError, setClearError] = useState(false);
 
   // Sync draft when server-stored simple config updates (e.g. after save or reload).
   const serverKey = useMemo(
@@ -131,20 +114,7 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
     }
   };
 
-  const handleConfirmClear = async () => {
-    setClearError(false);
-    const ok = await onClearLog();
-    if (ok) {
-      setClearConfirmOpen(false);
-    } else {
-      setClearError(true);
-    }
-  };
-
   const errorMessage = mapSourceFilterError(errorCode, t);
-  const logCount = logSummary?.count ?? 0;
-  const logBytes = logSummary?.bytes ?? 0;
-  const canClearLog = !clearingLog && (logCount > 0 || logBytes > 0 || logUnavailable);
   const logSummaryLine = logUnavailable
     ? t('settings.experimental.sourceFilter.log.summaryUnavailable')
     : logSummary && logSummary.count > 0
@@ -349,40 +319,20 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
         </div>
       </SettingsPanel>
 
-      {/* 5. Rewrite log summary row */}
+      {/* 5. Quiet rewrite log link row */}
       <SettingsPanel
+        variant="preference"
         title={t('settings.experimental.sourceFilter.log.title')}
-        description={t('settings.experimental.sourceFilter.log.storageHint')}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
-          <div className="flex min-w-0 items-center gap-2 text-[13px] text-foreground">
-            <FileText className="size-4 shrink-0 text-muted" aria-hidden="true" />
-            <span className="truncate">{logSummaryLine}</span>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <Link
-              to="/settings/experimental/source-filter/log"
-              className="inline-flex min-h-10 items-center justify-center rounded-xl border border-border bg-background px-3.5 text-[12.5px] font-medium text-foreground transition hover:bg-wash"
-            >
-              {t('settings.experimental.sourceFilter.log.viewDiff')}
-            </Link>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!canClearLog}
-              onClick={() => {
-                setClearError(false);
-                setClearConfirmOpen(true);
-              }}
-              className="min-h-10 gap-1.5 rounded-xl px-3"
-            >
-              <Trash2 className="size-3.5" aria-hidden="true" />
-              <span>{t('settings.experimental.sourceFilter.log.clear')}</span>
-            </Button>
-          </div>
-        </div>
-      </SettingsPanel>
+        description={logSummaryLine}
+        actions={(
+          <Link
+            to="/settings/experimental/source-filter/log"
+            className="inline-flex min-h-10 items-center justify-center rounded-xl border border-border bg-background px-3.5 text-[12.5px] font-medium text-foreground transition hover:bg-wash"
+          >
+            {t('settings.experimental.sourceFilter.log.view')}
+          </Link>
+        )}
+      />
 
       {/* 6. Error banner + sticky save bar */}
       {errorMessage && (
@@ -435,64 +385,11 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
         </Button>
       </div>
 
-      {/* 7. Real timing footnote + honest non-lock limit */}
-      <div className="space-y-2 rounded-xl border border-border/70 bg-wash/35 px-3.5 py-3 text-[12px] leading-relaxed text-muted">
-        <p className="flex items-start gap-2">
-          <Clock className="mt-0.5 size-3.5 shrink-0 text-muted" aria-hidden="true" />
-          <span>{t('settings.experimental.sourceFilter.simple.timingNote')}</span>
-        </p>
-        <p className="flex items-start gap-2">
-          <Info className="mt-0.5 size-3.5 shrink-0 text-muted" aria-hidden="true" />
-          <span>{t('settings.experimental.sourceFilter.simple.honestLimit')}</span>
-        </p>
-      </div>
-
-      <Dialog
-        open={clearConfirmOpen}
-        onOpenChange={(open) => {
-          setClearConfirmOpen(open);
-          if (!open) setClearError(false);
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t('settings.experimental.sourceFilter.log.clearConfirmTitle')}</DialogTitle>
-            <DialogDescription>
-              {logCount > 0
-                ? t('settings.experimental.sourceFilter.log.clearConfirmBody', { count: logCount })
-                : t('settings.experimental.sourceFilter.log.clearConfirmBodyRetained')}
-            </DialogDescription>
-          </DialogHeader>
-          {clearError && (
-            <p role="alert" className="text-[12.5px] text-destructive-ink">
-              {t('settings.experimental.sourceFilter.log.clearFailed')}
-            </p>
-          )}
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={clearingLog}
-              onClick={() => {
-                setClearError(false);
-                setClearConfirmOpen(false);
-              }}
-            >
-              {t('common.cancel')}
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={clearingLog}
-              onClick={() => void handleConfirmClear()}
-            >
-              {clearingLog
-                ? t('settings.experimental.sourceFilter.log.clearing')
-                : t('settings.experimental.sourceFilter.log.clearConfirmAction')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* 7. Real timing footnote */}
+      <p className="flex items-start gap-2 rounded-xl border border-border/70 bg-wash/35 px-3.5 py-3 text-[12px] leading-relaxed text-muted">
+        <Clock className="mt-0.5 size-3.5 shrink-0 text-muted" aria-hidden="true" />
+        <span>{t('settings.experimental.sourceFilter.simple.timingNote')}</span>
+      </p>
     </div>
   );
 };
