@@ -50,6 +50,7 @@ export interface ContextRewriteMeterProps {
   counts: { deleted: number; edited: number; inserted: number };
   costLine?: string;
   idleLine?: string;
+  dormantNote?: string;
   stale?: boolean;
   totalLabel: string;
 }
@@ -61,6 +62,7 @@ export const ContextRewriteMeter: React.FC<ContextRewriteMeterProps> = ({
   counts,
   costLine,
   idleLine,
+  dormantNote,
   stale = false,
   totalLabel,
 }) => {
@@ -165,6 +167,12 @@ export const ContextRewriteMeter: React.FC<ContextRewriteMeterProps> = ({
         ))}
         <span className="ml-auto tabular-nums">{totalLabel}</span>
       </div>
+
+      {dormantNote && pendingCount > 0 && (
+        <p data-context-dormant-note="" className="text-[11.5px] leading-snug text-muted">
+          {dormantNote}
+        </p>
+      )}
     </section>
   );
 };

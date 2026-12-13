@@ -149,6 +149,9 @@ async def test_detached_public_order_private_search_and_parallel_pair(editor, en
 
 
 async def test_system_rows_are_sources_not_edit_targets(editor, session, tmp_path):
+    global_path = paths.get_vibe_remote_dir() / "AGENTS.md"
+    global_path.write_text("global rules")
+    global_key = "file:" + str(global_path)
     path = tmp_path / "AGENTS.md"
     path.write_text("active rules")
     key = "file:" + str(path)
@@ -157,7 +160,10 @@ async def test_system_rows_are_sources_not_edit_targets(editor, session, tmp_pat
     rows = {row["id"]: row for row in page["blocks"]}
     assert all(row["locked"] and not row["editable"] and row["kind"] == "system" for row in rows.values())
     assert rows["agent-identity"]["origin"] == "builtin" and rows["agent-identity"]["source_kind"] is None
+    assert rows[global_key]["origin"] == "person" and rows[global_key]["source_kind"] == "instruction_file"
+    assert rows[global_key].get("global_file") is True
     assert rows[key]["origin"] == "person" and rows[key]["source_kind"] == "instruction_file"
+    assert not rows[key].get("global_file")
     assert rows[key]["source_path"] == str(path)
     assert rows["agent-instructions"]["source_kind"] == "agent_instructions"
     assert (await request(editor, session, query=str(path)))["blocks"] == [rows[key]]

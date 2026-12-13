@@ -316,10 +316,11 @@ const DEMO_PLAN: ContextEditPlan = {
 
 function editorFixtures(
   detail: ContextRewriteDetailResponse,
-  options: { running?: boolean } = {},
+  options: { running?: boolean; saveEnabled?: boolean } = {},
 ) {
   const sid = options.running ? RUNNING_SESSION_ID : SESSION_ID;
   const title = options.running ? '定价对比整理' : '竞品调研';
+  const saveEnabled = options.saveEnabled ?? false;
   return settingsFixtures({
     '/api/settings/experimental/context-rewrite': { enabled: true },
     [`/api/sessions/${sid}`]: session(sid, 'proj_avibe', title),
@@ -328,9 +329,15 @@ function editorFixtures(
         status: 409,
         headers: { 'Content-Type': 'application/json' },
       })
-      : LIST_RESPONSE,
-    [`POST /api/sessions/${sid}/context-rewrite/detail`]: detail,
-    [`POST /api/sessions/${sid}/context-rewrite/preview-edit`]: PREVIEW_RESPONSE,
+      : { ...LIST_RESPONSE, save_enabled: saveEnabled },
+    [`POST /api/sessions/${sid}/context-rewrite/detail`]: {
+      ...detail,
+      save_enabled: saveEnabled,
+    },
+    [`POST /api/sessions/${sid}/context-rewrite/preview-edit`]: {
+      ...PREVIEW_RESPONSE,
+      save_enabled: saveEnabled,
+    },
   });
 }
 
@@ -533,12 +540,31 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'desktop-context-save-confirm',
-    title: '桌面 · 上下文编辑器 · 保存并生效确认弹窗',
+    title: '桌面 · 上下文编辑器 · 保存并生效确认弹窗（当前上线态：保存尚未开放）',
     width: 1440,
     height: 900,
     status: 'shipped',
     route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
     fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultSelectedId="blk_a1"
+        defaultPlan={DEMO_PLAN}
+        defaultSaveConfirmOpen
+        defaultAutoPointPreviewName="改写前 · 今天 02:31"
+      />,
+    ),
+  },
+  {
+    name: 'desktop-context-save-confirm-enabled',
+    title: '桌面 · 上下文编辑器 · 保存并生效确认弹窗（开放写入后）',
+    width: 1440,
+    height: 900,
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT, { saveEnabled: true }),
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
       <ContextRewritePage

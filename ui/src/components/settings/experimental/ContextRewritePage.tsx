@@ -1115,7 +1115,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   }, [insertPrevNeighbour, t]);
 
   const canOpenSave =
-    counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
+    saveEnabled && counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
 
   const resolvedTitle =
     sessionTitle
@@ -1310,7 +1310,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
           readOnly={runningReadOnly}
           prev={prevNeighbour}
           next={nextNeighbour}
-          costHint={t('settings.experimental.contextRewrite.paneCostHint')}
+          costHint={staleHead ? '' : t('settings.experimental.contextRewrite.paneCostHint')}
           onChangeText={(text) => {
             setPlan((prev) => updateInsertText(prev, activeInsert.tempId, text));
             setSavedNotice(false);
@@ -1370,7 +1370,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
           partEdits={blockEdits}
           deleted={blockDeleted}
           readOnly={runningReadOnly}
-          costHint={t('settings.experimental.contextRewrite.paneCostHint')}
+          costHint={staleHead ? '' : t('settings.experimental.contextRewrite.paneCostHint')}
           onEditPart={(partIndex, nextText, originalText) => {
             setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
             setSavedNotice(false);
@@ -1394,11 +1394,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         readOnly={runningReadOnly}
         prev={prevNeighbour}
         next={nextNeighbour}
-        costHint={
-          staleHead && counts.total > 0
-            ? t('settings.experimental.contextRewrite.stalePaneCostHint', { count: counts.total })
-            : t('settings.experimental.contextRewrite.paneCostHint')
-        }
+        costHint={staleHead ? '' : t('settings.experimental.contextRewrite.paneCostHint')}
         onEditPart={(partIndex, nextText, originalText) => {
           setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
           setSavedNotice(false);
@@ -1777,6 +1773,11 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
               saveEnabled
                 ? t('settings.experimental.contextRewrite.meterIdle')
                 : t('settings.experimental.contextRewrite.saveDormantMeterNote')
+            }
+            dormantNote={
+              !saveEnabled
+                ? t('settings.experimental.contextRewrite.saveDormantNote')
+                : undefined
             }
             stale={staleHead}
             totalLabel={

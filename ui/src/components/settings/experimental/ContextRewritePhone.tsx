@@ -247,7 +247,7 @@ export const PhoneContextList: React.FC<PhoneContextListProps> = ({
 
       <PhoneSectionHead
         label={t('settings.experimental.contextRewrite.sectionConversation')}
-        aside={t('settings.experimental.contextRewrite.conversationOrderAside')}
+        aside={t('settings.experimental.contextRewrite.sectionConversationAside')}
       />
       {conversationRows.length === 0 ? (
         <div className={clsx(CTX_GLASS_CARD, 'mx-3 px-4 py-8 text-center text-[13px] text-muted')}>
@@ -1207,7 +1207,9 @@ export const PhoneSystemSheet: React.FC<PhoneSystemSheetProps> = ({
 
   const ownedSentence =
     groupKey === 'agents_md'
-      ? t('settings.experimental.contextRewrite.ownedPointerFile')
+      ? block.global_file
+        ? t('settings.experimental.contextRewrite.ownedPointerGlobalFile')
+        : t('settings.experimental.contextRewrite.ownedPointerFile')
       : groupKey === 'skills'
         ? t('settings.experimental.contextRewrite.ownedPointerSkills')
         : groupKey === 'mcp'
@@ -1267,7 +1269,7 @@ export const PhoneSystemSheet: React.FC<PhoneSystemSheetProps> = ({
                     : 'border-border bg-surface text-muted',
                 )}
               >
-                {item.label || item.preview.slice(0, 20)}
+                {item.label || formatSystemGroupLabel(groupKey, t)}
               </button>
             );
           })}

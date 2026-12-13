@@ -44,6 +44,7 @@ export type ContextRewriteBlock = {
   source_path?: string | null;
   origin?: ContextSystemOrigin;
   source_kind?: ContextSystemSourceKind | null;
+  global_file?: boolean;
   // Conversation blocks only
   tools?: string[];
 };

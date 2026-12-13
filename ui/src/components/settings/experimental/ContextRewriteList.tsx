@@ -329,7 +329,9 @@ export const ContextRewriteList: React.FC<ContextRewriteListProps> = ({
               const Icon = SYSTEM_GROUP_ICON[group.key];
               const hintKey = isBuiltin
                 ? 'settings.experimental.contextRewrite.groupBuiltinHint'
-                : 'settings.experimental.contextRewrite.groupOwnedHint';
+                : group.key === 'agents_md'
+                  ? 'settings.experimental.contextRewrite.groupAgentsMdHint'
+                  : 'settings.experimental.contextRewrite.groupOwnedHint';
               return (
                 <div
                   key={group.key}
@@ -387,7 +389,7 @@ export const ContextRewriteList: React.FC<ContextRewriteListProps> = ({
                     <ol className="flex flex-col pb-1.5">
                       {group.blocks.map((block, index) => {
                         const selected = block.id === activeId;
-                        const label = block.label || block.preview || block.id;
+                        const label = block.label || formatSystemGroupLabel(group.key, t);
                         return (
                           <li key={block.id}>
                             <button

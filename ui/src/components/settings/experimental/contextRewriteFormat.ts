@@ -10,7 +10,7 @@ export function formatContextTokens(tokens: number, t: TFunction, language: stri
   const isZh = language.toLowerCase().startsWith('zh');
   if (isZh) {
     if (safe >= 10_000) {
-      return t('settings.experimental.contextRewrite.tokensWan', { count: (safe / 10_000).toFixed(1) });
+      return t('settings.experimental.contextRewrite.tokensLarge', { count: (safe / 10_000).toFixed(1) });
     }
     if (safe >= 1_000) {
       return t('settings.experimental.contextRewrite.tokensK', { count: (safe / 1_000).toFixed(1) });
@@ -18,7 +18,7 @@ export function formatContextTokens(tokens: number, t: TFunction, language: stri
     return t('settings.experimental.contextRewrite.tokensExact', { count: safe });
   }
   if (safe >= 10_000) {
-    return t('settings.experimental.contextRewrite.tokensK', { count: Math.round(safe / 1_000).toString() });
+    return t('settings.experimental.contextRewrite.tokensLarge', { count: Math.round(safe / 1_000).toString() });
   }
   if (safe >= 1_000) {
     return t('settings.experimental.contextRewrite.tokensK', { count: (safe / 1_000).toFixed(1) });

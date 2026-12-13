@@ -10,6 +10,7 @@ import { ToastProvider } from '@/context/ToastProvider';
 import { ContextRewritePage } from './ContextRewritePage';
 import { ContextRewriteSessionPickerPage } from './ContextRewriteSessionPickerPage';
 import type { ContextRewriteBlock } from './contextRewriteApi';
+import { formatContextTokens } from './contextRewriteFormat';
 import {
   addInsert,
   buildBackendChanges,
@@ -299,27 +300,101 @@ describe('ContextRewritePage & SessionPicker UI', () => {
     expect(screen.queryByText(/internal\/builtin-rules\/quick-replies\.md/)).toBeNull();
 
     // Expand owned AGENTS.md group and verify read-only pointer with Copy path + Open file (desktop local), no edit textarea.
-    fireEvent.click(screen.getByRole('button', { name: /项目说明 · AGENTS\.md/ }));
+    fireEvent.click(screen.getByRole('button', { name: /说明文件 · AGENTS\.md/ }));
     fireEvent.click(await screen.findByText('Project guidelines'));
     await screen.findByText('Project AGENTS.md body.');
     expect(screen.getByText('复制路径')).toBeTruthy();
     expect(screen.getByText('打开文件')).toBeTruthy();
+    expect(screen.getByText(/停下约半小时后/)).toBeTruthy();
     expect(screen.queryByRole('textbox', { name: '改后文字' })).toBeNull();
 
-    // Edit a conversation block and open Save confirm dialog: Save button disabled when dormant.
+    // Edit a conversation block: Save stays dormant (disabled) and explains preview-only mode.
     fireEvent.click(screen.getByText('First user question'));
     const textarea = await screen.findByRole('textbox', { name: '改后文字' });
     fireEvent.change(textarea, { target: { value: 'Updated user question' } });
 
     await waitFor(() => {
       const trigger = document.querySelector('[data-context-save-trigger]') as HTMLButtonElement | null;
-      expect(trigger?.disabled).toBe(false);
+      expect(trigger?.disabled).toBe(true);
     });
-    fireEvent.click(document.querySelector('[data-context-save-trigger]') as HTMLButtonElement);
-    await screen.findByText('保存并生效？');
-    await screen.findByText('从下一轮起生效。这里没有撤销；想回到改动前，用下面这个存档点。');
-    const confirmBtn = document.querySelector('[data-context-save-confirm]') as HTMLButtonElement;
-    expect(confirmBtn.disabled).toBe(true);
+    expect(screen.getByText(/保存功能尚未开放/)).toBeTruthy();
+  });
+
+  it('distinguishes global instruction files (next turn) from project files (~30 min / condensed) and formats token units and EN plurals', async () => {
+    const globalFileBlock: ContextRewriteBlock = {
+      id: 'file:/Users/demo/.avibe/AGENTS.md',
+      kind: 'system',
+      editable: false,
+      locked: true,
+      origin: 'person',
+      source_kind: 'instruction_file',
+      global_file: true,
+      label: 'Global AGENTS.md',
+      source_path: '/Users/demo/.avibe/AGENTS.md',
+      preview: 'Global rules',
+      chars: 60,
+      estimated_tokens: 680,
+    };
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/sessions/ses_demo') return jsonResponse({ id: 'ses_demo', title: 'Research' });
+      if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: false,
+          blocks: [globalFileBlock],
+          count: 1,
+          next_offset: null,
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: false,
+          id: globalFileBlock.id,
+          kind: 'system',
+          text: 'Global rules body.',
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    const zhI18n = i18n.cloneInstance({ lng: 'zh' });
+    const enI18n = i18n.cloneInstance({ lng: 'en' });
+    expect(formatContextTokens(680, zhI18n.t, 'zh')).toBe('约 680 token');
+    expect(formatContextTokens(1800, zhI18n.t, 'zh')).toBe('约 1.8k token');
+    expect(formatContextTokens(31_000, zhI18n.t, 'zh')).toBe('约 3.1 万 token');
+    expect(formatContextTokens(680, enI18n.t, 'en')).toBe('~680 tokens');
+    expect(formatContextTokens(1800, enI18n.t, 'en')).toBe('~1.8k tokens');
+    expect(formatContextTokens(31_000, enI18n.t, 'en')).toBe('~31k tokens');
+    expect(enI18n.t('settings.experimental.contextRewrite.pendingCount', { count: 1 })).toBe('1 change');
+    expect(enI18n.t('settings.experimental.contextRewrite.pendingCount', { count: 3 })).toBe('3 changes');
+
+    render(
+      <I18nextProvider i18n={enI18n}>
+        <ToastProvider>
+          <ApiProvider>
+            <MemoryRouter initialEntries={['/settings/experimental/source-filter/context/ses_demo']}>
+              <Routes>
+                <Route
+                  path="/settings/experimental/source-filter/context/:sessionId"
+                  element={<ContextRewritePage defaultSelectedId={globalFileBlock.id} />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </ApiProvider>
+        </ToastProvider>
+      </I18nextProvider>,
+    );
+
+    await screen.findByText('Global rules body.');
+    expect(screen.getByText('1 block · ~680 tokens')).toBeTruthy();
+    expect(screen.getByText(/apply on the next turn/)).toBeTruthy();
   });
 
   it('hides Open file on remote browsers and keeps Copy path only for owned instruction files', async () => {
@@ -355,7 +430,7 @@ describe('ContextRewritePage & SessionPicker UI', () => {
 
     renderEditor();
     await screen.findByText('竞品调研');
-    fireEvent.click(screen.getByRole('button', { name: /项目说明 · AGENTS\.md/ }));
+    fireEvent.click(screen.getByRole('button', { name: /说明文件 · AGENTS\.md/ }));
     fireEvent.click(await screen.findByText('Project guidelines'));
     await screen.findByText('Project AGENTS.md body.');
     expect(screen.getByText('复制路径')).toBeTruthy();

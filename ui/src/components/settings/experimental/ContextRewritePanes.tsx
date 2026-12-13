@@ -114,12 +114,15 @@ const PaneHead: React.FC<{
 const PaneFoot: React.FC<{ hint?: React.ReactNode; children?: React.ReactNode }> = ({
   hint,
   children,
-}) => (
-  <div className="mt-auto flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-3 md:px-6">
-    <span className="min-w-0 text-[12px] leading-relaxed text-muted">{hint}</span>
-    {children && <div className="flex shrink-0 items-center gap-2">{children}</div>}
-  </div>
-);
+}) => {
+  if (!hint && !children) return null;
+  return (
+    <div className="mt-auto flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-3 md:px-6">
+      <span className="min-w-0 text-[12px] leading-relaxed text-muted">{hint}</span>
+      {children && <div className="flex shrink-0 items-center gap-2">{children}</div>}
+    </div>
+  );
+};
 
 const SubLabel: React.FC<{
   tone?: 'mint' | 'muted' | 'violet';
@@ -765,7 +768,7 @@ export const ContextLockedPane: React.FC<ContextLockedPaneProps> = ({
   };
 
   if (isBuiltin) {
-    const title = block.label || block.preview || block.id;
+    const title = block.label || formatSystemGroupLabel(groupKey, t);
     // Built-in blocks never expose internal repository file paths.
     return (
       <section
@@ -824,7 +827,9 @@ export const ContextLockedPane: React.FC<ContextLockedPaneProps> = ({
       : block.label || groupTitle;
   const pointerSentence =
     groupKey === 'agents_md'
-      ? t('settings.experimental.contextRewrite.ownedPointerFile')
+      ? block.global_file
+        ? t('settings.experimental.contextRewrite.ownedPointerGlobalFile')
+        : t('settings.experimental.contextRewrite.ownedPointerFile')
       : groupKey === 'skills'
         ? t('settings.experimental.contextRewrite.ownedPointerSkills')
         : groupKey === 'mcp'
