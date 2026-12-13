@@ -1,0 +1,1135 @@
+// Settings › Experimental › Information cocoon › Context rewrite editor
+// Route: /settings/experimental/source-filter/context/:sessionId
+// Desktop renders the nodded 2-pane split (header + meter + 380px block list + open block).
+// Phone renders single-column list -> full-pane detail/edit/insert with sticky save bar.
+// Never logs, persists, or caches block bodies across sessions or page navigations.
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import clsx from 'clsx';
+import { Link, useParams } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Info,
+  Loader2,
+  RefreshCw,
+  TriangleAlert,
+} from 'lucide-react';
+
+import { useAppLaunch } from '@/apps/useAppLaunch';
+import { Button } from '@/components/ui/button';
+import { useApi } from '@/context/ApiContext';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { FilesApiError, fileBrowserErrorMessage, fileMeta } from '@/lib/filesApi';
+import { useIsDesktop } from '@/lib/useIsDesktop';
+import {
+  contextRewriteApi,
+  ContextRewriteApiError,
+  type ContextRewriteBlock,
+  type ContextRewriteDetailResponse,
+  type ContextRewritePreviewResponse,
+} from './contextRewriteApi';
+import {
+  formatBlockRoleLabel,
+  formatContextCostLine,
+  formatContextError,
+  formatContextTokens,
+  formatValidationError,
+} from './contextRewriteFormat';
+import {
+  addInsert,
+  buildBackendChanges,
+  classifySystemBlock,
+  computeMeterChangeAt,
+  EMPTY_EDIT_PLAN,
+  isBlockDeleted,
+  isInsertFirstPosition,
+  markBlocksDeleted,
+  planCounts,
+  projectConversation,
+  reconcilePlanAfterRefresh,
+  removeInsert,
+  resolveInsertAnchor,
+  setPartEdit,
+  toggleBlockDelete,
+  updateInsertText,
+  validatePlan,
+  type ContextEditPlan,
+  type SystemGroupKey,
+} from './contextRewritePlan';
+import {
+  ContextRewriteList,
+  type ContextListFilter,
+  type SystemBlockGroup,
+} from './ContextRewriteList';
+import {
+  ContextRewriteMeter,
+  type ContextMeterSegment,
+} from './ContextRewriteMeter';
+import {
+  ContextEditPane,
+  ContextEmptyPane,
+  ContextInsertEditPane,
+  ContextInsertPane,
+  ContextLoadingPane,
+  ContextLockedPane,
+  ContextToolPairPane,
+} from './ContextRewritePanes';
+import {
+  ContextRewriteSaveDialog,
+  type SaveSummaryItem,
+} from './ContextRewriteSaveDialog';
+
+const PAGE_LIMIT = 50;
+const SEARCH_DEBOUNCE_MS = 220;
+const PREVIEW_DEBOUNCE_MS = 250;
+const LARGE_BLOCK_THRESHOLD_TOKENS = 1000;
+
+const SYSTEM_GROUP_ORDER: readonly SystemGroupKey[] = [
+  'builtin',
+  'agents_md',
+  'skills',
+  'mcp',
+  'custom',
+];
+
+export interface ContextRewritePageProps {
+  /** Optional initial UI states used exclusively by design frames and focused tests. */
+  defaultSelectedId?: string | null;
+  defaultExpandedGroups?: Readonly<Record<string, boolean>>;
+  defaultPlan?: ContextEditPlan;
+  defaultCheckedIds?: readonly string[];
+  defaultInsertAfterId?: string | null;
+  defaultInsertRole?: 'user' | 'assistant';
+  defaultInsertText?: string;
+  defaultSaveConfirmOpen?: boolean;
+  defaultStale?: boolean;
+  defaultAutoPointPreviewName?: string;
+}
+
+export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
+  defaultSelectedId = null,
+  defaultExpandedGroups,
+  defaultPlan,
+  defaultCheckedIds,
+  defaultInsertAfterId = null,
+  defaultInsertRole = 'user',
+  defaultInsertText = '',
+  defaultSaveConfirmOpen = false,
+  defaultStale = false,
+  defaultAutoPointPreviewName,
+}) => {
+  const { t, i18n } = useTranslation();
+  const api = useApi();
+  const isDesktop = useIsDesktop();
+  const { remote } = useInstanceAuthorization();
+  const launchApp = useAppLaunch('deep-link');
+  const { sessionId = '' } = useParams<{ sessionId: string }>();
+  const [openFileError, setOpenFileError] = useState<string | null>(null);
+  const openFileRequestRef = useRef(0);
+  const canOpenLocalFile = isDesktop && !remote;
+
+  const handleOpenOwnedFile = async (filePath: string) => {
+    const request = ++openFileRequestRef.current;
+    setOpenFileError(null);
+    const normalized = filePath.replace(/\\/g, '/');
+    const slash = normalized.lastIndexOf('/');
+    const filename = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+    const rootDir = slash > 0 ? normalized.slice(0, slash) : undefined;
+    try {
+      let mtime: number | null = null;
+      try {
+        mtime = (await fileMeta(filePath)).mtime;
+      } catch (cause) {
+        if (!(cause instanceof FilesApiError) || cause.code !== 'not_found') throw cause;
+      }
+      if (request !== openFileRequestRef.current) return;
+      await launchApp({
+        appId: 'editor',
+        title: filename,
+        params: { path: filePath, filename, ...(rootDir ? { rootDir } : {}), mtime },
+      });
+    } catch (cause) {
+      if (request === openFileRequestRef.current) {
+        setOpenFileError(fileBrowserErrorMessage(cause, t, t('apps.fileBrowser.errors.loadFailed')));
+      }
+    }
+  };
+
+  const [sessionTitle, setSessionTitle] = useState<string>('');
+  const [blocks, setBlocks] = useState<ContextRewriteBlock[]>([]);
+  const [totalCount, setTotalCount] = useState<number>(0);
+  const [nextOffset, setNextOffset] = useState<number | null>(null);
+  const [baseHead, setBaseHead] = useState<string>('');
+  const [restorePointsEnabled, setRestorePointsEnabled] = useState<boolean>(true);
+  const [saveEnabled, setSaveEnabled] = useState<boolean>(false);
+
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
+  const [refreshRequest, setRefreshRequest] = useState<{ nonce: number; preservePlan: boolean }>({
+    nonce: 0,
+    preservePlan: false,
+  });
+  const [loadErrorCode, setLoadErrorCode] = useState<string | null>(null);
+  const [runningReadOnly, setRunningReadOnly] = useState<boolean>(false);
+  const [staleHead, setStaleHead] = useState<boolean>(defaultStale);
+
+  const [query, setQuery] = useState<string>('');
+  const [debouncedQuery, setDebouncedQuery] = useState<string>('');
+  const [filter, setFilter] = useState<ContextListFilter>('all');
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
+    () => ({ ...(defaultExpandedGroups ?? {}) }),
+  );
+
+  const [plan, setPlan] = useState<ContextEditPlan>(() => defaultPlan ?? EMPTY_EDIT_PLAN);
+  const [selectedId, setSelectedId] = useState<string | null>(defaultSelectedId);
+  const [checkedIds, setCheckedIds] = useState<string[]>(() => [...(defaultCheckedIds ?? [])]);
+  const lastClickedConvIdRef = useRef<string | null>(null);
+  const insertCounterRef = useRef<number>(1);
+
+  const [insertDraft, setInsertDraft] = useState<{
+    afterId: string;
+    role: 'user' | 'assistant';
+    text: string;
+  } | null>(() =>
+    defaultInsertAfterId
+      ? { afterId: defaultInsertAfterId, role: defaultInsertRole, text: defaultInsertText }
+      : null,
+  );
+
+  // Active block detail only (never cached across blocks).
+  const [detailState, setDetailState] = useState<{
+    id: string;
+    baseHead: string;
+    detail: ContextRewriteDetailResponse | null;
+    errorCode: string | null;
+  } | null>(null);
+
+  const [previewState, setPreviewState] = useState<{
+    key: string;
+    preview: ContextRewritePreviewResponse | null;
+    errorCode: string | null;
+  } | null>(null);
+
+  const [saveConfirmOpen, setSaveConfirmOpen] = useState<boolean>(defaultSaveConfirmOpen);
+  const [saving, setSaving] = useState<boolean>(false);
+  const [saveErrorCode, setSaveErrorCode] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<boolean>(false);
+
+  const listControllerRef = useRef<AbortController | null>(null);
+  const detailControllerRef = useRef<AbortController | null>(null);
+  const previewControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef<boolean>(true);
+  const hasLoadedOnceRef = useRef<boolean>(false);
+
+  const currentListKey = `${sessionId}::${debouncedQuery}::${refreshRequest.nonce}`;
+  const loading = loadedQueryKey === null;
+  const searching = loadedQueryKey !== null && loadedQueryKey !== currentListKey;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      listControllerRef.current?.abort();
+      detailControllerRef.current?.abort();
+      previewControllerRef.current?.abort();
+    };
+  }, []);
+
+  // Load human-readable session title.
+  useEffect(() => {
+    if (!sessionId) return;
+    let active = true;
+    api
+      .getSession(sessionId)
+      .then((res) => {
+        if (!active) return;
+        const title = res?.title?.trim();
+        setSessionTitle(title || '');
+      })
+      .catch(() => {
+        if (active) setSessionTitle('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, sessionId]);
+
+  // Debounce server-side query.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    listControllerRef.current?.abort();
+    const controller = new AbortController();
+    listControllerRef.current = controller;
+    const isFirstLoad = !hasLoadedOnceRef.current;
+
+    contextRewriteApi
+      .list(
+        sessionId,
+        { offset: 0, limit: PAGE_LIMIT, query: debouncedQuery || undefined },
+        controller.signal,
+      )
+      .then((res) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        hasLoadedOnceRef.current = true;
+        setBlocks(res.blocks);
+        setTotalCount(res.count);
+        setNextOffset(res.next_offset);
+        setBaseHead(res.base_head);
+        setRestorePointsEnabled(res.restore_points_enabled);
+        setSaveEnabled(res.save_enabled);
+        setRunningReadOnly(false);
+        setLoadErrorCode(null);
+        setStaleHead(defaultStale && isFirstLoad);
+        if (refreshRequest.preservePlan) {
+          setPlan((prev) => reconcilePlanAfterRefresh(prev, res.blocks));
+        }
+        setSelectedId((prev) => {
+          if (prev) return prev;
+          if (!isDesktop) return null;
+          const firstConv = res.blocks.find((block) => block.kind !== 'system');
+          return firstConv?.id ?? res.blocks[0]?.id ?? null;
+        });
+        setLoadedQueryKey(currentListKey);
+      })
+      .catch((cause) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+        if (code === 'busy') {
+          setRunningReadOnly(true);
+          setLoadErrorCode(null);
+        } else {
+          setLoadErrorCode(code);
+        }
+        setLoadedQueryKey(currentListKey);
+      });
+
+    return () => controller.abort();
+  }, [currentListKey, debouncedQuery, defaultStale, isDesktop, refreshRequest.preservePlan, sessionId]);
+
+  const handleLoadMore = async () => {
+    if (!sessionId || nextOffset === null || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const res = await contextRewriteApi.list(sessionId, {
+        offset: nextOffset,
+        limit: PAGE_LIMIT,
+        query: debouncedQuery || undefined,
+        base_head: baseHead || undefined,
+      });
+      if (!mountedRef.current) return;
+      setBlocks((prev) => {
+        const seen = new Set(prev.map((block) => block.id));
+        return [...prev, ...res.blocks.filter((block) => !seen.has(block.id))];
+      });
+      setTotalCount(res.count);
+      setNextOffset(res.next_offset);
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+      if (code === 'stale_head') setStaleHead(true);
+      else if (code === 'busy') setRunningReadOnly(true);
+      else setLoadErrorCode(code);
+    } finally {
+      if (mountedRef.current) setLoadingMore(false);
+    }
+  };
+
+  const systemBlocks = useMemo(
+    () => blocks.filter((block) => block.kind === 'system'),
+    [blocks],
+  );
+  const conversationBlocks = useMemo(
+    () => blocks.filter((block) => block.kind !== 'system'),
+    [blocks],
+  );
+
+  const systemGroups = useMemo<SystemBlockGroup[]>(() => {
+    const buckets = new Map<SystemGroupKey, ContextRewriteBlock[]>();
+    for (const block of systemBlocks) {
+      const key = classifySystemBlock(block);
+      const list = buckets.get(key) ?? [];
+      list.push(block);
+      buckets.set(key, list);
+    }
+    return SYSTEM_GROUP_ORDER.flatMap((key) => {
+      const groupBlocks = buckets.get(key);
+      if (!groupBlocks || groupBlocks.length === 0) return [];
+      const totalTokens = groupBlocks.reduce((sum, block) => sum + Math.max(0, block.estimated_tokens), 0);
+      return [{ key, blocks: groupBlocks, totalTokens }];
+    });
+  }, [systemBlocks]);
+
+  const projectedRows = useMemo(
+    () => projectConversation(conversationBlocks, plan),
+    [conversationBlocks, plan],
+  );
+
+  const filteredConversationRows = useMemo(() => {
+    if (filter === 'large') {
+      return projectedRows.filter((row) => row.estimatedTokens >= LARGE_BLOCK_THRESHOLD_TOKENS);
+    }
+    if (filter === 'changed') {
+      return projectedRows.filter((row) => row.change !== null);
+    }
+    return projectedRows;
+  }, [filter, projectedRows]);
+
+  const counts = useMemo(() => planCounts(plan), [plan]);
+  const backendChanges = useMemo(
+    () => buildBackendChanges(conversationBlocks, plan),
+    [conversationBlocks, plan],
+  );
+  const validationError = useMemo(
+    () => (counts.total > 0 ? validatePlan(conversationBlocks, plan, nextOffset !== null) : null),
+    [conversationBlocks, counts.total, nextOffset, plan],
+  );
+
+  // Fetch active block detail (never cached across blocks).
+  const activeBlock = useMemo(
+    () => (selectedId ? blocks.find((block) => block.id === selectedId) ?? null : null),
+    [blocks, selectedId],
+  );
+  const activeInsert = useMemo(
+    () => (selectedId ? plan.inserts.find((ins) => ins.tempId === selectedId) ?? null : null),
+    [plan.inserts, selectedId],
+  );
+
+  useEffect(() => {
+    detailControllerRef.current?.abort();
+    if (!sessionId || !activeBlock || insertDraft) {
+      return;
+    }
+    const controller = new AbortController();
+    detailControllerRef.current = controller;
+
+    contextRewriteApi
+      .detail(sessionId, activeBlock.id, baseHead || undefined, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setDetailState({ id: activeBlock.id, baseHead, detail: res, errorCode: null });
+      })
+      .catch((cause) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+        if (code === 'stale_head') setStaleHead(true);
+        if (code === 'busy') setRunningReadOnly(true);
+        setDetailState({ id: activeBlock.id, baseHead, detail: null, errorCode: code });
+      });
+
+    return () => controller.abort();
+  }, [activeBlock, baseHead, insertDraft, sessionId]);
+
+  const activeDetailState =
+    activeBlock && !insertDraft && detailState?.id === activeBlock.id && detailState.baseHead === baseHead
+      ? detailState
+      : null;
+
+  const previewRequestKey = useMemo(
+    () =>
+      sessionId && backendChanges.length > 0 && !validationError && baseHead && !runningReadOnly
+        ? `${sessionId}::${baseHead}::${JSON.stringify(backendChanges)}`
+        : null,
+    [backendChanges, baseHead, runningReadOnly, sessionId, validationError],
+  );
+
+  // Debounced preview-edit whenever pending changes are valid.
+  useEffect(() => {
+    previewControllerRef.current?.abort();
+    if (!previewRequestKey) {
+      return;
+    }
+    const controller = new AbortController();
+    previewControllerRef.current = controller;
+    const timer = window.setTimeout(() => {
+      contextRewriteApi
+        .previewEdit(sessionId, backendChanges, baseHead, controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted || !mountedRef.current) return;
+          setPreviewState({ key: previewRequestKey, preview: res, errorCode: null });
+          setRestorePointsEnabled(res.restore_points_enabled);
+          setSaveEnabled(res.save_enabled);
+        })
+        .catch((cause) => {
+          if (controller.signal.aborted || !mountedRef.current) return;
+          const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+          if (code === 'stale_head') setStaleHead(true);
+          if (code === 'busy') setRunningReadOnly(true);
+          setPreviewState({ key: previewRequestKey, preview: null, errorCode: code });
+        });
+    }, PREVIEW_DEBOUNCE_MS);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [backendChanges, baseHead, previewRequestKey, sessionId]);
+
+  const preview =
+    previewRequestKey && previewState?.key === previewRequestKey ? previewState.preview : null;
+  const previewErrorCode =
+    previewRequestKey && previewState?.key === previewRequestKey ? previewState.errorCode : null;
+
+  const builtinTokens = useMemo(
+    () =>
+      systemGroups
+        .filter((group) => group.key === 'builtin')
+        .reduce((sum, group) => sum + group.totalTokens, 0),
+    [systemGroups],
+  );
+  const ownedSystemTokens = useMemo(
+    () =>
+      systemGroups
+        .filter((group) => group.key !== 'builtin')
+        .reduce((sum, group) => sum + group.totalTokens, 0),
+    [systemGroups],
+  );
+  const conversationTokens = useMemo(
+    () => conversationBlocks.reduce((sum, block) => sum + Math.max(0, block.estimated_tokens), 0),
+    [conversationBlocks],
+  );
+  const totalTokens = builtinTokens + ownedSystemTokens + conversationTokens;
+
+  const meterSegments = useMemo<ContextMeterSegment[]>(() => {
+    const items: ContextMeterSegment[] = [];
+    if (builtinTokens > 0) {
+      items.push({
+        id: 'locked',
+        label: t('settings.experimental.contextRewrite.meterLocked'),
+        tokens: builtinTokens,
+        tone: 'locked',
+      });
+    }
+    if (ownedSystemTokens > 0) {
+      items.push({
+        id: 'system',
+        label: t('settings.experimental.contextRewrite.meterOwnedSystem'),
+        tokens: ownedSystemTokens,
+        tone: 'system',
+      });
+    }
+    items.push({
+      id: 'conversation',
+      label: t('settings.experimental.contextRewrite.meterConversation'),
+      tokens: Math.max(1, conversationTokens),
+      tone: 'conversation',
+    });
+    return items;
+  }, [builtinTokens, conversationTokens, ownedSystemTokens, t]);
+
+  const changeAt = useMemo(
+    () => computeMeterChangeAt(builtinTokens + ownedSystemTokens, conversationBlocks, plan),
+    [builtinTokens, conversationBlocks, ownedSystemTokens, plan],
+  );
+
+  const costLine = useMemo(() => {
+    if (counts.total === 0) return undefined;
+    if (preview) {
+      return formatContextCostLine(preview.tokens, preview.cost_usd, t, i18n.language);
+    }
+    if (validationError) {
+      return formatValidationError(validationError, t);
+    }
+    if (previewErrorCode) {
+      return formatContextError(previewErrorCode, t);
+    }
+    return t('settings.experimental.contextRewrite.costEstimating');
+  }, [counts.total, i18n.language, preview, previewErrorCode, t, validationError]);
+
+  const summaryMeta = t('settings.experimental.contextRewrite.headerMeta', {
+    count: totalCount || blocks.length,
+    tokens: formatContextTokens(totalTokens, t, i18n.language),
+  });
+
+  const handleToggleGroup = (key: SystemGroupKey) => {
+    setExpandedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const handleSelectConversationRow = (id: string, event: React.MouseEvent<HTMLButtonElement>) => {
+    const isOriginalBlock = conversationBlocks.some((block) => block.id === id);
+    if (!runningReadOnly && isOriginalBlock && (event.metaKey || event.ctrlKey || event.shiftKey)) {
+      event.preventDefault();
+      if (event.shiftKey && lastClickedConvIdRef.current) {
+        const orderedIds = filteredConversationRows
+          .filter((row) => row.kind === 'block')
+          .map((row) => row.id);
+        const start = orderedIds.indexOf(lastClickedConvIdRef.current);
+        const end = orderedIds.indexOf(id);
+        if (start >= 0 && end >= 0) {
+          const [from, to] = start <= end ? [start, end] : [end, start];
+          const range = orderedIds.slice(from, to + 1);
+          setCheckedIds((prev) => Array.from(new Set([...prev, ...range])));
+          return;
+        }
+      }
+      lastClickedConvIdRef.current = id;
+      setCheckedIds((prev) =>
+        prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+      );
+      return;
+    }
+
+    lastClickedConvIdRef.current = isOriginalBlock ? id : null;
+    setInsertDraft(null);
+    setSelectedId(id);
+  };
+
+  const handleSelectSystemBlock = (id: string) => {
+    setInsertDraft(null);
+    setSelectedId(id);
+  };
+
+  const handleDeleteSelected = () => {
+    if (checkedIds.length === 0) return;
+    setPlan((prev) => markBlocksDeleted(prev, checkedIds));
+    setCheckedIds([]);
+    setSavedNotice(false);
+  };
+
+  const handleStartInsertAfter = (afterId: string) => {
+    const firstPos = isInsertFirstPosition(conversationBlocks, plan, afterId);
+    setInsertDraft({ afterId, role: firstPos ? 'user' : 'user', text: '' });
+    setSelectedId(afterId);
+  };
+
+  const handleConfirmInsert = () => {
+    if (!insertDraft || !insertDraft.text.trim()) return;
+    const anchor = resolveInsertAnchor(conversationBlocks, plan, insertDraft.afterId);
+    const firstPos = isInsertFirstPosition(conversationBlocks, plan, insertDraft.afterId);
+    const tempId = `ins_${insertCounterRef.current++}`;
+    const role: 'user' | 'assistant' = firstPos ? 'user' : insertDraft.role;
+    setPlan((prev) =>
+      addInsert(prev, { tempId, before: anchor.before, role, text: insertDraft.text }, anchor.afterInsertTempId),
+    );
+    setInsertDraft(null);
+    setSelectedId(tempId);
+    setSavedNotice(false);
+  };
+
+  const handleDiscard = () => {
+    setPlan(EMPTY_EDIT_PLAN);
+    setCheckedIds([]);
+    setInsertDraft(null);
+    setSaveErrorCode(null);
+    setSavedNotice(false);
+  };
+
+  const handleRefresh = () => {
+    setStaleHead(false);
+    setSaveErrorCode(null);
+    setRefreshRequest((prev) => ({ nonce: prev.nonce + 1, preservePlan: true }));
+  };
+
+  const handleConfirmSave = async () => {
+    if (!sessionId || !baseHead || backendChanges.length === 0 || !saveEnabled || !restorePointsEnabled) {
+      return;
+    }
+    setSaving(true);
+    setSaveErrorCode(null);
+    try {
+      await contextRewriteApi.save(sessionId, baseHead, backendChanges);
+      if (!mountedRef.current) return;
+      setSaveConfirmOpen(false);
+      setPlan(EMPTY_EDIT_PLAN);
+      setCheckedIds([]);
+      setInsertDraft(null);
+      setSavedNotice(true);
+      setRefreshRequest((prev) => ({ nonce: prev.nonce + 1, preservePlan: false }));
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
+      if (code === 'stale_head') {
+        setStaleHead(true);
+        setSaveConfirmOpen(false);
+      } else if (code === 'busy') {
+        setRunningReadOnly(true);
+        setSaveConfirmOpen(false);
+      } else {
+        setSaveErrorCode(code);
+      }
+    } finally {
+      if (mountedRef.current) setSaving(false);
+    }
+  };
+
+  const saveSummaryItems = useMemo<SaveSummaryItem[]>(() => {
+    const items: SaveSummaryItem[] = [];
+    for (const row of projectedRows) {
+      if (!row.change) continue;
+      items.push({
+        id: row.id,
+        kind: row.kind === 'insert' ? row.insert.role : row.block.kind,
+        change: row.change,
+        preview: row.preview,
+      });
+    }
+    return items;
+  }, [projectedRows]);
+
+  // Compute neighbours for the currently selected conversation row or insert slot.
+  const activeProjectedIndex = useMemo(() => {
+    const targetId = insertDraft?.afterId ?? selectedId;
+    if (!targetId) return -1;
+    return projectedRows.findIndex((row) => row.id === targetId);
+  }, [insertDraft?.afterId, projectedRows, selectedId]);
+
+  const prevNeighbour = activeProjectedIndex > 0 ? projectedRows[activeProjectedIndex - 1] : null;
+  const nextNeighbour =
+    activeProjectedIndex >= 0 && activeProjectedIndex < projectedRows.length - 1
+      ? projectedRows[activeProjectedIndex + 1]
+      : null;
+
+  const insertPrevNeighbour = activeProjectedIndex >= 0 ? projectedRows[activeProjectedIndex] : null;
+  const insertNextNeighbour = nextNeighbour;
+
+  const insertAfterLabel = useMemo(() => {
+    if (!insertPrevNeighbour) return '';
+    if (insertPrevNeighbour.kind === 'block' && insertPrevNeighbour.block.kind === 'memo') {
+      return formatBlockRoleLabel('memo', t);
+    }
+    return (
+      insertPrevNeighbour.preview.slice(0, 24)
+      || formatBlockRoleLabel(
+        insertPrevNeighbour.kind === 'insert'
+          ? insertPrevNeighbour.insert.role
+          : insertPrevNeighbour.block.kind,
+        t,
+      )
+    );
+  }, [insertPrevNeighbour, t]);
+
+  const canOpenSave =
+    counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
+
+  const mobileShowingPane = !isDesktop && Boolean(insertDraft || selectedId);
+
+  const renderRightPane = () => {
+    const onBack = !isDesktop
+      ? () => {
+          setInsertDraft(null);
+          setSelectedId(null);
+        }
+      : undefined;
+
+    if (insertDraft) {
+      const firstPos = isInsertFirstPosition(conversationBlocks, plan, insertDraft.afterId);
+      return (
+        <ContextInsertPane
+          afterLabel={insertAfterLabel}
+          role={insertDraft.role}
+          firstPosition={firstPos}
+          text={insertDraft.text}
+          prev={insertPrevNeighbour}
+          next={insertNextNeighbour}
+          onRoleChange={(role) => setInsertDraft((prev) => (prev ? { ...prev, role } : null))}
+          onTextChange={(text) => setInsertDraft((prev) => (prev ? { ...prev, text } : null))}
+          onCancel={() => setInsertDraft(null)}
+          onAdd={handleConfirmInsert}
+          onBack={onBack}
+        />
+      );
+    }
+
+    if (activeInsert) {
+      return (
+        <ContextInsertEditPane
+          insert={activeInsert}
+          readOnly={runningReadOnly}
+          prev={prevNeighbour}
+          next={nextNeighbour}
+          costHint={t('settings.experimental.contextRewrite.paneCostHint')}
+          onChangeText={(text) => {
+            setPlan((prev) => updateInsertText(prev, activeInsert.tempId, text));
+            setSavedNotice(false);
+          }}
+          onRemove={() => {
+            setPlan((prev) => removeInsert(prev, activeInsert.tempId));
+            setSelectedId(null);
+            setSavedNotice(false);
+          }}
+          onStartInsertAfter={() => handleStartInsertAfter(activeInsert.tempId)}
+          onBack={onBack}
+        />
+      );
+    }
+
+    if (!activeBlock) {
+      return <ContextEmptyPane />;
+    }
+
+    if (!activeDetailState || (!activeDetailState.detail && !activeDetailState.errorCode)) {
+      return <ContextLoadingPane onBack={onBack} />;
+    }
+
+    if (activeDetailState.errorCode) {
+      return (
+        <section className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-edge bg-surface/80 p-8 text-center">
+          <AlertCircle className="size-5 text-destructive-ink" aria-hidden="true" />
+          <p className="text-[13px] text-foreground">
+            {formatContextError(activeDetailState.errorCode, t)}
+          </p>
+          <Button type="button" variant="outline" size="xs" onClick={handleRefresh}>
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            {t('settings.experimental.contextRewrite.refresh')}
+          </Button>
+        </section>
+      );
+    }
+
+    const detail = activeDetailState.detail!;
+    if (activeBlock.kind === 'system') {
+      return (
+        <ContextLockedPane
+          block={activeBlock}
+          text={detail.text ?? activeBlock.preview}
+          canOpenFile={canOpenLocalFile}
+          onOpenFile={(path) => void handleOpenOwnedFile(path)}
+          openFileError={openFileError}
+          onBack={onBack}
+        />
+      );
+    }
+
+    const parts = detail.parts ?? [];
+    const blockDeleted = isBlockDeleted(plan, activeBlock.id);
+    const blockEdits = plan.edits[activeBlock.id] ?? {};
+
+    if (activeBlock.kind === 'tool') {
+      return (
+        <ContextToolPairPane
+          block={activeBlock}
+          parts={parts}
+          partEdits={blockEdits}
+          deleted={blockDeleted}
+          readOnly={runningReadOnly}
+          costHint={t('settings.experimental.contextRewrite.paneCostHint')}
+          onEditPart={(partIndex, nextText, originalText) => {
+            setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
+            setSavedNotice(false);
+          }}
+          onToggleDelete={() => {
+            setPlan((prev) => toggleBlockDelete(prev, activeBlock.id));
+            setSavedNotice(false);
+          }}
+          onStartInsertAfter={() => handleStartInsertAfter(activeBlock.id)}
+          onBack={onBack}
+        />
+      );
+    }
+
+    return (
+      <ContextEditPane
+        block={activeBlock}
+        parts={parts}
+        partEdits={blockEdits}
+        deleted={blockDeleted}
+        readOnly={runningReadOnly}
+        prev={prevNeighbour}
+        next={nextNeighbour}
+        costHint={
+          staleHead && counts.total > 0
+            ? t('settings.experimental.contextRewrite.stalePaneCostHint', { count: counts.total })
+            : t('settings.experimental.contextRewrite.paneCostHint')
+        }
+        onEditPart={(partIndex, nextText, originalText) => {
+          setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
+          setSavedNotice(false);
+        }}
+        onToggleDelete={() => {
+          setPlan((prev) => toggleBlockDelete(prev, activeBlock.id));
+          setSavedNotice(false);
+        }}
+        onStartInsertAfter={() => handleStartInsertAfter(activeBlock.id)}
+        onBack={onBack}
+      />
+    );
+  };
+
+  return (
+    <div
+      data-context-rewrite-page=""
+      className={clsx(
+        'page-glow-settings flex min-h-0 flex-1 flex-col gap-3',
+        isDesktop ? 'h-full px-6 pb-5 pt-5' : 'pb-20',
+      )}
+    >
+      {/* Header */}
+      <div className="flex shrink-0 flex-wrap items-end justify-between gap-4">
+        <div className="flex min-w-0 flex-col gap-1">
+          <Link
+            to="/settings/experimental/source-filter/context"
+            className="inline-flex w-fit items-center gap-1 text-[12px] font-medium text-muted hover:text-foreground"
+          >
+            <ArrowLeft className="size-3.5" aria-hidden="true" />
+            {t('settings.experimental.sourceFilter.title')}
+          </Link>
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h1 className="truncate text-[22px] font-bold leading-tight tracking-[-0.3px] text-foreground md:text-[24px]">
+              {sessionTitle
+                || t('settings.experimental.contextRewrite.sessionFallbackTitle', {
+                  suffix: sessionId.slice(-6),
+                })}
+            </h1>
+            {!loading && !loadErrorCode && (
+              <span className="shrink-0 text-[13px] tabular-nums text-muted">{summaryMeta}</span>
+            )}
+          </div>
+        </div>
+
+        <div className="hidden shrink-0 items-center gap-2 md:flex">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-context-discard=""
+            disabled={counts.total === 0}
+            onClick={handleDiscard}
+          >
+            {t('settings.experimental.contextRewrite.discard')}
+          </Button>
+          <Button
+            type="button"
+            variant="brand"
+            size="sm"
+            data-context-save-trigger=""
+            disabled={!canOpenSave}
+            className="px-5"
+            onClick={() => {
+              setSaveErrorCode(null);
+              setSaveConfirmOpen(true);
+            }}
+          >
+            {t('settings.experimental.contextRewrite.saveAndApply')}
+          </Button>
+        </div>
+      </div>
+
+      {/* Stale strip */}
+      {staleHead && (
+        <div
+          role="alert"
+          data-context-stale-strip=""
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/10 px-4 py-2.5 text-[12.5px] text-destructive-ink shadow-elevation-1 md:px-5"
+        >
+          <span className="flex flex-wrap items-center gap-2 font-medium">
+            <TriangleAlert className="size-4 shrink-0" aria-hidden="true" />
+            <span>{t('settings.experimental.contextRewrite.staleBannerTitle')}</span>
+            {counts.total > 0 && (
+              <span className="font-normal text-muted">
+                {t('settings.experimental.contextRewrite.staleBannerKeepEdits', {
+                  count: counts.total,
+                })}
+              </span>
+            )}
+          </span>
+          <Button
+            type="button"
+            variant="destructive"
+            size="xs"
+            data-context-stale-refresh=""
+            className="shrink-0"
+            onClick={handleRefresh}
+          >
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            {t('settings.experimental.contextRewrite.refresh')}
+          </Button>
+        </div>
+      )}
+
+      {/* Running read-only banner */}
+      {runningReadOnly && (
+        <div
+          role="status"
+          data-context-running-banner=""
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-gold/40 bg-gold/10 px-4 py-2.5 text-[12.5px] text-gold-ink"
+        >
+          <span className="flex items-center gap-2 font-medium">
+            <Info className="size-4 shrink-0" aria-hidden="true" />
+            <span>{t('settings.experimental.contextRewrite.errors.busy')}</span>
+          </span>
+          <Button type="button" variant="outline" size="xs" onClick={handleRefresh}>
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            {t('settings.experimental.contextRewrite.refresh')}
+          </Button>
+        </div>
+      )}
+
+      {/* Needs restore points banner */}
+      {!loading && !loadErrorCode && !restorePointsEnabled && (
+        <div
+          role="status"
+          data-context-needs-restore-points=""
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-gold/40 bg-gold/10 px-4 py-2.5 text-[12.5px] text-gold-ink"
+        >
+          <span className="flex items-center gap-2">
+            <TriangleAlert className="size-4 shrink-0" aria-hidden="true" />
+            <span>{t('settings.experimental.contextRewrite.errors.needsRestorePoints')}</span>
+          </span>
+          <Link
+            to="/settings/experimental"
+            className="shrink-0 font-medium text-cyan-ink hover:underline"
+          >
+            {t('settings.experimental.contextRewrite.openExperimentalSettings')}
+          </Link>
+        </div>
+      )}
+
+      {/* Saved notice */}
+      {savedNotice && (
+        <div
+          role="status"
+          className="flex shrink-0 items-center gap-2 rounded-xl border border-mint/35 bg-mint-soft/60 px-4 py-2 text-[12.5px] text-mint-ink"
+        >
+          <Info className="size-4 shrink-0" aria-hidden="true" />
+          <span>{t('settings.experimental.contextRewrite.savedNotice')}</span>
+        </div>
+      )}
+
+      {/* Main body */}
+      {loading ? (
+        <div className="flex flex-1 items-center justify-center gap-2 py-16 text-[13px] text-muted">
+          <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+          <span>{t('settings.experimental.contextRewrite.loadingList')}</span>
+        </div>
+      ) : loadErrorCode ? (
+        <div
+          role="alert"
+          className="flex flex-col items-start gap-3 rounded-xl border border-destructive/35 bg-destructive/10 p-5 text-[13px] text-destructive-ink"
+        >
+          <span className="flex items-center gap-2 font-medium">
+            <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+            <span>{formatContextError(loadErrorCode, t)}</span>
+          </span>
+          <div className="flex items-center gap-3">
+            <Button type="button" variant="outline" size="xs" onClick={handleRefresh}>
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              {t('settings.experimental.contextRewrite.refresh')}
+            </Button>
+            {loadErrorCode === 'feature_off' && (
+              <Link
+                to="/settings/experimental"
+                className="text-[12.5px] font-medium text-cyan-ink hover:underline"
+              >
+                {t('settings.experimental.contextRewrite.openExperimentalSettings')}
+              </Link>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          <ContextRewriteMeter
+            segments={meterSegments}
+            changeAt={changeAt}
+            pendingCount={counts.total}
+            counts={counts}
+            costLine={costLine}
+            idleLine={
+              saveEnabled
+                ? t('settings.experimental.contextRewrite.meterIdle')
+                : t('settings.experimental.contextRewrite.saveDormantMeterNote')
+            }
+            stale={staleHead}
+            totalLabel={t('settings.experimental.contextRewrite.meterTotal', {
+              tokens: formatContextTokens(totalTokens, t, i18n.language),
+            })}
+          />
+
+          {isDesktop ? (
+            <div className="grid min-h-0 flex-1 grid-cols-[380px_minmax(0,1fr)] gap-3">
+              <ContextRewriteList
+                query={query}
+                onQueryChange={setQuery}
+                filter={filter}
+                onFilterChange={setFilter}
+                systemGroups={systemGroups}
+                expandedGroups={expandedGroups}
+                onToggleGroup={handleToggleGroup}
+                conversationRows={filteredConversationRows}
+                activeId={selectedId}
+                checkedIds={checkedIds}
+                readOnly={runningReadOnly}
+                onSelectBlock={handleSelectConversationRow}
+                onSelectSystemBlock={handleSelectSystemBlock}
+                onDeleteSelected={handleDeleteSelected}
+                onClearSelected={() => setCheckedIds([])}
+                ghostAfterId={insertDraft?.afterId ?? null}
+                ghostDraft={insertDraft ? { role: insertDraft.role, text: insertDraft.text } : null}
+                hasMore={nextOffset !== null}
+                loadingMore={loadingMore}
+                onLoadMore={() => void handleLoadMore()}
+                searching={searching}
+              />
+              {renderRightPane()}
+            </div>
+          ) : mobileShowingPane ? (
+            <div className="flex min-h-0 flex-1 flex-col">{renderRightPane()}</div>
+          ) : (
+            <ContextRewriteList
+              query={query}
+              onQueryChange={setQuery}
+              filter={filter}
+              onFilterChange={setFilter}
+              systemGroups={systemGroups}
+              expandedGroups={expandedGroups}
+              onToggleGroup={handleToggleGroup}
+              conversationRows={filteredConversationRows}
+              activeId={selectedId}
+              checkedIds={checkedIds}
+              readOnly={runningReadOnly}
+              onSelectBlock={handleSelectConversationRow}
+              onSelectSystemBlock={handleSelectSystemBlock}
+              onDeleteSelected={handleDeleteSelected}
+              onClearSelected={() => setCheckedIds([])}
+              ghostAfterId={insertDraft?.afterId ?? null}
+              ghostDraft={insertDraft ? { role: insertDraft.role, text: insertDraft.text } : null}
+              hasMore={nextOffset !== null}
+              loadingMore={loadingMore}
+              onLoadMore={() => void handleLoadMore()}
+              searching={searching}
+            />
+          )}
+
+          {/* Mobile sticky bottom save bar */}
+          {!isDesktop && counts.total > 0 && (
+            <div className="fixed inset-x-0 bottom-0 z-20 flex items-center justify-between gap-2 border-t border-border bg-surface/95 px-4 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))] backdrop-blur-xl">
+              <Button type="button" variant="ghost" size="sm" onClick={handleDiscard}>
+                {t('settings.experimental.contextRewrite.discard')}
+              </Button>
+              <Button
+                type="button"
+                variant="brand"
+                size="sm"
+                disabled={!canOpenSave}
+                onClick={() => {
+                  setSaveErrorCode(null);
+                  setSaveConfirmOpen(true);
+                }}
+              >
+                {t('settings.experimental.contextRewrite.saveAndApply')}
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+
+      <ContextRewriteSaveDialog
+        open={saveConfirmOpen}
+        onOpenChange={setSaveConfirmOpen}
+        items={saveSummaryItems}
+        costLine={costLine ?? t('settings.experimental.contextRewrite.costMinimal')}
+        warnings={preview?.warnings ?? []}
+        restorePointsEnabled={restorePointsEnabled}
+        saveEnabled={saveEnabled}
+        saving={saving}
+        errorMessage={saveErrorCode ? formatContextError(saveErrorCode, t) : null}
+        autoPointPreviewName={defaultAutoPointPreviewName}
+        onConfirm={() => void handleConfirmSave()}
+      />
+    </div>
+  );
+};

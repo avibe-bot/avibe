@@ -1,362 +1,430 @@
-// Proposed design frames for Information cocoon Part 3 (上下文改写).
-// All fixtures are clean synthetic demo data (no personal names, hosts, keys, or real prompts).
+// Design frames for Context Rewrite (上下文改写), rendered strictly from shipped
+// components and synthetic fixtures (no kit/ wrappers).
+// Covers: desktop split editor (light + dark), locked built-in rules, locked owned
+// file pointer, tool call + result pair, insert message, save confirmation, stale
+// head strip, multi-select batch bar, running read-only state, session picker,
+// edited conversation/sidebar badges, and phone counterparts.
+import { Route, Routes } from 'react-router-dom';
+
+import { ChatPage } from '@/components/workbench/ChatPage';
 import { ProjectsPage } from '@/components/workbench/ProjectsPage';
-import type { HostedActivity } from '@/lib/hostedActivity';
+import { ContextRewritePage } from '@/components/settings/experimental/ContextRewritePage';
+import { ContextRewriteSessionPickerPage } from '@/components/settings/experimental/ContextRewriteSessionPickerPage';
+import type {
+  ContextRewriteBlock,
+  ContextRewriteDetailResponse,
+  ContextRewriteListResponse,
+  ContextRewritePreviewResponse,
+} from '@/components/settings/experimental/contextRewriteApi';
+import type { ContextEditPlan } from '@/components/settings/experimental/contextRewritePlan';
 
 import { frames, type FrameSpec } from '../../frame';
-import {
-  ContextEditMessageSheet,
-  ContextEditSystemSheet,
-  ContextInsertSheet,
-  ContextRewritePage,
-  ContextSessionPickerPage,
-  ContextToolPairSheet,
-  DesktopContextEditor,
-  DesktopContextSessionPicker,
-  DesktopEditedConversationPage,
-  EditedConversationOverlay,
-  PhoneSessionBadgeOverlay,
-  type ContextBlock,
-  type ContextSessionCandidate,
-  type LockedBuiltinRow,
-  type SystemBlockGroup,
-} from '../../kit/cocoon-context';
-import { fluidSettingsPage } from '../../kit/fluid-settings-layout';
 import { DesktopScreen } from '../../shell/DesktopScreen';
-import { PhoneConversation, PhoneScreen } from '../../shell/PhoneScreen';
+import { PhoneScreen } from '../../shell/PhoneScreen';
 import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, session } from '../../shell/fixtures';
-import { activityGroup, agentSays, chatFixtures, hostedCall, userSays, withChatProviders } from '../chat/fixtures';
+import {
+  agentSays,
+  chatFixtures,
+  userSays,
+  withChatProviders,
+} from '../chat/fixtures';
 import { workbenchFixtures } from '../workbench/fixtures';
 import { settingsFixtures, settingsPage } from './fixtures';
 
-const baseFixtures = settingsFixtures();
 const phone = (height = IPHONE_17_PRO.height) => ({ ...IPHONE_17_PRO, height });
 
-const SESSION_CANDIDATES: readonly ContextSessionCandidate[] = [
-  {
-    id: 'sesc0m8p2r4x1k',
-    title: '竞品调研',
-    scopeLabel: '市场研究',
-    lastActive: '8 分钟前',
-    kind: 'project',
-    edited: true,
-  },
-  {
-    id: 'sesq4n7v2m9k3p',
-    title: '定价对比整理',
-    scopeLabel: '市场研究',
-    lastActive: '刚刚',
-    kind: 'project',
-    running: true,
-  },
-  {
-    id: 'sesw7k3n9v5b2m',
-    title: '行业周报',
-    scopeLabel: '市场研究',
-    lastActive: '2 小时前',
-    kind: 'project',
-  },
-  {
-    id: 'ses_bot_radar',
-    title: '调研雷达',
-    scopeLabel: '伙伴固定会话',
-    lastActive: '昨天 21:15',
-    kind: 'bot',
-  },
+const SESSION_ID = 'sesc0m8p2r4x1k';
+const RUNNING_SESSION_ID = 'sesq4n7v2m9k3p';
+const BASE_HEAD = 'head_demo_001';
+
+// 17 built-in read-only rules for an ordinary Web Vibey Session (synthetic data only).
+const BUILTIN_BLOCKS: ContextRewriteBlock[] = [
+  { id: 'agent-identity', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '身份定位', preview: 'You are Vibey, the local-first Avibe Agent.', chars: 180, estimated_tokens: 800 },
+  { id: 'available-tools', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '可用工具说明', preview: 'Use built-in workspace tools safely.', chars: 420, estimated_tokens: 1100 },
+  { id: 'coding-rules', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '使用规则（工具用法、并行调用、怎么读更新提示、最终回复）', preview: 'Call independent read-only tools in parallel.', chars: 1200, estimated_tokens: 1400 },
+  { id: 'instruction-contract', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '说明文件格式（开头）', preview: 'Project instruction sections follow.', chars: 90, estimated_tokens: 120 },
+  { id: 'instruction-close', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '说明文件格式（结尾）', preview: 'End of project instructions.', chars: 70, estimated_tokens: 100 },
+  { id: 'base-capabilities-intro', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '基础能力介绍', preview: 'Avibe local capabilities overview.', chars: 160, estimated_tokens: 260 },
+  { id: 'agent-working-principles', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '工作原则', preview: 'Exercise independent judgment and verify facts.', chars: 580, estimated_tokens: 900 },
+  { id: 'base-capabilities-body', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '默认能力（静默回复、发文件、发图片）', preview: 'Send files with file:// links or image markdown.', chars: 420, estimated_tokens: 700 },
+  { id: 'skills-prompt', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '技能加载说明', preview: 'Load skills on demand via vibe skill load.', chars: 260, estimated_tokens: 400 },
+  { id: 'show-pages-prompt', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: 'Show Page 说明', preview: 'Use Show Pages for interactive visuals.', chars: 210, estimated_tokens: 320 },
+  { id: 'quick-replies-prompt', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '快捷回复', preview: '## Quick-reply buttons\nAt the very end of the message...', chars: 310, estimated_tokens: 200 },
+  { id: 'vault-routing-prompt', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '保险库使用规则', preview: 'Use Avibe Vault for secrets and signing.', chars: 290, estimated_tokens: 460 },
+  { id: 'harness-prompt', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '后台任务与协作说明', preview: 'Use vibe task, vibe watch, and vibe agent run.', chars: 640, estimated_tokens: 1100 },
+  { id: 'projects-prompt', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '项目上下文规则', preview: 'Keep project rules concise in AGENTS.md.', chars: 240, estimated_tokens: 420 },
+  { id: 'mcp-capabilities-prompt', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: 'MCP 调用说明', preview: 'Discover MCP tools with vibe mcp --list.', chars: 180, estimated_tokens: 280 },
+  { id: 'skills-catalog-heading', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '技能目录标题', preview: '## Available skills', chars: 60, estimated_tokens: 90 },
+  { id: 'session-title-prompt', kind: 'system', editable: false, locked: true, origin: 'builtin', source_kind: null, label: '自动起会话标题', preview: 'Set a concise title once the topic is clear.', chars: 190, estimated_tokens: 250 },
 ];
 
-const BUILTIN_HINT = 'Avibe 自己写的规则，随版本更新，只能看，不能改。';
-
-const BUILTIN_17_ROWS: readonly LockedBuiltinRow[] = [
-  { id: 'bi_01', title: '身份行', tokensLabel: '约 0.1 千 token' },
-  { id: 'bi_02', title: '可用工具清单', tokensLabel: '约 1.8 千 token' },
-  { id: 'bi_03', title: '使用规则（工具用法、并行调用、怎么读更新提示、最终回复）', tokensLabel: '约 1.4 千 token' },
-  { id: 'bi_04', title: '项目说明的读取规则', tokensLabel: '约 0.2 千 token' },
-  { id: 'bi_05', title: '基础能力介绍', tokensLabel: '约 0.3 千 token' },
-  { id: 'bi_06', title: '工作原则', tokensLabel: '约 0.5 千 token' },
-  { id: 'bi_07', title: '基础能力说明', tokensLabel: '约 0.4 千 token' },
-  { id: 'bi_08', title: 'Skills 用法', tokensLabel: '约 0.2 千 token' },
-  { id: 'bi_09', title: 'Show Page 用法', tokensLabel: '约 0.1 千 token' },
-  { id: 'bi_10', title: '快捷回复', tokensLabel: '约 0.2 千 token' },
-  { id: 'bi_11', title: 'Vault 路由', tokensLabel: '约 0.1 千 token' },
-  { id: 'bi_12', title: 'Harness 路由', tokensLabel: '约 0.2 千 token' },
-  { id: 'bi_13', title: 'Bots 和 Agents 名册说明（名册内容来自你的设置）', tokensLabel: '约 0.9 千 token' },
-  { id: 'bi_14', title: '项目上下文与历史说明', tokensLabel: '约 0.3 千 token' },
-  { id: 'bi_15', title: 'MCP 用法', tokensLabel: '约 0.2 千 token' },
-  { id: 'bi_16', title: 'Skills 目录标题', tokensLabel: '约 0.1 千 token' },
-  { id: 'bi_17', title: '会话标题说明', tokensLabel: '约 0.1 千 token' },
-];
-
-const SYSTEM_GROUPS_FULL: readonly SystemBlockGroup[] = [
+const OWNED_SYSTEM_BLOCKS: ContextRewriteBlock[] = [
   {
-    id: 'builtin',
-    label: 'Avibe 内置规则',
-    count: 17,
+    id: 'file:/Users/demo/competitor-notes/AGENTS.md',
+    kind: 'system',
+    editable: false,
     locked: true,
-    lockedHint: BUILTIN_HINT,
-    collapsed: true,
+    origin: 'person',
+    source_kind: 'instruction_file',
+    label: 'AGENTS.md',
+    source_path: '/Users/demo/competitor-notes/AGENTS.md',
+    preview: '回答竞品数据时先标明来源与日期；涉及免费版额度与试用期，以本会话确认口径为准。',
+    chars: 320,
+    estimated_tokens: 680,
   },
   {
-    id: 'agents_md',
-    label: '项目说明 · AGENTS.md',
-    count: 2,
-    blocks: [
-      {
-        id: 'sys_agents_1',
-        kind: 'system',
-        kindLabel: '项目说明',
-        preview: '回答竞品数据时先标明来源与日期；涉及免费版额度与试用期，以本会话确认口径为准。',
-        tokensLabel: '约 680 token',
-        sessionReplaced: true,
-      },
-      {
-        id: 'sys_agents_2',
-        kind: 'system',
-        kindLabel: '项目说明',
-        preview: '输出表格优先用简洁中文列头，避免冗长脚注。',
-        tokensLabel: '约 240 token',
-      },
-    ],
+    id: 'skills-catalog',
+    kind: 'system',
+    editable: false,
+    locked: true,
+    origin: 'person',
+    source_kind: 'skills_catalog',
+    label: '可用技能列表（12 项）',
+    source_path: null,
+    preview: '- use-show-pages: Build visual pages\n- ripgrep: Fast text search',
+    chars: 820,
+    estimated_tokens: 1800,
   },
   {
-    id: 'skills',
-    label: '技能目录',
-    count: 1,
-    collapsed: true,
+    id: 'mcp-catalog',
+    kind: 'system',
+    editable: false,
+    locked: true,
+    origin: 'person',
+    source_kind: 'mcp_catalog',
+    label: '已启用 MCP（2 项）',
+    source_path: null,
+    preview: '- docs_index: Search internal product docs',
+    chars: 260,
+    estimated_tokens: 600,
   },
   {
-    id: 'mcp',
-    label: 'MCP 目录',
-    count: 1,
-    collapsed: true,
-  },
-  {
-    id: 'custom',
-    label: '你的自定义说明',
-    count: 1,
-    blocks: [
-      {
-        id: 'sys_custom_1',
-        kind: 'system',
-        kindLabel: '自定义说明',
-        preview: '每次回复末尾附带三点行动建议。',
-        tokensLabel: '约 120 token',
-        removed: true,
-      },
-    ],
+    id: 'agent-instructions',
+    kind: 'system',
+    editable: false,
+    locked: true,
+    origin: 'person',
+    source_kind: 'agent_instructions',
+    label: '自定义说明',
+    source_path: null,
+    preview: '默认用简洁中文回复，表格列头不超过 6 个字。',
+    chars: 180,
+    estimated_tokens: 420,
   },
 ];
 
-const SYSTEM_GROUPS_DESKTOP_MAIN: readonly SystemBlockGroup[] = [
-  SYSTEM_GROUPS_FULL[0],
+const CONVERSATION_BLOCKS: ContextRewriteBlock[] = [
   {
-    id: 'agents_md',
-    label: '项目说明 · AGENTS.md',
-    count: 2,
-    blocks: [SYSTEM_GROUPS_FULL[1].blocks![0]],
-  },
-  SYSTEM_GROUPS_FULL[4],
-];
-
-const CONVERSATION_BLOCKS_FULL: readonly ContextBlock[] = [
-  {
-    id: 'blk_summary',
-    kind: 'summary',
-    kindLabel: '更早内容的摘要',
-    preview: '更早的 38 条消息已压缩成这一块：已梳理三家文档平台的接口限流、公开定价与试用政策。',
-    tokensLabel: '约 3.4 千 token',
+    id: 'blk_memo',
+    kind: 'memo',
+    editable: true,
+    locked: false,
+    preview: '此前已梳理 3 家云文档产品的免费档位与企业版起始价格，待补充 CloudDoc 的免费版额度与试用期口径。',
+    chars: 1120,
+    estimated_tokens: 2100,
   },
   {
     id: 'blk_u1',
     kind: 'user',
-    kindLabel: '用户',
+    editable: true,
+    locked: false,
     preview: '查一下 CloudDoc API 的免费版额度，顺便确认新注册团队的试用期是几天。',
-    tokensLabel: '约 42 token',
+    chars: 38,
+    estimated_tokens: 90,
   },
   {
     id: 'blk_tool1',
-    kind: 'tool_pair',
-    kindLabel: '工具调用 + 结果',
-    toolName: 'web_fetch',
-    preview: 'https://docs.example.test/pricing',
-    toolResultPreview: 'CloudDoc API 定价说明：免费版每天最多 1000 次请求，新注册团队默认享有试用期 30 天。',
-    tokensLabel: '约 1.2 千 token',
+    kind: 'tool',
+    editable: true,
+    locked: false,
+    tools: ['web_fetch'],
+    preview: '# CloudDoc API 定价说明 — 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。',
+    chars: 2400,
+    estimated_tokens: 1850,
   },
   {
     id: 'blk_a1',
     kind: 'assistant',
-    kindLabel: '助手',
-    preview: '查到了：CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。',
-    beforePreview: '查到了：CloudDoc API 免费版每天最多 100 次请求，新注册团队默认享有 7 天试用期。',
-    tokensLabel: '约 180 token',
-    pending: 'edited',
-    showDiffPreview: true,
+    editable: true,
+    locked: false,
+    preview: '查到了：CloudDoc API 免费版每天最多 100 次请求，新注册团队默认享有 7 天试用期。超出日额度后接口返回 429 限流提示。',
+    chars: 64,
+    estimated_tokens: 180,
   },
   {
     id: 'blk_u2',
     kind: 'user',
-    kindLabel: '用户',
-    preview: '把刚才那段顺便翻译成法语发我。',
-    tokensLabel: '约 24 token',
-    pending: 'deleted',
+    editable: true,
+    locked: false,
+    preview: '顺手也把旧版 v1 接口的弃用日志翻出来看看，好像去年有过公告。',
+    chars: 34,
+    estimated_tokens: 120,
+  },
+  {
+    id: 'blk_a2',
+    kind: 'assistant',
+    editable: true,
+    locked: false,
+    preview: '翻到了去年的 v1 公告摘要：v1 接口已于今年一季度停止新申请，现网建议直接以 v2 口径对比。',
+    chars: 52,
+    estimated_tokens: 140,
   },
   {
     id: 'blk_u3',
     kind: 'user',
-    kindLabel: '用户',
-    preview: '接下来按免费版 1000 次/天、试用期 30 天的口径，对比另外两家的入门档。',
-    tokensLabel: '约 56 token',
-    pending: 'inserted',
+    editable: true,
+    locked: false,
+    preview: '好，那就先按 v2 免费版 1000 次/天、试用期 30 天整理三家入门档对比表。',
+    chars: 38,
+    estimated_tokens: 110,
   },
 ];
 
-const SYSTEM_GROUPS_COMPACT: readonly SystemBlockGroup[] = [
-  {
-    id: 'builtin',
-    label: 'Avibe 内置规则',
-    count: 17,
-    locked: true,
-    lockedHint: BUILTIN_HINT,
-    collapsed: true,
-  },
-  {
-    id: 'agents_md',
-    label: '项目说明 · AGENTS.md',
-    count: 2,
-    collapsed: true,
-  },
+const ALL_BLOCKS: ContextRewriteBlock[] = [
+  ...BUILTIN_BLOCKS,
+  ...OWNED_SYSTEM_BLOCKS,
+  ...CONVERSATION_BLOCKS,
 ];
 
-const SYSTEM_GROUPS_BUILTIN_OPEN: readonly SystemBlockGroup[] = [
-  {
-    id: 'builtin',
-    label: 'Avibe 内置规则',
-    count: 17,
-    locked: true,
-    lockedHint: BUILTIN_HINT,
-    collapsed: false,
-    lockedRows: BUILTIN_17_ROWS,
-  },
-  {
-    id: 'agents_md',
-    label: '项目说明 · AGENTS.md',
-    count: 2,
-    collapsed: true,
-  },
-  {
-    id: 'skills',
-    label: '技能目录',
-    count: 1,
-    collapsed: true,
-  },
-  {
-    id: 'mcp',
-    label: 'MCP 目录',
-    count: 1,
-    collapsed: true,
-  },
-  {
-    id: 'custom',
-    label: '你的自定义说明',
-    count: 1,
-    collapsed: true,
-  },
-];
-
-const COST_END_BLOCKS: readonly ContextBlock[] = [
-  CONVERSATION_BLOCKS_FULL[2],
-  CONVERSATION_BLOCKS_FULL[3],
-  CONVERSATION_BLOCKS_FULL[5],
-];
-
-const COST_MIDDLE_BLOCKS: readonly ContextBlock[] = [
-  CONVERSATION_BLOCKS_FULL[0],
-  CONVERSATION_BLOCKS_FULL[1],
-  {
-    ...CONVERSATION_BLOCKS_FULL[3],
-    showDiffPreview: false,
-  },
-  CONVERSATION_BLOCKS_FULL[4],
-];
-
-const SYSTEM_EDITED_GROUPS: readonly SystemBlockGroup[] = [
-  SYSTEM_GROUPS_FULL[0],
-  {
-    id: 'agents_md',
-    label: '项目说明 · AGENTS.md',
-    count: 2,
-    blocks: [
-      {
-        id: 'sys_agents_1',
-        kind: 'system',
-        kindLabel: '项目说明',
-        preview: '回答竞品数据时先标明来源与日期；涉及免费版额度与试用期，以本会话确认口径为准。',
-        beforePreview: '回答竞品数据时先标明来源与日期。',
-        tokensLabel: '约 680 token',
-        sessionReplaced: true,
-        pending: 'edited',
-        showDiffPreview: false,
-      },
-    ],
-  },
-  SYSTEM_GROUPS_FULL[2],
-];
-
-const RUNNING_BLOCKS: readonly ContextBlock[] = [
-  CONVERSATION_BLOCKS_FULL[0],
-  CONVERSATION_BLOCKS_FULL[1],
-  CONVERSATION_BLOCKS_FULL[2],
-  {
-    ...CONVERSATION_BLOCKS_FULL[3],
-    pending: 'none',
-    showDiffPreview: false,
-  },
-];
-
-const SYNTHETIC_FETCH_CARD: HostedActivity = {
-  version: 1,
-  call_id: 'call_ctx_fetch_01',
-  tool: 'web_fetch',
-  mode: 'proxy',
-  status: 'completed',
-  subject: 'docs.example.test/pricing',
-  executor_kind: 'local',
-  source_id: 'src_localfetch',
-  duration_ms: 14200,
-  sources: [],
-  images: [],
+const LIST_RESPONSE: ContextRewriteListResponse = {
+  ok: true,
+  base_head: BASE_HEAD,
+  version_id: 'ver_001',
+  restore_points_enabled: true,
+  save_enabled: true,
+  blocks: ALL_BLOCKS,
+  count: ALL_BLOCKS.length,
+  next_offset: null,
 };
 
+const DETAIL_ASSISTANT: ContextRewriteDetailResponse = {
+  ok: true,
+  base_head: BASE_HEAD,
+  version_id: 'ver_001',
+  restore_points_enabled: true,
+  save_enabled: true,
+  id: 'blk_a1',
+  kind: 'assistant',
+  parts: [
+    {
+      type: 'text',
+      role: 'assistant',
+      editable: true,
+      text: '查到了：CloudDoc API 免费版每天最多 100 次请求，新注册团队默认享有 7 天试用期。超出日额度后接口返回 429 限流提示。',
+    },
+  ],
+};
+
+const DETAIL_LOCKED_BUILTIN: ContextRewriteDetailResponse = {
+  ok: true,
+  base_head: BASE_HEAD,
+  version_id: 'ver_001',
+  restore_points_enabled: true,
+  save_enabled: true,
+  id: 'quick-replies-prompt',
+  kind: 'system',
+  text: [
+    '## Quick-reply buttons',
+    'At the very end of the message, add a `---` separator followed by `[button text]` to provide clickable quick replies.',
+    '',
+    'Rules:',
+    '- Suggest 2-4 likely next replies based on context.',
+    '- Keep each button concise (at most 20 characters).',
+  ].join('\n'),
+};
+
+const DETAIL_LOCKED_OWNED: ContextRewriteDetailResponse = {
+  ok: true,
+  base_head: BASE_HEAD,
+  version_id: 'ver_001',
+  restore_points_enabled: true,
+  save_enabled: true,
+  id: 'file:/Users/demo/competitor-notes/AGENTS.md',
+  kind: 'system',
+  text: [
+    '# Competitor Notes',
+    '',
+    '- 回答竞品数据时先标明来源与日期。',
+    '- 涉及免费版额度与试用期，以本会话确认口径为准。',
+    '- 输出表格优先用简洁中文列头，避免冗长脚注。',
+  ].join('\n'),
+};
+
+const DETAIL_TOOL_PAIR: ContextRewriteDetailResponse = {
+  ok: true,
+  base_head: BASE_HEAD,
+  version_id: 'ver_001',
+  restore_points_enabled: true,
+  save_enabled: true,
+  id: 'blk_tool1',
+  kind: 'tool',
+  parts: [
+    {
+      type: 'call',
+      name: 'web_fetch',
+      arguments: {
+        url: 'https://docs.example.test/pricing',
+        format: 'markdown',
+      },
+    },
+    {
+      type: 'text',
+      role: 'toolResult',
+      editable: true,
+      text: [
+        '# CloudDoc API 定价说明',
+        '文档地址：https://docs.example.test/pricing',
+        '',
+        '免费版每天最多 1000 次请求，超出后返回限流提示。',
+        '新注册团队默认享有试用期 30 天，到期前可随时升级。',
+      ].join('\n'),
+    },
+    {
+      type: 'result_end',
+      name: 'web_fetch',
+    },
+  ],
+};
+
+const PREVIEW_RESPONSE: ContextRewritePreviewResponse = {
+  ok: true,
+  base_head: BASE_HEAD,
+  version_id: 'ver_001',
+  restore_points_enabled: true,
+  save_enabled: true,
+  tokens: 31_000,
+  cost_usd: 0.09,
+  warnings: [],
+};
+
+const DEMO_PLAN: ContextEditPlan = {
+  deletedIds: ['blk_u2'],
+  edits: {
+    blk_a1: {
+      0: '查到了：CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。超出日额度后接口返回 429 限流提示。',
+    },
+  },
+  inserts: [
+    {
+      tempId: 'ins_demo_1',
+      before: 'blk_u3',
+      role: 'user',
+      text: '确认一下：后面所有对比都按免费版 1000 次/天、试用期 30 天算。',
+    },
+  ],
+};
+
+function editorFixtures(
+  detail: ContextRewriteDetailResponse,
+  options: { running?: boolean } = {},
+) {
+  const sid = options.running ? RUNNING_SESSION_ID : SESSION_ID;
+  const title = options.running ? '定价对比整理' : '竞品调研';
+  return settingsFixtures({
+    '/api/settings/experimental/context-rewrite': { enabled: true },
+    [`/api/sessions/${sid}`]: session(sid, 'proj_avibe', title),
+    [`POST /api/sessions/${sid}/context-rewrite/list`]: options.running
+      ? new Response(JSON.stringify({ ok: false, code: 'busy' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      })
+      : LIST_RESPONSE,
+    [`POST /api/sessions/${sid}/context-rewrite/detail`]: detail,
+    [`POST /api/sessions/${sid}/context-rewrite/preview-edit`]: PREVIEW_RESPONSE,
+  });
+}
+
+const pickerFixtures = settingsFixtures({
+  '/api/settings/experimental/context-rewrite': { enabled: true },
+  '/api/settings/experimental/source-filter/sessions': {
+    sessions: [
+      {
+        id: SESSION_ID,
+        title: '竞品调研',
+        backend: 'vibey',
+        agent_name: 'vibey',
+        kind: 'project',
+        scope_id: 'avibe::project::proj_avibe',
+        scope_label: 'Avibe 产品调研',
+        platform: 'avibe',
+        last_active_at: '2026-12-13T10:15:00Z',
+        visibility: 'foreground',
+        status: 'active',
+        agent_status: 'idle',
+        context_edited: true,
+        selectable: true,
+        inactive_reason: null,
+      },
+      {
+        id: RUNNING_SESSION_ID,
+        title: '定价对比整理',
+        backend: 'vibey',
+        agent_name: 'vibey',
+        kind: 'project',
+        scope_id: 'avibe::project::proj_avibe',
+        scope_label: 'Avibe 产品调研',
+        platform: 'avibe',
+        last_active_at: '2026-12-13T10:20:00Z',
+        visibility: 'foreground',
+        status: 'active',
+        agent_status: 'running',
+        selectable: true,
+        inactive_reason: null,
+      },
+      {
+        id: 'ses_main',
+        title: '奶酪包',
+        backend: 'vibey',
+        agent_name: 'main',
+        kind: 'bot',
+        scope_id: 'avibe::bot::main',
+        scope_label: null,
+        platform: 'avibe',
+        last_active_at: '2026-12-13T09:50:00Z',
+        visibility: 'foreground',
+        status: 'active',
+        agent_status: 'idle',
+        selectable: true,
+        inactive_reason: null,
+      },
+    ],
+    next_page: null,
+  },
+});
+
 const editedAsk1 = userSays('查一下 CloudDoc API 的免费版额度，顺便确认新注册团队的试用期是几天。', 20);
-const editedReply1 = agentSays(
-  '查到了：CloudDoc API 免费版每天最多 **1000 次请求**，新注册团队默认享有 **30 天试用期**。',
-  18,
-);
-const editedAsk2 = userSays('接下来按免费版 1000 次/天、试用期 30 天的口径，对比另外两家的入门档。', 10);
+const editedReply1 = {
+  ...agentSays(
+    '查到了：CloudDoc API 免费版每天最多 **1000 次请求**，新注册团队默认享有 **30 天试用期**。',
+    18,
+  ),
+  edited: true,
+};
+const editedAsk2 = {
+  ...userSays('接下来按免费版 1000 次/天、试用期 30 天的口径，对比另外两家的入门档。', 10),
+  edited: true,
+};
 const editedReply2 = agentSays(
   '好的，已经按这个口径整理好三家入门档对比表：CloudDoc 在免费日额度与试用时长上都更宽松，标准版按调用量计费。',
   8,
 );
 
+const editedSessionRow = {
+  ...session(SESSION_ID, 'proj_avibe', '竞品调研', { pinned: true }),
+  context_edited: true,
+};
+
 const editedConversationFixtures = chatFixtures({
-  session: { id: 'sesc0m8p2r4x1k', title: '竞品调研' },
-  ui: { show_agent_activity: true },
+  session: { id: SESSION_ID, title: '竞品调研', context_edited: true },
+  ui: { show_agent_activity: false },
   messages: [editedAsk1, editedReply1, editedAsk2, editedReply2],
-  activity: [
-    activityGroup('grp_ctx_edited', editedReply1, [hostedCall(SYNTHETIC_FETCH_CARD, 19)], {
-      duration_ms: 14_200,
-    }),
-  ],
   extra: {
     projects: demoProjects,
     bots: demoBots,
     expandedProjects: ['proj_avibe'],
     sessionsByProject: {
       ...demoSessions,
-      proj_avibe: [
-        session('sesc0m8p2r4x1k', 'proj_avibe', '竞品调研'),
-        ...(demoSessions.proj_avibe ?? []),
-      ],
+      proj_avibe: [editedSessionRow, ...(demoSessions.proj_avibe ?? [])],
     },
   },
 });
@@ -367,393 +435,65 @@ const mobileProjectsBadgeFixtures = workbenchFixtures(
     projects: demoProjects,
     bots: demoBots,
     expandedProjects: ['proj_avibe'],
-    unreadBySession: { sesc0m8p2r4x1k: 2 },
+    unreadBySession: { [SESSION_ID]: 2 },
     sessionsByProject: {
       ...demoSessions,
       proj_avibe: [
-        session('sesc0m8p2r4x1k', 'proj_avibe', '竞品调研', { pinned: true }),
-        session('sesq4n7v2m9k3p', 'proj_avibe', '定价对比整理', { agent_status: 'running' }),
+        editedSessionRow,
+        session(RUNNING_SESSION_ID, 'proj_avibe', '定价对比整理', { agent_status: 'running' }),
         session('sesw7k3n9v5b2m', 'proj_avibe', '行业周报'),
       ],
     },
   },
 );
 
-const backgroundList = (
-  <ContextRewritePage
-    sessionTitle="竞品调研"
-    summaryMeta="共 61 个块 · 约 5.2 万 token"
-    systemGroups={SYSTEM_GROUPS_COMPACT}
-    conversationBlocks={COST_END_BLOCKS}
-  />
-);
-
 const designFrames: FrameSpec[] = frames([
-  {
-    name: 'phone-session-picker',
-    title: '手机 · 上下文改写 · 选择会话（含运行中禁用与已改写标签）',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context',
-    fixtures: baseFixtures,
-    render: settingsPage(
-      'experimental/source-filter/context',
-      <ContextSessionPickerPage query="" sessions={SESSION_CANDIDATES} />,
-    ),
-  },
-  {
-    name: 'phone-context-list',
-    title: '手机 · 上下文改写 · 完整块列表与待保存修改',
-    ...phone(2080),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextRewritePage
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        systemGroups={SYSTEM_GROUPS_FULL}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL}
-        pendingCount={3}
-        costLine="改动位置之后的约 3.1 万 token 下一轮要重新读，约多花 $0.09。"
-      />
-    ),
-  },
-  {
-    name: 'phone-context-builtin-list',
-    title: '手机 · 上下文改写 · 展开 Avibe 内置规则（17 块只读）',
-    ...phone(1580),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextRewritePage
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        showNotice={false}
-        systemGroups={SYSTEM_GROUPS_BUILTIN_OPEN}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL.slice(0, 2)}
-      />
-    ),
-  },
-  {
-    name: 'phone-cost-end',
-    title: '手机 · 上下文改写 · 费用提示（改动靠后）',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextRewritePage
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        showNotice={false}
-        systemGroups={SYSTEM_GROUPS_COMPACT}
-        conversationBlocks={COST_END_BLOCKS}
-        pendingCount={1}
-        costLine="改动靠后，下一轮几乎不用多花。"
-      />
-    ),
-  },
-  {
-    name: 'phone-cost-middle',
-    title: '手机 · 上下文改写 · 费用提示（改动靠中）',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextRewritePage
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        showNotice={false}
-        systemGroups={SYSTEM_GROUPS_COMPACT}
-        conversationBlocks={COST_MIDDLE_BLOCKS}
-        pendingCount={2}
-        costLine="改动位置之后的约 3.1 万 token 下一轮要重新读，约多花 $0.09。"
-      />
-    ),
-  },
-  {
-    name: 'phone-cost-system',
-    title: '手机 · 上下文改写 · 费用提示（改动系统提示词）',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextRewritePage
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        showNotice={false}
-        systemGroups={SYSTEM_EDITED_GROUPS}
-        conversationBlocks={COST_END_BLOCKS.slice(0, 1)}
-        pendingCount={1}
-        costLine="系统提示词变了，下一轮整个上下文约 5.2 万 token 都要重新读，约多花 $0.16。"
-      />
-    ),
-  },
-  {
-    name: 'phone-context-edit-message',
-    title: '手机 · 上下文改写 · 编辑用户消息抽屉',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextEditMessageSheet
-        background={backgroundList}
-        role="user"
-        text="查一下 CloudDoc API 的免费版额度，顺便确认新注册团队的试用期是几天。另外把接口限流触发时的错误码说明也摘出来。"
-      />
-    ),
-  },
-  {
-    name: 'phone-context-edit-assistant',
-    title: '手机 · 上下文改写 · 编辑助手回复抽屉（含去掉推理记录提示）',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextEditMessageSheet
-        background={backgroundList}
-        role="assistant"
-        text="查到了：CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。超出日额度后接口返回 429 限流提示，次日零点重置。"
-      />
-    ),
-  },
-  {
-    name: 'phone-context-edit-system',
-    title: '手机 · 上下文改写 · 编辑来自文件的系统提示词（AGENTS.md）',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextEditSystemSheet
-        background={backgroundList}
-        blockTitle="项目说明 · AGENTS.md"
-        sourcePath="~/code/competitor-notes/AGENTS.md"
-        text="回答竞品数据时先标明来源与日期；涉及免费版额度与试用期，以本会话确认口径为准。输出表格优先用简洁中文列头。"
-        hasReplacement
-      />
-    ),
-  },
-  {
-    name: 'phone-context-locked',
-    title: '手机 · 上下文改写 · 锁定的内置规则只读抽屉（快捷回复）',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextEditSystemSheet
-        background={backgroundList}
-        blockTitle="Avibe 内置规则 · 快捷回复"
-        sourcePath="内置 · core/prompts/quick-replies.md"
-        text={'## Quick-reply buttons\nAt the very end of the message, add a `---` separator followed by `[button text]` to provide clickable quick replies.'}
-        tailNote="… 共 12 行"
-        locked
-      />
-    ),
-  },
-  {
-    name: 'phone-context-insert',
-    title: '手机 · 上下文改写 · 插入消息抽屉（含第一条必须是用户消息提示）',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextInsertSheet
-        background={backgroundList}
-        afterPreview="更早内容的摘要"
-        role="user"
-        isFirstPosition
-        text="接下来按免费版 1000 次/天、试用期 30 天的口径，对比另外两家的入门档。"
-      />
-    ),
-  },
-  {
-    name: 'phone-context-tool-pair',
-    title: '手机 · 上下文改写 · 工具调用 + 结果操作菜单',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextToolPairSheet
-        background={
-          <ContextRewritePage
-            sessionTitle="竞品调研"
-            summaryMeta="共 61 个块 · 约 5.2 万 token"
-            showNotice={false}
-            systemGroups={SYSTEM_GROUPS_COMPACT}
-            conversationBlocks={COST_END_BLOCKS}
-            activeBlockId="blk_tool1"
-          />
-        }
-        toolName="web_fetch"
-        toolSubject="https://docs.example.test/pricing"
-      />
-    ),
-  },
-  {
-    name: 'phone-context-running',
-    title: '手机 · 上下文改写 · 会话运行中只读态',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesq4n7v2m9k3p',
-    fixtures: baseFixtures,
-    render: () => (
-      <ContextRewritePage
-        sessionTitle="定价对比整理"
-        summaryMeta="共 42 个块 · 约 3.6 万 token"
-        runningBanner
-        systemGroups={SYSTEM_GROUPS_COMPACT}
-        conversationBlocks={RUNNING_BLOCKS}
-      />
-    ),
-  },
-  {
-    name: 'phone-conversation-edited',
-    title: '手机 · 会话页 · 上下文已改写（所见即所得）',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/chat/sesc0m8p2r4x1k',
-    fixtures: editedConversationFixtures,
-    render: () => withChatProviders(
-      <PhoneConversation overlay={<EditedConversationOverlay />} />,
-    ),
-  },
-  {
-    name: 'phone-sidebar-badge',
-    title: '手机 · 会话列表 · 已改写标记',
-    ...phone(IPHONE_17_PRO.height),
-    status: 'proposed',
-    route: '/projects',
-    fixtures: mobileProjectsBadgeFixtures,
-    render: () => (
-      <PhoneScreen overlay={<PhoneSessionBadgeOverlay />}>
-        <ProjectsPage />
-      </PhoneScreen>
-    ),
-  },
-
   // ----- Desktop frames (1440×900 / 1440×1000) -----
   {
     name: 'desktop-context-editor',
-    title: '桌面 · 上下文编辑器（主视图：左列表含多选与混排状态 + 右改前/改后对照）',
+    title: '桌面 · 上下文编辑器（主视图：左列表含待保存修改 + 右编辑与改前/改后对照）',
     width: 1440,
-    height: 1000,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
+    height: 900,
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
       'experimental/source-filter/context/:sessionId',
-      <DesktopContextEditor
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        systemGroups={SYSTEM_GROUPS_DESKTOP_MAIN}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL}
-        activeBlockId="blk_a1"
-        checkedBlockIds={['blk_u2']}
-        pendingCount={3}
-        costLine="改动位置之后的约 3.1 万 token 下一轮要重新读，约多花 $0.09。"
-        rightPane={{
-          kind: 'edit_message',
-          role: 'assistant',
-          tokensLabel: '约 180 token',
-          beforeText: '查到了：CloudDoc API 免费版每天最多 100 次请求，新注册团队默认享有 7 天试用期。超出日额度后接口返回 429 限流提示。',
-          text: '查到了：CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。超出日额度后接口返回 429 限流提示。',
-          compareOn: true,
-          costHint: '这块之后的内容下一轮要重新读；改完需点顶部「保存并生效」才会写入会话。',
-        }}
+      <ContextRewritePage
+        defaultSelectedId="blk_a1"
+        defaultPlan={DEMO_PLAN}
       />,
     ),
   },
   {
     name: 'desktop-context-locked',
-    title: '桌面 · 上下文编辑器 · 锁定的内置规则只读视图（快捷回复）',
+    title: '桌面 · 上下文编辑器 · 锁定的内置规则只读视图（展开 17 块）',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_LOCKED_BUILTIN),
+    render: settingsPage(
       'experimental/source-filter/context/:sessionId',
-      <DesktopContextEditor
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        systemGroups={SYSTEM_GROUPS_BUILTIN_OPEN}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL.slice(0, 2)}
-        activeLockedRowId="bi_10"
-        rightPane={{
-          kind: 'locked',
-          title: 'Avibe 内置规则 · 快捷回复',
-          sourcePath: '内置 · core/prompts/quick-replies.md',
-          tokensLabel: '约 0.2 千 token',
-          text: '## Quick-reply buttons\nAt the very end of the message, add a `---` separator followed by `[button text]` to provide clickable quick replies.',
-          tailNote: '… 共 12 行',
-        }}
+      <ContextRewritePage
+        defaultSelectedId="quick-replies-prompt"
+        defaultExpandedGroups={{ builtin: true }}
       />,
     ),
   },
   {
-    name: 'desktop-context-builtin-list',
-    title: '桌面 · 上下文编辑器 · 左侧展开 Avibe 内置规则全部 17 块',
-    width: 1440,
-    height: 1000,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
-      'experimental/source-filter/context/:sessionId',
-      <DesktopContextEditor
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        systemGroups={SYSTEM_GROUPS_BUILTIN_OPEN}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL.slice(0, 2)}
-        activeLockedRowId="bi_03"
-        rightPane={{
-          kind: 'locked',
-          title: 'Avibe 内置规则 · 使用规则（工具用法、并行调用、怎么读更新提示、最终回复）',
-          sourcePath: '内置 · core/prompts/runtime-rules.md',
-          tokensLabel: '约 1.4 千 token',
-          text: '## Tool use & updates\nCall independent read-only tools in parallel when possible. Treat harness notifications as system updates rather than direct user replies.',
-          tailNote: '… 共 48 行',
-        }}
-      />,
-    ),
-  },
-  {
-    name: 'desktop-context-system-edit',
-    title: '桌面 · 上下文编辑器 · 替换项目说明 AGENTS.md（含系统提示词重读费用）',
+    name: 'desktop-context-owned-locked',
+    title: '桌面 · 上下文编辑器 · 来自文件的系统提示词只读指引（AGENTS.md）',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_LOCKED_OWNED),
+    render: settingsPage(
       'experimental/source-filter/context/:sessionId',
-      <DesktopContextEditor
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        systemGroups={SYSTEM_EDITED_GROUPS}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL.slice(0, 3)}
-        activeBlockId="sys_agents_1"
-        pendingCount={1}
-        costLine="系统提示词变了，下一轮整个上下文约 5.2 万 token 都要重新读，约多花 $0.16。"
-        rightPane={{
-          kind: 'system_edit',
-          title: '项目说明 · AGENTS.md',
-          sourcePath: '~/code/competitor-notes/AGENTS.md',
-          tokensLabel: '约 680 token',
-          text: '回答竞品数据时先标明来源与日期；涉及免费版额度与试用期，以本会话确认口径为准。\n输出表格优先用简洁中文列头，避免冗长脚注。',
-          hasReplacement: true,
-          costHint: '系统提示词位于上下文最前面，修改后下一轮需要重新读取全部上下文。',
-        }}
+      <ContextRewritePage
+        defaultSelectedId="file:/Users/demo/competitor-notes/AGENTS.md"
+        defaultExpandedGroups={{ agents_md: true }}
       />,
     ),
   },
@@ -762,27 +502,14 @@ const designFrames: FrameSpec[] = frames([
     title: '桌面 · 上下文编辑器 · 工具调用（只读）+ 结果（可编辑）',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_TOOL_PAIR),
+    render: settingsPage(
       'experimental/source-filter/context/:sessionId',
-      <DesktopContextEditor
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        systemGroups={SYSTEM_GROUPS_COMPACT}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL}
-        activeBlockId="blk_tool1"
-        pendingCount={3}
-        costLine="改动位置之后的约 3.1 万 token 下一轮要重新读，约多花 $0.09。"
-        rightPane={{
-          kind: 'tool_pair',
-          toolName: 'web_fetch',
-          tokensLabel: '约 1.2 千 token',
-          callCode: '{\n  "tool": "web_fetch",\n  "url": "https://docs.example.test/pricing",\n  "format": "markdown"\n}',
-          resultText: '# CloudDoc API 定价说明\n文档地址：https://docs.example.test/pricing\n\n免费版每天最多 1000 次请求，超出后返回限流提示。\n新注册团队默认享有试用期 30 天，到期前可随时升级。',
-          costHint: '这块之后的内容下一轮要重新读。',
-        }}
+      <ContextRewritePage
+        defaultSelectedId="blk_tool1"
+        defaultPlan={DEMO_PLAN}
       />,
     ),
   },
@@ -791,26 +518,16 @@ const designFrames: FrameSpec[] = frames([
     title: '桌面 · 上下文编辑器 · 添加消息模式（含第一条必须是用户消息规则）',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
       'experimental/source-filter/context/:sessionId',
-      <DesktopContextEditor
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        systemGroups={SYSTEM_GROUPS_COMPACT}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL}
-        activeBlockId="blk_summary"
-        pendingCount={3}
-        costLine="改动位置之后的约 3.1 万 token 下一轮要重新读，约多花 $0.09。"
-        rightPane={{
-          kind: 'insert',
-          afterLabel: '更早内容的摘要',
-          role: 'user',
-          isFirstPosition: true,
-          text: '接下来按免费版 1000 次/天、试用期 30 天的口径，对比另外两家的入门档。',
-        }}
+      <ContextRewritePage
+        defaultSelectedId="blk_memo"
+        defaultInsertAfterId="blk_memo"
+        defaultInsertRole="user"
+        defaultInsertText="接下来按免费版 1000 次/天、试用期 30 天的口径，对比另外两家的入门档。"
       />,
     ),
   },
@@ -819,35 +536,16 @@ const designFrames: FrameSpec[] = frames([
     title: '桌面 · 上下文编辑器 · 保存并生效确认弹窗',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
       'experimental/source-filter/context/:sessionId',
-      <DesktopContextEditor
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        systemGroups={SYSTEM_GROUPS_FULL}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL}
-        activeBlockId="blk_a1"
-        pendingCount={3}
-        costLine="改动位置之后的约 3.1 万 token 下一轮要重新读，约多花 $0.09。"
-        rightPane={{
-          kind: 'edit_message',
-          role: 'assistant',
-          tokensLabel: '约 180 token',
-          beforeText: '查到了：CloudDoc API 免费版每天最多 100 次请求，新注册团队默认享有 7 天试用期。',
-          text: '查到了：CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。',
-          compareOn: true,
-          costHint: '这块之后的内容下一轮要重新读。',
-        }}
-        saveConfirmModal={{
-          deleted: 1,
-          edited: 1,
-          inserted: 1,
-          autoPointName: '改写前 · 今天 02:31',
-          costLine: '改动位置之后的约 3.1 万 token 下一轮要重新读，约多花 $0.09。',
-        }}
+      <ContextRewritePage
+        defaultSelectedId="blk_a1"
+        defaultPlan={DEMO_PLAN}
+        defaultSaveConfirmOpen
+        defaultAutoPointPreviewName="改写前 · 今天 02:31"
       />,
     ),
   },
@@ -856,29 +554,31 @@ const designFrames: FrameSpec[] = frames([
     title: '桌面 · 上下文编辑器 · 保存被拒（会话有新消息，保留未保存修改）',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesc0m8p2r4x1k',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
       'experimental/source-filter/context/:sessionId',
-      <DesktopContextEditor
-        sessionTitle="竞品调研"
-        summaryMeta="共 61 个块 · 约 5.2 万 token"
-        systemGroups={SYSTEM_GROUPS_FULL}
-        conversationBlocks={CONVERSATION_BLOCKS_FULL}
-        activeBlockId="blk_a1"
-        pendingCount={3}
-        costLine="改动位置之后的约 3.1 万 token 下一轮要重新读，约多花 $0.09。"
-        staleBanner
-        rightPane={{
-          kind: 'edit_message',
-          role: 'assistant',
-          tokensLabel: '约 180 token',
-          beforeText: '查到了：CloudDoc API 免费版每天最多 100 次请求，新注册团队默认享有 7 天试用期。',
-          text: '查到了：CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。',
-          compareOn: true,
-          costHint: '刷新后将合并最新消息并保留你未保存的 3 处修改。',
-        }}
+      <ContextRewritePage
+        defaultSelectedId="blk_a1"
+        defaultPlan={DEMO_PLAN}
+        defaultStale
+      />,
+    ),
+  },
+  {
+    name: 'desktop-context-multi-select',
+    title: '桌面 · 上下文编辑器 · 多选批量删除条',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultSelectedId="blk_a1"
+        defaultCheckedIds={['blk_u2', 'blk_a2']}
       />,
     ),
   },
@@ -887,25 +587,12 @@ const designFrames: FrameSpec[] = frames([
     title: '桌面 · 上下文编辑器 · 会话运行中只读态',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/settings/experimental/source-filter/context/sesq4n7v2m9k3p',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${RUNNING_SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT, { running: true }),
+    render: settingsPage(
       'experimental/source-filter/context/:sessionId',
-      <DesktopContextEditor
-        sessionTitle="定价对比整理"
-        summaryMeta="共 42 个块 · 约 3.6 万 token"
-        runningBanner
-        systemGroups={SYSTEM_GROUPS_COMPACT}
-        conversationBlocks={RUNNING_BLOCKS}
-        activeBlockId="blk_a1"
-        rightPane={{
-          kind: 'running_preview',
-          title: '助手回复',
-          tokensLabel: '约 180 token',
-          text: '查到了：CloudDoc API 免费版每天最多 1000 次请求，新注册团队默认享有 30 天试用期。',
-        }}
-      />,
+      <ContextRewritePage />,
     ),
   },
   {
@@ -913,24 +600,111 @@ const designFrames: FrameSpec[] = frames([
     title: '桌面 · 上下文改写 · 选择会话（含运行中禁用与已改写标签）',
     width: 1440,
     height: 900,
-    status: 'proposed',
+    status: 'shipped',
     route: '/settings/experimental/source-filter/context',
-    fixtures: baseFixtures,
-    render: fluidSettingsPage(
+    fixtures: pickerFixtures,
+    render: settingsPage(
       'experimental/source-filter/context',
-      <DesktopContextSessionPicker query="" sessions={SESSION_CANDIDATES} />,
+      <ContextRewriteSessionPickerPage />,
     ),
   },
   {
     name: 'desktop-conversation-edited',
-    title: '桌面 · 已改写会话（侧边栏「已改写」标记 + 对话页所见即所得）',
+    title: '桌面 · 已改写会话（侧边栏与头部「已改写」标记 + 气泡「已改写」标签）',
     width: 1440,
     height: 900,
-    status: 'proposed',
-    route: '/chat/sesc0m8p2r4x1k',
+    status: 'shipped',
+    route: `/chat/${SESSION_ID}`,
     fixtures: editedConversationFixtures,
     render: () => withChatProviders(
-      <DesktopScreen page={<DesktopEditedConversationPage />} />,
+      <DesktopScreen
+        page={(
+          <Routes>
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+          </Routes>
+        )}
+      />,
+    ),
+  },
+
+  // ----- Phone frames (390×844) -----
+  {
+    name: 'phone-session-picker',
+    title: '手机 · 上下文改写 · 选择会话（含运行中禁用与已改写标签）',
+    ...phone(IPHONE_17_PRO.height),
+    status: 'shipped',
+    route: '/settings/experimental/source-filter/context',
+    fixtures: pickerFixtures,
+    render: settingsPage(
+      'experimental/source-filter/context',
+      <ContextRewriteSessionPickerPage />,
+    ),
+  },
+  {
+    name: 'phone-context-list',
+    title: '手机 · 上下文改写 · 块列表与待保存修改',
+    ...phone(IPHONE_17_PRO.height),
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage defaultPlan={DEMO_PLAN} />,
+    ),
+  },
+  {
+    name: 'phone-context-edit-message',
+    title: '手机 · 上下文改写 · 编辑助手回复',
+    ...phone(IPHONE_17_PRO.height),
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultSelectedId="blk_a1"
+        defaultPlan={DEMO_PLAN}
+      />,
+    ),
+  },
+  {
+    name: 'phone-context-locked',
+    title: '手机 · 上下文改写 · 锁定的内置规则只读视图',
+    ...phone(IPHONE_17_PRO.height),
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_LOCKED_BUILTIN),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage defaultSelectedId="quick-replies-prompt" />,
+    ),
+  },
+  {
+    name: 'phone-conversation-edited',
+    title: '手机 · 会话页 · 上下文已改写（所见即所得）',
+    ...phone(IPHONE_17_PRO.height),
+    status: 'shipped',
+    route: `/chat/${SESSION_ID}`,
+    fixtures: editedConversationFixtures,
+    render: () => withChatProviders(
+      <PhoneScreen>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </PhoneScreen>,
+    ),
+  },
+  {
+    name: 'phone-sidebar-badge',
+    title: '手机 · 会话列表 · 已改写标记',
+    ...phone(IPHONE_17_PRO.height),
+    status: 'shipped',
+    route: '/projects',
+    fixtures: mobileProjectsBadgeFixtures,
+    render: () => (
+      <PhoneScreen>
+        <ProjectsPage />
+      </PhoneScreen>
     ),
   },
 ]);

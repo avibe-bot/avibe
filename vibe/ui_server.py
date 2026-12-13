@@ -11891,6 +11891,7 @@ def _read_session_bootstrap(session_id, authorization_context):
             else None
         )
         restore_points_payload = None
+        context_rewrite_payload = None
         if authorization_context and authorization_context.is_instance_owner:
             try:
                 from storage import restore_points as restore_points_store
@@ -11901,6 +11902,14 @@ def _read_session_bootstrap(session_id, authorization_context):
                 }
             except Exception:
                 restore_points_payload = {"enabled": False, "return_available": False}
+            try:
+                from storage import context_rewrite as context_rewrite_store
+
+                context_rewrite_payload = {
+                    "enabled": bool(context_rewrite_store.enabled(conn)),
+                }
+            except Exception:
+                context_rewrite_payload = {"enabled": False}
 
     agents_payload = {"agents": [], "default_agent_name": None}
     if can_chat and not shared_bot:
@@ -11936,6 +11945,7 @@ def _read_session_bootstrap(session_id, authorization_context):
         "unread_count": unread_summary["unread_count"],
         "first_unread_message_id": unread_summary["first_unread_message_id"],
         **({"restore_points": restore_points_payload} if restore_points_payload is not None else {}),
+        **({"context_rewrite": context_rewrite_payload} if context_rewrite_payload is not None else {}),
     }
 
 

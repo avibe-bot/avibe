@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, Filter, History, MessageSquareReply, TriangleAlert } from 'lucide-react';
+import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, FilePenLine, Filter, History, MessageSquareReply, TriangleAlert } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useAppLaunch } from '@/apps/useAppLaunch';
@@ -21,6 +21,11 @@ import { SettingsPageShell } from '../SettingsPageShell';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { botRepliesApi } from './botRepliesApi';
 import { restorePointsSettingApi } from '@/components/workbench/restorePointsApi';
+import {
+  contextRewriteSettingApi,
+  getCachedContextRewriteEnabled,
+  onContextRewriteSettingChanged,
+} from './contextRewriteApi';
 import { VoiceboxExperimentRow } from './SettingsVoiceboxPage';
 import {
   SOURCE_FILTER_HOOKS,
@@ -264,14 +269,71 @@ function useRestorePointsSetting(owner: boolean) {
   return { enabled, errorKind, saving, setEnabled };
 }
 
+function useContextRewriteSetting(owner: boolean) {
+  const [enabled, setEnabledState] = useState<boolean | null>(null);
+  const [errorKind, setErrorKind] = useState<'load' | 'save' | null>(null);
+  const [saving, setSaving] = useState(false);
+  const liveRef = useRef(true);
+  const mutationChain = useRef<Promise<void>>(Promise.resolve());
+  const pendingMutations = useRef(0);
+  const mutated = useRef(false);
+
+  useEffect(() => {
+    if (!owner) return;
+    liveRef.current = true;
+    const controller = new AbortController();
+    contextRewriteSettingApi.get(controller.signal).then(
+      (next) => {
+        if (!liveRef.current || mutated.current || controller.signal.aborted) return;
+        setEnabledState(next.enabled);
+        setErrorKind(null);
+      },
+      () => {
+        if (liveRef.current && !mutated.current && !controller.signal.aborted) setErrorKind('load');
+      },
+    );
+    return () => {
+      liveRef.current = false;
+      controller.abort();
+    };
+  }, [owner]);
+
+  const setEnabled = useCallback((nextEnabled: boolean): Promise<boolean> => {
+    mutated.current = true;
+    pendingMutations.current += 1;
+    setSaving(true);
+    const task = mutationChain.current.then(async () => {
+      try {
+        const next = await contextRewriteSettingApi.setEnabled(nextEnabled);
+        if (liveRef.current) {
+          setEnabledState(next.enabled);
+          setErrorKind(null);
+        }
+        return next.enabled;
+      } catch (cause) {
+        if (liveRef.current) setErrorKind('save');
+        throw cause;
+      } finally {
+        pendingMutations.current -= 1;
+        if (liveRef.current && pendingMutations.current === 0) setSaving(false);
+      }
+    });
+    mutationChain.current = task.then(() => undefined, () => undefined);
+    return task;
+  }, []);
+
+  return { enabled, errorKind, saving, setEnabled };
+}
+
 export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useSourceFilter();
   const botReplies = useBotRepliesSetting();
-  // Voice hardware and Restore points are the instance Owner's alone; gate on capability, never role name.
+  // Voice hardware, Restore points, and Context rewrite are the instance Owner's alone; gate on capability, never role name.
   const { capabilities, provisional } = useInstanceAuthorization();
   const owner = capabilities.is_instance_owner && !provisional;
   const restorePoints = useRestorePointsSetting(owner);
+  const contextRewrite = useContextRewriteSetting(owner);
   return (
     <SettingsPageShell
       activeTab="experimental"
@@ -345,6 +407,38 @@ export const SettingsExperimentalPage: React.FC = () => {
             />
           </div>
         )}
+        {owner && (
+          <div
+            data-experiment="context-rewrite"
+            className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5"
+          >
+            <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
+              <FilePenLine className="size-4 text-mint-ink" />
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col gap-1">
+              <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.contextRewrite.title')}</span>
+              <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.contextRewrite.description')}</span>
+              {contextRewrite.enabled && (
+                <Link
+                  to="/settings/experimental/source-filter/context"
+                  data-experiment-context-rewrite-link=""
+                  className="mt-0.5 inline-flex w-fit items-center gap-1 text-[12px] font-medium text-cyan-ink hover:underline"
+                >
+                  <span>{t('settings.experimental.contextRewrite.sourceFilterEntryTitle')}</span>
+                  <ChevronRight className="size-3.5" aria-hidden="true" />
+                </Link>
+              )}
+            </span>
+            <ToggleSwitch
+              enabled={contextRewrite.enabled ?? false}
+              disabled={contextRewrite.enabled === null || contextRewrite.saving}
+              onClick={() => {
+                if (contextRewrite.enabled !== null) void contextRewrite.setEnabled(!contextRewrite.enabled).catch(() => undefined);
+              }}
+              label={t('settings.experimental.contextRewrite.title')}
+            />
+          </div>
+        )}
         {owner && <VoiceboxExperimentRow />}
       </div>
       {botReplies.errorKind && (
@@ -362,6 +456,15 @@ export const SettingsExperimentalPage: React.FC = () => {
             restorePoints.errorKind === 'save'
               ? 'settings.experimental.restorePoints.saveFailed'
               : 'settings.experimental.restorePoints.loadFailed',
+          )}
+        </p>
+      )}
+      {owner && contextRewrite.errorKind && (
+        <p role="alert" className="text-[12px] text-destructive">
+          {t(
+            contextRewrite.errorKind === 'save'
+              ? 'settings.experimental.contextRewrite.saveFailed'
+              : 'settings.experimental.contextRewrite.loadFailed',
           )}
         </p>
       )}
@@ -509,6 +612,13 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
   defaultRulesExpanded = false,
 }) => {
   const { t } = useTranslation();
+  const [contextRewriteEnabled, setContextRewriteEnabled] = useState<boolean>(() =>
+    getCachedContextRewriteEnabled(),
+  );
+  useEffect(
+    () => onContextRewriteSettingChanged((next) => setContextRewriteEnabled(next.enabled)),
+    [],
+  );
   const {
     status,
     errorKind,
@@ -792,6 +902,26 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
                 {desktopHeaderActions}
               </div>
             )}
+            {contextRewriteEnabled && (
+              <Link
+                to="/settings/experimental/source-filter/context"
+                data-source-filter-context-link=""
+                className="flex items-center justify-between gap-3 rounded-xl border border-edge bg-surface/75 px-4 py-3 text-[13px] transition hover:bg-surface-wash"
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <FilePenLine className="size-4 shrink-0 text-mint-ink" aria-hidden="true" />
+                  <span className="flex min-w-0 flex-col">
+                    <span className="font-semibold text-foreground">
+                      {t('settings.experimental.contextRewrite.sourceFilterEntryTitle')}
+                    </span>
+                    <span className="text-[12px] text-muted">
+                      {t('settings.experimental.contextRewrite.sourceFilterEntryHint')}
+                    </span>
+                  </span>
+                </span>
+                <ChevronRight className="size-4 shrink-0 text-muted" aria-hidden="true" />
+              </Link>
+            )}
           </>
         ) : (
           <>
@@ -816,6 +946,26 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
                 onCopy={() => void copy()}
                 onOpenScript={(file) => void openScript(file)}
               />
+            )}
+            {contextRewriteEnabled && (
+              <Link
+                to="/settings/experimental/source-filter/context"
+                data-source-filter-context-link=""
+                className="flex items-center justify-between gap-3 rounded-xl border border-edge bg-surface px-4 py-3 text-[13px] transition hover:bg-surface-wash"
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <FilePenLine className="size-4 shrink-0 text-mint-ink" aria-hidden="true" />
+                  <span className="flex min-w-0 flex-col">
+                    <span className="font-semibold text-foreground">
+                      {t('settings.experimental.contextRewrite.sourceFilterEntryTitle')}
+                    </span>
+                    <span className="text-[12px] text-muted">
+                      {t('settings.experimental.contextRewrite.sourceFilterEntryHint')}
+                    </span>
+                  </span>
+                </span>
+                <ChevronRight className="size-4 shrink-0 text-muted" aria-hidden="true" />
+              </Link>
             )}
           </>
         )}

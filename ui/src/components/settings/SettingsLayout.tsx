@@ -269,10 +269,11 @@ export const SettingsLayout: React.FC = () => {
   const atRoot = location.pathname === '/settings' || location.pathname === '/settings/';
   const isModelHub = pathMatches(location.pathname, '/settings/models');
   const isSourceFilterLogFluid = pathMatches(location.pathname, '/settings/experimental/source-filter/log');
+  const isContextRewriteEditor = normalizedSettingsPath(location.pathname).startsWith('/settings/experimental/source-filter/context/');
   // Settings is a standalone page: ordinary sections use one 944px outer
-  // frame with an 880px content column after 32px desktop padding. Model Hub
-  // and the rewrite-log page keep the full route-pane width.
-  const isFluidContent = isModelHub || isSourceFilterLogFluid;
+  // frame with an 880px content column after 32px desktop padding. Model Hub,
+  // the rewrite-log page, and the context editor keep the full route-pane width.
+  const isFluidContent = isModelHub || isSourceFilterLogFluid || isContextRewriteEditor;
 
   useEffect(() => {
     if (!capabilities.can_manage_instance) return;
@@ -345,6 +346,12 @@ export const SettingsLayout: React.FC = () => {
       return '/settings/experimental/source-filter/log';
     }
     if (normalized === '/settings/experimental/source-filter/log') {
+      return '/settings/experimental/source-filter';
+    }
+    if (normalized.startsWith('/settings/experimental/source-filter/context/')) {
+      return '/settings/experimental/source-filter/context';
+    }
+    if (normalized === '/settings/experimental/source-filter/context') {
       return '/settings/experimental/source-filter';
     }
     const activeSection = activeTrail.at(-1);
@@ -502,12 +509,21 @@ export const SettingsLayout: React.FC = () => {
 
         {/* Under the macOS overlay title bar the header above is gone, so the
             rail and the page start below the strip the traffic lights sit in. */}
-        <section className={clsx('min-w-0 flex-1 overflow-y-auto md:mt-[var(--shell-titlebar-inset)]', atRoot && 'hidden md:block')}>
+        <section
+          className={clsx(
+            'min-w-0 flex-1 overflow-y-auto md:mt-[var(--shell-titlebar-inset)]',
+            isContextRewriteEditor && 'md:flex md:flex-col md:overflow-hidden',
+            atRoot && 'hidden md:block',
+          )}
+        >
           <div
             key={location.pathname}
             className={clsx(
-              'w-full px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] pt-5 motion-safe:animate-in motion-safe:slide-in-from-right-4 motion-safe:duration-200 md:px-8 md:pb-7 md:pt-7 md:animate-none',
+              'w-full px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] pt-5 motion-safe:animate-in motion-safe:slide-in-from-right-4 motion-safe:duration-200 md:animate-none',
               isModelHub && 'min-h-full',
+              isContextRewriteEditor
+                ? 'md:flex md:min-h-0 md:flex-1 md:flex-col md:p-0'
+                : 'md:px-8 md:pb-7 md:pt-7',
               !isFluidContent && 'mx-auto max-w-[944px]',
             )}
           >

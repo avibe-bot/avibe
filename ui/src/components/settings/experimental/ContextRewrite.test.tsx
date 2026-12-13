@@ -1,0 +1,503 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { I18nextProvider } from 'react-i18next';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+
+import i18n from '@/i18n';
+import { ApiProvider } from '@/context/ApiContext';
+import { ToastProvider } from '@/context/ToastProvider';
+import { ContextRewritePage } from './ContextRewritePage';
+import { ContextRewriteSessionPickerPage } from './ContextRewriteSessionPickerPage';
+import type { ContextRewriteBlock } from './contextRewriteApi';
+import {
+  addInsert,
+  buildBackendChanges,
+  classifySystemBlock,
+  computeMeterChangeAt,
+  EMPTY_EDIT_PLAN,
+  isInsertFirstPosition,
+  reconcilePlanAfterRefresh,
+  resolveInsertAnchor,
+  setPartEdit,
+  toggleBlockDelete,
+  validatePlan,
+} from './contextRewritePlan';
+
+const apiFetch = vi.hoisted(() => vi.fn());
+const launchApp = vi.hoisted(() => vi.fn(async () => undefined));
+const authState = vi.hoisted(() => ({ remote: false }));
+vi.mock('@/lib/apiFetch', () => ({ apiFetch }));
+vi.mock('@/lib/useIsDesktop', () => ({ useIsDesktop: () => true }));
+vi.mock('@/apps/useAppLaunch', () => ({ useAppLaunch: () => launchApp }));
+vi.mock('@/context/InstanceAuthorizationContext', () => ({
+  useInstanceAuthorization: () => ({
+    remote: authState.remote,
+    provisional: false,
+    capabilities: { is_instance_owner: true },
+  }),
+}));
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+const SAMPLE_BLOCKS: ContextRewriteBlock[] = [
+  {
+    id: 'quick-replies-prompt',
+    kind: 'system',
+    editable: false,
+    locked: true,
+    origin: 'builtin',
+    source_kind: null,
+    label: '快捷回复',
+    source_path: 'core/prompts/quick-replies.md',
+    preview: 'Quick replies rule preview',
+    chars: 120,
+    estimated_tokens: 200,
+  },
+  {
+    id: 'file:/Users/demo/project/AGENTS.md',
+    kind: 'system',
+    editable: false,
+    locked: true,
+    origin: 'person',
+    source_kind: 'instruction_file',
+    label: 'AGENTS.md',
+    source_path: '/Users/demo/project/AGENTS.md',
+    preview: 'Project guidelines',
+    chars: 80,
+    estimated_tokens: 150,
+  },
+  {
+    id: 'skills-catalog',
+    kind: 'system',
+    editable: false,
+    locked: true,
+    origin: 'person',
+    source_kind: 'skills_catalog',
+    label: '可用技能列表',
+    source_path: null,
+    preview: '- ripgrep',
+    chars: 60,
+    estimated_tokens: 100,
+  },
+  {
+    id: 'blk_u1',
+    kind: 'user',
+    editable: true,
+    locked: false,
+    preview: 'First user question',
+    chars: 20,
+    estimated_tokens: 50,
+  },
+  {
+    id: 'blk_a1',
+    kind: 'assistant',
+    editable: true,
+    locked: false,
+    preview: 'Original assistant reply',
+    chars: 24,
+    estimated_tokens: 80,
+  },
+  {
+    id: 'blk_u2',
+    kind: 'user',
+    editable: true,
+    locked: false,
+    preview: 'Second user question',
+    chars: 20,
+    estimated_tokens: 60,
+  },
+];
+
+describe('contextRewritePlan pure logic', () => {
+  const conv = SAMPLE_BLOCKS.filter((b) => b.kind !== 'system');
+
+  it('classifies builtin and owned system blocks by source_kind', () => {
+    expect(classifySystemBlock(SAMPLE_BLOCKS[0])).toBe('builtin');
+    expect(classifySystemBlock(SAMPLE_BLOCKS[1])).toBe('agents_md');
+    expect(classifySystemBlock(SAMPLE_BLOCKS[2])).toBe('skills');
+    expect(
+      classifySystemBlock({
+        ...SAMPLE_BLOCKS[2],
+        id: 'mcp-catalog',
+        source_kind: 'mcp_catalog',
+      }),
+    ).toBe('mcp');
+    expect(
+      classifySystemBlock({
+        ...SAMPLE_BLOCKS[2],
+        id: 'agent-instructions',
+        source_kind: 'agent_instructions',
+      }),
+    ).toBe('custom');
+  });
+
+  it('removes no-op edits, suppresses edits on deleted blocks, and resolves insert anchors', () => {
+    let plan = setPartEdit(EMPTY_EDIT_PLAN, 'blk_a1', 0, 'Updated reply', 'Original assistant reply');
+    expect(buildBackendChanges(conv, plan)).toEqual([
+      { op: 'replace', id: 'blk_a1', part: 0, text: 'Updated reply' },
+    ]);
+
+    // Reverting to original removes the edit completely.
+    const reverted = setPartEdit(plan, 'blk_a1', 0, 'Original assistant reply', 'Original assistant reply');
+    expect(buildBackendChanges(conv, reverted)).toEqual([]);
+
+    // Deleting a block suppresses its pending replace in serialized changes.
+    plan = toggleBlockDelete(plan, 'blk_a1');
+    expect(buildBackendChanges(conv, plan)).toEqual([{ op: 'delete', id: 'blk_a1' }]);
+
+    // Inserting after middle block anchors before the next original block; tail anchors before null.
+    expect(resolveInsertAnchor(conv, EMPTY_EDIT_PLAN, 'blk_u1')).toEqual({
+      before: 'blk_a1',
+      afterInsertTempId: null,
+    });
+    expect(resolveInsertAnchor(conv, EMPTY_EDIT_PLAN, 'blk_u2')).toEqual({
+      before: null,
+      afterInsertTempId: null,
+    });
+  });
+
+  it('validates conversation structure and reconciles pending plan on refresh', () => {
+    const allDeleted = toggleBlockDelete(toggleBlockDelete(toggleBlockDelete(EMPTY_EDIT_PLAN, 'blk_u1'), 'blk_a1'), 'blk_u2');
+    expect(validatePlan(conv, allDeleted, false)).toBe('empty_conversation');
+
+    const firstDeleted = toggleBlockDelete(EMPTY_EDIT_PLAN, 'blk_u1');
+    expect(validatePlan(conv, firstDeleted, false)).toBe('first_must_be_user');
+    expect(isInsertFirstPosition(conv, firstDeleted, 'blk_u1')).toBe(true);
+
+    let plan = setPartEdit(EMPTY_EDIT_PLAN, 'blk_a1', 0, 'New text', 'Original assistant reply');
+    plan = addInsert(plan, { tempId: 'ins_1', before: 'blk_u2', role: 'user', text: 'Inserted' });
+    const reconciled = reconcilePlanAfterRefresh(plan, SAMPLE_BLOCKS.slice(0, -1));
+    expect(reconciled.edits.blk_a1?.[0]).toBe('New text');
+    expect(reconciled.inserts[0]?.before).toBeNull();
+    expect(computeMeterChangeAt(450, conv, plan)).not.toBeNull();
+  });
+});
+
+describe('ContextRewritePage & SessionPicker UI', () => {
+  beforeEach(() => {
+    apiFetch.mockReset();
+    launchApp.mockReset();
+    authState.remote = false;
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  const renderEditor = () =>
+    render(
+      <I18nextProvider i18n={i18n.cloneInstance({ lng: 'zh' })}>
+        <ToastProvider>
+          <ApiProvider>
+            <MemoryRouter initialEntries={['/settings/experimental/source-filter/context/ses_demo']}>
+              <Routes>
+                <Route
+                  path="/settings/experimental/source-filter/context/:sessionId"
+                  element={<ContextRewritePage />}
+                />
+              </Routes>
+            </MemoryRouter>
+          </ApiProvider>
+        </ToastProvider>
+      </I18nextProvider>,
+    );
+
+  it('keeps system blocks read-only without leaking built-in paths, shows owned pointers, and respects dormant Save', async () => {
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/sessions/ses_demo') {
+        return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: false,
+          blocks: SAMPLE_BLOCKS,
+          count: SAMPLE_BLOCKS.length,
+          next_offset: null,
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string };
+        if (body.id === 'quick-replies-prompt') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: false,
+            id: body.id,
+            kind: 'system',
+            text: 'Built-in quick reply instructions.',
+          });
+        }
+        if (body.id === 'file:/Users/demo/project/AGENTS.md') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: false,
+            id: body.id,
+            kind: 'system',
+            text: 'Project AGENTS.md body.',
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: false,
+          id: body.id,
+          kind: 'user',
+          parts: [{ type: 'text', role: 'user', editable: true, text: 'First user question' }],
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/preview-edit') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: false,
+          tokens: 1200,
+          cost_usd: 0.04,
+          warnings: [],
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    renderEditor();
+    await screen.findByText('竞品调研');
+
+    // Expand built-in group and open built-in block: never shows file path.
+    fireEvent.click(screen.getByRole('button', { name: /Avibe 内置规则/ }));
+    fireEvent.click(await screen.findByText('快捷回复'));
+    await screen.findByText('Built-in quick reply instructions.');
+    expect(screen.queryByText(/core\/prompts\/quick-replies\.md/)).toBeNull();
+
+    // Expand owned AGENTS.md group and verify read-only pointer with Copy path + Open file (desktop local), no edit textarea.
+    fireEvent.click(screen.getByRole('button', { name: /项目说明 · AGENTS\.md/ }));
+    fireEvent.click(await screen.findByText('Project guidelines'));
+    await screen.findByText('Project AGENTS.md body.');
+    expect(screen.getByText('复制路径')).toBeTruthy();
+    expect(screen.getByText('打开文件')).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: '改后文字' })).toBeNull();
+
+    // Edit a conversation block and open Save confirm dialog: Save button disabled when dormant.
+    fireEvent.click(screen.getByText('First user question'));
+    const textarea = await screen.findByRole('textbox', { name: '改后文字' });
+    fireEvent.change(textarea, { target: { value: 'Updated user question' } });
+
+    await waitFor(() => {
+      const trigger = document.querySelector('[data-context-save-trigger]') as HTMLButtonElement | null;
+      expect(trigger?.disabled).toBe(false);
+    });
+    fireEvent.click(document.querySelector('[data-context-save-trigger]') as HTMLButtonElement);
+    await screen.findByText('保存并生效？');
+    await screen.findByText('从下一轮起生效。这里没有撤销；想回到改动前，用下面这个存档点。');
+    const confirmBtn = document.querySelector('[data-context-save-confirm]') as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+  });
+
+  it('hides Open file on remote browsers and keeps Copy path only for owned instruction files', async () => {
+    authState.remote = true;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/sessions/ses_demo') return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+      if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: false,
+          blocks: SAMPLE_BLOCKS,
+          count: SAMPLE_BLOCKS.length,
+          next_offset: null,
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: false,
+          id: 'file:/Users/demo/project/AGENTS.md',
+          kind: 'system',
+          text: 'Project AGENTS.md body.',
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    renderEditor();
+    await screen.findByText('竞品调研');
+    fireEvent.click(screen.getByRole('button', { name: /项目说明 · AGENTS\.md/ }));
+    fireEvent.click(await screen.findByText('Project guidelines'));
+    await screen.findByText('Project AGENTS.md body.');
+    expect(screen.getByText('复制路径')).toBeTruthy();
+    expect(screen.queryByText('打开文件')).toBeNull();
+  });
+
+  it('sends strict {base_head, changes} payload when save is enabled and preserves edits on stale_head refresh', async () => {
+    let savedBody: Record<string, unknown> | null = null;
+    let listCalls = 0;
+
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/sessions/ses_demo') {
+        return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+        listCalls += 1;
+        return jsonResponse({
+          ok: true,
+          base_head: listCalls === 1 ? 'head_1' : 'head_2',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          blocks: SAMPLE_BLOCKS,
+          count: SAMPLE_BLOCKS.length,
+          next_offset: null,
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          id: 'blk_u1',
+          kind: 'user',
+          parts: [{ type: 'text', role: 'user', editable: true, text: 'First user question' }],
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/preview-edit') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          tokens: 500,
+          cost_usd: 0.02,
+          warnings: [],
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/save') {
+        savedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (savedBody.base_head === 'head_1') {
+          return jsonResponse({ ok: false, code: 'stale_head' }, 409);
+        }
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_3',
+          version_id: 'v2',
+          context_seq: 12,
+          saved_point_id: 'pt_auto',
+          context_edited: true,
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    renderEditor();
+    const textarea = await screen.findByRole('textbox', { name: '改后文字' });
+    fireEvent.change(textarea, { target: { value: 'Edited question' } });
+
+    // First save hits stale_head -> stale strip appears, unsaved edit stays intact.
+    fireEvent.click(document.querySelector('[data-context-save-trigger]') as HTMLButtonElement);
+    fireEvent.click(await screen.findByRole('button', { name: '保存并生效' }));
+    await screen.findByText('会话有新内容，请刷新列表后再保存。');
+
+    // Refresh reconciles head_2 and keeps our pending edit, then Save succeeds with exact payload.
+    fireEvent.click(document.querySelector('[data-context-stale-refresh]') as HTMLButtonElement);
+    await waitFor(() => expect(document.querySelector('[data-context-stale-strip]')).toBeNull());
+
+    fireEvent.click(document.querySelector('[data-context-save-trigger]') as HTMLButtonElement);
+    fireEvent.click(document.querySelector('[data-context-save-confirm]') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(savedBody).toEqual({
+        base_head: 'head_2',
+        changes: [{ op: 'replace', id: 'blk_u1', part: 0, text: 'Edited question' }],
+      });
+    });
+  });
+
+  it('lists active sessions in the picker, disables running rows, and marks edited sessions', async () => {
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/settings/experimental/context-rewrite') {
+        return jsonResponse({ enabled: true });
+      }
+      if (path.startsWith('/api/settings/experimental/source-filter/sessions')) {
+        return jsonResponse({
+          sessions: [
+            {
+              id: 'ses_idle',
+              title: '竞品调研',
+              backend: 'vibey',
+              agent_name: 'vibey',
+              kind: 'project',
+              scope_id: 'avibe::project::p1',
+              scope_label: '调研项目',
+              platform: 'avibe',
+              last_active_at: '2026-12-13T10:00:00Z',
+              visibility: 'foreground',
+              status: 'active',
+              agent_status: 'idle',
+              context_edited: true,
+              selectable: true,
+              inactive_reason: null,
+            },
+            {
+              id: 'ses_busy',
+              title: '运行中的会话',
+              backend: 'vibey',
+              agent_name: 'vibey',
+              kind: 'project',
+              scope_id: 'avibe::project::p1',
+              scope_label: '调研项目',
+              platform: 'avibe',
+              last_active_at: '2026-12-13T10:05:00Z',
+              visibility: 'foreground',
+              status: 'active',
+              agent_status: 'running',
+              selectable: true,
+              inactive_reason: null,
+            },
+          ],
+          next_page: null,
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    render(
+      <I18nextProvider i18n={i18n.cloneInstance({ lng: 'zh' })}>
+        <MemoryRouter initialEntries={['/settings/experimental/source-filter/context']}>
+          <ContextRewriteSessionPickerPage />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    await screen.findByText('竞品调研');
+    await screen.findByText('上下文已改写');
+    const idleBtn = document.querySelector('[data-context-session-row="ses_idle"]') as HTMLButtonElement;
+    const busyBtn = document.querySelector('[data-context-session-row="ses_busy"]') as HTMLButtonElement;
+    expect(idleBtn.disabled).toBe(false);
+    expect(busyBtn.disabled).toBe(true);
+    await screen.findByText('运行中，暂不能改');
+  });
+});

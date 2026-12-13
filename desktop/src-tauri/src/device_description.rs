@@ -365,6 +365,7 @@ mod tests {
                 "/chat/",
                 "/mobile/health/",
                 "/settings/experimental/source-filter/log/",
+                "/settings/experimental/source-filter/context/",
             ]
         );
     }

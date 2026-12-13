@@ -397,6 +397,14 @@ const SessionRowCore: React.FC<SessionRowCoreProps> = memo(({
             >
               {displayName}
             </span>
+            {session.context_edited === true && (
+              <span
+                data-session-context-edited=""
+                className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1 py-px text-[9.5px] font-medium leading-tight text-gold-ink"
+              >
+                {t('chat.contextEditedShortBadge')}
+              </span>
+            )}
             <Presence show={unread > 0} value={unread}>
               {(count) => (
                 <span className="inline-flex min-w-[1.1rem] items-center justify-center rounded-full bg-mint px-1.5 font-mono text-[9px] font-bold text-primary-foreground">
