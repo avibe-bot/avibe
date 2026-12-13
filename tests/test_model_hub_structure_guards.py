@@ -1178,9 +1178,7 @@ def test_g4_terminal_projection_has_no_execution_channel() -> None:
     for path in (*SERVICE_MODULES, PROVENANCE, ROUTER):
         for fn in _functions(_tree(path)).values():
             calls_producer = any(
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "produce_turn_outcome"
+                _call_name(node) == "produce_turn_outcome"
                 for node in ast.walk(fn)
             )
             if calls_producer:

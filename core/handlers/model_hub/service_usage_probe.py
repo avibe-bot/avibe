@@ -238,7 +238,7 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
     # The worker-produced status carries the effective manifest. This renderer
     # performs no filesystem work and never substitutes a packaged identity.
     return {
-        "contract_version": 23,
+        "contract_version": _service().CONTRACT_VERSION,
         "enabled": enabled,
         "host_platform": status.host_platform or "unknown-platform",
         "manifest": dict(status.manifest) if status.manifest is not None else {
