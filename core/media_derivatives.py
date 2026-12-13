@@ -10,10 +10,14 @@ Pillow or ffmpeg work.
 Both entry points degrade cleanly to ``None`` (caller serves the original
 file) whenever a derivative cannot be produced, is animated, is below the
 video size threshold, or is not strictly smaller than the original.
+Deterministic skips are recorded in a bounded LRU negative cache keyed by the
+same source-fingerprinted cache key so repeated Range / revalidation requests
+do not re-run Pillow or ffmpeg, while mutating the file auto-invalidates.
 """
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -46,8 +50,19 @@ MAX_THUMB_IMAGE_PIXELS = 50_000_000
 VIDEO_PREVIEW_MIN_SOURCE_BYTES = 4 * 1024 * 1024
 VIDEO_PREVIEW_TIMEOUT_SECONDS = 90
 
-# Default bounded disk cache cap (512 MiB).
+# Strictly allow only local file I/O and safe container demuxers so FFmpeg
+# cannot be coerced into reading arbitrary paths via HLS/concat/network playlists.
+FFMPEG_PROTOCOL_WHITELIST = "file"
+FFMPEG_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,ogg,avi,mpegts"
+FFMPEG_SCALE_FILTER = "scale='trunc(min(1280,iw)/2)*2':-2"
+FFMPEG_THREADS = "2"
+
+# Bound concurrent FFmpeg transcodes so parallel requests cannot saturate CPU.
+MAX_CONCURRENT_FFMPEG_JOBS = 2
+
+# Default bounded disk cache cap (512 MiB) and in-memory negative cache cap.
 DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024
+MAX_NEGATIVE_CACHE_ENTRIES = 512
 
 
 @dataclass(frozen=True)
@@ -69,6 +84,9 @@ class _KeyLockEntry:
 _KEY_LOCKS_GUARD = threading.Lock()
 _KEY_LOCKS: dict[str, _KeyLockEntry] = {}
 _EVICTION_LOCK = threading.Lock()
+_FFMPEG_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_FFMPEG_JOBS)
+_NEGATIVE_CACHE_LOCK = threading.Lock()
+_NEGATIVE_CACHE: OrderedDict[str, None] = OrderedDict()
 
 
 def clamp_thumb_width(max_width: int) -> int:
@@ -113,6 +131,22 @@ def _cache_key_lock(cache_key: str):
             entry.users -= 1
             if entry.users == 0:
                 _KEY_LOCKS.pop(cache_key, None)
+
+
+def _is_negatively_cached(cache_key: str) -> bool:
+    with _NEGATIVE_CACHE_LOCK:
+        if cache_key in _NEGATIVE_CACHE:
+            _NEGATIVE_CACHE.move_to_end(cache_key)
+            return True
+        return False
+
+
+def _record_negative_cache(cache_key: str) -> None:
+    with _NEGATIVE_CACHE_LOCK:
+        _NEGATIVE_CACHE[cache_key] = None
+        _NEGATIVE_CACHE.move_to_end(cache_key)
+        while len(_NEGATIVE_CACHE) > MAX_NEGATIVE_CACHE_ENTRIES:
+            _NEGATIVE_CACHE.popitem(last=False)
 
 
 def _format_etag(cache_key: str) -> str:
@@ -186,9 +220,15 @@ def _evict_cache_if_needed(
                 continue
 
 
-def _resolve_regular_source(source_path: Path) -> tuple[Path, str, os.stat_result] | None:
+def _resolve_regular_source(
+    source_path: Path,
+    *,
+    require_canonical: bool = False,
+) -> tuple[Path, str, os.stat_result] | None:
     try:
         resolved = source_path.resolve(strict=True)
+        if require_canonical and str(resolved) != str(source_path):
+            return None
         st = resolved.stat()
     except (OSError, ValueError):
         return None
@@ -213,12 +253,17 @@ def _cleanup_path(path: Path | None) -> None:
         pass
 
 
-def get_or_create_image_thumbnail(source_path: Path, *, max_width: int = DEFAULT_THUMB_WIDTH) -> DerivativeResult | None:
+def get_or_create_image_thumbnail(
+    source_path: Path,
+    *,
+    max_width: int = DEFAULT_THUMB_WIDTH,
+    require_canonical: bool = False,
+) -> DerivativeResult | None:
     """Return a cached WebP thumbnail for ``source_path``, or ``None`` to serve original.
 
     Blocking: run off the event loop (e.g. ``asyncio.to_thread``).
     """
-    source = _resolve_regular_source(source_path)
+    source = _resolve_regular_source(source_path, require_canonical=require_canonical)
     if source is None:
         return None
     resolved, canonical, st = source
@@ -226,6 +271,9 @@ def get_or_create_image_thumbnail(source_path: Path, *, max_width: int = DEFAULT
     cache_key = hashlib.sha256(
         f"thumb:v1:{canonical}:{st.st_mtime_ns}:{st.st_size}:{bucket}".encode("utf-8")
     ).hexdigest()
+
+    if _is_negatively_cached(cache_key):
+        return None
 
     try:
         cache_dir = _ensure_cache_dir()
@@ -239,6 +287,8 @@ def get_or_create_image_thumbnail(source_path: Path, *, max_width: int = DEFAULT
         return cached
 
     with _cache_key_lock(cache_key):
+        if _is_negatively_cached(cache_key):
+            return None
         cached = _touch_and_read_cached(target_path, content_type="image/webp", cache_key=cache_key)
         if cached is not None:
             return cached
@@ -246,17 +296,22 @@ def get_or_create_image_thumbnail(source_path: Path, *, max_width: int = DEFAULT
         tmp_path: Path | None = None
         try:
             with Image.open(resolved) as img:
-                if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
-                    return None
                 width, height = img.size
                 if width <= 0 or height <= 0 or width * height > _effective_max_image_pixels():
+                    _record_negative_cache(cache_key)
+                    return None
+                if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                    _record_negative_cache(cache_key)
                     return None
 
                 transposed = ImageOps.exif_transpose(img)
+                converted: Image.Image | None = None
                 try:
-                    if transposed.mode not in ("RGB", "RGBA"):
-                        transposed = transposed.convert("RGBA" if transposed.has_transparency_data else "RGB")
-                    transposed.thumbnail((bucket, bucket), Image.Resampling.LANCZOS)
+                    work = transposed
+                    if work.mode not in ("RGB", "RGBA"):
+                        converted = work.convert("RGBA" if work.has_transparency_data else "RGB")
+                        work = converted
+                    work.thumbnail((bucket, bucket), Image.Resampling.LANCZOS)
 
                     fd, raw_tmp = tempfile.mkstemp(
                         prefix=f".{cache_key}.",
@@ -265,25 +320,32 @@ def get_or_create_image_thumbnail(source_path: Path, *, max_width: int = DEFAULT
                     )
                     os.close(fd)
                     tmp_path = Path(raw_tmp)
-                    transposed.save(
+                    work.save(
                         tmp_path,
                         format="WEBP",
                         quality=WEBP_THUMB_QUALITY,
                         method=WEBP_THUMB_METHOD,
                     )
                 finally:
+                    if converted is not None:
+                        converted.close()
                     if transposed is not img:
                         transposed.close()
 
             deriv_size = tmp_path.stat().st_size
             if deriv_size <= 0 or deriv_size >= st.st_size:
+                _record_negative_cache(cache_key)
                 return None
 
             if os.name != "nt":
                 os.chmod(tmp_path, 0o600)
             replace_snapshot(tmp_path, target_path)
             tmp_path = None
-        except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError):
+        except (Image.DecompressionBombError, UnidentifiedImageError, ValueError):
+            _record_negative_cache(cache_key)
+            logger.debug("media_derivatives: skipping image thumbnail for %s", canonical, exc_info=True)
+            return None
+        except OSError:
             logger.debug("media_derivatives: skipping image thumbnail for %s", canonical, exc_info=True)
             return None
         finally:
@@ -298,7 +360,11 @@ def get_or_create_image_thumbnail(source_path: Path, *, max_width: int = DEFAULT
     )
 
 
-def get_or_create_video_preview(source_path: Path) -> DerivativeResult | None:
+def get_or_create_video_preview(
+    source_path: Path,
+    *,
+    require_canonical: bool = False,
+) -> DerivativeResult | None:
     """Return a cached faststart H.264/AAC MP4 preview, or ``None`` to serve original.
 
     Blocking: run off the event loop (e.g. ``asyncio.to_thread``).
@@ -307,7 +373,7 @@ def get_or_create_video_preview(source_path: Path) -> DerivativeResult | None:
     if not ffmpeg_bin:
         return None
 
-    source = _resolve_regular_source(source_path)
+    source = _resolve_regular_source(source_path, require_canonical=require_canonical)
     if source is None:
         return None
     _resolved, canonical, st = source
@@ -317,6 +383,9 @@ def get_or_create_video_preview(source_path: Path) -> DerivativeResult | None:
     cache_key = hashlib.sha256(
         f"video-preview:v1:{canonical}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8")
     ).hexdigest()
+
+    if _is_negatively_cached(cache_key):
+        return None
 
     try:
         cache_dir = _ensure_cache_dir()
@@ -330,6 +399,8 @@ def get_or_create_video_preview(source_path: Path) -> DerivativeResult | None:
         return cached
 
     with _cache_key_lock(cache_key):
+        if _is_negatively_cached(cache_key):
+            return None
         cached = _touch_and_read_cached(target_path, content_type="video/mp4", cache_key=cache_key)
         if cached is not None:
             return cached
@@ -349,6 +420,11 @@ def get_or_create_video_preview(source_path: Path) -> DerivativeResult | None:
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-nostdin",
+                "-protocol_whitelist",
+                FFMPEG_PROTOCOL_WHITELIST,
+                "-format_whitelist",
+                FFMPEG_FORMAT_WHITELIST,
                 "-y",
                 "-i",
                 canonical,
@@ -366,8 +442,10 @@ def get_or_create_video_preview(source_path: Path) -> DerivativeResult | None:
                 "2200k",
                 "-bufsize",
                 "4400k",
+                "-threads",
+                FFMPEG_THREADS,
                 "-vf",
-                "scale=min(1280,iw):-2",
+                FFMPEG_SCALE_FILTER,
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -378,14 +456,17 @@ def get_or_create_video_preview(source_path: Path) -> DerivativeResult | None:
                 "+faststart",
                 str(tmp_path),
             ]
-            completed = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=VIDEO_PREVIEW_TIMEOUT_SECONDS,
-                check=False,
-            )
+            with _FFMPEG_SEMAPHORE:
+                completed = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=VIDEO_PREVIEW_TIMEOUT_SECONDS,
+                    check=False,
+                )
             if completed.returncode != 0:
+                _record_negative_cache(cache_key)
                 logger.debug(
                     "media_derivatives: ffmpeg failed (rc=%s) for %s",
                     completed.returncode,
@@ -395,6 +476,7 @@ def get_or_create_video_preview(source_path: Path) -> DerivativeResult | None:
 
             deriv_size = tmp_path.stat().st_size
             if deriv_size <= 0 or deriv_size >= st.st_size:
+                _record_negative_cache(cache_key)
                 return None
 
             if os.name != "nt":

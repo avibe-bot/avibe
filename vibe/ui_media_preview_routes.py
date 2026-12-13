@@ -173,6 +173,7 @@ async def media_thumb_get(token: str, starlette_request: FastAPIRequest):
                 get_or_create_image_thumbnail,
                 candidate,
                 max_width=width,
+                require_canonical=True,
             )
         return _build_media_response(
             starlette_request=starlette_request,
@@ -202,6 +203,7 @@ async def media_preview_get(token: str, starlette_request: FastAPIRequest):
             derivative = await asyncio.to_thread(
                 get_or_create_video_preview,
                 candidate,
+                require_canonical=True,
             )
         return _build_media_response(
             starlette_request=starlette_request,

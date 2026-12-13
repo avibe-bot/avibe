@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import random
+import shutil
 import sqlite3
 import subprocess
 import threading
@@ -19,6 +20,15 @@ from storage import media_service, settings_service
 from storage.db import create_sqlite_engine
 from storage.models import agent_sessions, media_objects
 from tests.ui_server_test_helpers import _save_config, csrf_headers
+
+
+@pytest.fixture(autouse=True)
+def _clear_negative_cache():
+    with media_derivatives._NEGATIVE_CACHE_LOCK:
+        media_derivatives._NEGATIVE_CACHE.clear()
+    yield
+    with media_derivatives._NEGATIVE_CACHE_LOCK:
+        media_derivatives._NEGATIVE_CACHE.clear()
 
 
 def _seed_scope_and_session(conn, session_id: str = "sess_media") -> str:
@@ -180,13 +190,17 @@ def test_video_preview_small_skip_missing_ffmpeg_and_failure_cleanup(tmp_path, m
     cache_dir = media_derivatives.get_media_derivatives_cache_dir()
     assert list(cache_dir.iterdir()) == []
 
-    # Timeout cleans up its temp file and returns None.
+    # Timeout on a fresh file cleans up its temp file and returns None without
+    # populating the negative cache.
+    timed_out = tmp_path / "timed_out.mp4"
+    timed_out.write_bytes(b"t" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024))
+
     def _timeout_run(cmd, **_kwargs):
         Path(cmd[-1]).write_bytes(b"partial-timeout")
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=90)
 
     monkeypatch.setattr(media_derivatives.subprocess, "run", _timeout_run)
-    assert media_derivatives.get_or_create_video_preview(large) is None
+    assert media_derivatives.get_or_create_video_preview(timed_out) is None
     assert list(cache_dir.iterdir()) == []
 
 
@@ -203,11 +217,14 @@ def test_video_preview_transcode_and_concurrent_lock_dedupe(tmp_path, monkeypatc
 
     def _fake_ffmpeg(cmd, **kwargs):
         assert kwargs.get("timeout") == media_derivatives.VIDEO_PREVIEW_TIMEOUT_SECONDS
+        assert kwargs.get("stdin") is subprocess.DEVNULL
+        assert kwargs.get("stdout") is subprocess.DEVNULL
+        assert kwargs.get("stderr") is subprocess.DEVNULL
         calls.append(list(cmd))
         started.set()
         release.wait(timeout=5)
         Path(cmd[-1]).write_bytes(b"ftypmp42moov-faststart-preview")
-        return subprocess.CompletedProcess(cmd, returncode=0, stdout=b"", stderr=b"")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout=None, stderr=None)
 
     monkeypatch.setattr(media_derivatives.subprocess, "run", _fake_ffmpeg)
 
@@ -220,9 +237,16 @@ def test_video_preview_transcode_and_concurrent_lock_dedupe(tmp_path, monkeypatc
 
     assert len(calls) == 1
     cmd = calls[0]
+    input_idx = cmd.index("-i")
+    assert cmd.index("-nostdin") < input_idx
+    proto_idx = cmd.index("-protocol_whitelist")
+    assert proto_idx < input_idx and cmd[proto_idx + 1] == "file"
+    fmt_idx = cmd.index("-format_whitelist")
+    assert fmt_idx < input_idx and cmd[fmt_idx + 1] == media_derivatives.FFMPEG_FORMAT_WHITELIST
     assert "-movflags" in cmd and "+faststart" in cmd
     assert "-c:v" in cmd and "libx264" in cmd
-    assert "-vf" in cmd and "scale=min(1280,iw):-2" in cmd
+    assert "-vf" in cmd and media_derivatives.FFMPEG_SCALE_FILTER in cmd
+    assert "-threads" in cmd and media_derivatives.FFMPEG_THREADS in cmd
     assert "-pix_fmt" in cmd and "yuv420p" in cmd
     assert "-c:a" in cmd and "aac" in cmd
     assert all(r is not None for r in results)
@@ -231,6 +255,199 @@ def test_video_preview_transcode_and_concurrent_lock_dedupe(tmp_path, monkeypatc
     assert len(paths) == 1
     assert len(etags) == 1
     assert next(iter(paths)).read_bytes() == b"ftypmp42moov-faststart-preview"
+
+
+def test_negative_cache_skips_repeat_work_and_invalidates_on_file_change(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    # 1. Non-timeout ffmpeg failure is negatively cached until the file changes.
+    bad_video = tmp_path / "corrupt.mp4"
+    bad_video.write_bytes(b"B" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 2048))
+    run_count = 0
+
+    def _fail_once(cmd, **_kwargs):
+        nonlocal run_count
+        run_count += 1
+        return subprocess.CompletedProcess(cmd, returncode=1)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _fail_once)
+    assert media_derivatives.get_or_create_video_preview(bad_video) is None
+    assert media_derivatives.get_or_create_video_preview(bad_video) is None
+    assert run_count == 1
+
+    # Mutating the file changes (st_mtime_ns, st_size), invalidating the negative entry.
+    bad_video.write_bytes(b"C" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 4096))
+
+    def _succeed(cmd, **_kwargs):
+        nonlocal run_count
+        run_count += 1
+        Path(cmd[-1]).write_bytes(b"smaller-preview")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _succeed)
+    recovered = media_derivatives.get_or_create_video_preview(bad_video)
+    assert recovered is not None
+    assert run_count == 2
+
+    # 2. Output >= original size is negatively cached so Range/revalidation requests skip ffmpeg.
+    incompressible = tmp_path / "already_small.mp4"
+    orig_bytes = b"D" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024)
+    incompressible.write_bytes(orig_bytes)
+    oversized_runs = 0
+
+    def _oversized(cmd, **_kwargs):
+        nonlocal oversized_runs
+        oversized_runs += 1
+        Path(cmd[-1]).write_bytes(orig_bytes + b"extra")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _oversized)
+    assert media_derivatives.get_or_create_video_preview(incompressible) is None
+    assert media_derivatives.get_or_create_video_preview(incompressible) is None
+    assert oversized_runs == 1
+
+    # 3. TimeoutExpired is transient and MUST NOT be negatively cached.
+    slow_video = tmp_path / "slow.mp4"
+    slow_video.write_bytes(b"E" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024))
+    timeout_runs = 0
+
+    def _timeout_then_ok(cmd, **_kwargs):
+        nonlocal timeout_runs
+        timeout_runs += 1
+        if timeout_runs == 1:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=90)
+        Path(cmd[-1]).write_bytes(b"recovered-after-timeout")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _timeout_then_ok)
+    assert media_derivatives.get_or_create_video_preview(slow_video) is None
+    after_timeout = media_derivatives.get_or_create_video_preview(slow_video)
+    assert after_timeout is not None
+    assert timeout_runs == 2
+
+    # 4. Deterministic image skip (tiny WebP not smaller than original) is negatively cached.
+    tiny = tmp_path / "tiny_neg.webp"
+    Image.new("RGB", (4, 4), (10, 20, 30)).save(tiny, format="WEBP", quality=50)
+    assert media_derivatives.get_or_create_image_thumbnail(tiny, max_width=800) is None
+
+    def _fail_open(*_a, **_kw):
+        raise AssertionError("negatively cached image must not reopen with Pillow")
+
+    monkeypatch.setattr(media_derivatives.Image, "open", _fail_open)
+    assert media_derivatives.get_or_create_image_thumbnail(tiny, max_width=800) is None
+
+
+def test_require_canonical_rejects_symlink_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    real_img = _make_large_png(tmp_path / "real.png", (640, 480))
+    link_img = tmp_path / "link.png"
+    link_img.symlink_to(real_img)
+    assert media_derivatives.get_or_create_image_thumbnail(link_img, max_width=320, require_canonical=True) is None
+
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    real_vid = tmp_path / "real.mp4"
+    real_vid.write_bytes(b"V" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024))
+    link_vid = tmp_path / "link.mp4"
+    link_vid.symlink_to(real_vid)
+    assert media_derivatives.get_or_create_video_preview(link_vid, require_canonical=True) is None
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_real_ffmpeg_rejects_hls_m3u8_local_file_playlist(tmp_path, monkeypatch):
+    """P0 regression: FFmpeg must not follow HLS/concat playlists to arbitrary local files."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None
+
+    secret_mp4 = tmp_path / "outside_secret.mp4"
+    gen = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=0.4:size=320x240:rate=10",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            str(secret_mp4),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    assert gen.returncode == 0, gen.stderr
+
+    # Craft a >4 MiB HLS playlist referencing the real local MP4.
+    padding = ("#" + "A" * 1023 + "\n") * 4200
+    playlist = tmp_path / "fake.m3u8"
+    playlist.write_text(
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:3\n"
+        "#EXT-X-TARGETDURATION:2\n"
+        "#EXT-X-MEDIA-SEQUENCE:0\n"
+        f"{padding}"
+        "#EXTINF:1.0,\n"
+        f"{secret_mp4.resolve()}\n"
+        "#EXT-X-ENDLIST\n",
+        encoding="utf-8",
+    )
+    assert playlist.stat().st_size > media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES
+
+    result = media_derivatives.get_or_create_video_preview(playlist)
+    assert result is None
+    cache_dir = media_derivatives.get_media_derivatives_cache_dir()
+    assert list(cache_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_real_ffmpeg_transcodes_odd_width_video_with_faststart(tmp_path, monkeypatch):
+    """P1 regression: real FFmpeg parses escaped scale filter on odd-width inputs and emits faststart MP4."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives, "VIDEO_PREVIEW_MIN_SOURCE_BYTES", 1)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None
+
+    # Use rawvideo-in-mkv or lossless mjpeg/x264 odd-width (641x360) source so preview is strictly smaller.
+    src_video = tmp_path / "odd_width.mkv"
+    gen = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=1.0:size=641x360:rate=15",
+            "-c:v",
+            "ffv1",
+            "-y",
+            str(src_video),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    assert gen.returncode == 0, gen.stderr
+
+    result = media_derivatives.get_or_create_video_preview(src_video)
+    assert result is not None
+    assert result.content_type == "video/mp4"
+    assert result.path.exists()
+    assert 0 < result.size_bytes < src_video.stat().st_size
+
+    mp4_bytes = result.path.read_bytes()
+    moov_pos = mp4_bytes.find(b"moov")
+    mdat_pos = mp4_bytes.find(b"mdat")
+    assert moov_pos != -1 and mdat_pos != -1
+    assert moov_pos < mdat_pos, "faststart preview must place moov atom before mdat"
 
 
 def test_lru_cache_eviction_preserves_touched_and_active_temp_files(tmp_path, monkeypatch):
