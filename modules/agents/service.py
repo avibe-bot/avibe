@@ -654,7 +654,8 @@ class AgentService:
                                 await self._flush_pending_session_bind(request.context)
                             except Exception:
                                 logger.debug("Failed to flush session bind on cancellation", exc_info=True)
-                            self.release_runtime_turn(request.context)
+                            finally:
+                                self.release_runtime_turn(request.context)
 
                     tidy_task = asyncio.create_task(_tidy_on_cancel())
                     gate.cancel_tidy_task = tidy_task
@@ -667,13 +668,13 @@ class AgentService:
                 self.release_runtime_turn(request.context)
             raise
         except Exception as error:
-            await self._flush_pending_session_bind(request.context)
             # The caller owns the user-facing failure copy. Invoke that shared
             # reporter while this runtime Turn is still current, so its notify
             # receipt is part of the terminal failure contract before the gate is
             # released. Direct AgentService callers without a reporter retain the
             # silent terminal fallback below.
             try:
+                await self._flush_pending_session_bind(request.context)
                 failure_handler = getattr(request, "failure_handler", None)
                 if callable(failure_handler):
                     request.failure_handled = True

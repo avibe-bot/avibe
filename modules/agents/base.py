@@ -456,9 +456,16 @@ class BaseAgent(ABC):
                 vibe_agent_backend=vibe_agent_backend,
             )
             controller = getattr(self, "controller", None)
+            # Codex's `_start_thread()` / `_persist_prompt_strategy()` synchronously
+            # calls `set_agent_session_runtime_marker(..., native_session_id=thread_id)`
+            # right after `bind_agent_session_id()` without an intervening await and
+            # refuses to start the turn if the durable bind is not yet committed.
+            allow_async_bind = getattr(self, "name", None) != "codex"
             schedule = (
                 getattr(controller, "schedule_session_bind", None)
-                if controller is not None and hasattr(type(controller), "schedule_session_bind")
+                if allow_async_bind
+                and controller is not None
+                and hasattr(type(controller), "schedule_session_bind")
                 else None
             )
             scheduled = schedule(reserved_id, bind_call) if callable(schedule) else None

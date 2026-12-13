@@ -1002,3 +1002,124 @@ def test_title_backfill_preloads_imports_skips_cli_providers_for_vibey_and_pins_
     preload_backfill_imports("claude")
     for spec in DEFAULT_PROVIDER_SPECS:
         assert spec.module_path in sys.modules
+
+
+def test_codex_reserved_session_bind_stays_synchronous_for_immediate_runtime_marker(
+    isolated_loop_census,
+) -> None:
+    """Codex requires native_session_id to be committed synchronously before
+    set_agent_session_runtime_marker() runs on the very next line."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_codex_sync_bind", backend="codex", workdir=str(tmp_path))
+
+    from config import paths as config_paths
+    from storage.sessions_service import SQLiteSessionsService
+
+    store = SQLiteSessionsService(config_paths.get_sqlite_state_path())
+    scheduled_calls: list[str] = []
+
+    class _RecordingController(Controller):
+        def schedule_session_bind(self, session_id: str, bind_fn):  # type: ignore[override]
+            scheduled_calls.append(session_id)
+            return super().schedule_session_bind(session_id, bind_fn)
+
+    ctrl = _RecordingController.__new__(_RecordingController)
+    ctrl.config = SimpleNamespace()
+    ctrl.im_client = SimpleNamespace()
+    ctrl.settings_manager = SimpleNamespace(
+        sessions=SimpleNamespace(
+            bind_agent_session_by_id=lambda sid, nid, **kw: store.bind_agent_session_by_id(
+                session_id=sid, native_session_id=nid, **kw
+            )
+        )
+    )
+    ctrl.runtime_work_supervisor = None
+
+    class _CodexBindAgent(BaseAgent):
+        name = "codex"
+
+        async def handle_message(self, request: AgentRequest) -> None:
+            return None
+
+    agent = _CodexBindAgent(ctrl)
+    ctx = _context("ses_codex_sync_bind", backend="codex")
+
+    async def _exercise() -> None:
+        bound = agent._bind_reserved_workbench_session(ctx, "thread-sync-1", working_path=str(tmp_path))
+        assert bound == "ses_codex_sync_bind"
+        assert scheduled_calls == []
+        # Immediate synchronous marker write must succeed without awaiting any scheduled task.
+        persisted = store.set_agent_session_runtime_marker(
+            "ses_codex_sync_bind",
+            backend="codex",
+            native_session_id="thread-sync-1",
+            key="codex_prompt_strategy",
+            value={"thread_id": "thread-sync-1", "strategy": "fallback"},
+        )
+        assert persisted is True
+
+    asyncio.run(_exercise())
+
+
+def test_agent_service_error_path_cancellation_during_bind_flush_releases_runtime_gate() -> None:
+    """Cancelling AgentService.handle_message while flushing a pending session bind
+    inside the error handler must still execute release_runtime_turn()."""
+    from modules.agents.service import AgentService
+
+    flush_entered = asyncio.Event()
+    flush_release = asyncio.Event()
+    released_keys: list[str] = []
+
+    class _SlowFlushController(Controller):
+        async def flush_session_bind(self, session_id: str) -> None:  # type: ignore[override]
+            flush_entered.set()
+            await flush_release.wait()
+
+    ctrl = _SlowFlushController.__new__(_SlowFlushController)
+    ctrl.config = SimpleNamespace()
+    ctrl.im_client = SimpleNamespace()
+    ctrl.settings_manager = SimpleNamespace(sessions=None)
+    ctrl.session_turns = None
+    ctrl.backend_restart_coordinator = None
+    ctrl.emit_agent_message = None
+
+    class _FailingAgent(BaseAgent):
+        name = "vibey"
+
+        async def handle_message(self, request: AgentRequest) -> None:
+            raise RuntimeError("boom")
+
+    service = AgentService(ctrl)
+    service.agents["vibey"] = _FailingAgent(ctrl)
+    service.default_agent = "vibey"
+
+    real_release = service.release_runtime_turn
+
+    def _track_release(context) -> None:
+        released_keys.append(str((context.platform_specific or {}).get("agent_runtime_turn_key") or ""))
+        real_release(context)
+
+    service.release_runtime_turn = _track_release  # type: ignore[method-assign]
+
+    req = AgentRequest(
+        context=_context("ses_err_cancel_flush", backend="vibey"),
+        message="hello",
+        user_message="hello",
+        working_path="/tmp",
+        base_session_id="ses_err_cancel_flush",
+        composite_session_id="ses_err_cancel_flush:/tmp",
+        session_key="avibe::scope_perf",
+    )
+
+    async def _exercise() -> None:
+        task = asyncio.create_task(service.handle_message("vibey", req))
+        await asyncio.wait_for(flush_entered.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert released_keys and released_keys[0]
+        gate = service._turn_gates[released_keys[0]]
+        assert not gate.lock.locked()
+        assert gate.token == ""
+
+    asyncio.run(_exercise())
