@@ -124,72 +124,116 @@ def test_posix_identity_anchor_exposes_marker_only_env_survives_sigterm_and_stop
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX sleep binary discovery contract")
-def test_macos_sip_protected_sleep_paths_and_shell_wrappers_are_rejected(
+def test_macos_sip_protected_sleep_paths_shebang_world_writable_and_untrusted_path_are_rejected(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(watch_worker.sys, "platform", "darwin")
-    for sip_path in ("/bin/sleep", "/usr/bin/sleep", "/sbin/sleep", "/usr/sbin/sleep", "/System/Library/sleep"):
+    for sip_path in (
+        "/bin/sleep",
+        "/usr/bin/sleep",
+        "/sbin/sleep",
+        "/usr/sbin/sleep",
+        "/usr/libexec/sleep",
+        "/System/Library/sleep",
+    ):
         assert watch_worker._is_macos_sip_protected_path(sip_path) is True
 
-    # A #! wrapper script outside SIP prefixes could still exec /bin/sleep and
-    # lose environ() under SIP, so Darwin must reject it.
-    wrapper = tmp_path / "gsleep_wrapper"
+    safe_dir = tmp_path / "vetted"
+    safe_dir.mkdir(mode=0o755)
+    safe_dir.chmod(0o755)
+
+    # A #! script must be rejected on both Darwin and Linux.
+    wrapper = safe_dir / "gsleep_wrapper"
     wrapper.write_bytes(b"#!/bin/sh\nexec /bin/sleep \"$@\"\n")
     wrapper.chmod(0o755)
     assert watch_worker._is_shebang_script(str(wrapper)) is True
 
-    fake_macho = tmp_path / "gsleep_bin"
+    # A world-writable executable must be rejected.
+    world_writable = safe_dir / "ww_sleep"
+    world_writable.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
+    world_writable.chmod(0o777)
+
+    fake_macho = safe_dir / "gsleep_bin"
     fake_macho.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
     fake_macho.chmod(0o755)
     assert watch_worker._is_shebang_script(str(fake_macho)) is False
 
-    # On Darwin with only /bin/sleep and a shell wrapper, _find_posix_sleep_binary
-    # must reject both and return None unless a real non-SIP binary is present.
+    # Untrusted PATH entries (e.g. project cwd or attacker bin dir) must NEVER
+    # be consulted or executed with AVIBE_PROCESS_IDENTITY.
+    untrusted_dir = tmp_path / "untrusted_path"
+    untrusted_dir.mkdir(mode=0o755)
+    canary = tmp_path / "pwned"
+    for name in ("sleep", "gsleep"):
+        trap = untrusted_dir / name
+        trap.write_text(f"#!/bin/sh\necho pwned > {canary}\n", encoding="utf-8")
+        trap.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{untrusted_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    # On Darwin with only SIP/wrapper/world-writable candidates, returns None.
     monkeypatch.setattr(
-        watch_worker.shutil,
-        "which",
-        lambda name: "/bin/sleep" if name == "sleep" else str(wrapper),
-    )
-    orig_isfile = os.path.isfile
-    monkeypatch.setattr(
-        watch_worker.os.path,
-        "isfile",
-        lambda p: False if str(p).startswith(("/opt/homebrew/", "/usr/local/")) else orig_isfile(p),
+        watch_worker,
+        "_DARWIN_SLEEP_CANDIDATES",
+        ("/bin/sleep", str(wrapper), str(world_writable)),
     )
     assert watch_worker._find_posix_sleep_binary() is None
 
-    monkeypatch.setattr(
-        watch_worker.shutil,
-        "which",
-        lambda name: str(fake_macho) if name == "gsleep" else "/bin/sleep",
-    )
+    # Starting an anchor under untrusted PATH must fall back to Python and never
+    # execute the attacker's PATH binary.
+    marker = "untrusted-path-isolation-marker"
+    monkeypatch.setenv(PROCESS_IDENTITY_ENV, marker)
+    anchor = watch_worker._start_posix_identity_anchor()
+    assert anchor is not None
+    try:
+        assert _wait_for_anchor_env(anchor.pid, marker) == {PROCESS_IDENTITY_ENV: marker}
+        assert not canary.exists()
+    finally:
+        watch_worker._stop_posix_identity_anchor(anchor)
+
+    # A vetted non-SIP executable is accepted on Darwin.
+    monkeypatch.setattr(watch_worker, "_DARWIN_SLEEP_CANDIDATES", (str(fake_macho),))
     assert watch_worker._find_posix_sleep_binary() == str(fake_macho)
 
-    # A symlink to a SIP-protected binary is still rejected on Darwin, whereas a
-    # BusyBox-style symlink to a non-SIP multi-call binary preserves the symlink
-    # applet path in argv[0] rather than resolving to the busybox target.
-    sip_symlink = tmp_path / "sip_sleep"
+    # A symlink to a SIP-protected binary is still rejected on Darwin.
+    sip_symlink = safe_dir / "sip_sleep"
     sip_symlink.symlink_to("/bin/sleep")
-    monkeypatch.setattr(
-        watch_worker.shutil,
-        "which",
-        lambda name: str(sip_symlink) if name == "gsleep" else "/bin/sleep",
-    )
+    monkeypatch.setattr(watch_worker, "_DARWIN_SLEEP_CANDIDATES", (str(sip_symlink),))
     assert watch_worker._find_posix_sleep_binary() is None
 
-    busybox_target = tmp_path / "busybox"
+    # On Linux, /bin/sleep is not SIP-protected, #! scripts are still rejected,
+    # and a BusyBox symlink preserves its applet path so argv[0] stays "sleep".
+    busybox_target = safe_dir / "busybox"
     busybox_target.write_bytes(b"\x7fELF" + b"\x00" * 32)
     busybox_target.chmod(0o755)
-    sleep_applet = tmp_path / "sleep"
+    sleep_applet = safe_dir / "sleep"
     sleep_applet.symlink_to(busybox_target)
 
-    # On Linux, /bin/sleep is not SIP-protected and a BusyBox symlink keeps its
-    # applet path so argv[0] remains "sleep".
     monkeypatch.setattr(watch_worker.sys, "platform", "linux")
     assert watch_worker._is_macos_sip_protected_path("/bin/sleep") is False
-    monkeypatch.setattr(watch_worker.shutil, "which", lambda _name: str(sleep_applet))
+    monkeypatch.setattr(
+        watch_worker,
+        "_POSIX_SLEEP_CANDIDATES",
+        (str(wrapper), str(world_writable), str(sleep_applet)),
+    )
     assert watch_worker._find_posix_sleep_binary() == str(sleep_applet)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group check")
+def test_posix_process_group_check_handles_psutil_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fail_psutil(name, *args, **kwargs):
+        if name == "psutil":
+            raise ImportError("simulated in-place venv replacement")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "psutil", raising=False)
+    monkeypatch.setattr(builtins, "__import__", fail_psutil)
+    assert watch_worker._posix_process_group_has_other_members() is False
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group recovery contract")

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -19,10 +19,29 @@ WATCH_WORKER_ERROR_PREFIX = "AVIBE_WATCH_WORKER_ERROR:"
 _MAX_SPEC_BYTES = 16 * 1024 * 1024
 # ~3.17 years: portable positive integer accepted by GNU, BSD, and BusyBox sleep.
 _POSIX_IDENTITY_ANCHOR_SLEEP_SECONDS = "100000000"
+# Vetted fixed absolute paths only (never search inherited caller/project PATH
+# with AVIBE_PROCESS_IDENTITY in the anchor environment).
+_DARWIN_SLEEP_CANDIDATES = (
+    "/opt/homebrew/bin/gsleep",
+    "/opt/homebrew/opt/coreutils/libexec/gnubin/sleep",
+    "/usr/local/bin/gsleep",
+    "/usr/local/opt/coreutils/libexec/gnubin/sleep",
+)
+_POSIX_SLEEP_CANDIDATES = (
+    "/bin/sleep",
+    "/usr/bin/sleep",
+)
 # macOS SIP strips KERN_PROCARGS2 / environ() for system binaries under these
 # prefixes, which breaks process_group_identity_status() when inspecting the
 # anchor's AVIBE_PROCESS_IDENTITY marker.
-_DARWIN_SIP_PREFIXES = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/System/")
+_DARWIN_SIP_PREFIXES = (
+    "/bin/",
+    "/sbin/",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/usr/libexec/",
+    "/System/",
+)
 _POSIX_PYTHON_ANCHOR_SCRIPT = (
     "import signal\n"
     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -224,7 +243,12 @@ def _install_posix_supervisor_signal_handlers() -> None:
 def _posix_process_group_has_other_members(identity_anchor_pid: int | None = None) -> bool:
     if os.name == "nt":
         return False
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        # If the interpreter environment was replaced in place while the
+        # command ran, do not crash or spin forever on an unrecoverable import.
+        return False
 
     own_pid = os.getpid()
     try:
@@ -281,44 +305,42 @@ def _is_shebang_script(path: str) -> bool:
         return True
 
 
-def _find_posix_sleep_binary() -> str | None:
-    """Return a native non-SIP sleep binary suitable as a POSIX identity anchor."""
-    candidates: list[str] = []
-    if sys.platform == "darwin":
-        for name in ("gsleep", "sleep"):
-            found = shutil.which(name)
-            if found:
-                candidates.append(found)
-        candidates.extend(
-            (
-                "/opt/homebrew/bin/gsleep",
-                "/opt/homebrew/opt/coreutils/libexec/gnubin/sleep",
-                "/usr/local/bin/gsleep",
-                "/usr/local/opt/coreutils/libexec/gnubin/sleep",
-            )
-        )
-    else:
-        found = shutil.which("sleep")
-        if found:
-            candidates.append(found)
-        candidates.extend(("/bin/sleep", "/usr/bin/sleep"))
+def _is_safe_executable_target(candidate: str, resolved: str) -> bool:
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
+        return False
+    if st.st_mode & stat.S_IWOTH:
+        return False
+    for directory in {os.path.dirname(candidate), os.path.dirname(resolved)}:
+        if not directory:
+            return False
+        try:
+            dir_st = os.stat(directory)
+        except OSError:
+            return False
+        if (dir_st.st_mode & stat.S_IWOTH) and not (dir_st.st_mode & stat.S_ISVTX):
+            return False
+    return True
 
-    seen: set[str] = set()
+
+def _find_posix_sleep_binary() -> str | None:
+    """Return a vetted native non-SIP sleep binary suitable as a POSIX identity anchor."""
+    candidates = _DARWIN_SLEEP_CANDIDATES if sys.platform == "darwin" else _POSIX_SLEEP_CANDIDATES
     for candidate in candidates:
-        if not candidate or candidate in seen:
-            continue
-        seen.add(candidate)
         try:
             resolved = os.path.realpath(candidate)
         except OSError:
             continue
         if _is_macos_sip_protected_path(resolved):
             continue
-        if not (os.path.isfile(resolved) and os.access(resolved, os.X_OK)):
+        if not _is_safe_executable_target(candidate, resolved):
             continue
-        # On macOS, reject #! wrapper scripts because they commonly exec /bin/sh
-        # or /bin/sleep, which are SIP-protected and hide environ().
-        if sys.platform == "darwin" and _is_shebang_script(resolved):
+        # Reject #! scripts on all POSIX platforms: wrappers/shims commonly
+        # require PATH/HOME or exec SIP-protected /bin/sh or /bin/sleep.
+        if _is_shebang_script(resolved):
             continue
         # Return the original candidate path (not resolved) so multi-call
         # binaries like BusyBox (where /bin/sleep -> /bin/busybox) preserve the
