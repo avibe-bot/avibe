@@ -10,12 +10,11 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection, Engine
 
 from storage import agent_transcript, carry_projection
-from storage.context_boundary import Boundary, latest
-from storage.context_versions import Head, PointError, Version, check_idle, message_count
+from storage.context_boundary import SETTING_KEY as _KEY, Boundary, latest
+from storage.context_versions import Head, PointError, Version, check_idle, display_head
 from storage.models import agent_sessions, state_meta
 
 logger = logging.getLogger(__name__)
-_KEY = "experimental.restore_points.enabled"
 MAX_POINTS = 20
 MAX_BYTES = 300_000_000
 # Reserve room for a label even when versions deduplicate. Renames never require eviction.
@@ -123,7 +122,7 @@ _OLDEST = "SELECT created_at,id,session_id FROM restore_points WHERE kind=? AND 
 def check_head(conn: Connection, sid: str, version: Head):
     session = target(conn, sid, writable=True)
     check_idle(conn, sid)
-    if (agent_transcript._next_context_seq(conn, sid) - 1 != version.head or message_count(conn, sid) != version.message_count or
+    if (agent_transcript._next_context_seq(conn, sid) - 1 != version.head or display_head(conn, sid) != version.display_head or
             carry_projection.read_projection(conn, agent_transcript._ancestry(conn, sid)).identity != version.carry):
         raise PointError("stale_head")
     return session
@@ -209,12 +208,17 @@ def release_session(conn: Connection, sid: str) -> None:
     try:
         with conn.begin_nested():
             _unpin(conn, sid)
+            conn.exec_driver_sql("DELETE FROM context_display_heads WHERE session_id=?", (sid,))
             for pid in conn.exec_driver_sql("SELECT id FROM restore_points WHERE session_id=?", (sid,)).scalars().all():
                 remove(conn, sid, pid)
     except Exception:
         logger.warning("Restore point cleanup deferred")
 
 
+_ROOT_PAGE = (
+    "SELECT r.session_id,s.id FROM context_roots r LEFT JOIN agent_sessions s ON s.id=r.session_id "
+    "WHERE r.session_id>? ORDER BY r.session_id LIMIT ?"
+)
 _LABEL_PAGE = (
     "SELECT p.id,p.session_id,s.id FROM restore_points p LEFT JOIN agent_sessions s ON s.id=p.session_id "
     "WHERE p.id>? ORDER BY p.id LIMIT ?"
@@ -232,10 +236,7 @@ def maintain(engine: Engine) -> None:
             return
         cursor_key = "restore_points.root_cursor"
         cursor = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == cursor_key))
-        roots = conn.exec_driver_sql(
-            "SELECT r.session_id,s.id FROM context_roots r LEFT JOIN agent_sessions s ON s.id=r.session_id "
-            "WHERE r.session_id>? ORDER BY r.session_id LIMIT ?", (json.loads(cursor) if cursor else "", _BATCH),
-        ).all()
+        roots = conn.exec_driver_sql(_ROOT_PAGE, (json.loads(cursor) if cursor else "", _BATCH)).all()
         for sid, owner in roots:
             if owner is None:
                 _unpin(conn, sid)

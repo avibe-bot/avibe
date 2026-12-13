@@ -22,6 +22,12 @@ def upgrade() -> None:
     op.create_index("ix_context_roots_version", "context_roots", ["version_id"], if_not_exists=True)
     op.create_index("ix_context_roots_source", "context_roots", ["source_id"], if_not_exists=True)
     op.create_table(
+        "context_display_heads",
+        sa.Column("session_id", sa.String(), primary_key=True, nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        if_not_exists=True,
+    )
+    op.create_table(
         "context_message_epochs",
         sa.Column("message_id", sa.String(), primary_key=True, nullable=False),
         sa.Column("event_id", sa.String(), nullable=False),
@@ -31,4 +37,5 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("context_message_epochs", if_exists=True)
+    op.drop_table("context_display_heads", if_exists=True)
     op.drop_table("context_roots", if_exists=True)

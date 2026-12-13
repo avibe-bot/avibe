@@ -1104,8 +1104,11 @@ def promote_suppressed_native_message(
         if scope_id is not None
         else messages.c.scope_id.is_(None)
     )
-    from storage.context_boundary import stamp_message
+    from storage.context_boundary import bump_display, stamp_message
 
+    previous = conn.scalar(select(messages.c.session_id).where(
+        messages.c.platform == platform, scope_predicate, messages.c.native_message_id == native_message_id,
+    ))
     promoted = conn.execute(
         update(messages)
         .where(messages.c.platform == platform)
@@ -1130,6 +1133,8 @@ def promote_suppressed_native_message(
     ).first()
     if not promoted:
         return None
+    if previous != session_id:
+        bump_display(conn, previous)
     stamp_message(conn, session_id, promoted.id)
     return get_native_message(
         conn,

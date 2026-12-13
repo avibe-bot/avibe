@@ -5,7 +5,7 @@ import asyncio
 import json
 import threading
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -16,7 +16,7 @@ from core.agent_core.harness.context import compaction_payload, memo_item
 from core.agent_core.harness.projection import context_view
 from core.agent_core.messages import AssistantMessage, Origin, ThinkingBlock, ToolCallBlock, UserMessage, text
 from core.handlers import restore_points as service
-from core.services.session_fork import reserve_forked_session
+from core.services.session_fork import SessionForkError, reserve_forked_session
 from core.session_turns import DeliveryRequest, SessionTurnManager
 from storage import context_return, message_deliveries, messages_service, restore_points as store, sqlite_slimming
 from storage.agent_transcript import SQLiteTranscriptStore
@@ -100,7 +100,35 @@ async def test_nested_returns_condense_reopen_and_return_to_auto(engine, session
     assert (await _view(cold, session)).compaction.row_id == checkpoint.row_id
 
 
-async def test_fork_cuts_outlive_returns_and_last_label_gc(engine, session, transcript):
+async def test_agent_condensing_after_return_offers_only_frozen_and_new_inputs(engine, session, transcript, tmp_path):
+    from core.agent_core.agent.loop import Agent
+    from tests.agent_core.agent.test_compaction import Host, Model, ROOMY, _fill_mind, _request, _v5, history, reader, tokens
+    from tests.agent_core.fakes import FakeJobHost, FakeModelRouter, input_row
+
+    host = Host()
+    model = Model([*history(), [Done(assistant("after"))]], _fill_mind(tmp_path))
+
+    async def run(value):
+        mid = _input(engine, session, value)
+        agent = Agent(session_id=session, models=FakeModelRouter(model, (ROOMY,)), tools=[reader(tokens(3000))],
+                      hooks=(), store=transcript, jobs=FakeJobHost(), cwd=str(tmp_path), context=_v5(tmp_path, host))
+        events = [event async for event in agent.run(input_row(mid, value), turn_id=mid)]
+        assert events[-1].reason == "completed"
+        return mid
+
+    await run("original typed words")
+    point = _save(engine, session)
+    await _turn(engine, transcript, session, "abandoned typed words")
+    context_return.switch(engine, session, point, save_present=False)
+    host.asked.clear()
+    crossing = await run(tokens(23000))
+    assert host.asked == [[crossing]]
+    assert "(#1) original typed words" in _request(model) and "abandoned" not in _request(model)
+    assert (await _view(transcript, session)).compaction.payload["memo"][0]["text"] == "original typed words"
+
+
+@pytest.fixture
+def fork(engine):
     from core.vibe_agents import VibeAgentStore
 
     agents = VibeAgentStore(Path(engine.url.database))
@@ -109,15 +137,22 @@ async def test_fork_cuts_outlive_returns_and_last_label_gc(engine, session, tran
     finally:
         agents.close()
 
-    def fork(sid):
-        return reserve_forked_session(source_session_id=sid, db_path=Path(engine.url.database)).session_id
+    def reserve(sid, **options):
+        return reserve_forked_session(source_session_id=sid, db_path=Path(engine.url.database), **options).session_id
 
+    return reserve
+
+
+async def test_fork_cuts_outlive_returns_and_last_label_gc(engine, session, transcript, fork):
     await _turn(engine, transcript, session, "one")
     first = _save(engine, session)
     one = _capture(engine, session)
     await _turn(engine, transcript, session, "two")
     before = fork(session)
     event = context_return.switch(engine, session, first, save_present=True)
+    with pytest.raises(SessionForkError) as error:
+        fork(session, as_of=event["context_seq"] - 1)
+    assert error.value.code == "session_fork_point_out_of_range"
     after = fork(session)
     with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE agent_sessions SET native_session_id=id WHERE id=?", (after,))
@@ -144,6 +179,15 @@ async def test_fork_cuts_outlive_returns_and_last_label_gc(engine, session, tran
     await _turn(engine, transcript, descendant, "branch")
     assert len((await _view(transcript, descendant)).messages) == 4
     assert len((await _view(transcript, after)).messages) == 2
+
+    from tests.test_session_fork import _seed_started_delivery
+
+    with engine.begin() as conn:
+        tid = _seed_started_delivery(conn, scope_id=_SCOPES["avibe"], session_id=session, text="unended")
+        mid = conn.exec_driver_sql("SELECT initial_delivery_id FROM session_turns WHERE id=?", (tid,)).scalar_one()
+    live = await transcript.consume_input(session, mid, UserMessage((text("unended"),)))
+    child = fork(session)
+    assert (await _view(transcript, child)).context_seq == live.context_seq - 1
 
 
 @pytest.mark.parametrize(("provider", "protocol", "signature", "proof"), [
@@ -312,7 +356,8 @@ async def test_bot_queue_before_during_switch_and_cancellation(engine, transcrip
         assert turns.controller.note_session_tokens.call_args.kwargs == {"total": 0}
 
 
-async def test_reset_wait_timeout_and_handoff(bot):
+@pytest.mark.parametrize("successor", [False, True])
+async def test_reset_wait_timeout_and_handoff(bot, successor):
     turns, sid = bot
     writer = turns._point_writers[sid] = asyncio.Event()
     turns.POINT_WRITER_WAIT_SECONDS = 0.01
@@ -323,8 +368,15 @@ async def test_reset_wait_timeout_and_handoff(bot):
     reset = asyncio.create_task(turns.reset_bot_conversation(sid, notice="reset"))
     await asyncio.sleep(0)
     assert not reset.done()
+    turns.cancel = AsyncMock()
     turns._point_writers.pop(sid).set()
-    assert (await reset)["ok"]
+    if successor:
+        turns.in_flight[sid] = Mock(logical_turn_id="new", task=asyncio.current_task())
+        assert (await reset)["code"] == "session_reset_point_busy"
+        assert turns.in_flight[sid].logical_turn_id == "new"
+    else:
+        assert (await reset)["ok"]
+    turns.cancel.assert_not_awaited()
 
 
 async def test_late_display_only_messages_and_replayed_bot_reset(engine, bot, transcript):
@@ -351,6 +403,31 @@ async def test_late_display_only_messages_and_replayed_bot_reset(engine, bot, tr
     assert _capture(engine, sid).id == original.id
     context_return.switch(engine, sid, saved, save_present=False)
     assert json.loads(_capture(engine, sid).body)["display"] == document["display"]
+
+
+async def test_in_place_promotion_invalidates_display_head(engine, session, transcript):
+    point = _save(engine, session)
+    target = dict(scope_id=None, session_id=session, platform="avibe", native_message_id="same")
+    with engine.begin() as conn:
+        row = messages_service.append(conn, **target, author="agent", message_type="notify", text="local",
+                                      metadata={"delivery_suppressed": True})
+    context_return.switch(engine, session, point, save_present=False)
+    before = _capture(engine, session)
+    assert not json.loads(before.body)["display"]
+    with engine.begin() as conn:
+        assert messages_service.promote_suppressed_native_message(conn, **target, message_type="notify", text="visible")
+    with pytest.raises(PointError, match="stale_head"):
+        _save(engine, session, version=before)
+    assert json.loads(_capture(engine, session).body)["display"] == [row["id"]]
+    before = _capture(engine, session)
+    with engine.begin() as conn:
+        store.set_enabled(conn, False)
+        late = messages_service.append(conn, scope_id=None, session_id=session, platform="avibe",
+                                       author="agent", message_type="notify", text="while off")
+        store.set_enabled(conn, True)
+    with pytest.raises(PointError, match="stale_head"):
+        _save(engine, session, version=before)
+    assert late["id"] in json.loads(_capture(engine, session).body)["display"]
 
 
 async def test_recovery_refusals_cold_clocks_and_legacy_memo(engine, session, transcript):
@@ -434,6 +511,8 @@ async def test_slim_and_retention_cannot_break_active_suffix(engine, session, tr
         store.remove(conn, session, pid)
     store.maintain(engine)
     run_retention(engine, retention_days=1, now=datetime(2099, 1, 1, tzinfo=timezone.utc))
+    plan = sqlite_slimming.plan_slim(engine)["categories"]["thinking_signatures"]
+    assert not plan["eligible_rows"] and not plan["reclaimable_bytes"]
     sqlite_slimming.run_slim(engine, compact=False)
     assert proof.encode() in before.body and _capture(engine, session).id == before.id
 
@@ -471,18 +550,26 @@ async def test_permanent_bot_next_request_after_return(engine, session, tmp_path
     assert b"<environment>" in repr(new.messages[-1]).encode()
 
 
-def test_hard_delete_releases_only_unreferenced_empty_session(engine, session, transcript):
+@pytest.mark.parametrize("referenced", [False, True])
+def test_hard_delete_releases_only_unreferenced_empty_session(engine, session, transcript, referenced, fork):
     from sqlalchemy import select
     from storage.models import agent_sessions
     from storage.sessions_service import RECLAIM_PAUSE, _delete_agent_session_rows
 
     pid = _save(engine, session)
     context_return.switch(engine, session, pid, save_present=False)
+    if referenced:
+        child = fork(session)
     with engine.begin() as conn:
         store.remove(conn, session, pid)
         store.set_enabled(conn, False)
         query = select(agent_sessions.c.id).where(agent_sessions.c.id == session)
         _delete_agent_session_rows(conn, query, reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None)
+        if referenced:
+            assert conn.exec_driver_sql("SELECT status FROM agent_sessions WHERE id=?", (session,)).scalar_one() == "archived"
+            assert conn.exec_driver_sql("SELECT source_id FROM context_roots WHERE session_id=?", (child,)).scalar_one() == session
+            assert conn.exec_driver_sql("SELECT 1 FROM context_versions").first()
+            return
         assert not conn.exec_driver_sql("SELECT 1 FROM context_roots").first()
         assert not conn.exec_driver_sql("SELECT 1 FROM context_versions").first()
         assert conn.exec_driver_sql("SELECT used FROM restore_point_budget").scalar_one() == 0

@@ -15,9 +15,9 @@ from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import AssistantMessage, ImageBlock, message_from_dict, message_to_dict
 from storage import agent_transcript, media_service, message_deliveries, messages_service
 from storage.agent_runtime_transcript import read_runtime
-from storage.context_boundary import display_rows
+from storage.context_boundary import SETTING_KEY, display_rows
 from storage.delivery_states import DELIVERY_STATE_MATRIX
-from storage.models import message_deliveries as deliveries, messages
+from storage.models import messages
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 
 
@@ -29,7 +29,7 @@ class PointError(Exception):
 class Head:
     head: int
     carry: str
-    message_count: int
+    display_head: tuple[int, str | None]
 
 
 @dataclass(frozen=True)
@@ -47,12 +47,16 @@ _PENDING_INPUT = text(
 )
 
 
+_RECOVERING = tuple(state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.run_cancel == "turn_owner")
+_PENDING_DELIVERY = (
+    "SELECT 1 FROM message_deliveries WHERE session_id=? AND state IN (" + ",".join("?" * len(_RECOVERING)) + ") LIMIT 1"
+)
+
+
 def check_idle(conn: Connection, session_id: str) -> None:
     # An accepted input can outlive its Turn (T3). A queued input is NOT accepted.
-    recovering = tuple(state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.run_cancel == "turn_owner")
     if (message_deliveries.recovery_turns(conn, session_id)
-            or conn.scalar(select(deliveries.c.id).where(deliveries.c.session_id == session_id,
-                                                        deliveries.c.state.in_(recovering)).limit(1))
+            or conn.exec_driver_sql(_PENDING_DELIVERY, (session_id, *_RECOVERING)).first()
             or conn.scalar(_PENDING_INPUT, {"sid": session_id})):
         raise PointError("busy")
 
@@ -61,9 +65,11 @@ def display_ids(conn: Connection, session_id: str) -> list[str]:
     return display_rows(conn, session_id, messages_service.TRANSCRIPT_TYPES)
 
 
-def message_count(conn: Connection, sid: str) -> int:
-    # Include late display-only inserts, which do not advance context_seq.
-    return conn.exec_driver_sql("SELECT count(*) FROM messages WHERE session_id=?", (sid,)).scalar_one()
+def display_head(conn: Connection, sid: str) -> tuple[int, str | None]:
+    # Invalidate a capture spanning a disable/re-enable: disabled writers do
+    # not advance the display revision, but they still stamp returned rows.
+    revision = conn.exec_driver_sql("SELECT revision FROM context_display_heads WHERE session_id=?", (sid,)).scalar()
+    return revision or 0, conn.exec_driver_sql("SELECT updated_at FROM state_meta WHERE key=?", (SETTING_KEY,)).scalar()
 
 
 def settled(conn: Connection, session_id: str):
@@ -72,7 +78,7 @@ def settled(conn: Connection, session_id: str):
     runtime, _ = read_runtime(conn, session_id)
     if open_tool_calls(runtime.entries):
         raise PointError("busy")
-    return Head(head, runtime.carry_projection, message_count(conn, session_id)), runtime
+    return Head(head, runtime.carry_projection, display_head(conn, session_id)), runtime
 
 
 def capture(conn: Connection, session_id: str) -> Version:
@@ -144,7 +150,7 @@ def capture(conn: Connection, session_id: str) -> Version:
     if extra:
         document["memo_inputs"] = extra
     body = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-    return Version(head.head, head.carry, head.message_count, hashlib.sha256(body).hexdigest(), body,
+    return Version(head.head, head.carry, head.display_head, hashlib.sha256(body).hexdigest(), body,
                    messages_tokens(view.messages))
 
 

@@ -956,6 +956,9 @@ def _compute_thinking_session_rules(
     processed_rows: list[Any] = []
     truncated = False
 
+    rooted = set()
+    if "context_roots" in tables:
+        rooted = {sid for pair in conn.exec_driver_sql("SELECT session_id,source_id FROM context_roots") for sid in pair}
     whole_eligible: set[str] = set()
     compaction_floors: dict[str, Optional[int]] = {}
     open_turn_sessions: set[str] = set()
@@ -986,6 +989,11 @@ def _compute_thinking_session_rules(
             and activity_dt is not None
             and activity_dt < cutoff
         )
+        if sid in rooted:
+            # Keep the fork walk for ancestors outside the direct root pair.
+            if "fork_source_session_id" in meta_raw:
+                live_fork_children.append((sid, meta_raw))
+            continue
         if is_archived or is_stale_bg:
             whole_eligible.add(sid)
             continue

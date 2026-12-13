@@ -22,7 +22,7 @@ from core.session_turns import SessionTurnManager
 from modules.agents.vibey.media import MediaSnapshots
 from storage import messages_service, migrations, restore_points as store, sqlite_slimming
 from storage.agent_transcript import SQLiteTranscriptStore
-from storage.context_versions import PointError, _PENDING_INPUT, capture, decode
+from storage.context_versions import PointError, _PENDING_DELIVERY, _PENDING_INPUT, _RECOVERING, capture, decode
 from storage.models import agent_sessions, messages
 from storage.sessions_service import RECLAIM_PAUSE, _delete_agent_session_rows
 from tests.agent_core.fakes import SELECTION, FakeJobHost, FakeModelRouter, FakeTool, ScriptedProvider, assistant
@@ -54,12 +54,15 @@ def test_migration_upgrade_downgrade_and_indexed_eviction(tmp_path):
                               ("SELECT 1 FROM restore_points WHERE version_id=? LIMIT 1", ("v",)),
                               ("SELECT id FROM context_versions WHERE id>? ORDER BY id LIMIT 64", ("",)),
                               (store._LIST, ("s", 20)), (store._LABEL_PAGE, ("", 64)),
+                              (store._ROOT_PAGE, ("", 64)), (_PENDING_DELIVERY, ("s", *_RECOVERING)),
+                              ("SELECT revision FROM context_display_heads WHERE session_id=?", ("s",)),
                               (str(_PENDING_INPUT), {"sid": "s"})):
             plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + query, params))
             assert "SEARCH" in plan and "SCAN " not in plan and "TEMP B-TREE" not in plan
     command.downgrade(config, "20261213_0111")
     with db.connect() as conn:
-        assert not conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE name IN ('context_roots','context_message_epochs')").first()
+        assert not conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE name IN "
+                                        "('context_roots','context_message_epochs','context_display_heads')").first()
         assert conn.exec_driver_sql("SELECT id FROM restore_points").scalar_one() == "p"
     command.upgrade(config, current)
     command.downgrade(config, previous)
@@ -328,7 +331,7 @@ def test_local_price_difference_and_private_query_boundary(engine, session):
         for model, expected in (("fresh", 0.5), ("cached", 0.4)):
             conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(model=model, agent_name=""))
             assert service._estimate(conn, session, 100_000) == expected
-    for table in ("context_versions", "restore_points", "restore_point_budget", "context_roots", "context_message_epochs"):
+    for table in migrations.RESTORE_POINT_TABLES:
         with pytest.raises(ReadOnlyQueryError):
             run_read_only_query(f"select * from {table}", page_request=None, db_path=paths.get_sqlite_state_path(),
                                 user_context=instance_owner_context())

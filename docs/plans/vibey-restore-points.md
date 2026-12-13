@@ -66,7 +66,7 @@ an idle, settled boundary, without publishing a preview capsule or running a Tur
   old event is a record, not a lifetime pin: only live roots (including archived
   Sessions and descendants) and point labels retain a body. Deleting the last
   label cannot invalidate a fork. Slimming never rewrites immutable copies;
-  under its writer it skips signature stripping for returned Sessions and
+  both the planner and its writer skip signature stripping for returned Sessions and
   their direct fork sources, even when archived. Ordinary unreturned copies
   can still be slimmed; each point has private hydrated units. Trace/audit
   expiry never selects context events. Hard-delete releases the Session's
@@ -77,7 +77,12 @@ an idle, settled boundary, without publishing a preview capsule or running a Tur
   (including notices, promotions and accepted inputs). Use local display IDs
   plus that epoch or a higher physical seq; never rely on message timestamps,
   rowid, client metadata or the queued delivery's submission time. A fork's
-  context can inherit its source; its Web messages are still its own.
+  context can inherit its source; its Web messages are still its own. During
+  enabled writes, `context_display_heads` advances on inserts and promotions
+  even if the row count and context sequence do not change. Check this revision
+  and the setting revision under the writer, not a scan of previous messages.
+  Neither revision is part of content identity. Epochs keep working with
+  writes disabled. Pre-migration Delivery writers need neither table.
   B1 uses this only on recapture/preview. Display and recall enforcement
   must land together before the first callable return.
 - For defaults, API `label: null` means render `kind` and `created_at` in
@@ -85,10 +90,12 @@ an idle, settled boundary, without publishing a preview capsule or running a Tur
   target kind, custom label (if any) and creation time; `target_params` holds
   one more target descriptor for a nested automatic name. Deeper names are
   abbreviated by time. Custom labels still round-trip as text; LF-prefixed
-  JSON is reserved in storage and cannot be supplied by rename.
+  JSON is reserved in storage and cannot be supplied by rename. The Web
+  catalog owns all three localized defaults, not the backend catalog.
 - A settled, idle return saves the present at most once and appends the switch
-  in a single transaction. Queue draining and in-memory invalidation follow the
-  commit under controller admission; a crash exposes either whole state. New
+  in a single transaction. Invalidate in-memory state under admission after
+  commit, then release admission and resume the queue even on failure. A
+  crash exposes either whole state. New
   tests must exercise rollback and cold restart, pre/post-switch forks, nested
   condensing and cap pressure, queued arrivals and the actual detached wire,
   not just the version codec. The ordinary on/off master differential remains

@@ -187,6 +187,9 @@ def _settle(reg, frozen, private_history, n, source, now, language):
         reg.execute(messages.insert().values(id=mid,scope_id=destination.scope_id,session_id=n.session,platform='web',
                     author='system',type=NOTIFY_TYPE,source='device_update',content_text=text,content_json=json.dumps({'text':text}),
                     metadata_json='{}',created_at=now,updated_at=now))
+        from storage.context_boundary import stamp_message
+
+        stamp_message(reg, n.session, mid)
         receipt = {'disposition': 'appended', 'language': language}
     reg.execute(state_meta.insert().values(key=key,value_json=json.dumps(receipt),updated_at=now))
     return True

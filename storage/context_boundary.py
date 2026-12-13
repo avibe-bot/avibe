@@ -56,16 +56,42 @@ def latest(conn: Connection, chain: Iterable[tuple[str, int | None]]) -> Boundar
     return None
 
 
+SETTING_KEY = "experimental.restore_points.enabled"
+
+
+def bump_display(conn: Connection, sid: str | None) -> None:
+    # A PK seek under BEGIN IMMEDIATE, not a count over the Session's lifetime.
+    # Even an in-place promotion can change membership with no new context_seq.
+    if sid and conn.exec_driver_sql(
+        "SELECT 1 FROM state_meta WHERE key=? AND value_json='true'", (SETTING_KEY,)
+    ).first() and conn.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_display_heads'"
+    ).first():
+        conn.exec_driver_sql(
+            "INSERT INTO context_display_heads SELECT id,1 FROM agent_sessions WHERE id=? AND agent_backend='vibey' "
+            "ON CONFLICT(session_id) DO UPDATE SET revision=revision+1", (sid,),
+        )
+
+
 def stamp_message(conn: Connection, sid: str | None, mid: str) -> None:
     """Bind even display-only inserts to a cut, in the same writer transaction.
 
     Never trust sender metadata, clocks (backdated deliveries) or rowid
     (VACUUM). Epochs live as long as their message, not its point label.
     """
-    if sid and (boundary := latest(conn, [(sid, None)])):
+    # Accepted Delivery writes also run on pre-context migration inputs
+    # (no context_seq or seek index). A root exists only after a return;
+    # forks inheriting a source's base still show all their local messages.
+    if not sid or not conn.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_roots'"
+    ).first():
+        return
+    bump_display(conn, sid)
+    event_id = conn.exec_driver_sql("SELECT event_id FROM context_roots WHERE session_id=?", (sid,)).scalar()
+    if event_id:
         conn.exec_driver_sql(
             "INSERT INTO context_message_epochs VALUES (?,?) ON CONFLICT(message_id) DO UPDATE SET event_id=excluded.event_id",
-            (mid, boundary.event_id),
+            (mid, event_id),
         )
 
 
