@@ -151,7 +151,7 @@ export const ContextRewriteSaveDialog: React.FC<ContextRewriteSaveDialogProps> =
             <span>{costLine}</span>
           </p>
 
-          {!saveEnabled && (
+          {restorePointsEnabled && !saveEnabled && (
             <p className="flex items-start gap-2 rounded-lg border border-cyan/25 bg-cyan-soft/60 px-3.5 py-2.5 text-[12px] leading-relaxed text-foreground/85">
               <Info className="mt-0.5 size-4 shrink-0 text-cyan-ink" aria-hidden="true" />
               <span>{t('settings.experimental.contextRewrite.saveDormantNote')}</span>

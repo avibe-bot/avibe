@@ -3782,6 +3782,7 @@
         "assistantReasoningNote": "Editing an assistant reply also clears its stored reasoning trace. This is expected.",
         "paneCostHint": "Blocks after this point will be re-read on the next turn; click Save and apply to write changes.",
         "paneCostHintDormant": "Blocks after this point will be re-read on the next turn. Saving isn't available yet — you can try edits to preview the reread cost.",
+        "paneCostHintNeedsRestorePoints": "Blocks after this point will be re-read on the next turn. Turn on Restore points in Settings › Experimental before saving.",
         "moreActions": "More actions",
         "phoneEditHint": "Blocks after this point will be re-read on the next turn; tap Save and apply to write changes.",
         "phoneToolDeleteHint": "Deleting removes both the call and its result. Blocks after this point will be re-read on the next turn.",

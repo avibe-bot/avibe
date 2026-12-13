@@ -1114,8 +1114,9 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     );
   }, [insertPrevNeighbour, t]);
 
+  const saveDormant = restorePointsEnabled && !saveEnabled;
   const canOpenSave =
-    saveEnabled && counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
+    restorePointsEnabled && saveEnabled && counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
 
   const resolvedTitle =
     sessionTitle
@@ -1185,6 +1186,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         <PhoneInsertEditSheet
           insert={activeInsert}
           readOnly={runningReadOnly}
+          restorePointsEnabled={restorePointsEnabled}
           saveEnabled={saveEnabled}
           onChangeText={(text) => {
             setPlan((prev) => updateInsertText(prev, activeInsert.tempId, text));
@@ -1273,6 +1275,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         partEdits={blockEdits}
         deleted={blockDeleted}
         readOnly={runningReadOnly}
+        restorePointsEnabled={restorePointsEnabled}
         saveEnabled={saveEnabled}
         onEditPart={(partIndex, nextText, originalText) => {
           setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
@@ -1287,9 +1290,11 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     const onBack = undefined;
     const paneCostHint = staleHead
       ? ''
-      : saveEnabled
-        ? t('settings.experimental.contextRewrite.paneCostHint')
-        : t('settings.experimental.contextRewrite.paneCostHintDormant');
+      : !restorePointsEnabled
+        ? t('settings.experimental.contextRewrite.paneCostHintNeedsRestorePoints')
+        : saveDormant
+          ? t('settings.experimental.contextRewrite.paneCostHintDormant')
+          : t('settings.experimental.contextRewrite.paneCostHint');
 
     if (insertDraft) {
       const firstPos = isInsertFirstPosition(conversationBlocks, plan, insertDraft.afterId);
@@ -1559,7 +1564,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
                 }}
                 onLoadMore={() => void handleLoadMore()}
               />
-              {!runningReadOnly && counts.total === 0 && !staleHead && !saveEnabled && (
+              {!runningReadOnly && counts.total === 0 && !staleHead && saveDormant && (
                 <p className="px-5 pb-4 text-[12px] leading-relaxed text-muted">
                   {t('settings.experimental.contextRewrite.saveDormantNote')}
                 </p>
@@ -1575,6 +1580,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
             costLine={costLine ?? t('settings.experimental.contextRewrite.costMinimal')}
             stale={staleHead}
             canSave={canOpenSave}
+            restorePointsEnabled={restorePointsEnabled}
             saveEnabled={saveEnabled}
             onDiscard={handleDiscard}
             onRefresh={handleRefresh}
@@ -1777,12 +1783,12 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
             counts={counts}
             costLine={costLine}
             idleLine={
-              saveEnabled
-                ? t('settings.experimental.contextRewrite.meterIdle')
-                : t('settings.experimental.contextRewrite.saveDormantMeterNote')
+              saveDormant
+                ? t('settings.experimental.contextRewrite.saveDormantMeterNote')
+                : t('settings.experimental.contextRewrite.meterIdle')
             }
             dormantNote={
-              !saveEnabled
+              saveDormant
                 ? t('settings.experimental.contextRewrite.saveDormantNote')
                 : undefined
             }
