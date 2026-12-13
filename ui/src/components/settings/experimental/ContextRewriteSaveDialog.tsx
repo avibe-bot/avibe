@@ -60,12 +60,27 @@ export const ContextRewriteSaveDialog: React.FC<ContextRewriteSaveDialogProps> =
   const confirmDisabled = saving || !saveEnabled || !restorePointsEnabled || items.length === 0;
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (saving && !next) return;
+        onOpenChange(next);
+      }}
+    >
       <DialogContent
         closeLabel={t('common.close')}
         mobileSheetHeight="content"
         className="content-start gap-3 sm:max-w-[520px]"
         data-context-save-dialog=""
+        onEscapeKeyDown={(event) => {
+          if (saving) event.preventDefault();
+        }}
+        onPointerDownOutside={(event) => {
+          if (saving) event.preventDefault();
+        }}
+        onInteractOutside={(event) => {
+          if (saving) event.preventDefault();
+        }}
       >
         <DialogHeader className="text-left">
           <DialogTitle>{t('settings.experimental.contextRewrite.saveConfirmTitle')}</DialogTitle>

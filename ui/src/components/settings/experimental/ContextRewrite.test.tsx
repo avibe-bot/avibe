@@ -166,6 +166,12 @@ describe('contextRewritePlan pure logic', () => {
     expect(resolveInsertAnchor(conv, true, EMPTY_EDIT_PLAN, 'blk_u2')).toEqual({
       known: false,
     });
+
+    // Inserting twice after the same original block places the newer message immediately after it.
+    let ordered = addInsert(EMPTY_EDIT_PLAN, { tempId: 'ins_1', before: 'blk_a1', role: 'user', text: 'First' }, null);
+    ordered = addInsert(ordered, { tempId: 'ins_2', before: 'blk_a1', role: 'user', text: 'Second' }, null);
+    ordered = addInsert(ordered, { tempId: 'ins_3', before: 'blk_a1', role: 'user', text: 'After second' }, 'ins_2');
+    expect(ordered.inserts.map((item) => item.tempId)).toEqual(['ins_2', 'ins_3', 'ins_1']);
   });
 
   it('validates conversation structure and reconciles pending plan on refresh', () => {

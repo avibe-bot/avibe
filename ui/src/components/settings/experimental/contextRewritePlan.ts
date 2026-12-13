@@ -182,6 +182,14 @@ export function addInsert(
       return { ...plan, inserts: next };
     }
   }
+  // Inserting immediately after an original block places the new message before
+  // any earlier pending insertions anchored to the same successor block.
+  const firstAtSameAnchor = plan.inserts.findIndex((item) => item.before === entry.before);
+  if (firstAtSameAnchor >= 0) {
+    const next = [...plan.inserts];
+    next.splice(firstAtSameAnchor, 0, entry);
+    return { ...plan, inserts: next };
+  }
   return { ...plan, inserts: [...plan.inserts, entry] };
 }
 
