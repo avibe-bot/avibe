@@ -8484,7 +8484,11 @@ def cmd_vault_run(args):
             except api.AvaultError as exc:
                 with signal_guard.critical(raise_on_exit=False):
                     grants_to_finalize = _take_one_shot_grants()
-                    if grant is not None and _agent_missing_grant(exc):
+                    if (
+                        grant is not None
+                        and _agent_missing_grant(exc)
+                        and (requested_grant_id is None or isinstance(exc, api.AvaultPreHandoffError))
+                    ):
                         _release_one_shot_reservations(
                             engine,
                             [one_shot_grant for one_shot_grant in grants_to_finalize if one_shot_grant.get("id") != grant.get("id")],
@@ -9750,8 +9754,8 @@ def cmd_vault_inject(args):
         _print_task_error(TaskCliError(str(exc), code=exc.code, help_command=help_command))
         return 1
     except api.AvaultError as exc:
-        if engine is not None and isinstance(grant, dict) and _agent_missing_grant(exc):
-            # Expire directly from reserved without first releasing back to active.
+        if isinstance(exc, api.AvaultPreHandoffError) and engine is not None and isinstance(grant, dict) and _agent_missing_grant(exc):
+            # Proven pre-handoff cache miss: expire directly from reserved without releasing back to active.
             _release_one_shot_reservations(
                 engine,
                 [g for g in one_shot_grants if g.get("id") != grant.get("id")],
@@ -9804,6 +9808,40 @@ def cmd_vault_inject(args):
             )
             return 1
         _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-inject-one-shot")
+        if requested_grant_id is None and engine is not None and isinstance(grant, dict) and _agent_missing_grant(exc):
+            requester, delivery, _session_id = _vault_cli_delivery_context(
+                args,
+                mode="inject",
+                path=resolved_out,
+                format=fmt,
+                command=vault_service.format_inject_command(resolved_out, fmt),
+            )
+            delivery["source_selector"] = source_selector
+            delivery["protected_secret_names"] = list(
+                dict.fromkeys(_record_secret_name(item["name"]) for item in secrets)
+            )
+            replacement = _expire_agent_grant_after_missing(
+                engine,
+                grant["id"],
+                [str(item["name"]) for item in secrets] or keys,
+                requester=requester,
+                delivery=delivery,
+                purpose="inject",
+            )
+            details = (
+                {"request_id": replacement.get("id")}
+                if isinstance(replacement, dict) and replacement.get("id")
+                else None
+            )
+            _print_task_error(
+                TaskCliError(
+                    "protected grant expired; approve the request again",
+                    code="approval_required",
+                    details=details,
+                    help_command=help_command,
+                )
+            )
+            return 1
         _print_task_error(_avault_cli_error(exc, f"avault inject failed: {exc}", help_command=help_command))
         return 1
     except Exception as exc:
@@ -9990,7 +10028,7 @@ def cmd_vault_totp(args):
         _print_task_error(TaskCliError(str(exc), code="invalid_totp_target", help_command=help_command))
         return 1
     except api.AvaultError as exc:
-        if engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
+        if isinstance(exc, api.AvaultPreHandoffError) and engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
             if one_shot_grants:
                 _release_one_shot_reservations(
                     engine,
@@ -10033,6 +10071,25 @@ def cmd_vault_totp(args):
                 _release_one_shot_reservations(engine, one_shot_grants)
             else:
                 _consume_after_possible_use(one_shot_grants, reason="vault-totp-failed", engine=engine)
+        if requested_grant_id is None and engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
+            req = _expire_agent_grant_after_missing(
+                engine,
+                grant["id"],
+                [record_name],
+                requester=requester,
+                delivery=delivery,
+                purpose="totp",
+            )
+            details = {"request_id": req.get("id")} if isinstance(req, dict) and req.get("id") else None
+            _print_task_error(
+                TaskCliError(
+                    f"protected TOTP grant for '{record_name}' is no longer cached in avault; fresh approval required",
+                    code="approval_required",
+                    details=details,
+                    help_command=help_command,
+                )
+            )
+            return 1
         _print_task_error(TaskCliError(str(exc), code="avault_error", help_command=help_command))
         return 1
     except TaskCliError as exc:

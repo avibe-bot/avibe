@@ -463,3 +463,110 @@ def test_vault_totp_grant_id_succeeds_once_and_fails_closed(vault_engine, monkey
     assert grant_b["id"] not in released_ids
     assert _grant_status(vault_engine, grant_b["id"]) == "expired"
     assert _pending_request_ids(vault_engine) == []
+
+
+def test_bound_uncertain_avault_error_consumes_and_releases_agent_scopes_without_card(
+    vault_engine, tmp_path, monkeypatch, capfd
+):
+    """A plain AvaultError containing missing-grant text (e.g. wrapped upstream error)
+    must NOT take the pre-handoff shortcut: it must consume the one-shot grant and
+    call release_vault_agent_scopes without creating a replacement approval card.
+    """
+    _seed_secret(vault_engine, "UNC_FETCH", protection="protected", allowed_hosts=["api.example.com"])
+    _seed_secret(vault_engine, "UNC_INJ", protection="protected")
+    _seed_secret(vault_engine, "UNC_RUN", protection="protected")
+    _seed_secret(
+        vault_engine,
+        "UNC_TOTP",
+        protection="protected",
+        default_field="totp",
+        field_types={"totp": "totp"},
+    )
+    g_fetch = _seed_grant(vault_engine, ["UNC_FETCH"], purpose="fetch", one_shot=True)
+    g_inject = _seed_grant(vault_engine, ["UNC_INJ"], purpose="inject", one_shot=True)
+    g_run = _seed_grant(vault_engine, ["UNC_RUN"], purpose="run", one_shot=True)
+    g_totp = _seed_grant(
+        vault_engine,
+        ["UNC_TOTP"],
+        purpose="totp",
+        one_shot=True,
+        source_selector={"env": ["UNC_TOTP"]},
+    )
+
+    released_agent_grant_ids: list[str] = []
+    released_reservations: list[str] = []
+    real_release_res = vault_service.release_one_shot_reservation
+
+    def _spy_release_scopes(scopes, *, reason):
+        for scope in scopes:
+            gid = scope.get("grant_id") if isinstance(scope, dict) else scope
+            if isinstance(gid, str):
+                released_agent_grant_ids.append(gid)
+
+    def _spy_release_res(conn, gid, **kw):
+        released_reservations.append(gid)
+        return real_release_res(conn, gid, **kw)
+
+    monkeypatch.setattr(api, "release_vault_agent_scopes", _spy_release_scopes)
+    monkeypatch.setattr(vault_service, "release_one_shot_reservation", _spy_release_res)
+    monkeypatch.setattr(api, "avault_supports_totp", lambda: True)
+
+    wrapped = api.AvaultError("upstream returned: grant does not cover secret")
+
+    # 1. fetch
+    monkeypatch.setattr(api, "avault_agent_deliver_fetch", Mock(side_effect=wrapped))
+    req = ControlRequest(
+        operation="vault.fetch",
+        arguments={
+            "auth": "UNC_FETCH",
+            "url": "https://api.example.com/v1/deploy",
+            "method": "POST",
+            "header": None,
+            "body_b64": None,
+            "input_error": None,
+            "session_id": "ses_bound_test",
+            "caller_pid": 12345,
+            "approval_wait": None,
+            "no_approval_wait": False,
+            "grant_id": g_fetch["id"],
+        },
+        caller_env={},
+        cwd=".",
+        deadline=time.monotonic() + 30.0,
+    )
+    res_fetch = vault_requests._fetch(vault_requests._arguments(req), vault_engine)
+    assert res_fetch["execution"] == "execution_unknown"
+    assert res_fetch["payload"]["code"] == "request_failed"
+    assert res_fetch.get("approval") is None
+    assert g_fetch["id"] in released_agent_grant_ids
+    assert g_fetch["id"] not in released_reservations
+    assert _grant_status(vault_engine, g_fetch["id"]) == "expired"
+    assert _pending_request_ids(vault_engine) == []
+
+    # 2. inject
+    monkeypatch.setattr(api, "avault_agent_deliver_inject", Mock(side_effect=wrapped))
+    out_file = tmp_path / "unc.env"
+    assert cli.cmd_vault_inject(_ns(env=["UNC_INJ"], out=str(out_file), grant_id=g_inject["id"])) == 1
+    assert json.loads(capfd.readouterr().err)["code"] == "avault_failed"
+    assert g_inject["id"] in released_agent_grant_ids
+    assert g_inject["id"] not in released_reservations
+    assert _grant_status(vault_engine, g_inject["id"]) == "expired"
+    assert _pending_request_ids(vault_engine) == []
+
+    # 3. run
+    monkeypatch.setattr(api, "avault_agent_deliver_run", Mock(side_effect=wrapped))
+    assert cli.cmd_vault_run(_ns(env=["UNC_RUN"], command=["echo", "hi"], grant_id=g_run["id"])) == 1
+    assert json.loads(capfd.readouterr().err)["code"] == "avault_failed"
+    assert g_run["id"] in released_agent_grant_ids
+    assert g_run["id"] not in released_reservations
+    assert _grant_status(vault_engine, g_run["id"]) == "expired"
+    assert _pending_request_ids(vault_engine) == []
+
+    # 4. totp
+    monkeypatch.setattr(api, "avault_agent_totp", Mock(side_effect=wrapped))
+    assert cli.cmd_vault_totp(_ns(ref="UNC_TOTP", grant_id=g_totp["id"])) == 1
+    assert json.loads(capfd.readouterr().err)["code"] == "avault_error"
+    assert g_totp["id"] in released_agent_grant_ids
+    assert g_totp["id"] not in released_reservations
+    assert _grant_status(vault_engine, g_totp["id"]) == "expired"
+    assert _pending_request_ids(vault_engine) == []

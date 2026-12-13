@@ -264,20 +264,42 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         if isinstance(exc, api.AvaultError):
             if isinstance(exc, api.AvaultPreHandoffError):
                 execution = "not_executed"
-            if isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
-                # Expire directly from reserved without first reopening to active,
-                # so another caller cannot reserve the same grant in between.
-                cli._release_one_shot_reservations(
-                    engine,
-                    [g for g in grants if g.get("id") != grant.get("id")],
-                )
-                if requested_grant_id is not None:
-                    cli._expire_agent_grant_after_missing(
-                        engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
-                        create_replacement=False,
+                if isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
+                    # Proven pre-handoff cache miss: expire directly from reserved
+                    # without first reopening to active.
+                    cli._release_one_shot_reservations(
+                        engine,
+                        [g for g in grants if g.get("id") != grant.get("id")],
                     )
-                    error = cli._grant_unavailable_error(requested_grant_id, purpose="fetch", help_command=HELP)
+                    if requested_grant_id is not None:
+                        cli._expire_agent_grant_after_missing(
+                            engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
+                            create_replacement=False,
+                        )
+                        error = cli._grant_unavailable_error(requested_grant_id, purpose="fetch", help_command=HELP)
+                    else:
+                        replacement = cli._expire_agent_grant_after_missing(
+                            engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
+                        )
+                        replacement_id = (
+                            replacement.get("id")
+                            if isinstance(replacement, dict) and isinstance(replacement.get("id"), str) and replacement.get("id")
+                            else None
+                        )
+                        error = cli.TaskCliError(
+                            "protected grant expired; approve the request again",
+                            code="approval_required",
+                            details={"request_id": replacement_id, "replacement": True} if replacement_id else None,
+                            help_command=HELP,
+                        )
                 else:
+                    cli._finish_one_shot_after_avault_error(engine, grants, exc, reason="vault-fetch-one-shot")
+                    error = cli._avault_cli_error(exc, f"request failed: {exc}", code="request_failed", help_command=HELP)
+            else:
+                # Uncertain AvaultError (handoff/egress may have occurred): always consume
+                # and purge resident-agent scopes; never create a replacement card when bound.
+                cli._finish_one_shot_after_avault_error(engine, grants, exc, reason="vault-fetch-one-shot")
+                if requested_grant_id is None and isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
                     replacement = cli._expire_agent_grant_after_missing(
                         engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
                     )
@@ -292,9 +314,8 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                         details={"request_id": replacement_id, "replacement": True} if replacement_id else None,
                         help_command=HELP,
                     )
-            else:
-                cli._finish_one_shot_after_avault_error(engine, grants, exc, reason="vault-fetch-one-shot")
-                error = cli._avault_cli_error(exc, f"request failed: {exc}", code="request_failed", help_command=HELP)
+                else:
+                    error = cli._avault_cli_error(exc, f"request failed: {exc}", code="request_failed", help_command=HELP)
         else:
             if handoff_started:
                 cli._consume_after_possible_use(grants, reason="vault-fetch-one-shot", engine=engine)
