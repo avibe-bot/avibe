@@ -26,15 +26,18 @@ def _arguments(request: ControlRequest) -> Namespace:
         "body_b64": None, "input_error": None, "session_id": None,
         "caller_pid": None, "approval_wait": None, "no_approval_wait": False,
         "provision_request_id": None, "prior_approval_request_id": None, "reason": None,
+        "grant_id": None,
     }
     if request.operation == "vault.fetch.await":
         defaults = {"request_id": "", "timeout": 0.0, "session_id": None}
     if request.arguments.keys() - defaults.keys():
         raise ValueError("Unknown Vault fetch arguments")
+    if request.operation == "vault.fetch" and "grant_id" in request.arguments and request.arguments["grant_id"] is None:
+        raise ValueError("Invalid Vault fetch arguments")
     values = {**defaults, **request.arguments}
     for key in (
         "auth", "url", "method", "body_b64", "session_id",
-        "request_id", "provision_request_id", "prior_approval_request_id", "reason",
+        "request_id", "provision_request_id", "prior_approval_request_id", "reason", "grant_id",
     ):
         if key in values and values[key] is not None and not isinstance(values[key], str):
             raise ValueError("Invalid Vault fetch arguments")
@@ -183,6 +186,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         return result(args.input_error, execution="not_executed")
     name = args.auth
     provision_request_id = getattr(args, "provision_request_id", None)
+    requested_grant_id: str | None = None
     grant = one_shot_grant = None
     handoff_started = False
     requester = {"source": "cli", "pid": args.caller_pid}
@@ -190,6 +194,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
     if args.session_id:
         requester["session_id"] = args.session_id
     try:
+        requested_grant_id = cli._normalize_vault_grant_id(getattr(args, "grant_id", None), help_command=HELP)
         headers = cli._parse_headers(args.header)
         method = cli._vault_fetch_method(args.method)
         host = cli._vault_fetch_host(args.url)
@@ -221,6 +226,8 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         grant, one_shot_grant, captured = cli._resolve_single_vault_delivery(
             engine, name, requester=requester, delivery=delivery, purpose="fetch",
             provision_request_id=provision_request_id,
+            grant_id=requested_grant_id,
+            help_command=HELP,
         )
         request = cli._build_vault_fetch_request(
             engine, name=name, url=args.url, host=host, method=method,
@@ -255,26 +262,60 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         grants = [one_shot_grant] if one_shot_grant else []
         execution = "execution_unknown" if handoff_started else "not_executed"
         if isinstance(exc, api.AvaultError):
-            cli._finish_one_shot_after_avault_error(engine, grants, exc, reason="vault-fetch-one-shot")
             if isinstance(exc, api.AvaultPreHandoffError):
                 execution = "not_executed"
-            if isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
-                replacement = cli._expire_agent_grant_after_missing(
-                    engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
-                )
-                replacement_id = (
-                    replacement.get("id")
-                    if isinstance(replacement, dict) and isinstance(replacement.get("id"), str) and replacement.get("id")
-                    else None
-                )
-                error = cli.TaskCliError(
-                    "protected grant expired; approve the request again",
-                    code="approval_required",
-                    details={"request_id": replacement_id, "replacement": True} if replacement_id else None,
-                    help_command=HELP,
-                )
+                if isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
+                    # Proven pre-handoff cache miss: expire directly from reserved
+                    # without first reopening to active.
+                    cli._release_one_shot_reservations(
+                        engine,
+                        [g for g in grants if g.get("id") != grant.get("id")],
+                    )
+                    if requested_grant_id is not None:
+                        cli._expire_agent_grant_after_missing(
+                            engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
+                            create_replacement=False,
+                        )
+                        error = cli._grant_unavailable_error(requested_grant_id, purpose="fetch", help_command=HELP)
+                    else:
+                        replacement = cli._expire_agent_grant_after_missing(
+                            engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
+                        )
+                        replacement_id = (
+                            replacement.get("id")
+                            if isinstance(replacement, dict) and isinstance(replacement.get("id"), str) and replacement.get("id")
+                            else None
+                        )
+                        error = cli.TaskCliError(
+                            "protected grant expired; approve the request again",
+                            code="approval_required",
+                            details={"request_id": replacement_id, "replacement": True} if replacement_id else None,
+                            help_command=HELP,
+                        )
+                else:
+                    cli._finish_one_shot_after_avault_error(engine, grants, exc, reason="vault-fetch-one-shot")
+                    error = cli._avault_cli_error(exc, f"request failed: {exc}", code="request_failed", help_command=HELP)
             else:
-                error = cli._avault_cli_error(exc, f"request failed: {exc}", code="request_failed", help_command=HELP)
+                # Uncertain AvaultError (handoff/egress may have occurred): always consume
+                # and purge resident-agent scopes; never create a replacement card when bound.
+                cli._finish_one_shot_after_avault_error(engine, grants, exc, reason="vault-fetch-one-shot")
+                if requested_grant_id is None and isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
+                    replacement = cli._expire_agent_grant_after_missing(
+                        engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
+                    )
+                    replacement_id = (
+                        replacement.get("id")
+                        if isinstance(replacement, dict) and isinstance(replacement.get("id"), str) and replacement.get("id")
+                        else None
+                    )
+                    error = cli.TaskCliError(
+                        "protected grant expired; approve the request again",
+                        code="approval_required",
+                        details={"request_id": replacement_id, "replacement": True} if replacement_id else None,
+                        help_command=HELP,
+                    )
+                else:
+                    error = cli._avault_cli_error(exc, f"request failed: {exc}", code="request_failed", help_command=HELP)
         else:
             if handoff_started:
                 cli._consume_after_possible_use(grants, reason="vault-fetch-one-shot", engine=engine)
