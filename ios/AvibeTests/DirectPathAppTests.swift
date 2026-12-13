@@ -5142,6 +5142,503 @@ final class DirectPathAppTests: XCTestCase {
         }
     }
 
+    func testRuntimeOpenMigrationCopyIsApprovedInBothLocales() throws {
+        func localized(_ key: String, language: String) throws -> String {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"))
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            return bundle.localizedString(forKey: key, value: "missing", table: nil)
+        }
+        XCTAssertEqual(
+            try localized("runtime.open.migrating", language: "en"),
+            "Updating the database. This can take a few minutes. Please keep Avibe open."
+        )
+        XCTAssertEqual(
+            try localized("runtime.open.migrating", language: "zh-Hans"),
+            "正在更新数据库，可能需要几分钟。请先不要关闭 Avibe。"
+        )
+    }
+
+    // MARK: Database migration open-progress probing
+
+    @MainActor
+    func testRuntimeOpenHealthProbeParsesStrictPhaseAndEnforcesCredentialsAndSizeAndRedirects()
+        async throws
+    {
+        // Origin-only URL derivation.
+        XCTAssertEqual(
+            LiveRuntimeOpenHealthProbe.healthURL(
+                for: URL(string: "https://one.avibe.bot/chat/123?foo=1#frag")!
+            )?.absoluteString,
+            "https://one.avibe.bot/health"
+        )
+        XCTAssertEqual(
+            LiveRuntimeOpenHealthProbe.healthURL(
+                for: URL(string: "http://127.0.0.1:5123/anything")!
+            )?.absoluteString,
+            "http://127.0.0.1:5123/health"
+        )
+        XCTAssertNil(
+            LiveRuntimeOpenHealthProbe.healthURL(
+                for: URL(string: "http://one.avibe.bot/")!
+            )
+        )
+        XCTAssertNil(
+            LiveRuntimeOpenHealthProbe.healthURL(
+                for: URL(string: "https://user:pass@one.avibe.bot/")!
+            )
+        )
+
+        // Strict JSON parser: migrating iff string `phase == "database_migrating"`.
+        XCTAssertEqual(
+            LiveRuntimeOpenHealthProbe.parseResponse(
+                data: Data(#"{"status":"ok","phase":"database_migrating"}"#.utf8)
+            ),
+            .migrating
+        )
+        XCTAssertEqual(
+            LiveRuntimeOpenHealthProbe.parseResponse(
+                data: Data(#"{"phase":"database_migrating","extra":42}"#.utf8)
+            ),
+            .migrating
+        )
+        for nonMigrating in [
+            "",
+            "not json",
+            "[]",
+            #"{"status":"ok"}"#,
+            #"{"status":"ok","phase":"starting"}"#,
+            #"{"status":"ok","phase":1}"#,
+            #"{"status":"ok","phase":null}"#,
+            #"{"code":"database_migrating"}"#,
+        ] {
+            XCTAssertEqual(
+                LiveRuntimeOpenHealthProbe.parseResponse(data: Data(nonMigrating.utf8)),
+                .notMigrating,
+                nonMigrating
+            )
+        }
+        let oversizedPadding = String(repeating: "a", count: LiveRuntimeOpenHealthProbe.maxResponseBytes)
+        XCTAssertEqual(
+            LiveRuntimeOpenHealthProbe.parseResponse(
+                data: Data(#"{"phase":"database_migrating","pad":"\#(oversizedPadding)"}"#.utf8)
+            ),
+            .notMigrating
+        )
+
+        // Credential-free, cookie-free, route-following session configuration.
+        let normalConfig = LiveRuntimeOpenHealthProbe.sessionConfiguration(route: .normal)
+        XCTAssertNil(normalConfig.httpCookieStorage)
+        XCTAssertFalse(normalConfig.httpShouldSetCookies)
+        XCTAssertEqual(normalConfig.httpCookieAcceptPolicy, .never)
+        XCTAssertNil(normalConfig.urlCredentialStorage)
+        XCTAssertNil(normalConfig.urlCache)
+        XCTAssertTrue(normalConfig.proxyConfigurations.isEmpty)
+
+        let listenerConfig = LiveRuntimeOpenHealthProbe.sessionConfiguration(
+            route: .listener(port: 41234, allowsFailover: false)
+        )
+        XCTAssertEqual(listenerConfig.proxyConfigurations.count, 1)
+
+        // Live loopback server contract checks.
+        let stateLock = NSLock()
+        var nextResponse = LocalHTTPResponse.json(#"{"status":"ok"}"#)
+        var receivedRequests: [LocalHTTPRequest] = []
+        let server = try LocalHTTPServer { request in
+            stateLock.withLock {
+                receivedRequests.append(request)
+                return nextResponse
+            }
+        }
+        let baseURL = try await server.start()
+        addTeardownBlock { server.stop() }
+
+        let probe = LiveRuntimeOpenHealthProbe()
+
+        // Unavailable route sends no request at all.
+        let unavailableResult = await probe.probe(instanceURL: baseURL, route: .unavailable)
+        XCTAssertEqual(unavailableResult, .notMigrating)
+        XCTAssertTrue(stateLock.withLock { receivedRequests.isEmpty })
+
+        // HTTP 200 with phase == database_migrating -> migrating.
+        stateLock.withLock {
+            nextResponse = LocalHTTPResponse(
+                status: 200,
+                headers: [("Content-Type", "application/json")],
+                body: Data(#"{"status":"ok","phase":"database_migrating"}"#.utf8)
+            )
+        }
+        let migrating200 = await probe.probe(
+            instanceURL: baseURL.appendingPathComponent("ignored/path"),
+            route: .normal
+        )
+        XCTAssertEqual(migrating200, .migrating)
+
+        // HTTP 503 with phase == database_migrating -> migrating (status-independent).
+        stateLock.withLock {
+            nextResponse = LocalHTTPResponse(
+                status: 503,
+                headers: [("Content-Type", "application/json")],
+                body: Data(#"{"status":"ok","phase":"database_migrating"}"#.utf8)
+            )
+        }
+        let migrating503 = await probe.probe(instanceURL: baseURL, route: .normal)
+        XCTAssertEqual(migrating503, .migrating)
+
+        // Normal 200, 401, 503 other body, 302 redirect, and oversized body -> notMigrating.
+        let negativeResponses: [LocalHTTPResponse] = [
+            LocalHTTPResponse.json(#"{"status":"ok"}"#),
+            LocalHTTPResponse(
+                status: 401,
+                headers: [("Content-Type", "application/json")],
+                body: Data(#"{"ok":false,"error":"remote_access_login_required"}"#.utf8)
+            ),
+            LocalHTTPResponse(
+                status: 503,
+                headers: [("Content-Type", "application/json")],
+                body: Data(#"{"ready":false,"code":"controller_unavailable"}"#.utf8)
+            ),
+            LocalHTTPResponse(
+                status: 302,
+                headers: [("Location", baseURL.appendingPathComponent("health").absoluteString)],
+                body: Data(#"{"phase":"database_migrating"}"#.utf8)
+            ),
+            LocalHTTPResponse(
+                status: 200,
+                headers: [("Content-Type", "application/json")],
+                body: Data(#"{"phase":"database_migrating","pad":"\#(oversizedPadding)"}"#.utf8)
+            ),
+        ]
+        for response in negativeResponses {
+            stateLock.withLock { nextResponse = response }
+            let outcome = await probe.probe(instanceURL: baseURL, route: .normal)
+            XCTAssertEqual(outcome, .notMigrating, "status \(response.status)")
+        }
+
+        // Every request hit GET /health with no cookies and no Authorization header.
+        let recorded = stateLock.withLock { receivedRequests }
+        XCTAssertEqual(recorded.count, 7)
+        for req in recorded {
+            XCTAssertEqual(req.method, "GET")
+            XCTAssertEqual(req.path, "/health")
+            let lowerKeys = Set(req.headers.keys.map { $0.lowercased() })
+            XCTAssertFalse(lowerKeys.contains("cookie"))
+            XCTAssertFalse(lowerKeys.contains("authorization"))
+        }
+    }
+
+    @MainActor
+    func testRuntimeOpenHealthProbeWaitsForSlowMarkAndKeepsOneProbeInFlight() async throws {
+        let timing = RuntimeOpenManualTiming()
+        let probe = ControllableRuntimeOpenHealthProbe()
+        let app = try await makeApp(
+            directTransport: nil,
+            runtimeOpenTiming: timing,
+            runtimeOpenHealthProbe: probe,
+            runtimeOpenNotificationCenter: NotificationCenter()
+        )
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        // Probe must not start before the 8 s slow mark.
+        timing.advance(by: .seconds(7))
+        await probe.flush()
+        XCTAssertEqual(probe.calls.count, 0)
+        XCTAssertFalse(try XCTUnwrap(app.runtimeOpenAttempt).isTakingLong)
+
+        // Crossing 8 s starts the first probe for the selected instance origin.
+        timing.advance(by: .seconds(1))
+        await probe.waitForCallCount(1)
+        XCTAssertEqual(probe.calls.count, 1)
+        XCTAssertEqual(probe.calls[0].instanceURL, runtime.instance.url)
+        XCTAssertEqual(probe.calls[0].route, .normal)
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isTakingLong)
+        XCTAssertFalse(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+
+        // While probe #1 is in flight, advancing past multiple 3 s periods never starts a second probe.
+        timing.advance(by: .seconds(10))
+        await probe.flush()
+        XCTAssertEqual(probe.calls.count, 1)
+
+        // A non-migrating answer keeps the original 60 s deadline unchanged and schedules the next probe after 3 s.
+        probe.resolve(callIndex: 0, with: .notMigrating)
+        await probe.flush()
+        XCTAssertEqual(app.runtimeOpenAttempt?.id, attemptID)
+        XCTAssertFalse(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+        XCTAssertEqual(app.runtimeOpenAttempt?.deadline, AppModel.runtimeOpenAutomaticBudget)
+
+        timing.advance(by: .seconds(2))
+        await probe.flush()
+        XCTAssertEqual(probe.calls.count, 1)
+
+        timing.advance(by: .seconds(1))
+        await probe.waitForCallCount(2)
+        XCTAssertEqual(probe.calls.count, 2)
+        probe.resolve(callIndex: 1, with: .notMigrating)
+        await probe.flush()
+
+        // Remaining automatic budget still expires at 60 s total.
+        probe.autoResult = .notMigrating
+        timing.advance(by: .seconds(39))
+        await probe.flush()
+        XCTAssertTrue(isOnInstancePicker(app))
+        XCTAssertNil(app.runtimeOpenAttempt)
+        XCTAssertEqual(app.lastRuntimeOpenTermination?.reason, .timedOut)
+    }
+
+    @MainActor
+    func testRuntimeOpenMigrationExtendsBudgetPastSixtySecondsAndCompletesWhenReady() async throws {
+        let timing = RuntimeOpenManualTiming()
+        let probe = ControllableRuntimeOpenHealthProbe()
+        let app = try await makeApp(
+            directTransport: nil,
+            runtimeOpenTiming: timing,
+            runtimeOpenHealthProbe: probe,
+            runtimeOpenNotificationCenter: NotificationCenter()
+        )
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        timing.advance(by: .seconds(8))
+        await probe.waitForCallCount(1)
+        probe.resolve(callIndex: 0, with: .migrating)
+        await probe.flush()
+
+        let migrating = try XCTUnwrap(app.runtimeOpenAttempt)
+        XCTAssertTrue(migrating.isDatabaseMigrating)
+        XCTAssertTrue(migrating.offersCancel)
+        XCTAssertEqual(migrating.remainingAutomaticBudget, .seconds(52))
+        XCTAssertEqual(
+            migrating.deadline,
+            .seconds(8) + AppModel.runtimeOpenMigrationBudgetCeiling
+        )
+
+        // Stay migrating well past the 60 s open budget: no timeout.
+        probe.autoResult = .migrating
+        timing.advance(by: .seconds(120))
+        await probe.flush()
+        XCTAssertEqual(app.route, .browser(runtime))
+        XCTAssertEqual(app.runtimeOpenAttempt?.id, attemptID)
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+        XCTAssertNil(app.runtimeOpenNotice)
+
+        // First non-migrating answer ends the extension and resumes the remaining 52 s budget.
+        probe.autoResult = nil
+        let callsBeforeReady = probe.calls.count
+        timing.advance(by: AppModel.runtimeOpenMigrationProbeInterval)
+        await probe.waitForCallCount(callsBeforeReady + 1)
+        let resumedAt = timing.now
+        probe.resolve(callIndex: callsBeforeReady, with: .notMigrating)
+        await probe.flush()
+
+        let resumed = try XCTUnwrap(app.runtimeOpenAttempt)
+        XCTAssertFalse(resumed.isDatabaseMigrating)
+        XCTAssertEqual(resumed.deadline, resumedAt + .seconds(52))
+
+        // Normal page completion finishes the open and stops probing.
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .instance),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded)
+        let callsAfterFinish = probe.calls.count
+        timing.advance(by: .seconds(30))
+        await probe.flush()
+        XCTAssertEqual(probe.calls.count, callsAfterFinish)
+    }
+
+    @MainActor
+    func testRuntimeOpenMigrationReopensThroughOpenRuntimeAfterLiveFailureOnceReady() async throws {
+        let timing = RuntimeOpenManualTiming()
+        let probe = ControllableRuntimeOpenHealthProbe()
+        let app = try await makeApp(
+            directTransport: nil,
+            runtimeOpenTiming: timing,
+            runtimeOpenHealthProbe: probe,
+            runtimeOpenNotificationCenter: NotificationCenter()
+        )
+        let runtime = try await select("instance-1", in: app)
+        let firstID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        timing.advance(by: .seconds(8))
+        await probe.waitForCallCount(1)
+        probe.resolve(callIndex: 0, with: .migrating)
+        await probe.flush()
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+
+        // Live navigation fails at 60 s (WebKit timeout) while migrating: keep the migrating screen alive.
+        probe.autoResult = .migrating
+        timing.advance(by: .seconds(52))
+        await probe.flush()
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .failed, destination: .instance),
+            attemptID: firstID,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.route, .browser(runtime))
+        XCTAssertEqual(app.runtimeOpenAttempt?.id, firstID)
+        XCTAssertNotEqual(app.runtimeOpenAttempt?.phase, .failed)
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).liveNavigationFailedWhileMigrating)
+
+        // Once /health leaves migrating, AppModel reopens through `openRuntime`.
+        probe.autoResult = nil
+        let callsBeforeReady = probe.calls.count
+        timing.advance(by: AppModel.runtimeOpenMigrationProbeInterval)
+        await probe.waitForCallCount(callsBeforeReady + 1)
+        probe.resolve(callIndex: callsBeforeReady, with: .notMigrating)
+        await probe.flush()
+
+        let reopened = try XCTUnwrap(app.runtimeOpenAttempt)
+        XCTAssertGreaterThan(reopened.id, firstID)
+        XCTAssertEqual(reopened.phase, .connecting)
+        XCTAssertFalse(reopened.isDatabaseMigrating)
+        XCTAssertEqual(app.lastRuntimeOpenTermination?.reason, .replaced)
+
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .instance),
+            attemptID: reopened.id,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded)
+    }
+
+    @MainActor
+    func testRuntimeOpenMigrationHitsCeilingAndEndsWithPlainTimeout() async throws {
+        let timing = RuntimeOpenManualTiming()
+        let probe = ControllableRuntimeOpenHealthProbe()
+        probe.autoResult = .migrating
+        let app = try await makeApp(
+            directTransport: nil,
+            runtimeOpenTiming: timing,
+            runtimeOpenHealthProbe: probe,
+            runtimeOpenNotificationCenter: NotificationCenter()
+        )
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        timing.advance(by: .seconds(8))
+        await probe.flush()
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+
+        // Still migrating one second before the 30-minute ceiling.
+        timing.advance(by: AppModel.runtimeOpenMigrationBudgetCeiling - .seconds(1))
+        await probe.flush()
+        XCTAssertEqual(app.route, .browser(runtime))
+        XCTAssertEqual(app.runtimeOpenAttempt?.id, attemptID)
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+
+        // Reaching the 30-minute ceiling ends with the existing plain timeout notice.
+        timing.advance(by: .seconds(1))
+        await probe.flush()
+        XCTAssertTrue(isOnInstancePicker(app))
+        XCTAssertNil(app.runtimeOpenAttempt)
+        XCTAssertEqual(app.runtimeOpenNotice?.instanceName, "One")
+        XCTAssertEqual(app.runtimeOpenNotice?.lastPhase, .connecting)
+        XCTAssertEqual(app.lastRuntimeOpenTermination?.reason, .timedOut)
+    }
+
+    @MainActor
+    func testRuntimeOpenMigrationCancelStopsProbingAndStaleAnswersAreIgnored() async throws {
+        let timing = RuntimeOpenManualTiming()
+        let probe = ControllableRuntimeOpenHealthProbe()
+        let app = try await makeApp(
+            directTransport: nil,
+            runtimeOpenTiming: timing,
+            runtimeOpenHealthProbe: probe,
+            runtimeOpenNotificationCenter: NotificationCenter()
+        )
+        _ = try await select("instance-1", in: app)
+        let firstID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        // Cancel stops in-flight and future probes.
+        timing.advance(by: .seconds(8))
+        await probe.waitForCallCount(1)
+        app.cancelRuntimeOpen(attemptID: firstID)
+        await probe.flush()
+        XCTAssertTrue(probe.calls[0].cancelled)
+        XCTAssertNil(app.runtimeOpenAttempt)
+
+        timing.advance(by: .seconds(30))
+        await probe.flush()
+        XCTAssertEqual(probe.calls.count, 1)
+
+        // A stale probe answer from a previous instance/attempt that arrives
+        // even after cancellation is ignored on the new attempt.
+        probe.ignoreCancellation = true
+        _ = try await select("instance-1", in: app)
+        timing.advance(by: .seconds(8))
+        await probe.waitForCallCount(2)
+        let staleCallIndex = 1
+        XCTAssertEqual(probe.calls[staleCallIndex].instanceURL.host, "instance-one.example")
+
+        let secondRuntime = try await select("instance-2", in: app)
+        let secondID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+        let secondDeadline = app.runtimeOpenAttempt?.deadline
+        probe.resolve(callIndex: staleCallIndex, with: .migrating)
+        await probe.flush()
+
+        XCTAssertEqual(app.runtimeOpenAttempt?.id, secondID)
+        XCTAssertEqual(app.runtimeOpenAttempt?.runtime, secondRuntime)
+        XCTAssertFalse(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+        XCTAssertEqual(app.runtimeOpenAttempt?.deadline, secondDeadline)
+    }
+
+    @MainActor
+    func testRuntimeOpenMigrationOnUncoveredCachedPageStaysUncoveredPastBudgetAndConnects()
+        async throws
+    {
+        let timing = RuntimeOpenManualTiming()
+        let probe = ControllableRuntimeOpenHealthProbe()
+        let app = try await makeApp(
+            directTransport: nil,
+            runtimeOpenTiming: timing,
+            runtimeOpenHealthProbe: probe,
+            runtimeOpenNotificationCenter: NotificationCenter()
+        )
+        let runtime = try await select("instance-1", in: app)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+
+        // Uncovered cached page: stays `.showingCachedLive` (never covered by loading overlay).
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .started, destination: .instance, fromCache: true),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .finished, destination: .instance, fromCache: true),
+            attemptID: attemptID,
+            runtime: runtime
+        )
+        app.runtimeCachedPageKeepsShell(attemptID: attemptID, runtime: runtime)
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .showingCachedLive)
+
+        timing.advance(by: .seconds(8))
+        await probe.waitForCallCount(1)
+        probe.resolve(callIndex: 0, with: .migrating)
+        await probe.flush()
+
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .showingCachedLive)
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+        XCTAssertEqual(BrowserOverlay(attemptPhase: app.runtimeOpenAttempt?.phase), .showingCachedLive)
+
+        // Past 60 s while migrating: cached page stays uncovered and does not fall to cachedUnreachable.
+        probe.autoResult = .migrating
+        timing.advance(by: .seconds(90))
+        await probe.flush()
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .showingCachedLive)
+        XCTAssertTrue(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+
+        // Once the instance connects, open settles cleanly and probing stops.
+        app.runtimeCachedPageConnected(attemptID: attemptID, runtime: runtime)
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .documentLoaded)
+        XCTAssertFalse(try XCTUnwrap(app.runtimeOpenAttempt).isDatabaseMigrating)
+        let callsAfterConnect = probe.calls.count
+        timing.advance(by: .seconds(30))
+        await probe.flush()
+        XCTAssertEqual(probe.calls.count, callsAfterConnect)
+    }
+
     // MARK: An open across the push update it starts
 
     // Opening a runtime resumes push registration; on a device with
@@ -8926,6 +9423,7 @@ final class DirectPathAppTests: XCTestCase {
         pushInstallationMarker: InMemoryPushInstallationMarkerStore? = nil,
         pushNotificationCenter: PushNotificationCentering? = nil,
         runtimeOpenTiming: RuntimeOpenTiming? = nil,
+        runtimeOpenHealthProbe: (any RuntimeOpenHealthProbing)? = nil,
         runtimeOpenNotificationCenter: NotificationCenter = .default,
         networkPath: NetworkPathReading? = nil,
         systemSchedulePlatform: SystemSchedulePlatforming? = nil,
@@ -9067,6 +9565,8 @@ final class DirectPathAppTests: XCTestCase {
                     systemScheduleStore: scheduleStore,
                     systemScheduleNow: systemScheduleNow,
                     runtimeOpenTiming: timing,
+                    runtimeOpenHealthProbe: runtimeOpenHealthProbe
+                        ?? StaticRuntimeOpenHealthProbe(.notMigrating),
                     runtimeOpenNotificationCenter: runtimeOpenNotificationCenter,
                     badgeCenter: SilentBadgeCenter(),
                     networkPath: networkPath,
@@ -9090,6 +9590,8 @@ final class DirectPathAppTests: XCTestCase {
                 systemScheduleStore: scheduleStore,
                 systemScheduleNow: systemScheduleNow,
                 runtimeOpenTiming: timing,
+                runtimeOpenHealthProbe: runtimeOpenHealthProbe
+                    ?? StaticRuntimeOpenHealthProbe(.notMigrating),
                 runtimeOpenNotificationCenter: runtimeOpenNotificationCenter,
                 badgeCenter: SilentBadgeCenter(),
                 networkPath: networkPath,
@@ -9632,6 +10134,95 @@ private final class RuntimeOpenManualTiming: RuntimeOpenTiming {
     @MainActor
     func elapseWithoutFiring(by duration: Duration) {
         now += duration
+    }
+}
+
+@MainActor
+private final class ControllableRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
+    struct Call {
+        let instanceURL: URL
+        let route: DeviceChannelRoute
+        var cancelled = false
+    }
+
+    private(set) var calls: [Call] = []
+    private var resolvers: [Int: (RuntimeOpenHealthProbeResult) -> Void] = [:]
+    private var waiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    var autoResult: RuntimeOpenHealthProbeResult?
+    /// When true, `onCancel` records cancellation without resuming the
+    /// continuation so tests can deliver a late answer after cancellation.
+    var ignoreCancellation = false
+
+    nonisolated func probe(
+        instanceURL: URL,
+        route: DeviceChannelRoute
+    ) async -> RuntimeOpenHealthProbeResult {
+        await probeOnMain(instanceURL: instanceURL, route: route)
+    }
+
+    private func probeOnMain(
+        instanceURL: URL,
+        route: DeviceChannelRoute
+    ) async -> RuntimeOpenHealthProbeResult {
+        let index = calls.count
+        calls.append(Call(instanceURL: instanceURL, route: route))
+        notifyWaiters()
+        if let autoResult {
+            return autoResult
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                resolvers[index] = { result in
+                    continuation.resume(returning: result)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelCall(at: index)
+            }
+        }
+    }
+
+    func resolve(callIndex: Int, with result: RuntimeOpenHealthProbeResult) {
+        guard let resolver = resolvers.removeValue(forKey: callIndex) else { return }
+        resolver(result)
+    }
+
+    private func cancelCall(at index: Int) {
+        if index < calls.count {
+            calls[index].cancelled = true
+        }
+        guard !ignoreCancellation else { return }
+        if let resolver = resolvers.removeValue(forKey: index) {
+            resolver(.notMigrating)
+        }
+    }
+
+    func waitForCallCount(_ target: Int) async {
+        if calls.count >= target {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append((target, continuation))
+        }
+    }
+
+    func flush() async {
+        for _ in 0..<6 {
+            await Task.yield()
+        }
+    }
+
+    private func notifyWaiters() {
+        var remaining: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in waiters {
+            if calls.count >= waiter.count {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        waiters = remaining
     }
 }
 

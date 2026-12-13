@@ -792,6 +792,22 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "暂时连不上 %@" } }
       }
     },
+    "runtime.open.migrating" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updating the database. This can take a few minutes. Please keep Avibe open."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在更新数据库，可能需要几分钟。请先不要关闭 Avibe。"
+          }
+        }
+      }
+    },
     "runtime.open.offline.body" : {
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Instance offline. Showing your last content." } },
