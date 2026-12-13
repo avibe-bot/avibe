@@ -2464,6 +2464,9 @@ def _ensure_config():
     return settings_service.load_config(default_factory=_default_config)
 
 
+_DEFAULT_ENSURE_CONFIG = _ensure_config
+
+
 def _write_status(state, detail=None):
     payload = {
         "state": state,
@@ -3150,6 +3153,19 @@ def _ensure_cli_sqlite_state() -> None:
 
 
 def _guard_cli_default_state_migration() -> None:
+    if "storage.migrations" not in sys.modules:
+        if os.environ.get("AVIBE_ALLOW_DEV_STATE_MIGRATION", "").strip().lower() in _TRUTHY_ENV_VALUES:
+            return
+        source_root = Path(__file__).resolve().parents[1]
+        if not ((source_root / "pyproject.toml").exists() and (source_root / "storage" / "migrations.py").exists()):
+            return
+        home = Path.home().expanduser().resolve()
+        target = paths.get_sqlite_state_path().expanduser().resolve()
+        if target not in {
+            (home / paths.AVIBE_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
+            (home / paths.LEGACY_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
+        }:
+            return
     from storage.migrations import guard_source_checkout_default_state_bootstrap
 
     guard_source_checkout_default_state_bootstrap()
@@ -13043,6 +13059,141 @@ def cmd_start(
     return 0
 
 
+def _desktop_endpoint_bind_host(config: Any) -> str:
+    """Resolve the UI bind host for ``vibe desktop endpoint`` without pulling in ``vibe.runtime``.
+
+    Matches ``vibe.runtime.effective_ui_bind_host(config)`` exactly; falls back
+    to ``vibe.runtime`` whenever it is already imported or when Avibe Cloud is
+    enabled on ``localhost`` and needs DNS family resolution.
+    """
+    runtime_mod = sys.modules.get("vibe.runtime")
+    if runtime_mod is not None:
+        return runtime_mod.effective_ui_bind_host(config)
+    setup_host = getattr(getattr(config, "ui", None), "setup_host", None) or "127.0.0.1"
+    cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
+    if cloud is not None and cloud.enabled:
+        normalized = setup_host.strip()
+        if normalized.startswith("[") and normalized.endswith("]"):
+            normalized = normalized[1:-1]
+        if normalized.lower() == "localhost":
+            from vibe import runtime
+
+            return runtime.effective_ui_bind_host(config)
+        import ipaddress
+
+        try:
+            address = ipaddress.ip_address(normalized)
+        except ValueError:
+            address = None
+        if address is not None and address.is_loopback:
+            return address.compressed
+        if normalized in {"::", "::0"} or ":" in normalized:
+            return "::"
+        return "0.0.0.0"
+    return setup_host
+
+
+def _fast_desktop_endpoint_origin_fields() -> tuple[str, int] | None:
+    """Read ``(bind_host, setup_port)`` directly from an existing valid ``config.json``.
+
+    Avoids importing ``config.v2_config``, ``storage.migrations`` (Alembic /
+    SQLAlchemy), and ``vibe.runtime`` on the hot ``vibe desktop endpoint --json``
+    path. Returns ``None`` whenever the file is missing, malformed, or needs
+    DNS-backed ``localhost`` family resolution under Avibe Cloud so the caller
+    falls back to the full ``cmd_desktop_endpoint()`` path (including config
+    seeding and recovery).
+    """
+    config_path = paths.get_config_path()
+    try:
+        with config_path.open("rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
+                return None
+            raw = handle.read(2 * 1024 * 1024 + 1)
+    except OSError:
+        return None
+    if len(raw) > 2 * 1024 * 1024:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    ui = payload.get("ui")
+    if ui is None:
+        ui = {}
+    elif not isinstance(ui, dict):
+        return None
+
+    setup_host = ui.get("setup_host", "127.0.0.1")
+    if not isinstance(setup_host, str):
+        return None
+    setup_host = setup_host or "127.0.0.1"
+
+    setup_port = ui.get("setup_port", 5123)
+    if isinstance(setup_port, bool) or not isinstance(setup_port, int) or not 1 <= setup_port <= 65535:
+        return None
+
+    remote_access = payload.get("remote_access")
+    if remote_access is None:
+        remote_access = {}
+    elif not isinstance(remote_access, dict):
+        return None
+    vibe_cloud = remote_access.get("vibe_cloud")
+    if vibe_cloud is None:
+        vibe_cloud = {}
+    elif not isinstance(vibe_cloud, dict):
+        return None
+    cloud_enabled = vibe_cloud.get("enabled", False)
+    if not isinstance(cloud_enabled, bool):
+        return None
+
+    normalized = setup_host.strip()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+        if not normalized:
+            return None
+    if cloud_enabled:
+        if normalized.lower() == "localhost":
+            return None
+        import ipaddress
+
+        try:
+            address = ipaddress.ip_address(normalized)
+        except ValueError:
+            address = None
+        if address is not None and address.is_loopback:
+            bind_host = address.compressed
+        elif normalized in {"::", "::0"} or ":" in normalized:
+            bind_host = "::"
+        else:
+            bind_host = "0.0.0.0"
+    else:
+        bind_host = setup_host
+    return bind_host, setup_port
+
+
+def _cmd_desktop_endpoint_fast() -> int:
+    """Fast entrypoint for exact ``vibe desktop endpoint --json`` CLI invocations."""
+    if sys.modules.get("vibe.runtime") is not None or _ensure_config is not _DEFAULT_ENSURE_CONFIG:
+        return cmd_desktop_endpoint()
+    _guard_cli_default_state_migration()
+    fast_fields = _fast_desktop_endpoint_origin_fields()
+    if fast_fields is None:
+        return cmd_desktop_endpoint()
+    from vibe.desktop_runtime import desktop_endpoint_payload
+
+    bind_host, setup_port = fast_fields
+    replaced = _own_desktop_runtime_outside_session()
+    if replaced is not None:
+        print(f"This app's Runtime {replaced}; its start replaces it.", file=sys.stderr)
+    payload = desktop_endpoint_payload(bind_host, setup_port, replace_runtime=replaced is not None)
+    print(json.dumps(payload, separators=(",", ":")))
+    return 0
+
+
 def cmd_desktop_endpoint() -> int:
     """Print the desktop shell's loopback endpoint descriptor.
 
@@ -13050,13 +13201,11 @@ def cmd_desktop_endpoint() -> int:
     anything. The descriptor therefore also tells the shell when that Runtime
     is one its start would replace, so it starts instead of adopting.
     """
-    from vibe import runtime
-
     from vibe.desktop_runtime import desktop_endpoint_payload
 
     _guard_cli_default_state_migration()
     config = _ensure_config()
-    bind_host = runtime.effective_ui_bind_host(config)
+    bind_host = _desktop_endpoint_bind_host(config)
     replaced = _own_desktop_runtime_outside_session()
     if replaced is not None:
         # The shell keeps this command's stderr in its bootstrap log.
@@ -18377,6 +18526,16 @@ def main():
 
         sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
+    if argv == ["desktop", "endpoint", "--json"]:
+        from vibe.authorization import invocation_authority
+
+        with invocation_authority(_cli_invocation_authority()):
+            try:
+                _require_command_path_admission(("desktop", "endpoint"))
+            except TaskCliError as exc:
+                _print_task_error(exc)
+                sys.exit(1)
+            sys.exit(_cmd_desktop_endpoint_fast())
     # `vibe device`: the phone-device words (list, alarm, reminder, health, request) parse below; bare and --help
     # print their help; `vibe device voicebox ...` is the optional voice hardware (#4221), dispatched from raw argv.
     voice_device = False
