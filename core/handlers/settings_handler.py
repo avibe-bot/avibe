@@ -609,17 +609,47 @@ class SettingsHandler(BaseHandler):
             model_id = str(row.get("id") or "").strip()
             if not model_id or not row.get("routeable") or model_id in menu.efforts:
                 continue
-            omitted = set((row.get("effort_menu") or {}).get("omitted") or [])
-            menu.models.append(RouteOption(model_id, str(row.get("display_name") or model_id)))
-            menu.efforts[model_id] = (
-                []
-                if row.get("supports_reasoning") is False
-                else [
-                    RouteOption(effort, effort)
-                    for effort in dict.fromkeys(row.get("reasoning_efforts") or [])
-                    if effort not in omitted
-                ]
+            effort_menu = row.get("effort_menu") if isinstance(row.get("effort_menu"), dict) else {}
+            omitted = set(effort_menu.get("omitted") or [])
+            raw_aliases = effort_menu.get("aliases")
+            aliases = (
+                {
+                    alias: target
+                    for alias, target in raw_aliases.items()
+                    if isinstance(alias, str)
+                    and isinstance(target, str)
+                    and alias
+                    and target
+                    and alias != target
+                }
+                if isinstance(raw_aliases, dict)
+                else {}
             )
+            menu.models.append(RouteOption(model_id, str(row.get("display_name") or model_id)))
+            if row.get("supports_reasoning") is False:
+                menu.efforts[model_id] = []
+                continue
+            raw_efforts = list(dict.fromkeys((row.get("family_efforts") or row.get("reasoning_efforts")) or []))
+            raw_effort_set = set(raw_efforts)
+            duplicate_aliases = {
+                alias: target
+                for alias, target in aliases.items()
+                if target in raw_effort_set
+            }
+            offered = [
+                effort
+                for effort in raw_efforts
+                if effort not in omitted and effort not in duplicate_aliases
+            ]
+            offered_set = set(offered)
+            menu.efforts[model_id] = [RouteOption(effort, effort) for effort in offered]
+            valid_aliases = {
+                alias: target
+                for alias, target in duplicate_aliases.items()
+                if alias not in omitted and target in offered_set
+            }
+            if valid_aliases:
+                menu.effort_aliases[model_id] = valid_aliases
         return True
 
     async def _load_opencode_route_menu(

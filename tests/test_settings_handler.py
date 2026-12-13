@@ -1081,3 +1081,178 @@ def test_a_chat_without_a_settings_form_is_pointed_at_the_web_settings_page(entr
 
     key, params = expected
     send_message.assert_awaited_once_with(context, t(key, "en", **params))
+
+
+def test_hub_route_menu_projects_effort_aliases_and_keeps_one_choice_per_wire_value() -> None:
+    """Raw Hub ``effort_menu.aliases`` drops duplicate choices and prevents ``_bounded`` from reinserting a saved alias."""
+    from core.modals import RouteDraft, route_option_label
+
+    handler, _server = _make_routing_handler()
+    handler.controller.current = "vibey"
+    catalog = [
+        {
+            "id": "gemini-4-carbon",
+            "display_name": "Gemini 4 Carbon",
+            "routeable": True,
+            "supports_reasoning": True,
+            "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+            "effort_menu": {"omitted": [], "not_on": {"high": ["src_1"]}, "aliases": {"xhigh": "high"}},
+        },
+        {
+            "id": "gemini-4-carbon-refused",
+            "display_name": "Gemini 4 Carbon Refused",
+            "routeable": True,
+            "supports_reasoning": True,
+            "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+            "effort_menu": {"omitted": ["high", "xhigh"], "not_on": {}, "aliases": {"xhigh": "high"}},
+        },
+        {
+            "id": "gemini-4-carbon-alias-refused",
+            "display_name": "Gemini 4 Carbon Alias Refused",
+            "routeable": True,
+            "supports_reasoning": True,
+            "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+            "effort_menu": {"omitted": ["xhigh"], "not_on": {}, "aliases": {"xhigh": "high"}},
+        },
+    ]
+    handler.controller.model_hub_service = SimpleNamespace(
+        read_agent_sources=AsyncMock(return_value={"backend": "vibey", "mode": "hub", "catalog_models": catalog}),
+    )
+    context = MessageContext(user_id="U1", channel_id="D0APS47LPU2", platform="discord")
+
+    data = asyncio.run(handler._gather_routing_modal_data(context))
+    menu = data.menus["vibey"]
+
+    assert {model: _values(efforts) for model, efforts in menu.efforts.items()} == {
+        "gemini-4-carbon": ["low", "medium", "high"],
+        "gemini-4-carbon-refused": ["low", "medium"],
+        "gemini-4-carbon-alias-refused": ["low", "medium", "high"],
+    }
+    assert menu.effort_aliases == {"gemini-4-carbon": {"xhigh": "high"}}
+
+    # Saved alias replaces its representative in place (one choice per wire value) and keeps the representative label.
+    aliased = menu.effort_options("gemini-4-carbon", "xhigh")
+    assert aliased == [RouteOption("low", "low"), RouteOption("medium", "medium"), RouteOption("xhigh", "high")]
+    assert [route_option_label(lambda key: t(key, "en"), option, effort=True) for option in aliased] == [
+        "Low",
+        "Medium",
+        "High",
+    ]
+    # Inherited Agent model with a saved channel alias also collapses to one choice per wire value,
+    # and an inherited Default effort alias displays the representative label when known (and raw when refused).
+    inherited = BackendRouteMenu(
+        "vibey",
+        efforts=menu.efforts,
+        effort_aliases=menu.effort_aliases,
+        inherited=RouteDraft(model="gemini-4-carbon", reasoning_effort="xhigh"),
+    )
+    assert inherited.effort_options(None, "xhigh") == aliased
+    assert route_option_label(
+        lambda key: t(key, "en"), inherited.default_option("reasoning_effort"), effort=True
+    ) == f"{t('common.default', 'en')} · High"
+    inherited_refused = BackendRouteMenu(
+        "vibey",
+        efforts=menu.efforts,
+        effort_aliases=menu.effort_aliases,
+        inherited=RouteDraft(model="gemini-4-carbon-refused", reasoning_effort="xhigh"),
+    )
+    assert route_option_label(
+        lambda key: t(key, "en"), inherited_refused.default_option("reasoning_effort"), effort=True
+    ) == f"{t('common.default', 'en')} · Extra High"
+
+    # Option cap and value cap keep exactly one choice per wire value.
+    capped = BackendRouteMenu("vibey", efforts=menu.efforts, effort_aliases=menu.effort_aliases, option_limit=3)
+    assert capped.effort_options("gemini-4-carbon", "xhigh") == [RouteOption("low", "low"), RouteOption("xhigh", "high")]
+    tight_value = BackendRouteMenu(
+        "vibey",
+        efforts=menu.efforts,
+        effort_aliases=menu.effort_aliases,
+        value_limit=4,
+        stored=RouteDraft(model="gemini-4-carbon", reasoning_effort="xhigh"),
+    )
+    assert tight_value.effort_options("gemini-4-carbon", "xhigh") == [
+        RouteOption("low", "low"),
+        RouteOption(STORED_OPTION_VALUE, "high"),
+    ]
+    assert tight_value.chosen("reasoning_effort", STORED_OPTION_VALUE) == "xhigh"
+    assert route_option_label(lambda key: t(key, "en"), RouteOption(STORED_OPTION_VALUE, "high"), effort=True) == "High"
+
+    # A refused alias is no longer valid; keeping the stored effort keeps it as an unlisted stored choice.
+    refused = menu.effort_options("gemini-4-carbon-refused", "xhigh")
+    assert refused == [RouteOption("low", "low"), RouteOption("medium", "medium"), RouteOption("xhigh", "xhigh")]
+    assert route_option_label(lambda key: t(key, "en"), refused[-1], effort=True) == "Extra High"
+
+
+def test_saving_an_unchanged_slack_form_with_aliased_effort_keeps_saved_spelling_and_one_wire_choice() -> None:
+    """Slack shows one choice per wire value for a saved alias and preserves the actual saved spelling on no-op save."""
+    from config.v2_config import SlackConfig
+    from modules.im.slack import SlackBot
+
+    routing = RoutingSettings(agent_name="vibey", model="gemini-4-carbon", reasoning_effort="xhigh")
+    settings_manager = _StubSettingsManager(routing)
+    handler, _ = _make_handler(settings_manager)
+    handler.controller.current = "vibey"
+    handler.controller.resolve_vibe_agent_for_context = lambda context, required=True: handler.controller.vibe_agent_store.get(
+        "vibey"
+    )
+    handler.controller.agent_service = SimpleNamespace(agents={"vibey": object()})
+    handler.controller.model_hub_service = SimpleNamespace(
+        read_agent_sources=AsyncMock(
+            return_value={
+                "backend": "vibey",
+                "mode": "hub",
+                "catalog_models": [
+                    {
+                        "id": "gemini-4-carbon",
+                        "display_name": "Gemini 4 Carbon",
+                        "routeable": True,
+                        "supports_reasoning": True,
+                        "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+                        "effort_menu": {"omitted": [], "not_on": {}, "aliases": {"xhigh": "high"}},
+                    }
+                ],
+            }
+        ),
+    )
+    bot = SlackBot(SlackConfig(bot_token="fixture-token"))
+    bot.send_message = AsyncMock()
+    bot._on_routing_update = handler.handle_routing_update
+    handler._get_im_client = lambda context: bot
+
+    context = MessageContext(user_id="42", channel_id="-100123", platform="slack")
+    data = asyncio.run(handler._gather_routing_modal_data(context))
+    view = bot._build_routing_modal_view(channel_id="-100123", routing=data)
+    effort_block = next(block for block in view["blocks"] if block.get("block_id", "").startswith("route_effort:"))
+    effort_options = [(opt["text"]["text"], opt["value"]) for opt in effort_block["element"]["options"]]
+    assert effort_options == [(t("common.default", "en"), "__default__"), ("Low", "low"), ("Medium", "medium"), ("High", "xhigh")]
+    assert effort_block["element"]["initial_option"] == {
+        "text": {"type": "plain_text", "text": "High"},
+        "value": "xhigh",
+    }
+
+    view["state"] = {
+        "values": {
+            block["block_id"]: {block["element"]["action_id"]: {"selected_option": block["element"]["initial_option"]}}
+            for block in view["blocks"]
+            if block["type"] == "input"
+        }
+    }
+    with patch.object(handler, "_routing_update_needs_new_session_hint", return_value=False):
+        asyncio.run(bot._handle_view_submission({"view": view, "user": {"id": "42"}}))
+
+    saved = settings_manager.saved_routing
+    assert saved is not None
+    assert (saved.agent_name, saved.model, saved.reasoning_effort) == ("vibey", "gemini-4-carbon", "xhigh")
+
+    # Selecting another effort uses canonical choices once reopened without the saved alias.
+    settings_manager.routing = RoutingSettings(agent_name="vibey", model="gemini-4-carbon", reasoning_effort="medium")
+    reopened = bot._build_routing_modal_view(
+        channel_id="-100123", routing=asyncio.run(handler._gather_routing_modal_data(context))
+    )
+    reopened_block = next(block for block in reopened["blocks"] if block.get("block_id", "").startswith("route_effort:"))
+    assert [(opt["text"]["text"], opt["value"]) for opt in reopened_block["element"]["options"]] == [
+        (t("common.default", "en"), "__default__"),
+        ("Low", "low"),
+        ("Medium", "medium"),
+        ("High", "high"),
+    ]
