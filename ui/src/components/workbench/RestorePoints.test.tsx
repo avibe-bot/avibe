@@ -324,4 +324,56 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
     await screen.findByText('当前状态已经保存过，不会丢失。');
     expect(screen.queryByTestId('restore-point-autosave-toggle')).toBeNull();
   });
+
+  it('reloads the list and clears cached busy_reason when a running turn finishes', async () => {
+    let fetchCount = 0;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/sessions/ses_1/restore-points') {
+        fetchCount += 1;
+        return jsonResponse({
+          ok: true,
+          points: SAMPLE_POINTS,
+          present_is_point: fetchCount > 1,
+          busy_reason: fetchCount === 1 ? 'busy' : null,
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    const i18n = await makeI18n('zh');
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <RestorePointsPanel
+          variant="desktop"
+          sessionId="ses_1"
+          sessionTitle="竞品调研"
+          running
+          onClose={() => undefined}
+        />
+      </I18nextProvider>,
+    );
+
+    await screen.findByText('这个会话正在运行。等这一轮结束再保存存档点。');
+    expect((screen.getByTestId('restore-points-create') as HTMLButtonElement).disabled).toBe(true);
+    expect(fetchCount).toBe(1);
+
+    // Turn settles: running becomes false -> panel reloads automatically and re-enables save.
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <RestorePointsPanel
+          variant="desktop"
+          sessionId="ses_1"
+          sessionTitle="竞品调研"
+          running={false}
+          onClose={() => undefined}
+        />
+      </I18nextProvider>,
+    );
+
+    await waitFor(() => expect(fetchCount).toBe(2));
+    await waitFor(() => {
+      expect((screen.getByTestId('restore-points-create') as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(screen.queryByText('这个会话正在运行。等这一轮结束再保存存档点。')).toBeNull();
+  });
 });

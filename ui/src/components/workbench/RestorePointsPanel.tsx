@@ -101,10 +101,12 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
   // Dormant return confirm state (reachable only when effectiveReturnAvailable === true)
   const [returnTarget, setReturnTarget] = useState<RestorePointEntry | null>(null);
 
-  // Reset per-session transient states when switching sessions.
+  // Reset per-session transient states when switching sessions, and reload when a running Turn settles.
   const [prevSessionId, setPrevSessionId] = useState(sessionId);
+  const [prevRunning, setPrevRunning] = useState(running);
   if (prevSessionId !== sessionId) {
     setPrevSessionId(sessionId);
+    setPrevRunning(running);
     setActionErrorCode(null);
     setRenamingId(null);
     setRenameDraft('');
@@ -112,6 +114,11 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
     setDeleteTarget(null);
     setDeleteErrorCode(null);
     setReturnTarget(null);
+  } else if (prevRunning !== running) {
+    setPrevRunning(running);
+    if (prevRunning && !running) {
+      setReloadEpoch((prev) => prev + 1);
+    }
   }
 
   useEffect(() => {
@@ -246,18 +253,32 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
         <div
           role="alert"
           className={clsx(
-            'flex items-start border border-gold/40 bg-gold/10 text-xs text-gold-ink',
+            'flex items-start justify-between border border-gold/40 bg-gold/10 text-xs text-gold-ink',
             isPhone ? 'gap-2.5 rounded-xl px-3.5 py-3 leading-relaxed' : 'gap-2 rounded-lg px-3 py-2.5 leading-snug',
           )}
         >
-          <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <span>
-            {t(
-              effectiveReturnAvailable
-                ? 'chat.restorePoints.runningBanner'
-                : 'chat.restorePoints.runningBannerManageOnly',
-            )}
-          </span>
+          <div className="flex items-start gap-2">
+            <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span>
+              {t(
+                effectiveReturnAvailable
+                  ? 'chat.restorePoints.runningBanner'
+                  : 'chat.restorePoints.runningBannerManageOnly',
+              )}
+            </span>
+          </div>
+          {!running && listData?.busy_reason === 'busy' && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={triggerReload}
+              className="shrink-0"
+            >
+              <RefreshCw className="size-3" aria-hidden="true" />
+              <span>{t('chat.restorePoints.refresh')}</span>
+            </Button>
+          )}
         </div>
       )}
 
