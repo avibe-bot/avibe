@@ -75,12 +75,14 @@ conversion table is in `agent-core-contracts/conversion-tables.md` ("Google Gemi
 - **Tool results**: one `user` content holds a step's `functionResponse` parts in call order (Gemini refuses
   interleaving); a result's images ride in `functionResponse.parts` on Gemini 3 and later, else in a following user
   content.
-- **Effort tokens** follow the actual native request (`registry.sent_effort`), including the budget equivalents.
-  On Gemini API keys the picker offers each level or budget once. `xhigh` is distinct on exactly
-  `gemini-4-hydrogen` and `gemini-4-neon` (also with `models/`), per the
-  [generateContent thinking guide](https://aistudio.google.com/docs/thinking?generate-content=true).
-  Elsewhere a saved equivalent still works. `effort_menu.aliases` marks duplicates, never refusals;
-  the raw ladder survives catalog edits, inheritance and launch even without a separate reasoning flag.
+- **Effort tokens** for a `google` hop on a public Gemini API key use the adapter's effective `thinkingConfig`
+  level or budget (`thinkingLevel` on Gemini 3+ and `-latest` aliases, where `xhigh` maps to `high` across all
+  level models including `gemini-4-neon` and `gemini-4-hydrogen`; `thinkingBudget` on Gemini 2.5) for both
+  Model Hub refusal evidence and menu deduplication. Declared choices that serialize to the same known level or
+  budget collapse to one representative (`effort_menu.aliases` maps duplicates to the declared matching spelling
+  when present, otherwise the first declared spelling, while raw saved spellings survive and all-hop refusals
+  remain in `effort_menu.omitted` rather than as aliases). Unknown controls, custom Google relays, and omitted
+  efforts keep their existing behavior.
 - **Hop resolution** (`modules/agents/vibey/models.py`) stops rewriting a `google` hop to Chat, so every Vibey path is
   untranslated and `hosted_tools.runs_on` no longer excludes `google` Sources; their native hosted payloads are not
   replayed until §4 adds Gemini to `NATIVE_REPLAY_PROTOCOLS`.
