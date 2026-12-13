@@ -671,12 +671,11 @@ describe('AgentRoutePicker keyboard model switching', () => {
         { value: 'low', label: 'Low' },
         { value: 'medium', label: 'Medium' },
         { value: 'high', label: 'High' },
-        { value: 'xhigh', label: 'Extra High' },
       ],
     };
     catalogEffortMenus = {
       'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
-      'gemini-4-neon': { omitted: [], not_on: {} },
+      'gemini-4-neon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
     };
     const onPatch = vi.fn();
     try {
@@ -749,15 +748,15 @@ describe('AgentRoutePicker keyboard model switching', () => {
     }
   });
 
-  it('preserves raw xhigh across Neon -> Carbon -> Neon keyboard round-trip and displays canonical High on Carbon', async () => {
-    catalogModels = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-basic'];
+  it('preserves raw xhigh across GPT -> Carbon -> GPT keyboard round-trip and displays canonical High on Carbon', async () => {
+    catalogModels = ['gpt-6-astra', 'gemini-4-carbon', 'gemini-basic'];
     catalogLabels = {
-      'gemini-4-neon': 'Gemini 4 Neon',
+      'gpt-6-astra': 'GPT-6 Astra',
       'gemini-4-carbon': 'Gemini 4 Carbon',
       'gemini-basic': 'Gemini 4 Basic',
     };
     catalogReasoning = {
-      'gemini-4-neon': [
+      'gpt-6-astra': [
         { value: 'low', label: 'Low' },
         { value: 'medium', label: 'Medium' },
         { value: 'high', label: 'High' },
@@ -774,7 +773,7 @@ describe('AgentRoutePicker keyboard model switching', () => {
       ],
     };
     catalogEffortMenus = {
-      'gemini-4-neon': { omitted: [], not_on: {} },
+      'gpt-6-astra': { omitted: [], not_on: {} },
       'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
       'gemini-basic': { omitted: [], not_on: {} },
     };
@@ -787,14 +786,14 @@ describe('AgentRoutePicker keyboard model switching', () => {
             agent_id: 'agt-claude',
             agent_backend: 'claude',
             agent_variant: 'claude',
-            model: 'gemini-4-neon',
+            model: 'gpt-6-astra',
             reasoning_effort: 'xhigh',
           }}
           onPatch={onPatch}
         />,
       );
 
-      // Neon (xhigh) -> ArrowDown Carbon + Enter: preserves raw xhigh, shows High on Carbon.
+      // GPT (xhigh) -> ArrowDown Carbon + Enter: preserves raw xhigh, shows High on Carbon.
       fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
       await waitFor(() => expect(pickerSurface()).not.toBeNull());
       const firstOpen = pickerSurface()!;
@@ -806,7 +805,7 @@ describe('AgentRoutePicker keyboard model switching', () => {
       expect(pickerTrigger().textContent).toContain('High');
       expect(pickerTrigger().textContent).not.toContain('Extra High');
 
-      // Reopen on Carbon -> ArrowUp Neon + Enter: restores Extra High because raw xhigh was never rewritten.
+      // Reopen on Carbon -> ArrowUp GPT + Enter: restores Extra High because raw xhigh was never rewritten.
       fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
       await waitFor(() => expect(pickerSurface()).not.toBeNull());
       const secondOpen = pickerSurface()!;
@@ -815,10 +814,10 @@ describe('AgentRoutePicker keyboard model switching', () => {
       expect(within(secondOpen).getByRole('radio', { name: 'Extra High' }).getAttribute('aria-checked')).toBe('true');
       fireEvent.keyDown(secondOpen, { key: 'Enter' });
       await waitFor(() => expect(pickerSurface()).toBeNull());
-      expect(onPatch).toHaveBeenNthCalledWith(2, { model: 'gemini-4-neon' });
+      expect(onPatch).toHaveBeenNthCalledWith(2, { model: 'gpt-6-astra' });
       expect(pickerTrigger().textContent).toContain('Extra High');
 
-      // Reopen on Neon -> ArrowDown x2 to incompatible Gemini 4 Basic + Enter: clears reasoning_effort.
+      // Reopen on GPT -> ArrowDown x2 to incompatible Gemini 4 Basic + Enter: clears reasoning_effort.
       fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
       await waitFor(() => expect(pickerSurface()).not.toBeNull());
       const thirdOpen = pickerSurface()!;

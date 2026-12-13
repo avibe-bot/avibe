@@ -1841,11 +1841,11 @@ describe('AgentsPage reconnect reconciliation', () => {
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).not.toContain('bg-mint-soft');
   });
 
-  it('preserves raw saved xhigh across Neon -> Carbon -> Neon model switches and falls back only on incompatible models', async () => {
+  it('preserves raw saved xhigh across GPT -> Carbon -> GPT model switches and falls back only on incompatible models', async () => {
     modelCatalog = {
-      models: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-basic'],
+      models: ['gpt-6-astra', 'gemini-4-carbon', 'gemini-basic'],
       reasoningOptions: {
-        'gemini-4-neon': [
+        'gpt-6-astra': [
           { value: 'low', label: 'low' },
           { value: 'medium', label: 'medium' },
           { value: 'high', label: 'high' },
@@ -1862,12 +1862,12 @@ describe('AgentsPage reconnect reconciliation', () => {
         ],
       },
       effortMenus: {
-        'gemini-4-neon': { omitted: [], not_on: {} },
+        'gpt-6-astra': { omitted: [], not_on: {} },
         'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
         'gemini-basic': { omitted: [], not_on: {} },
       },
     };
-    let stored = { ...brief('agent-a', 'round-trip note'), model: 'gemini-4-neon', reasoning_effort: 'xhigh' as string | null };
+    let stored = { ...brief('agent-a', 'round-trip note'), model: 'gpt-6-astra', reasoning_effort: 'xhigh' as string | null };
     const listVibeAgents = vi.fn().mockImplementation(async () => listResult(stored));
     const getVibeAgent = vi.fn().mockImplementation(async () => fullAgent(stored, 'initial prompt'));
     const updateVibeAgent = vi.fn().mockImplementation(async (_name: string, patch: Partial<typeof stored>) => {
@@ -1879,27 +1879,27 @@ describe('AgentsPage reconnect reconciliation', () => {
 
     await waitFor(() => expect(shown('round-trip note')).toBeTruthy());
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true }).className).toContain('bg-mint-soft');
-    expect(screen.getByText('gemini-4-neon · xhigh')).toBeTruthy();
+    expect(screen.getByText('gpt-6-astra · xhigh')).toBeTruthy();
 
     const pickModel = (value: string) => {
       fireEvent.click(screen.getByRole('combobox'));
       fireEvent.click(screen.getByRole('option', { name: value }));
     };
 
-    // Neon -> Carbon: persists only `{ model: 'gemini-4-carbon' }`, preserving raw `xhigh`, while displaying canonical `high`.
+    // GPT -> Carbon: persists only `{ model: 'gemini-4-carbon' }`, preserving raw `xhigh`, while displaying canonical `high`.
     pickModel('gemini-4-carbon');
     await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(1, 'agent-a', { model: 'gemini-4-carbon' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true }).className).toContain('bg-mint-soft'));
     expect(screen.getByText('gemini-4-carbon · high')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeNull();
 
-    // Carbon -> Neon: raw `xhigh` survived and returns active on Neon.
-    pickModel('gemini-4-neon');
-    await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(2, 'agent-a', { model: 'gemini-4-neon' }));
+    // Carbon -> GPT: raw `xhigh` survived and returns active on GPT.
+    pickModel('gpt-6-astra');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(2, 'agent-a', { model: 'gpt-6-astra' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true }).className).toContain('bg-mint-soft'));
-    expect(screen.getByText('gemini-4-neon · xhigh')).toBeTruthy();
+    expect(screen.getByText('gpt-6-astra · xhigh')).toBeTruthy();
 
-    // Neon -> incompatible model without alias: falls back via compatibleEffort and persists the fallback.
+    // GPT -> incompatible model without alias: falls back via compatibleEffort and persists the fallback.
     pickModel('gemini-basic');
     await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(3, 'agent-a', {
       model: 'gemini-basic',

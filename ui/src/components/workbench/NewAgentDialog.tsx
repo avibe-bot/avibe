@@ -171,8 +171,8 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
   // Keep the chosen effort valid as backend/model (and thus the option list)
   // change, so handleSubmit never sends an effort the backend would reject
   // (e.g. picking Codex `xhigh` then switching to Claude). Supported aliases
-  // keep the raw draft effort intact across model switches (e.g. Neon `xhigh`
-  // -> Carbon -> Neon) while highlighting the canonical representative on Carbon.
+  // keep the raw draft effort intact across model switches (e.g. GPT `xhigh`
+  // -> Carbon -> GPT) while highlighting the canonical representative on Carbon.
   // It moves during render, not in an effect: an effect runs after the new menu
   // is committed, and Create, enabled in that commit, would send the effort the
   // menu dropped.

@@ -155,7 +155,8 @@ describe('effort options', () => {
     const menus = {
       'gemini-4-carbon': { omitted: [], aliases: { xhigh: 'high' } },
       'gemini-4-flash': { omitted: [], aliases: { none: 'minimal' } },
-      'gemini-4-neon': { omitted: [], aliases: { max: 'high' } },
+      'gemini-4-neon': { omitted: [], aliases: { xhigh: 'high' } },
+      'gpt-6-astra': { omitted: [], aliases: { max: 'high' } },
       'gemini-4-refused': { omitted: ['high', 'xhigh'], aliases: { xhigh: 'high' } },
       'gemini-4-target-refused': { omitted: ['high'], aliases: { xhigh: 'high' } },
     };
@@ -165,12 +166,18 @@ describe('effort options', () => {
         { value: 'medium', label: 'medium' },
         { value: 'high', label: 'high' },
       ],
+      'gemini-4-neon': [
+        { value: 'low', label: 'low' },
+        { value: 'medium', label: 'medium' },
+        { value: 'high', label: 'high' },
+      ],
       'gemini-4-refused': [{ value: 'low', label: 'low' }],
     };
 
     expect(effortAliasTarget('xhigh', menus['gemini-4-carbon'].aliases)).toBe('high');
     expect(effortAliasTarget('none', menus['gemini-4-flash'].aliases)).toBe('minimal');
-    expect(effortAliasTarget('max', menus['gemini-4-neon'].aliases)).toBe('high');
+    expect(effortAliasTarget('xhigh', menus['gemini-4-neon'].aliases)).toBe('high');
+    expect(effortAliasTarget('max', menus['gpt-6-astra'].aliases)).toBe('high');
     // Inherited Object.prototype property names and absent maps never match.
     expect(effortAliasTarget('constructor', menus['gemini-4-carbon'].aliases)).toBeNull();
     expect(effortAliasTarget('toString', {})).toBeNull();
@@ -178,15 +185,18 @@ describe('effort options', () => {
 
     expect(matchedMenuEffort('xhigh', 'gemini-4-carbon', ['low', 'medium', 'high'], menus)).toBe('high');
     expect(matchedMenuEffort('none', 'gemini-4-flash', ['minimal', 'low', 'medium', 'high'], menus)).toBe('minimal');
-    expect(matchedMenuEffort('max', 'gemini-4-neon', ['low', 'medium', 'high', 'xhigh'], menus)).toBe('high');
+    expect(matchedMenuEffort('xhigh', 'gemini-4-neon', ['low', 'medium', 'high'], menus)).toBe('high');
+    expect(matchedMenuEffort('max', 'gpt-6-astra', ['low', 'medium', 'high', 'xhigh'], menus)).toBe('high');
     expect(matchedMenuEffort('constructor', 'gemini-4-carbon', ['low', 'medium', 'high'], menus)).toBeNull();
     expect(matchedMenuEffort('xhigh', 'constructor', ['low', 'medium', 'high'], menus)).toBeNull();
 
     expect(isEffortSupported('vibey', 'gemini-4-carbon', 'xhigh', reasoningOptions, menus)).toBe(true);
+    expect(isEffortSupported('vibey', 'gemini-4-neon', 'xhigh', reasoningOptions, menus)).toBe(true);
     expect(isEffortSupported('vibey', 'gemini-4-refused', 'xhigh', reasoningOptions, menus)).toBe(false);
 
     // Working aliases are never flagged as refused; truly refused aliases still are.
     expect(refusedSavedEffort('xhigh', 'gemini-4-carbon', menus)).toBeNull();
+    expect(refusedSavedEffort('xhigh', 'gemini-4-neon', menus)).toBeNull();
     expect(refusedSavedEffort('xhigh', 'gemini-4-refused', menus)).toBe('xhigh');
     expect(refusedSavedEffort('xhigh', 'gemini-4-target-refused', menus)).toBe('xhigh');
     expect(refusedSavedEffort('constructor', 'gemini-4-carbon', menus)).toBeNull();
@@ -194,8 +204,9 @@ describe('effort options', () => {
     // Display helper returns canonical representative only when known and not refused.
     expect(displayEffortForMenu('xhigh', 'gemini-4-carbon', menus)).toBe('high');
     expect(displayEffortForMenu('none', 'gemini-4-flash', menus)).toBe('minimal');
-    expect(displayEffortForMenu('max', 'gemini-4-neon', menus)).toBe('high');
-    expect(displayEffortForMenu('xhigh', 'gemini-4-neon', menus)).toBe('xhigh');
+    expect(displayEffortForMenu('xhigh', 'gemini-4-neon', menus)).toBe('high');
+    expect(displayEffortForMenu('max', 'gpt-6-astra', menus)).toBe('high');
+    expect(displayEffortForMenu('xhigh', 'gpt-6-astra', menus)).toBe('xhigh');
     expect(displayEffortForMenu('xhigh', 'gemini-4-refused', menus)).toBe('xhigh');
     expect(displayEffortForMenu('xhigh', 'gemini-4-target-refused', menus)).toBe('xhigh');
     expect(displayEffortForMenu('xhigh', 'unknown-model', menus)).toBe('xhigh');

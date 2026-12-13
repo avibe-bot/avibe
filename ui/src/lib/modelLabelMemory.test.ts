@@ -199,7 +199,7 @@ describe('remembered effort menus', () => {
       ),
     ).toBe('vibey/gemini-4-carbon · chat.picker.effortOptions.high');
 
-    // When routing later gains distinct xhigh, updating remembered menus updates every passive reader.
+    // When a route update drops the alias (e.g. a non-key source with distinct xhigh), passive readers update immediately.
     rememberEffortMenus('vibey', { 'gemini-4-carbon': { omitted: [], not_on: {} } });
     await waitFor(() => expect(passive.result.current?.['gemini-4-carbon']?.aliases).toBeUndefined());
     expect(

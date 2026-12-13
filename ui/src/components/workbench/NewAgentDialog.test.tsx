@@ -366,11 +366,11 @@ describe('NewAgentDialog', () => {
     expect(screen.queryByText(/agents\.create\.effortRefused/)).toBeNull();
   });
 
-  it('preserves raw draft xhigh across Neon -> Carbon -> Neon switches and reports effortRefused on true non-match at Create', async () => {
+  it('preserves raw draft xhigh across GPT -> Carbon -> GPT switches and reports effortRefused on true non-match at Create', async () => {
     modelCatalog = {
-      models: ['gemini-4-neon', 'gemini-4-carbon'],
+      models: ['gpt-6-astra', 'gemini-4-carbon'],
       reasoningOptions: {
-        'gemini-4-neon': [
+        'gpt-6-astra': [
           { value: 'low', label: 'low' },
           { value: 'medium', label: 'medium' },
           { value: 'high', label: 'high' },
@@ -383,7 +383,7 @@ describe('NewAgentDialog', () => {
         ],
       },
       effortMenus: {
-        'gemini-4-neon': { omitted: [], not_on: {} },
+        'gpt-6-astra': { omitted: [], not_on: {} },
         'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
       },
     };
@@ -392,7 +392,7 @@ describe('NewAgentDialog', () => {
       backend: 'claude',
       mode: 'hub',
       catalog_models: [{
-        id: 'gemini-4-neon',
+        id: 'gpt-6-astra',
         routeable: true,
         reasoning_efforts: ['low', 'medium'],
         effort_menu: { omitted: [], not_on: {} },
@@ -404,8 +404,8 @@ describe('NewAgentDialog', () => {
       fireEvent.click(screen.getByRole('option', { name: value }));
     };
 
-    fireEvent.change(screen.getByPlaceholderText('agents.create.namePlaceholder'), { target: { value: 'neon-agent' } });
-    pickListedModel('gemini-4-neon');
+    fireEvent.change(screen.getByPlaceholderText('agents.create.namePlaceholder'), { target: { value: 'gpt-agent' } });
+    pickListedModel('gpt-6-astra');
     fireEvent.click(screen.getByRole('button', { name: 'xhigh', exact: true }));
     expect(screen.getByRole('button', { name: 'xhigh', exact: true }).className).toContain('bg-mint-soft');
 
@@ -414,8 +414,8 @@ describe('NewAgentDialog', () => {
     expect(screen.getByRole('button', { name: 'high', exact: true }).className).toContain('bg-mint-soft');
     expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
 
-    // Switching back to Neon restores `xhigh` active.
-    pickListedModel('gemini-4-neon');
+    // Switching back to GPT restores `xhigh` active.
+    pickListedModel('gpt-6-astra');
     expect(screen.getByRole('button', { name: 'xhigh', exact: true }).className).toContain('bg-mint-soft');
 
     // True non-match at Create (effort dropped from fresh catalog without alias or omitted entry) uses agents.create.effortRefused.

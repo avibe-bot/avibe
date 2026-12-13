@@ -533,8 +533,8 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
     // Switching to a model whose effort set (including working aliases) no
     // longer accepts the current effort: clear it in the same patch so the
     // displayed route matches what dispatches. Preserving a supported alias
-    // keeps the raw saved value intact across round-trips (e.g. Neon xhigh ->
-    // Carbon -> Neon) while Carbon displays the canonical representative.
+    // keeps the raw saved value intact across round-trips (e.g. GPT xhigh ->
+    // Carbon -> GPT) while Carbon displays the canonical representative.
     if (model !== currentModel && !isEffortSupported(backend, model, currentEffort, reasoning, menus)) {
       patch.reasoning_effort = null;
     }

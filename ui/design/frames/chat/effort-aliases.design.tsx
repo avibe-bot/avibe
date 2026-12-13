@@ -1,7 +1,7 @@
 // Effort alias projection across closed triggers, opened pickers, and Agents list/detail:
-// Carbon aliases saved `xhigh` to canonical `high` everywhere the menu is known (closed trigger,
-// opened picker, Agent list row, Agent detail), Neon keeps `xhigh` distinct while hiding `max -> high`,
-// and true refusal on both alias and target keeps the gold refusal treatment.
+// Both Carbon and Neon alias saved `xhigh` to canonical `high` everywhere the menu is known
+// (closed trigger, opened picker, Agent list row, Agent detail), and true refusal on both alias
+// and target keeps the gold refusal treatment.
 import { AgentsPage } from '@/components/workbench/AgentsPage';
 
 import { frames } from '../../frame';
@@ -33,7 +33,7 @@ const geminiCatalog = (carbonOmitted: string[] = []) => ({
       backendModel('gemini-4-neon', {
         display_name: 'Gemini 4 Neon',
         supports_reasoning: true,
-        reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
       }),
     ],
   }),
@@ -50,9 +50,9 @@ const geminiCatalog = (carbonOmitted: string[] = []) => ({
       ...backendModel('gemini-4-neon', {
         display_name: 'Gemini 4 Neon',
         supports_reasoning: true,
-        reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
       }),
-      effort_menu: { omitted: [], not_on: {}, aliases: { max: 'high' } },
+      effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
     },
   ],
 });
@@ -134,7 +134,7 @@ const designFrames = frames([
   },
   {
     name: 'neon-closed-trigger',
-    title: '思考强度别名 · Neon 独立极高（关闭态触发器显示极高）',
+    title: '思考强度别名 · Neon 已保存 xhigh（关闭态触发器显示高）',
     width: 1192,
     height: 720,
     status: 'shipped',
@@ -149,8 +149,8 @@ const designFrames = frames([
     render: chatDesktop,
   },
   {
-    name: 'neon-distinct-xhigh',
-    title: '思考强度别名 · Neon 独立极高档位（隐藏 max → high）',
+    name: 'neon-saved-xhigh',
+    title: '思考强度别名 · Neon 已保存 xhigh（打开菜单仅高亮高，触发器一致）',
     width: 1192,
     height: 720,
     status: 'shipped',
@@ -184,7 +184,7 @@ const designFrames = frames([
   },
   {
     name: 'agent-detail-saved-xhigh',
-    title: 'Agents 列表与详情 · Carbon 已保存 xhigh（列表摘要与详情均显示 high/High）',
+    title: 'Agents 列表与详情 · Carbon 已保存 xhigh（列表摘要显示 high，详情显示高）',
     width: 1192,
     height: 920,
     status: 'shipped',

@@ -1081,12 +1081,12 @@ describe('AgentRoutePicker compact presentation', () => {
     expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
   });
 
-  it('preserves raw xhigh across Neon -> Carbon -> Neon pointer round-trip and clears only on incompatible models', async () => {
+  it('preserves raw xhigh across GPT -> Carbon -> GPT pointer round-trip and clears only on incompatible models', async () => {
     try {
       hubMode = 'hub';
-      catalogModels = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-basic'];
+      catalogModels = ['gpt-6-astra', 'gemini-4-carbon', 'gemini-basic'];
       catalogReasoning = {
-        'gemini-4-neon': [
+        'gpt-6-astra': [
           { value: 'low', label: 'low' },
           { value: 'medium', label: 'medium' },
           { value: 'high', label: 'high' },
@@ -1103,7 +1103,7 @@ describe('AgentRoutePicker compact presentation', () => {
         ],
       };
       catalogMenus = {
-        'gemini-4-neon': { omitted: [], not_on: {} },
+        'gpt-6-astra': { omitted: [], not_on: {} },
         'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
         'gemini-basic': { omitted: [], not_on: {} },
       };
@@ -1112,7 +1112,7 @@ describe('AgentRoutePicker compact presentation', () => {
         const [route, setRoute] = useState<AgentRouteValue>({
           agent_name: 'claude',
           agent_backend: 'claude',
-          model: 'gemini-4-neon',
+          model: 'gpt-6-astra',
           reasoning_effort: 'xhigh',
         });
         return (
@@ -1120,7 +1120,7 @@ describe('AgentRoutePicker compact presentation', () => {
             <AgentRoutePicker
               presentation="compact"
               value={route}
-              agents={[agent({ model: 'gemini-4-neon', reasoning_effort: 'xhigh' })]}
+              agents={[agent({ model: 'gpt-6-astra', reasoning_effort: 'xhigh' })]}
               onChange={(patch) => {
                 patches.push(patch);
                 setRoute((prev) => ({ ...prev, ...patch }));
@@ -1135,15 +1135,15 @@ describe('AgentRoutePicker compact presentation', () => {
       await openMenu(user);
       expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
 
-      // Switch Neon -> Carbon: preserves raw `xhigh` (no reasoning_effort rewrite) while displaying canonical `high`.
+      // Switch GPT -> Carbon: preserves raw `xhigh` (no reasoning_effort rewrite) while displaying canonical `high`.
       await user.click(screen.getByRole('button', { name: 'gemini-4-carbon' }));
       expect(patches.at(-1)).toEqual({ model: 'gemini-4-carbon' });
       expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.high');
       expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.high' }).getAttribute('aria-checked')).toBe('true');
 
-      // Switch Carbon -> Neon: raw `xhigh` is still intact and highlights `xhigh` again.
-      await user.click(screen.getByRole('button', { name: 'gemini-4-neon' }));
-      expect(patches.at(-1)).toEqual({ model: 'gemini-4-neon' });
+      // Switch Carbon -> GPT: raw `xhigh` is still intact and highlights `xhigh` again.
+      await user.click(screen.getByRole('button', { name: 'gpt-6-astra' }));
+      expect(patches.at(-1)).toEqual({ model: 'gpt-6-astra' });
       expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.xhigh');
       expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
 
