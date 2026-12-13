@@ -13,7 +13,8 @@
 // steps it took, else it has none), activityDelay (ms a group's rows take to load,
 // 0), recordsRepeat (a group's rows are its steps that many times over, so they
 // take long to render when they land, 1), msg (opens the chat at that message, as
-// a link to it does).
+// a link to it does), failThumb=1 (registers a failing thumbnail override at
+// `/api/media/<token>/thumb` alongside `/api/media/<token>`).
 import '../../design/shell/storage';
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
@@ -51,6 +52,7 @@ const aroundDelay = Math.max(0, Number(params.get('aroundDelay') ?? 0));
 const longReply = params.get('longReply') === '1';
 const shortReplies = params.get('short') === '1';
 const viewerMode = params.get('viewer') === '1';
+const failThumb = params.get('failThumb') === '1';
 
 const history = conversation(count).map((message, index, all) => {
   const text = images ? message.text : message.text.replace(/!\[[^\]]*\]\([^)]*\)/g, '(chart)');
@@ -126,9 +128,12 @@ const fixtures = chatFixtures({
   activity: initialGroups,
   // Each chart is a distinct image the page has not measured yet.
   api: Object.fromEntries(
-    history.filter((m) => m.text.includes('/api/media/')).map((m) => {
+    history.filter((m) => m.text.includes('/api/media/')).flatMap((m) => {
       const token = /\/api\/media\/([\w-]+)/.exec(m.text)![1];
-      return [`/api/media/${token}`, `/lab-media/${token}.svg`];
+      return [
+        [`/api/media/${token}`, `/lab-media/${token}.svg`],
+        ...(failThumb ? [[`/api/media/${token}/thumb`, `/lab-media/${token}-thumb-fail.svg`]] : []),
+      ];
     }),
   ),
 });

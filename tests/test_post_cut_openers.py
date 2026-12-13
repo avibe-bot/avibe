@@ -16,8 +16,8 @@ from vibe import runtime
 
 pytestmark = pytest.mark.no_sqlite_template
 PARENT = '20261201_0106'
-EN = 'Avibe has not finished updating. Restart Avibe, then try again.'
-ZH = 'Avibe 还没完成更新，重启 Avibe 后再试。'
+EN = 'The Avibe service is still running the previous version, so this command did not run. It will work once the service has restarted. If you are an Agent, do not restart Avibe yourself: wait and try again, or tell the user.'
+ZH = 'Avibe 服务还在运行旧版本，这条命令没有执行；服务重启后即可使用。如果你是 Agent，不要自行重启 Avibe：稍后再试，或告诉用户。'
 
 
 def _stamp():
@@ -194,7 +194,7 @@ importer.ensure_sqlite_state()'''
         finally:
             reap_child(p)
     successor()
-    with pytest.raises(migrations.ServiceUpdatePending, match='Avibe has not finished updating'):
+    with pytest.raises(migrations.ServiceUpdatePending, match='The Avibe service is still running the previous version'):
         importer.ensure_sqlite_state()
     assert _stamp() == PARENT
     assert _start(monkeypatch, caplog) == 'unusable' and _stamp() == NEXT

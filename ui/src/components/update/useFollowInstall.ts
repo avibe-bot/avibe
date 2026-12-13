@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useApi, type VersionInfo } from '../../context/ApiContext';
 import { reportNativePageReloadReason } from '../../lib/native';
+import { useServiceReadiness } from '../../lib/useServiceReadiness';
 import { installRunning, normalizeVersion, RECONNECT_LIMIT_MS } from './versions';
 
 export { RECONNECT_LIMIT_MS };
@@ -84,6 +85,9 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   resetOutage: () => void;
 } {
   const readVersion = useCoalescedVersionRead();
+  const { migrating } = useServiceReadiness();
+  const migratingRef = useRef(migrating);
+  const reconnectControllerRef = useRef<{ pause: () => void; resume: () => void } | null>(null);
   const managed = info?.managed_by === 'desktop';
   // The install being reported, by what tells it from the next one.
   const reported = enabled && installRunning(info)
@@ -135,25 +139,66 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
     latest.current.onRead(fresh);
   }, [resetOutage]);
   useEffect(() => {
+    migratingRef.current = migrating;
+    if (migrating) reconnectControllerRef.current?.pause();
+    else reconnectControllerRef.current?.resume();
+  }, [migrating]);
+  useEffect(() => {
     if (!running || reported === null) return;
     let stopped = false;
     let timer: number | undefined;
     let reconnectTimer: number | undefined;
-    const clearReconnect = () => {
+    let reconnectDeadline: number | undefined;
+    // Remaining outage reconnect budget when paused for database migration,
+    // or active reconnect window while running.
+    let reconnectRemainingMs: number | undefined;
+    const clearReconnectTimer = () => {
       if (reconnectTimer !== undefined) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = undefined;
       }
+      reconnectDeadline = undefined;
     };
-    const startReconnect = () => {
-      if (!managed || reconnectTimer !== undefined) return;
+    const clearReconnect = () => {
+      clearReconnectTimer();
+      reconnectRemainingMs = undefined;
+    };
+    const armReconnectTimer = (delayMs: number) => {
+      if (!managed || stopped || reconnectTimer !== undefined) return;
+      reconnectDeadline = Date.now() + delayMs;
       reconnectTimer = window.setTimeout(() => {
         if (stopped) return;
         stopped = true;
         window.clearTimeout(timer);
+        clearReconnect();
         setDisconnectedId(null);
         setGaveUp({ id: reported, reason: 'outage' });
-      }, RECONNECT_LIMIT_MS);
+      }, delayMs);
+    };
+    const startReconnect = () => {
+      if (!managed) return;
+      if (reconnectTimer !== undefined) return;
+      if (migratingRef.current) {
+        // Outage started during database migration: hold the full budget until migration ends.
+        if (reconnectRemainingMs === undefined) reconnectRemainingMs = RECONNECT_LIMIT_MS;
+        return;
+      }
+      const budget = reconnectRemainingMs ?? RECONNECT_LIMIT_MS;
+      reconnectRemainingMs = budget;
+      armReconnectTimer(budget);
+    };
+    reconnectControllerRef.current = {
+      pause: () => {
+        if (reconnectTimer !== undefined && reconnectDeadline !== undefined) {
+          reconnectRemainingMs = Math.max(0, reconnectDeadline - Date.now());
+          clearReconnectTimer();
+        }
+      },
+      resume: () => {
+        if (!stopped && reconnectRemainingMs !== undefined && reconnectTimer === undefined) {
+          armReconnectTimer(reconnectRemainingMs);
+        }
+      },
     };
     const poll = async () => {
       try {
@@ -173,6 +218,7 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
     timer = window.setTimeout(() => void poll(), FOLLOW_POLL_MS);
     return () => {
       stopped = true;
+      reconnectControllerRef.current = null;
       window.clearTimeout(timer);
       clearReconnect();
     };

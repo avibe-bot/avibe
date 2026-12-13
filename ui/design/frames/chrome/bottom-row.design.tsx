@@ -17,6 +17,7 @@ import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import { AppShell, AppShellFooter } from '@/components/AppShell';
 import type { RuntimeStatus } from '@/context/StatusContext';
+import { MIGRATING_SERVICE_READINESS, type ServiceReadiness } from '@/lib/useServiceReadiness';
 import { VersionBadge } from '@/components/VersionBadge';
 import { Workbench } from '@/components/Workbench';
 import { DesktopAccountRowView, type DesktopAccountRowViewProps } from '@/desktop/DesktopAccountRowView';
@@ -46,6 +47,7 @@ const fixturesFor = (
   longVersion = false,
   status?: RuntimeStatus,
   statusControlPending?: string | null,
+  readiness?: ServiceReadiness,
 ) => workbenchFixtures({
   ...agentsApi(),
   ...homeFactsApi({ model: true, push: true, computerUse: true, chatApps: true, paired: true }),
@@ -58,6 +60,7 @@ const fixturesFor = (
 }, {
   copy: copyFor(lang === 'en' ? en : zh),
   ...(status ? { status } : {}),
+  ...(readiness ? { readiness } : {}),
   ...(statusControlPending !== undefined ? { statusControlPending } : {}),
 });
 
@@ -109,9 +112,17 @@ const shots: {
   longVersion?: boolean;
   width?: number;
   status?: RuntimeStatus;
+  readiness?: ServiceReadiness;
   statusControlPending?: string | null;
 }[] = [
   { name: 'web', title: '侧边栏底部 · Web（运行状态在左，版本号在右）', render: shell() },
+  {
+    name: 'web-database-migrating',
+    title: '侧边栏底部 · Web · 正在更新数据库',
+    render: shell(),
+    status: { state: 'starting' },
+    readiness: MIGRATING_SERVICE_READINESS,
+  },
   {
     name: 'web-disk-space-refusal',
     title: '侧边栏底部 · Web · 磁盘空间不足未启动（含启动按钮）',
@@ -211,7 +222,7 @@ const designFrames = frames(shots.flatMap((shot) => (['zh', 'en'] as const).map(
   height: 800,
   status: 'shipped',
   route: '/',
-  fixtures: fixturesFor(lang, shot.localUpdate, shot.longVersion, shot.status, shot.statusControlPending),
+  fixtures: fixturesFor(lang, shot.localUpdate, shot.longVersion, shot.status, shot.statusControlPending, shot.readiness),
   render: shot.render,
   ...(shot.hover ? { hover: shot.hover } : {}),
 }))));

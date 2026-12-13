@@ -122,6 +122,9 @@ def run_migrations_online() -> None:
             # pre-bridge revisions retain their original transaction behavior.
             for step in migration_fn(heads, migration_context):
                 revision = getattr(step, 'revision', None)
+                publish = config.attributes.get('publish_database_step')
+                if publish and revision is not None:
+                    publish(revision.revision)
                 if (config.attributes.get('new_device_registry') and getattr(step, 'is_upgrade', False)
                         and revision is not None and revision.down_revision is None):
                     # The empty alembic_version table may already be durable. First

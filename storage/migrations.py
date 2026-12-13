@@ -662,6 +662,14 @@ def _run_migrations_locked(
     if decision.compatible_open or (decision.compatibility_epoch is not None and decision.backup_revisions is None):
         return decision
     backup_revisions = decision.backup_revisions
+    if backup_revisions is not None and target_db.resolve() == paths.get_sqlite_state_path().resolve():
+        from vibe import runtime
+
+        # Even no-copy additive upgrades can block all writers. Probe under
+        # migration.lock: a service arriving later must take this same lock
+        # for its startup repair before it can serve. Never wait for its lock.
+        if not runtime.registry_upgrade_allowed(target_db):
+            raise ServiceUpdatePending()
     backup_attempt: str | None = None
     if backup_revisions is not None and not (decision.skip_snapshot or decision.backup_omitted):
         _current_revisions, target_revisions = backup_revisions
@@ -696,7 +704,11 @@ def _run_migrations_locked(
         cfg.attributes['empty_move_binding'] = binding
     _configure_fresh_empty_database(target_db, binding=binding)
     try:
+        from vibe.runtime import publish_database_step
+
+        cfg.attributes['publish_database_step'] = publish_database_step
         _run_alembic_upgrade(cfg, decision.effective_revision)
+        publish_database_step('validation')
         sealed = cfg.attributes.pop('empty_move_record', None)
         if sealed is not None:
             finish_empty(binding, sealed)

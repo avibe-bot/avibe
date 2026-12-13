@@ -20,8 +20,32 @@ const designFrames = frames([
     height: 120,
     status: 'shipped',
     render: () => (
-      <div className="px-4">
+      <div className="px-4 pt-3">
         <ChatOfflineNotice />
+      </div>
+    ),
+  },
+  {
+    name: 'database-migrating',
+    title: '会话 · 正在更新数据库',
+    width: 760,
+    height: 120,
+    status: 'shipped',
+    render: () => (
+      <div className="px-4 pt-3">
+        <ChatOfflineNotice migrating />
+      </div>
+    ),
+  },
+  {
+    name: 'database-migrating-phone',
+    title: '会话 · 正在更新数据库 · 手机',
+    width: 390,
+    height: 120,
+    status: 'shipped',
+    render: () => (
+      <div className="px-3 pt-3">
+        <ChatOfflineNotice migrating />
       </div>
     ),
   },
@@ -44,7 +68,7 @@ const designFrames = frames([
     height: 140,
     status: 'shipped',
     render: () => (
-      <div className="flex flex-col gap-3 px-3">
+      <div className="flex flex-col gap-3 px-3 pt-3">
         <ChatOfflineNotice />
         <HistoryGapMarker onRetry={noop} />
       </div>

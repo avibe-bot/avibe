@@ -905,7 +905,7 @@ def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: i
             reason.get('schema_version'), reason.get('ok'), reason.get('kind'), reason.get('code'),
             reason.get('execution'), reason.get('error')
         ) != (1, False, 'error', 'service_update_pending', 'not_executed',
-              'Avibe has not finished updating. Restart Avibe, then try again.'):
+              'The Avibe service is still running the previous version, so this command did not run. It will work once the service has restarted. If you are an Agent, do not restart Avibe yourself: wait and try again, or tell the user.'):
             raise RuntimeError(f'Candidate ordinary command did not refuse with service_update_pending: '
                                f'exit={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}')
     elif result.returncode != 0:

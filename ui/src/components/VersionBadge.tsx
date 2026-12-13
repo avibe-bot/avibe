@@ -12,6 +12,7 @@ import { VersionChip } from './VersionChip';
 import { cn } from '@/lib/utils';
 import { setConfigField } from '@/lib/configMutations';
 import { scheduleUpgradeReload } from '../lib/upgradeReload';
+import { isServiceMigratingNow, useServiceReadiness } from '../lib/useServiceReadiness';
 import { reportNativePageReloadReason } from '../lib/native';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
@@ -80,6 +81,14 @@ export const VersionBadge: React.FC<{
   const { t } = useTranslation();
   const api = useApi();
   const statusContext = React.useContext(StatusContext);
+  const { migrating: serviceMigrating } = useServiceReadiness();
+  const serviceMigratingRef = React.useRef(serviceMigrating);
+  const remoteReconnectControllerRef = React.useRef<{ pause: () => void; resume: () => void } | null>(null);
+  React.useEffect(() => {
+    serviceMigratingRef.current = serviceMigrating;
+    if (serviceMigrating) remoteReconnectControllerRef.current?.pause();
+    else remoteReconnectControllerRef.current?.resume();
+  }, [serviceMigrating]);
   const { capabilities } = useInstanceAuthorization();
   const inDesktopShell = isDesktopShell();
   const isDesktop = useIsDesktop();
@@ -586,10 +595,15 @@ export const VersionBadge: React.FC<{
         setUpgradeResult(result);
         if (result.ok && result.restarting) {
           setRestarting(true);
-          scheduleUpgradeReload(() => {
-            reportNativePageReloadReason('upgrade_reload');
-            window.location.reload();
-          });
+          statusContext?.notifyRestarting?.();
+          scheduleUpgradeReload(
+            () => {
+              reportNativePageReloadReason('upgrade_reload');
+              window.location.reload();
+            },
+            undefined,
+            { isMigrating: isServiceMigratingNow },
+          );
         } else if (result.ok) {
           void checkVersion(true);
         }
@@ -637,10 +651,14 @@ export const VersionBadge: React.FC<{
     setRestartRefused(false);
     try {
       await statusContext.control('restart');
-      scheduleUpgradeReload(() => {
-        reportNativePageReloadReason('upgrade_reload');
-        window.location.reload();
-      });
+      scheduleUpgradeReload(
+        () => {
+          reportNativePageReloadReason('upgrade_reload');
+          window.location.reload();
+        },
+        undefined,
+        { isMigrating: isServiceMigratingNow },
+      );
     } catch (error) {
       console.error('Failed to restart Avibe:', error);
       if ((error as { code?: unknown } | null)?.code === 'restart_refused') {
@@ -777,11 +795,13 @@ export const VersionBadge: React.FC<{
     let stopped = false;
     let pollTimer: number | undefined;
     let reconnectDeadline: number | undefined;
+    let reconnectRemainingMs: number | undefined;
     let deadlineTimer: number | undefined;
     const requestDeadline = Date.now() + REMOTE_REQUEST_TIMEOUT_MS;
     const controller = new AbortController();
     const stop = () => {
       stopped = true;
+      remoteReconnectControllerRef.current = null;
       window.clearTimeout(pollTimer);
       window.clearTimeout(deadlineTimer);
       controller.abort();
@@ -790,13 +810,40 @@ export const VersionBadge: React.FC<{
       stop();
       setRemoteUpdateTimedOut(true);
     };
-    // Also bound a host that remains reachable but never advances its receipt.
-    deadlineTimer = window.setTimeout(timeOut, REMOTE_REQUEST_TIMEOUT_MS);
-    const startReconnectDeadline = () => {
-      if (reconnectDeadline !== undefined) return;
-      reconnectDeadline = Math.min(requestDeadline, Date.now() + REMOTE_RECONNECT_TIMEOUT_MS);
+    const armRequestDeadline = () => {
+      window.clearTimeout(deadlineTimer);
+      deadlineTimer = window.setTimeout(timeOut, Math.max(0, requestDeadline - Date.now()));
+    };
+    const armReconnectDeadline = (budgetMs: number) => {
+      reconnectDeadline = Math.min(requestDeadline, Date.now() + budgetMs);
       window.clearTimeout(deadlineTimer);
       deadlineTimer = window.setTimeout(timeOut, Math.max(0, reconnectDeadline - Date.now()));
+    };
+    // Also bound a host that remains reachable but never advances its receipt.
+    armRequestDeadline();
+    const startReconnectDeadline = () => {
+      if (reconnectDeadline !== undefined) return;
+      if (serviceMigratingRef.current) {
+        if (reconnectRemainingMs === undefined) reconnectRemainingMs = REMOTE_RECONNECT_TIMEOUT_MS;
+        return;
+      }
+      const budget = reconnectRemainingMs ?? REMOTE_RECONNECT_TIMEOUT_MS;
+      reconnectRemainingMs = budget;
+      armReconnectDeadline(budget);
+    };
+    remoteReconnectControllerRef.current = {
+      pause: () => {
+        if (reconnectDeadline !== undefined) {
+          reconnectRemainingMs = Math.max(0, reconnectDeadline - Date.now());
+          reconnectDeadline = undefined;
+          if (!stopped) armRequestDeadline();
+        }
+      },
+      resume: () => {
+        if (!stopped && reconnectRemainingMs !== undefined && reconnectDeadline === undefined) {
+          armReconnectDeadline(reconnectRemainingMs);
+        }
+      },
     };
     const poll = async () => {
       try {
@@ -823,12 +870,12 @@ export const VersionBadge: React.FC<{
               return;
             }
             startReconnectDeadline();
-          } else if (reconnectDeadline !== undefined) {
+          } else if (reconnectDeadline !== undefined || reconnectRemainingMs !== undefined) {
             // A matching active receipt ends the outage, but does not grant a
             // fresh request budget on recovery or subsequent healthy reads.
             reconnectDeadline = undefined;
-            window.clearTimeout(deadlineTimer);
-            deadlineTimer = window.setTimeout(timeOut, Math.max(0, requestDeadline - Date.now()));
+            reconnectRemainingMs = undefined;
+            armRequestDeadline();
           }
         } else {
           startReconnectDeadline();
@@ -852,7 +899,9 @@ export const VersionBadge: React.FC<{
     ? {
       subject: isDesktopManaged ? 'host-desktop' : 'runtime', current: null, latest: null, prereleases: null, checkedAt: null,
       // A first read that failed is a failed check the user can retry, not a check still running.
-      status: { kind: versionLoadFailed && !checking ? 'check-failed' : 'checking' },
+      status: serviceMigrating
+        ? { kind: 'database-migrating' }
+        : { kind: versionLoadFailed && !checking ? 'check-failed' : 'checking' },
     }
     : nativeModel
       ? modelFromDesktopState(desktopUpdateState, {
@@ -868,11 +917,13 @@ export const VersionBadge: React.FC<{
           timedOut: remoteUpdateTimedOut,
           disconnected: remoteDisconnected || (Boolean(hostInstall) && followDisconnected),
           installTimedOut: followTimedOut,
+          migrating: serviceMigrating,
         }, inDesktopShell ? 'this-desktop' : 'host-desktop')
         : modelFromRuntime(versionInfo!, {
           checking,
           installing: upgrading,
           restarting,
+          migrating: serviceMigrating,
           result: upgradeResult && {
             ok: upgradeResult.ok,
             target: upgradeTarget,
@@ -903,9 +954,9 @@ export const VersionBadge: React.FC<{
   const manager = capabilities.can_manage_instance;
   const hostInstallActive = Boolean(hostInstall) && !followTimedOut;
   const settingsBusy = savingPrereleases || savingAutoUpdate || checking || upgrading || restarting
-    || followingInstall || hostInstallActive || Boolean(followedControlId);
+    || followingInstall || hostInstallActive || Boolean(followedControlId) || serviceMigrating;
   const panelActions: UpdatePanelActions = { close: () => setIsPopupOpen(false), settingsBusy };
-  const checkDisabled = checking || restarting || followingInstall || hostInstallActive || refreshBlockedByRemoteRequest || Boolean(followedControlId);
+  const checkDisabled = checking || restarting || followingInstall || hostInstallActive || refreshBlockedByRemoteRequest || Boolean(followedControlId) || serviceMigrating;
   if (nativeModel) {
     // The desktop app's own updater, over its IPC.
     const actions = desktopUpdateState.hostActions;
@@ -935,7 +986,7 @@ export const VersionBadge: React.FC<{
     if (canRequestRemoteUpdate) {
       panelActions.update = {
         run: () => void handleUpgrade(),
-        disabled: remoteRequesting || Boolean(remoteRequest && !requestSettled) || remoteUpdateTimedOut || followingInstall || hostInstallActive || followTimedOut,
+        disabled: remoteRequesting || Boolean(remoteRequest && !requestSettled) || remoteUpdateTimedOut || followingInstall || hostInstallActive || followTimedOut || serviceMigrating,
       };
     }
   } else {
@@ -943,10 +994,10 @@ export const VersionBadge: React.FC<{
     panelActions.check = { run: refresh, disabled: checkDisabled };
     if (manager && !isSourceBuild) {
       if (!activeBlock) {
-        panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading || followingInstall };
+        panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading || followingInstall || serviceMigrating };
       }
       if (statusContext) {
-        panelActions.restart = { run: () => void handleRestart(), disabled: restarting || upgrading || followingInstall };
+        panelActions.restart = { run: () => void handleRestart(), disabled: restarting || upgrading || followingInstall || serviceMigrating };
       }
       if (prereleases !== null) panelActions.setPrereleases = (enabled) => void handlePrereleasesToggle(enabled);
       if (autoUpdate !== null && !activeBlock) panelActions.setAutoUpdate = (enabled) => void handleAutoUpdateToggle(enabled);
@@ -963,7 +1014,7 @@ export const VersionBadge: React.FC<{
 
   const badgeUpdating = nativeModel
     ? ['downloading', 'installing', 'installed'].includes(desktopUpdateState.phase)
-    : upgrading || restarting || followingInstall || hostInstallActive || remoteRequesting || (!hostInstall && remoteRequestActive && !remoteUpdateTimedOut);
+    : upgrading || restarting || followingInstall || hostInstallActive || remoteRequesting || (!hostInstall && remoteRequestActive && !remoteUpdateTimedOut) || serviceMigrating;
 
   return (
     <Popover open={isPopupOpen} onOpenChange={setIsPopupOpen}>

@@ -8325,6 +8325,382 @@ final class DirectPathAppTests: XCTestCase {
         withExtendedLifetime(controller) {}
     }
 
+    /// Selects `instance-1`, verifies direct once on cold start, backgrounds
+    /// and returns to the foreground, waits for the listener re-bind and new
+    /// transport selection, and clears the page's event log so the caller
+    /// observes only what happens after the return has settled.
+    @MainActor
+    private func returnToForegroundAndReselect(
+        in app: AppModel,
+        transport: StandInDirectTransport,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> (
+        runtime: MobileRuntimeContext,
+        target: DirectTarget,
+        page: RuntimePage,
+        baseline: DirectPathStatus
+    ) {
+        let runtime = try await select("instance-1", in: app, file: file, line: line)
+        XCTAssertTrue(
+            hostWasRoutedAtItsFirstLoad(by: app),
+            whyNoHostIsRouted(by: app),
+            file: file,
+            line: line
+        )
+        let firstTarget = try XCTUnwrap(transport.selections.last, file: file, line: line)
+        XCTAssertEqual(firstTarget.runtime, runtime, file: file, line: line)
+
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id, file: file, line: line)
+        let page = try await showRuntimePage(
+            app,
+            runtime,
+            fixtureDocumentOnly: true,
+            reportingNavigationFor: attemptID
+        )
+        var keepPage = false
+        defer {
+            if !keepPage {
+                page.close()
+            }
+        }
+        transport.currentPath = .ipv4
+        transport.report(.usable(generation: "g1"), for: firstTarget)
+        try await eventually(file: file, line: line) {
+            self.directStatus(app, self.instance)?.preferred == .direct
+        }
+        try await eventually(file: file, line: line) {
+            try await page.changes()
+                == #"[{"closure":0,"path":"ipv4","preferred":"direct","sequence":1}]"#
+        }
+
+        transport.currentPath = nil
+        enterBackground()
+        XCTAssertEqual(directStatus(app, instance)?.preferred, .tunnel, file: file, line: line)
+
+        enterForeground()
+        try await eventually(
+            timeout: WebKitReadiness.launchedTransportOperation,
+            file: file,
+            line: line
+        ) {
+            transport.selections.count == 2
+                && app.directLoadGate(for: runtime) == .open
+                && self.directStatus(app, self.instance) != nil
+        }
+        let secondTarget = try XCTUnwrap(transport.selections.last, file: file, line: line)
+        XCTAssertEqual(secondTarget.runtime, runtime, file: file, line: line)
+        XCTAssertNotEqual(secondTarget.selection, firstTarget.selection, file: file, line: line)
+        XCTAssertTrue(app.mobileSessionCoordinator.isCurrentRuntime(runtime), file: file, line: line)
+
+        let baseline = try XCTUnwrap(directStatus(app, instance), file: file, line: line)
+        XCTAssertEqual(baseline.preferred, .tunnel, file: file, line: line)
+        XCTAssertNil(baseline.path, file: file, line: line)
+        // `finishResume()` has already queued its tunnel notification on this
+        // WebView; clearing `window.changes` runs strictly after it in FIFO order.
+        let cleared = try await page.text("window.changes = []; 'ok'")
+        XCTAssertEqual(cleared, "ok", file: file, line: line)
+        keepPage = true
+        return (runtime, secondTarget, page, baseline)
+    }
+
+    /// After a return to the foreground, a `usable` IPv4 report that arrives
+    /// while a selection-keeping account operation (push provider update) is
+    /// in flight samples `isCurrentRuntime == false`, so `preferred` stays
+    /// `tunnel`. When that operation ends, the cached preference must be
+    /// recomputed from current transport state and published once without any
+    /// further transport report.
+    @MainActor
+    func testDirectPreferenceRepublishesOnceWhenOverlappingAccountOperationEnds() async throws {
+        let transport = StandInDirectTransport()
+        let hold = PushHold(path: "/api/push/apns/installations/hold/provider")
+        defer { hold.release.signal() }
+        let app = try await makeApp(directTransport: transport, pushHolds: [hold])
+
+        let resumed = try await returnToForegroundAndReselect(in: app, transport: transport)
+        defer { resumed.page.close() }
+
+        let management = try await holdPushManagement(hold, in: app)
+        XCTAssertTrue(app.mobileSessionCoordinator.isHeldBySelectionKeepingOperation)
+        XCTAssertTrue(app.mobileSessionCoordinator.keepsSelectedRuntime(resumed.runtime))
+        XCTAssertFalse(app.mobileSessionCoordinator.isCurrentRuntime(resumed.runtime))
+        XCTAssertEqual(transport.selections.last, resumed.target)
+
+        // Usable arrives during the exclusive account operation: `preferred`
+        // remains `tunnel` and nothing is sent to the page yet.
+        transport.currentPath = .ipv4
+        transport.report(.usable(generation: "g2"), for: resumed.target)
+        let whileHeld = try XCTUnwrap(directStatus(app, instance))
+        XCTAssertEqual(whileHeld, resumed.baseline)
+        let heldHandover = await handover(app, instance, other: .sole)
+        XCTAssertEqual(heldHandover, .skipped(.notUsable))
+        let changesWhileHeld = try await resumed.page.changes()
+        XCTAssertEqual(changesWhileHeld, "[]")
+
+        // Releasing the account operation must recompute and publish `direct`
+        // once, with no further transport report.
+        hold.release.signal()
+        try await management.value
+        XCTAssertTrue(app.mobileSessionCoordinator.isCurrentRuntime(resumed.runtime))
+
+        let recovered = try XCTUnwrap(directStatus(app, instance))
+        XCTAssertEqual(recovered.preferred, .direct)
+        XCTAssertEqual(recovered.path, .ipv4)
+        XCTAssertEqual(recovered.sequence, resumed.baseline.sequence + 1)
+        XCTAssertEqual(recovered.closure, resumed.baseline.closure)
+
+        let expectedChange =
+            #"[{"closure":\#(resumed.baseline.closure),"path":"ipv4","preferred":"direct","sequence":\#(resumed.baseline.sequence + 1)}]"#
+        try await eventually {
+            try await resumed.page.changes() == expectedChange
+        }
+        try await settle()
+        let changesAfterSettle = try await resumed.page.changes()
+        XCTAssertEqual(changesAfterSettle, expectedChange)
+
+        let pageStatus = try jsonObject(try await resumed.page.directStatus())
+        XCTAssertEqual(pageStatus["preferred"] as? String, "direct")
+        XCTAssertEqual(pageStatus["path"] as? String, "ipv4")
+        XCTAssertEqual(pageStatus["sequence"] as? Int, resumed.baseline.sequence + 1)
+        XCTAssertEqual(pageStatus["closure"] as? Int, resumed.baseline.closure)
+
+        let recoveredHandover = await handover(app, instance, other: .sole)
+        XCTAssertEqual(recoveredHandover, .done(closed: 0, kept: 0))
+    }
+
+    /// When `usable` arrives without overlapping an exclusive account
+    /// operation (whether an operation ended before `usable` or runs after it),
+    /// `direct` is published once and `sequence` advances once.
+    @MainActor
+    func testNonOverlappingAccountOperationDoesNotRepublishDirectPreference() async throws {
+        let transport = StandInDirectTransport()
+        let beforeHold = PushHold(path: "/api/push/apns/installations/hold-before-usable/provider")
+        let afterHold = PushHold(path: "/api/push/apns/installations/hold-after-usable/provider")
+        defer {
+            beforeHold.release.signal()
+            afterHold.release.signal()
+        }
+        let app = try await makeApp(directTransport: transport, pushHolds: [beforeHold, afterHold])
+
+        let resumed = try await returnToForegroundAndReselect(in: app, transport: transport)
+        defer { resumed.page.close() }
+
+        // Operation finishes before `usable`: no event yet.
+        let beforeOp = try await holdPushManagement(beforeHold, in: app)
+        beforeHold.release.signal()
+        try await beforeOp.value
+        XCTAssertEqual(directStatus(app, instance), resumed.baseline)
+        let changesBeforeUsable = try await resumed.page.changes()
+        XCTAssertEqual(changesBeforeUsable, "[]")
+
+        // `usable` arrives while the account is idle: published once.
+        transport.currentPath = .ipv4
+        transport.report(.usable(generation: "g2"), for: resumed.target)
+        let expectedChange =
+            #"[{"closure":\#(resumed.baseline.closure),"path":"ipv4","preferred":"direct","sequence":\#(resumed.baseline.sequence + 1)}]"#
+        try await eventually {
+            try await resumed.page.changes() == expectedChange
+        }
+
+        // A later operation ending while already `direct`: no second event.
+        let afterOp = try await holdPushManagement(afterHold, in: app)
+        XCTAssertTrue(app.mobileSessionCoordinator.isHeldBySelectionKeepingOperation)
+        afterHold.release.signal()
+        try await afterOp.value
+        try await settle()
+
+        let after = try XCTUnwrap(directStatus(app, instance))
+        XCTAssertEqual(after.preferred, .direct)
+        XCTAssertEqual(after.path, .ipv4)
+        XCTAssertEqual(after.sequence, resumed.baseline.sequence + 1)
+        XCTAssertEqual(after.closure, resumed.baseline.closure)
+        let changesAfterOp = try await resumed.page.changes()
+        XCTAssertEqual(changesAfterOp, expectedChange)
+    }
+
+    /// Ending a selection-keeping account operation while the transport is not
+    /// usable (either never reported usable, or lost before the operation
+    /// finishes) must keep `tunnel` and publish nothing.
+    @MainActor
+    func testAccountOperationEndingWhileTransportIsNotUsablePublishesNothing() async throws {
+        let transport = StandInDirectTransport()
+        let firstHold = PushHold(path: "/api/push/apns/installations/hold-not-usable-1/provider")
+        let secondHold = PushHold(path: "/api/push/apns/installations/hold-not-usable-2/provider")
+        defer {
+            firstHold.release.signal()
+            secondHold.release.signal()
+        }
+        let app = try await makeApp(directTransport: transport, pushHolds: [firstHold, secondHold])
+
+        let resumed = try await returnToForegroundAndReselect(in: app, transport: transport)
+        defer { resumed.page.close() }
+
+        // No `usable` report ever arrived.
+        let firstOp = try await holdPushManagement(firstHold, in: app)
+        firstHold.release.signal()
+        try await firstOp.value
+        try await settle()
+        XCTAssertEqual(directStatus(app, instance), resumed.baseline)
+        let changesWithoutUsable = try await resumed.page.changes()
+        XCTAssertEqual(changesWithoutUsable, "[]")
+
+        // `usable` arrived during the operation, then `lost` before release.
+        let secondOp = try await holdPushManagement(secondHold, in: app)
+        transport.currentPath = .ipv4
+        transport.report(.usable(generation: "g2"), for: resumed.target)
+        transport.currentPath = nil
+        transport.report(.lost(.idle), for: resumed.target)
+        secondHold.release.signal()
+        try await secondOp.value
+        try await settle()
+
+        XCTAssertEqual(directStatus(app, instance), resumed.baseline)
+        let changesAfterLost = try await resumed.page.changes()
+        XCTAssertEqual(changesAfterLost, "[]")
+    }
+
+    /// Ending a selection-keeping account operation after the selected
+    /// instance or signed-in account changed must not republish a stale
+    /// `direct` preference for the old runtime or onto a different runtime.
+    @MainActor
+    func testAccountOperationEndingAfterSelectionChangedPublishesNothing() async throws {
+        let session = SessionAnswerOverride()
+        let transport = StandInDirectTransport()
+        let app = try await makeApp(
+            directTransport: transport,
+            sessionResponse: { session.response }
+        )
+
+        let resumed = try await returnToForegroundAndReselect(in: app, transport: transport)
+        defer { resumed.page.close() }
+
+        // Phase 1: selection-keeping `refresh()` drops `instance-1` from the
+        // account's list while a `usable` IPv4 report arrives for `instance-1`.
+        let dropStarted = FixtureEvent(description: "refresh drop instance-1 held")
+        let releaseDrop = DispatchSemaphore(value: 0)
+        defer { releaseDrop.signal() }
+        session.hold(
+            .json(
+                """
+                {
+                  "account": {"id": "account-1", "email": "max@example.com"},
+                  "instances": [
+                    {
+                      "id": "instance-2",
+                      "name": "Two",
+                      "host": "instance-two.example",
+                      "url": "https://instance-two.example",
+                      "relationship": "owner",
+                      "owner_email": "max@example.com",
+                      "available": true
+                    }
+                  ]
+                }
+                """
+            ),
+            started: dropStarted,
+            release: releaseDrop
+        )
+        let dropRefresh = Task { @MainActor in
+            _ = try await app.mobileSessionCoordinator.refresh()
+        }
+        await fulfillment(
+            of: [dropStarted.expectation],
+            timeout: WebKitReadiness.launchedTransportOperationSeconds
+        )
+        XCTAssertTrue(app.mobileSessionCoordinator.isHeldBySelectionKeepingOperation)
+        XCTAssertTrue(app.mobileSessionCoordinator.keepsSelectedRuntime(resumed.runtime))
+        XCTAssertFalse(app.mobileSessionCoordinator.isCurrentRuntime(resumed.runtime))
+
+        transport.currentPath = .ipv4
+        transport.report(.usable(generation: "g2"), for: resumed.target)
+        XCTAssertEqual(directStatus(app, instance), resumed.baseline)
+
+        releaseDrop.signal()
+        try await dropRefresh.value
+        try await eventually { app.route == .onboarding(.instances) }
+        try await settle()
+        XCTAssertEqual(directStatus(app, instance), resumed.baseline)
+        let firstPageChangesAfterDrop = try await resumed.page.changes()
+        XCTAssertEqual(firstPageChangesAfterDrop, "[]")
+
+        // Switching to `instance-2` starts cleanly on `tunnel` with no stale
+        // preference leaked from `instance-1`.
+        let otherRuntime = try await select("instance-2", in: app)
+        let otherOrigin = try XCTUnwrap(WebOrigin.parseConfigured("https://instance-two.example"))
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+            transport.selections.last?.runtime == otherRuntime
+        }
+        let otherTarget = try XCTUnwrap(transport.selections.last)
+        let otherAttemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+        let otherPage = try await showRuntimePage(
+            app,
+            otherRuntime,
+            fixtureDocumentOnly: true,
+            reportingNavigationFor: otherAttemptID
+        )
+        defer { otherPage.close() }
+        let beforeAccountChange = try XCTUnwrap(directStatus(app, otherOrigin))
+        XCTAssertEqual(beforeAccountChange.preferred, .tunnel)
+        XCTAssertNil(beforeAccountChange.path)
+        let otherPageCleared = try await otherPage.text("window.changes = []; 'ok'")
+        XCTAssertEqual(otherPageCleared, "ok")
+
+        // Phase 2: selection-keeping `refresh()` discovers a different account
+        // while a `usable` IPv4 report arrives for `instance-2`.
+        let switchStarted = FixtureEvent(description: "refresh account-2 held")
+        let releaseSwitch = DispatchSemaphore(value: 0)
+        defer { releaseSwitch.signal() }
+        session.hold(
+            .json(
+                """
+                {
+                  "account": {"id": "account-2", "email": "other@example.com"},
+                  "instances": [
+                    {
+                      "id": "instance-2",
+                      "name": "Two",
+                      "host": "instance-two.example",
+                      "url": "https://instance-two.example",
+                      "relationship": "owner",
+                      "owner_email": "other@example.com",
+                      "available": true
+                    }
+                  ]
+                }
+                """
+            ),
+            started: switchStarted,
+            release: releaseSwitch
+        )
+        let switchRefresh = Task { @MainActor in
+            _ = try await app.mobileSessionCoordinator.refresh()
+        }
+        await fulfillment(
+            of: [switchStarted.expectation],
+            timeout: WebKitReadiness.launchedTransportOperationSeconds
+        )
+        XCTAssertTrue(app.mobileSessionCoordinator.isHeldBySelectionKeepingOperation)
+        XCTAssertTrue(app.mobileSessionCoordinator.keepsSelectedRuntime(otherRuntime))
+        XCTAssertFalse(app.mobileSessionCoordinator.isCurrentRuntime(otherRuntime))
+
+        transport.currentPath = .ipv4
+        transport.report(.usable(generation: "g3"), for: otherTarget)
+        XCTAssertEqual(directStatus(app, otherOrigin), beforeAccountChange)
+
+        releaseSwitch.signal()
+        try await switchRefresh.value
+        trackStore(of: app)
+        try await eventually { app.route == .onboarding(.instances) }
+        try await settle()
+        XCTAssertNil(app.mobileSessionCoordinator.currentAccount)
+        XCTAssertEqual(directStatus(app, otherOrigin), beforeAccountChange)
+        let otherPageChangesAfterSwitch = try await otherPage.changes()
+        XCTAssertEqual(otherPageChangesAfterSwitch, "[]")
+        let firstPageChangesAfterSwitch = try await resumed.page.changes()
+        XCTAssertEqual(firstPageChangesAfterSwitch, "[]")
+    }
+
     @MainActor
     func testAHandOverActsOnlyWhileTheHostsPathIsUsableAndOnlyForTheSoleDocument() async throws {
         let transport = StandInDirectTransport()

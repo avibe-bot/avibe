@@ -152,6 +152,15 @@ import { isNativeAppWindow } from './lib/desktopShell';
 import { useTranslation } from 'react-i18next';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card';
 import { Button } from './components/ui/button';
+import { StatusDot } from './components/SidebarStatusRow';
+import {
+    MIGRATING_CEILING_MS,
+    probeServiceReadiness,
+    SERVICE_READINESS_FAST_POLL_MS,
+    useServiceReadiness,
+} from './lib/useServiceReadiness';
+
+const SERVICE_STARTING_GATE_CEILING_MS = 2 * 60_000;
 import { legacySettingsRedirectTarget, LEGACY_SETTINGS_REDIRECTS } from './lib/settingsRoutes';
 import { installNavigationMotion } from './lib/navigationMotion';
 import { VoiceInputFallbackNotice } from './components/voice/VoiceInputFallbackNotice';
@@ -197,6 +206,27 @@ const RemoteLoginGate = ({ target }: { target: string }) => {
     }
 
     return <div className="min-h-screen flex items-center justify-center bg-bg text-text">{t('common.loading')}</div>;
+};
+
+const ServiceMigratingGate = () => {
+    const { t } = useTranslation();
+    return (
+        <main
+            role="status"
+            data-database-migrating=""
+            className="min-h-screen flex items-center justify-center bg-bg text-text p-4"
+        >
+            <Card className="max-w-md w-full">
+                <CardHeader>
+                    <CardTitle className="flex items-center gap-2">
+                        <StatusDot tone="connecting" />
+                        <span>{t('common.starting')}</span>
+                    </CardTitle>
+                    <CardDescription>{t('common.databaseMigrating')}</CardDescription>
+                </CardHeader>
+            </Card>
+        </main>
+    );
 };
 
 const RemoteAuthorizationGate = ({
@@ -266,7 +296,16 @@ type GuardStatus =
     | 'remote-login-required'
     | 'authorization-revoked'
     | 'authorization-unavailable'
-    | 'access-blocked';
+    | 'access-blocked'
+    | 'service-migrating'
+    | 'service-starting';
+
+function startupErrorKind(failure: unknown): 'migrating' | 'starting' | null {
+    const code = (failure as { code?: unknown } | null)?.code;
+    if (code === 'database_migrating') return 'migrating';
+    if (code === 'service_starting' || code === 'controller_unavailable') return 'starting';
+    return null;
+}
 
 const notificationClickPath = (value: unknown): string | null => {
     if (typeof value !== 'string' || !value.startsWith('/')) return null;
@@ -360,6 +399,13 @@ function isUnreachable(failure: unknown): boolean {
 export const AuthGuard = ({ children }: { children: ReactNode }) => {
     const { getConfig, getAuthSession } = useApi();
     const { t } = useTranslation();
+    const observedReadiness = useServiceReadiness();
+    const observedReadinessRef = useRef(observedReadiness);
+    const prevObservedStateRef = useRef(observedReadiness.state);
+    // Set when a startup/migration gate reaches its wall-clock ceiling so the
+    // follow-up auth check falls back to normal AuthGuard behaviour instead of
+    // re-entering the gate indefinitely.
+    const startupGateTimedOutRef = useRef(false);
     const location = useLocation();
     const guardTarget = location.pathname + location.search;
     // A cold start with a recent confirmed outcome renders the shell from it
@@ -534,6 +580,8 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         // stays through it, and is replaced only by what the check answers.
         const signalAsked = signalRecheckRef.current;
         signalRecheckRef.current = false;
+        const startupGateTimedOut = startupGateTimedOutRef.current;
+        startupGateTimedOutRef.current = false;
         // What a signal asks about is the state after it. A read already on its
         // way may carry the answer from before, so this check never joins one.
         if (signalAsked) invalidateInFlightGets();
@@ -579,6 +627,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 return null;
             }
             if (unavailable) {
+                if (!behindShell && !startupGateTimedOut && observedReadinessRef.current.migrating) {
+                    setGuardStatus('service-migrating');
+                    return null;
+                }
                 forgetBootSession();
                 if (!behindShell) setGuardStatus('authorization-unavailable');
                 reportRemoteAuthorizationState('unavailable');
@@ -663,6 +715,10 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 return;
             }
             if (retryUnavailable) {
+                if (!behindShell && !startupGateTimedOut && observedReadinessRef.current.migrating) {
+                    setGuardStatus('service-migrating');
+                    return;
+                }
                 forgetBootSession();
                 if (!behindShell) setGuardStatus('authorization-unavailable');
                 reportRemoteAuthorizationState('unavailable');
@@ -687,6 +743,32 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 setProvisional(true);
                 setAwaitingReconnect(true);
                 return;
+            }
+            // A 5xx or network error while the service is starting or migrating
+            // its database is not an unconfigured instance: stay out of /setup
+            // and re-run the auth/setup check once startup settles (bounded by
+            // the gate ceiling so a hung startup eventually falls back).
+            const directStartup = startupGateTimedOut
+                ? null
+                : (startupErrorKind(error) ?? startupErrorKind(retryFailure));
+            if (!startupGateTimedOut && (directStartup || isUnreachable(error))) {
+                const currentReadiness = observedReadinessRef.current;
+                let startupKind: 'migrating' | 'starting' | null = directStartup
+                    ?? (currentReadiness.migrating
+                        ? 'migrating'
+                        : currentReadiness.state === 'restarting'
+                            ? 'starting'
+                            : null);
+                if (!startupKind && isUnreachable(error)) {
+                    const probed = await probeServiceReadiness();
+                    if (superseded()) return;
+                    if (probed.migrating) startupKind = 'migrating';
+                    else if (probed.state === 'restarting') startupKind = 'starting';
+                }
+                if (startupKind) {
+                    setGuardStatus(startupKind === 'migrating' ? 'service-migrating' : 'service-starting');
+                    return;
+                }
             }
             // Blocked or needs setup: a gate either way.
             forgetBootSession();
@@ -749,14 +831,86 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         return onPageReactivated(() => setAuthCheckVersion((version) => version + 1));
     }, [awaitingExemptSession]);
 
+    // Keep observedReadinessRef fresh for async handlers and re-run AuthGuard
+    // automatically once a service start or database migration settles.
+    useEffect(() => {
+        observedReadinessRef.current = observedReadiness;
+        const prev = prevObservedStateRef.current;
+        prevObservedStateRef.current = observedReadiness.state;
+        if (guardStatus !== 'service-migrating' && guardStatus !== 'service-starting') return undefined;
+        if ((prev === 'migrating' || prev === 'restarting') && (observedReadiness.state === 'ready' || observedReadiness.state === 'stopped')) {
+            const timer = window.setTimeout(() => {
+                setAuthCheckVersion((version) => version + 1);
+            }, 0);
+            return () => window.clearTimeout(timer);
+        }
+        return undefined;
+    }, [guardStatus, observedReadiness]);
+
+    useEffect(() => {
+        if (guardStatus !== 'service-migrating' && guardStatus !== 'service-starting') return undefined;
+        let cancelled = false;
+        let timer: number | undefined;
+        const startedAt = Date.now();
+        const ceilingMs = guardStatus === 'service-migrating'
+            ? MIGRATING_CEILING_MS
+            : SERVICE_STARTING_GATE_CEILING_MS;
+        const poll = async () => {
+            if (cancelled) return;
+            if (Date.now() - startedAt >= ceilingMs) {
+                startupGateTimedOutRef.current = true;
+                setAuthCheckVersion((version) => version + 1);
+                return;
+            }
+            const probed = await probeServiceReadiness();
+            if (cancelled) return;
+            if (probed.migrating) {
+                if (guardStatus !== 'service-migrating') setGuardStatus('service-migrating');
+            } else if (probed.state === 'restarting') {
+                // Controller is still coming up right after migration; keep polling fast.
+            } else if (probed.state === 'ready' || probed.state === 'stopped' || probed.healthOk) {
+                setAuthCheckVersion((version) => version + 1);
+                return;
+            }
+            const remainingMs = ceilingMs - (Date.now() - startedAt);
+            if (remainingMs <= 0) {
+                startupGateTimedOutRef.current = true;
+                setAuthCheckVersion((version) => version + 1);
+                return;
+            }
+            timer = window.setTimeout(() => void poll(), Math.min(SERVICE_READINESS_FAST_POLL_MS, remainingMs));
+        };
+        timer = window.setTimeout(() => void poll(), SERVICE_READINESS_FAST_POLL_MS);
+        const onWake = () => {
+            window.clearTimeout(timer);
+            void poll();
+        };
+        window.addEventListener('online', onWake);
+        const stopReactivation = onPageReactivated(onWake);
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+            window.removeEventListener('online', onWake);
+            stopReactivation();
+        };
+    }, [guardStatus]);
+
     // `/pet` is a transparent native window. An opaque loading surface would
     // show as a solid square for the whole recheck; leave the frame empty.
     const guardLoading = setupRedirectExempt
         ? null
         : <BootSkeleton />;
 
-    if (guardStatus === 'loading') {
+    const effectiveGuardStatus: GuardStatus =
+        guardStatus === 'service-starting' && observedReadiness.migrating
+            ? 'service-migrating'
+            : guardStatus;
+
+    if (effectiveGuardStatus === 'loading' || effectiveGuardStatus === 'service-starting') {
         return guardLoading;
+    }
+    if (effectiveGuardStatus === 'service-migrating') {
+        return setupRedirectExempt ? null : <ServiceMigratingGate />;
     }
     if (guardStatus === 'remote-login-required') {
         return <RemoteLoginGate target={guardTarget} />;
