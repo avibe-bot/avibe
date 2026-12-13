@@ -544,11 +544,21 @@ def junit_summary(report: Path) -> dict[str, int]:
 
 
 def require_junit_all_passed(report: Path, *, min_tests: int = 1) -> dict[str, int]:
-    """Require at least ``min_tests`` executed cases in ``report``, all passing with zero skips."""
+    """Require at least ``min_tests`` executed cases in ``report``, all passing with zero skips.
+
+    Unlike ``junit_summary``, every ``<skipped>`` element (including ``pytest.xfail``) counts as
+    skipped so ``xfail(run=False)`` cannot satisfy this gate.
+    """
 
     if min_tests < 1:
         raise QualificationError("min_tests must be at least 1")
-    summary = junit_summary(report)
+    try:
+        cases = list(ElementTree.parse(report).getroot().iter("testcase"))
+    except (OSError, ElementTree.ParseError) as exc:
+        raise QualificationError("the test run left no readable report") from exc
+    failed = sum(1 for case in cases if case.find("failure") is not None or case.find("error") is not None)
+    skipped = sum(1 for case in cases if case.find("skipped") is not None)
+    summary = {"tests": len(cases), "failed": failed, "skipped": skipped}
     if summary["tests"] < min_tests:
         raise QualificationError(
             f"expected at least {min_tests} executed cases, recorded {summary['tests']}"

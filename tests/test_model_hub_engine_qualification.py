@@ -1402,6 +1402,8 @@ def test_check_junit_fails_closed_on_skips_failures_short_runs_and_missing_repor
 
     for label, bodies in (
         ("all_skipped", ['<skipped type="pytest.skip" message="missing manifest"/>'] * 9),
+        ("all_xfail", ['<skipped type="pytest.xfail" message="xfail run=False"/>'] * 9),
+        ("one_xfail", [""] * 8 + ['<skipped type="pytest.xfail" message="expected failure"/>']),
         ("one_skipped", [""] * 8 + ['<skipped message="skipped"/>']),
         ("one_failed", [""] * 8 + ['<failure message="boom"/>']),
         ("too_few", [""] * 8),
@@ -1411,6 +1413,9 @@ def test_check_junit_fails_closed_on_skips_failures_short_runs_and_missing_repor
         with pytest.raises(QualificationError):
             qualification.require_junit_all_passed(bad, min_tests=9)
         assert qualification.main(["check-junit", "--junit", str(bad), "--min-tests", "9"]) == 1
+
+    # Existing released-wheel junit_summary semantics remain unchanged for pytest.xfail.
+    assert qualification.junit_summary(tmp_path / "all_xfail.xml") == {"tests": 9, "failed": 0, "skipped": 0}
 
     assert qualification.main(["check-junit", "--junit", str(tmp_path / "missing.xml"), "--min-tests", "9"]) == 1
 

@@ -68,7 +68,7 @@ KEY_PRIMARY = "synthetic-only-key-A"
 KEY_PRIMARY_ROTATED = "synthetic-only-key-A2"
 KEY_BACKUP = "synthetic-only-key-B"
 # FIN=1, opcode=0x1 (text), unmasked server frame declaring payload length 32,
-# truncated to 19 payload bytes before closing the TCP transport.
+# truncated to 18 payload bytes before closing the TCP transport.
 _TRUNCATED_WS_TEXT_FRAME = b'\x81\x20{"type":"response.'
 
 
