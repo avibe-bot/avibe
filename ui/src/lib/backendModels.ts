@@ -273,15 +273,46 @@ export async function fetchBackendFastModels(api: ApiContextType, backend: strin
  *  contradicted, or asked for and not confirmed by the last fast response. */
 export type FastModels = { offered: string[]; unconfirmed: string[] };
 
+export type PickerSummary = {
+  labels?: Record<string, string>;
+  effortMenus?: Record<string, EffortMenu>;
+};
+
+/**
+ * Display labels and Hub effort menus for a backend, read once from what is
+ * already on disk: Model Hub's persisted catalog, or Claude/Codex/Antigravity's
+ * cached catalog snapshot when `includeNativeLabels` is true. OpenCode's live
+ * list is never read here — it may start OpenCode, and it carries no labels or
+ * Hub effort menus anyway.
+ */
+export async function fetchBackendPickerSummary(
+  api: ApiContextType,
+  backend: string,
+  includeNativeLabels = true,
+): Promise<PickerSummary> {
+  const agent = await api.readModelHubAgentCatalogForModelPicker(backend);
+  const catalog = hubCatalogModels(agent, backend) ?? directTrialCatalogModels(agent, backend);
+  if (catalog) {
+    return {
+      labels: catalog.modelLabels ?? {},
+      effortMenus: catalog.effortMenus ?? {},
+    };
+  }
+  const effortMenus = agent === null ? undefined : Object.create(null) as Record<string, EffortMenu>;
+  if (!includeNativeLabels || (backend !== 'claude' && backend !== 'codex' && backend !== 'antigravity')) {
+    return { ...(includeNativeLabels ? { labels: {} } : {}), effortMenus };
+  }
+  return {
+    labels: (await nativeBackendModels(api, backend)).modelLabels ?? {},
+    effortMenus,
+  };
+}
+
 export async function fetchBackendModelLabels(
   api: ApiContextType,
   backend: string,
 ): Promise<Record<string, string>> {
-  const agent = await api.readModelHubAgentCatalogForModelPicker(backend);
-  const catalog = hubCatalogModels(agent, backend) ?? directTrialCatalogModels(agent, backend);
-  if (catalog) return catalog.modelLabels ?? {};
-  if (backend !== 'claude' && backend !== 'codex' && backend !== 'antigravity') return {};
-  return (await nativeBackendModels(api, backend)).modelLabels ?? {};
+  return (await fetchBackendPickerSummary(api, backend, true)).labels ?? {};
 }
 
 async function nativeBackendModels(api: ApiContextType, backend: string): Promise<BackendModels> {

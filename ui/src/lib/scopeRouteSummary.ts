@@ -1,5 +1,7 @@
 import type { TFunction } from 'i18next';
 import { agentDisplayLabel, isConfiguredAssistantId } from './agentBackends';
+import { displayEffortForMenu, type EffortMenuRef } from './effortOptions';
+import { knownEffortMenus } from './modelLabelMemory';
 
 type AgentLike = {
   name: string;
@@ -23,12 +25,18 @@ export function scopeRouteSummary(
   agentsByName: Record<string, AgentLike>,
   defaultAgentName: string | null | undefined,
   t: TFunction,
+  effortMenusByBackend?: Record<string, Record<string, EffortMenuRef>>,
 ): string {
   const inherited = !routing?.agent_name && !routing?.model && !routing?.reasoning_effort;
   const agentName = routing?.agent_name || defaultAgentName || '';
   const agent = agentsByName[agentName];
   const model = routing?.model || agent?.model || '';
-  const effort = routing?.reasoning_effort || agent?.reasoning_effort || '';
+  const rawEffort = routing?.reasoning_effort || agent?.reasoning_effort || '';
+  const backend = agent?.backend ?? null;
+  const menus = backend && effortMenusByBackend && Object.prototype.hasOwnProperty.call(effortMenusByBackend, backend)
+    ? effortMenusByBackend[backend]
+    : knownEffortMenus(backend);
+  const effort = displayEffortForMenu(rawEffort, model, menus) ?? '';
   const agentLabel = agent
     ? agentDisplayLabel(agent, t('common.removedAssistant'))
     : isConfiguredAssistantId(agentName)

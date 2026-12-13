@@ -24,9 +24,10 @@ import {
   type BackendModels,
 } from '../../lib/backendModels';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
-import { isEffortSupported, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
+import { displayEffortForMenu, isEffortSupported, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 import { useSourceNames } from '../../lib/useSourceNames';
 import {
+  rememberEffortMenus,
   rememberFastModels,
   rememberModelLabels,
 } from '../../lib/modelLabelMemory';
@@ -164,6 +165,7 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
     currentAgent,
     currentModel,
     currentEffort,
+    displayedEffort: rememberedDisplayedEffort,
     currentModelLabel,
     fastControls,
     fastOn,
@@ -348,8 +350,9 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
         setModelFamilyIdsByBackend((prev) => ({ ...prev, [backend]: modelFamilyIds ?? {} }));
         // Closed pickers anywhere name their model from this answer.
         rememberModelLabels(backend, modelLabels ?? {});
-        // An unread Hub says nothing about which models run fast.
+        // An unread Hub says nothing about which models run fast or how efforts alias.
         if (!result.hubUnread) {
+          rememberEffortMenus(backend, effortMenus ?? {});
           rememberFastModels(backend, { offered: result.fastModels ?? [], unconfirmed: result.fastUnconfirmed ?? [] });
         }
       },
@@ -548,6 +551,7 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
       setModelFamilyIdsByBackend((prev) => ({ ...prev, [backend]: catalog.modelFamilyIds ?? {} }));
       setReasoningByBackend((prev) => ({ ...prev, [backend]: catalog.reasoningOptions ?? {} }));
       setEffortMenusByBackend((prev) => ({ ...prev, [backend]: catalog.effortMenus ?? {} }));
+      if (!catalog.hubUnread) rememberEffortMenus(backend, catalog.effortMenus ?? {});
     }
     if (model) pickModel(model, catalog?.reasoningOptions ?? backendReasoning, catalog?.effortMenus ?? effortMenus);
   });
@@ -687,6 +691,7 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
           setReasoningByBackend((prev) => ({ ...prev, vibey: catalog.reasoningOptions ?? {} }));
           setEffortMenusByBackend((prev) => ({ ...prev, vibey: catalog.effortMenus ?? {} }));
           rememberModelLabels('vibey', catalog.modelLabels ?? {});
+          if (!catalog.hubUnread) rememberEffortMenus('vibey', catalog.effortMenus ?? {});
           rememberFastModels('vibey', {
             offered: catalog.fastModels ?? [],
             unconfirmed: catalog.fastUnconfirmed ?? [],
@@ -1003,6 +1008,9 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
     </>
   );
 
+  const triggerDisplayedEffort = effortMenus
+    ? displayEffortForMenu(currentEffort, effectiveModel, effortMenus)
+    : rememberedDisplayedEffort;
   const triggerButton = (
     <AgentRouteTrigger
       compact={compact}
@@ -1022,7 +1030,7 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
       triggerLabel={triggerLabel}
       currentModel={currentModel}
       currentModelLabel={currentModelLabel}
-      currentEffort={currentEffort}
+      currentEffort={triggerDisplayedEffort}
       fastActive={fastActive}
       fastUnconfirmed={fastUnconfirmed}
     />

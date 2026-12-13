@@ -185,3 +185,21 @@ export function refusedSavedEffort(
   const target = effortAliasTarget(saved, menu.aliases);
   return target !== null && menu.omitted.includes(target) ? saved : null;
 }
+
+/**
+ * The effort token to display for a stored `effort` on `model` when its
+ * `effort_menu` is known: returns the declared representative when `effort` is
+ * a working alias (`effort_menu.aliases`), otherwise returns stored `effort`
+ * unchanged (including when the menu is unknown or `effort` is truly refused).
+ * Never mutates stored or transport values.
+ */
+export function displayEffortForMenu(
+  effort: string | null | undefined,
+  model: string | null | undefined,
+  effortMenus: Record<string, EffortMenuRef> | undefined,
+): string | null {
+  if (!effort) return null;
+  if (!model || !effortMenus || !Object.prototype.hasOwnProperty.call(effortMenus, model)) return effort;
+  if (refusedSavedEffort(effort, model, effortMenus) !== null) return effort;
+  return effortAliasTarget(effort, effortMenus[model]?.aliases) ?? effort;
+}

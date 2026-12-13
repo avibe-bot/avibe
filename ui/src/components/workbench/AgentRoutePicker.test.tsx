@@ -974,6 +974,7 @@ describe('AgentRoutePicker compact presentation', () => {
     const user = userEvent.setup();
 
     // 1. Explicit route holding saved `xhigh` (compact): only `high` is active, no duplicate `xhigh`, no refusal.
+    // Both closed/opened trigger and menu display canonical `high` once the menu is known.
     const { unmount } = render(
       <MemoryRouter>
         <AgentRoutePicker
@@ -985,13 +986,40 @@ describe('AgentRoutePicker compact presentation', () => {
       </MemoryRouter>,
     );
     await openMenu(user);
+    expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.high');
     expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.high' }).getAttribute('aria-checked')).toBe('true');
     expect(effortGroup().queryByRole('radio', { name: /xhigh/ })).toBeNull();
     expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
     // Clicking the current model again preserves raw `xhigh` without clearing or rewriting.
     await user.click(screen.getByRole('button', { name: 'sonnet' }));
     expect(onChange).toHaveBeenCalledWith({ model: 'sonnet' });
+    // Closing keeps canonical `high` on the closed trigger; re-opening after the route gains
+    // distinct `xhigh` restores `xhigh` on both trigger and menu because raw state was never mutated.
+    await user.keyboard('{Escape}');
+    expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.high');
+    catalogReasoning = {
+      sonnet: [
+        { value: 'low', label: 'low' },
+        { value: 'medium', label: 'medium' },
+        { value: 'high', label: 'high' },
+        { value: 'xhigh', label: 'xhigh' },
+      ],
+    };
+    catalogMenus = { sonnet: { omitted: [], not_on: {} } };
+    await openMenu(user);
+    expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.xhigh');
+    expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
     unmount();
+
+    // Restore aliased Carbon-like menu for subsequent assertions.
+    catalogReasoning = {
+      sonnet: [
+        { value: 'low', label: 'low' },
+        { value: 'medium', label: 'medium' },
+        { value: 'high', label: 'high' },
+      ],
+    };
+    catalogMenus = { sonnet: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } } };
 
     // 2. Inherited global-default route (columns): `defaultRoute` carries `xhigh` -> highlights `high`, no refusal.
     const onDefaultChange = vi.fn();

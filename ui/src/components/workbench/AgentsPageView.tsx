@@ -26,6 +26,8 @@ import type { AgentsTabKey } from '../../lib/agentsViewMemory';
 import { BACKEND_LABEL, BACKEND_ORDER, BACKEND_TEXT as BACKEND_ICON_CLASS, NATIVE_BACKEND_ORDER, isBackend, type Backend } from '../../lib/backendAccent';
 import { agentDisplayLabel, type NativeCliBackend } from '../../lib/agentBackends';
 import { botDisplayName, botLimitReached, botRole, type Bot, type BotLimit } from '../../lib/bots';
+import { displayEffortForMenu } from '../../lib/effortOptions';
+import { useKnownEffortMenus } from '../../lib/modelLabelMemory';
 import { Badge } from '../ui/badge';
 import { BotAvatar } from '../ui/bot-avatar';
 import { Button } from '../ui/button';
@@ -411,7 +413,8 @@ function BotCard({
   );
 }
 
-const modelSummary = (agent: VibeAgentBrief) => [agent.model, agent.reasoning_effort].filter(Boolean).join(' · ');
+const modelSummary = (agent: VibeAgentBrief, displayedEffort: string | null) =>
+  [agent.model, displayedEffort].filter(Boolean).join(' · ');
 
 function AgentListRow({
   agent,
@@ -428,7 +431,8 @@ function AgentListRow({
   onSelect: () => void;
 }) {
   const { t } = useTranslation();
-  const summary = modelSummary(agent);
+  const effortMenus = useKnownEffortMenus(agent.backend);
+  const summary = modelSummary(agent, displayEffortForMenu(agent.reasoning_effort, agent.model, effortMenus));
   return (
     <button type="button" aria-current={selected ? 'true' : undefined} onClick={onSelect} className={clsx(rowClass(selected), 'py-2.5')}>
       <AgentGlyph backend={agent.backend} muted={!agent.enabled} />

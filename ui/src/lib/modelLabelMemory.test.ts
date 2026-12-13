@@ -142,3 +142,69 @@ describe('remembered fast-tier models', () => {
     await waitFor(() => expect(result.current).toBe('offered'));
   });
 });
+
+describe('remembered effort menus', () => {
+  it('coalesces closed-trigger label and effort-menu reads into one request and keeps passive reads fetch-free', async () => {
+    api.readModelHubAgentCatalogForModelPicker.mockResolvedValue({
+      backend: 'vibey',
+      mode: 'hub',
+      catalog_models: [{
+        id: 'gemini-4-carbon',
+        display_name: 'Gemini 4 Carbon',
+        routeable: true,
+        supports_reasoning: true,
+        reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+        effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      }],
+    });
+    const {
+      rememberEffortMenus,
+      useKnownEffortMenus,
+      useRememberedEffortMenus,
+      useRememberedModelLabel,
+    } = await freshMemory();
+    const { scopeRouteSummary } = await import('./scopeRouteSummary');
+
+    // Passive reader never fetches on its own.
+    const passive = renderHook(() => useKnownEffortMenus('vibey'));
+    expect(passive.result.current).toBeUndefined();
+    expect(api.readModelHubAgentCatalogForModelPicker).not.toHaveBeenCalled();
+
+    // Closed trigger reading both label and effort menu makes ONE shared request.
+    const combined = renderHook(() => ({
+      label: useRememberedModelLabel('vibey', 'gemini-4-carbon'),
+      menus: useRememberedEffortMenus('vibey', true),
+    }));
+    await waitFor(() => expect(combined.result.current.label).toBe('Gemini 4 Carbon'));
+    expect(combined.result.current.menus?.['gemini-4-carbon']).toEqual({
+      omitted: [],
+      not_on: {},
+      aliases: { xhigh: 'high' },
+    });
+    expect(passive.result.current?.['gemini-4-carbon']?.aliases).toEqual({ xhigh: 'high' });
+    expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledTimes(1);
+
+    // Passive scope summary reflects the known alias without fetching.
+    const t = ((key: string) => key) as unknown as Parameters<typeof scopeRouteSummary>[3];
+    expect(
+      scopeRouteSummary(
+        { agent_name: 'vibey', model: 'gemini-4-carbon', reasoning_effort: 'xhigh' },
+        { vibey: { name: 'vibey', backend: 'vibey', model: 'gemini-4-carbon', reasoning_effort: 'xhigh' } },
+        'vibey',
+        t,
+      ),
+    ).toBe('vibey/gemini-4-carbon · chat.picker.effortOptions.high');
+
+    // When routing later gains distinct xhigh, updating remembered menus updates every passive reader.
+    rememberEffortMenus('vibey', { 'gemini-4-carbon': { omitted: [], not_on: {} } });
+    await waitFor(() => expect(passive.result.current?.['gemini-4-carbon']?.aliases).toBeUndefined());
+    expect(
+      scopeRouteSummary(
+        { agent_name: 'vibey', model: 'gemini-4-carbon', reasoning_effort: 'xhigh' },
+        { vibey: { name: 'vibey', backend: 'vibey', model: 'gemini-4-carbon', reasoning_effort: 'xhigh' } },
+        'vibey',
+        t,
+      ),
+    ).toBe('vibey/gemini-4-carbon · chat.picker.effortOptions.xhigh');
+  });
+});

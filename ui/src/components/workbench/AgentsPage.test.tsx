@@ -1800,8 +1800,10 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('initial note')).toBeTruthy());
-    // Only `high` is active; no duplicate `xhigh` button/span and no false refusal banner.
+    // Both detail segmented control and list row summary display canonical `high`; no duplicate or refusal.
     expect(screen.getByRole('button', { name: 'high', exact: true }).className).toContain('bg-mint-soft');
+    expect(screen.getByText('gemini-4-carbon · high')).toBeTruthy();
+    expect(screen.queryByText('gemini-4-carbon · xhigh')).toBeNull();
     expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
     expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
 
@@ -1829,6 +1831,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('refused note')).toBeTruthy());
+    expect(screen.getByText('gemini-4-carbon · xhigh')).toBeTruthy();
     expect(screen.getByText('xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
     expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'medium', exact: true }).className).not.toContain('bg-mint-soft');

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  displayEffortForMenu,
   EFFORT_BY_BACKEND,
   effortAliasTarget,
   isEffortSupported,
@@ -189,5 +190,17 @@ describe('effort options', () => {
     expect(refusedSavedEffort('xhigh', 'gemini-4-refused', menus)).toBe('xhigh');
     expect(refusedSavedEffort('xhigh', 'gemini-4-target-refused', menus)).toBe('xhigh');
     expect(refusedSavedEffort('constructor', 'gemini-4-carbon', menus)).toBeNull();
+
+    // Display helper returns canonical representative only when known and not refused.
+    expect(displayEffortForMenu('xhigh', 'gemini-4-carbon', menus)).toBe('high');
+    expect(displayEffortForMenu('none', 'gemini-4-flash', menus)).toBe('minimal');
+    expect(displayEffortForMenu('max', 'gemini-4-neon', menus)).toBe('high');
+    expect(displayEffortForMenu('xhigh', 'gemini-4-neon', menus)).toBe('xhigh');
+    expect(displayEffortForMenu('xhigh', 'gemini-4-refused', menus)).toBe('xhigh');
+    expect(displayEffortForMenu('xhigh', 'gemini-4-target-refused', menus)).toBe('xhigh');
+    expect(displayEffortForMenu('xhigh', 'unknown-model', menus)).toBe('xhigh');
+    expect(displayEffortForMenu('xhigh', 'gemini-4-carbon', undefined)).toBe('xhigh');
+    expect(displayEffortForMenu('constructor', 'gemini-4-carbon', menus)).toBe('constructor');
+    expect(displayEffortForMenu('xhigh', 'constructor', menus)).toBe('xhigh');
   });
 });

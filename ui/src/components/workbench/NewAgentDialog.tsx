@@ -7,6 +7,7 @@ import { useApi } from '../../context/ApiContext';
 import type { VibeAgentFull } from '../../context/ApiContext';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, loadBackendModelsWithRefresh, readHubBackendModels, supersedesHubAnswer } from '../../lib/backendModels';
+import { rememberEffortMenus } from '../../lib/modelLabelMemory';
 import { matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 import type { EffortMenu } from '../settings/models/types';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
@@ -82,6 +83,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
       setReasoningOptions(catalog.reasoningOptions ?? {});
       setEffortMenus(catalog.effortMenus);
       setHubAnswered(catalog.effortMenus !== undefined);
+      if (!catalog.hubUnread) rememberEffortMenus(backend, catalog.effortMenus ?? {});
     }
     if (modelId) setModel(modelId);
   });
@@ -118,6 +120,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
         setReasoningOptions(catalog.reasoningOptions ?? {});
         setEffortMenus(catalog.effortMenus);
         setHubAnswered(catalog.effortMenus !== undefined);
+        if (!catalog.hubUnread) rememberEffortMenus(backend, catalog.effortMenus ?? {});
         setCatalogAnswered(true);
       },
       () => {
@@ -153,6 +156,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
         setReasoningOptions(result.reasoningOptions ?? {});
         setEffortMenus(result.effortMenus);
         setHubAnswered(result.effortMenus !== undefined);
+        if (!result.hubUnread) rememberEffortMenus(backend, result.effortMenus ?? {});
       },
     );
   };

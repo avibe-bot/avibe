@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 
 import { useApi, type ApiContextType } from '../context/ApiContext';
 import type { FastModels } from './backendModels';
+import type { EffortMenuRef } from './effortOptions';
 
 // Friendly model names ("Opus 5.5") for closed pickers, which otherwise only
 // know the raw id the route stores. Every catalog answer a picker already reads
@@ -74,15 +75,92 @@ export function useRememberedModelLabel(backend: string, model: string | null | 
   useEffect(() => {
     if (!backend || !model || label !== null || readThisLoad.has(backend)) return;
     readThisLoad.add(backend);
+    effortMenuReadThisLoad.add(backend);
     void import('./backendModels')
-      .then(({ fetchBackendModelLabels }) => fetchBackendModelLabels(api, backend))
+      .then(({ fetchBackendPickerSummary }) => fetchBackendPickerSummary(api, backend, true))
       .then(
-        (labels) => rememberModelLabels(backend, labels),
+        (summary) => {
+          rememberModelLabels(backend, summary.labels ?? {});
+          if (summary.effortMenus !== undefined) rememberEffortMenus(backend, summary.effortMenus);
+        },
         // No answer this load; the open menu still reads the full list.
         () => undefined,
       );
   }, [api, backend, model, label]);
   return label;
+}
+
+// Per-backend Model Hub `effort_menu` answers held in memory for this page load
+// (never persisted to localStorage, because alias/refusal state follows live
+// routing). Passive summaries read only what is already known here; a closed
+// route trigger with an explicit effort reads Model Hub's persisted catalog at
+// most once per backend per load (coalesced with `useRememberedModelLabel`).
+
+type EffortMenusByBackend = Record<string, Record<string, EffortMenuRef>>;
+
+let effortMenusByBackend: EffortMenusByBackend = Object.create(null) as EffortMenusByBackend;
+const effortMenuListeners = new Set<() => void>();
+const effortMenuReadThisLoad = new Set<string>();
+
+/** Record a backend's complete in-memory `effort_menu` answer, replacing what was known for it. */
+export function rememberEffortMenus(backend: string, menus: Record<string, EffortMenuRef>): void {
+  if (!backend) return;
+  effortMenuReadThisLoad.add(backend);
+  const next = Object.assign(Object.create(null), effortMenusByBackend) as EffortMenusByBackend;
+  const copy = Object.create(null) as Record<string, EffortMenuRef>;
+  for (const [modelId, menu] of Object.entries(menus)) {
+    copy[modelId] = menu;
+  }
+  next[backend] = copy;
+  effortMenusByBackend = next;
+  for (const listener of effortMenuListeners) listener();
+}
+
+const subscribeEffortMenus = (listener: () => void) => {
+  effortMenuListeners.add(listener);
+  return () => effortMenuListeners.delete(listener);
+};
+
+/** Synchronously read a backend's already-known in-memory `effort_menu` map without fetching. */
+export function knownEffortMenus(backend: string | null | undefined): Record<string, EffortMenuRef> | undefined {
+  if (!backend || !Object.prototype.hasOwnProperty.call(effortMenusByBackend, backend)) return undefined;
+  return effortMenusByBackend[backend];
+}
+
+/** Passively subscribe to a backend's already-known in-memory `effort_menu` map (zero fetches). */
+export function useKnownEffortMenus(backend: string | null | undefined): Record<string, EffortMenuRef> | undefined {
+  return useSyncExternalStore(subscribeEffortMenus, () => knownEffortMenus(backend));
+}
+
+/** Passively subscribe to all already-known in-memory `effort_menu` maps (zero fetches). */
+export function useAllKnownEffortMenus(): EffortMenusByBackend {
+  return useSyncExternalStore(subscribeEffortMenus, () => effortMenusByBackend);
+}
+
+/** A backend's in-memory `effort_menu` map; when `wanted`, reads Model Hub's
+ *  persisted catalog at most once per backend per load (coalesced with label reads). */
+export function useRememberedEffortMenus(
+  backend: string,
+  wanted: boolean,
+): Record<string, EffortMenuRef> | undefined {
+  const api = useApi();
+  const menus = useKnownEffortMenus(backend);
+  useEffect(() => {
+    if (!wanted || !backend || effortMenuReadThisLoad.has(backend)) return;
+    effortMenuReadThisLoad.add(backend);
+    void import('./backendModels')
+      .then(({ fetchBackendPickerSummary }) => fetchBackendPickerSummary(api, backend, false))
+      .then(
+        (summary) => {
+          if (summary.labels && Object.keys(summary.labels).length > 0 && !readThisLoad.has(backend)) {
+            rememberModelLabels(backend, summary.labels);
+          }
+          if (summary.effortMenus !== undefined) rememberEffortMenus(backend, summary.effortMenus);
+        },
+        () => undefined,
+      );
+  }, [api, backend, wanted]);
+  return menus;
 }
 
 // Where each model stands on its vendor's fast tier, for a closed picker's

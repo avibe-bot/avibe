@@ -51,7 +51,8 @@ import { onPageReactivated } from '../../lib/pageActivity';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
-import { backendModelComboboxOptions, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
+import { backendModelComboboxOptions, hubCatalogModels, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
+import { rememberEffortMenus } from '../../lib/modelLabelMemory';
 import { compatibleEffort, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 // Backend order / labels / accent classes live in lib/backendAccent, shared
 // with the Skills surface (BACKEND_TEXT is this page's old BACKEND_ICON_CLASS).
@@ -1127,7 +1128,13 @@ export const AgentsPage: React.FC = () => {
     let active = true;
     modelsApi.listAgents().then(
       (supplies) => {
-        if (active) setWithoutModel(new Set(agentsWithoutModel(supplies).map((named) => named.name)));
+        if (!active) return;
+        setWithoutModel(new Set(agentsWithoutModel(supplies).map((named) => named.name)));
+        for (const supply of supplies) {
+          const projected = hubCatalogModels(supply, supply.backend);
+          if (projected?.effortMenus) rememberEffortMenus(supply.backend, projected.effortMenus);
+          else if (supply.mode === 'direct') rememberEffortMenus(supply.backend, {});
+        }
       },
       () => {},
     );
@@ -1890,6 +1897,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
     // A confirmed Direct answer ends the Hub-only re-reads; an unread Hub got here only if none was known.
     if (result.effortMenus !== undefined) hubKnownRef.current = true;
     else if (!result.hubUnread) hubKnownRef.current = false;
+    if (!result.hubUnread) rememberEffortMenus(backend, result.effortMenus ?? {});
     applyModelCatalog(backend, result);
   }, [applyModelCatalog]);
   useEffect(() => {

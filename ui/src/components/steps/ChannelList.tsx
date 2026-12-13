@@ -29,6 +29,7 @@ import { setConfigField } from '../../lib/configMutations';
 import { EyebrowBadge, PlatformIcon, WizardCard } from '../visual';
 import { RoutingConfigPanel } from '../shared/RoutingConfigPanel';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
+import { useAllKnownEffortMenus } from '../../lib/modelLabelMemory';
 import { CHANNEL_SCOPE_FIELDS, scopeSettingsChange } from '../../lib/scopeSettingsPatch';
 import { CompactSelect, ToggleSwitch } from '../settings/SettingsPrimitives';
 import { Button } from '../ui/button';
@@ -113,6 +114,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   const { capabilities } = useInstanceAuthorization();
   const canManageAccessMembers = capabilities.can_manage_access_members;
   const { t } = useTranslation();
+  const knownEffortMenusByBackend = useAllKnownEffortMenus();
   const api = useApi();
   const { showToast } = useToast();
   const [loading, setLoading] = useState(false);
@@ -1529,7 +1531,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 updateRow(patch);
               };
 
-              const agentSummary = scopeRouteSummary(channelConfig.routing, agentByName, defaultAgentName, t);
+              const agentSummary = scopeRouteSummary(channelConfig.routing, agentByName, defaultAgentName, t, knownEffortMenusByBackend);
 
               return (
                 <div
