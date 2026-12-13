@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { useTranslation } from 'react-i18next';
+import { effortLabel } from '../../lib/effortLabel';
 import { ChevronDown, Loader2 } from 'lucide-react';
 import clsx from 'clsx';
 
@@ -167,7 +168,7 @@ export const AgentRouteTrigger = React.forwardRef<HTMLButtonElement, AgentRouteT
                 data-route-detail="effort"
                 className="h-5 shrink-0 whitespace-nowrap text-[10px] capitalize leading-5 text-muted before:mr-1.5 before:content-['·']"
               >
-                {t(`chat.picker.effortOptions.${currentEffort}`, { defaultValue: currentEffort })}
+                {effortLabel(t, currentEffort)}
               </span>
             )}
           </span>
@@ -186,7 +187,7 @@ export const AgentRouteTrigger = React.forwardRef<HTMLButtonElement, AgentRouteT
               /* Localize via the same key the column uses so the closed trigger
                  doesn't show raw low/max in zh builds; unknown falls back to raw. */
               <span className="shrink-0 text-[10px] capitalize text-muted before:mr-1.5 before:content-['·']">
-                {t(`chat.picker.effortOptions.${currentEffort}`, { defaultValue: currentEffort })}
+                {effortLabel(t, currentEffort)}
               </span>
             )}
           </>
