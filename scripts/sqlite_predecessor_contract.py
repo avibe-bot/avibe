@@ -62,6 +62,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261213_0112',  # Independent optional root index; no return writer in the predecessor.
     '20261213_0113',  # Optional Session overrides; ordinary Turns also work without this table.
     '20261213_0114',  # Covering index on session_turns for interrupted Vibey recovery; no required schema.
+    '20261213_0115',  # Covering index on messages for unread_counts() scope aggregation; no required schema.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({'20261209_0109', '20261209_0110'})  # New tables in metadata require service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}

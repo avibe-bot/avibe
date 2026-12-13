@@ -14241,13 +14241,12 @@ def sessions_mark_read(session_id: str):
 
     payload = request.json or {}
     until_message_id = payload.get("until_message_id")
+    authorization_context = getattr(g, "authorization_context", None)
+    user_key = _web_push_user_key()
 
     engine = _projects_engine()
     try:
         with engine.begin() as conn:
-            authorization_context = getattr(g, "authorization_context", None)
-            user_key = _web_push_user_key()
-            preferences = get_notification_preferences(user_key)
             session = workbench_sessions_service.get_session(
                 conn,
                 session_id,
@@ -14267,32 +14266,41 @@ def sessions_mark_read(session_id: str):
             updated = messages_service.mark_session_read(
                 conn, session_id, until_message_id=until_message_id
             )
-            unread_counts = messages_service.unread_counts(
-                conn,
-                platform="avibe",
-                scope_ids=accessible_scope_ids,
-                hidden_session_ids=hidden_session_ids,
-            )
-            unread_by_session = messages_service.unread_counts_by_session(
-                conn,
-                platform="avibe",
-                scope_ids=accessible_scope_ids,
-                include_visible_bots=authorization_context.can_read_instance,
-                hidden_session_ids=hidden_session_ids,
-            )
-            bots = current_bot_session_ids(conn)
-            unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
-            previous = dict(unread_by_session)
-            previous[session_id] = before_target.get(session_id, 0)
-            previous_badge_total = notification_badge_total(
-                split_unread_counts(previous, bot_session_ids=bots), preferences,
-            )
-            current_badge_total = notification_badge_total(
-                unread_by_category,
-                preferences,
-            )
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
+
+    # Commit mark_session_read above before reading aggregate unread counts so
+    # SQLite's write lock is released immediately instead of being held across
+    # post-update unread_counts / unread_counts_by_session queries.
+    with engine.connect() as conn:
+        # Keep unread_counts, unread_by_session, and bot classification on one
+        # consistent SQLite read snapshot without acquiring a write lock.
+        conn.exec_driver_sql("BEGIN")
+        unread_counts = messages_service.unread_counts(
+            conn,
+            platform="avibe",
+            scope_ids=accessible_scope_ids,
+            hidden_session_ids=hidden_session_ids,
+        )
+        unread_by_session = messages_service.unread_counts_by_session(
+            conn,
+            platform="avibe",
+            scope_ids=accessible_scope_ids,
+            include_visible_bots=authorization_context.can_read_instance,
+            hidden_session_ids=hidden_session_ids,
+        )
+        bots = current_bot_session_ids(conn)
+    preferences = get_notification_preferences(user_key)
+    unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
+    previous = dict(unread_by_session)
+    previous[session_id] = before_target.get(session_id, 0)
+    previous_badge_total = notification_badge_total(
+        split_unread_counts(previous, bot_session_ids=bots), preferences,
+    )
+    current_badge_total = notification_badge_total(
+        unread_by_category,
+        preferences,
+    )
     if updated:
         broker.publish(
             "inbox.unread.changed",
