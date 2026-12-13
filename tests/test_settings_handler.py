@@ -1154,21 +1154,21 @@ def test_hub_route_menu_projects_effort_aliases_and_keeps_one_choice_per_wire_va
     ]
     # Inherited Agent model with a saved channel alias also collapses to one choice per wire value,
     # and an inherited Default effort alias follows the draft model (including Default/inherited and STORED_OPTION_VALUE).
-    catalog_with_neon = {
+    catalog_with_sol = {
         **menu.efforts,
-        "gemini-4-neon": [RouteOption(e, e) for e in ("low", "medium", "high", "xhigh")],
+        "gpt-6.1-sol": [RouteOption(e, e) for e in ("low", "medium", "high", "xhigh")],
     }
     inherited = BackendRouteMenu(
         "vibey",
-        efforts=catalog_with_neon,
+        efforts=catalog_with_sol,
         effort_aliases=menu.effort_aliases,
         stored=RouteDraft(model="gemini-4-carbon"),
-        inherited=RouteDraft(model="gemini-4-neon", reasoning_effort="xhigh"),
+        inherited=RouteDraft(model="gpt-6.1-sol", reasoning_effort="xhigh"),
     )
     assert inherited.effort_options("gemini-4-carbon", "xhigh") == aliased
-    # Draft Neon (with stored Carbon) shows raw Extra High; draft Default inherits Neon so also Extra High.
+    # Draft GPT 6.1 Sol (with stored Carbon) shows raw Extra High; draft Default inherits GPT 6.1 Sol so also Extra High.
     assert route_option_label(
-        lambda key: t(key, "en"), inherited.default_option("reasoning_effort", model="gemini-4-neon"), effort=True
+        lambda key: t(key, "en"), inherited.default_option("reasoning_effort", model="gpt-6.1-sol"), effort=True
     ) == f"{t('common.default', 'en')} · Extra High"
     assert route_option_label(
         lambda key: t(key, "en"), inherited.default_option("reasoning_effort", model=None), effort=True
@@ -1180,26 +1180,26 @@ def test_hub_route_menu_projects_effort_aliases_and_keeps_one_choice_per_wire_va
     assert route_option_label(
         lambda key: t(key, "en"), inherited.default_option("reasoning_effort", model=STORED_OPTION_VALUE), effort=True
     ) == f"{t('common.default', 'en')} · High"
-    # Vice versa: stored Neon with draft Carbon or draft Default (inheriting Carbon) shows representative High.
-    stored_neon = BackendRouteMenu(
+    # Vice versa: stored GPT 6.1 Sol with draft Carbon or draft Default (inheriting Carbon) shows representative High.
+    stored_sol = BackendRouteMenu(
         "vibey",
-        efforts=catalog_with_neon,
+        efforts=catalog_with_sol,
         effort_aliases=menu.effort_aliases,
-        stored=RouteDraft(model="gemini-4-neon"),
+        stored=RouteDraft(model="gpt-6.1-sol"),
         inherited=RouteDraft(model="gemini-4-carbon", reasoning_effort="xhigh"),
     )
     assert route_option_label(
-        lambda key: t(key, "en"), stored_neon.default_option("reasoning_effort", model="gemini-4-carbon"), effort=True
+        lambda key: t(key, "en"), stored_sol.default_option("reasoning_effort", model="gemini-4-carbon"), effort=True
     ) == f"{t('common.default', 'en')} · High"
     assert route_option_label(
-        lambda key: t(key, "en"), stored_neon.default_option("reasoning_effort", model=None), effort=True
+        lambda key: t(key, "en"), stored_sol.default_option("reasoning_effort", model=None), effort=True
     ) == f"{t('common.default', 'en')} · High"
     assert route_option_label(
-        lambda key: t(key, "en"), stored_neon.default_option("reasoning_effort", model="gemini-4-neon"), effort=True
+        lambda key: t(key, "en"), stored_sol.default_option("reasoning_effort", model="gpt-6.1-sol"), effort=True
     ) == f"{t('common.default', 'en')} · Extra High"
     inherited_refused = BackendRouteMenu(
         "vibey",
-        efforts=catalog_with_neon,
+        efforts=catalog_with_sol,
         effort_aliases=menu.effort_aliases,
         inherited=RouteDraft(model="gemini-4-carbon-refused", reasoning_effort="xhigh"),
     )
@@ -1308,7 +1308,7 @@ def test_saving_an_unchanged_slack_form_with_aliased_effort_keeps_saved_spelling
     from core.modals import RouteDraft
 
     vibey_agent = handler.controller.vibe_agent_store.get("vibey")
-    vibey_agent.model = "gemini-4-neon"
+    vibey_agent.model = "gpt-6.1-sol"
     vibey_agent.reasoning_effort = "xhigh"
     handler.controller.model_hub_service.read_agent_sources = AsyncMock(
         return_value={
@@ -1324,8 +1324,8 @@ def test_saving_an_unchanged_slack_form_with_aliased_effort_keeps_saved_spelling
                     "effort_menu": {"omitted": [], "not_on": {}, "aliases": {"xhigh": "high"}},
                 },
                 {
-                    "id": "gemini-4-neon",
-                    "display_name": "Gemini 4 Neon",
+                    "id": "gpt-6.1-sol",
+                    "display_name": "GPT 6.1 Sol",
                     "routeable": True,
                     "supports_reasoning": True,
                     "reasoning_efforts": ["low", "medium", "high", "xhigh"],
@@ -1335,17 +1335,17 @@ def test_saving_an_unchanged_slack_form_with_aliased_effort_keeps_saved_spelling
         }
     )
     settings_manager.routing = RoutingSettings(agent_name="vibey", model="gemini-4-carbon", reasoning_effort=None)
-    draft_neon_view = bot._build_routing_modal_view(
+    draft_sol_view = bot._build_routing_modal_view(
         channel_id="-100123",
         routing=asyncio.run(handler._gather_routing_modal_data(context)),
-        draft=RouteDraft(model="gemini-4-neon", reasoning_effort=None),
+        draft=RouteDraft(model="gpt-6.1-sol", reasoning_effort=None),
     )
-    draft_neon_block = next(
-        block for block in draft_neon_view["blocks"] if block.get("block_id", "").startswith("route_effort:")
+    draft_sol_block = next(
+        block for block in draft_sol_view["blocks"] if block.get("block_id", "").startswith("route_effort:")
     )
-    assert draft_neon_block["element"]["options"][0]["text"]["text"] == f"{t('common.default', 'en')} · Extra High"
+    assert draft_sol_block["element"]["options"][0]["text"]["text"] == f"{t('common.default', 'en')} · Extra High"
 
-    settings_manager.routing = RoutingSettings(agent_name="vibey", model="gemini-4-neon", reasoning_effort=None)
+    settings_manager.routing = RoutingSettings(agent_name="vibey", model="gpt-6.1-sol", reasoning_effort=None)
     draft_carbon_view = bot._build_routing_modal_view(
         channel_id="-100123",
         routing=asyncio.run(handler._gather_routing_modal_data(context)),
