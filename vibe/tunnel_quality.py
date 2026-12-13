@@ -1119,7 +1119,11 @@ def empty_recovery() -> dict[str, Any]:
 def candidate_is_better(active: dict[str, Any], candidate: dict[str, Any], *, trigger: str) -> bool:
     if int(candidate.get("ha_connections") or 0) < 4:
         return False
-    if float(candidate.get("request_errors_per_minute") or 0) > 0:
+    # Tail-latency trials evaluate a promoted connector serving live traffic, where
+    # cloudflared_tunnel_request_errors also counts normal client-canceled streams
+    # (for example, media Range aborts) and origin errors. End-to-end reliability
+    # is gated directly by request_path_is_better() alongside availability and loss.
+    if trigger != "tail_latency" and float(candidate.get("request_errors_per_minute") or 0) > 0:
         return False
     if float(candidate.get("packet_loss_per_minute") or 0) > float(active.get("packet_loss_per_minute") or 0):
         return False

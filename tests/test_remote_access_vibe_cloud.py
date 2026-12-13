@@ -3406,11 +3406,13 @@ def test_start_falls_back_to_auto_when_preferred_protocol_is_not_ready(monkeypat
     monkeypatch.setattr(runtime, "spawn_background", spawn_background)
     monkeypatch.setattr(runtime, "stop_pid", stop_pid)
     previous_preference = remote_access._PREFERRED_PROTOCOL
-    remote_access._PREFERRED_PROTOCOL = "http2"
+    previous_record = remote_access._PREFERRED_PROTOCOL_RECORD
+    remote_access._set_preferred_protocol("http2")
     try:
         result = remote_access.start(config)
     finally:
         remote_access._PREFERRED_PROTOCOL = previous_preference
+        remote_access._PREFERRED_PROTOCOL_RECORD = previous_record
 
     state = json.loads(remote_access._state_path().read_text(encoding="utf-8"))
     assert result["ok"] is True
@@ -3418,6 +3420,7 @@ def test_start_falls_back_to_auto_when_preferred_protocol_is_not_ready(monkeypat
     assert spawned_protocols == ["http2", "auto"]
     assert preferred_pid not in alive
     assert state["active"]["requested_protocol"] == "auto"
+    assert remote_access._stored_preferred_protocol() is None
 
 
 def test_effective_ui_bind_host_uses_setup_host_when_tunnel_disabled() -> None:
