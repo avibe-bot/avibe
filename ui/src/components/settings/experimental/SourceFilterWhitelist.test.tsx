@@ -60,6 +60,16 @@ function makeStatus(overrides: Partial<SourceFilterStatus> = {}): SourceFilterSt
   return {
     ok: true,
     enabled: true,
+    mode: 'scripts',
+    simple: {
+      tools: ['web_search', 'web_fetch'],
+      model: '',
+      effort: null,
+      prompt: '',
+      on_failure: 'block',
+    },
+    simple_ready: false,
+    x_search_supported: true,
     dir: '/home/demo/.avibe/hooks/source_filter',
     hooks: HOOKS,
     scope: 'selected',

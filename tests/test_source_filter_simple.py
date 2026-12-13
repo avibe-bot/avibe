@@ -110,10 +110,9 @@ def test_structural_or_non_text_changes_fail(tool, original, alter):
         replacement(tool, original, _reply("replace", output=changed))
 
 
-def test_staged_default_and_upgrade_do_not_change_running_scripts(monkeypatch):
+def test_staged_default_and_upgrade_do_not_change_running_scripts():
     legacy = {"enabled": True, "scope": "all", "session_ids": []}
-    assert ModelHubSourceFilterPolicy().updated({"enabled": True}).effective_mode == "scripts"
-    monkeypatch.setattr(v2_config, "SOURCE_FILTER_FRESH_MODE", "simple")
+    assert ModelHubSourceFilterPolicy().effective_mode == "simple"
     legacy_on = ModelHubSourceFilterPolicy.from_payload(legacy)
     assert legacy_on.effective_mode == "scripts"
     off = legacy_on.updated({"enabled": False})
@@ -134,7 +133,7 @@ def test_owner_status_partial_put_round_trip_and_damage(tmp_path, monkeypatch):
     client, origin = _remote_model_hub_client(tmp_path, role="owner")
     opts = {"base_url": origin, "environ_base": remote_peer(), "headers": csrf_headers(client, base_url=origin)}
     initial = client.get(PATH, **opts).get_json()
-    assert initial["x_search_supported"] and not initial["simple_ready"] and initial["mode"] == "scripts"
+    assert initial["x_search_supported"] and not initial["simple_ready"] and initial["mode"] == "simple"
     assert initial["simple"] == {"tools": ["web_search", "web_fetch"], "model": "", "effort": None,
                                   "prompt": "", "on_failure": "block"}
     assert client.put(PATH, json=POLICY, **opts).get_json()["simple_ready"]

@@ -43,10 +43,15 @@ const RESTORABLE_EXACT_PATHS = new Set([
   '/settings/access',
   '/settings/experimental',
   '/settings/experimental/source-filter',
+  '/settings/experimental/source-filter/log',
   '/settings/experimental/voicebox',
 ]);
 
-const RESTORABLE_DYNAMIC_PATHS = [/^\/chat\/[^/]+$/, /^\/apps\/show\/[^/]+$/];
+const RESTORABLE_DYNAMIC_PATHS = [
+  /^\/chat\/[^/]+$/,
+  /^\/apps\/show\/[^/]+$/,
+  /^\/settings\/experimental\/source-filter\/log\/[^/]+$/,
+];
 const LEGACY_DESTINATIONS = new Map(LEGACY_SETTINGS_REDIRECTS.map(({ from, to }) => [from, to]));
 
 export function normalizeRestorablePwaPath(value: unknown): string | null {

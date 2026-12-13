@@ -109,6 +109,7 @@ export const SettingsDiagnosticsPage = lazyPage(() => settings().then((m) => m.S
 export const SettingsLogsPage = lazyPage(() => settings().then((m) => m.SettingsLogsPage));
 export const SettingsExperimentalPage = lazyPage(() => settings().then((m) => m.SettingsExperimentalPage));
 export const SettingsSourceFilterPage = lazyPage(() => settings().then((m) => m.SettingsSourceFilterPage));
+export const SettingsSourceFilterLogPage = lazyPage(() => settings().then((m) => m.SettingsSourceFilterLogPage));
 export const SettingsVoiceboxPage = lazyPage(() => settings().then((m) => m.SettingsVoiceboxPage));
 export const PermissionsPage = lazyPage(() => settings().then((m) => m.PermissionsPage));
 
