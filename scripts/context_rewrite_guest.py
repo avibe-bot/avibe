@@ -49,7 +49,8 @@ def guest_value(path):
 
 
 def guard(args):
-    require(sys.platform == 'linux' and sys.flags.isolated and not sys.flags.optimize and os.geteuid() != 0)
+    require(sys.platform == 'linux' and sys.flags.isolated and sys.flags.dont_write_bytecode
+            and not sys.flags.optimize and os.geteuid() != 0)
     require(HERE == Path('/opt/avibe/source/scripts/context_rewrite_guest.py'))
     require(SOCKET.is_socket() and METADATA.is_file() and not METADATA.is_symlink())
     meta = json.loads(METADATA.read_bytes())
@@ -59,20 +60,26 @@ def guard(args):
     require(meta['schema_version'] == 1 and meta['target'] == 'worktree' and meta['dirty'] is False
             and meta['commit'] == args.commit and re.fullmatch('[0-9a-f]{40}', args.commit)
             and meta['project'] == 'avr-wt-' + slug and meta['instance'] == instance and socket.gethostname() == instance)
-    require(guest_value('meta-data').splitlines()[2] == 'local-hostname: ' + instance)
+    hostnames = [line for line in guest_value('meta-data').splitlines() if line.startswith('local-hostname:')]
+    require(hostnames == ['local-hostname: ' + instance])
     require(guest_value('config/user.avibe-regression.seed') == 'none')
     require(args.owner.strip() and guest_value('config/user.avibe-regression.hold.owner') == args.owner)
     require(guest_value('config/user.avibe-regression.hold.reason') == 'context-rewrite-proof')
     require(guest_value('config/user.avibe-regression.hold.since'))
 
 
-def options(argv):
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+def argument_parser():
+    parser = argparse.ArgumentParser(prog='context_rewrite_guest.py', description=__doc__, allow_abbrev=False)
     parser.add_argument('--route', choices=ROUTES, required=True)
     for name in ('model', 'base-url', 'version', 'commit', 'owner'):
         parser.add_argument('--' + name, required=True)
+    parser.add_argument('--reasoning-effort', choices=('low', 'medium', 'high'), default='low')
     parser.add_argument('--simulate-flip', action='store_true')
-    args = parser.parse_args(argv)
+    return parser
+
+
+def options(argv):
+    args = argument_parser().parse_args(argv)
     require(re.fullmatch(r'https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:/[a-zA-Z0-9._~-]+)*/?', args.base_url))
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', args.model))
     return args
@@ -142,7 +149,19 @@ async def controller_for(engine, home, store, model):
     return turns
 
 
-async def send(client, endpoint, messages, tools, code=None):
+def signed_payloads(messages, protocol):
+    from core.agent_core.messages import ThinkingBlock, ToolCallBlock
+
+    for message in messages:
+        for block in message.content:
+            if isinstance(block, (ThinkingBlock, ToolCallBlock)) and block.signature:
+                if protocol == 'openai_responses':
+                    yield json.loads(block.signature)['encrypted_content']
+                else:
+                    yield block.signature
+
+
+async def send(client, endpoint, effort, messages, tools, code=None):
     from core.agent_core.ai.provider import Done, ModelRequest, ProviderError, MalformedToolCall
     from core.agent_core.ai.registry import create_adapter
     from core.agent_core.cancel import CancelToken
@@ -150,7 +169,7 @@ async def send(client, endpoint, messages, tools, code=None):
 
     require(endpoint.token)
     request = ModelRequest(endpoint, 'Follow the fixture instructions exactly.', tuple(messages), tools, 4096,
-                           cache='none', successful_wires=[])
+                           cache='none', reasoning_effort=effort, successful_wires=[])
     sent = []
 
     async def inspect(wire):
@@ -161,6 +180,8 @@ async def send(client, endpoint, messages, tools, code=None):
         require(endpoint.token.encode() not in body and PRIVATE.encode() not in body and OLD.encode() not in body)
         if code:
             require(body.count(code.encode()) == 1)
+            for signature in signed_payloads(messages, endpoint.protocol):
+                require(signature and json.dumps(signature, ensure_ascii=False).encode() in body)
             if tools:
                 call, result = {'anthropic': (b'"tool_use"', b'"tool_result"'),
                                 'openai_responses': (b'"function_call"', b'"function_call_output"'),
@@ -192,8 +213,10 @@ async def send(client, endpoint, messages, tools, code=None):
     return done, sent[0]
 
 
-async def seed(case, client, endpoint, code):
-    from core.agent_core.messages import AssistantMessage, Origin, ThinkingBlock, ToolCallBlock, ToolResultMessage, UserMessage, text
+async def seed(case, client, endpoint, effort, code):
+    from core.agent_core.messages import (
+        AssistantMessage, Origin, TextBlock, ThinkingBlock, ToolCallBlock, ToolResultMessage, UserMessage, text,
+    )
     from core.agent_core.tools.base import ToolSpec
 
     def user(value):
@@ -214,9 +237,14 @@ async def seed(case, client, endpoint, code):
         expected = [original[0], *original[2:]]
         edit = ('delete', 1, None)
     elif case == 'edit-assistant':
-        original = [start, reply(old, ThinkingBlock(PRIVATE, PRIVATE + '-signature'))]
-        expected = [start, reply(value)]
-        edit = ('replace', 1, value)
+        # Keep a real signed reply alongside the one whose reasoning Save must drop.
+        task = user('Compute 137 times 83 plus 29 times 41. Reply with just the integer, no separators.')
+        kept, _ = await send(client, endpoint, effort, [task], ())
+        require(kept.stop_reason == 'stop' and any(signed_payloads([kept], endpoint.protocol)))
+        require(any(isinstance(block, TextBlock) and block.text.strip() for block in kept.content))
+        original = [task, kept, start, reply(old, ThinkingBlock(PRIVATE, PRIVATE + '-signature'))]
+        expected = [task, kept, start, reply(value)]
+        edit = ('replace', 3, value)
     elif case == 'insert-first':
         original = [start, ack]
         expected = [user(value), start, ack]
@@ -230,7 +258,7 @@ async def seed(case, client, endpoint, code):
         require(case == 'edit-result')
         tools = (ToolSpec(TOOL, 'Return the fixture code.', {'type': 'object', 'properties': {}}),)
         start = user('Call fixture_lookup once with no arguments. After its result, reply with only the code, no punctuation.')
-        owner, _ = await send(client, endpoint, [start], tools)
+        owner, _ = await send(client, endpoint, effort, [start], tools)
         call, = [block for block in owner.content if isinstance(block, ToolCallBlock)]
         require(owner.stop_reason == 'tool_use' and call.name == TOOL and not call.arguments)
         # Never execute a model action. Replay its real call and signatures with a canned result.
@@ -251,7 +279,7 @@ async def exercise(args, engine, turns, client, endpoint, case, phase):
 
     sid = 'ses_proof' + str(CASES.index(case))
     code = secrets.token_hex(6)
-    original, expected, (op, index, value), tools, tail = await seed(case, client, endpoint, code)
+    original, expected, (op, index, value), tools, tail = await seed(case, client, endpoint, args.reasoning_effort, code)
     phase('fixture')
     with engine.begin() as conn:
         _insert_session(conn, sid, _SCOPES['avibe'])
@@ -329,7 +357,7 @@ async def exercise(args, engine, turns, client, endpoint, case, phase):
         require(all(current[table].get(k) == record for k, record in records[table].items()))
     phase('answer')
     guard(args)
-    _, digest = await send(client, endpoint, history + tail, tools, code)
+    _, digest = await send(client, endpoint, args.reasoning_effort, history + tail, tools, code)
     require(ledger(db) == current)
     return digest
 
@@ -354,6 +382,9 @@ async def matrix(args, engine, home, key, report, phase):
 
 
 def main():
+    if sys.argv[1:] in (['--help'], ['-h']):
+        argument_parser().print_help()
+        return 0
     # The only output channel carries fixed statuses, case names and digests.
     # Silence argparse (including unknown argument values), imports, logs, native
     # writes, exceptions and interpreter shutdown before reading any input.

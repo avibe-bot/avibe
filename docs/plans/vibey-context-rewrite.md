@@ -214,20 +214,30 @@ will answer after an edit.
 
 The release lead replaces `TBD` above with the exact tag **only after** the
 first release containing the complete reader has been published (an RC counts).
+Use the published tag verbatim (`gh-v3.x.yrcN` or `v3.x.y`). **Release lead:
+if `FLOOR_TAG` is `TBD` or the published tag does not exist, refuse to cut
+any candidate with `CONTEXT_EDIT_ENABLED = True`.**
+
 Verify the published wheel reads the edited base, memo, overrides, display and
 recall masks, and protects active and fork roots during maintenance. A merged
 commit, unpublished build, two installs of one candidate or the return floor
-alone do not qualify. Never roll a home with an edit back below this floor:
-an older binary can expose hidden rows or collect a version still in use.
+alone do not qualify. The edit floor cannot precede the return floor. For a
+home with an edit, never roll back below the later of the two. An older binary
+can expose hidden rows or collect a version still in use.
 Turning the setting off does not undo a save or make that downgrade safe.
 
-**Do not open the flip PR** until the tag exists, the floor proof passes,
-all 15 real-provider cells below pass and **both the designer and the owner
-have approved the editor frames**. Record evidence and approvals here first.
-Then, for a **later release**, a separate one-line PR changes only
+**Before opening the flip PR or cutting a candidate containing it**, require
+all of the following: the published tag, the floor proof, 15 real-provider
+answers on the dormant wheel with `--simulate-flip`, and **both the designer's
+and the owner's approval of the editor frames**. Record evidence here first.
+The simulation enables Save for the test; it does not simulate provider calls.
+
+For a **later release**, a separate one-line PR changes only
 `CONTEXT_EDIT_ENABLED` in `core/handlers/context_rewrite.py` from `False` to
 `True`. No instance override; no change to the return gate or compatibility
-epoch. Stop the release if any proof is missing or the candidate fails.
+epoch. **Before shipping**, require the flip proof and a second set of 15
+answers on the enabled candidate **without** `--simulate-flip`. Stop the
+release if any proof is missing or the candidate fails.
 
 - **Floor proof — pending.** In a disposable guest, use the dormant candidate
   with the test-only simulation below. Open an edited fixture in the published
@@ -264,34 +274,60 @@ normal instance, a seeded guest, the shared regression target or a real home.
    python3 scripts/incus_regression.py shell --target worktree --slug edit-proof-qa01
    ```
 
-2. In the guest as the runner's unprivileged user, use a new Python 3.12 venv
-   with the verified **non-editable** candidate wheel, `pytest` and
-   `pytest-asyncio` as in the [return rehearsal](vibey-restore-points.md).
-   Use the synced checkout for scripts and fixtures only. Record the wheel
-   hash and distribution version. The probe checks runner metadata, hostname,
-   live Incus identity, seed and hold. Only fixed read-only guest socket queries
-   use non-interactive sudo. If unavailable, stop; never run the probe as root.
+2. As the runner's unprivileged guest user, stage exactly one verified candidate
+   wheel in a fresh private directory. Record and verify its SHA-256 **before**
+   installing it. Use a non-editable install, not the service venv. For example,
+   from that directory with `uv` available (see the [return rehearsal](vibey-restore-points.md)):
+
+   ```sh
+   umask 077
+   sha256sum ./*.whl
+   uv venv --python 3.12 forward
+   uv pip install --python forward/bin/python ./*.whl pytest pytest-asyncio
+   forward/bin/python -I -c 'from importlib.metadata import version; print(version("avibe-os"))'
+   ```
+
+   Record the distribution version. Stay in this private directory. Only the
+   script and fixtures come from `/opt/avibe/source`. The probe checks runner
+   metadata, hostname, live Incus identity, seed and hold. Only fixed read-only
+   guest socket queries use non-interactive sudo. If unavailable, stop; never
+   run the probe as root.
 3. Confirm the approved HTTPS endpoint, protocol and model for each route
    with the release lead. Use direct protocol bases, including any API version
    prefix but not the operation suffix: Claude → Messages (`/messages`), GPT →
    Responses (`/responses`), Gemini → Google (`/models/MODEL:streamGenerateContent`).
-   No aliases routing to a different family, fallbacks or mock endpoints.
-   Have QA inject only a scoped, short-lived relay credential via Vault as
-   `CONTEXT_PROOF_TOKEN` for this process. Never put a credential in arguments,
-   the URL, guest configuration, shell history, trace output or the evidence.
-   No real user credentials. If secure delivery is unavailable, stop.
+   Select reasoning-capable models. Pass `--reasoning-effort` with a supported
+   `low` (default), `medium` or `high` value and record it. No aliases routing
+   to a different family, fallbacks or mock endpoints.
+   The release lead delivers a scoped, short-lived relay credential via
+   `vibe vault run` using the private release procedure. Map it to the guest
+   probe's `CONTEXT_PROOF_TOKEN` for this invocation only. QA never sees or
+   types it. Do not export it in the shell or put it in arguments, URLs, guest
+   configuration, logs or evidence. Never pair the guest or copy a Vault into
+   it. If secure delivery is unavailable, stop. A missing or malformed token
+   (`credential`, before any POST) blocks the run; it must be 12–4096 printable
+   ASCII characters without spaces and absent from the command line.
 4. Run once per route, in order, checking the exit code and all five rows
    **before starting another route**. Replace `ROUTE` with `claude`, `gpt`,
    then `gemini`; use each route's own `MODEL` and `HTTPS_BASE`. `SHA` is the
    40-character checkout commit; `VERSION` is the installed distribution version.
-   The example shows only the probe arguments, not credential delivery.
+   This is the guest command inside the lead's delivery procedure; the exact
+   credentialed command stays private. Use distinct output files per route
+   and a fresh directory per mode. `--help` alone prints the argument list.
 
    ```sh
    umask 077
-   /proof/forward/bin/python -IB /opt/avibe/source/scripts/context_rewrite_guest.py \
+   forward/bin/python -IB /opt/avibe/source/scripts/context_rewrite_guest.py \
      --commit SHA --version VERSION --owner OWNER --simulate-flip \
-     --route ROUTE --model MODEL --base-url HTTPS_BASE
+     --route ROUTE --model MODEL --reasoning-effort low --base-url HTTPS_BASE >ROUTE.out 2>ROUTE.err
+   echo $?
    ```
+
+   Keep both files private. Standard output is JSON Lines: a fixture path,
+   route and simulation flag first, then a `route`, `case`, `status: ANSWER`
+   and `wire_sha256` per success. On failure look for `status: STOP`, `stage`
+   and, if known, `case`. Early refusals have no fixture. The probe suppresses
+   diagnostics on stderr; treat unexpected output as a failure.
 
    Each invocation creates a private fixture under `/tmp` and five independent
    Sessions. `--simulate-flip` first verifies the shipped refusal, then patches
@@ -300,37 +336,52 @@ normal instance, a seeded guest, the shared regression target or a real home.
    The probe lists, inspects, previews and saves, checks the automatic point,
    original rows, masks and reloaded projection, then sends **that history**
    through the installed provider adapter with a synthetic prompt. No live
-   tools, agent dispatch, product prompt or gateway is under test. The tool
-   case first requests one native call, never executes it, and edits its canned
-   result while keeping the call and its signatures (six POSTs per route).
-5. **Pass:** exit zero, five `ANSWER` rows and independent confirmation of
-   the serving routes. Each requires one completed edited POST and a normal
+   tools, agent dispatch, product prompt or gateway is under test. Two extra
+   calls seed history. The assistant case requires a signed reply that stays
+   intact beside the edited message. The tool case requests one native call,
+   never executes it, and edits its canned result. Any returned signatures
+   must survive storage and replay. That makes seven POSTs per route.
+5. **Pass:** exit zero, five `ANSWER` rows and confirmation by the release
+   lead from provider or relay logs that all seven POSTs reached the agreed
+   model. Record the confirmation per route; argument labels are not evidence.
+   Each `ANSWER` requires one completed edited POST and a normal
    stop with **only the expected random code** as answer text. The question
    does not supply it. Deletion removes a conflicting later code; the other
    cases add or replace the code. HTTP success, a preview, empty text, another
-   tool call, a wrong answer or a refusal never counts. For the assistant case
-   the original reasoning and signature are synthetic and must disappear.
+   tool call, a wrong answer or a refusal never counts. The edited assistant
+   message's synthetic reasoning and signature must disappear.
    The final wire must contain the code exactly once and no retired or private
-   marker. This is an acceptance test, not a provider identity attestation.
+   marker. An unreachable provider, timeout (120 s overall per call), HTTP
+   error or redirect is a `STOP`, never a skip. The two setup calls run at
+   `seed`; each edited POST runs at `answer`.
 6. **Stop on damage or any failure.** A `STOP`, missing row, nonzero exit,
-   unexpected mutation or uncertain route blocks the flip. Do not retry,
-   advance to another route or repair the fixture. Keep the guest held and
-   report the stage, case, exit code and private fixture path to the lead.
+   unexpected mutation or uncertain route blocks the flip. Keep prior answers
+   in the record and mark unattempted cells `not run`. Do not retry, switch
+   endpoints, advance to another route or repair the fixture. A new attempt
+   requires the lead's approval, a new slug and a new fixture. Keep the guest
+   held and report stage, case, exit code and private fixture path if available.
    Keep all bodies, signatures, logs and databases private. After evidence
    is accepted, check the hold, release it and delete only this disposable
    worktree using the runner. Confirm deletion with `reconcile`.
 
 ### Outcome record — not run
 
-Record UTC date, operator, commit, wheel version and SHA-256, simulation mode,
-verified model and protocol per route, exit codes and private evidence reference.
-For each cell record `ANSWER` and the edited wire SHA-256, or `STOP` and the
-stage. Leave unattempted cells pending. Never paste requests or answers.
+Copy this header into the **private** release record for each route and mode.
+Keep full wire digests and the evidence files there. Never paste requests,
+answers, private paths or provider logs into this plan.
 
-| Saved change | Claude / Messages | GPT / Responses | Gemini / Google |
-| --- | --- | --- | --- |
-| Delete a middle unit | pending | pending | pending |
-| Edit assistant text; drop reasoning | pending | pending | pending |
-| Insert the first user message | pending | pending | pending |
-| Insert adjacent assistant messages | pending | pending | pending |
-| Edit the result of a tool pair | pending | pending | pending |
+| Mode | UTC date / operator | Commit / wheel version / SHA-256 | Route / model / protocol / effort | Exit | Evidence files / fixture | Serving route confirmed by / reference |
+| --- | --- | --- | --- | --- | --- | --- |
+| pending | pending | pending | pending | pending | pending | pending |
+
+In the public table record only `ANSWER` with the first 12 hex digits of the
+edited wire SHA-256, `STOP` with its stage, or `not run`. Dormant uses
+`--simulate-flip`; enabled omits it. Both require real providers.
+
+| Saved change | Dormant Claude | Dormant GPT | Dormant Gemini | Enabled Claude | Enabled GPT | Enabled Gemini |
+| --- | --- | --- | --- | --- | --- | --- |
+| Delete a middle unit | pending | pending | pending | pending | pending | pending |
+| Edit assistant text; drop reasoning | pending | pending | pending | pending | pending | pending |
+| Insert the first user message | pending | pending | pending | pending | pending | pending |
+| Insert adjacent assistant messages | pending | pending | pending | pending | pending | pending |
+| Edit the result of a tool pair | pending | pending | pending | pending | pending | pending |
