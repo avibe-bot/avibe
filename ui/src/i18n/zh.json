@@ -6688,7 +6688,7 @@
       "defaultLabelBeforeReturn": "回到「{{label}}」前 · {{time}}",
       "defaultLabelBeforeReturnFallback": "回到前 · {{time}}",
       "tokensExact": "约 {{count}} token",
-      "tokensK": "约 {{count}} 千 token",
+      "tokensK": "约 {{count}}k token",
       "tokensLarge": "约 {{count}} 万 token",
       "costWithPrice": "下一轮要重新读{{tokens}}，约多花 {{cost}}。",
       "costTokensOnly": "下一轮要重新读{{tokens}}。",

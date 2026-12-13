@@ -131,7 +131,7 @@ describe('restorePointsFormat structured labels and errors', () => {
         tEn,
         FIXED_NOW,
       ),
-    ).toBe('Before editing · Today 01:52');
+    ).toBe('Before rewrite · Today 01:52');
 
     expect(
       formatRestorePointLabel(
@@ -172,7 +172,7 @@ describe('restorePointsFormat structured labels and errors', () => {
     ).toBe('改写前');
     expect(
       formatRestorePointRowName({ kind: 'auto_before_edit', label: null, created_at: localIso(0, 1, 52) }, 'en', tEn, FIXED_NOW),
-    ).toBe('Before editing');
+    ).toBe('Before rewrite');
     expect(
       formatRestorePointRowName(
         {
@@ -210,7 +210,9 @@ describe('restorePointsFormat structured labels and errors', () => {
     expect(formatRestorePointCostLine(52_000, 0.16, 'en', tEn)).toBe('Next turn will re-read ~52k tokens, adding about $0.16.');
     expect(formatRestorePointCostLine(4_100, null, 'en', tEn)).toBe('Next turn will re-read ~4.1k tokens.');
     expect(formatRestorePointCostLine(41_000, 0.12, 'zh', tZh)).toBe('下一轮要重新读约 4.1 万 token，约多花 $0.12。');
+    expect(formatRestorePointCostLine(4_100, null, 'zh', tZh)).toBe('下一轮要重新读约 4.1k token。');
     expect(formatRestorePointCostLine(41_000, null, 'en', tEn)).toBe('Next turn will re-read ~41k tokens.');
+    expect(mapRestorePointError('feature_off', tEn)).toContain('Settings › Experimental');
 
     // Actionable error sentences for every documented backend error code.
     for (const code of ['limit', 'feature_off', 'busy', 'stale_head', 'unavailable', 'archived', 'not_vibey', 'not_owner'] as const) {
