@@ -1,6 +1,7 @@
 // Settings · Service: run control, the console server, the instance name, and the log file.
 import { SettingsServicePage } from '@/components/settings/SettingsServicePage';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
+import { MIGRATING_SERVICE_READINESS } from '@/lib/useServiceReadiness';
 
 import { frames } from '../../frame';
 import { settingsConfig, settingsFixtures, settingsPage } from './fixtures';
@@ -44,6 +45,26 @@ const designFrames = frames([
     status: 'shipped',
     route,
     fixtures: settingsFixtures({}, { status: { state: 'stopped' } }),
+    render: page,
+  },
+  {
+    name: 'database-migrating',
+    title: '设置 · 服务 · 正在更新数据库',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({}, { status: { state: 'starting' }, readiness: MIGRATING_SERVICE_READINESS }),
+    render: page,
+  },
+  {
+    name: 'database-migrating-phone',
+    title: '设置 · 服务 · 正在更新数据库 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({}, { status: { state: 'starting' }, readiness: MIGRATING_SERVICE_READINESS }),
     render: page,
   },
   {

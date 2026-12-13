@@ -574,7 +574,9 @@
     "removedAssistant": "Removed assistant",
     "default": "Default",
     "running": "Running",
+    "starting": "Starting…",
     "stopped": "Stopped",
+    "databaseMigrating": "This instance is updating its database. It may take a few minutes and will open by itself when done.",
     "startupRefusal": {
       "insufficientDiskSpace": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {{need}} on the disk that holds {{path}}, then choose Start.",
       "insufficientDiskSpaceUnconfirmed": "Not enough free disk space, so Avibe didn't start. Free at least {{need}} on the disk that holds {{path}}, then choose Start."

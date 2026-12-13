@@ -7841,3 +7841,116 @@ def test_owner_pairs_voice_hardware_through_settings_closed_loop(monkeypatch, tm
         finally:
             spawn.stop(root)
             fixture.close()
+
+
+def test_database_migrating_readiness_and_auth_setup_recovery_closed_loop(monkeypatch, tmp_path):
+    """AUTH-SETUP-941: real /ready, /status, /health, /api/session, and /api/config through migration -> ready recovery."""
+    from vibe import runtime
+
+    configured_home = tmp_path / "configured"
+    configured_home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(configured_home))
+
+    cfg = V2Config(
+        mode="self_host",
+        version="v2",
+        slack=SlackConfig(),
+        runtime=RuntimeConfig(default_cwd=str(configured_home)),
+        agents=AgentsConfig(),
+        platforms=PlatformsConfig(enabled=[], primary=""),
+        ui=UiConfig(setup_host="127.0.0.1", setup_port=5123),
+        setup_completed=True,
+    )
+    cfg.save()
+
+    state = {"migrating": True, "controller_ready": False}
+    owner_pid = os.getpid()
+
+    monkeypatch.setattr(
+        runtime,
+        "resolve_service_owner_pid",
+        lambda *, include_starting=False: owner_pid,
+    )
+    monkeypatch.setattr(
+        runtime,
+        "extra_service_process_pids",
+        lambda *, owner_pid=None: [],
+    )
+    monkeypatch.setattr(
+        runtime,
+        "service_instance_still_starting",
+        lambda pid: state["migrating"] and pid == owner_pid,
+    )
+    monkeypatch.setattr(
+        runtime,
+        "service_instance_migrating",
+        lambda pid: state["migrating"] and pid == owner_pid,
+    )
+
+    async def health_identity():
+        if not state["controller_ready"]:
+            return None
+        return {"ok": True, "service": "vibe-remote-internal", "version": 1}
+
+    monkeypatch.setattr("vibe.internal_client.health_identity", health_identity)
+
+    client = app.test_client()
+    base_url = "http://127.0.0.1:5123"
+
+    # Phase 1: startup database migration in progress -> /ready reports 503 database_migrating,
+    # /status reports state=starting, /health stays 200 ok.
+    ready_migrating = client.get("/ready", base_url=base_url)
+    assert ready_migrating.status_code == 503
+    assert ready_migrating.headers.get("Cache-Control") == "no-store"
+    assert ready_migrating.get_json() == {
+        "schema_version": 1,
+        "product": "avibe",
+        "ready": False,
+        "code": "database_migrating",
+    }
+
+    status_migrating = client.get("/status", base_url=base_url)
+    assert status_migrating.status_code == 200
+    status_migrating_json = status_migrating.get_json()
+    assert status_migrating_json["state"] == "starting"
+    assert status_migrating_json["running"] is False
+
+    health_migrating = client.get("/health", base_url=base_url)
+    assert health_migrating.status_code == 200
+    assert health_migrating.get_json()["status"] == "ok"
+
+    # Phase 2: migration finishes and Controller answers -> /ready 200 ready=true,
+    # /status state=running, and /api/session + /api/config confirm the configured instance.
+    state["migrating"] = False
+    state["controller_ready"] = True
+
+    ready_ok = client.get("/ready", base_url=base_url)
+    assert ready_ok.status_code == 200
+    assert ready_ok.get_json() == {
+        "schema_version": 1,
+        "product": "avibe",
+        "ready": True,
+    }
+
+    status_ok = client.get("/status", base_url=base_url)
+    assert status_ok.status_code == 200
+    status_ok_json = status_ok.get_json()
+    assert status_ok_json["state"] == "running"
+    assert status_ok_json["running"] is True
+
+    session_ok = client.get("/api/session", base_url=base_url)
+    assert session_ok.status_code == 200
+    assert session_ok.get_json()["remote"] is False
+
+    config_ok = client.get("/api/config", base_url=base_url)
+    assert config_ok.status_code == 200
+    assert config_ok.get_json()["setup_state"]["needs_setup"] is False
+
+    # Phase 3: a genuinely unconfigured home still reports needs_setup=true.
+    fresh_home = tmp_path / "unconfigured"
+    fresh_home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(fresh_home))
+    config_fresh = client.get("/api/config", base_url=base_url)
+    assert config_fresh.status_code == 200
+    assert config_fresh.get_json()["setup_state"]["needs_setup"] is True
+

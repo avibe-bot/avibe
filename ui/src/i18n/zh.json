@@ -574,7 +574,9 @@
     "removedAssistant": "已移除的助手",
     "default": "默认",
     "running": "运行中",
+    "starting": "正在启动…",
     "stopped": "已停止",
+    "databaseMigrating": "实例正在更新数据库，可能需要几分钟，好了会自动打开。",
     "startupRefusal": {
       "insufficientDiskSpace": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {{path}} 所在的磁盘上腾出至少 {{need}}，然后点「启动」。",
       "insufficientDiskSpaceUnconfirmed": "磁盘空间不够，Avibe 没有启动。请在 {{path}} 所在的磁盘上腾出至少 {{need}}，然后点「启动」。"

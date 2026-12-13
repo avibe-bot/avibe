@@ -7,6 +7,7 @@ import { useApi } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useStatus } from '../../context/StatusContext';
 import { formatStartupRefusalMessage } from '../../lib/startupRefusal';
+import { deriveReadinessFromStatus, resolveServiceDisplayState } from '../../lib/useServiceReadiness';
 import { useAuthAccount } from '../../lib/useAuthAccount';
 import { hasNativeCapability, nativeShowAccount } from '../../lib/native';
 import { accountDrawerAvatarClassName, accountInitialFor } from '../AccountAvatar';
@@ -90,7 +91,8 @@ export const MoreAccountSection: React.FC = () => {
  *  appearance inside the drawer's 更多 sheet. */
 export const MoreConnectionSection: React.FC = () => {
   const { t } = useTranslation();
-  const { status } = useStatus();
+  const { status, readiness: contextReadiness } = useStatus();
+  const readiness = contextReadiness ?? deriveReadinessFromStatus(status);
   const { capabilities } = useInstanceAuthorization();
   const api = useApi();
   const [config, setConfig] = useState<{ runtime?: { hostname?: string } } | null>(null);
@@ -99,8 +101,8 @@ export const MoreConnectionSection: React.FC = () => {
     api.getConfig().then(setConfig).catch(() => {});
   }, [api]);
 
-  const isRunning = status.state === 'running';
-  const startupRefusalMessage = formatStartupRefusalMessage(status, t);
+  const { isRunning, isMigrating, isStarting } = resolveServiceDisplayState(status, readiness);
+  const startupRefusalMessage = !isMigrating ? formatStartupRefusalMessage(status, t) : null;
   const hostname = config?.runtime?.hostname;
 
   const statusHeader = (
@@ -108,11 +110,15 @@ export const MoreConnectionSection: React.FC = () => {
       <span
         className={clsx(
           'size-2.5 shrink-0 rounded-full',
-          isRunning ? 'bg-mint shadow-glow-dot-mint' : 'bg-muted',
+          isRunning
+            ? 'bg-mint shadow-glow-dot-mint'
+            : isStarting
+              ? 'bg-gold shadow-glow-dot-gold'
+              : 'bg-muted',
         )}
       />
       <span className="flex-1 text-sm font-semibold">
-        {isRunning ? t('common.running') : t('common.stopped')}
+        {isRunning ? t('common.running') : isStarting ? t('common.starting') : t('common.stopped')}
       </span>
       <VersionBadge />
     </>
@@ -120,8 +126,13 @@ export const MoreConnectionSection: React.FC = () => {
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Service status — shows the startup refusal notice with Start retry when refused for disk space. */}
-      {startupRefusalMessage ? (
+      {/* Service status — shows the migrating notice during database updates, or startup refusal with Start retry. */}
+      {isMigrating ? (
+        <div className="flex flex-col gap-2.5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
+          <div className="flex items-center gap-2.5">{statusHeader}</div>
+          <SidebarStatusNotice tone="neutral" message={t('common.databaseMigrating')} />
+        </div>
+      ) : startupRefusalMessage ? (
         <div className="flex flex-col gap-2.5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
           <div className="flex items-center gap-2.5">{statusHeader}</div>
           <SidebarStatusNotice

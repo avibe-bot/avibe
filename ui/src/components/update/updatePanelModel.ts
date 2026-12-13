@@ -32,6 +32,7 @@ export type UpdatePanelStatus =
   | { kind: 'downloading'; progress: number | null }
   | { kind: 'installing' }
   | { kind: 'restarting' }
+  | { kind: 'database-migrating' }
   | { kind: 'restart-blocked' }
   | { kind: 'self-update-blocked'; code: string; message: string }
   | { kind: 'verifying' }
@@ -123,6 +124,8 @@ export type RemoteRequestView = {
   disconnected: boolean;
   /** Following a host-reported `install` timed out after its bounded reconnect or follow window. */
   installTimedOut?: boolean;
+  /** The host service is currently updating its database during startup. */
+  migrating?: boolean;
 };
 
 const REQUEST_ERRORS: Record<string, UpdateFailure> = {
@@ -209,7 +212,9 @@ export function modelFromDesktopRelay(
   // The newer of an install request and a check or setting request speaks first.
   const controlFirst = Boolean(controlStatus && control
     && (!request || Date.parse(control.updated_at) >= Date.parse(request.updated_at)));
-  const status: UpdatePanelStatus = installStatus
+  const status: UpdatePanelStatus = view.migrating
+    ? { kind: 'database-migrating' }
+    : installStatus
     ?? (controlFirst ? controlStatus : null)
     ?? (superseded && !view.requesting && !view.error ? null : remoteStatus(info, view))
     ?? controlStatus
@@ -249,11 +254,12 @@ export function modelFromDesktopRelay(
 
 /** A standalone Runtime's own package check. */
 export function modelFromRuntime(info: VersionInfo, {
-  checking, installing, restarting, result, prereleases, autoUpdate = null, checkedAt,
+  checking, installing, restarting, migrating = false, result, prereleases, autoUpdate = null, checkedAt,
 }: {
   checking: boolean;
   installing: boolean;
   restarting: boolean;
+  migrating?: boolean;
   result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null } | null;
   prereleases: boolean | null;
   autoUpdate?: boolean | null;
@@ -291,7 +297,9 @@ export function modelFromRuntime(info: VersionInfo, {
     && (!autoUpdateStatus.target_version?.trim()
       || normalizeVersion(autoUpdateStatus.target_version) === latest),
   );
-  const status: UpdatePanelStatus = restarting
+  const status: UpdatePanelStatus = migrating
+    ? { kind: 'database-migrating' }
+    : restarting
     ? outcome?.state === 'installed_restart_blocked'
       ? { kind: 'restarting' }
       : { kind: 'updated', version: latest, restarting: true }

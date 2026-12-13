@@ -16,6 +16,7 @@ import { IPHONE_17_PRO } from '../../shell/fixtures';
 import { copyFor } from '../desktop/instances-fixtures';
 import {
   AutoUpdatePausedFrame,
+  DatabaseMigratingFrame,
   Phone,
   RestartBlockedFrame,
   SELF_UPDATE_BLOCK_COPY_KEY,
@@ -275,6 +276,38 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
           checkedAt={CHECKED_AT}
           phone
           info={pausedInfo}
+        />
+      ),
+    },
+    {
+      name: `database-migrating${suffix}`,
+      title: `更新面板 · 正在更新数据库 · 桌面 · ${lang}`,
+      width: 384,
+      height: 440,
+      status: 'shipped',
+      themes: ['light', 'dark'],
+      fixtures,
+      render: () => (
+        <DatabaseMigratingFrame
+          checkedAt={CHECKED_AT}
+          phone={false}
+          info={{ current: '3.2.12', latest: null, has_update: false, error: null, prereleases: false, auto_update: true }}
+        />
+      ),
+    },
+    {
+      name: `database-migrating-phone${suffix}`,
+      title: `更新面板 · 正在更新数据库 · 手机 · ${lang}`,
+      width: IPHONE_17_PRO.width,
+      height: 800,
+      status: 'shipped',
+      themes: ['light', 'dark'],
+      fixtures,
+      render: () => (
+        <DatabaseMigratingFrame
+          checkedAt={CHECKED_AT}
+          phone
+          info={{ current: '3.2.12', latest: null, has_update: false, error: null, prereleases: false, auto_update: true }}
         />
       ),
     },

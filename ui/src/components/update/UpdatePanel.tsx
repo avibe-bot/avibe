@@ -113,6 +113,8 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
       return { tone: 'info', spin: true, title: t('update.status.installing') };
     case 'restarting':
       return { tone: 'info', spin: true, title: t(host ? 'update.status.restartingHost' : 'update.status.restarting') };
+    case 'database-migrating':
+      return { tone: 'neutral', spin: true, title: t('common.starting'), detail: t('common.databaseMigrating') };
     case 'restart-blocked':
       return { tone: 'warning', title: t('update.status.restartBlocked') };
     case 'self-update-blocked':
@@ -242,18 +244,18 @@ function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: 
 
   return (
     <>
-      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], status?.kind === 'auto-update-paused' && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
-        {copy.spin ? <RefreshCw size={16} className="mt-0.5 shrink-0 animate-spin" />
+      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone], (status?.kind === 'auto-update-paused' || status?.kind === 'database-migrating') && '[[data-theme="light"]_&]:border-border [[data-theme="light"]_&]:bg-wash [[data-theme="light"]_&]:shadow-none [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:border-border [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:bg-wash [@media(prefers-color-scheme:light)]:[:root:not([data-theme="dark"])_&]:shadow-none')}>
+        {copy.spin ? <RefreshCw size={16} className={cn('mt-0.5 shrink-0 animate-spin', status?.kind === 'database-migrating' && 'text-foreground')} />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />
             : copy.tone === 'warning' ? <TriangleAlert size={16} className="mt-0.5 shrink-0 text-gold-ink" />
               : copy.tone === 'neutral' ? <Info size={16} className="mt-0.5 shrink-0" />
                 : <AlertCircle size={16} className="mt-0.5 shrink-0" />}
         <div className="min-w-0 space-y-0.5">
-          <p className={copy.plain ? 'select-text break-words font-normal leading-5 text-foreground' : 'font-medium'}>
+          <p className={copy.plain ? 'select-text break-words font-normal leading-5 text-foreground' : cn('font-medium', status?.kind === 'database-migrating' && 'text-foreground')}>
             {copy.plain ? renderPlainText(copy.title) : copy.title}
           </p>
-          {copy.detail && <p className="text-xs opacity-90">{copy.detail}</p>}
+          {copy.detail && <p className={cn('text-xs', status?.kind === 'database-migrating' ? 'text-foreground/90' : 'opacity-90')}>{copy.detail}</p>}
         </div>
       </div>}
       {status?.kind === 'downloading' && status.progress !== null && (
