@@ -259,9 +259,15 @@ export type BackendModel = {
  * vocabulary (`model-hub-capability-model.md` §3.4). Response-only, on the model
  * picker's catalog read: `omitted` efforts would end in `effort_unsupported` on
  * every hop the route would try or wait for; `not_on` names, by Source id, the
- * hops that refuse an effort the others still serve. Never written back.
+ * hops that refuse an effort the others still serve; optional `aliases` maps
+ * redundant effort spellings to the declared representative that sends the same
+ * wire token (e.g. `xhigh -> high`, `none -> minimal`). Never written back.
  */
-export type EffortMenu = { omitted: string[]; not_on: Record<string, string[]> };
+export type EffortMenu = {
+  omitted: string[];
+  not_on: Record<string, string[]>;
+  aliases?: Record<string, string>;
+};
 
 /** A catalog row as the model picker reads it. */
 export type PickerCatalogModel = BackendModel & {

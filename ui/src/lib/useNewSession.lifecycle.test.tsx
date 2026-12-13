@@ -262,3 +262,39 @@ it.each([
   expect(result.current.uncertainSessionId).toBeNull();
   expect(mocks.fetch).toHaveBeenCalledTimes(1);
 });
+
+it('preserves a project default route raw reasoning_effort through first-message send and same-model re-pick', async () => {
+  const originalProjects = mocks.projects;
+  mocks.projects = [
+    {
+      id: '中文项目',
+      capabilities: { can_chat: true },
+      created_at: '2026-09-19T00:00:00Z',
+      default_agent: {
+        agent_backend: 'codex',
+        agent_id: 'a',
+        agent_name: 'codex',
+        agent_variant: 'codex',
+        model: 'gemini-4-carbon',
+        reasoning_effort: 'xhigh',
+      },
+    } as (typeof mocks.projects)[number],
+  ];
+  try {
+    const { result } = mount();
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    // Same-model pick (like clicking Carbon again in the picker) merges onto fallbackRoute and keeps raw `xhigh`.
+    act(() => result.current.setAgentRoute({ model: 'gemini-4-carbon' }));
+    await act(async () => { await result.current.send('第一条消息'); });
+    expect(mocks.create).toHaveBeenCalledWith(
+      '中文项目',
+      expect.objectContaining({
+        agent_name: 'codex',
+        model: 'gemini-4-carbon',
+        reasoning_effort: 'xhigh',
+      }),
+    );
+  } finally {
+    mocks.projects = originalProjects;
+  }
+});

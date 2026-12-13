@@ -52,7 +52,7 @@ import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
-import { compatibleEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
+import { compatibleEffort, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 // Backend order / labels / accent classes live in lib/backendAccent, shared
 // with the Skills surface (BACKEND_TEXT is this page's old BACKEND_ICON_CLASS).
 import { BACKEND_LABEL, type Backend } from '../../lib/backendAccent';
@@ -1989,6 +1989,9 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // Routing now refuses the saved effort on every hop: out of the options, but the
   // Agent still sends it, so it shows as itself and says so.
   const refusedEffort = refusedSavedEffort(effort, model, activeModelCatalog?.effortMenus);
+  const activeEffort = refusedEffort
+    ? null
+    : (matchedMenuEffort(effort, model, effortOptions, activeModelCatalog?.effortMenus) ?? effort);
   // The efforts shown before the catalog answers are the backend's fallback
   // ladder, which may hold one the model rejects; they stay visible but cannot
   // be picked until the read (or its failure) lands.
@@ -2081,13 +2084,15 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       // An unread Hub must not replace its last accepted menu with the native
       // ladder. A failed read retains the same last-answer policy as the picker.
       const options = resolveEffortOptions(agent.backend, model, result ? result.reasoningOptions ?? {} : reasoningOptions);
-      if (!options.includes(choice.value)) {
+      const refreshedMenus = result ? result.effortMenus : activeModelCatalog?.effortMenus;
+      const resolvedChoice = matchedMenuEffort(choice.value, model, options, refreshedMenus);
+      if (!resolvedChoice) {
         showToast(t('agents.detail.effortUnavailable', {
           effort: choice.value === 'none' ? t('chat.picker.effortOptions.none') : choice.value,
         }), 'error');
         return;
       }
-      submitEffortChoice(choice.value);
+      submitEffortChoice(resolvedChoice);
     };
   });
 
@@ -2137,21 +2142,25 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
     }
   };
 
-  const chooseModel = (next: string, catalogReasoning = reasoningOptions) => {
+  const chooseModel = (
+    next: string,
+    catalogReasoning = reasoningOptions,
+    catalogEffortMenus = activeModelCatalog?.effortMenus,
+  ) => {
     const value = next.trim();
     // Choosing the current model again is no edit: nothing to write, and a
-    // refused saved effort stays what it is.
+    // refused or aliased saved effort stays what it is.
     if (!value || value === model) return;
     markFieldEdit('model');
     markFieldSubmitted('model');
     setModel(value);
     const patch: Partial<VibeAgentFull> = { model: value };
-    // If the new model can't use the current effort, fall back to a
-    // valid one and persist it in the same patch — otherwise the record
-    // keeps an effort the model can't run (Codex P2).
+    // If the new model can't use the current effort, resolve an alias target
+    // when offered or fall back to a valid one and persist it in the same patch
+    // — otherwise the record keeps an effort the model can't run (Codex P2).
     const opts = resolveEffortOptions(agent.backend, value, catalogReasoning);
     if (effort && !opts.includes(effort)) {
-      const fallback = compatibleEffort(effort, opts);
+      const fallback = matchedMenuEffort(effort, value, opts, catalogEffortMenus) ?? compatibleEffort(effort, opts);
       markFieldEdit('effort');
       markFieldSubmitted('effort');
       setEffort(fallback);
@@ -2165,7 +2174,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // The list the add left decides the new model's efforts, and is the catalog now.
   const addModel = useAddModelDialog(agent.backend, canEdit, (modelId, catalog) => {
     if (catalog) applyModelCatalog(agent.backend, catalog);
-    if (modelId) chooseModel(modelId, catalog?.reasoningOptions ?? reasoningOptions);
+    if (modelId) chooseModel(modelId, catalog?.reasoningOptions ?? reasoningOptions, catalog?.effortMenus ?? activeModelCatalog?.effortMenus);
   });
   return (
     <div className="flex flex-col gap-4">
@@ -2364,7 +2373,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
             </span>
           )}
           {effortOptions.map((opt) => {
-            const active = effort === opt;
+            const active = activeEffort === opt;
             return (
               <button
                 key={opt}

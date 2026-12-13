@@ -47,7 +47,7 @@ vi.mock('../../context/ApiContext', async (importOriginal) => ({
 type FakeModelCatalog = {
   models: string[];
   reasoningOptions?: Record<string, { value: string; label: string }[]>;
-  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]> }>;
+  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }>;
 };
 let modelCatalog: FakeModelCatalog = { models: [] };
 let modelCatalogReads = 0;
@@ -328,6 +328,42 @@ describe('NewAgentDialog', () => {
     await waitFor(() => expect(createVibeAgent).toHaveBeenCalledWith(expect.objectContaining({
       model: 'sonnet', reasoning_effort: 'medium',
     })));
+  });
+
+  it('maps a newly aliased effort to its offered representative at Create instead of flagging refusal', async () => {
+    modelCatalog = {
+      models: [],
+      reasoningOptions: {
+        'gemini-4-carbon': [
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+          { value: 'xhigh', label: 'xhigh' },
+        ],
+      },
+      effortMenus: { 'gemini-4-carbon': { omitted: [], not_on: {} } },
+    };
+    const { createVibeAgent } = renderDialog();
+    apiRef.current!.readModelHubAgentCatalogForModelPicker = vi.fn().mockResolvedValue({
+      backend: 'claude',
+      mode: 'hub',
+      catalog_models: [{
+        id: 'gemini-4-carbon',
+        routeable: true,
+        reasoning_efforts: ['medium', 'high', 'xhigh'],
+        effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      }],
+    });
+
+    fireEvent.change(screen.getByPlaceholderText('agents.create.namePlaceholder'), { target: { value: 'carbon-agent' } });
+    chooseModel('gemini-4-carbon');
+    fireEvent.click(screen.getByRole('button', { name: 'xhigh', exact: true }));
+    submit();
+
+    await waitFor(() => expect(createVibeAgent).toHaveBeenCalledWith(expect.objectContaining({
+      model: 'gemini-4-carbon',
+      reasoning_effort: 'high',
+    })));
+    expect(screen.queryByText(/agents\.create\.effortRefused/)).toBeNull();
   });
 
   it('creates nothing when Model Hub cannot answer at Create, and says to try again', async () => {

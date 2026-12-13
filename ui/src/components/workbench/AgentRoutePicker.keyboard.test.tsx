@@ -52,6 +52,7 @@ let catalogReasoning: Record<string, { value: string; label: string }[]> = {
   // Haiku does not support reasoning effort.
   'claude-haiku-4': [],
 };
+let catalogEffortMenus: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }> | undefined;
 
 const API = {
   readModelHubAgentCatalogForModelPicker: () => Promise.resolve({ backend: 'claude', mode: 'direct' as const }),
@@ -73,6 +74,7 @@ vi.mock('../../lib/backendModels', async (importOriginal) => ({
       models: string[];
       modelLabels: Record<string, string>;
       reasoningOptions: Record<string, { value: string; label: string }[]>;
+      effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }>;
       catalogRefreshPending: boolean;
     }) => void,
   ) => {
@@ -80,6 +82,7 @@ vi.mock('../../lib/backendModels', async (importOriginal) => ({
       models: catalogModels,
       modelLabels: catalogLabels,
       reasoningOptions: catalogReasoning,
+      ...(catalogEffortMenus ? { effortMenus: catalogEffortMenus } : {}),
       catalogRefreshPending: false,
     });
     return () => {};
@@ -653,5 +656,96 @@ describe('AgentRoutePicker keyboard model switching', () => {
     fireEvent.keyDown(surface, { code: 'Escape', key: 'Escape' });
     await waitFor(() => expect(pickerSurface()).toBeNull());
     expect(pickerTrigger().textContent).toContain('gemini-3.8-flash-high');
+  });
+
+  it('preserves raw aliased xhigh on keyboard no-op Enter and steps cleanly from its canonical high chip', async () => {
+    catalogModels = ['gemini-4-carbon', 'gemini-4-neon'];
+    catalogLabels = { 'gemini-4-carbon': 'Gemini 4 Carbon', 'gemini-4-neon': 'Gemini 4 Neon' };
+    catalogReasoning = {
+      'gemini-4-carbon': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+      ],
+      'gemini-4-neon': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+        { value: 'xhigh', label: 'Extra High' },
+      ],
+    };
+    catalogEffortMenus = {
+      'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      'gemini-4-neon': { omitted: [], not_on: {} },
+    };
+    const onPatch = vi.fn();
+    try {
+      render(
+        <ConversationHarness
+          initialRoute={{
+            agent_name: 'claude',
+            agent_id: 'agt-claude',
+            agent_backend: 'claude',
+            agent_variant: 'claude',
+            model: 'gemini-4-carbon',
+            reasoning_effort: 'xhigh',
+          }}
+          onPatch={onPatch}
+        />,
+      );
+
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const surface = pickerSurface()!;
+
+      // Only canonical High is checked; no duplicate Extra High or refusal warning.
+      expect(within(surface).getByRole('radio', { name: 'High' }).getAttribute('aria-checked')).toBe('true');
+      expect(within(surface).queryByRole('radio', { name: 'Extra High' })).toBeNull();
+
+      // Confirming with Enter without changing anything is a no-op, preserving raw saved `xhigh`.
+      fireEvent.keyDown(surface, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).not.toHaveBeenCalled();
+
+      // Stepping Left from the active canonical High lands on Medium and commits it cleanly.
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const reopened = pickerSurface()!;
+      fireEvent.keyDown(reopened, { key: 'ArrowLeft' });
+      expect(within(reopened).getByRole('radio', { name: 'Medium' }).getAttribute('aria-checked')).toBe('true');
+      fireEvent.keyDown(reopened, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).toHaveBeenCalledWith({ reasoning_effort: 'medium' });
+
+      // Explicit-agent session inheriting Agent `xhigh` names the canonical alias target `Default (High)`.
+      cleanup();
+      render(
+        <MemoryRouter>
+          <I18nextProvider i18n={i18n}>
+            <BotsContext.Provider value={EMPTY_BOTS}>
+              <AgentRoutePicker
+                presentation="compact"
+                value={{
+                  agent_name: 'claude',
+                  agent_id: 'agt-claude',
+                  agent_backend: 'claude',
+                  agent_variant: 'claude',
+                  model: 'gemini-4-carbon',
+                  reasoning_effort: null,
+                }}
+                agents={[{ ...CLAUDE_AGENT, model: 'gemini-4-carbon', reasoning_effort: 'xhigh' }]}
+                onChange={vi.fn()}
+                shortcutEnabled
+              />
+            </BotsContext.Provider>
+          </I18nextProvider>
+        </MemoryRouter>,
+      );
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      expect(within(pickerSurface()!).getByRole('radio', { name: 'Default (High)' }).getAttribute('aria-checked')).toBe('true');
+    } finally {
+      catalogEffortMenus = undefined;
+    }
   });
 });

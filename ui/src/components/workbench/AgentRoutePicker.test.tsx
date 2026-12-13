@@ -67,7 +67,7 @@ vi.mock('../../context/ApiContext', async (importOriginal) => ({
 // model, so a test can say "this model has no efforts" the same way the server
 // does — and an empty default keeps the backend fallback in play.
 let catalogReasoning: Record<string, { value: string; label: string }[]> = {};
-let catalogMenus: Record<string, { omitted: string[]; not_on: Record<string, string[]> }> = {};
+let catalogMenus: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }> = {};
 let catalogLabels: Record<string, string> = {};
 // The models a Hub catalog asks for their vendor's fast tier on, and those whose
 // last fast response did not confirm it ran.
@@ -91,7 +91,7 @@ vi.mock('../../lib/backendModels', async (importOriginal) => {
         models: string[];
         modelLabels?: Record<string, string>;
         reasoningOptions?: Record<string, { value: string; label: string }[]>;
-        effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]> }>;
+        effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }>;
         fastModels?: string[];
         fastUnconfirmed?: string[];
         hubUnread?: true;
@@ -958,6 +958,96 @@ describe('AgentRoutePicker compact presentation', () => {
     expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.high' }).getAttribute('title'))
       .toBe('chat.picker.effortNotOn:relay-gpt');
     expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.medium' }).getAttribute('title')).toBeNull();
+  });
+
+  it('shows one active choice for an aliased saved effort without refusal, across compact, columns, and inherited routes', async () => {
+    hubMode = 'hub';
+    catalogReasoning = {
+      sonnet: [
+        { value: 'low', label: 'low' },
+        { value: 'medium', label: 'medium' },
+        { value: 'high', label: 'high' },
+      ],
+    };
+    catalogMenus = { sonnet: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } } };
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+
+    // 1. Explicit route holding saved `xhigh` (compact): only `high` is active, no duplicate `xhigh`, no refusal.
+    const { unmount } = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          value={{ agent_name: 'claude', agent_backend: 'claude', model: 'sonnet', reasoning_effort: 'xhigh' }}
+          agents={[agent({ model: 'sonnet', reasoning_effort: 'xhigh' })]}
+          onChange={onChange}
+        />
+      </MemoryRouter>,
+    );
+    await openMenu(user);
+    expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.high' }).getAttribute('aria-checked')).toBe('true');
+    expect(effortGroup().queryByRole('radio', { name: /xhigh/ })).toBeNull();
+    expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
+    // Clicking the current model again preserves raw `xhigh` without clearing or rewriting.
+    await user.click(screen.getByRole('button', { name: 'sonnet' }));
+    expect(onChange).toHaveBeenCalledWith({ model: 'sonnet' });
+    unmount();
+
+    // 2. Inherited global-default route (columns): `defaultRoute` carries `xhigh` -> highlights `high`, no refusal.
+    const onDefaultChange = vi.fn();
+    const { unmount: unmountCols } = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          value={{}}
+          defaultLabel="Default · claude"
+          defaultRoute={{ agent_name: 'claude', agent_backend: 'claude', model: 'sonnet', reasoning_effort: 'xhigh' }}
+          isDefaultRoute
+          agents={[agent({ model: 'sonnet', reasoning_effort: 'xhigh' })]}
+          onChange={onDefaultChange}
+        />
+      </MemoryRouter>,
+    );
+    await openMenu(user);
+    expect(effortColumn().getByRole('button', { name: 'chat.picker.effortOptions.high' }).className).toContain('text-cyan-ink');
+    expect(effortColumn().queryByRole('button', { name: /xhigh/ })).toBeNull();
+    expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
+    expect(onDefaultChange).not.toHaveBeenCalled();
+    unmountCols();
+
+    // 3. Explicit-agent session with null effort inheriting Agent `xhigh` -> Default names canonical `high`.
+    const { unmount: unmountInherited } = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          value={{ agent_name: 'claude', agent_backend: 'claude', model: 'sonnet', reasoning_effort: null }}
+          agents={[agent({ model: 'sonnet', reasoning_effort: 'xhigh' })]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    await openMenu(user);
+    expect(
+      effortGroup().getByRole('radio', { name: 'chat.picker.effortDefaultNamed' }).getAttribute('aria-checked'),
+    ).toBe('true');
+    expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
+    unmountInherited();
+
+    // 4. True refusal on both alias and target still renders the gold refusal treatment.
+    catalogReasoning = { sonnet: [{ value: 'low', label: 'low' }, { value: 'medium', label: 'medium' }] };
+    catalogMenus = { sonnet: { omitted: ['high', 'xhigh'], not_on: {}, aliases: { xhigh: 'high' } } };
+    render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          value={{ agent_name: 'claude', agent_backend: 'claude', model: 'sonnet', reasoning_effort: 'xhigh' }}
+          agents={[agent({ model: 'sonnet', reasoning_effort: 'xhigh' })]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    await openMenu(user);
+    expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
   });
 });
 

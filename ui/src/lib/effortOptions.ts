@@ -115,26 +115,73 @@ export function compatibleEffort(effort: string | null | undefined, options: rea
   return options.includes('medium') ? 'medium' : options[0] ?? null;
 }
 
+export type EffortMenuRef = {
+  omitted: readonly string[];
+  aliases?: Record<string, string>;
+};
+
+/**
+ * The declared representative effort for `effort` in an `effort_menu.aliases`
+ * map, or null when `effort` is not aliased. Guards against absent maps and
+ * inherited `Object.prototype` property names (e.g. `constructor`, `toString`).
+ */
+export function effortAliasTarget(
+  effort: string | null | undefined,
+  aliases: Record<string, string> | undefined,
+): string | null {
+  if (!effort || !aliases || typeof aliases !== 'object' || Array.isArray(aliases)) return null;
+  if (!Object.prototype.hasOwnProperty.call(aliases, effort)) return null;
+  const target = aliases[effort];
+  return typeof target === 'string' && target.length > 0 && target !== effort ? target : null;
+}
+
+/**
+ * The offered menu option that represents `effort` on `model`: `effort` itself
+ * when offered, else its `effort_menu.aliases` representative when offered,
+ * else null. Used for active selection and compatibility without rewriting the
+ * stored raw value.
+ */
+export function matchedMenuEffort(
+  effort: string | null | undefined,
+  model: string | null | undefined,
+  options: readonly string[],
+  effortMenus?: Record<string, EffortMenuRef>,
+): string | null {
+  if (!effort) return null;
+  if (options.includes(effort)) return effort;
+  if (!model || !effortMenus || !Object.prototype.hasOwnProperty.call(effortMenus, model)) return null;
+  const target = effortAliasTarget(effort, effortMenus[model]?.aliases);
+  return target && options.includes(target) ? target : null;
+}
+
 export function isEffortSupported(
   backend: string,
   model: string | null | undefined,
   effort: string | null | undefined,
   reasoningOptions: Record<string, { value: string; label: string }[]> | undefined,
+  effortMenus?: Record<string, EffortMenuRef>,
 ): boolean {
-  return !effort || resolveEffortOptions(backend, model, reasoningOptions).includes(effort);
+  if (!effort) return true;
+  const options = resolveEffortOptions(backend, model, reasoningOptions);
+  return matchedMenuEffort(effort, model, options, effortMenus) !== null;
 }
 
 /**
  * The saved effort when routing now refuses it on every hop (`effort_menu.omitted`),
  * else null. The menu leaves such an effort out, but a route that already holds
  * it still sends it, so it stays visible as itself, marked, rather than the menu
- * silently reading as some other effort than the one that dispatches.
+ * silently reading as some other effort than the one that dispatches. An alias
+ * whose target is refused is also refused; a working alias is not.
  */
 export function refusedSavedEffort(
   saved: string | null | undefined,
   model: string | null | undefined,
-  effortMenus: Record<string, { omitted: readonly string[] }> | undefined,
+  effortMenus: Record<string, EffortMenuRef> | undefined,
 ): string | null {
   if (!saved || !model || !effortMenus || !Object.prototype.hasOwnProperty.call(effortMenus, model)) return null;
-  return effortMenus[model].omitted.includes(saved) ? saved : null;
+  const menu = effortMenus[model];
+  if (!menu || !Array.isArray(menu.omitted)) return null;
+  if (menu.omitted.includes(saved)) return saved;
+  const target = effortAliasTarget(saved, menu.aliases);
+  return target !== null && menu.omitted.includes(target) ? saved : null;
 }

@@ -7,7 +7,8 @@ import { useApi } from '../../context/ApiContext';
 import type { VibeAgentFull } from '../../context/ApiContext';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, loadBackendModelsWithRefresh, readHubBackendModels, supersedesHubAnswer } from '../../lib/backendModels';
-import { resolveEffortOptions } from '../../lib/effortOptions';
+import { matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
+import type { EffortMenu } from '../settings/models/types';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { Combobox } from '../ui/combobox';
@@ -54,6 +55,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
   const [error, setError] = useState<string | null>(null);
   const [modelOptions, setModelOptions] = useState<ComboboxOption[]>([]);
   const [reasoningOptions, setReasoningOptions] = useState<Record<string, { value: string; label: string }[]>>({});
+  const [effortMenus, setEffortMenus] = useState<Record<string, EffortMenu> | undefined>(undefined);
   // Whether this backend's catalog has answered since it was last invalidated
   // (a backend switch, or a Settings visit). Until it has, nothing the dialog
   // offers is confirmed against it.
@@ -78,6 +80,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
     if (catalog) {
       setModelOptions(backendModelComboboxOptions(catalog));
       setReasoningOptions(catalog.reasoningOptions ?? {});
+      setEffortMenus(catalog.effortMenus);
       setHubAnswered(catalog.effortMenus !== undefined);
     }
     if (modelId) setModel(modelId);
@@ -113,6 +116,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
       (catalog) => {
         setModelOptions(backendModelComboboxOptions(catalog));
         setReasoningOptions(catalog.reasoningOptions ?? {});
+        setEffortMenus(catalog.effortMenus);
         setHubAnswered(catalog.effortMenus !== undefined);
         setCatalogAnswered(true);
       },
@@ -121,6 +125,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
         // unknown model, never the efforts read before the visit.
         setModelOptions([]);
         setReasoningOptions({});
+        setEffortMenus(undefined);
         setHubAnswered(false);
         setCatalogAnswered(true);
       },
@@ -130,6 +135,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
       modelRefreshRef.current?.();
       modelRefreshRef.current = null;
       setModelOptions([]);
+      setEffortMenus(undefined);
       setHubAnswered(false);
       setCatalogAnswered(false);
     };
@@ -145,6 +151,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
         if (!supersedesHubAnswer(result, true)) return;
         setModelOptions(backendModelComboboxOptions(result));
         setReasoningOptions(result.reasoningOptions ?? {});
+        setEffortMenus(result.effortMenus);
         setHubAnswered(result.effortMenus !== undefined);
       },
     );
@@ -166,7 +173,8 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
     ? null
     : effort !== null && effortOptions.includes(effort)
       ? effort
-      : effortOptions.includes('medium') ? 'medium' : effortOptions[0];
+      : (matchedMenuEffort(effort, model, effortOptions, effortMenus)
+        ?? (effortOptions.includes('medium') ? 'medium' : effortOptions[0]));
   if (offeredEffort !== effort) setEffort(offeredEffort);
 
   const canSubmit = name.trim().length > 0 && !submitting && catalogAnswered;
@@ -178,6 +186,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
     const form = formRef.current;
     const current = () => form === formRef.current;
     try {
+      let submittedEffort = effort;
       if (hubAnswered) {
         // Create writes the effort, so it is checked against Model Hub's answer
         // now, not the one read when the dialog opened (`readHubBackendModels`).
@@ -190,11 +199,23 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
         if (fresh) {
           setModelOptions(backendModelComboboxOptions(fresh));
         }
-        if (fresh && effort !== null && !resolveEffortOptions(backend, model, fresh.reasoningOptions).includes(effort)) {
-          // The menu follows the answer, which moves the effort to one it offers.
-          setReasoningOptions(fresh.reasoningOptions ?? {});
-          setError(t('agents.create.effortRefused', { effort }));
-          return;
+        if (fresh && effort !== null) {
+          const freshOptions = resolveEffortOptions(backend, model, fresh.reasoningOptions);
+          const resolvedEffort = matchedMenuEffort(effort, model, freshOptions, fresh.effortMenus);
+          if (!resolvedEffort) {
+            // The menu follows the answer, which moves the effort to one it offers.
+            setReasoningOptions(fresh.reasoningOptions ?? {});
+            setEffortMenus(fresh.effortMenus);
+            setError(
+              refusedSavedEffort(effort, model, fresh.effortMenus)
+                ? t('agents.create.effortRefused', { effort })
+                : t('agents.detail.effortUnavailable', {
+                    effort: effort === 'none' ? t('chat.picker.effortOptions.none') : effort,
+                  }),
+            );
+            return;
+          }
+          submittedEffort = resolvedEffort;
         }
       }
       const result = await api.createVibeAgent({
@@ -202,7 +223,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
         backend,
         description: description.trim() || null,
         model: model.trim() || null,
-        reasoning_effort: effort,
+        reasoning_effort: submittedEffort,
         system_prompt: systemPrompt.trim() || null,
         enabled: true,
       });
@@ -261,6 +282,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
                     setEffort('medium');
                     setModelOptions([]);
                     setReasoningOptions({});
+                    setEffortMenus(undefined);
                   }}
                   className={clsx(
                     'flex flex-col items-center justify-center gap-1.5 rounded-lg border-2 px-3 py-3.5 transition',

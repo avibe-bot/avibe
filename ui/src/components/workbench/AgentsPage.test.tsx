@@ -58,7 +58,7 @@ vi.mock('./CapabilityTabs', () => ({ CapabilityTabs: () => null }));
 type FakeModelCatalog = {
   models: string[];
   reasoningOptions?: Record<string, { value: string; label: string }[]>;
-  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]> }>;
+  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }>;
   hubUnread?: true;
   catalogRefreshPending?: boolean;
 };
@@ -1778,6 +1778,60 @@ describe('AgentsPage reconnect reconciliation', () => {
 
     expect(updateVibeAgent).not.toHaveBeenCalled();
     expect(screen.getByText('xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
+  });
+
+  it('highlights the single aliased effort without refusal and preserves raw saved xhigh across unrelated edits', async () => {
+    modelCatalog = {
+      models: ['gemini-4-carbon'],
+      reasoningOptions: {
+        'gemini-4-carbon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+        ],
+      },
+      effortMenus: { 'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } } },
+    };
+    const initial = { ...brief('agent-a', 'initial note'), model: 'gemini-4-carbon', reasoning_effort: 'xhigh' };
+    const updated = { ...initial, description: 'edited note' };
+    const getVibeAgent = vi.fn().mockResolvedValue(fullAgent(initial, 'initial prompt'));
+    const updateVibeAgent = vi.fn().mockResolvedValue({ ok: true, agent: fullAgent(updated, 'initial prompt') });
+    const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent, undefined, undefined, updateVibeAgent);
+    renderPage(api, { canManageAgents: true });
+
+    await waitFor(() => expect(shown('initial note')).toBeTruthy());
+    // Only `high` is active; no duplicate `xhigh` button/span and no false refusal banner.
+    expect(screen.getByRole('button', { name: 'high', exact: true }).className).toContain('bg-mint-soft');
+    expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
+    expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
+
+    // Editing an unrelated field sends only that field, leaving raw saved `xhigh` intact.
+    const desc = screen.getByDisplayValue('initial note');
+    fireEvent.change(desc, { target: { value: 'edited note' } });
+    fireEvent.blur(desc);
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { description: 'edited note' }));
+    expect(updateVibeAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps true refusal treatment when both an alias and its target are omitted', async () => {
+    modelCatalog = {
+      models: ['gemini-4-carbon'],
+      reasoningOptions: {
+        'gemini-4-carbon': [{ value: 'low', label: 'low' }, { value: 'medium', label: 'medium' }],
+      },
+      effortMenus: {
+        'gemini-4-carbon': { omitted: ['high', 'xhigh'], not_on: {}, aliases: { xhigh: 'high' } },
+      },
+    };
+    const initial = { ...brief('agent-a', 'refused note'), model: 'gemini-4-carbon', reasoning_effort: 'xhigh' };
+    const getVibeAgent = vi.fn().mockResolvedValue(fullAgent(initial, 'initial prompt'));
+    const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent);
+    renderPage(api, { canManageAgents: true });
+
+    await waitFor(() => expect(shown('refused note')).toBeTruthy());
+    expect(screen.getByText('xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
+    expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'medium', exact: true }).className).not.toContain('bg-mint-soft');
   });
 
   it('reads the effort menu again as the effort field is used, since any turn can change it', async () => {

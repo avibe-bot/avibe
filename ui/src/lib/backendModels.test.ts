@@ -241,6 +241,41 @@ describe('fetchBackendModels in gateway mode', () => {
     expect(resolveEffortOptions('vibey', 'grok-4.6', result.reasoningOptions)).toEqual(['low', 'high']);
   });
 
+  it('omits duplicate wire spellings from effort_menu.aliases while keeping distinct tiers and prototype-safe lookups', async () => {
+    const api = {
+      readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue(
+        hubAgent('vibey', {
+          catalog_models: [
+            {
+              ...model('gemini-4-carbon', { supports_reasoning: true, reasoning_efforts: ['low', 'medium', 'high', 'xhigh'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+            },
+            {
+              ...model('gemini-4-flash', { supports_reasoning: true, reasoning_efforts: ['none', 'minimal', 'low', 'medium', 'high'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: { none: 'minimal' } },
+            },
+            {
+              ...model('gemini-4-neon', { supports_reasoning: true, reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: { max: 'high' } },
+            },
+            {
+              ...model('proto-safe', { supports_reasoning: true, reasoning_efforts: ['constructor', 'toString', 'high'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: {} },
+            },
+          ],
+        }),
+      ),
+    } as unknown as ApiContextType;
+
+    const result = await fetchBackendModels(api, 'vibey');
+
+    expect(resolveEffortOptions('vibey', 'gemini-4-carbon', result.reasoningOptions)).toEqual(['low', 'medium', 'high']);
+    expect(resolveEffortOptions('vibey', 'gemini-4-flash', result.reasoningOptions)).toEqual(['minimal', 'low', 'medium', 'high']);
+    expect(resolveEffortOptions('vibey', 'gemini-4-neon', result.reasoningOptions)).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(resolveEffortOptions('vibey', 'proto-safe', result.reasoningOptions)).toEqual(['constructor', 'toString', 'high']);
+    expect(result.effortMenus?.['gemini-4-carbon']).toEqual({ omitted: [], not_on: {}, aliases: { xhigh: 'high' } });
+  });
+
   it('tells an unread Model Hub from a confirmed Direct answer, so a Hub answer is replaced only by an answer', async () => {
     const claudeModels = vi.fn().mockResolvedValue({ ok: true, models: ['sonnet'] });
     const read = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({ backend: 'claude', mode: 'direct' });
