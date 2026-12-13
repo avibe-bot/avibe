@@ -207,8 +207,181 @@ not erasure: the ledger and auto-point still preserve the originals.
 
 `tests/test_context_save.py` exercises fake Anthropic, Responses and Google
 wire replay, restore, interruptions, budget rollback, forks, condensation,
-chat, guarded recall and Activity. Activation requires **a later release**
-after the first published reader with these masks and memo support. Record
-that reader's exact tag above and prove rollback and real-provider acceptance
-on a guest first. The guest runbook and evidence are outstanding; do not flip
-this gate or the separate return gate here.
+chat, guarded recall and Activity. It does **not** establish that a provider
+will answer after an edit.
+
+## Release gate: Save stays off
+
+The release lead replaces `TBD` above with the exact tag **only after** the
+first release containing the complete reader has been published (an RC counts).
+Use the published tag verbatim (`gh-v3.x.yrcN` or `v3.x.y`). **Release lead:
+if `FLOOR_TAG` is `TBD` or the published tag does not exist, refuse to cut
+any candidate with `CONTEXT_EDIT_ENABLED = True`.**
+
+Verify the published wheel reads the edited base, memo, overrides, display and
+recall masks, and protects active and fork roots during maintenance. A merged
+commit, unpublished build, two installs of one candidate or the return floor
+alone do not qualify. The edit floor cannot precede the return floor. For a
+home with an edit, never roll back below the later of the two. An older binary
+can expose hidden rows or collect a version still in use.
+Turning the setting off does not undo a save or make that downgrade safe.
+
+**Before opening the flip PR or cutting a candidate containing it**, require
+all of the following: the published tag, the floor proof, 15 real-provider
+answers on the dormant wheel with `--simulate-flip`, and **both the designer's
+and the owner's approval of the editor frames**. Record evidence here first.
+The simulation enables Save for the test; it does not simulate provider calls.
+
+For a **later release**, a separate one-line PR changes only
+`CONTEXT_EDIT_ENABLED` in `core/handlers/context_rewrite.py` from `False` to
+`True`. No instance override; no change to the return gate or compatibility
+epoch. **Before shipping**, require the flip proof and a second set of 15
+answers on the enabled candidate **without** `--simulate-flip`. Stop the
+release if any proof is missing or the candidate fails.
+
+- **Floor proof — pending.** In a disposable guest, use the dormant candidate
+  with the test-only simulation below. Open an edited fixture in the published
+  floor wheel. Compare ordered displayed and model messages, edited markers,
+  saved point, active version and prepared bytes against the pre-rollback cut.
+  Check the old text stays out of chat, search and guarded recall. Complete a
+  Turn and tick maintenance: the active base and prior point must still resolve
+  to the same body hashes, even with Save off. Include a separate fixture with
+  a memo and a Session override; the provider matrix covers conversation only.
+- **Flip proof — pending.** Upgrade a fresh floor home to the enabled candidate,
+  save once without simulation, use the launcher to roll back to the floor,
+  repeat the floor checks, then re-upgrade and verify the resulting history.
+  Rerun the matrix without simulation. Record versions, commits, wheel SHA-256s,
+  ordered message IDs, boundary ID and sequence, point and version IDs, and
+  recomputed body and request hashes in the private release record. Link the
+  verdicts here. These rollback checks are separate from the script.
+- **Editor frames — pending:** designer approval and owner approval, each
+  naming the reviewed revision.
+
+## Guest runbook: does each provider answer after Save?
+
+Release QA only. These are billable calls. Use synthetic history, never a
+normal instance, a seeded guest, the shared regression target or a real home.
+
+1. From a clean checkout of the candidate, follow the [local Incus runner](../regression/README.md).
+   Check `reconcile` for conflicts. Pick a **new** slug such as `edit-proof-qa01`
+   and a unique hold owner. Substitute both consistently. Verify health and
+   full commit after `up`. Do not reset or take over an existing guest.
+
+   ```sh
+   python3 scripts/incus_regression.py up --target worktree --slug edit-proof-qa01 --seed none
+   python3 scripts/incus_regression.py hold --target worktree --slug edit-proof-qa01 --owner OWNER --reason context-rewrite-proof
+   python3 scripts/incus_regression.py status --target worktree --slug edit-proof-qa01
+   python3 scripts/incus_regression.py shell --target worktree --slug edit-proof-qa01
+   ```
+
+2. As the runner's unprivileged guest user, stage exactly one verified candidate
+   wheel in a fresh private directory. Record and verify its SHA-256 **before**
+   installing it. Use a non-editable install, not the service venv. For example,
+   from that directory with `uv` available (see the [return rehearsal](vibey-restore-points.md)):
+
+   ```sh
+   umask 077
+   sha256sum ./*.whl
+   uv venv --python 3.12 forward
+   uv pip install --python forward/bin/python ./*.whl pytest pytest-asyncio
+   forward/bin/python -I -c 'from importlib.metadata import version; print(version("avibe-os"))'
+   ```
+
+   Record the distribution version. Stay in this private directory. Only the
+   script and fixtures come from `/opt/avibe/source`. The probe checks runner
+   metadata, hostname, live Incus identity, seed and hold. Only fixed read-only
+   guest socket queries use non-interactive sudo. If unavailable, stop; never
+   run the probe as root.
+3. Confirm the approved HTTPS endpoint, protocol and model for each route
+   with the release lead. Use direct protocol bases, including any API version
+   prefix but not the operation suffix: Claude → Messages (`/messages`), GPT →
+   Responses (`/responses`), Gemini → Google (`/models/MODEL:streamGenerateContent`).
+   Select reasoning-capable models. Pass `--reasoning-effort` with a supported
+   `low` (default), `medium` or `high` value and record it. No aliases routing
+   to a different family, fallbacks or mock endpoints.
+   The release lead delivers a scoped, short-lived relay credential via
+   `vibe vault run` using the private release procedure. Map it to the guest
+   probe's `CONTEXT_PROOF_TOKEN` for this invocation only. QA never sees or
+   types it. Do not export it in the shell or put it in arguments, URLs, guest
+   configuration, logs or evidence. Never pair the guest or copy a Vault into
+   it. If secure delivery is unavailable, stop. A missing or malformed token
+   (`credential`, before any POST) blocks the run; it must be 12–4096 printable
+   ASCII characters without spaces and absent from the command line.
+4. Run once per route, in order, checking the exit code and all five rows
+   **before starting another route**. Replace `ROUTE` with `claude`, `gpt`,
+   then `gemini`; use each route's own `MODEL` and `HTTPS_BASE`. `SHA` is the
+   40-character checkout commit; `VERSION` is the installed distribution version.
+   This is the guest command inside the lead's delivery procedure; the exact
+   credentialed command stays private. Use distinct output files per route
+   and a fresh directory per mode. `--help` alone prints the argument list.
+
+   ```sh
+   umask 077
+   forward/bin/python -IB /opt/avibe/source/scripts/context_rewrite_guest.py \
+     --commit SHA --version VERSION --owner OWNER --simulate-flip \
+     --route ROUTE --model MODEL --reasoning-effort low --base-url HTTPS_BASE >ROUTE.out 2>ROUTE.err
+   echo $?
+   ```
+
+   Keep both files private. Standard output is JSON Lines: a fixture path,
+   route and simulation flag first, then a `route`, `case`, `status: ANSWER`
+   and `wire_sha256` per success. On failure look for `status: STOP`, `stage`
+   and, if known, `case`. Early refusals have no fixture. The probe suppresses
+   diagnostics on stderr; treat unexpected output as a failure.
+
+   Each invocation creates a private fixture under `/tmp` and five independent
+   Sessions. `--simulate-flip` first verifies the shipped refusal, then patches
+   only the in-process Save handler for the single save in each case. Omit it
+   for the enabled candidate. Neither the wheel nor a service is changed.
+   The probe lists, inspects, previews and saves, checks the automatic point,
+   original rows, masks and reloaded projection, then sends **that history**
+   through the installed provider adapter with a synthetic prompt. No live
+   tools, agent dispatch, product prompt or gateway is under test. Two extra
+   calls seed history. The assistant case requires a signed reply that stays
+   intact beside the edited message. The tool case requests one native call,
+   never executes it, and edits its canned result. Any returned signatures
+   must survive storage and replay. That makes seven POSTs per route.
+5. **Pass:** exit zero, five `ANSWER` rows and confirmation by the release
+   lead from provider or relay logs that all seven POSTs reached the agreed
+   model. Record the confirmation per route; argument labels are not evidence.
+   Each `ANSWER` requires one completed edited POST and a normal
+   stop with **only the expected random code** as answer text. The question
+   does not supply it. Deletion removes a conflicting later code; the other
+   cases add or replace the code. HTTP success, a preview, empty text, another
+   tool call, a wrong answer or a refusal never counts. The edited assistant
+   message's synthetic reasoning and signature must disappear.
+   The final wire must contain the code exactly once and no retired or private
+   marker. An unreachable provider, timeout (120 s overall per call), HTTP
+   error or redirect is a `STOP`, never a skip. The two setup calls run at
+   `seed`; each edited POST runs at `answer`.
+6. **Stop on damage or any failure.** A `STOP`, missing row, nonzero exit,
+   unexpected mutation or uncertain route blocks the flip. Keep prior answers
+   in the record and mark unattempted cells `not run`. Do not retry, switch
+   endpoints, advance to another route or repair the fixture. A new attempt
+   requires the lead's approval, a new slug and a new fixture. Keep the guest
+   held and report stage, case, exit code and private fixture path if available.
+   Keep all bodies, signatures, logs and databases private. After evidence
+   is accepted, check the hold, release it and delete only this disposable
+   worktree using the runner. Confirm deletion with `reconcile`.
+
+### Outcome record — not run
+
+Copy this header into the **private** release record for each route and mode.
+Keep full wire digests and the evidence files there. Never paste requests,
+answers, private paths or provider logs into this plan.
+
+| Mode | UTC date / operator | Commit / wheel version / SHA-256 | Route / model / protocol / effort | Exit | Evidence files / fixture | Serving route confirmed by / reference |
+| --- | --- | --- | --- | --- | --- | --- |
+| pending | pending | pending | pending | pending | pending | pending |
+
+In the public table record only `ANSWER` with the first 12 hex digits of the
+edited wire SHA-256, `STOP` with its stage, or `not run`. Dormant uses
+`--simulate-flip`; enabled omits it. Both require real providers.
+
+| Saved change | Dormant Claude | Dormant GPT | Dormant Gemini | Enabled Claude | Enabled GPT | Enabled Gemini |
+| --- | --- | --- | --- | --- | --- | --- |
+| Delete a middle unit | pending | pending | pending | pending | pending | pending |
+| Edit assistant text; drop reasoning | pending | pending | pending | pending | pending | pending |
+| Insert the first user message | pending | pending | pending | pending | pending | pending |
+| Insert adjacent assistant messages | pending | pending | pending | pending | pending | pending |
+| Edit the result of a tool pair | pending | pending | pending | pending | pending | pending |
