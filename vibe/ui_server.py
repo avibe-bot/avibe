@@ -2661,7 +2661,11 @@ def enforce_remote_access_cookie():
         g.authorization_context = instance_owner_context()
         return None
     non_recovering_status_read = request.method == "GET" and request.path == "/api/vault/agent/status"
-    config = _load_remote_access_config(recover=not non_recovering_status_read)
+    config = (
+        _load_remote_access_config(recover=False)
+        if non_recovering_status_read
+        else _load_remote_access_config()
+    )
     if request.path == "/remote/claim/callback":
         # Never route a credential-bearing callback through ordinary login's `next` URL.
         from vibe.personal_claim_client import local_origin
