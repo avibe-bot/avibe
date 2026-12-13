@@ -3676,7 +3676,7 @@
       },
       "restorePoints": {
         "title": "Restore points",
-        "description": "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did.",
+        "description": "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did. After you return a conversation to a restore point, an older version of Avibe can open it but can't continue it; upgrade again and it works as before. Nothing is lost.",
         "loadFailed": "Could not load restore points setting. Try again.",
         "saveFailed": "Couldn't save restore points setting. Try again."
       },
