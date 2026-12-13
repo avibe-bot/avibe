@@ -3,6 +3,7 @@
 // named senders of an Organization instance's shared transcript, a message the reader just sent (on
 // screen at once as sending, then the server's row in its place), what waits for a Bot's Turn with
 // "Hide details" on and off, and the phone app drawn edge to edge.
+import { MIGRATING_SERVICE_READINESS } from '@/lib/useServiceReadiness';
 import { frames } from '../../frame';
 import { IOS_APP_CAPABILITIES, IPHONE_17_PRO, botConversationApi, demoBots, viewer } from '../../shell/fixtures';
 import { UNANSWERED } from '../../shell/network';
@@ -290,6 +291,32 @@ const designFrames = frames([
     status: 'shipped',
     route: chatRoute(bot.id),
     fixtures: botWaiting(false),
+    render: chatPhone,
+  },
+  {
+    name: 'database-migrating',
+    title: '会话 · 正在更新数据库',
+    width: 1200,
+    height: 800,
+    status: 'shipped',
+    route: chatRoute(),
+    fixtures: chatFixtures({
+      messages,
+      extra: { status: { state: 'starting' }, readiness: MIGRATING_SERVICE_READINESS },
+    }),
+    render: chatDesktop,
+  },
+  {
+    name: 'database-migrating-phone',
+    title: '会话 · 正在更新数据库 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: chatRoute(),
+    fixtures: chatFixtures({
+      messages,
+      extra: { status: { state: 'starting' }, readiness: MIGRATING_SERVICE_READINESS },
+    }),
     render: chatPhone,
   },
   {

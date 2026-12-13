@@ -26,6 +26,30 @@ const designFrames = frames([
     ),
   },
   {
+    name: 'database-migrating',
+    title: '会话 · 正在更新数据库',
+    width: 760,
+    height: 120,
+    status: 'shipped',
+    render: () => (
+      <div className="px-4">
+        <ChatOfflineNotice migrating />
+      </div>
+    ),
+  },
+  {
+    name: 'database-migrating-phone',
+    title: '会话 · 正在更新数据库 · 手机',
+    width: 390,
+    height: 120,
+    status: 'shipped',
+    render: () => (
+      <div className="px-3">
+        <ChatOfflineNotice migrating />
+      </div>
+    ),
+  },
+  {
     name: 'history-gap',
     title: '会话 · 离线 · 本机保存的历史到此为止',
     width: 760,

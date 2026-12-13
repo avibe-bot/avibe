@@ -412,3 +412,34 @@ it('shows the single paused auto-update sentence in en and zh with the Update bu
   expect(offSubjects.alex.getByText(en.update.status.available)).toBeTruthy();
   expect(offSubjects.alex.getByRole('button', { name: 'Update alex' })).toBeTruthy();
 });
+
+it('shows neutral starting state and the exact shared database_migrating sentence in en and zh', async () => {
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel
+      model={instance({}, { migrating: true })}
+      actions={{ check: { run: () => {}, disabled: true }, update: { run: () => {}, disabled: true } }}
+    />
+  </I18nextProvider>);
+  const enStatus = screen.getByRole('status');
+  expect(enStatus.textContent).toContain(en.common.starting);
+  expect(enStatus.textContent).toContain(en.common.databaseMigrating);
+  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+  cleanup();
+
+  await i18n.changeLanguage('zh');
+  try {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({}, { migrating: true })}
+        actions={{ check: { run: () => {}, disabled: true }, update: { run: () => {}, disabled: true } }}
+      />
+    </I18nextProvider>);
+    const zhStatus = screen.getByRole('status');
+    expect(zhStatus.textContent).toContain(zh.common.starting);
+    expect(zhStatus.textContent).toContain(zh.common.databaseMigrating);
+    expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+});

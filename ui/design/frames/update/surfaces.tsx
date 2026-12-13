@@ -260,6 +260,52 @@ export function AutoUpdatePausedFrame({
   );
 }
 
+/** Standalone or host Runtime currently updating its database during startup: neutral starting state with the shared sentence. */
+export function DatabaseMigratingFrame({
+  info,
+  checkedAt,
+  phone = false,
+}: {
+  info: VersionInfo;
+  checkedAt: string;
+  phone?: boolean;
+}) {
+  const model = modelFromRuntime(info, {
+    checking: false,
+    installing: false,
+    restarting: false,
+    migrating: true,
+    result: null,
+    prereleases: info.prereleases ?? false,
+    autoUpdate: info.auto_update ?? true,
+    checkedAt,
+  });
+  const actions: UpdatePanelActions = {
+    check: { run: () => {}, disabled: true },
+    setPrereleases: () => {},
+    setAutoUpdate: () => {},
+    settingsBusy: true,
+    close: () => {},
+  };
+  if (phone) {
+    return (
+      <div className="relative h-full bg-background">
+        <div className="absolute inset-0 bg-foreground/10" aria-hidden="true" />
+        <div className="absolute inset-x-3 top-[calc(4.5rem+env(safe-area-inset-top))] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+          <UpdatePanel model={model} actions={actions} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full items-start justify-center bg-background p-6 text-foreground">
+      <Popover>
+        <UpdatePanel model={model} actions={actions} />
+      </Popover>
+    </div>
+  );
+}
+
 /** Desktop two-subject panel showing a remote standalone Windows pip instance beside this computer's desktop app. */
 export function RemoteSelfUpdateBlockedSubjectsFrame({
   lang,

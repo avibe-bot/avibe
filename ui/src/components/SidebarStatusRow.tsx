@@ -70,31 +70,46 @@ export function StatusDot({ tone, label }: { tone: 'running' | 'stopped' | 'conn
   );
 }
 
-/** The Web's status: whether this Avibe is running. */
-export function RunningStatus({ running }: { running: boolean }) {
+/** The Web's status: whether this Avibe is running, starting, or stopped. */
+export function RunningStatus({
+  running,
+  starting = false,
+}: {
+  running: boolean;
+  starting?: boolean;
+}) {
   const { t } = useTranslation();
-  const label = t(running ? 'common.running' : 'common.stopped');
+  const tone = running ? 'running' : starting ? 'connecting' : 'stopped';
+  const label = t(running ? 'common.running' : starting ? 'common.starting' : 'common.stopped');
   return (
     <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
-      <StatusGlyph label={label}><StatusDot tone={running ? 'running' : 'stopped'} /></StatusGlyph>
+      <StatusGlyph label={label}><StatusDot tone={tone} /></StatusGlyph>
       <span className="truncate">{label}</span>
     </span>
   );
 }
 
-/** Reason the service refused to start, shown directly beneath "Stopped" in the sidebar and phone drawer. */
+/** Notice shown directly beneath the service status in the sidebar and phone drawer
+ *  (e.g. startup refusal in warning tone, or database migration in neutral tone). */
 export function SidebarStatusNotice({
   message,
   action,
+  tone = 'warning',
 }: {
   message: string;
   action?: ReactNode;
+  tone?: 'warning' | 'neutral';
 }) {
+  const isNeutral = tone === 'neutral';
   return (
     <div
-      role="alert"
-      data-startup-refusal
-      className="flex flex-col items-start gap-2 rounded-md border border-gold/40 bg-gold/[0.08] px-2.5 py-2 text-[11px] leading-relaxed text-foreground"
+      role={isNeutral ? 'status' : 'alert'}
+      data-startup-refusal={isNeutral ? undefined : ''}
+      data-database-migrating={isNeutral ? '' : undefined}
+      className={cn(
+        'flex flex-col items-start gap-2 rounded-md border px-2.5 py-2 text-[11px] leading-relaxed text-foreground',
+        isNeutral ? 'border-edge bg-surface-2' : 'border-gold/40 bg-gold/[0.08]',
+      )}
     >
       <p className="w-full break-words [overflow-wrap:anywhere]">{message}</p>
       {action}

@@ -532,8 +532,7 @@
       "@typescript-eslint/no-explicit-any": 3
     },
     "src/context/StatusProvider.tsx": {
-      "@typescript-eslint/no-explicit-any": 1,
-      "no-useless-assignment": 1
+      "@typescript-eslint/no-explicit-any": 1
     },
     "src/context/ToastProvider.tsx": {
       "avibe/localized-user-text": 1

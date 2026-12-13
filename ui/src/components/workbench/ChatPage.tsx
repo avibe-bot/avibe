@@ -76,6 +76,7 @@ import { ImageViewerProvider } from '../ui/image-viewer';
 import { FileViewerProvider } from '../ui/file-viewer';
 import { MediaSessionContext } from '../ui/media-session-context';
 import { ChatOfflineNotice } from './ChatOfflineState';
+import { useObservedServiceReadiness } from '../../lib/useServiceReadiness';
 import { readLocalStoreAround, readLocalStoreOlder } from '../../lib/localStore';
 import { VaultApprovalFloat, VaultChatRequests } from '../ui/vault-chat-requests';
 import { VaultProvisionDialogProvider } from '../ui/vault-request-card';
@@ -2418,6 +2419,16 @@ export const ChatPage: React.FC = () => {
       if (requestIsCurrent()) setLoading(false);
     }
   }, [api, sessionId, markWorking, scheduleActivityRefresh, refreshSessionRow, beginTranscriptSnapshotRead, beginQueueSnapshotRead, installServerSession, beginChatSnapshotBootstrap, showQueuedSends, isSavedChatPainted, whenChatSnapshotRead, setOfflineSessionId, setCachedBootstrapConfig]);
+  const { migrating: serviceMigrating } = useObservedServiceReadiness();
+  const wasMigratingRef = useRef(serviceMigrating);
+  useEffect(() => {
+    const finished = wasMigratingRef.current && !serviceMigrating;
+    wasMigratingRef.current = serviceMigrating;
+    if (finished && sessionId && (offlineSessionIdRef.current === sessionId || failedBootstrapSessionId === sessionId)) {
+      retryBootstrapRef.current();
+    }
+  }, [serviceMigrating, sessionId, failedBootstrapSessionId]);
+
   useEffect(() => {
     retryBootstrapRef.current = () => { void refresh(); };
   }, [refresh]);
@@ -4347,9 +4358,13 @@ export const ChatPage: React.FC = () => {
           <ArrowLeft className="size-3.5" />
           {t('chat.back')}
         </button>
-        <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
-          {error ?? t('chat.notFound')}
-        </div>
+        {serviceMigrating ? (
+          <ChatOfflineNotice migrating />
+        ) : (
+          <div className="rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
+            {error ?? t('chat.notFound')}
+          </div>
+        )}
       </div>
     );
   }
@@ -4543,12 +4558,14 @@ export const ChatPage: React.FC = () => {
             onClose={chatFind.closeFind}
           />
         )}
-        {error && (
+        {error && !serviceMigrating && (
           <div role="alert" className="motion-appear mx-auto mt-3 w-full max-w-[1080px] break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             {error}
           </div>
         )}
-        {offlineSessionId === sessionId && <ChatOfflineNotice />}
+        {(serviceMigrating || offlineSessionId === sessionId) && (
+          <ChatOfflineNotice migrating={serviceMigrating} />
+        )}
         <ToolRewriteProvider
           bootstrapConfig={cachedBootstrapConfig}
           isOwner={Boolean(capabilities.is_instance_owner && !readerProvisional)}

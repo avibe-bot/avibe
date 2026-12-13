@@ -1005,3 +1005,121 @@ describe('AuthGuard setup access parity (AUTH-SETUP-405)', () => {
     expect(api.mutateConfig).not.toHaveBeenCalled();
   });
 });
+
+describe('AuthGuard during service startup and database migration', () => {
+  const localOwner = {
+    remote: false as const,
+    instance_kind: 'personal' as const,
+    instance_role: 'owner' as const,
+    capabilities: OWNER_INSTANCE_CAPABILITIES,
+  };
+  const jsonRes = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  const renderRoutes = () => render(
+    <MemoryRouter initialEntries={['/']}>
+      <Routes>
+        <Route path="/setup" element={<div>setup wizard</div>} />
+        <Route path="/*" element={<AuthGuard><div>protected shell</div></AuthGuard>} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  it('never routes a 503 database_migrating response to /setup and enters the shell once migration finishes', async () => {
+    vi.useFakeTimers();
+    let migrating = true;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/health') {
+        return jsonRes(migrating ? { status: 'ok', phase: 'database_migrating' } : { status: 'ok' }, 200);
+      }
+      if (url === '/ready') {
+        return migrating
+          ? jsonRes({ schema_version: 1, product: 'avibe', ready: false, code: 'database_migrating' }, 503)
+          : jsonRes({ schema_version: 1, product: 'avibe', ready: true }, 200);
+      }
+      return jsonRes({ state: migrating ? 'starting' : 'running' }, 200);
+    });
+    const migratingError = Object.assign(new Error('Database migrating'), { status: 503, code: 'database_migrating' });
+    api.getAuthSession
+      .mockRejectedValueOnce(migratingError)
+      .mockRejectedValueOnce(migratingError)
+      .mockResolvedValue(localOwner);
+    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
+
+    renderRoutes();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('setup wizard')).toBeNull();
+    expect(screen.getByRole('status')).toBeTruthy();
+    expect(screen.getByText('common.databaseMigrating')).toBeTruthy();
+
+    // Still migrating after 2 s: stays out of /setup.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.queryByText('setup wizard')).toBeNull();
+    expect(screen.getByText('common.databaseMigrating')).toBeTruthy();
+
+    // Migration finishes -> automatically re-checks and mounts the protected shell.
+    migrating = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('protected shell')).toBeTruthy();
+    expect(screen.queryByText('setup wizard')).toBeNull();
+    fetchSpy.mockRestore();
+  });
+
+  it('keeps a generic 503/network failure out of /setup when GET /health reports phase=database_migrating and rechecks when phase clears even if /ready is 401', async () => {
+    vi.useFakeTimers();
+    let migrating = true;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/health') {
+        return jsonRes(migrating ? { status: 'ok', phase: 'database_migrating' } : { status: 'ok' }, 200);
+      }
+      return jsonRes({ error: 'unauthorized' }, 401);
+    });
+    const generic503 = Object.assign(new Error('Service Unavailable'), { status: 503 });
+    api.getAuthSession
+      .mockRejectedValueOnce(generic503)
+      .mockRejectedValueOnce(generic503)
+      .mockResolvedValue(localOwner);
+    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
+
+    renderRoutes();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('common.databaseMigrating')).toBeTruthy();
+    expect(screen.queryByText('setup wizard')).toBeNull();
+
+    // Once /health clears phase (while /ready and /status still return 401), AuthGuard re-runs.
+    migrating = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('protected shell')).toBeTruthy();
+    expect(screen.queryByText('setup wizard')).toBeNull();
+    fetchSpy.mockRestore();
+  });
+
+  it('still routes a truly unconfigured instance (setup_state.needs_setup=true) to /setup', async () => {
+    api.getAuthSession.mockResolvedValue(localOwner);
+    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: true } });
+
+    renderRoutes();
+    expect(await screen.findByText('setup wizard')).toBeTruthy();
+  });
+});

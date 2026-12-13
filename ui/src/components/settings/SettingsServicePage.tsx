@@ -17,13 +17,15 @@ import { consoleOriginAfterSave, formatListenAddress, isListenableHost } from '@
 import { applyAppTitle } from '@/lib/documentTitle';
 import { formatStartupRefusalMessage } from '@/lib/startupRefusal';
 import { useServiceControlAction } from '@/lib/useServiceControlAction';
+import { deriveReadinessFromStatus } from '@/lib/useServiceReadiness';
 
 // ui/design: settings/service/default. Two cards:
 // run control: header [16, 20] + value rows [12, 20] with bottom borders;
 // log file: single row card with title + value pill (read-only mono).
 export const SettingsServicePage: React.FC = () => {
   const { t } = useTranslation();
-  const { status } = useStatus();
+  const { status, readiness: contextReadiness } = useStatus();
+  const readiness = contextReadiness ?? deriveReadinessFromStatus(status);
   const { runAction, isPending } = useServiceControlAction();
   const api = useApi();
   const navigate = useNavigate();
@@ -55,7 +57,14 @@ export const SettingsServicePage: React.FC = () => {
   }, [api]);
 
   const isRunning = status.state === 'running';
-  const startupRefusalMessage = formatStartupRefusalMessage(status, t);
+  const isMigrating = !isRunning && readiness.migrating;
+  const isStarting = !isRunning && (
+    isMigrating
+    || readiness.state === 'restarting'
+    || status.state === 'starting'
+    || status.state === 'restarting'
+  );
+  const startupRefusalMessage = !isMigrating ? formatStartupRefusalMessage(status, t) : null;
   // Where the server listens decides who can reach this computer: the Owner's to change.
   const { capabilities } = useInstanceAuthorization();
   const canChangeListener = capabilities.is_instance_owner;
@@ -205,16 +214,22 @@ export const SettingsServicePage: React.FC = () => {
               'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-[0.14em]',
               isRunning
                 ? 'border-mint/30 bg-mint/[0.08] text-mint-ink'
-                : 'border-edge text-muted bg-field'
+                : isStarting
+                  ? 'border-edge bg-field text-foreground'
+                  : 'border-edge text-muted bg-field'
             )}
           >
             <span
               className={clsx(
                 'size-1.5 rounded-full',
-                isRunning ? 'bg-mint shadow-glow-dot-mint' : 'bg-muted'
+                isRunning
+                  ? 'bg-mint shadow-glow-dot-mint'
+                  : isStarting
+                    ? 'bg-gold shadow-glow-dot-gold'
+                    : 'bg-muted'
               )}
             />
-            {isRunning ? t('common.running') : t('common.stopped')}
+            {isRunning ? t('common.running') : isStarting ? t('common.starting') : t('common.stopped')}
           </span>
         }
       >
@@ -223,7 +238,15 @@ export const SettingsServicePage: React.FC = () => {
           tone={!controlMessage && startupRefusalMessage ? 'warning' : 'default'}
           description={
             controlMessage ||
-            (startupRefusalMessage ? (
+            (isMigrating ? (
+              <span
+                role="status"
+                data-database-migrating
+                className="block break-words [overflow-wrap:anywhere] text-foreground"
+              >
+                {t('common.databaseMigrating')}
+              </span>
+            ) : startupRefusalMessage ? (
               <span
                 role="alert"
                 data-startup-refusal
@@ -237,7 +260,7 @@ export const SettingsServicePage: React.FC = () => {
           }
           control={
             <div className="flex flex-wrap gap-2">
-              {!isRunning && (
+              {!isRunning && !isStarting && (
                 <ServiceStartButton
                   onBeforeStart={() => setControlMessage(null)}
                   onStartError={handleControlError}
@@ -260,7 +283,7 @@ export const SettingsServicePage: React.FC = () => {
                 variant="secondary"
                 size="xs"
                 onClick={() => void handleAction('restart')}
-                disabled={isPending}
+                disabled={isPending || isMigrating}
               >
                 <RotateCw className="size-3.5" strokeWidth={2.5} />
                 {t('common.restart')}

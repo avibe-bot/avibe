@@ -31,6 +31,7 @@ import { useHasOpenWindows } from '../context/WindowManagerContext';
 import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarStatusRow';
 import { ServiceStartButton } from './ServiceStartButton';
 import { formatStartupRefusalMessage } from '../lib/startupRefusal';
+import { deriveReadinessFromStatus } from '../lib/useServiceReadiness';
 import { lazyPage } from '../lib/lazyPage';
 import { withCopy } from '../i18n/surfaceCopy';
 import { useBots } from '../context/BotsContext';
@@ -257,19 +258,29 @@ const SidebarStatusFooter: React.FC<{
   canManageInstance: boolean;
 }> = ({ canReadInstance, canManageInstance }) => {
   const { t } = useTranslation();
-  const { status } = useStatus();
+  const { status, readiness: contextReadiness } = useStatus();
+  const readiness = contextReadiness ?? deriveReadinessFromStatus(status);
   const isRunning = status.state === 'running';
-  const startupRefusalNotice = formatStartupRefusalMessage(status, t);
+  const isMigrating = !isRunning && readiness.migrating;
+  const isStarting = !isRunning && (
+    isMigrating
+    || readiness.state === 'restarting'
+    || status.state === 'starting'
+    || status.state === 'restarting'
+  );
+  const startupRefusalNotice = !isMigrating ? formatStartupRefusalMessage(status, t) : null;
   return (
     <SidebarStatusRow
-      status={<RunningStatus running={isRunning} />}
+      status={<RunningStatus running={isRunning} starting={isStarting} />}
       version={canReadInstance ? (
         <OptionalChromeSlot onReset={LazyVersionBadge.reset}>
           <LazyVersionBadge openUpward />
         </OptionalChromeSlot>
       ) : null}
       notice={
-        startupRefusalNotice ? (
+        isMigrating ? (
+          <SidebarStatusNotice tone="neutral" message={t('common.databaseMigrating')} />
+        ) : startupRefusalNotice ? (
           <SidebarStatusNotice
             message={startupRefusalNotice}
             action={canManageInstance ? <ServiceStartButton /> : undefined}

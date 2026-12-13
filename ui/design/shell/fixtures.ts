@@ -3,6 +3,7 @@ import type { TranslationKey } from '@/i18n/types';
 import type { InboxSession, InstanceCapabilities, WorkbenchMessage, WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
 import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
+import type { ServiceReadiness } from '@/lib/useServiceReadiness';
 import type { Bot, BotAvatar, BotLimit, MainBotUnavailableCode } from '@/lib/bots';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
 
@@ -33,6 +34,8 @@ export interface WorkbenchFixtures {
   localSnapshotReader?: string;
   /** The service status the shell polls (`GET /status`), as the Status provider serves it. */
   status?: RuntimeStatus;
+  /** The service readiness the shell derives from `/health`, `/ready`, and `/status`. */
+  readiness?: ServiceReadiness;
   /** Active service control action in flight (e.g. 'start'), as StatusProvider exposes while a control call runs. */
   statusControlPending?: string | null;
   projects?: WorkbenchProject[];

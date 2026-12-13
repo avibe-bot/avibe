@@ -9,11 +9,12 @@ const apiFetch = vi.hoisted(() => vi.fn());
 vi.mock('../lib/apiFetch', () => ({ apiFetch }));
 
 const Consumer = ({ onControl }: { onControl?: (fn: ReturnType<typeof useStatus>['control']) => void }) => {
-  const { status, control, controlPending } = useStatus();
+  const { status, readiness, control, controlPending } = useStatus();
   onControl?.(control);
   return (
     <>
       <pre data-testid="status-json">{JSON.stringify(status)}</pre>
+      <pre data-testid="readiness-json">{JSON.stringify(readiness ?? null)}</pre>
       <span data-testid="control-pending">{controlPending ?? 'idle'}</span>
     </>
   );
@@ -126,5 +127,71 @@ describe('StatusProvider startup_refusal handling', () => {
       await pendingPromise;
     });
     expect(screen.getByTestId('control-pending').textContent).toBe('idle');
+  });
+
+  it('exposes readiness.migrating and keeps fast 2 s polling past 45 s until the service is running', async () => {
+    vi.useFakeTimers();
+    let migrating = true;
+    let statusCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/status') {
+        statusCalls += 1;
+        return new Response(JSON.stringify({ state: migrating ? 'starting' : 'running' }), { status: 200 });
+      }
+      if (url === '/health') {
+        return new Response(
+          JSON.stringify(migrating ? { status: 'ok', phase: 'database_migrating' } : { status: 'ok' }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ready: !migrating }), { status: migrating ? 503 : 200 });
+    });
+
+    try {
+      render(
+        <StatusProvider>
+          <Consumer />
+        </StatusProvider>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(JSON.parse(screen.getByTestId('readiness-json').textContent || '{}')).toMatchObject({
+        state: 'migrating',
+        migrating: true,
+      });
+      expect(statusCalls).toBe(1);
+
+      // Polls every 2 s past the old 45 s window (60 s = 30 polls).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(statusCalls).toBeGreaterThanOrEqual(30);
+
+      // Service recovers -> transitions to ready within 2 s, then drops to 30 s idle polling.
+      migrating = false;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(JSON.parse(screen.getByTestId('readiness-json').textContent || '{}')).toMatchObject({
+        state: 'ready',
+        migrating: false,
+      });
+      const callsAtReady = statusCalls;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(29_000);
+      });
+      expect(statusCalls).toBe(callsAtReady);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(statusCalls).toBe(callsAtReady + 1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

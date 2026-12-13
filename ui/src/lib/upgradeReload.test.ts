@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   scheduleUpgradeReload,
   UPGRADE_RELOAD_DELAY_MS,
+  UPGRADE_RELOAD_MIGRATING_RECHECK_MS,
 } from './upgradeReload';
 
 describe('scheduleUpgradeReload', () => {
@@ -17,6 +18,53 @@ describe('scheduleUpgradeReload', () => {
       expect(reload).not.toHaveBeenCalled();
 
       await vi.advanceTimersByTimeAsync(1);
+      expect(reload).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('pauses the 30 s blind reload while migrating and fires once migration ends', async () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    let migrating = true;
+    try {
+      scheduleUpgradeReload(
+        reload,
+        (callback, delayMs) => setTimeout(callback, delayMs),
+        {
+          isMigrating: () => migrating,
+          cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+        },
+      );
+
+      // Well past 30 s while migrating: reload stays paused.
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(reload).not.toHaveBeenCalled();
+
+      // Migration finishes: reload fires on the next recheck.
+      migrating = false;
+      await vi.advanceTimersByTimeAsync(UPGRADE_RELOAD_MIGRATING_RECHECK_MS);
+      expect(reload).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not pause when isMigrating is false', async () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    try {
+      scheduleUpgradeReload(
+        reload,
+        (callback, delayMs) => setTimeout(callback, delayMs),
+        {
+          isMigrating: () => false,
+          cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+        },
+      );
+
+      await vi.advanceTimersByTimeAsync(UPGRADE_RELOAD_DELAY_MS);
       expect(reload).toHaveBeenCalledOnce();
     } finally {
       vi.useRealTimers();

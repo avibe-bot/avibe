@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react';
+import type { ServiceReadiness } from '../lib/useServiceReadiness';
 
 export interface InsufficientDiskSpaceRefusal {
   kind: 'insufficient_disk_space';
@@ -16,10 +17,14 @@ export interface RuntimeStatus {
   [key: string]: any;
 }
 
-interface StatusContextType {
+export interface StatusContextType {
   status: RuntimeStatus;
   health: boolean;
+  /** Readiness state derived from /status, /health (`phase: database_migrating`), and /ready. */
+  readiness?: ServiceReadiness;
   refreshStatus: () => Promise<RuntimeStatus | null>;
+  /** Wake the poller at fast cadence right after an upgrade/restart trigger. */
+  notifyRestarting?: () => void;
   control: (action: string, payload?: any) => Promise<any>;
   /** Active service control action in flight (e.g. 'start', 'stop', 'restart'), shared across Settings and sidebar controls. */
   controlPending?: string | null;

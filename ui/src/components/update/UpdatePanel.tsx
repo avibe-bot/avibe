@@ -113,6 +113,8 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
       return { tone: 'info', spin: true, title: t('update.status.installing') };
     case 'restarting':
       return { tone: 'info', spin: true, title: t(host ? 'update.status.restartingHost' : 'update.status.restarting') };
+    case 'database-migrating':
+      return { tone: 'neutral', spin: true, title: t('common.starting'), detail: t('common.databaseMigrating') };
     case 'restart-blocked':
       return { tone: 'warning', title: t('update.status.restartBlocked') };
     case 'self-update-blocked':

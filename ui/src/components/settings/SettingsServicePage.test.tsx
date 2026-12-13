@@ -238,3 +238,25 @@ describe('startup disk-space refusal in Settings > Service', () => {
     );
   });
 });
+
+describe('database migrating state in Settings > Service', () => {
+  it('shows Starting, the exact shared sentence in en and zh, no Start button, and disabled Restart', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = { state: 'starting' } as typeof statusContext.status;
+
+    renderPage('en');
+    expect(await screen.findByText(en.common.starting)).toBeTruthy();
+    expect(screen.queryByText(en.common.stopped)).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe(en.common.databaseMigrating);
+    expect(screen.queryByRole('button', { name: en.common.start })).toBeNull();
+    expect((screen.getByRole('button', { name: en.common.restart }) as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+
+    renderPage('zh');
+    expect(await screen.findByText(zh.common.starting)).toBeTruthy();
+    expect(screen.queryByText(zh.common.stopped)).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe(zh.common.databaseMigrating);
+    expect(screen.queryByRole('button', { name: zh.common.start })).toBeNull();
+    expect((screen.getByRole('button', { name: zh.common.restart }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
