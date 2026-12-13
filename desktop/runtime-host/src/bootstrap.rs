@@ -25,7 +25,7 @@ pub const ORIGIN_ENV: &str = "AVIBE_DESKTOP_ORIGIN";
 pub const READY_TIMEOUT_ENV: &str = "AVIBE_DESKTOP_READY_TIMEOUT_SECONDS";
 
 /// Gap between readiness probes.
-pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 /// How long a starting Runtime has to answer `/ready`.
 ///
@@ -574,8 +574,9 @@ impl RuntimeHost {
     pub async fn bootstrap(&self, sink: &dyn StatusSink, trigger: BootstrapTrigger) -> BootstrapStatus {
         let run = self.launched_runtime().begin_run();
         publish(sink, BootstrapStatus::preparing());
-        let (origin, resolved_launcher) = match self.resolve_origin().await {
-            Ok(resolved) => resolved,
+        let (origin, resolved_launcher) = match self.resolve_for_bootstrap(run, sink, trigger).await {
+            Ok(BootstrapResolution::Adopted(status)) => return status,
+            Ok(BootstrapResolution::Endpoint(resolved)) => resolved,
             Err(error) => {
                 return publish(
                     sink,
@@ -943,20 +944,65 @@ impl RuntimeHost {
         !state.stopping && state.epoch == run
     }
 
-    async fn resolve_origin(&self) -> Result<(LoopbackOrigin, Option<Arc<dyn ResolvedRuntimeLauncher>>), LaunchError> {
+    async fn resolve_for_bootstrap(
+        &self,
+        run: u64,
+        sink: &dyn StatusSink,
+        trigger: BootstrapTrigger,
+    ) -> Result<BootstrapResolution, LaunchError> {
         if let Some(origin) = self.settings.origin_override.as_deref() {
             return LoopbackOrigin::parse(origin)
-                .map(|origin| (origin, None))
+                .map(|origin| BootstrapResolution::Endpoint((origin, None)))
                 .map_err(|_| LaunchError::InvalidOrigin);
         }
         let launcher = self.launcher.clone();
-        tokio::task::spawn_blocking(move || {
+        let (resolved, hint_origin) = tokio::task::spawn_blocking(move || {
             let resolved = launcher.resolve()?;
-            let origin = resolved.endpoint()?;
-            Ok((origin, Some(resolved)))
+            let hint_origin = resolved.fast_origin_hint();
+            Ok::<_, LaunchError>((resolved, hint_origin))
         })
         .await
-        .map_err(|_| LaunchError::EndpointOutput)?
+        .map_err(|_| LaunchError::EndpointOutput)??;
+
+        if let Some(hint_origin) = hint_origin {
+            let expected = resolved.expected_runtime_id();
+            let identified = expected.is_some();
+            let presence = self.probe.presence(&hint_origin, expected).await;
+            if can_fast_adopt(
+                &presence,
+                identified,
+                trigger,
+                cfg!(target_os = "macos"),
+                resolved.wants_runtime_replaced(),
+            ) {
+                if !self.receipt_run_current(run) {
+                    return Ok(BootstrapResolution::Adopted(publish(
+                        sink,
+                        receipt_invalid(&hint_origin, 1),
+                    )));
+                }
+                self.launched_runtime().observe(run, &presence, Some(&resolved));
+                resolved.record_bootstrap_event("endpoint.fast_path.adopted");
+                publish(sink, BootstrapStatus::probing(&hint_origin, 1));
+                let status = self
+                    .adopt(
+                        sink,
+                        &hint_origin,
+                        (run, 1),
+                        presence,
+                        Some(&resolved),
+                        BootstrapNoticeCode::Adopted,
+                    )
+                    .await;
+                return Ok(BootstrapResolution::Adopted(status));
+            }
+        }
+
+        let endpoint_launcher = resolved.clone();
+        let origin = tokio::task::spawn_blocking(move || endpoint_launcher.endpoint())
+            .await
+            .map_err(|_| LaunchError::EndpointOutput)??;
+        Ok(BootstrapResolution::Endpoint((origin, Some(resolved))))
     }
 
     /// Probes the origin, and records the answer only if `epoch`, read when
@@ -983,14 +1029,7 @@ impl RuntimeHost {
         notice: BootstrapNoticeCode,
     ) -> BootstrapStatus {
         let (run, attempt) = run_attempt;
-        if !self.receipt_run_current(run) {
-            return publish(sink, receipt_invalid(origin, attempt));
-        }
         let mine = matches!(presence, Presence::Mine { .. });
-        // Only this app's own Runtime proves which bundle is current.
-        if let Some(launcher) = launcher.filter(|_| mine).cloned() {
-            let _ = tokio::task::spawn_blocking(move || launcher.prune_superseded()).await;
-        }
         {
             let mut state = self.launched_runtime();
             if state.stopping || state.epoch != run {
@@ -1003,7 +1042,14 @@ impl RuntimeHost {
                 launcher: launcher.cloned(),
             });
         }
-        publish(sink, BootstrapStatus::ready(origin, attempt, notice))
+        let status = publish(sink, BootstrapStatus::ready(origin, attempt, notice));
+        // Only this app's own Runtime proves which bundle is current. Run
+        // superseded-tree deletion in the background so filesystem cleanup
+        // never delays Workbench navigation.
+        if let Some(launcher) = launcher.filter(|_| mine).cloned() {
+            drop(tokio::task::spawn_blocking(move || launcher.prune_superseded()));
+        }
+        status
     }
 
     /// Fences removal against a start or stop that is still running.
@@ -1195,6 +1241,35 @@ impl RuntimeHost {
             return true;
         }
         false
+    }
+}
+
+enum BootstrapResolution {
+    Adopted(BootstrapStatus),
+    Endpoint((LoopbackOrigin, Option<Arc<dyn ResolvedRuntimeLauncher>>)),
+}
+
+/// Whether `presence` observed at a config-derived hint origin can be adopted
+/// immediately without spawning `vibe desktop endpoint --json`.
+///
+/// On macOS, a launch or retry that finds this app's own bundled Runtime
+/// (`Presence::Mine { ready: true }`) must still let the CLI check whether
+/// that Runtime was left in another login session (`replace_runtime`).
+/// Recovery never hands over (`replaces_own` is false), non-macOS platforms
+/// never request login-session replacement, and an unmanaged or unowned
+/// Runtime is never replaced by this app.
+fn can_fast_adopt(
+    presence: &Presence,
+    identified: bool,
+    trigger: BootstrapTrigger,
+    is_macos: bool,
+    wants_runtime_replaced: bool,
+) -> bool {
+    match presence {
+        Presence::Unmanaged => true,
+        Presence::Foreign { ready: true, .. } => !identified,
+        Presence::Mine { ready: true } => !(wants_runtime_replaced || is_macos && trigger.allows_handover()),
+        _ => false,
     }
 }
 
@@ -2312,6 +2387,335 @@ mod tests {
         for rejected in ["", "0", "-1", "abc", "30s", "1e3", "601", "18446744073709551616"] {
             assert_eq!(parse_timeout(rejected), None, "override {rejected:?}");
         }
+    }
+
+    #[test]
+    fn can_fast_adopt_enforces_macos_handover_and_ownership_invariants() {
+        let foreign_ready = Presence::Foreign {
+            runtime_id: "a".repeat(64),
+            ready: true,
+        };
+        let foreign_unready = Presence::Foreign {
+            runtime_id: "a".repeat(64),
+            ready: false,
+        };
+        for trigger in [
+            BootstrapTrigger::Launch,
+            BootstrapTrigger::Retry,
+            BootstrapTrigger::Recovery,
+        ] {
+            for identified in [false, true] {
+                for is_macos in [false, true] {
+                    // Unmanaged Runtimes are never replaced by this app.
+                    assert!(can_fast_adopt(
+                        &Presence::Unmanaged,
+                        identified,
+                        trigger,
+                        is_macos,
+                        false
+                    ));
+                    // Foreign ready Runtimes are adopted only by unowned shells.
+                    assert_eq!(
+                        can_fast_adopt(&foreign_ready, identified, trigger, is_macos, false),
+                        !identified
+                    );
+                    // Own ready Runtime: macOS launch/retry must still ask CLI about login session.
+                    let expected_mine = !(is_macos && trigger.allows_handover());
+                    assert_eq!(
+                        can_fast_adopt(&Presence::Mine { ready: true }, identified, trigger, is_macos, false),
+                        expected_mine
+                    );
+                    assert!(!can_fast_adopt(
+                        &Presence::Mine { ready: true },
+                        identified,
+                        trigger,
+                        is_macos,
+                        true
+                    ));
+                    // Non-ready or absent presences never fast-adopt.
+                    for non_adoptable in [
+                        Presence::Mine { ready: false },
+                        foreign_unready.clone(),
+                        Presence::Migrating,
+                        Presence::Absent,
+                        Presence::Unknown,
+                    ] {
+                        assert!(!can_fast_adopt(&non_adoptable, identified, trigger, is_macos, false));
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct FastPathLauncher {
+        state: Arc<FastPathLauncherState>,
+    }
+
+    struct FastPathLauncherState {
+        hint: Option<LoopbackOrigin>,
+        runtime_id: Option<String>,
+        replace_on_endpoint: bool,
+        wants_replace: std::sync::atomic::AtomicBool,
+        endpoint_calls: AtomicUsize,
+        launch_calls: AtomicUsize,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl FastPathLauncher {
+        fn new(hint: Option<&str>, runtime_id: Option<&str>, replace_on_endpoint: bool) -> Self {
+            Self {
+                state: Arc::new(FastPathLauncherState {
+                    hint: hint.map(|raw| LoopbackOrigin::parse(raw).expect("hint origin")),
+                    runtime_id: runtime_id.map(str::to_owned),
+                    replace_on_endpoint,
+                    wants_replace: std::sync::atomic::AtomicBool::new(false),
+                    endpoint_calls: AtomicUsize::new(0),
+                    launch_calls: AtomicUsize::new(0),
+                    events: Mutex::new(Vec::new()),
+                }),
+            }
+        }
+
+        fn endpoint_calls(&self) -> usize {
+            self.state.endpoint_calls.load(Ordering::SeqCst)
+        }
+
+        fn launch_calls(&self) -> usize {
+            self.state.launch_calls.load(Ordering::SeqCst)
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.state.events.lock().expect("events").clone()
+        }
+    }
+
+    impl RuntimeLauncher for FastPathLauncher {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    impl ResolvedRuntimeLauncher for FastPathLauncher {
+        fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+            self.state.endpoint_calls.fetch_add(1, Ordering::SeqCst);
+            if self.state.replace_on_endpoint {
+                self.state.wants_replace.store(true, Ordering::SeqCst);
+            }
+            Ok(LoopbackOrigin::parse(ORIGIN).expect("test origin"))
+        }
+
+        fn fast_origin_hint(&self) -> Option<LoopbackOrigin> {
+            self.state.hint.clone()
+        }
+
+        fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+            self.state.launch_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchedRuntime {
+                pid: 4242,
+                watch: LaunchWatch::exited(LaunchExit::Started),
+            })
+        }
+
+        fn expected_runtime_id(&self) -> Option<&str> {
+            self.state.runtime_id.as_deref()
+        }
+
+        fn wants_runtime_replaced(&self) -> bool {
+            self.state.wants_replace.load(Ordering::SeqCst)
+        }
+
+        fn record_bootstrap_event(&self, event: &str) {
+            self.state.events.lock().expect("events").push(event.to_owned());
+        }
+    }
+
+    struct FixedProbe(Presence);
+
+    #[async_trait::async_trait]
+    impl HealthProbe for FixedProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            self.0.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_path_adopts_ready_unmanaged_runtime_without_running_endpoint_helper() {
+        for trigger in [
+            BootstrapTrigger::Launch,
+            BootstrapTrigger::Retry,
+            BootstrapTrigger::Recovery,
+        ] {
+            let launcher = FastPathLauncher::new(Some(ORIGIN), Some(&"b".repeat(64)), false);
+            let host = RuntimeHost::new(
+                Arc::new(FixedProbe(Presence::Unmanaged)),
+                Arc::new(launcher.clone()),
+                RuntimeHostSettings::default(),
+            );
+            let recorded = Recorded::default();
+
+            let status = host.bootstrap(&recorded, trigger).await;
+
+            assert_eq!(status.phase, BootstrapPhase::Ready, "{trigger:?}");
+            assert_eq!(status.notice.code, BootstrapNoticeCode::Adopted, "{trigger:?}");
+            assert_eq!(status.origin, ORIGIN);
+            assert_eq!(launcher.endpoint_calls(), 0, "{trigger:?}: must skip endpoint()");
+            assert_eq!(launcher.launch_calls(), 0);
+            assert!(!host.has_owned_runtime());
+            assert_eq!(
+                recorded.codes(),
+                [
+                    BootstrapNoticeCode::Preparing,
+                    BootstrapNoticeCode::Probing,
+                    BootstrapNoticeCode::Adopted,
+                ]
+            );
+            assert_eq!(launcher.events(), ["endpoint.fast_path.adopted"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_path_adopts_own_runtime_on_recovery_and_respects_macos_handover_check() {
+        let runtime_id = "b".repeat(64);
+
+        // Recovery never hands over, so fast-path adopts own Runtime even on macOS.
+        let recovery_launcher = FastPathLauncher::new(Some(ORIGIN), Some(&runtime_id), true);
+        let recovery_host = RuntimeHost::new(
+            Arc::new(MineProbe),
+            Arc::new(recovery_launcher.clone()),
+            RuntimeHostSettings::default(),
+        );
+        let recovery_status = recovery_host
+            .bootstrap(&DiscardStatus, BootstrapTrigger::Recovery)
+            .await;
+        assert_eq!(recovery_status.phase, BootstrapPhase::Ready);
+        assert_eq!(recovery_status.notice.code, BootstrapNoticeCode::Adopted);
+        assert_eq!(recovery_launcher.endpoint_calls(), 0);
+        assert!(recovery_host.has_owned_runtime());
+
+        // Launch with own Runtime: macOS must fall back to endpoint() to check
+        // `replace_runtime`; non-macOS adopts directly via fast path.
+        let launch_launcher = FastPathLauncher::new(Some(ORIGIN), Some(&runtime_id), true);
+        let launch_host = RuntimeHost::new(
+            Arc::new(MineProbe),
+            Arc::new(launch_launcher.clone()),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(1),
+                ready_timeout: Duration::from_secs(1),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        let launch_status = launch_host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        assert_eq!(launch_status.phase, BootstrapPhase::Ready);
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                launch_launcher.endpoint_calls(),
+                1,
+                "macOS Launch must check endpoint() for login-session replacement"
+            );
+            assert_eq!(launch_launcher.launch_calls(), 1);
+            assert_eq!(launch_status.notice.code, BootstrapNoticeCode::Ready);
+        } else {
+            assert_eq!(launch_launcher.endpoint_calls(), 0);
+            assert_eq!(launch_launcher.launch_calls(), 0);
+            assert_eq!(launch_status.notice.code, BootstrapNoticeCode::Adopted);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_path_falls_back_to_endpoint_when_hint_presence_is_not_adoptable() {
+        let runtime_id = "b".repeat(64);
+        for presence in [
+            Presence::Absent,
+            Presence::Unknown,
+            Presence::Migrating,
+            Presence::Mine { ready: false },
+            Presence::Foreign {
+                runtime_id: "a".repeat(64),
+                ready: true,
+            },
+        ] {
+            let launcher = FastPathLauncher::new(Some(ORIGIN), Some(&runtime_id), false);
+            let host = RuntimeHost::new(
+                Arc::new(FixedProbe(presence.clone())),
+                Arc::new(launcher.clone()),
+                RuntimeHostSettings {
+                    poll_interval: Duration::from_millis(1),
+                    ready_timeout: Duration::from_millis(5),
+                    ..RuntimeHostSettings::default()
+                },
+            );
+            let _ = host.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await;
+            assert_eq!(
+                launcher.endpoint_calls(),
+                1,
+                "non-adoptable presence {presence:?} must fall back to endpoint()"
+            );
+        }
+    }
+
+    /// Deleting superseded Runtime trees must not block `BootstrapPhase::Ready`
+    /// or Workbench navigation.
+    #[tokio::test]
+    async fn prune_superseded_runs_in_background_without_blocking_ready_navigation() {
+        struct BlockedPruneLauncher {
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl RuntimeLauncher for BlockedPruneLauncher {
+            fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+                unreachable!("wrapped in Arc launcher")
+            }
+        }
+        struct WrapBlockedPrune(Arc<BlockedPruneLauncher>);
+        impl RuntimeLauncher for WrapBlockedPrune {
+            fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+                Ok(Arc::new(self.0.clone()))
+            }
+        }
+        impl ResolvedRuntimeLauncher for Arc<BlockedPruneLauncher> {
+            fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+                Ok(LoopbackOrigin::parse(ORIGIN).expect("test origin"))
+            }
+            fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+                unreachable!("already ready")
+            }
+            fn expected_runtime_id(&self) -> Option<&str> {
+                Some("b")
+            }
+            fn prune_superseded(&self) {
+                let _ = self.entered.send(());
+                let _ = self.release.lock().expect("release channel").recv();
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked = Arc::new(BlockedPruneLauncher {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let host = RuntimeHost::new(
+            Arc::new(MineProbe),
+            Arc::new(WrapBlockedPrune(blocked)),
+            RuntimeHostSettings::default(),
+        );
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(2),
+            host.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery),
+        )
+        .await
+        .expect("bootstrap must publish Ready without waiting for prune_superseded");
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert_eq!(status.notice.code, BootstrapNoticeCode::Adopted);
+
+        // Confirm prune_superseded actually started in the background, then unblock it.
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .expect("watcher joins")
+            .expect("prune_superseded ran in background");
+        release_tx.send(()).expect("release blocked prune");
     }
 }
 

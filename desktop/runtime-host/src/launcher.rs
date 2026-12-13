@@ -128,6 +128,11 @@ const MAX_STDERR_TAIL_BYTES: usize = 4 * 1024;
 /// gone, and a diagnostic is worth waiting a moment for and nothing more.
 const STDERR_DRAIN: Duration = Duration::from_secs(2);
 const MAX_ENDPOINT_BYTES: u64 = 4096;
+const MAX_CONFIG_HINT_BYTES: u64 = 2 * 1024 * 1024;
+const AVIBE_HOME_ENV: &str = "AVIBE_HOME";
+const AVIBE_HOME_DIRNAME: &str = ".avibe";
+const LEGACY_HOME_DIRNAME: &str = ".vibe_remote";
+const DEFAULT_UI_SETUP_PORT: u16 = 5123;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -231,6 +236,17 @@ pub trait RuntimeLauncher: Send + Sync {
 /// spawned; readiness is decided by the presence probe.
 pub trait ResolvedRuntimeLauncher: Send + Sync {
     fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError>;
+
+    /// Best-effort loopback origin read directly from local Avibe config,
+    /// without spawning the Python `vibe desktop endpoint --json` helper.
+    ///
+    /// Used only to probe `/ready` for an already-running, immediately
+    /// adoptable Runtime. Any missing/unreadable config or non-adoptable
+    /// presence falls through to the authoritative [`endpoint`](Self::endpoint)
+    /// helper.
+    fn fast_origin_hint(&self) -> Option<LoopbackOrigin> {
+        None
+    }
 
     /// Fixed private Desktop protocol, not a general command builder. An origin-only
     /// launcher or an older implementation supplies no machine channel.
@@ -650,6 +666,11 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         self.wants_runtime_replaced
             .store(endpoint.replace_runtime, Ordering::SeqCst);
         Ok(endpoint.origin)
+    }
+
+    fn fast_origin_hint(&self) -> Option<LoopbackOrigin> {
+        let avibe_home = avibe_home_dir(env::var_os(AVIBE_HOME_ENV).as_deref(), home_dir().as_deref())?;
+        read_fast_origin_hint(&avibe_home.join("config").join("config.json"))
     }
 
     fn prepare_launch(&self) {
@@ -1265,6 +1286,133 @@ fn home_dir() -> Option<PathBuf> {
     env::var_os(key)
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
+}
+
+/// Resolves the Avibe home directory using the same precedence as
+/// `config/paths.py:get_vibe_remote_dir`.
+fn avibe_home_dir(avibe_home_env: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(custom) = avibe_home_env.filter(|value| !value.is_empty()) {
+        return expand_tilde_path(custom, home);
+    }
+    let home = home?;
+    let avibe_dir = home.join(AVIBE_HOME_DIRNAME);
+    if std::fs::symlink_metadata(&avibe_dir).is_ok() {
+        return Some(avibe_dir);
+    }
+    let legacy_dir = home.join(LEGACY_HOME_DIRNAME);
+    if std::fs::symlink_metadata(&legacy_dir).is_ok() {
+        return Some(legacy_dir);
+    }
+    Some(avibe_dir)
+}
+
+fn expand_tilde_path(raw: &OsStr, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(text) = raw.to_str() {
+        if text == "~" {
+            return home.map(Path::to_path_buf);
+        }
+        if let Some(rest) = text.strip_prefix("~/") {
+            return home.map(|dir| dir.join(rest));
+        }
+        #[cfg(windows)]
+        if let Some(rest) = text.strip_prefix("~\\") {
+            return home.map(|dir| dir.join(rest));
+        }
+        if text.starts_with('~') {
+            // `~otheruser/...` requires passwd lookup; defer to Python.
+            return None;
+        }
+        return Some(PathBuf::from(raw));
+    }
+    if raw.as_encoded_bytes().starts_with(b"~") {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn read_fast_origin_hint(config_path: &Path) -> Option<LoopbackOrigin> {
+    let file = std::fs::File::open(config_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_HINT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_CONFIG_HINT_BYTES {
+        return None;
+    }
+    fast_origin_hint_from_config_bytes(&bytes)
+}
+
+/// Parses `ui.setup_host` and `ui.setup_port` from `config.json` into the
+/// exact literal loopback origin `vibe/desktop_runtime.py:desktop_origin`
+/// builds, returning `None` for any invalid or ambiguous configuration so the
+/// caller falls back to `vibe desktop endpoint --json`.
+fn fast_origin_hint_from_config_bytes(bytes: &[u8]) -> Option<LoopbackOrigin> {
+    let payload: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let root = payload.as_object()?;
+    let ui = match root.get("ui") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(map)) => Some(map),
+        Some(_) => return None,
+    };
+
+    let setup_host = match ui.and_then(|map| map.get("setup_host")) {
+        None => "127.0.0.1",
+        Some(serde_json::Value::String(host)) => host.as_str(),
+        Some(_) => return None,
+    };
+
+    let setup_port = match ui.and_then(|map| map.get("setup_port")) {
+        None => DEFAULT_UI_SETUP_PORT,
+        Some(value) => {
+            let port = value.as_u64()?;
+            u16::try_from(port).ok().filter(|&port| port >= 1)?
+        }
+    };
+
+    let trimmed = setup_host.trim();
+    let normalized = if trimmed.is_empty() {
+        "127.0.0.1"
+    } else if let Some(inner) = trimmed.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        if inner.is_empty() {
+            return None;
+        }
+        inner
+    } else {
+        trimmed
+    };
+
+    let rendered_host = if normalized.eq_ignore_ascii_case("localhost") {
+        // When Avibe Cloud is enabled, `effective_ui_bind_host` resolves
+        // `localhost` via DNS to pick IPv4 vs IPv6; defer to Python unless
+        // cloud remote access is unambiguously disabled.
+        if !vibe_cloud_explicitly_disabled(root) {
+            return None;
+        }
+        "127.0.0.1"
+    } else if normalized == "*" {
+        "127.0.0.1"
+    } else if normalized.contains(':') {
+        "[::1]"
+    } else {
+        "127.0.0.1"
+    };
+
+    LoopbackOrigin::parse(&format!("http://{rendered_host}:{setup_port}")).ok()
+}
+
+fn vibe_cloud_explicitly_disabled(root: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let remote_access = match root.get("remote_access") {
+        None | Some(serde_json::Value::Null) => return true,
+        Some(serde_json::Value::Object(map)) => map,
+        Some(_) => return false,
+    };
+    let vibe_cloud = match remote_access.get("vibe_cloud") {
+        None | Some(serde_json::Value::Null) => return true,
+        Some(serde_json::Value::Object(map)) => map,
+        Some(_) => return false,
+    };
+    matches!(vibe_cloud.get("enabled"), None | Some(serde_json::Value::Bool(false)))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -3209,6 +3357,148 @@ mod tests {
             !START_ARGS.iter().any(|arg| arg.starts_with("--desktop-receipt")),
             "installed/attached launcher must never pass --desktop-receipt* flags: {START_ARGS:?}"
         );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn avibe_home_dir_matches_python_precedence() {
+        let root = scratch_dir("avibe-home-precedence");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).expect("home dir");
+
+        // Explicit AVIBE_HOME wins outright.
+        let custom = root.join("custom-home");
+        assert_eq!(
+            avibe_home_dir(Some(custom.as_os_str()), Some(&home)),
+            Some(custom.clone())
+        );
+        // Leading `~` and `~/` expand against `home`; `~otheruser` defers to Python.
+        assert_eq!(avibe_home_dir(Some(OsStr::new("~")), Some(&home)), Some(home.clone()));
+        assert_eq!(
+            avibe_home_dir(Some(OsStr::new("~/alt-avibe")), Some(&home)),
+            Some(home.join("alt-avibe"))
+        );
+        assert_eq!(avibe_home_dir(Some(OsStr::new("~otheruser/.avibe")), Some(&home)), None);
+
+        // Neither `.avibe` nor `.vibe_remote` exists -> defaults to `.avibe`.
+        assert_eq!(avibe_home_dir(None, Some(&home)), Some(home.join(AVIBE_HOME_DIRNAME)));
+
+        // Legacy `.vibe_remote` is chosen when `.avibe` is absent.
+        let legacy = home.join(LEGACY_HOME_DIRNAME);
+        std::fs::create_dir_all(&legacy).expect("legacy dir");
+        assert_eq!(avibe_home_dir(None, Some(&home)), Some(legacy));
+
+        // `.avibe` takes precedence once present.
+        let modern = home.join(AVIBE_HOME_DIRNAME);
+        std::fs::create_dir_all(&modern).expect("modern dir");
+        assert_eq!(avibe_home_dir(None, Some(&home)), Some(modern));
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn fast_origin_hint_parses_config_and_rejects_ambiguous_or_invalid_inputs() {
+        let accepted = [
+            ("{}", "http://127.0.0.1:5123"),
+            (r#"{"ui":null}"#, "http://127.0.0.1:5123"),
+            (r#"{"ui":{}}"#, "http://127.0.0.1:5123"),
+            (r#"{"ui":{"setup_host":"","setup_port":6123}}"#, "http://127.0.0.1:6123"),
+            (
+                r#"{"ui":{"setup_host":"127.0.0.1","setup_port":6123}}"#,
+                "http://127.0.0.1:6123",
+            ),
+            (
+                r#"{"ui":{"setup_host":"0.0.0.0","setup_port":6123}}"#,
+                "http://127.0.0.1:6123",
+            ),
+            (
+                r#"{"ui":{"setup_host":"*","setup_port":6123}}"#,
+                "http://127.0.0.1:6123",
+            ),
+            (
+                r#"{"ui":{"setup_host":"100.97.103.112","setup_port":6123}}"#,
+                "http://127.0.0.1:6123",
+            ),
+            (r#"{"ui":{"setup_host":"::1","setup_port":6123}}"#, "http://[::1]:6123"),
+            (
+                r#"{"ui":{"setup_host":"[::1]","setup_port":6123}}"#,
+                "http://[::1]:6123",
+            ),
+            (r#"{"ui":{"setup_host":"::","setup_port":6123}}"#, "http://[::1]:6123"),
+            (
+                r#"{"ui":{"setup_host":"fd7a:115c::1","setup_port":6123}}"#,
+                "http://[::1]:6123",
+            ),
+            (
+                r#"{"ui":{"setup_host":"localhost","setup_port":6123}}"#,
+                "http://127.0.0.1:6123",
+            ),
+            (
+                r#"{"ui":{"setup_host":"localhost","setup_port":6123},"remote_access":{"vibe_cloud":{"enabled":false}}}"#,
+                "http://127.0.0.1:6123",
+            ),
+            (
+                r#"{"ui":{"setup_host":"100.97.103.112","setup_port":6123},"remote_access":{"vibe_cloud":{"enabled":true}}}"#,
+                "http://127.0.0.1:6123",
+            ),
+            (
+                r#"{"ui":{"setup_host":"fd7a:115c::1","setup_port":6123},"remote_access":{"vibe_cloud":{"enabled":true}}}"#,
+                "http://[::1]:6123",
+            ),
+        ];
+        for (raw, expected) in accepted {
+            let parsed = fast_origin_hint_from_config_bytes(raw.as_bytes())
+                .unwrap_or_else(|| panic!("expected origin for {raw}"));
+            assert_eq!(parsed.as_str(), expected, "config {raw}");
+        }
+
+        let rejected = [
+            "",
+            "not json",
+            "[]",
+            r#"{"ui":"bad"}"#,
+            r#"{"ui":{"setup_host":null}}"#,
+            r#"{"ui":{"setup_host":123}}"#,
+            r#"{"ui":{"setup_host":"[]"}}"#,
+            r#"{"ui":{"setup_port":0}}"#,
+            r#"{"ui":{"setup_port":65536}}"#,
+            r#"{"ui":{"setup_port":-1}}"#,
+            r#"{"ui":{"setup_port":"5123"}}"#,
+            r#"{"ui":{"setup_port":true}}"#,
+            r#"{"ui":{"setup_port":null}}"#,
+            r#"{"ui":{"setup_port":5123.5}}"#,
+            // Shell UI dev port must never be adopted via fast path.
+            r#"{"ui":{"setup_host":"127.0.0.1","setup_port":1420}}"#,
+            // Ambiguous `localhost` under Avibe Cloud defers to Python DNS resolution.
+            r#"{"ui":{"setup_host":"localhost","setup_port":6123},"remote_access":{"vibe_cloud":{"enabled":true}}}"#,
+            r#"{"ui":{"setup_host":"localhost","setup_port":6123},"remote_access":{"vibe_cloud":{"enabled":"yes"}}}"#,
+            r#"{"ui":{"setup_host":"localhost","setup_port":6123},"remote_access":"bad"}"#,
+        ];
+        for raw in rejected {
+            assert!(
+                fast_origin_hint_from_config_bytes(raw.as_bytes()).is_none(),
+                "config {raw:?} must fall back to endpoint()"
+            );
+        }
+    }
+
+    #[test]
+    fn read_fast_origin_hint_handles_missing_valid_and_oversized_files() {
+        let root = scratch_dir("fast-origin-file");
+        let missing = root.join("missing.json");
+        assert!(read_fast_origin_hint(&missing).is_none());
+
+        let valid = root.join("config.json");
+        std::fs::write(&valid, r#"{"ui":{"setup_host":"[::1]","setup_port":5432}}"#).expect("write config");
+        assert_eq!(
+            read_fast_origin_hint(&valid).as_ref().map(LoopbackOrigin::as_str),
+            Some("http://[::1]:5432")
+        );
+
+        let oversized = root.join("oversized.json");
+        std::fs::write(&oversized, vec![b' '; MAX_CONFIG_HINT_BYTES as usize + 1]).expect("write oversized");
+        assert!(read_fast_origin_hint(&oversized).is_none());
 
         std::fs::remove_dir_all(root).ok();
     }
