@@ -370,7 +370,9 @@ def test_permissions_024_auto_resume_runs_under_the_requesting_caller(monkeypatc
         model=None,
         reasoning_effort=None,
     )
-    monkeypatch.setattr(st, "resolve_session_id_target", lambda session_id: target)
+    from core import scheduled_tasks_models
+
+    monkeypatch.setattr(scheduled_tasks_models, "resolve_session_id_target", lambda session_id: target)
     request_store = st.TaskExecutionStore(tmp_path / "task_requests")
     service = st.ScheduledTaskService(
         controller=SimpleNamespace(platform_settings_managers={}),
@@ -419,7 +421,9 @@ def test_permissions_024_a_local_requests_auto_resume_stays_local(monkeypatch, t
         model=None,
         reasoning_effort=None,
     )
-    monkeypatch.setattr(st, "resolve_session_id_target", lambda session_id: target)
+    from core import scheduled_tasks_models
+
+    monkeypatch.setattr(scheduled_tasks_models, "resolve_session_id_target", lambda session_id: target)
     request_store = st.TaskExecutionStore(tmp_path / "task_requests")
     service = st.ScheduledTaskService(
         controller=SimpleNamespace(platform_settings_managers={}),
