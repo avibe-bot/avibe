@@ -82,7 +82,7 @@ describe.each([
     botRepliesDesc: 'A Bot can answer you while it works, then carry on. Applies to every Bot.',
     botRepliesSaveFailed: "Couldn't save Bots reply while working. Try again.",
     restorePointsTitle: 'Restore points',
-    restorePointsDesc: 'Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did.',
+    restorePointsDesc: "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did. A conversation returned to a restore point can't continue on an older Avibe; upgrade again and it works. Nothing is lost.",
     restorePointsSaveFailed: "Couldn't save restore points setting. Try again.",
   },
   {
@@ -95,7 +95,7 @@ describe.each([
     botRepliesDesc: '伙伴干活时可以先回你一条，再接着做。对所有伙伴生效。',
     botRepliesSaveFailed: '没能保存伙伴中途回复设置，请重试。',
     restorePointsTitle: '存档点',
-    restorePointsDesc: '实验中：给对话保存存档点。只保存对话上下文，不包括文件、工作目录、Show Page 和命令做过的事。',
+    restorePointsDesc: '实验中：给对话保存存档点。只保存对话上下文，不包括文件、工作目录、Show Page 和命令做过的事。回到过存档点的对话在旧版 Avibe 里不能继续，升级后恢复，内容不丢。',
     restorePointsSaveFailed: '没能保存存档点设置，请重试。',
   },
 ])('Settings › Experimental ($lng)', ({ lng, title, use, onAll, missing, botRepliesTitle, botRepliesDesc, botRepliesSaveFailed, restorePointsTitle, restorePointsDesc, restorePointsSaveFailed }) => {
