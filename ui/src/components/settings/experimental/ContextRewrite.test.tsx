@@ -27,8 +27,9 @@ import {
 const apiFetch = vi.hoisted(() => vi.fn());
 const launchApp = vi.hoisted(() => vi.fn(async () => undefined));
 const authState = vi.hoisted(() => ({ remote: false }));
+const viewportState = vi.hoisted(() => ({ isDesktop: true }));
 vi.mock('@/lib/apiFetch', () => ({ apiFetch }));
-vi.mock('@/lib/useIsDesktop', () => ({ useIsDesktop: () => true }));
+vi.mock('@/lib/useIsDesktop', () => ({ useIsDesktop: () => viewportState.isDesktop }));
 vi.mock('@/apps/useAppLaunch', () => ({ useAppLaunch: () => launchApp }));
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => ({
@@ -659,5 +660,147 @@ describe('ContextRewritePage & SessionPicker UI', () => {
     expect(idleBtn.disabled).toBe(false);
     expect(busyBtn.disabled).toBe(true);
     await screen.findByText('运行中，暂不能改');
+  });
+
+  it('labels backend tool_result parts as tool result rather than assistant text', async () => {
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/sessions/ses_demo') {
+        return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: false,
+          blocks: [
+            {
+              id: 'blk_tp1',
+              kind: 'tool',
+              locked: false,
+              editable: true,
+              preview: 'search_web',
+              chars: 180,
+              estimated_tokens: 450,
+              tool_names: ['search_web'],
+              edited: false,
+            },
+          ],
+          count: 1,
+          next_offset: null,
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: false,
+          id: 'blk_tp1',
+          kind: 'tool',
+          parts: [
+            { type: 'toolCall', role: 'assistant', editable: false, name: 'search_web', arguments: { q: 'test' } },
+            { type: 'text', role: 'tool_result', editable: true, text: 'Raw search output' },
+          ],
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    renderEditor();
+    await screen.findByText('工具返回结果（可编辑）');
+    expect(screen.queryByText('伴随文字（可编辑）')).toBeNull();
+  });
+
+  it('preserves mobile back navigation when block detail fails without losing pending edits', async () => {
+    viewportState.isDesktop = false;
+
+    try {
+      apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+        if (path === '/api/sessions/ses_demo') {
+          return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+        }
+        if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: false,
+            blocks: [
+              {
+                id: 'blk_u1',
+                kind: 'user',
+                locked: false,
+                editable: true,
+                preview: 'First user question',
+                estimated_tokens: 120,
+                edited: false,
+              },
+              {
+                id: 'blk_u2',
+                kind: 'user',
+                locked: false,
+                editable: true,
+                preview: 'Second user question',
+                estimated_tokens: 140,
+                edited: false,
+              },
+            ],
+            count: 2,
+            next_offset: null,
+          });
+        }
+        if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { id?: string };
+          if (body.id === 'blk_u1') {
+            return jsonResponse({
+              ok: true,
+              base_head: 'head_1',
+              version_id: 'v1',
+              restore_points_enabled: true,
+              save_enabled: false,
+              id: 'blk_u1',
+              kind: 'user',
+              parts: [{ type: 'text', role: 'user', editable: true, text: 'First user question' }],
+            });
+          }
+          return jsonResponse({ ok: false, code: 'block_not_found' }, 404);
+        }
+        if (path === '/api/sessions/ses_demo/context-rewrite/preview-edit') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: false,
+            tokens: 810,
+            cost_usd: 0.02,
+            warnings: [],
+          });
+        }
+        return jsonResponse({ ok: false, code: 'not_found' }, 404);
+      });
+
+      renderEditor();
+      // Edit blk_u1 first, then navigate back to list.
+      fireEvent.click(await screen.findByText('First user question'));
+      const textarea = await screen.findByRole('textbox', { name: '改后文字' });
+      fireEvent.change(textarea, { target: { value: 'Edited first question' } });
+      fireEvent.click(screen.getByRole('button', { name: '返回' }));
+
+      // Open blk_u2 whose detail fails -> error pane renders with Back button and returns to list with edit preserved.
+      fireEvent.click(await screen.findByText('Second user question'));
+      await screen.findByText('上下文改写服务暂时不可用，请稍后重试。');
+      fireEvent.click(screen.getByRole('button', { name: '返回' }));
+
+      await screen.findByText('Edited first question');
+      await screen.findByText('Second user question');
+      expect(document.querySelector('[data-context-save-trigger]')).not.toBeNull();
+    } finally {
+      viewportState.isDesktop = true;
+    }
   });
 });

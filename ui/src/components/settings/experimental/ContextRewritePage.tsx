@@ -70,6 +70,7 @@ import {
 import {
   ContextEditPane,
   ContextEmptyPane,
+  ContextErrorPane,
   ContextInsertEditPane,
   ContextInsertPane,
   ContextLoadingPane,
@@ -1078,16 +1079,11 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
 
     if (activeDetailState.errorCode) {
       return (
-        <section className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-edge bg-surface/80 p-8 text-center">
-          <AlertCircle className="size-5 text-destructive-ink" aria-hidden="true" />
-          <p className="text-[13px] text-foreground">
-            {formatContextError(activeDetailState.errorCode, t)}
-          </p>
-          <Button type="button" variant="outline" size="xs" onClick={handleRefresh}>
-            <RefreshCw className="size-3.5" aria-hidden="true" />
-            {t('settings.experimental.contextRewrite.refresh')}
-          </Button>
-        </section>
+        <ContextErrorPane
+          message={formatContextError(activeDetailState.errorCode, t)}
+          onRetry={handleRefresh}
+          onBack={onBack}
+        />
       );
     }
 

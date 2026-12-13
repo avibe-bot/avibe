@@ -269,7 +269,7 @@ const DETAIL_TOOL_PAIR: ContextRewriteDetailResponse = {
     },
     {
       type: 'text',
-      role: 'toolResult',
+      role: 'tool_result',
       editable: true,
       text: [
         '# CloudDoc API 定价说明',

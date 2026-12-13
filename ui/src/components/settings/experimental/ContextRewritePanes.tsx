@@ -6,6 +6,7 @@ import clsx from 'clsx';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
+  AlertCircle,
   ArrowLeft,
   Bot,
   Check,
@@ -19,6 +20,7 @@ import {
   Lock,
   Plug,
   Plus,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -156,6 +158,36 @@ export const ContextLoadingPane: React.FC<{ onBack?: () => void }> = ({ onBack }
       <div className="flex flex-1 items-center justify-center gap-2 p-8 text-[13px] text-muted">
         <Loader2 className="size-4 animate-spin" aria-hidden="true" />
         <span>{t('settings.experimental.contextRewrite.loadingDetail')}</span>
+      </div>
+    </section>
+  );
+};
+
+export const ContextErrorPane: React.FC<{
+  message: string;
+  onRetry: () => void;
+  onBack?: () => void;
+}> = ({ message, onRetry, onBack }) => {
+  const { t } = useTranslation();
+  return (
+    <section className={clsx(CTX_GLASS_CARD, 'flex min-h-[260px] flex-1 flex-col overflow-hidden')}>
+      {onBack && (
+        <PaneHead
+          onBack={onBack}
+          left={
+            <span className="text-[13px] text-muted">
+              {t('common.back')}
+            </span>
+          }
+        />
+      )}
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <AlertCircle className="size-5 text-destructive-ink" aria-hidden="true" />
+        <p className="text-[13px] text-foreground">{message}</p>
+        <Button type="button" variant="outline" size="xs" onClick={onRetry}>
+          <RefreshCw className="size-3.5" aria-hidden="true" />
+          {t('settings.experimental.contextRewrite.refresh')}
+        </Button>
       </div>
     </section>
   );
@@ -627,7 +659,7 @@ export const ContextToolPairPane: React.FC<ContextToolPairPaneProps> = ({
               const currentText = partEdits[index] ?? originalText;
               const partChanged = currentText !== originalText;
               const canEdit = !readOnly && !deleted && part.editable;
-              const isResult = part.role === 'toolResult';
+              const isResult = part.role === 'tool_result';
 
               return (
                 <React.Fragment key={index}>
