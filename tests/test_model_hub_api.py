@@ -1642,6 +1642,79 @@ def test_runtime_ensure_dependency_resumes_model_hub_after_avault_reconcile(tmp_
 
     asyncio.run(run_stopped_before_recovery_case())
 
+    # Case 6: deferred INSTALLING start whose post-install start failed before avault repair must be retried,
+    # whereas a deferred start that already reached OK must not be restarted.
+    class DeferredStartAdapter(FakeAdapter):
+        def __init__(self, *, post_install_health: EngineHealth):
+            super().__init__()
+            self.post_install_health = post_install_health
+            self.first_start = True
+
+        async def start(self):
+            self.start_calls += 1
+            if self.first_start:
+                self.first_start = False
+                return EngineStatus(
+                    health=EngineHealth.INSTALLING,
+                    installed_version=None,
+                    verified=False,
+                    listen_host="127.0.0.1",
+                    listen_port=None,
+                    last_check_iso=None,
+                )
+            return EngineStatus(
+                health=EngineHealth.OK,
+                installed_version="v7.2.149",
+                verified=True,
+                listen_host="127.0.0.1",
+                listen_port=15132,
+                last_check_iso=None,
+            )
+
+        async def ensure_installed(self, *, force=False, offline=False):
+            self.ensure_calls.append(force)
+            self.ensure_offline_calls.append(offline)
+            return EngineEnsureResult(
+                status=EngineStatus(
+                    health=self.post_install_health,
+                    installed_version="v7.2.149",
+                    verified=True,
+                    listen_host="127.0.0.1",
+                    listen_port=15132 if self.post_install_health is EngineHealth.OK else None,
+                    last_check_iso=None,
+                ),
+                changed=False,
+            )
+
+    async def run_deferred_start_cases():
+        # Subcase 6a: deferred start did not reach OK -> runtime_ensure_dependency retries resume.
+        failed_adapter = DeferredStartAdapter(post_install_health=EngineHealth.NOT_STARTED)
+        service, _store, _ = _service(tmp_path / "case6a", failed_adapter)
+        await _recover_runtime(service)
+        assert failed_adapter.start_calls == 1
+        assert service._runtime_resume_deferred is True
+
+        await service.runtime_ensure_dependency(force=False, offline=False)
+        assert service._runtime_resume_task is not None
+        await asyncio.wait_for(service._runtime_resume_task, 1)
+        assert failed_adapter.start_calls == 2
+        assert service._runtime_resume_deferred is False
+        await service.stop()
+
+        # Subcase 6b: deferred start already reached OK -> runtime_ensure_dependency clears deferred, no retry.
+        ok_adapter = DeferredStartAdapter(post_install_health=EngineHealth.OK)
+        ok_service, _ok_store, _ = _service(tmp_path / "case6b", ok_adapter)
+        await _recover_runtime(ok_service)
+        assert ok_adapter.start_calls == 1
+        assert ok_service._runtime_resume_deferred is True
+
+        await ok_service.runtime_ensure_dependency(force=False, offline=False)
+        assert ok_service._runtime_resume_deferred is False
+        assert ok_adapter.start_calls == 1
+        await ok_service.stop()
+
+    asyncio.run(run_deferred_start_cases())
+
 
 def test_reenable_client_and_controller_rpc_forward_payload(monkeypatch):
     from core.handlers.model_hub.rpc import dispatch_model_hub_rpc

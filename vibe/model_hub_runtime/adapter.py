@@ -94,7 +94,11 @@ from vibe.model_hub_runtime.installer import (
     INSTALL_RECOVERY_TIMEOUT_REASON,
     InstallClaimTransition,
 )
-from vibe.model_hub_runtime.state import EngineStateError, EngineStateStore
+from vibe.model_hub_runtime.state import (
+    EngineCredentialHelperUnavailableError,
+    EngineStateError,
+    EngineStateStore,
+)
 from vibe.model_hub_runtime.supervisor import (
     EngineConfigLostError,
     EngineSupervisor,
@@ -1783,6 +1787,9 @@ class CLIProxyEngineAdapter:
                     if self.lifecycle._ready and self._withdrawal_deadline is None:
                         self._engine_admission.reopen()
                         self._withdrawal_deadline = None
+            except EngineCredentialHelperUnavailableError:
+                self._reopen_routine_admission_if_ready()
+                raise
             except asyncio.CancelledError:
                 self._reopen_routine_admission_if_ready()
                 raise

@@ -1812,6 +1812,7 @@ class ModelHubService:
         self._runtime_resume_task: asyncio.Task[None] | None = None
         self._runtime_resume_authorized = False
         self._runtime_resume_failed = False
+        self._runtime_resume_deferred = False
         self._runtime_resume_retry_requested = False
         self._runtime_resume_stopped = False
         self._background_discovery_task: asyncio.Task[None] | None = None
@@ -2637,6 +2638,7 @@ class ModelHubService:
         while True:
             self._runtime_resume_retry_requested = False
             self._runtime_resume_failed = False
+            self._runtime_resume_deferred = False
             try:
                 await self.reconcile_runtime_installation()
                 if not self.store.load().enabled:
@@ -2652,9 +2654,12 @@ class ModelHubService:
                         return
                     if not self.store.load().enabled:
                         return
-                    await self._engine_call(self.adapter.start())
+                    status = await self._engine_call(self.adapter.start())
                     self._runtime_resume_retry_requested = False
                     self._runtime_resume_failed = False
+                    self._runtime_resume_deferred = (
+                        getattr(status, "health", None) is EngineHealth.INSTALLING
+                    )
                 return
             except Exception:
                 if (
@@ -2700,6 +2705,7 @@ class ModelHubService:
                 logger.warning("Native takeover remains pending during shutdown")
         self._runtime_resume_stopped = True
         self._runtime_resume_failed = False
+        self._runtime_resume_deferred = False
         self._runtime_resume_retry_requested = False
         resume, self._runtime_resume_task = self._runtime_resume_task, None
         if resume is not None and not resume.done():
@@ -11093,10 +11099,14 @@ class ModelHubService:
                 offline=offline,
             )
             enabled = self.store.load().enabled
+            result_health = getattr(getattr(result, "status", None), "health", None)
+            if self._runtime_resume_deferred and result_health is EngineHealth.OK:
+                self._runtime_resume_deferred = False
             # Only retry a startup resume already authorized by custody recovery
             # (never bypass failed native migration recovery or start an idle
             # disabled runtime). Covers both UI startup reconcile and earlier
-            # controller-side avault repairs.
+            # controller-side avault repairs, as well as a deferred INSTALLING
+            # start whose post-install launch did not reach OK.
             if (
                 not offline
                 and self._runtime_resume_authorized
@@ -11106,7 +11116,10 @@ class ModelHubService:
                 task = self._runtime_resume_task
                 if task is not None and not task.done():
                     self._runtime_resume_retry_requested = True
-                elif self._runtime_resume_failed:
+                elif self._runtime_resume_failed or (
+                    self._runtime_resume_deferred
+                    and result_health not in {EngineHealth.OK, EngineHealth.INSTALLING}
+                ):
                     self._runtime_resume_task = asyncio.create_task(
                         self._resume_runtime_intent(),
                         name="model-hub-runtime-resume",
@@ -11132,6 +11145,9 @@ class ModelHubService:
             await self._prepare_engine_for_demand()
             status = await self._engine_call(self.adapter.start())
             self._runtime_resume_failed = False
+            self._runtime_resume_deferred = (
+                getattr(status, "health", None) is EngineHealth.INSTALLING
+            )
             return _runtime_payload(status, enabled=True)
 
     async def runtime_stop(self) -> dict:
@@ -11162,6 +11178,7 @@ class ModelHubService:
                 updated.runtime_default_applied = True
                 await self._save_projection_neutral(previous, updated)
                 self._runtime_resume_failed = False
+                self._runtime_resume_deferred = False
                 self._runtime_resume_retry_requested = False
                 return _runtime_payload(status, enabled=False)
 

@@ -1258,3 +1258,52 @@ def test_avault_unavailable_during_preflight_confirmation_does_not_quarantine_ge
     corrupt_journal = control_owner.journal.load()
     assert control_baseline["generation"]["asset_release_tag"] in corrupt_journal["quarantine"]
     assert corrupt_journal["blocked"] == "engine_rollback_failed"
+
+
+def test_recover_lifecycle_reopens_routine_admission_after_transient_avault_unavailable(tmp_path, monkeypatch):
+    """Interrupted restart hitting avault_unavailable during recovery must reopen routine admission."""
+    import asyncio
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.state import EngineCredentialHelperUnavailableError, EngineStateStore
+
+    owner, supervisor, baseline = owner_fixture(tmp_path, monkeypatch)
+    # Simulate an interrupted restart with run_intent=True pending in the journal.
+    value = owner.journal.load()
+    value["pending"] = {
+        "id": "a" * 32,
+        "old": baseline["generation"],
+        "candidate": baseline["generation"],
+        "run_intent": True,
+        "reason": "restart",
+    }
+    owner._save(value)
+    owner.recovered = False
+    owner._ready = False
+
+    real_ensure = supervisor.ensure_running
+    fail_once = {"flag": True}
+
+    def fail_on_recovery_start():
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise EngineCredentialHelperUnavailableError("API key credential is unavailable")
+        return real_ensure()
+
+    monkeypatch.setattr(supervisor, "ensure_running", fail_on_recovery_start)
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=EngineStateStore(tmp_path / "state"))
+
+    async def exercise():
+        with pytest.raises(EngineCredentialHelperUnavailableError):
+            await adapter.recover_lifecycle()
+        assert owner.recovered is True
+        assert owner._ready is True
+        assert adapter._engine_admission.reason is None
+        assert owner.journal.load()["quarantine"] == {}
+        assert owner.journal.load()["blocked"] is None
+
+        # Withdrawal fence must stay closed even if _reopen_routine_admission_if_ready is called.
+        adapter._engine_admission.close("engine_withdrawn")
+        assert adapter._reopen_routine_admission_if_ready() is False
+        assert adapter._engine_admission.reason == "engine_withdrawn"
+
+    asyncio.run(exercise())
