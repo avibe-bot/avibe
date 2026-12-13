@@ -343,14 +343,131 @@ def test_require_canonical_rejects_symlink_source(tmp_path, monkeypatch):
     real_img = _make_large_png(tmp_path / "real.png", (640, 480))
     link_img = tmp_path / "link.png"
     link_img.symlink_to(real_img)
-    assert media_derivatives.get_or_create_image_thumbnail(link_img, max_width=320, require_canonical=True) is None
+    with pytest.raises(media_derivatives.UnsafeMediaSourceError):
+        media_derivatives.get_or_create_image_thumbnail(link_img, max_width=320, require_canonical=True)
 
     monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
     real_vid = tmp_path / "real.mp4"
     real_vid.write_bytes(b"V" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024))
     link_vid = tmp_path / "link.mp4"
     link_vid.symlink_to(real_vid)
-    assert media_derivatives.get_or_create_video_preview(link_vid, require_canonical=True) is None
+    with pytest.raises(media_derivatives.UnsafeMediaSourceError):
+        media_derivatives.get_or_create_video_preview(link_vid, require_canonical=True)
+
+
+def test_lru_eviction_skips_pinned_derivative_until_released(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    cache_dir = media_derivatives._ensure_cache_dir()
+
+    pinned_file = cache_dir / "pinned.webp"
+    newest_file = cache_dir / "newest.webp"
+    pinned_file.write_bytes(b"p" * 150)
+    newest_file.write_bytes(b"n" * 150)
+
+    now = time.time()
+    os.utime(pinned_file, (now - 300, now - 300))
+    os.utime(newest_file, (now - 10, now - 10))
+
+    pinned = media_derivatives.pin_and_stat_derivative(pinned_file)
+    assert pinned is not None
+    _st, release = pinned
+
+    # While pinned, LRU eviction must not unlink pinned_file even when over cap.
+    media_derivatives._evict_cache_if_needed(cache_dir, keep_path=newest_file, max_bytes=160)
+    assert pinned_file.exists()
+    assert newest_file.exists()
+
+    # Once released, LRU eviction reclaims pinned_file cleanly.
+    release()
+    release()  # idempotent
+    media_derivatives._evict_cache_if_needed(cache_dir, keep_path=newest_file, max_bytes=160)
+    assert not pinned_file.exists()
+    assert newest_file.exists()
+
+
+def test_routes_fail_closed_when_source_swapped_to_symlink_after_auth(
+    tmp_path, monkeypatch, sqlite_schema_db_factory
+):
+    from vibe import ui_media_preview_routes
+
+    ui_server, engine, _home = _setup_media_app(tmp_path, monkeypatch, sqlite_schema_db_factory)
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    secret = tmp_path / "outside_secret.txt"
+    secret.write_text("TOP_SECRET_DATA", encoding="utf-8")
+
+    img_path = _make_large_png(tmp_path / "race_img.png", (640, 480))
+    vid_path = tmp_path / "race_vid.mp4"
+    vid_path.write_bytes(b"V" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024))
+    small_vid = tmp_path / "small_race.mp4"
+    small_vid.write_bytes(b"small-video")
+
+    with engine.begin() as conn:
+        scope_id = _seed_scope_and_session(conn)
+        img_tok = media_service.register(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            kind="image",
+            source="agent_reply",
+            local_path=str(img_path.resolve()),
+            file_name="race_img.png",
+            content_type="image/png",
+        )
+        vid_tok = media_service.register(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            kind="file",
+            source="agent_reply",
+            local_path=str(vid_path.resolve()),
+            file_name="race_vid.mp4",
+            content_type="video/mp4",
+        )
+        small_vid_tok = media_service.register(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            kind="file",
+            source="agent_reply",
+            local_path=str(small_vid.resolve()),
+            file_name="small_race.mp4",
+            content_type="video/mp4",
+        )
+
+    orig_thumb = ui_media_preview_routes.get_or_create_image_thumbnail
+    orig_preview = ui_media_preview_routes.get_or_create_video_preview
+
+    def _swap_before_thumb(path: Path, **kwargs):
+        path.unlink()
+        path.symlink_to(secret)
+        return orig_thumb(path, **kwargs)
+
+    def _swap_before_preview(path: Path, **kwargs):
+        path.unlink()
+        path.symlink_to(secret)
+        return orig_preview(path, **kwargs)
+
+    monkeypatch.setattr(ui_media_preview_routes, "get_or_create_image_thumbnail", _swap_before_thumb)
+    monkeypatch.setattr(ui_media_preview_routes, "get_or_create_video_preview", _swap_before_preview)
+
+    client = ui_server.app.test_client()
+
+    # 1. Image symlink swap during generation fails closed with 404 (never falls back to secret).
+    r_img = client.get(f"/api/media/{img_tok}/thumb?w=800")
+    assert r_img.status_code == 404
+    assert b"TOP_SECRET_DATA" not in r_img.content
+
+    # 2. Large video symlink swap during generation fails closed with 404.
+    r_vid = client.get(f"/api/media/{vid_tok}/preview")
+    assert r_vid.status_code == 404
+    assert b"TOP_SECRET_DATA" not in r_vid.content
+
+    # 3. Small video (skips ffmpeg) swapped to symlink before fallback fails closed with 404.
+    r_small = client.get(f"/api/media/{small_vid_tok}/preview")
+    assert r_small.status_code == 404
+    assert b"TOP_SECRET_DATA" not in r_small.content
+    engine.dispose()
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
@@ -519,6 +636,10 @@ def test_thumb_route_headers_etag_304_and_auth_revocation_gates(tmp_path, monkey
     assert not_mod.headers["ETag"] == etag
     assert not_mod.headers["Cache-Control"] == "private, no-cache"
     assert not_mod.headers["Vary"] == "Cookie"
+
+    # Every completed 200/304 response releases its eviction pin cleanly.
+    with media_derivatives._EVICTION_LOCK:
+        assert media_derivatives._PINNED_CACHE_FILES == {}
 
     # Unauthorized caller MUST get 404 (never 304!), even with the exact valid ETag.
     monkeypatch.setattr(ui_server, "_request_can_read_media_row", lambda *_a, **_kw: False)

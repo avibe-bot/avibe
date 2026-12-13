@@ -9,6 +9,7 @@ consulting ``If-None-Match`` or touching derivative generation.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import hashlib
 import os
 from pathlib import Path
@@ -21,9 +22,11 @@ from fastapi.responses import Response as FastAPIResponse
 from core.media_derivatives import (
     DEFAULT_THUMB_WIDTH,
     DerivativeResult,
+    UnsafeMediaSourceError,
     clamp_thumb_width,
     get_or_create_image_thumbnail,
     get_or_create_video_preview,
+    pin_and_stat_derivative,
 )
 from vibe.ui_compat import jsonify, request
 from vibe.ui_static_compression import _StaticFileResponse, if_none_match_matches
@@ -33,6 +36,34 @@ def _ui_server():
     from vibe import ui_server
 
     return ui_server
+
+
+class _PinnedMediaFileResponse(_StaticFileResponse):
+    """``_StaticFileResponse`` that holds an eviction pin until delivery finishes."""
+
+    def __init__(
+        self,
+        *args: Any,
+        on_release: Callable[[], None] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_release = on_release
+
+    def _release_pin(self) -> None:
+        callback = self._on_release
+        self._on_release = None
+        if callback is not None:
+            callback()
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release_pin()
+
+    def __del__(self) -> None:
+        self._release_pin()
 
 
 def _parse_requested_thumb_width(raw: str | None) -> int:
@@ -57,6 +88,26 @@ def _derivative_filename(original_name: str, new_ext: str) -> str:
     return f"{stem}{new_ext}"
 
 
+def _revalidate_canonical_source(stored: str) -> tuple[Path, os.stat_result] | None:
+    """Re-verify that ``stored`` still resolves to the exact canonical non-database file."""
+    from core.mobile_storage_boundary import is_mobile_private_path
+
+    if is_mobile_private_path(stored):
+        return None
+    try:
+        candidate = Path(stored).resolve(strict=True)
+    except (OSError, ValueError):
+        return None
+    if str(candidate) != stored or not candidate.is_file():
+        return None
+    try:
+        _ui_server().require_non_database_file(candidate)
+        source_stat = candidate.stat()
+    except OSError:
+        return None
+    return candidate, source_stat
+
+
 def _authorize_and_resolve_media(token: str) -> tuple[dict[str, Any], Path, str, os.stat_result] | None:
     """Authorize ``token`` and validate the backing file on disk.
 
@@ -66,7 +117,6 @@ def _authorize_and_resolve_media(token: str) -> tuple[dict[str, Any], Path, str,
     (such as HTML or SVG).
     """
     from core.media_types import is_inline_safe_type, resolve_media_row_type
-    from core.mobile_storage_boundary import is_mobile_private_path
     from storage import media_service
 
     ui_server = _ui_server()
@@ -78,62 +128,67 @@ def _authorize_and_resolve_media(token: str) -> tuple[dict[str, Any], Path, str,
     if not row or row.get("revoked_at"):
         return None
 
-    stored = row["local_path"]
-    if is_mobile_private_path(stored):
+    validated = _revalidate_canonical_source(row["local_path"])
+    if validated is None:
         return None
-    try:
-        candidate = Path(stored).resolve(strict=True)
-    except (OSError, ValueError):
-        return None
-    if str(candidate) != stored or not candidate.is_file():
-        return None
-
-    try:
-        ui_server.require_non_database_file(candidate)
-    except OSError:
-        return None
+    candidate, source_stat = validated
 
     mime_type = resolve_media_row_type(row.get("content_type"), str(candidate))
     if not is_inline_safe_type(mime_type, ui_server._INLINE_SAFE_MEDIA_TYPES):
         return None
-
-    try:
-        source_stat = candidate.stat()
-    except OSError:
-        return None
     return row, candidate, mime_type, source_stat
+
+
+def _prepare_served_target(
+    *,
+    variant: str,
+    row: dict[str, Any],
+    candidate: Path,
+    mime_type: str,
+    derivative: DerivativeResult | None,
+    derivative_ext: str,
+) -> tuple[Path, str, os.stat_result, str, str, Callable[[], None] | None] | None:
+    """Resolve and pin the final file to serve, failing closed on unsafe fallback sources."""
+    original_name = row.get("file_name") or candidate.name
+    if derivative is not None:
+        pinned = pin_and_stat_derivative(derivative.path)
+        if pinned is not None:
+            deriv_stat, release_pin = pinned
+            return (
+                derivative.path,
+                derivative.content_type,
+                deriv_stat,
+                derivative.etag,
+                _derivative_filename(original_name, derivative_ext),
+                release_pin,
+            )
+
+    # Re-validate canonical path before falling back to the original file so any
+    # symlink swap or deletion during async derivative generation fails closed.
+    revalidated = _revalidate_canonical_source(row["local_path"])
+    if revalidated is None:
+        return None
+    fresh_candidate, fresh_stat = revalidated
+    return (
+        fresh_candidate,
+        mime_type,
+        fresh_stat,
+        _original_etag(variant, str(fresh_candidate), fresh_stat),
+        original_name,
+        None,
+    )
 
 
 def _build_media_response(
     *,
     starlette_request: FastAPIRequest,
-    variant: str,
-    row: dict[str, Any],
-    candidate: Path,
-    mime_type: str,
-    source_stat: os.stat_result,
-    derivative: DerivativeResult | None,
-    derivative_ext: str,
+    serve_path: Path,
+    serve_mime: str,
+    serve_stat: os.stat_result,
+    etag: str,
+    serve_filename: str,
+    release_pin: Callable[[], None] | None,
 ) -> FastAPIResponse:
-    original_name = row.get("file_name") or candidate.name
-    serve_path = candidate
-    serve_mime = mime_type
-    serve_stat = source_stat
-    etag = _original_etag(variant, str(candidate), source_stat)
-    serve_filename = original_name
-
-    if derivative is not None:
-        try:
-            deriv_stat = derivative.path.stat()
-        except OSError:
-            deriv_stat = None
-        if deriv_stat is not None and deriv_stat.st_size > 0:
-            serve_path = derivative.path
-            serve_mime = derivative.content_type
-            serve_stat = deriv_stat
-            etag = derivative.etag
-            serve_filename = _derivative_filename(original_name, derivative_ext)
-
     base_headers = {
         "Cache-Control": "private, no-cache",
         "ETag": etag,
@@ -143,18 +198,26 @@ def _build_media_response(
     }
 
     if if_none_match_matches(starlette_request.headers.get("if-none-match"), etag):
+        if release_pin is not None:
+            release_pin()
         return FastAPIResponse(content=b"", status_code=304, headers=base_headers)
 
     headers = {
         **base_headers,
         "Content-Disposition": f"inline; filename*=UTF-8''{quote(serve_filename)}",
     }
-    return _StaticFileResponse(
-        serve_path,
-        media_type=serve_mime,
-        stat_result=serve_stat,
-        headers=headers,
-    )
+    try:
+        return _PinnedMediaFileResponse(
+            serve_path,
+            media_type=serve_mime,
+            stat_result=serve_stat,
+            headers=headers,
+            on_release=release_pin,
+        )
+    except Exception:
+        if release_pin is not None:
+            release_pin()
+        raise
 
 
 async def media_thumb_get(token: str, starlette_request: FastAPIRequest):
@@ -165,25 +228,39 @@ async def media_thumb_get(token: str, starlette_request: FastAPIRequest):
         resolved = await asyncio.to_thread(_authorize_and_resolve_media, token)
         if resolved is None:
             return jsonify({"error": "not_found"}), 404
-        row, candidate, mime_type, source_stat = resolved
+        row, candidate, mime_type, _source_stat = resolved
         mime_base = mime_type.split(";", 1)[0].strip().lower()
         derivative: DerivativeResult | None = None
         if mime_base.startswith("image/"):
-            derivative = await asyncio.to_thread(
-                get_or_create_image_thumbnail,
-                candidate,
-                max_width=width,
-                require_canonical=True,
-            )
-        return _build_media_response(
-            starlette_request=starlette_request,
+            try:
+                derivative = await asyncio.to_thread(
+                    get_or_create_image_thumbnail,
+                    candidate,
+                    max_width=width,
+                    require_canonical=True,
+                )
+            except UnsafeMediaSourceError:
+                return jsonify({"error": "not_found"}), 404
+        prepared = await asyncio.to_thread(
+            _prepare_served_target,
             variant=f"thumb:{width}",
             row=row,
             candidate=candidate,
             mime_type=mime_type,
-            source_stat=source_stat,
             derivative=derivative,
             derivative_ext=".webp",
+        )
+        if prepared is None:
+            return jsonify({"error": "not_found"}), 404
+        serve_path, serve_mime, serve_stat, etag, serve_filename, release_pin = prepared
+        return _build_media_response(
+            starlette_request=starlette_request,
+            serve_path=serve_path,
+            serve_mime=serve_mime,
+            serve_stat=serve_stat,
+            etag=etag,
+            serve_filename=serve_filename,
+            release_pin=release_pin,
         )
 
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
@@ -196,24 +273,38 @@ async def media_preview_get(token: str, starlette_request: FastAPIRequest):
         resolved = await asyncio.to_thread(_authorize_and_resolve_media, token)
         if resolved is None:
             return jsonify({"error": "not_found"}), 404
-        row, candidate, mime_type, source_stat = resolved
+        row, candidate, mime_type, _source_stat = resolved
         mime_base = mime_type.split(";", 1)[0].strip().lower()
         derivative: DerivativeResult | None = None
         if mime_base.startswith("video/"):
-            derivative = await asyncio.to_thread(
-                get_or_create_video_preview,
-                candidate,
-                require_canonical=True,
-            )
-        return _build_media_response(
-            starlette_request=starlette_request,
+            try:
+                derivative = await asyncio.to_thread(
+                    get_or_create_video_preview,
+                    candidate,
+                    require_canonical=True,
+                )
+            except UnsafeMediaSourceError:
+                return jsonify({"error": "not_found"}), 404
+        prepared = await asyncio.to_thread(
+            _prepare_served_target,
             variant="preview",
             row=row,
             candidate=candidate,
             mime_type=mime_type,
-            source_stat=source_stat,
             derivative=derivative,
             derivative_ext=".mp4",
+        )
+        if prepared is None:
+            return jsonify({"error": "not_found"}), 404
+        serve_path, serve_mime, serve_stat, etag, serve_filename, release_pin = prepared
+        return _build_media_response(
+            starlette_request=starlette_request,
+            serve_path=serve_path,
+            serve_mime=serve_mime,
+            serve_stat=serve_stat,
+            etag=etag,
+            serve_filename=serve_filename,
+            release_pin=release_pin,
         )
 
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)

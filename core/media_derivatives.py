@@ -18,6 +18,7 @@ do not re-run Pillow or ffmpeg, while mutating the file auto-invalidates.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -75,6 +76,10 @@ class DerivativeResult:
     etag: str
 
 
+class UnsafeMediaSourceError(ValueError):
+    """Raised when a canonical media source is missing, non-regular, or symlink-swapped."""
+
+
 @dataclass
 class _KeyLockEntry:
     lock: threading.Lock
@@ -84,6 +89,7 @@ class _KeyLockEntry:
 _KEY_LOCKS_GUARD = threading.Lock()
 _KEY_LOCKS: dict[str, _KeyLockEntry] = {}
 _EVICTION_LOCK = threading.Lock()
+_PINNED_CACHE_FILES: dict[str, int] = {}
 _FFMPEG_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_FFMPEG_JOBS)
 _NEGATIVE_CACHE_LOCK = threading.Lock()
 _NEGATIVE_CACHE: OrderedDict[str, None] = OrderedDict()
@@ -176,6 +182,40 @@ def _is_temp_cache_file(name: str) -> bool:
     return name.startswith(".") or name.endswith(".tmp")
 
 
+def pin_and_stat_derivative(path: Path) -> tuple[os.stat_result, Callable[[], None]] | None:
+    """Atomically stat and pin a cached derivative so LRU eviction cannot unlink it
+    before an HTTP ``FileResponse`` opens and finishes streaming it.
+
+    Returns ``(stat_result, release)`` or ``None`` if the file is gone/empty.
+    ``release`` is idempotent and safe to call more than once.
+    """
+    with _EVICTION_LOCK:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            return None
+        name = path.name
+        _PINNED_CACHE_FILES[name] = _PINNED_CACHE_FILES.get(name, 0) + 1
+
+    released = False
+
+    def _release() -> None:
+        nonlocal released
+        with _EVICTION_LOCK:
+            if released:
+                return
+            released = True
+            remaining = _PINNED_CACHE_FILES.get(name, 0) - 1
+            if remaining <= 0:
+                _PINNED_CACHE_FILES.pop(name, None)
+            else:
+                _PINNED_CACHE_FILES[name] = remaining
+
+    return st, _release
+
+
 def _evict_cache_if_needed(
     cache_dir: Path,
     *,
@@ -211,7 +251,7 @@ def _evict_cache_if_needed(
         for _mtime_ns, name, size, path in entries:
             if total_bytes <= cap:
                 break
-            if keep_name is not None and name == keep_name:
+            if (keep_name is not None and name == keep_name) or name in _PINNED_CACHE_FILES:
                 continue
             try:
                 path.unlink()
@@ -228,11 +268,19 @@ def _resolve_regular_source(
     try:
         resolved = source_path.resolve(strict=True)
         if require_canonical and str(resolved) != str(source_path):
-            return None
+            raise UnsafeMediaSourceError("source path is no longer canonical")
         st = resolved.stat()
-    except (OSError, ValueError):
+    except UnsafeMediaSourceError:
+        raise
+    except (OSError, ValueError) as exc:
+        if require_canonical:
+            raise UnsafeMediaSourceError("source path is no longer accessible") from exc
         return None
-    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+    if not stat.S_ISREG(st.st_mode):
+        if require_canonical:
+            raise UnsafeMediaSourceError("source path is not a regular file")
+        return None
+    if st.st_size <= 0:
         return None
     return resolved, str(resolved), st
 
