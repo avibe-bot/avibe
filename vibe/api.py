@@ -3140,6 +3140,34 @@ def get_vault_agent_pubkey() -> dict:
         raise _vault_api_error_from_avault(exc, prefix="avault agent pubkey failed") from exc
 
 
+def get_vault_agent_status() -> dict:
+    """Strictly read-only status of the resident ``avault`` helper.
+
+    Never starts, replaces, resets, or unlocks the helper, never creates staging
+    or runtime directories, and never touches credentials or Vault grants.
+    """
+    from core.avault_verification import find_existing_staged_avault_path, resolve_verified_avault_uncached
+    from vibe.avault_agent import default_agent_socket_path, inspect_resident_agent_status
+
+    verified = resolve_verified_avault_uncached(configured_path=_configured_avault_cli_path())
+    staged_path = find_existing_staged_avault_path(verified) if verified is not None else None
+    managed_unverified = _managed_avault_is_unverified()
+    with _AVAULT_AGENT_MANAGER_LOCK:
+        existing_manager = _AVAULT_AGENT_MANAGER
+    socket_path = (
+        existing_manager.socket_path
+        if existing_manager is not None and getattr(existing_manager, "socket_path", None) is not None
+        else default_agent_socket_path()
+    )
+    return inspect_resident_agent_status(
+        socket_path=socket_path,
+        verified_binary=verified,
+        staged_binary_path=staged_path,
+        expected_store_args=_avault_store_args(),
+        managed_unverified=managed_unverified,
+    )
+
+
 def derive_vault_signing_addresses(public_key: str) -> dict:
     """Derive the receive addresses for a compressed secp256k1 public key.
 

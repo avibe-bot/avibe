@@ -869,20 +869,351 @@ def _socket_is_connectable(path: Path) -> bool:
         return False
 
 
-def _socket_peer_pid(sock: socket.socket) -> int | None:
+def _socket_peer_credentials(sock: socket.socket) -> tuple[int | None, int | None]:
+    """Return kernel-attested ``(pid, uid)`` for a connected local Unix socket."""
     try:
         if sys.platform == "darwin":
             # SOL_LOCAL (0), LOCAL_PEERPID (0x002) -> int32 pid
-            return struct.unpack("i", sock.getsockopt(0, 0x002, 4))[0]
+            pid = struct.unpack("i", sock.getsockopt(0, 0x002, 4))[0]
+            uid: int | None = None
+            try:
+                # SOL_LOCAL (0), LOCAL_PEERCRED (0x001) -> struct xucred { u_int cr_version; uid_t cr_uid; ... }
+                raw = sock.getsockopt(0, 0x001, 76)
+                if len(raw) >= 8:
+                    cr_version, cr_uid = struct.unpack("2I", raw[:8])
+                    if cr_version == 0:
+                        uid = int(cr_uid)
+            except OSError:
+                uid = None
+            return (pid if type(pid) is int and pid > 1 else None), uid
         if sys.platform.startswith("linux"):
             # SO_PEERCRED -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }
             so_peercred = getattr(socket, "SO_PEERCRED", None)
             if so_peercred is None:
-                return None
-            return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, so_peercred, 12))[0]
+                return None, None
+            pid, uid_raw, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, so_peercred, 12))
+            return (pid if type(pid) is int and pid > 1 else None), int(uid_raw)
     except OSError:
-        return None
-    return None
+        return None, None
+    return None, None
+
+
+def _socket_peer_pid(sock: socket.socket) -> int | None:
+    return _socket_peer_credentials(sock)[0]
+
+
+_MAX_SIDECAR_BYTES = 64 * 1024
+
+
+def read_resident_agent_sidecar(socket_path: Path) -> dict[str, Any]:
+    """Passively read ``<socket>.binary.json`` without following symlinks or mutating state."""
+    sidecar_path = socket_path.with_name(f"{socket_path.name}.binary.json")
+    if _socket_path_has_untrusted_symlink(sidecar_path):
+        return {
+            "present": True,
+            "valid": False,
+            "untrusted_symlink": True,
+            "identity": None,
+            "store_args": None,
+            "fingerprint": None,
+        }
+    try:
+        st = sidecar_path.lstat()
+    except FileNotFoundError:
+        return {
+            "present": False,
+            "valid": False,
+            "untrusted_symlink": False,
+            "identity": None,
+            "store_args": None,
+            "fingerprint": None,
+        }
+    except OSError:
+        return {
+            "present": True,
+            "valid": False,
+            "untrusted_symlink": False,
+            "identity": None,
+            "store_args": None,
+            "fingerprint": None,
+        }
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_SIDECAR_BYTES:
+        return {
+            "present": True,
+            "valid": False,
+            "untrusted_symlink": stat.S_ISLNK(st.st_mode),
+            "identity": None,
+            "store_args": None,
+            "fingerprint": None,
+        }
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(sidecar_path, flags)
+    except OSError:
+        return {
+            "present": True,
+            "valid": False,
+            "untrusted_symlink": False,
+            "identity": None,
+            "store_args": None,
+            "fingerprint": None,
+        }
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            raw = json.loads(handle.read(_MAX_SIDECAR_BYTES + 1))
+    except (OSError, ValueError):
+        return {
+            "present": True,
+            "valid": False,
+            "untrusted_symlink": False,
+            "identity": None,
+            "store_args": None,
+            "fingerprint": None,
+        }
+    if not isinstance(raw, dict):
+        return {
+            "present": True,
+            "valid": False,
+            "untrusted_symlink": False,
+            "identity": None,
+            "store_args": None,
+            "fingerprint": None,
+        }
+    recorded = dict(raw)
+    store_args = recorded.pop("store_args", ["--store", "file"])
+    fingerprint = recorded.pop("fingerprint", None)
+    identity_keys = {"binary", "dev", "ino", "size", "mtime_ns"}
+    valid = (
+        set(recorded.keys()) == identity_keys
+        and isinstance(recorded.get("binary"), str)
+        and isinstance(recorded.get("dev"), int)
+        and isinstance(recorded.get("ino"), int)
+        and isinstance(recorded.get("size"), int)
+        and isinstance(recorded.get("mtime_ns"), int)
+        and isinstance(store_args, list)
+        and all(isinstance(arg, str) for arg in store_args)
+        and isinstance(fingerprint, str)
+        and bool(fingerprint)
+    )
+    return {
+        "present": True,
+        "valid": valid,
+        "untrusted_symlink": False,
+        "identity": recorded if valid else None,
+        "store_args": list(store_args) if valid else None,
+        "fingerprint": fingerprint if valid else None,
+    }
+
+
+def probe_resident_agent_peer(socket_path: Path, *, timeout: float = 0.5) -> dict[str, Any]:
+    """Passively probe the resident ``avault`` Unix socket without spawning or resetting.
+
+    Reads kernel peer credentials and requests the agent's ephemeral public-key
+    fingerprint on the same connected socket so PID and fingerprint are bound
+    to one peer without TOCTOU.
+    """
+    if _socket_path_has_untrusted_symlink(socket_path):
+        return {
+            "status": "untrusted_socket_path",
+            "socket_present": False,
+            "listening": False,
+            "pid": None,
+            "uid_matches": False,
+            "fingerprint": None,
+        }
+    try:
+        mode = socket_path.lstat().st_mode
+    except FileNotFoundError:
+        return {
+            "status": "not_running",
+            "socket_present": False,
+            "listening": False,
+            "pid": None,
+            "uid_matches": None,
+            "fingerprint": None,
+        }
+    except OSError:
+        return {
+            "status": "probe_failed",
+            "socket_present": False,
+            "listening": False,
+            "pid": None,
+            "uid_matches": None,
+            "fingerprint": None,
+        }
+    if not stat.S_ISSOCK(mode):
+        return {
+            "status": "probe_failed",
+            "socket_present": False,
+            "listening": False,
+            "pid": None,
+            "uid_matches": None,
+            "fingerprint": None,
+        }
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(socket_path))
+            peer_pid, peer_uid = _socket_peer_credentials(sock)
+            uid_matches = (peer_uid == os.getuid()) if peer_uid is not None else None
+            fingerprint: str | None = None
+            try:
+                _write_frame(sock, json.dumps({"type": "pubkey"}).encode("utf-8"))
+                response = _read_json_frame(sock)
+                if isinstance(response, dict) and response.get("ok") is True:
+                    result = response.get("result")
+                    if isinstance(result, dict):
+                        fp = result.get("fingerprint")
+                        if isinstance(fp, str) and fp:
+                            fingerprint = fp
+            except (OSError, AvaultAgentError):
+                fingerprint = None
+            return {
+                "status": "listening",
+                "socket_present": True,
+                "listening": True,
+                "pid": peer_pid,
+                "uid_matches": uid_matches,
+                "fingerprint": fingerprint,
+            }
+    except (FileNotFoundError, ConnectionRefusedError):
+        return {
+            "status": "not_running",
+            "socket_present": True,
+            "listening": False,
+            "pid": None,
+            "uid_matches": None,
+            "fingerprint": None,
+        }
+    except OSError:
+        return {
+            "status": "probe_failed",
+            "socket_present": True,
+            "listening": False,
+            "pid": None,
+            "uid_matches": None,
+            "fingerprint": None,
+        }
+
+
+def inspect_resident_agent_status(
+    *,
+    socket_path: Path,
+    verified_binary: Any | None,
+    staged_binary_path: Path | None,
+    expected_store_args: list[str],
+    managed_unverified: bool = False,
+    timeout: float = 0.5,
+) -> dict[str, Any]:
+    """Assemble a strictly read-only status report for the resident ``avault`` helper."""
+    binary_verified = verified_binary is not None
+    verified_version = str(verified_binary.version) if verified_binary is not None else None
+    verified_sha256 = str(verified_binary.sha256) if verified_binary is not None else None
+    verified_path = str(verified_binary.resolved_path) if verified_binary is not None else None
+
+    if os.name == "nt":
+        return {
+            "ok": True,
+            "supported": False,
+            "status": "unsupported",
+            "running": False,
+            "pid": None,
+            "binary_verified": binary_verified,
+            "managed_binary_unverified": bool(managed_unverified),
+            "verified_version": verified_version,
+            "verified_sha256": verified_sha256,
+            "verified_path": verified_path,
+            "socket_present": False,
+            "sidecar_present": False,
+            "sidecar_matches_verified_binary": None,
+            "peer_matches_sidecar": None,
+            "peer_matches_verified_binary": None,
+            "matches_verified_binary": None,
+        }
+
+    peer = probe_resident_agent_peer(socket_path, timeout=timeout)
+    if peer["status"] == "untrusted_socket_path":
+        return {
+            "ok": True,
+            "supported": True,
+            "status": "untrusted_socket_path",
+            "running": False,
+            "pid": None,
+            "binary_verified": binary_verified,
+            "managed_binary_unverified": bool(managed_unverified),
+            "verified_version": verified_version,
+            "verified_sha256": verified_sha256,
+            "verified_path": verified_path,
+            "socket_present": False,
+            "sidecar_present": False,
+            "sidecar_matches_verified_binary": False,
+            "peer_matches_sidecar": False,
+            "peer_matches_verified_binary": False,
+            "matches_verified_binary": False,
+        }
+
+    sidecar = read_resident_agent_sidecar(socket_path)
+    sidecar_present = bool(sidecar["present"])
+    expected_identity = _binary_identity(str(staged_binary_path)) if staged_binary_path is not None else None
+
+    if not sidecar_present:
+        sidecar_matches_verified: bool | None = None
+    elif not sidecar["valid"] or not binary_verified or expected_identity is None:
+        sidecar_matches_verified = False
+    else:
+        sidecar_matches_verified = (
+            sidecar["identity"] == expected_identity
+            and sidecar["store_args"] == list(expected_store_args)
+        )
+
+    running = bool(peer["listening"])
+    peer_pid = peer["pid"]
+    peer_uid_matches = peer["uid_matches"]
+    peer_fingerprint = peer["fingerprint"]
+
+    if not running:
+        peer_matches_sidecar: bool | None = None
+        peer_matches_verified: bool | None = None
+        matches_verified: bool | None = None
+        if peer["status"] == "probe_failed":
+            overall_status = "probe_failed"
+        elif not binary_verified:
+            overall_status = "binary_unverified" if managed_unverified else "binary_missing"
+        else:
+            overall_status = "not_running"
+    else:
+        peer_matches_sidecar = bool(
+            sidecar["valid"]
+            and peer_fingerprint is not None
+            and peer_fingerprint == sidecar["fingerprint"]
+            and peer_uid_matches is True
+        )
+        peer_matches_verified = bool(
+            peer_pid is not None
+            and sidecar_matches_verified is True
+            and peer_matches_sidecar is True
+        )
+        matches_verified = peer_matches_verified
+        overall_status = "ready" if matches_verified else "mismatch"
+
+    return {
+        "ok": True,
+        "supported": True,
+        "status": overall_status,
+        "running": running,
+        "pid": peer_pid,
+        "binary_verified": binary_verified,
+        "managed_binary_unverified": bool(managed_unverified),
+        "verified_version": verified_version,
+        "verified_sha256": verified_sha256,
+        "verified_path": verified_path,
+        "socket_present": bool(peer["socket_present"]),
+        "sidecar_present": sidecar_present,
+        "sidecar_matches_verified_binary": sidecar_matches_verified,
+        "peer_matches_sidecar": peer_matches_sidecar,
+        "peer_matches_verified_binary": peer_matches_verified,
+        "matches_verified_binary": matches_verified,
+    }
 
 
 def _probe_socket_owner_pid(path: Path) -> tuple[int | None, bool]:

@@ -1110,6 +1110,55 @@ def _select_staging_root() -> Path:
     raise AvaultStagingError(last_error)
 
 
+def find_existing_staged_avault_path(verified: VerifiedAvaultBinary) -> Path | None:
+    """Passively locate an already-staged executable matching ``verified``.
+
+    Strictly read-only: never creates directories, lock files, or staged copies,
+    and never repairs permissions. Inspects the same staging-root order as
+    :func:`_select_staging_root` and returns the staged executable path only when
+    it already exists under a trusted staging root and passes
+    :func:`verify_staged_avault_path`.
+    """
+    candidates: list[tuple[Path, Path | None]] = []
+    try:
+        physical_home = _physical_avibe_home()
+        candidates.append((physical_home / "run" / "verified-avault", physical_home))
+    except Exception:  # noqa: BLE001
+        pass
+
+    candidates.extend(_os_staging_fallback_candidates())
+    binary_name = avault_binary_name_for_target(verified.target)
+    gen_name = f"{verified.version}-{verified.sha256[:16]}"
+
+    for candidate, anchor in candidates:
+        if anchor is not None and _has_symlink_component_below(anchor, candidate):
+            continue
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        if _path_is_noexec(candidate):
+            continue
+        if (
+            not _validate_private_dir_strict(candidate, reject_inheritable_mutation=True)
+            or not _validate_trusted_dir_chain(candidate)
+        ):
+            continue
+        gen_bin = candidate / gen_name / binary_name
+        if verify_staged_avault_path(
+            gen_bin,
+            expected_sha256=verified.sha256,
+            expected_size=verified.size,
+            expected_binary_name=binary_name,
+        ):
+            return gen_bin
+        # `_select_staging_root()` would pick this valid existing root, not a later fallback.
+        return None
+    return None
+
+
 @contextmanager
 def _staging_lock(stage_root: Path) -> Iterator[None]:
     lock_path = stage_root / ".stage.lock"

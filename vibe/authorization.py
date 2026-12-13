@@ -791,6 +791,10 @@ def http_authorization_policy(
         for rule_method, pattern in _VIEWER_HTTP_MUTATION_RULES
     ):
         return HttpAuthorizationPolicy("viewer")
+    if normalized_method in {"GET", "HEAD", "OPTIONS"} and path == "/api/vault/agent/status":
+        # Host process facts (resident avault PID, verified digest, socket match):
+        # local or signed-in Owner only, never remote Member or Viewer callers.
+        return HttpAuthorizationPolicy("owner")
     if _path_in_namespaces(path, _MEMBER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("member")
     if _path_in_namespaces(path, (_REMOTE_ACCESS_HTTP_NAMESPACE,)):

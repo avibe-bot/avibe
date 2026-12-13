@@ -6257,6 +6257,18 @@ def vault_agent_pubkey_get():
         return _vault_error_response(exc)
 
 
+@app.route("/api/vault/agent/status", methods=["GET"])
+def vault_agent_status_get():
+    from vibe import api
+
+    authorization_context = _request_authorization_context()
+    if authorization_context is None or not authorization_context.is_instance_owner:
+        return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
+    response = jsonify(api.get_vault_agent_status())
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.route("/api/macos/login-session", methods=["GET"])
 def macos_login_session_get():
     from vibe import api

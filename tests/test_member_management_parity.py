@@ -118,6 +118,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/sessions/{session_id}/context-rewrite/preview-edit"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/save"),
     ("GET", "/api/settings/experimental/restore-points"),
+    # Resident avault helper status exposes host process PID/digest/socket match: Owner-only.
+    ("GET", "/api/vault/agent/status"),
     ("PUT", "/api/settings/experimental/restore-points"),
     ("GET", "/api/sessions/{session_id}/restore-points"),
     ("POST", "/api/sessions/{session_id}/restore-points"),
@@ -347,7 +349,10 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only restore-point settings methods and 5 Session point methods.
     # + 2 Owner-only context editor settings methods and 3 detached Session reads.
     # + 2 Viewer media derivative reads (GET /api/media/{token}/thumb and /preview; handler enforces per-token media ACL).
-    assert len(endpoints) == 463
+    # + 1 Owner-only read-only resident avault helper status route (GET /api/vault/agent/status).
+    assert len(endpoints) == 464
+    assert ("GET", "/api/vault/agent/status") in endpoints
+    assert http_authorization_policy("GET", "/api/vault/agent/status").minimum_role == "owner"
     assert ("GET", "/api/media/{token}/thumb") in endpoints
     assert http_authorization_policy("GET", "/api/media/tok/thumb").minimum_role == "viewer"
     assert ("GET", "/api/media/{token}/preview") in endpoints
