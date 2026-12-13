@@ -116,6 +116,7 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/detail"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/preview-edit"),
+    ("POST", "/api/sessions/{session_id}/context-rewrite/save"),
     ("GET", "/api/settings/experimental/restore-points"),
     ("PUT", "/api/settings/experimental/restore-points"),
     ("GET", "/api/sessions/{session_id}/restore-points"),
@@ -345,7 +346,7 @@ def test_complete_registered_api_management_inventory():
     # + 5 Owner-only source filter rewrite log methods.
     # + 2 Owner-only restore-point settings methods and 5 Session point methods.
     # + 2 Owner-only context editor settings methods and 3 detached Session reads.
-    assert len(endpoints) == 460
+    assert len(endpoints) == 461
     assert ("GET", "/api/harness/tasks/{task_id}") in endpoints
     assert http_authorization_policy("GET", "/api/harness/tasks/task-1").minimum_role == "member"
     assert ("GET", "/api/harness/watches/{watch_id}") in endpoints

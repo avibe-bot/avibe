@@ -1,18 +1,21 @@
-"""Owner-only context reads. No export, provider, capsule, or Session write."""
+"""Owner-only detached context reads and a release-gated save."""
 from __future__ import annotations
 
-from dataclasses import asdict
 import logging
 
 from core.handlers.request_preview import require_preview_owner
-from core.handlers.restore_points import _estimate
+from core.handlers.restore_points import _estimate, _fenced
 from modules.agents.vibey.context_edit import Block, conversation, plan
-from modules.agents.vibey.prompt_snapshot import revision
+from modules.agents.vibey.context_save import base_head, save
 from storage import context_rewrite as store
 from storage.context_versions import PointError
 from vibe.authorization import InstanceAuthorizationError
 
 logger = logging.getLogger(__name__)
+
+# Release gate. No instance override. Requires the provider matrix and
+# FLOOR_TAG in docs/plans/vibey-context-rewrite.md before activation.
+CONTEXT_EDIT_ENABLED = False
 
 
 def _page(blocks, payload):
@@ -42,10 +45,11 @@ def _read(engine, sid, expected, system, action, payload):
     with engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
         view, version_id, points = store.read(conn, sid, expected, system.overrides)
-    base = revision([sid, asdict(expected), version_id, system.selected.revision, system.route])
+    base = base_head(sid, expected, version_id, system)
     if "base_head" in payload and payload["base_head"] != base:
         raise PointError("stale_head")
-    result = {"base_head": base, "version_id": version_id, "restore_points_enabled": points}
+    result = {"base_head": base, "version_id": version_id, "restore_points_enabled": points,
+              "save_enabled": CONTEXT_EDIT_ENABLED and points}
     history = conversation(view)
     if action == "preview-edit":
         proposal = plan(system, history, payload.get("changes"))
@@ -75,11 +79,16 @@ async def handle(manager, data: dict) -> dict:
     try:
         require_preview_owner(data.get("caller"))
         action, sid, payload = data.get("action"), data.get("session_id"), data.get("payload")
-        fields = {"list": {"query", "offset", "limit"}, "detail": {"id"}, "preview-edit": {"changes"}}
+        if action == "save" and not CONTEXT_EDIT_ENABLED:
+            raise PointError("feature_off")
+        fields = {"list": {"query", "offset", "limit"}, "detail": {"id"}, "preview-edit": {"changes"},
+                  "save": {"changes", "save_overrides"}}
         if (not isinstance(action, str) or action not in fields or not isinstance(payload, dict) or
                 set(payload) - fields[action] - {"base_head"} or not isinstance(sid, str) or not sid):
             raise PointError("invalid_payload")
         if "base_head" in payload and (not isinstance(payload["base_head"], str) or not payload["base_head"].strip()):
+            raise PointError("invalid_payload")
+        if action == "save" and (not {"base_head", "changes"} <= payload.keys() or type(payload.get("save_overrides")) is not bool):
             raise PointError("invalid_payload")
         engine = manager._sqlite_engine()
 
@@ -93,7 +102,10 @@ async def handle(manager, data: dict) -> dict:
         if adapter is None:
             raise PointError("unavailable")
         system = await adapter.list_system_blocks(sid, language=data.get("language"))
-        result = await manager._run_off_loop(lambda: _read(engine, sid, expected, system, action, payload))
+        if action == "save":
+            result = await _fenced(manager, adapter, sid, lambda: save(engine, sid, expected, system, payload), returning=True)
+        else:
+            result = await manager._run_off_loop(lambda: _read(engine, sid, expected, system, action, payload))
         return {"ok": True, **result}
     except InstanceAuthorizationError:
         return {"ok": False, "code": "not_owner"}

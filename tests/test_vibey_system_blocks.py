@@ -116,6 +116,7 @@ async def test_ordinary_detached_wire_matches_master(engine, session, tmp_path, 
     # Full master provider body, including tools, instructions and committed input.
     # Enabling the editor alone must not opt a Session into a different request.
     for enabled in (False, True):
+        monkeypatch.setattr('core.handlers.context_rewrite.CONTEXT_EDIT_ENABLED', enabled)
         with engine.begin() as conn:
             context_rewrite.set_enabled(conn, enabled)
         preview = await h.agent.preview_request(session, req)

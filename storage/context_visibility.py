@@ -34,6 +34,7 @@ class Membership:
         # One parse per distinct version, even with interleaved Sessions.
         # Retain only IDs, bounded by the store budget, never bodies.
         self.saved = cache(self._saved)
+        self.rewrites = {}
 
     def _one(self, sql, key):
         self.lookup = True
@@ -58,7 +59,31 @@ class Membership:
         # from untrusted metadata or from sequence ranges before the cut.
         units = (*document['units'], document.get('memo_inputs', ()))
         context = {r['row_id'] for unit in units for r in unit if r['kind'] in ('input', 'response')}
+        if 'rewrite' in document:
+            edit = document['rewrite']
+            self.rewrites[version] = (set(edit['turns']), {mid: i for i, mid in enumerate(edit['order'])}, edit['positions'])
         return set(document['display']), context
+
+    def rewrite(self, sid):
+        cut = self.cut(sid)
+        if cut:
+            self.saved(cut.version_id)
+            return self.rewrites.get(cut.version_id)
+
+    def intact_turn(self, sid, turn):
+        edit = self.rewrite(sid)
+        return not edit or turn not in edit[0]
+
+    def position(self, sid, mid, seq):
+        edit = self.rewrite(sid)
+        return edit[2].get(mid, seq) if edit else seq
+
+    def transcript_order(self, sid, mid, stamp):
+        edit = self.rewrite(sid)
+        if not edit:
+            return stamp
+        rank = edit[1].get(mid)
+        return f'0{rank:016d}' if rank is not None else '1' + stamp
 
     def message(self, sid, mid, seq, *, context=False):
         cut = self.cut(sid)
@@ -106,11 +131,15 @@ def scope(conn, sid=None):
             mask.close()
             yield None
             return
+        db.create_function('intact_turn', 2, mask.intact_turn)
+        db.create_function('transcript_order', 3, mask.transcript_order)
         db.create_function('visible_message', 3, mask.message)
         db.create_function('visible_context', 3, mask.context)
         try:
             yield mask
         finally:
+            db.create_function('transcript_order', 3, None)
+            db.create_function('intact_turn', 2, None)
             db.create_function('visible_context', 3, None)
             db.create_function('visible_message', 3, None)
             mask.close()

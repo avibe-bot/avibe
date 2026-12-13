@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import select, text
@@ -13,9 +13,9 @@ from core.agent_core.harness.context import messages_tokens
 from core.agent_core.harness.projection import context_view, open_tool_calls
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import AssistantMessage, ImageBlock, message_from_dict, message_to_dict
-from storage import agent_transcript, media_service, message_deliveries, messages_service
+from storage import agent_transcript, media_service, message_deliveries, messages_service, prompt_overrides
 from storage.agent_runtime_transcript import read_runtime
-from storage.context_boundary import SETTING_KEY, display_rows
+from storage.context_boundary import SETTING_KEY, display_rows, latest
 from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.models import messages
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
@@ -149,9 +149,23 @@ def capture(conn: Connection, session_id: str) -> Version:
     extra = [encode(row, row.message) for row in inputs if row.row_id not in visible]
     if extra:
         document["memo_inputs"] = extra
+    # Local history only: a fork inherits context but neither its parent's
+    # display nor its Session-scoped prompt edits. Preserve the old hash when
+    # the feature has never been used.
+    boundary = latest(conn, [(session_id, None)])
+    if boundary:
+        previous, _ = boundary.read(conn)
+        if "rewrite" in previous:
+            document["rewrite"] = previous["rewrite"]
+    overrides = prompt_overrides.list_overrides(conn, session_id)
+    if overrides:
+        document["overrides"] = [asdict(row) for row in overrides]
+    return pack(head, document, messages_tokens(view.messages))
+
+
+def pack(head: Head, document: dict, tokens: int) -> Version:
     body = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-    return Version(head.head, head.carry, head.display_head, hashlib.sha256(body).hexdigest(), body,
-                   messages_tokens(view.messages))
+    return Version(head.head, head.carry, head.display_head, hashlib.sha256(body).hexdigest(), body, tokens)
 
 
 def decode(version_id: str, body: bytes) -> tuple[dict, tuple[ContextEntry, ...]]:

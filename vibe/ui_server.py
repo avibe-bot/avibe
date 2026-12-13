@@ -5633,6 +5633,7 @@ def _context_owner_path(path: str) -> bool:
 @app.post(_EDITOR + "/list", include_in_schema=False)
 @app.post(_EDITOR + "/detail", include_in_schema=False)
 @app.post(_EDITOR + "/preview-edit", include_in_schema=False)
+@app.post(_EDITOR + "/save", include_in_schema=False)
 async def context_rewrite_api(starlette_request: FastAPIRequest):
     async def handler():
         from core.handlers.request_preview import preview_caller

@@ -1,0 +1,363 @@
+"""End-to-end dormant editor save, synthetic SQLite and detached providers only."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import json
+from pathlib import Path
+import threading
+from unittest.mock import AsyncMock
+
+import pytest
+
+from core.agent_core.ai.preview import preview_wire_request
+from core.agent_core.ai.provider import ModelEndpoint, ModelRequest
+from core.agent_core.messages import AssistantMessage, Origin, ThinkingBlock, ToolCallBlock, ToolResultMessage, UserMessage, text
+from core.handlers import context_rewrite as api, restore_points as points_api
+from core.session_turns import SessionTurnManager
+from modules.agents.vibey import context_save
+from storage import context_return, context_rewrite, messages_service, prompt_overrides, restore_points
+from storage import workbench_sessions_service as sessions
+from tests.agent_core.fakes import assistant
+from tests.test_context_return import _condense, _turn, _view, fork, transcript  # noqa: F401
+from tests.test_context_rewrite import editor, request  # noqa: F401
+from tests.test_context_visibility import sql
+from tests.test_restore_points import _capture, _input
+from tests.test_session_request_preview import commit_input, preview_host  # noqa: F401
+from tests.test_vibey_agent import _owner_settled, engine, session  # noqa: F401
+
+
+@pytest.fixture
+async def ready(editor, engine, session, transcript, monkeypatch):
+    await commit_input(editor)
+    _owner_settled(engine, editor.request)
+    turns = SessionTurnManager(editor.controller)
+    turns._engine = engine
+    turns._resume_post_terminal = AsyncMock()
+    editor.controller.session_turns = turns
+    monkeypatch.setattr(api, 'CONTEXT_EDIT_ENABLED', True)
+    return editor
+
+
+def insert(body, before=None, role='user'):
+    return {'op': 'insert', 'before': before, 'role': role, 'text': body}
+
+
+def change(key, body, part=0):
+    return {'op': 'replace', 'id': key, 'part': part, 'text': body}
+
+
+async def save(host, sid, *changes, base=None, overrides=False):
+    base = base or (await request(host, sid))['base_head']
+    return await request(host, sid, 'save', base_head=base, save_overrides=overrides, changes=list(changes))
+
+
+async def back(host, sid, point, monkeypatch):
+    monkeypatch.setattr(points_api, 'RESTORE_POINT_RETURN_ENABLED', True)
+    return await points_api.handle(host.controller.session_turns, {
+        'session_id': sid, 'action': 'return', 'payload': {'point_id': point, 'save_present': True},
+        'language': 'en', 'caller': {'kind': 'local'},
+    })
+
+
+async def test_dormant_owner_only_and_busy(editor, session, engine, transcript, monkeypatch):
+    if 'FLOOR_TAG: TBD' in (Path(__file__).parents[1] / 'docs/plans/vibey-context-rewrite.md').read_text():
+        assert api.CONTEXT_EDIT_ENABLED is False
+    monkeypatch.setenv('CONTEXT_EDIT_ENABLED', 'true')
+    turns = editor.controller.session_turns
+    assert (await api.handle(turns, {'action': 'save'}))['code'] == 'not_owner'
+    assert (await save(editor, session, insert('a')))['code'] == 'feature_off'
+    monkeypatch.setattr(api, 'CONTEXT_EDIT_ENABLED', True)
+    assert (await request(editor, session, 'save'))['code'] == 'invalid_payload'
+    assert (await save(editor, session, insert('a')))['code'] == 'busy'
+    await commit_input(editor)
+    _owner_settled(engine, editor.request)
+    await transcript.append_response(session, assistant('', calls=(ToolCallBlock('c', 'read', {}),)), final=False)
+    assert (await save(editor, session, insert('a'), base='old'))['code'] == 'busy'
+    with engine.connect() as conn:
+        assert not restore_points.points(conn, session)
+
+
+async def test_order_mask_and_round_trip(ready, engine, session, transcript, monkeypatch):
+    first = (await _view(transcript, session)).units[0].lead.row_id
+    answer = await transcript.append_response(session, assistant('answer retired'), final=True)
+    other = await _turn(engine, transcript, session, 'middle')
+    last = await _turn(engine, transcript, session, 'last')
+    before = _capture(engine, session)
+    result = await save(ready, session, insert('first', first), change(first, 'rephrased', 1),
+                        insert('extra', answer.row_id, 'assistant'), change(answer.row_id, 'corrected'),
+                        {'op': 'delete', 'id': other.row_id}, insert('end'))
+    assert result['ok'], result
+    current = _capture(engine, session)
+    with engine.connect() as conn:
+        stored = conn.exec_driver_sql('SELECT body FROM context_versions WHERE id=?', (result['version_id'],)).scalar()
+    assert json.loads(stored) == json.loads(current.body)
+    assert result['base_head'] == (await request(ready, session))['base_head']
+    assert result['version_id'] == current.id
+    expected = ['first', 'rephrased', 'extra', 'corrected', 'middle', 'last', 'answer last', 'end']
+    assert [m.content[-1].text for m in (await _view(transcript, session)).messages] == expected
+    with engine.connect() as conn:
+        point, = restore_points.points(conn, session)
+        assert point['kind'] == 'auto_before_edit' and point['version_id'] == before.id
+        assert sessions.get_session(conn, session)['context_edited']
+        assert next(s for s in sessions.list_sessions(conn)['sessions'] if s['id'] == session)['context_edited']
+
+        def page(**options):
+            return messages_service.list_session_messages(conn, session_id=session,
+                                                         types=messages_service.TRANSCRIPT_TYPES, **options)['messages']
+
+        rows = page()
+        assert [r['text'] for r in rows] == expected
+        assert all(row.get('edited') for row in rows[:4] + rows[-1:])
+        assert rows[-2]['id'] == last.row_id and 'edited' not in rows[-2]
+        assert page(before_id=rows[3]['id'], limit=2) == rows[1:3]
+        assert page(after_id=rows[3]['id'], limit=2) == rows[4:6]
+        for word in ('retired', 'sensitive committed', 'answer middle'):
+            assert not messages_service.find_in_session(conn, session_id=session, query=word)['total']
+            assert not messages_service.search_messages(conn, query=word)['total']
+    recall = sql(engine, 'SELECT id, content_text FROM messages ORDER BY context_seq')
+    assert [row['content_text'] for row in recall] == expected
+    assert not {first, answer.row_id, other.row_id}.intersection(row['id'] for row in recall)
+    restored = await back(ready, session, result['saved_point_id'], monkeypatch)
+    assert restored['ok'] and _capture(engine, session).id == before.id
+    with engine.connect() as conn:
+        assert 'context_edited' not in sessions.get_session(conn, session)
+    assert (await back(ready, session, restored['saved_point_id'], monkeypatch))['ok']
+    assert _capture(engine, session).id == current.id
+
+
+async def test_system_changes_restore_exact_sets(ready, session, engine, tmp_path, monkeypatch):
+    path = tmp_path / 'AGENTS.md'
+    path.write_text('fixture file')
+    key = 'file:' + str(path)
+    update = {'id': key, 'op': 'replace', 'text': 'local only'}
+    assert (await save(ready, session, update))['code'] == 'invalid_payload'
+    first = await save(ready, session, update, overrides=True)
+    assert first['ok']
+    with engine.connect() as conn:
+        overrides = prompt_overrides.list_overrides(conn, session)
+        assert overrides[0].text == 'local only'
+    assert first['base_head'] == (await request(ready, session))['base_head']
+    assert (await request(ready, session, 'detail', id=key))['edit_text'] == 'local only'
+    second = await save(ready, session, {'id': key, 'op': 'delete'}, overrides=True)
+    assert second['ok'] and path.read_text() == 'fixture file'
+    with engine.connect() as conn:
+        assert prompt_overrides.list_overrides(conn, session)[0].action == 'remove'
+    assert (await back(ready, session, second['saved_point_id'], monkeypatch))['ok']
+    with engine.connect() as conn:
+        assert prompt_overrides.list_overrides(conn, session) == overrides
+    assert _capture(engine, session).id == first['version_id']
+    assert (await back(ready, session, first['saved_point_id'], monkeypatch))['ok']
+    with engine.connect() as conn:
+        assert prompt_overrides.list_overrides(conn, session) == ()
+
+
+@pytest.mark.parametrize(('provider', 'protocol', 'signature', 'proof'), [
+    ('anthropic', 'anthropic', 'signed-proof', b'signed-proof'),
+    ('openai', 'openai_responses', '{"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}', b'opaque'),
+    ('google', 'google', 'b3BhcXVl', b'b3BhcXVl'),
+])
+async def test_signed_wire(ready, engine, session, transcript, provider, protocol, signature, proof, monkeypatch):
+    origin = Origin(provider, protocol, 'fixture')
+    endpoint = ModelEndpoint(protocol, 'http://model.invalid', origin.model, '', provider=provider)
+
+    async def wire(messages):
+        request = ModelRequest(endpoint=endpoint, system='same', tools=(), max_tokens=256, cache='none', messages=messages)
+        return (await preview_wire_request(request, gateway=True)).body
+
+    call = ToolCallBlock('call_1', 'read', {'path': 'original'})
+    signed = ThinkingBlock('think', signature)
+    owner = AssistantMessage((signed, call), origin, 'tool_use')
+    tool = await transcript.append_response(session, owner, final=False)
+    result = ToolResultMessage(call.id, call.name, (text('retired-result'),))
+    event = await transcript.append_tool_result(session, result, details={'legacy': 'retired-result'})
+    await transcript.append_payload(session, 'context_edit', {'version': 1, 'target_event_id': event.row_id,
+                                    'replacement': {'text': 'pruned'}, 'reason': 'fit_tool_result'})
+    aid = await transcript.append_response(session, AssistantMessage((signed, text('retired-answer')), origin, 'stop'), final=True)
+    mid = _input(engine, session, 'retired-user')
+    await transcript.consume_input(session, mid, UserMessage((text('retired-user'),)))
+    deleted = await transcript.append_response(session, assistant('retired-middle'), final=True)
+    pair = await transcript.append_response(session, assistant('', calls=(call,)), final=False)
+    await transcript.append_tool_result(session, result, details={})
+    initial = await _view(transcript, session)
+    original = await wire(initial.messages)
+    first = initial.units[0].lead.row_id
+    changes = [insert('top', first), change(tool.row_id, 'fixed result', 1), change(aid.row_id, 'fixed answer'),
+               insert('middle', mid), change(mid, 'fixed user'), {'op': 'delete', 'id': deleted.row_id},
+               {'op': 'delete', 'id': pair.row_id}, insert('bottom', role='assistant')]
+    preview = await request(ready, session, 'preview-edit', changes=changes)
+    assert {w['code'] for w in preview['warnings']} == {'adjacent_role', 'assistant_reasoning_dropped'}
+    saved = await save(ready, session, *changes)
+    assert saved['ok'], saved
+    view = await _view(transcript, session)
+    expected = (UserMessage((text('top'),)), initial.messages[0], owner, replace(result, content=(text('fixed result'),)),
+                AssistantMessage((text('fixed answer'),), origin, 'stop'), UserMessage((text('middle'),)),
+                UserMessage((text('fixed user'),)), AssistantMessage((text('bottom'),), Origin('context-edit', 'anthropic', 'context-edit'), 'stop'))
+    assert view.messages == expected
+    actual = await wire(view.messages)
+    assert actual == await wire(expected) and proof in actual and b'retired' not in actual
+    assert 'retired' not in _capture(engine, session).body.decode()
+    assert (await back(ready, session, saved['saved_point_id'], monkeypatch))['ok']
+    assert await wire((await _view(transcript, session)).messages) == original
+
+
+async def test_compaction_dependencies_and_fork(ready, engine, session, transcript, fork):
+    await _turn(engine, transcript, session, 'tail')
+    checkpoint = await _condense(transcript, session, 'retired memo')
+    start = await _view(transcript, session)
+    first = start.units[0].lead.row_id
+    assert start.pinned == 1
+    result = await save(ready, session, change(first, 'new typed', 1), insert('pinned', first),
+                        insert('prefix answer', checkpoint.row_id, 'assistant'))
+    assert result['ok'], result
+    after = await _view(transcript, session)
+    assert after.pinned == 3
+    assert [m.content[-1].text for m in after.messages[:3]] == ['pinned', 'new typed', 'prefix answer']
+    payload = after.compaction.payload
+    assert payload['memo'][0]['seq'] == after.units[1].seq and payload['memo'][0]['text'] == 'new typed'
+    assert payload['kept_inputs'] == [u.seq for u in after.units[:2]]
+    assert _capture(engine, session).id == result['version_id']
+    edit = await save(ready, session, change(checkpoint.row_id, 'new memo'))
+    assert edit['ok'], edit
+    current = await _view(transcript, session)
+    assert current.checkpoint.content[0].text == 'new memo'
+    assert 'retired memo' not in str(sql(engine, 'SELECT * FROM digests'))
+    assert 'retired memo' not in _capture(engine, session).body.decode()
+    child = fork(session)
+    assert (await _view(transcript, child)).messages == current.messages
+    deleted = await save(ready, session, {'op': 'delete', 'id': current.compaction.row_id})
+    assert deleted['ok'] and not (await _view(transcript, session)).checkpoint
+    assert (await _view(transcript, child)).messages == current.messages
+    await _turn(engine, transcript, session, 'after edit')
+    await _condense(transcript, session, 'after condensing')
+    assert 'retired memo' not in str((await _view(transcript, session)).messages)
+
+
+async def test_attachment_and_parallel_batch(ready, engine, session, transcript, tmp_path):
+    from core.agent_core.messages import ImageBlock
+    from modules.agents.vibey.media import MediaSnapshots
+
+    token = await MediaSnapshots(engine, tmp_path / 'images').snapshot(b'image bytes', 'image/png', session_id=session)
+    attachment = ImageBlock('image/png', token)
+    user = _input(engine, session, 'body')
+    suffix = '\n\n[User Attachments]\n- File: /fixture/file'
+    await transcript.consume_input(session, user, UserMessage((text('body' + suffix), attachment)))
+    calls = (ToolCallBlock('a', 'read', {'z': 0, 'a': 1}, signature='proof'), ToolCallBlock('b', 'echo', {}))
+    lead = await transcript.append_response(session, assistant('', calls=calls), final=False)
+    for call in reversed(calls):
+        await transcript.append_tool_result(session, ToolResultMessage(call.id, call.name, (text(call.id),)), details={})
+    details = await request(ready, session, 'detail', id=lead.row_id)
+    part = next(i for i, p in enumerate(details['parts']) if p.get('text') == 'a')
+    saved = await save(ready, session, change(user, 'fresh'), change(lead.row_id, 'new', part))
+    assert saved['ok'] and _capture(engine, session).id == saved['version_id']
+    view = await _view(transcript, session)
+    assert view.messages[1].content == (text('fresh' + suffix), attachment)
+    assert view.messages[2].tool_calls == calls
+    assert [result.content[0].text for result in view.messages[-2:]] == ['new', 'b']
+    assert 'proof' not in str(await request(ready, session, 'detail', id=view.units[-1].lead.row_id))
+
+
+async def test_stale_busy_gates_and_atomicity(ready, engine, session, transcript, monkeypatch):
+    base = (await request(ready, session))['base_head']
+    turns = ready.controller.session_turns
+    turns.in_flight[session] = object()
+    assert (await save(ready, session, insert('x'), base=base))['code'] == 'busy'
+    turns.in_flight.pop(session)
+    async with ready.harness.agent._held(session):
+        assert (await save(ready, session, insert('x'), base=base))['code'] == 'busy'
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, False)
+    assert (await save(ready, session, insert('x'), base=base))['code'] == 'needs_restore_points'
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+    await _turn(engine, transcript, session, 'new')
+    assert (await save(ready, session, insert('x'), base=base))['code'] == 'stale_head'
+    original = context_save._compile
+
+    def race(*args):
+        candidate = original(*args)
+        with engine.begin() as conn:
+            prompt_overrides.set_override(conn, session, 'agent-instructions', 'replace', 'raced')
+        return candidate
+
+    with monkeypatch.context() as patch:
+        patch.setattr(context_save, '_compile', race)
+        assert (await save(ready, session, insert('x')))['code'] == 'stale_head'
+    before = _capture(engine, session)
+    with monkeypatch.context() as patch:
+        patch.setattr(restore_points, 'MAX_BYTES', len(before.body) + restore_points.LABEL_BYTES + 1200)
+        update = {'op': 'replace', 'id': 'agent-instructions', 'text': 'never committed'}
+        assert (await save(ready, session, insert('x'), update, overrides=True))['code'] == 'limit'
+    assert before == _capture(engine, session)
+    with engine.connect() as conn:
+        for table in ('restore_points', 'context_roots', 'context_versions', 'restore_point_budget'):
+            assert not conn.exec_driver_sql(f'SELECT * FROM {table}').first()
+        assert not conn.exec_driver_sql("SELECT id FROM messages WHERE content_text='x'").first()
+
+
+async def test_cancellation_holds_writer_until_commit(ready, engine, session, monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    original = context_return.activate
+
+    def hold(*args):
+        original(*args)
+        started.set()
+        assert release.wait(8)
+
+    monkeypatch.setattr(context_return, 'activate', hold)
+    task = asyncio.create_task(save(ready, session, insert('once')))
+    turns = ready.controller.session_turns
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert session in turns._point_writers and not task.done()
+        with engine.connect() as conn:
+            assert not restore_points.points(conn, session)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert session not in turns._point_writers
+    with engine.connect() as conn:
+        assert len(restore_points.points(conn, session)) == 1
+        assert conn.exec_driver_sql("SELECT count(*) FROM messages WHERE content_text='once'").scalar() == 1
+
+
+async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, session, transcript, monkeypatch):
+    from storage import agent_activity_service as activity, agent_events_service
+    from tests.test_tool_activity_projection import _mark, _trace
+    from tests.test_vibey_agent import _turn as turn_id
+
+    turn = turn_id(ready.request.context)
+    call = ToolCallBlock('one', 'read', {'path': 'removed'})
+    lead = await transcript.append_response(session, assistant('removed work', calls=(call,)), final=False,
+                                            turn_id=turn, metadata=_mark(turn_id=turn))
+    await transcript.append_tool_result(session, ToolResultMessage(call.id, call.name, (text('removed result'),)), details={})
+    with engine.begin() as conn:
+        _trace(conn, lead, call.id, text='removed linked')
+        agent_events_service.append(conn, session_id=session, scope_id=None, platform='avibe', event_type='tool_call',
+                                    text='removed legacy', turn_id=turn)
+        conn.exec_driver_sql('INSERT INTO session_turn_replies VALUES (?,?,?)', (turn, 'removed copy', 'now'))
+    await transcript.append_response(session, assistant('answer'), final=True, turn_id=turn)
+
+    def groups():
+        with engine.connect() as conn:
+            summary = activity.list_turn_groups(conn, session_id=session)['groups']
+            return [(g, activity.get_turn_group(conn, session_id=session, group_id=g['id'])) for g in summary]
+
+    with engine.begin() as conn:
+        context_rewrite.set_enabled(conn, False)
+    original = groups()
+    assert len(original) == 1 and 'removed legacy' in str(original)
+    with engine.begin() as conn:
+        context_rewrite.set_enabled(conn, True)
+    assert groups() == original
+    saved = await save(ready, session, {'op': 'delete', 'id': lead.row_id})
+    assert saved['ok'] and not groups()
+    with engine.connect() as conn:
+        assert activity.get_turn_group(conn, session_id=session, group_id=original[0][0]['id']) is None
+    for table in ('messages', 'session_turn_replies', 'session_turns', 'tool_calls', 'turns', 'agent_events'):
+        assert 'removed' not in str(sql(engine, f'SELECT * FROM {table}'))
+    assert (await back(ready, session, saved['saved_point_id'], monkeypatch))['ok']
+    assert groups() == original
