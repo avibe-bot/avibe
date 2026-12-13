@@ -50,8 +50,10 @@ BASE_INFO = {
 RESOURCES = {"icon.icns", "runtime/.keep", "runtime/runtime.zip", "runtime/runtime-manifest.json",
              *(f"computer-use/{f}" for f in ("sources.json", "policy.yaml", "tools-v0.31.0.json", "LICENSE.md", "driver-provenance.json")),
              *(f"{lang}.lproj/{f}.strings" for lang in ("en", "zh-Hans") for f in ("InfoPlist", "ServicesMenu"))}
+PROFILE_DIRS = {f"Contents/Resources/computer-use/{profile}" for profile in ("legacy", "menu")}
+PROFILE_FILES = {f"{directory}/{name}" for directory in PROFILE_DIRS for name in ("policy.yaml", "tools-v0.31.0.json")}
 APP_FILES = {MAIN, HELPER, "Contents/Info.plist", signing.EMBEDDED_PROFILE, "Contents/_CodeSignature/CodeResources",
-             *(f"Contents/Resources/{r}" for r in RESOURCES)}
+             *PROFILE_FILES, *(f"Contents/Resources/{r}" for r in RESOURCES)}
 APP_DIRS = {p.as_posix() for f in APP_FILES for p in Path(f).parents}
 LAYOUT = json.loads((SCRIPTS / "acceptance-runtime-layout.json").read_text())
 
@@ -132,11 +134,11 @@ def inspect_app(app: Path, version: str) -> None:
     seen = set()
     for path in app.rglob("*"):
         name = path.relative_to(app).as_posix()
+        seen.add(name)
         if path.is_dir():
             if name not in APP_DIRS:
                 raise AdmissionError(f"unexpected app directory: {name}")
             continue
-        seen.add(name)
         with path.open("rb") as data:
             header = data.read(512)
         if name not in (MAIN, HELPER) and macho_kind(path, header) is not None:
@@ -146,6 +148,9 @@ def inspect_app(app: Path, version: str) -> None:
         if name != f"{RUNTIME}/runtime.zip" and is_archive(header):
             raise AdmissionError(f"unexpected nested archive: {name}")
     missing = APP_FILES - seen - {signing.EMBEDDED_PROFILE, "Contents/_CodeSignature/CodeResources", f"{RUNTIME}/.keep"}
+    # Older bundles have neither profile directory. Require both complete pairs otherwise.
+    if seen.isdisjoint(PROFILE_DIRS):
+        missing -= PROFILE_FILES
     if missing:
         raise AdmissionError(f"missing app file: {min(missing)}")
     # Discard the old seal and any supplied profile; sign-app will recreate both.
