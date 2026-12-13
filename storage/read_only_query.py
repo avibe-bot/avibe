@@ -31,7 +31,7 @@ _DENIED_TABLES = frozenset({"configured_assistants", "vault_secrets", "vault_aud
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",
                             "restore_points", "context_versions", "restore_point_budget", "context_roots",
-                            "context_message_epochs", "context_display_heads",
+                            "context_message_epochs", "context_display_heads", "session_prompt_overrides",
                             "remote_signout_receipt_roles",
                             "instance_address_clearings", "instance_address_clearing_receipts"})
 

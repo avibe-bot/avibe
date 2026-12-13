@@ -15,7 +15,7 @@ import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 from core.agent_core.harness.context import escape
 
@@ -207,7 +207,18 @@ def _not_loaded(files: Sequence[InstructionFile]) -> str:
     return "\n\n" + NOT_LOADED.format(files="; ".join([*named, MORE.format(count=rest)] if rest else named))
 
 
-def project_context(files: Sequence[InstructionFile], *, components: dict[str, str] | None = None) -> str:
+def project_opening() -> str:
+    return f"<project_context>\n{HEADER}\n{PRECEDENCE}\n{SUBTREE}"
+
+
+def file_frame(path: str) -> tuple[str, str]:
+    return f'\n\n<project_instructions path="{_attribute(path)}">\n', "\n</project_instructions>"
+
+
+def project_context(
+    files: Sequence[InstructionFile], *, components: dict[str, str] | None = None,
+    replacements: Mapping[str, str] | None = None,
+) -> str:
     """The ``<project_context>`` section, at most ``LIMIT`` bytes, all of it counted; with no file, only ``SUBTREE``.
 
     The room goes first to the global file, then to the files from the cwd upward, so the most specific one is the last
@@ -216,17 +227,23 @@ def project_context(files: Sequence[InstructionFile], *, components: dict[str, s
     files = [file for file in files if file.content.strip()]
     if not files:
         return f"<project_context>\n{SUBTREE}\n</project_context>"
-    opening, closing = f"<project_context>\n{HEADER}\n{PRECEDENCE}\n{SUBTREE}", "\n</project_context>"
+    opening, closing = project_opening(), "\n</project_context>"
     left = LIMIT - _bytes(opening) - _bytes(closing) - OMITTED_ROOM
     first = [index for index, file in enumerate(files) if file.is_global]
     rest = [index for index in reversed(range(len(files))) if not files[index].is_global]
     blocks: dict[int, str] = {}
     for index in first + rest:
         file = files[index]
-        start, end = f'\n\n<project_instructions path="{_attribute(file.path)}">\n', "\n</project_instructions>"
+        start, end = file_frame(file.path)
         room = left - _bytes(start) - _bytes(end)
         text, size = file.content, file.byte_size
-        if size > room or _bytes(text) > room:
+        if replacements and file.path in replacements:
+            # A Session edit is not on disk. Never cut it and suggest reading the file
+            # for the rest. Keep the real file size for the omission notice below.
+            text = replacements[file.path]
+            if _bytes(text) > room:
+                continue
+        elif size > room or _bytes(text) > room:
             # The notice's own bytes come out of the room first; its count can only shrink after the cut.
             room -= _bytes("\n" + TRUNCATED.format(shown=max(room, 0), size=size))
             if room <= 0:

@@ -1,4 +1,142 @@
 {
+  "systemBlocks": {
+    "agent-identity": {
+      "title": "Who the Agent is",
+      "hint": "Says who the Agent is: Vibey, Avibe's own agent, or a neutral line that the Agent's own instructions complete."
+    },
+    "available-tools": {
+      "title": "Tools the Agent can use",
+      "hint": "Lists the tools the Agent may call, such as read, run commands, edit and write files."
+    },
+    "coding-rules": {
+      "title": "Tool-use rules",
+      "hint": "Rules for using those tools well: how to edit files and when to run calls together, and that only the final reply (plus anything sent with the reply tool, when enabled) is reliably shown to you."
+    },
+    "instruction-contract": {
+      "title": "How instruction files apply",
+      "hint": "Tells the Agent how your instruction files fit together: general files first, more specific ones win, and folders below may have their own."
+    },
+    "instruction-close": {
+      "title": "End of instruction files",
+      "hint": "Closes the instruction-file section and, when whole files did not fit the size limit, names the files left out."
+    },
+    "global-file": {
+      "title": "Your global instruction file",
+      "hint": "Your own instruction file that applies to every Session; it comes from your machine."
+    },
+    "project-file": {
+      "title": "Instruction file: {name}",
+      "hint": "One of your instruction files, read from the folder where the Agent works (or a parent folder)."
+    },
+    "base-capabilities-intro": {
+      "title": "Avibe heading",
+      "hint": "Just the \"Avibe\" heading that opens the section describing the platform."
+    },
+    "agent-working-principles": {
+      "title": "Working principles",
+      "hint": "Sets how the Agent thinks and works: understand what you really need, judge from facts, take initiative, follow through, and verify."
+    },
+    "gpt-reporting-prompt": {
+      "title": "How to report (GPT models)",
+      "hint": "Only added for OpenAI GPT models: report plainly with its own judgment, treat uncertainty as information, and own conclusions instead of hedging."
+    },
+    "bot-identity-prompt": {
+      "title": "You are a Bot",
+      "hint": "For a Bot only: tells it its name, its handle and its one permanent conversation, and that other Agents' messages are not yours."
+    },
+    "bot-memory-prompt": {
+      "title": "Bot memory",
+      "hint": "For a Bot only: how to keep its working folder as long-term memory, with notes per matter and per Project."
+    },
+    "bot-main-prompt": {
+      "title": "The main Bot",
+      "hint": "Only for your main Bot: it is your first point of contact, sees everything on the machine, and may suggest new Bots."
+    },
+    "bot-harness-prompt": {
+      "title": "How a Bot works",
+      "hint": "For a Bot only: do small things itself, bring in a Session for bigger parts, and write briefs for them."
+    },
+    "base-capabilities-body": {
+      "title": "What Avibe is and basic abilities",
+      "hint": "Explains that Avibe runs on your machine and is used through Web or chat apps, and covers silent replies and sending files."
+    },
+    "skills-prompt": {
+      "title": "How to use Skills",
+      "hint": "Tells the Agent to load a suitable Skill when it helps, and not to guess Skill names."
+    },
+    "show-pages-prompt": {
+      "title": "Show Pages guide",
+      "hint": "Tells the Agent to use a Show Page when a visual page helps you understand or decide."
+    },
+    "quick-replies-prompt": {
+      "title": "Quick-reply button rules",
+      "hint": "Makes the Agent end messages with clickable reply buttons, 2 to 4 of them, guessed from what you likely want next."
+    },
+    "vault-routing-prompt": {
+      "title": "Vault for secrets",
+      "hint": "Sends the Agent to the Vault whenever a task needs a password, key or signing."
+    },
+    "harness-routing-prompt": {
+      "title": "Harness for later and background work",
+      "hint": "Sends work that is scheduled, repeated, waiting or handed to another Agent to Harness, and explains messages that are not from you."
+    },
+    "harness-agents-prompt": {
+      "title": "Working with Bots and Agents",
+      "hint": "Lists the Bots and Agents available and explains how to message them, start new Sessions and name them."
+    },
+    "projects-prompt": {
+      "title": "Projects list",
+      "hint": "Tells the Agent about Projects and lists yours, so it can hand work to the right one."
+    },
+    "project-context-prompt": {
+      "title": "Keeping notes and history",
+      "hint": "Tells the Agent to record lasting lessons in AGENTS.md files and to search past conversations when it needs history."
+    },
+    "mcp-capabilities-prompt": {
+      "title": "How to use MCP",
+      "hint": "Explains how to list MCP servers and their tools and how to call them."
+    },
+    "mcp-pagination-prompt": {
+      "title": "MCP list paging",
+      "hint": "Says to look at further MCP pages only when useful, not to scan them all."
+    },
+    "mcp-catalog": {
+      "title": "Your MCP servers",
+      "hint": "The MCP servers you have set up (first page of the list), read from your settings."
+    },
+    "mcp-more-notice": {
+      "title": "More MCP servers",
+      "hint": "Notes that more MCP servers exist and how to see the next page."
+    },
+    "skills-manual-prompt": {
+      "title": "Skill requests by name",
+      "hint": "Used when the Skills list is not shown: load a Skill only if you name it exactly."
+    },
+    "skills-catalog-heading": {
+      "title": "Skills list heading",
+      "hint": "The heading above your list of Skills."
+    },
+    "skills-pagination-prompt": {
+      "title": "Skills list paging",
+      "hint": "Says to look at further Skills pages only when useful, not to scan them all."
+    },
+    "skills-catalog": {
+      "title": "Your Skills",
+      "hint": "The Skills you have installed (first page of the list), with a short description each."
+    },
+    "skills-more-notice": {
+      "title": "More Skills",
+      "hint": "Notes that more Skills exist and how to see the next page."
+    },
+    "session-title-prompt": {
+      "title": "Session title",
+      "hint": "Makes the Agent quietly give a new Web conversation a short title once its topic is clear."
+    },
+    "agent-instructions": {
+      "title": "This Agent's own instructions",
+      "hint": "The custom instructions written for this Agent in its definition."
+    }
+  },
   "device": {
     "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
