@@ -18,6 +18,7 @@ import { type RestorePointEntry } from './restorePointsApi';
 import {
   formatRestorePointCostLine,
   formatRestorePointLabel,
+  formatRestorePointRowName,
   formatRestorePointTime,
   mapRestorePointError,
 } from './restorePointsFormat';
@@ -159,6 +160,52 @@ describe('restorePointsFormat structured labels and errors', () => {
       ),
     ).toBe('Before returning to "Draft 1" · Yesterday 21:40');
 
+    // Row titles omit the timestamp (the timeline meta line shows `time · tokens`).
+    expect(
+      formatRestorePointRowName({ kind: 'manual', label: null, created_at: localIso(0, 1, 52) }, 'zh', tZh, FIXED_NOW),
+    ).toBe('手动');
+    expect(
+      formatRestorePointRowName({ kind: 'manual', label: null, created_at: localIso(0, 1, 52) }, 'en', tEn, FIXED_NOW),
+    ).toBe('Manual');
+    expect(
+      formatRestorePointRowName({ kind: 'auto_before_edit', label: null, created_at: localIso(0, 1, 52) }, 'zh', tZh, FIXED_NOW),
+    ).toBe('改写前');
+    expect(
+      formatRestorePointRowName({ kind: 'auto_before_edit', label: null, created_at: localIso(0, 1, 52) }, 'en', tEn, FIXED_NOW),
+    ).toBe('Before editing');
+    expect(
+      formatRestorePointRowName(
+        {
+          kind: 'auto_before_return',
+          label: null,
+          label_params: { target: { kind: 'manual', label: '调研初稿', created_at: localIso(-1, 20, 0) } },
+          created_at: localIso(-1, 21, 40),
+        },
+        'zh',
+        tZh,
+        FIXED_NOW,
+      ),
+    ).toBe('回到「调研初稿」前');
+    expect(
+      formatRestorePointRowName(
+        { kind: 'auto_before_return', label: null, created_at: localIso(-1, 21, 40) },
+        'zh',
+        tZh,
+        FIXED_NOW,
+      ),
+    ).toBe('回到前');
+    expect(
+      formatRestorePointRowName(
+        { kind: 'auto_before_return', label: null, created_at: localIso(-1, 21, 40) },
+        'en',
+        tEn,
+        FIXED_NOW,
+      ),
+    ).toBe('Before returning');
+    expect(
+      formatRestorePointRowName({ kind: 'manual', label: '对比表定稿', created_at: localIso(0, 1, 52) }, 'zh', tZh, FIXED_NOW),
+    ).toBe('对比表定稿');
+
     // Cost and token formatting in both zh and en (regression guard against 10x scaling).
     expect(formatRestorePointCostLine(52_000, 0.16, 'en', tEn)).toBe('Next turn will re-read ~52k tokens, adding about $0.16.');
     expect(formatRestorePointCostLine(4_100, null, 'en', tEn)).toBe('Next turn will re-read ~4.1k tokens.');
@@ -218,22 +265,25 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
     await screen.findByText('当前');
     // Dormant contract: NO "回到这里" button rendered anywhere when return_available is false/absent.
     expect(screen.queryByRole('button', { name: '回到这里' })).toBeNull();
-    // Scope note and 20-point footer are visible.
+    // Scope note is visible and the 20-per-session rule lives behind the ⓘ InfoHint trigger.
     expect(screen.getByText(/只保存对话上下文/)).toBeTruthy();
-    expect(screen.getByText(/每个会话最多 20 个/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /每个会话最多 20 个/ })).toBeTruthy();
+    // Unnamed points show kind names without duplicating the 手动/自动 chip.
+    expect(screen.queryByText('自动')).toBeNull();
 
     // Create hitting limit error surfaces actionable guidance to delete manual points.
     fireEvent.click(screen.getByTestId('restore-points-create'));
     const limitAlert = await screen.findByRole('alert');
     expect(limitAlert.textContent).toContain('20 个手动存档点');
 
-    // Rename second point inline.
+    // Rename second point inline -> once named, its 手动 chip appears.
     const renameButtons = screen.getAllByRole('button', { name: '重命名' });
     fireEvent.click(renameButtons[1]);
     const input = screen.getByRole('textbox', { name: '存档点名称' });
     fireEvent.change(input, { target: { value: '里程碑一' } });
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     await screen.findByText('里程碑一');
+    expect(screen.getAllByText('手动')).toHaveLength(1);
 
     // Delete third point via confirmation dialog.
     const deleteButtons = screen.getAllByRole('button', { name: '删除' });
@@ -377,5 +427,48 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
       expect((screen.getByTestId('restore-points-create') as HTMLButtonElement).disabled).toBe(false);
     });
     expect(screen.queryByText('这个会话正在运行。等这一轮结束再保存存档点。')).toBeNull();
+  });
+
+  it('on phone, selects a row to show dormant Return here and opens ⋯ sheet for Rename and Delete', async () => {
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/sessions/ses_1/restore-points') {
+        return jsonResponse({
+          ok: true,
+          points: SAMPLE_POINTS,
+          present_is_point: true,
+          busy_reason: null,
+          return_available: true,
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    const i18n = await makeI18n('zh');
+    render(
+      <I18nextProvider i18n={i18n}>
+        <RestorePointsPanel
+          variant="phone"
+          sessionId="ses_1"
+          sessionTitle="竞品调研"
+          returnAvailable
+          onClose={() => undefined}
+        />
+      </I18nextProvider>,
+    );
+
+    await screen.findByText('当前');
+    // Before tapping a row, Return here is not rendered on phone.
+    expect(screen.queryByTestId('restore-point-return-pt_manual')).toBeNull();
+
+    // Tapping the row selects it and reveals the inline Return here button.
+    fireEvent.click(document.querySelector('[data-rp-row-select="pt_manual"]') as HTMLButtonElement);
+    expect(screen.getByTestId('restore-point-return-pt_manual')).toBeTruthy();
+
+    // Tapping ⋯ opens the bottom-sheet menu with Rename and Delete.
+    const menuBtn = document.querySelector('[data-rp-row-menu="pt_manual"]') as HTMLButtonElement;
+    expect(menuBtn.getAttribute('aria-label')).toBe('更多操作');
+    fireEvent.click(menuBtn);
+    await screen.findByRole('button', { name: '重命名' });
+    await screen.findByRole('button', { name: '删除' });
   });
 });

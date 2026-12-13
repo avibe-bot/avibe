@@ -5,7 +5,7 @@
 import React, { useEffect, useState } from 'react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, CheckCircle2, Loader2, TriangleAlert, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2, RotateCcw, TriangleAlert, X } from 'lucide-react';
 
 import { Button } from '../ui/button';
 import { Checkbox } from '../ui/checkbox';
@@ -161,8 +161,9 @@ export const RestorePointReturnConfirm: React.FC<RestorePointReturnConfirmProps>
             <p className="text-xs text-muted">
               {t('chat.restorePoints.confirmScopeNote')}
             </p>
-            <p className="rounded-lg border border-edge bg-field px-3.5 py-2.5 text-xs text-muted">
-              {formatRestorePointCostLine(preview.tokens, preview.cost_usd, i18n.language, t)}
+            <p className="flex items-center gap-2 pt-0.5 text-[12.5px] font-medium text-gold-ink">
+              <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
+              <span>{formatRestorePointCostLine(preview.tokens, preview.cost_usd, i18n.language, t)}</span>
             </p>
           </div>
 
@@ -184,7 +185,7 @@ export const RestorePointReturnConfirm: React.FC<RestorePointReturnConfirmProps>
                 variant === 'phone' && 'min-h-12',
                 isUnticked
                   ? 'border-destructive/40 bg-destructive/10'
-                  : 'border-edge bg-surface hover:bg-surface-wash',
+                  : 'border-mint/35 bg-mint-soft/40 hover:bg-mint-soft/60',
               )}
             >
               <Checkbox presentational checked={savePresent} className="mt-0.5" />
@@ -225,10 +226,10 @@ export const RestorePointReturnConfirm: React.FC<RestorePointReturnConfirmProps>
       >
         <Button
           type="button"
-          variant="outline"
+          variant={variant === 'desktop' ? 'ghost' : 'outline'}
           disabled={submitting}
           onClick={() => onOpenChange(false)}
-          className={clsx(variant === 'phone' && 'min-h-12 flex-1 text-sm')}
+          className={clsx(variant === 'phone' && 'h-12 flex-1 text-sm')}
         >
           {t('common.cancel')}
         </Button>
@@ -238,9 +239,13 @@ export const RestorePointReturnConfirm: React.FC<RestorePointReturnConfirmProps>
           disabled={submitting || previewLoading || Boolean(previewError) || isBusy}
           data-testid="restore-point-confirm-return"
           onClick={() => void handleConfirm()}
-          className={clsx(variant === 'phone' && 'min-h-12 flex-1 text-sm')}
+          className={clsx(variant === 'phone' && 'h-12 flex-1 text-sm')}
         >
-          {submitting && <Loader2 className="size-4 animate-spin" aria-hidden="true" />}
+          {submitting ? (
+            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+          ) : (
+            <RotateCcw className="size-4" aria-hidden="true" />
+          )}
           <span>
             {submitting
               ? t('chat.restorePoints.returning')
@@ -253,38 +258,29 @@ export const RestorePointReturnConfirm: React.FC<RestorePointReturnConfirmProps>
 
   const title = t('chat.restorePoints.confirmTitle', { name: targetName });
 
-  if (variant === 'phone') {
-    return (
-      <div className="fixed inset-0 z-50 flex flex-col justify-end">
-        <div
-          aria-hidden="true"
-          onClick={() => {
-            if (!submitting) onOpenChange(false);
-          }}
-          className="fixed inset-0 bg-background/70 backdrop-blur-sm"
-        />
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={title}
-          className="relative z-10 flex max-h-[85vh] flex-col rounded-t-2xl border-t border-edge bg-card shadow-elevation-3-up"
-        >
-          <div className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-border-strong" aria-hidden="true" />
-          <div className="flex items-center justify-between gap-2 px-4 pb-3 pt-3">
-            <h2 className="text-base font-bold leading-snug text-foreground">{title}</h2>
-          </div>
-          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto border-t border-border px-4 py-3.5">
-            {body}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <Dialog open={open} onOpenChange={(next) => (submitting ? undefined : onOpenChange(next))}>
-      <DialogContent className="max-w-md" closeLabel={t('common.close')}>
-        <DialogHeader>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (submitting && !next) return;
+        onOpenChange(next);
+      }}
+    >
+      <DialogContent
+        className="max-w-md"
+        mobileSheetHeight="content"
+        closeLabel={t('common.close')}
+        onEscapeKeyDown={(event) => {
+          if (submitting) event.preventDefault();
+        }}
+        onPointerDownOutside={(event) => {
+          if (submitting) event.preventDefault();
+        }}
+        onInteractOutside={(event) => {
+          if (submitting) event.preventDefault();
+        }}
+      >
+        <DialogHeader className="text-left">
           <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-4">{body}</div>
