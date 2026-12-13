@@ -18,7 +18,8 @@ if TYPE_CHECKING:
 
 from core.agent_core.messages import AssistantMessage, HostedImage, Message, ToolResultMessage, UserMessage
 
-EntryKind = Literal["input", "response", "tool_result", "compaction", "context_edit", "agent_state", "replay_refusal"]
+EntryKind = Literal["input", "response", "tool_result", "compaction", "context_edit", "agent_state", "replay_refusal",
+                    "context_return"]
 
 
 @dataclass(frozen=True)

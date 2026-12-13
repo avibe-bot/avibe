@@ -267,6 +267,9 @@ _PAYLOAD_SHAPES: dict[str, Check] = {
             "reason": _one_of("clear_old_tool_result", "fit_tool_result"),
         }
     ),
+    # The store already replaced the prefix. Keep a real allocation head even
+    # when the version is empty, without fabricating a message or a reset.
+    "context_return": _object({"version": _one_of(1), "version_id": _string}),
     "agent_state": _object({"version": _one_of(1), "state": lambda value: isinstance(value, dict)}),
     "replay_refusal": _object(
         {
@@ -367,6 +370,8 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
             if is_conversation_reset(row):
                 state = {}
                 reset, reset_answered = row, False
+        elif row.kind == "context_return" and reset is not None:
+            reset_answered = True  # returning to an idle Bot reset must not replay its notice
         elif row.kind == "response" and reset is not None and not reset_answered:
             message = row.message
             if isinstance(message, AssistantMessage) and message.stop_reason not in {"error", "aborted"}:

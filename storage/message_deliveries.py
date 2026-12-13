@@ -1638,6 +1638,7 @@ def _insert_message(
     snapshot: dict[str, Any],
     accepted_at: str,
 ) -> None:
+    from storage.context_boundary import stamp_message
     from storage.messages_service import canonical_message_timestamp
 
     existing = conn.execute(select(messages).where(messages.c.id == message_id)).mappings().first()
@@ -1677,6 +1678,7 @@ def _insert_message(
     }
     if existing is None:
         conn.execute(messages.insert().values(**values))
+        stamp_message(conn, snapshot["session_id"], message_id)
         from storage.session_delegations import record_accepted_exchange
 
         record_accepted_exchange(conn, message_id=message_id, snapshot=snapshot, at=normalized_accepted_at)

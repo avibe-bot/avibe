@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
 
 from sqlalchemy import select
 
@@ -11,11 +10,11 @@ from config import paths
 from core.agent_session_context import session_model_settings
 from core.agent_core.harness.context import messages_tokens
 from core.agent_core.harness.projection import context_view
+from core.agent_core.tools.paths import run_to_end
 from storage import restore_points as store
 from storage.agent_session_rows import session_route_settings, session_speed
 from storage.context_versions import PointError, capture, decode, display_ids
 from storage.models import agents
-from vibe.i18n import t
 
 logger = logging.getLogger(__name__)
 
@@ -121,8 +120,8 @@ async def _dispatch(manager, sid, action, payload, language):
         raise PointError("invalid_payload")
     label = payload.get("label")
     if action == "create" and (label is None or label == ""):
-        label = t("restorePoint.manual", language, time=datetime.now().strftime("%H:%M"))
-    if "label" in fields[action]:
+        label = None  # structured default: kind + created_at, in the reader's locale
+    elif "label" in fields[action]:
         label = store.checked_label(label)
     service = getattr(manager.controller, "agent_service", None)
     adapter = service.agents.get("vibey") if service else None
@@ -131,31 +130,61 @@ async def _dispatch(manager, sid, action, payload, language):
         busy = sid in manager.in_flight or sid in manager._resetting_conversations or bool(runtime and runtime.lock.locked())
         return await manager._run_off_loop(lambda: _operate(engine, sid, action, pid, label, busy))
 
+    return await _fenced(manager, adapter, sid, lambda: _operate(engine, sid, action, pid, label, False))
+
+
+async def _return_to_point(manager, sid, point_id, *, save_present):
+    """Private engine only. Do not dispatch until display and recall enforce the boundary."""
+    from storage.context_return import switch
+
+    engine = manager._sqlite_engine()
+    service = getattr(manager.controller, "agent_service", None)
+    adapter = service.agents.get("vibey") if service else None
+    return await _fenced(manager, adapter, sid, lambda: switch(engine, sid, point_id, save_present=save_present),
+                         returning=True)
+
+
+async def _fenced(manager, adapter, sid, operation, *, returning=False):
+    from core.agent_core.ai import message_threads, responses_native
+
+    async def commit():
+        result = await manager._run_off_loop(operation)
+        if returning:
+            message_threads.claims.pop(sid, None)
+            message_threads.parents.pop(sid, None)
+            responses_native.forget(sid)
+            adapter.store.forget(sid)
+            manager._reset_stopped_turns.pop(sid, None)
+            try:
+                note = getattr(manager.controller, "note_session_tokens", None)
+                if note is not None:
+                    note(manager._delivery_context(sid), total=0)
+            except Exception:
+                logger.warning("Could not clear the Session occupancy footer")
+        return result
+
     if not adapter:
         raise PointError("unavailable")
     if sid in manager._resetting_conversations or sid in manager._conversation_reset_receipts:
         raise PointError("busy")
     # Same admission fence as a Bot reset, but never stop, join or settle a Turn.
     manager._resetting_conversations.add(sid)
+    manager._point_writers[sid] = asyncio.Event()
     try:
-        if sid in manager.in_flight:
+        if sid in manager.in_flight or manager._pending_terminal_for_session(sid):
             raise PointError("busy")
         async with adapter._held(sid, wait=False) as runtime:
             if runtime is None:
                 raise PointError("busy")
-            task = asyncio.create_task(manager._run_off_loop(lambda: _operate(engine, sid, action, pid, label, False)))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task  # A cancelled HTTP waiter must not release admission before the commit.
-                raise
+            return await run_to_end(commit())  # even repeated HTTP cancellation cannot release admission mid-write
     finally:
         manager._resetting_conversations.remove(sid)
+        manager._point_writers.pop(sid).set()
         if sid not in manager.in_flight:
             try:
-                await manager._resume_post_terminal(sid)
+                await run_to_end(manager._resume_post_terminal(sid))
             except Exception:
-                logger.warning("Could not resume queue after saving a restore point")
+                logger.warning("Could not resume queue after a restore point operation")
 
 
 async def handle(manager, data: dict) -> dict:

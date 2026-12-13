@@ -1,7 +1,4 @@
 {
-  "restorePoint": {
-    "manual": "Manual · {time}"
-  },
   "device": {
     "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
@@ -467,6 +464,7 @@
       "session_reset_not_bot": "Only a Bot’s conversation can be reset.",
       "session_reset_unsupported_backend": "This Bot’s backend cannot reset its conversation.",
       "session_reset_busy": "A reset is already in progress. Try again shortly.",
+      "session_reset_point_busy": "A restore point is being saved or restored. Try again in a moment.",
       "session_reset_stop_failed": "The current turn did not stop. The conversation was not reset.",
       "session_reset_unavailable": "The conversation cannot be reset right now. Try again shortly."
     },

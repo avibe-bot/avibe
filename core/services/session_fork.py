@@ -482,6 +482,10 @@ def reserve_forked_session(
                 now=now,
                 require_workdir=False,
             )
+            if source_backend == "vibey":
+                from storage.restore_points import pin_fork
+
+                pin_fork(conn, session_id, str(row["id"]))
 
         if source_backend == "vibey":
             from modules.agents.vibey.prompt_snapshot import SnapshotStore

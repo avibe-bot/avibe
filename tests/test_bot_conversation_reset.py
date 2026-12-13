@@ -715,6 +715,7 @@ def test_web_reset_errors_use_localized_catalog_text(monkeypatch, reset_web_app,
         ("session_reset_not_bot", 409),
         ("session_reset_unsupported_backend", 409),
         ("session_reset_busy", 409),
+        ("session_reset_point_busy", 409),
         ("session_reset_stop_failed", 409),
         ("session_reset_unavailable", 503),
     ):

@@ -1,7 +1,4 @@
 {
-  "restorePoint": {
-    "manual": "手动 · {time}"
-  },
   "device": {
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
@@ -467,6 +464,7 @@
       "session_reset_not_bot": "只能重置伙伴的对话。",
       "session_reset_unsupported_backend": "这个伙伴的后端无法重置对话。",
       "session_reset_busy": "对话正在重置，请稍后再试。",
+      "session_reset_point_busy": "正在保存或回到存档点，请稍后再试。",
       "session_reset_stop_failed": "当前轮次未能停止，对话没有重置。",
       "session_reset_unavailable": "暂时无法重置对话，请稍后再试。"
     },
