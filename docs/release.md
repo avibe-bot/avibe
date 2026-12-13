@@ -435,6 +435,14 @@ target of a signed release is incomplete. Such unsigned sets are GitHub-only
 under signed mirror admission: not eligible for the bucket, index or `latest/`.
 Historical releases are not re-signed.
 
+Both `release_ai.yml` (including build dry runs) and `publish.yml` read
+`scripts/show_runtime_source_pin.json` at the Avibe commit verified by the
+release backstop, not the branch selected for dispatch. To bump Show Runtime,
+update `commit` (the full `avibe-bot/vibe-show-runtime` commit SHA) and
+`lock_sha256` (SHA-256 of the raw `package-lock.json` at that commit) in one
+code-owner-reviewed PR. A missing pin or mismatched lock stops the release
+before reuse or build; there is no branch fallback.
+
 The two release workflows may reuse a canonical Show Runtime bundle set from a
 previous successful release run when every identity field matches: trusted
 producer workflow/run, resolved `package-lock.json` digest, Node/npm toolchain,

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -15,6 +17,48 @@ WORKFLOWS = ("release_ai.yml", "publish.yml")
 
 def _workflow(name: str) -> dict:
     return yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+
+
+def test_workflows_never_resolve_show_runtime_from_a_branch() -> None:
+    repo = "avibe-bot/vibe-show-runtime"
+    for path in (ROOT / ".github/workflows").iterdir():
+        if path.suffix not in {".yml", ".yaml"}:
+            continue
+        if "vibe-show-runtime" not in path.read_text(encoding="utf-8").lower() and path.name not in WORKFLOWS:
+            continue
+        workflow = _workflow(path.name)
+        # Only checkout may name the source repository. Ignore YAML comments
+        # and the similarly named vibe-show-runtime-node-* archive files.
+        references = re.findall(r"\bvibe-show-runtime\b(?!-node-)", str(workflow), re.IGNORECASE)
+        checkouts = [
+            step["with"] for job in workflow["jobs"].values()
+            for step in job.get("steps", []) if step.get("uses", "").startswith("actions/checkout@")
+            and step.get("with", {}).get("repository", "").lower() == repo
+        ]
+        assert len(references) == len(checkouts), path.name
+        if path.name in WORKFLOWS:
+            assert len(checkouts) == 1
+            assert checkouts[0]["ref"] == "${{ needs.resolve-show-runtime-ref.outputs.ref }}"
+        else:
+            # The lint router fixture has its own fixed producer commit.
+            for checkout in checkouts:
+                assert re.fullmatch(r"[0-9a-f]{40}", checkout["ref"]), path.name
+
+
+@pytest.mark.parametrize("workflow_name", WORKFLOWS)
+def test_release_resolves_pin_from_verified_source(workflow_name: str) -> None:
+    pin_path = "scripts/show_runtime_source_pin.json"
+    pin = json.loads((ROOT / pin_path).read_text(encoding="utf-8"))
+    assert re.fullmatch(r"[0-9a-f]{40}", pin["commit"])
+    assert re.fullmatch(r"[0-9a-f]{64}", pin["lock_sha256"])
+    resolver = _workflow(workflow_name)["jobs"]["resolve-show-runtime-ref"]
+    checkout, resolve = resolver["steps"]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["ref"] == "${{ needs.release-backstop.outputs.source_sha }}"
+    assert {pin_path, "scripts/show_runtime_canonical.py"} <= set(checkout["with"]["sparse-checkout"].splitlines())
+    assert resolve["run"] == 'python3 -I scripts/show_runtime_canonical.py resolve-pin --output "$GITHUB_OUTPUT"'
+    for key in ("ref", "lock_sha"):
+        assert resolver["outputs"][key] == "${{ steps." + resolve["id"] + ".outputs." + key + " }}"
 
 
 @pytest.mark.parametrize("workflow_name", WORKFLOWS)
