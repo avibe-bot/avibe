@@ -26,7 +26,7 @@ from modules.agents.vibey.instructions import InstructionFile, project_context
 from modules.agents.vibey.prompt import system_prompt
 from modules.agents.vibey.prompt_snapshot import SnapshotStore, candidate_prefix, decide
 from modules.agents.vibey.system_blocks import split_system
-from storage import migrations, prompt_overrides as store
+from storage import context_rewrite, migrations, prompt_overrides as store
 from storage.models import agent_sessions
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 from storage.sessions_service import RECLAIM_PAUSE, _delete_agent_session_rows
@@ -113,9 +113,13 @@ async def test_ordinary_detached_wire_matches_master(engine, session, tmp_path, 
     req = h.request("hello")
     h.controller._native_start(req.context)
     await commit_input(SimpleNamespace(harness=h, request=req))
-    preview = await h.agent.preview_request(session, req)
     # Full master provider body, including tools, instructions and committed input.
-    assert sha256(preview.wire.body).hexdigest() == "8b18ac9b377af546860f305ca303faf6d694f3cf133ec70838fd36ecf94ab455"
+    # Enabling the editor alone must not opt a Session into a different request.
+    for enabled in (False, True):
+        with engine.begin() as conn:
+            context_rewrite.set_enabled(conn, enabled)
+        preview = await h.agent.preview_request(session, req)
+        assert sha256(preview.wire.body).hexdigest() == "8b18ac9b377af546860f305ca303faf6d694f3cf133ec70838fd36ecf94ab455"
 
 
 async def test_list_uses_detached_selection_and_reports_absent_sources(preview_host, engine, session, tmp_path, monkeypatch):

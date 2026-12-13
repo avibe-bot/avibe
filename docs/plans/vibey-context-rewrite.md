@@ -7,7 +7,8 @@ catalogs on disk can already differ from a warm Session's selected prefix.
 Changing only the snapshot would lose the edit at its next refresh. This part
 therefore stores edits separately, applies them to every candidate and lists
 **the result of the ordinary tier decision**, not the candidate by itself.
-No route, switch, UI, conversation edit or new prompt copy is enabled here.
+This layer adds no prompt copy or tool grants. The separate owner API below
+uses these spans without sending a Turn.
 
 `await VibeyAgent.list_system_blocks(session_id, language=...)` is for trusted
 controller callers under Owner authority. It reuses detached request preparation,
@@ -94,9 +95,73 @@ Turn. Earlier tool declarations may still match; remote billing is not known.
 
 `tests/test_vibey_system_blocks.py` checks master snapshot and detached request
 bytes, saved warm spans, source changes, missing storage, migration both ways,
-indexed lookup, private reads and transaction rollback. The next layer must
-validate current block membership and limits, fence idle Sessions, check the
-head, capture **the prior override set** for restore, and save overrides with
-the new active base and automatic point in the same transaction. Do not expose
-the store directly. Keep saving dormant until rollback and real-provider gates
-are satisfied; see [restore points](vibey-restore-points.md).
+indexed lookup, private reads and transaction rollback.
+
+## Detached editor API
+
+The only write here is the Owner's boolean opt-in: `GET` or `PUT`
+`/api/settings/experimental/context-rewrite` with `{enabled: bool}`. An absent
+`state_meta` key `experimental.context_rewrite.enabled` is off. No migration,
+no setting read on the Turn path. Restore points are independent of these
+reads. There is no save endpoint in this change.
+
+Use JSON `POST` under `/api/sessions/{session_id}/context-rewrite/` so that
+search strings and file IDs stay out of URL logs. The Web and controller
+both check Owner authority. Only Vibey Sessions (including permanent Bots)
+qualify. The reads select the same detached prompt and active, carry-aware
+history as request preview, before provider-specific transformations. They
+never consume a queue, run hooks, resolve credentials, publish a capsule,
+export an artifact or call a provider. An open tool batch returns `busy`.
+
+All three return `ok`, `base_head`, `version_id` (active base, null if none)
+and `restore_points_enabled`. Send `base_head` back on later reads to detect
+movement across pages, detail and preview. It binds the Session, physical
+head, carry and display revisions, active base, selected prefix and route.
+The controller checks the head across detached assembly. A stale read fails
+with `stale_head`, not a partial merge. This is not a lock on external files.
+
+- `list`: optional `offset` (default 0), `limit` (1–100, default 50), `query`
+  (up to 256 characters, case-insensitive substring). Returns `blocks`,
+  matching `count`, `next_offset` or null, and `overrides` descriptors
+  (`id`, `action`, `inert`) including removed or missing sources. Each block
+  has `id`, `kind`, `locked`, `editable`, `chars`, `estimated_tokens`, and
+  `preview` (first 160 characters). System rows include localized label,
+  hint, origin and source path. Conversation rows use the projected lead ID,
+  not a tool-call ID or position. Pinned inputs precede the `memo`, then the
+  kept tail. A `tool` row owns the entire assistant and all results in call
+  order, including parallel calls. No thinking-only row is addressable.
+- `detail`: `{id}` returns system `text` and `edit_text`, or ordered `parts`
+  for a conversation unit. Only `text` parts with `editable: true` can be
+  replaced. Use `edit_text` if present: a rendered file attachment suffix
+  remains fixed. Memo state beyond its summary is read-only. Calls have
+  name and arguments, native hosted calls only a name, images only a type.
+  `result_end` separates results. No signatures, private payloads, source
+  identity, media tokens, result details or hidden part indices are returned
+  or searched. Treat all text and argument values as untrusted data.
+- `preview-edit`: `{changes: [...]}` validates the whole proposal in memory.
+  A delete is `{op: 'delete', id}`. A text replacement is `{op: 'replace',
+  id, part, text}` with zero-based public `parts` index; omit `part` for a
+  personal system block. `{op: 'clear', id}` resumes following a stored
+  override's source. `{op: 'insert', before, role, text}` inserts before an
+  original conversation unit or at the end (`before: null`), in submission
+  order. Only `user` and `assistant` can be inserted. The first remaining
+  message must be a nonempty user message. No splitting, duplicate edits,
+  editing removed units, or implicit file reads. At most 1,024 operations,
+  1 MB per text and 4 MB total (decimal UTF-8); system limits above also apply.
+
+Preview returns `warnings` (`adjacent_role` with conversation index and role,
+`assistant_reasoning_dropped` with unit ID), `tokens` and `cost_usd` (null
+when unavailable). Estimate the proposed suffix from the earliest changed
+unit, or the whole request for a system change. Use the full proposed size
+for price tier selection and the suffix for the fresh-minus-cached amount;
+without a listed cached rate use full price. No provider cache hit is promised.
+Changing only a result keeps its assistant intact. Replacing assistant text
+removes that message's thinking, not call signatures. A hosted result edited
+as text loses the secondary representation of the old result.
+
+`tests/test_context_rewrite.py` exercises Owner and IPC gates, active-base
+membership, privacy, order, cost, file budgets and races. The save layer must
+revalidate under admission, capture **the prior override set** for restore,
+and save overrides with the new active base and automatic point in the same
+transaction. Keep saving dormant until rollback and real-provider gates are
+satisfied; see [restore points](vibey-restore-points.md).

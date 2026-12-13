@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 RESTORE_POINT_RETURN_ENABLED = False
 
 
-def _estimate(conn, sid: str, tokens: int) -> float | None:
+def _estimate(conn, sid: str, tokens: int, *, context_tokens: int | None = None) -> float | None:
     from core.vibe_agents import normalize_agent_name
     from core.handlers.model_hub.pricing import context_tier_price, context_tier_size, load_price_table
     from vibe import models_dev_catalog
@@ -47,7 +47,7 @@ def _estimate(conn, sid: str, tokens: int) -> float | None:
         return None
     if session_speed(settings["metadata"]) == "fast" and price.fast:
         price = price.fast
-    rate = context_tier_price(price, context_tier_size(price, tokens))
+    rate = context_tier_price(price, context_tier_size(price, context_tokens if context_tokens is not None else tokens))
     cached = rate.cache_read if "cache_read" in rate.listed_cache_rates else 0
     return max(0, rate.input - cached) * tokens / 1_000_000
 
