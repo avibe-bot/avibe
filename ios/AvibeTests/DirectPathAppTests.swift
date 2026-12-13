@@ -7666,7 +7666,13 @@ final class DirectPathAppTests: XCTestCase {
         let firstTarget = try XCTUnwrap(transport.selections.last, file: file, line: line)
         XCTAssertEqual(firstTarget.runtime, runtime, file: file, line: line)
 
-        let page = try await showRuntimePage(app, runtime)
+        let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id, file: file, line: line)
+        let page = try await showRuntimePage(
+            app,
+            runtime,
+            fixtureDocumentOnly: true,
+            reportingNavigationFor: attemptID
+        )
         var keepPage = false
         defer {
             if !keepPage {
@@ -7941,7 +7947,13 @@ final class DirectPathAppTests: XCTestCase {
             transport.selections.last?.runtime == otherRuntime
         }
         let otherTarget = try XCTUnwrap(transport.selections.last)
-        let otherPage = try await showRuntimePage(app, otherRuntime)
+        let otherAttemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+        let otherPage = try await showRuntimePage(
+            app,
+            otherRuntime,
+            fixtureDocumentOnly: true,
+            reportingNavigationFor: otherAttemptID
+        )
         defer { otherPage.close() }
         let beforeAccountChange = try XCTUnwrap(directStatus(app, otherOrigin))
         XCTAssertEqual(beforeAccountChange.preferred, .tunnel)
