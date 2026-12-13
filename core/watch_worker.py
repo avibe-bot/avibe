@@ -320,7 +320,10 @@ def _find_posix_sleep_binary() -> str | None:
         # or /bin/sleep, which are SIP-protected and hide environ().
         if sys.platform == "darwin" and _is_shebang_script(resolved):
             continue
-        return resolved
+        # Return the original candidate path (not resolved) so multi-call
+        # binaries like BusyBox (where /bin/sleep -> /bin/busybox) preserve the
+        # sleep applet name in argv[0].
+        return candidate
     return None
 
 

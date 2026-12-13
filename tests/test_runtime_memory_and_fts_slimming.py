@@ -164,11 +164,32 @@ def test_macos_sip_protected_sleep_paths_and_shell_wrappers_are_rejected(
         "which",
         lambda name: str(fake_macho) if name == "gsleep" else "/bin/sleep",
     )
-    assert watch_worker._find_posix_sleep_binary() == os.path.realpath(str(fake_macho))
+    assert watch_worker._find_posix_sleep_binary() == str(fake_macho)
 
-    # On Linux, /bin/sleep is not SIP-protected and is accepted when present.
+    # A symlink to a SIP-protected binary is still rejected on Darwin, whereas a
+    # BusyBox-style symlink to a non-SIP multi-call binary preserves the symlink
+    # applet path in argv[0] rather than resolving to the busybox target.
+    sip_symlink = tmp_path / "sip_sleep"
+    sip_symlink.symlink_to("/bin/sleep")
+    monkeypatch.setattr(
+        watch_worker.shutil,
+        "which",
+        lambda name: str(sip_symlink) if name == "gsleep" else "/bin/sleep",
+    )
+    assert watch_worker._find_posix_sleep_binary() is None
+
+    busybox_target = tmp_path / "busybox"
+    busybox_target.write_bytes(b"\x7fELF" + b"\x00" * 32)
+    busybox_target.chmod(0o755)
+    sleep_applet = tmp_path / "sleep"
+    sleep_applet.symlink_to(busybox_target)
+
+    # On Linux, /bin/sleep is not SIP-protected and a BusyBox symlink keeps its
+    # applet path so argv[0] remains "sleep".
     monkeypatch.setattr(watch_worker.sys, "platform", "linux")
     assert watch_worker._is_macos_sip_protected_path("/bin/sleep") is False
+    monkeypatch.setattr(watch_worker.shutil, "which", lambda _name: str(sleep_applet))
+    assert watch_worker._find_posix_sleep_binary() == str(sleep_applet)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group recovery contract")
