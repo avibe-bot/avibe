@@ -145,17 +145,18 @@ export function formatRestorePointTokens(tokens: number, locale: string, t: Tran
   const safe = Math.max(0, Math.round(tokens));
   if (locale.startsWith('zh')) {
     if (safe >= 10_000) {
-      return t('chat.restorePoints.tokensWan', { count: (safe / 10_000).toFixed(1) });
+      return t('chat.restorePoints.tokensLarge', { count: (safe / 10_000).toFixed(1) });
     }
     if (safe >= 1_000) {
       return t('chat.restorePoints.tokensK', { count: (safe / 1_000).toFixed(1) });
     }
     return t('chat.restorePoints.tokensExact', { count: safe });
   }
+  if (safe >= 10_000) {
+    return t('chat.restorePoints.tokensLarge', { count: Math.round(safe / 1_000).toString() });
+  }
   if (safe >= 1_000) {
-    const thousands = safe / 1_000;
-    const formatted = thousands >= 10 ? Math.round(thousands).toString() : thousands.toFixed(1);
-    return t('chat.restorePoints.tokensK', { count: formatted });
+    return t('chat.restorePoints.tokensK', { count: (safe / 1_000).toFixed(1) });
   }
   return t('chat.restorePoints.tokensExact', { count: safe });
 }

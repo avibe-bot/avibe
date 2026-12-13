@@ -159,12 +159,14 @@ describe('restorePointsFormat structured labels and errors', () => {
       ),
     ).toBe('Before returning to "Draft 1" · Yesterday 21:40');
 
-    // Cost formatting with and without known USD price.
+    // Cost and token formatting in both zh and en (regression guard against 10x scaling).
+    expect(formatRestorePointCostLine(52_000, 0.16, 'en', tEn)).toBe('Next turn will re-read ~52k tokens, adding about $0.16.');
+    expect(formatRestorePointCostLine(4_100, null, 'en', tEn)).toBe('Next turn will re-read ~4.1k tokens.');
     expect(formatRestorePointCostLine(41_000, 0.12, 'zh', tZh)).toBe('下一轮要重新读约 4.1 万 token，约多花 $0.12。');
     expect(formatRestorePointCostLine(41_000, null, 'en', tEn)).toBe('Next turn will re-read ~41k tokens.');
 
     // Actionable error sentences for every documented backend error code.
-    for (const code of ['limit', 'feature_off', 'busy', 'stale_head', 'unavailable'] as const) {
+    for (const code of ['limit', 'feature_off', 'busy', 'stale_head', 'unavailable', 'archived', 'not_vibey', 'not_owner'] as const) {
       const zhMsg = mapRestorePointError(code, tZh);
       const enMsg = mapRestorePointError(code, tEn);
       expect(zhMsg).not.toBe(code);
@@ -218,7 +220,7 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
     expect(screen.queryByRole('button', { name: '回到这里' })).toBeNull();
     // Scope note and 20-point footer are visible.
     expect(screen.getByText(/只保存对话上下文/)).toBeTruthy();
-    expect(screen.getByText(/最多保留 20 个/)).toBeTruthy();
+    expect(screen.getByText(/每个会话最多 20 个/)).toBeTruthy();
 
     // Create hitting limit error surfaces actionable guidance to delete manual points.
     fireEvent.click(screen.getByTestId('restore-points-create'));

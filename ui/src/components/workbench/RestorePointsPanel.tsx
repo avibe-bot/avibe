@@ -351,6 +351,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
       ) : (
         <div className="flex flex-col gap-2.5">
           {points.map((point) => {
+            const hasCustomLabel = Boolean(point.label && point.label.trim());
             const label = formatRestorePointLabel(point, i18n.language, t);
             const timeText = formatRestorePointTime(point.created_at, i18n.language, t);
             const tokensText = formatRestorePointTokens(point.tokens, i18n.language, t);
@@ -428,6 +429,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                         </span>
                         <Badge
                           variant={isManual ? 'info' : 'secondary'}
+                          title={isManual ? undefined : t('chat.restorePoints.kindAutoTooltip')}
                           className={isPhone ? 'px-2 py-0 text-2xs' : 'px-1.5 py-0 text-2xs'}
                         >
                           {t(isManual ? 'chat.restorePoints.kindManual' : 'chat.restorePoints.kindAuto')}
@@ -443,8 +445,12 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums text-muted">
-                        <span>{timeText}</span>
-                        <MetaDot />
+                        {hasCustomLabel && (
+                          <>
+                            <span>{timeText}</span>
+                            <MetaDot />
+                          </>
+                        )}
                         <span>{tokensText}</span>
                       </div>
                     </div>
