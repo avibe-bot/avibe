@@ -11,6 +11,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -514,6 +515,8 @@ def test_runtime_bundle_pins_the_voice_codec_source():
 def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(monkeypatch, tmp_path):
     commands = []
     tree = tmp_path / "opus-1.5.2"
+    tree.mkdir()
+    (tree / "COPYING").write_text("Opus licence and patent notices")
 
     def fake_run(command, *, cwd=None, env=None):
         commands.append((command, env))
@@ -521,8 +524,13 @@ def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(m
             prefix = Path(next(c for c in commands[0][0] if c.startswith("--prefix=")).split("=", 1)[1])
             (prefix / "lib").mkdir(parents=True)
             (prefix / "lib" / "libopus.0.dylib").write_bytes(b"\xcf\xfa\xed\xfe codec")
+        elif command[:2] == ["codesign", "--force"]:
+            pass
 
+    verified = []
     monkeypatch.setattr(builder, "run", fake_run)
+    monkeypatch.setattr(builder, "_voice_codec_verified",
+                        lambda library, **expected: verified.append((library, expected)))
     monkeypatch.setattr(builder, "download", lambda source, cache: tmp_path / "opus.tar.gz")
     monkeypatch.setattr(builder, "extract_source", lambda archive, destination: tree)
     source = {"url": "https://example.invalid/opus.tar.gz", "sha256": "0" * 64, "version": "1.5.2"}
@@ -540,13 +548,80 @@ def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(m
     assert "-install_name,@rpath/libopus.dylib" in env["LDFLAGS"]
     library = payload / "python" / "lib" / "avibe-voice-codec" / "libopus.dylib"
     assert library.read_bytes().endswith(b"codec")
-    # Every Runtime Mach-O carries a signature before the tree is signed.
+    # The file is verified before it is signed and before it enters the bundle.
+    assert verified == [(library, {"arch": "arm64", "minimum": "11.0", "version": "1.5.2"})]
     assert commands[-1][0] == ["codesign", "--force", "--sign", "-", str(library)]
+    assert (payload / "licenses" / "opus-COPYING").read_text() == "Opus licence and patent notices"
 
     builder.record_voice_codec(payload, "1.5.2")
     assert json.loads((library.parent / "voice-codec.json").read_text()) == {"opus_version": "1.5.2"}
     builder.record_voice_codec(tmp_path / "no-codec", "1.5.2")
     assert not (tmp_path / "no-codec").exists()
+
+
+def test_the_codec_build_inherits_nothing_from_the_host(monkeypatch, tmp_path):
+    """A host's CFLAGS, CC, SDK or library path cannot change what is built into the Runtime."""
+    monkeypatch.setattr(builder.os, "environ", {
+        "PATH": "/usr/bin:/bin", "HOME": "/Users/builder", "TMPDIR": "/tmp", "LANG": "en_US.UTF-8",
+        "CFLAGS": "-DSECRET", "LDFLAGS": "-L/evil", "CC": "/evil/clang", "SDKROOT": "/evil/sdk",
+        "CPATH": "/evil/include", "MACOSX_DEPLOYMENT_TARGET": "10.9", "DYLD_LIBRARY_PATH": "/evil",
+    })
+    env = builder._voice_codec_build_env("arm64", "11.0")
+    assert env == {"PATH": "/usr/bin:/bin", "HOME": "/Users/builder", "TMPDIR": "/tmp", "LANG": "en_US.UTF-8",
+                   "SDKROOT": "/evil/sdk",
+                   "CFLAGS": "-arch arm64 -mmacosx-version-min=11.0 -O2",
+                   "LDFLAGS": "-arch arm64 -mmacosx-version-min=11.0 -Wl,-install_name,@rpath/libopus.dylib"}
+    assert not {"CC", "CPATH", "DYLD_LIBRARY_PATH", "MACOSX_DEPLOYMENT_TARGET"} & env.keys()
+
+
+def test_the_codec_build_refuses_a_library_that_is_not_what_was_asked_for(monkeypatch, tmp_path):
+    """Every check reads the built file, and each one refuses on its own."""
+    library = tmp_path / "libopus.dylib"
+    library.write_bytes(b"codec")
+    good = {"otool -D": "@rpath/libopus.dylib\n",
+            "otool -L": "libopus.dylib:\n\t@rpath/libopus.dylib (compatibility version 11.0.0)\n"
+                        "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n",
+            "lipo -info": f"Non-fat file: {library} is architecture: arm64\n",
+            "otool -l": "  cmd LC_BUILD_VERSION\n  platform 1\n    minos 11.0\n"}
+    monkeypatch.setattr(builder, "_macho_info", lambda tool, *args: good[f"{tool} {args[0]}"])
+    loaded = {"stdout": "libopus 1.5.2\n", "returncode": 0}
+    monkeypatch.setattr(builder.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(returncode=loaded["returncode"], stdout=loaded["stdout"], stderr=""))
+    builder._voice_codec_verified(library, arch="arm64", minimum="11.0", version="1.5.2")
+
+    for field, text, why in [
+        ("otool -D", "@rpath/libopus.0.dylib\n", "install name"),          # libtool's default
+        ("otool -D", "/Users/builder/prefix/lib/libopus.dylib\n", "install name"),
+        ("otool -L", "libopus.dylib:\n\t/opt/homebrew/opt/openssl/lib/libssl.3.dylib\n", "links libraries"),
+        ("lipo -info", f"Architectures in the fat file: {library} are: x86_64 arm64\n", "not a single"),
+        ("otool -l", "  cmd LC_BUILD_VERSION\n    minos 10.9\n", "not built for macOS 11.0"),
+    ]:
+        broken = {**good, field: text}
+        monkeypatch.setattr(builder, "_macho_info", lambda tool, *args, b=broken: b[f"{tool} {args[0]}"])
+        with pytest.raises(SystemExit, match=why):
+            builder._voice_codec_verified(library, arch="arm64", minimum="11.0", version="1.5.2")
+    monkeypatch.setattr(builder, "_macho_info", lambda tool, *args: good[f"{tool} {args[0]}"])
+    for outcome in ({"returncode": 1, "stdout": ""}, {"returncode": 0, "stdout": "libopus 1.3.1\n"},
+                    {"returncode": 0, "stdout": "libunibreak 1.5.2\n"}):
+        loaded.update(outcome)
+        with pytest.raises(SystemExit, match="did not load and report"):
+            builder._voice_codec_verified(library, arch="arm64", minimum="11.0", version="1.5.2")
+
+
+def test_the_codec_never_ships_without_its_licence(monkeypatch, tmp_path):
+    """The licence is a gate before the build, not a file copied after it."""
+    tree = tmp_path / "opus-1.5.2"
+    tree.mkdir()
+    built = []
+    monkeypatch.setattr(builder, "run", lambda *a, **k: built.append(a))
+    monkeypatch.setattr(builder, "_voice_codec_verified", lambda *a, **k: None)
+    monkeypatch.setattr(builder, "download", lambda source, cache: tmp_path / "opus.tar.gz")
+    monkeypatch.setattr(builder, "extract_source", lambda archive, destination: tree)
+    payload = tmp_path / "payload"
+    with pytest.raises(SystemExit, match="no COPYING"):
+        builder.install_voice_codec({"os": "macos", "arch": "aarch64", "voice_codec_minimum_macos": "11.0"},
+                                    {"url": "u", "sha256": "0" * 64, "version": "1.5.2"}, tmp_path, payload, tmp_path)
+    assert built == [] and not payload.exists()
 
 
 def test_acceptance_signing_layout_admits_the_shipped_voice_codec():

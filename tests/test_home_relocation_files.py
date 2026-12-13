@@ -51,6 +51,7 @@ def sweep(config, monkeypatch):
 @pytest.mark.parametrize('damage', [False, True])
 def test_moved_tool_offline_or_pinned_repair(stopped, monkeypatch, tmp_path, request, manager_type, damage):
     old, config = stopped
+    codec_manifest = None
     if manager_type is GitRuntimeManager:
         _, manifest = _write_subclass_runtime_fixture(tmp_path, 'git')
         monkeypatch.setenv('VIBE_GIT_MANIFEST_PATH', str(manifest))
@@ -64,17 +65,27 @@ def test_moved_tool_offline_or_pinned_repair(stopped, monkeypatch, tmp_path, req
     elif manager_type is VoiceCodecRuntimeManager:
         # A stand-in for the native library/load probe: still use the real
         # installer, checksum and selection even on hosts without libopus.
-        lib = tmp_path / 'codec'
+        # Like a shipped pin, the manifest sits outside the home that moves.
+        pin = tmp_path / 'pin'
+        pin.mkdir()
+        lib = pin / 'codec'
         lib.write_bytes(b'pinned fixture')
-        manifest = write_test_manifest(tmp_path, lib, version='1.5.2')
-        monkeypatch.setenv('VIBE_VOICE_CODEC_MANIFEST_PATH', str(manifest))
+        codec_manifest = write_test_manifest(pin, lib, version='1.5.2', team_id='68B2SQ6YK3')
+        monkeypatch.setattr('core.voice_codec_runtime.satisfies_team', lambda binary, team: True)
         def load(path):
             assert path.read_bytes() == b'pinned fixture'
             return '1.5.2'
         monkeypatch.setattr('core.voice_codec_runtime._probe_version', load)
+        # A shipped build takes its manifest from the package; the relocation sweep builds its own
+        # managers with no argument. Hand it this test's manifest the way the package would.
+        real = VoiceCodecRuntimeManager.__init__
+        def with_manifest(self, *args, **kwargs):
+            kwargs.setdefault('manifest_path', codec_manifest)
+            real(self, *args, **kwargs)
+        monkeypatch.setattr('core.voice_codec_runtime.VoiceCodecRuntimeManager.__init__', with_manifest)
     else:
         request.getfixturevalue('published')
-    original = manager_type()
+    original = manager_type(manifest_path=codec_manifest) if manager_type is VoiceCodecRuntimeManager else manager_type()
     result = original.ensure()
     assert result['ok'], result
     binary = original.resolve_binary()
@@ -87,7 +98,7 @@ def test_moved_tool_offline_or_pinned_repair(stopped, monkeypatch, tmp_path, req
     if damage:
         dest.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 1\n')
     sweep(config, monkeypatch)
-    manager = manager_type(offline=True)
+    manager = manager_type(manifest_path=codec_manifest) if manager_type is VoiceCodecRuntimeManager else manager_type(offline=True)
     pointer = json.loads((manager.runtime_dir / 'current.json').read_bytes())
     assert record(new)['former'][0]['files_done'] is True
     monkeypatch.setattr(managed_runtime, 'fetch_to_path', forbidden)

@@ -10,6 +10,7 @@ import ctypes.util
 import hashlib
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -54,14 +55,29 @@ def write_test_manifest(directory: Path, library: Path, *, version: str | None =
     return path
 
 
+def use_test_manifest(directory: Path, monkeypatch) -> Path:
+    """Point this machine's codec manager at a test manifest built from this machine's libopus.
+
+    The manifest is injected here and only here, as a constructor argument held by the test. A
+    shipped build takes no manifest from the environment (core.voice_codec_runtime). This machine's
+    libopus is not signed by the pinned team, so the signature check is the one thing replaced.
+    """
+    from core import voice_codec_runtime
+
+    manifest = write_test_manifest(directory, system_opus(), team_id="68B2SQ6YK3")
+    voice_codec_runtime.set_manager_for_tests(
+        voice_codec_runtime.VoiceCodecRuntimeManager(manifest_path=manifest))
+    monkeypatch.setattr(voice_codec_runtime, "bundled_library", lambda: None)
+    if sys.platform == "darwin":
+        monkeypatch.setattr(voice_codec_runtime, "satisfies_team", lambda binary, team: True)
+    return manifest
+
+
 def install_test_codec(directory: Path, monkeypatch) -> Path:
     """Install this machine's libopus as voice hardware's codec; return the installed path."""
     from core import voice_codec_runtime
 
-    manifest = write_test_manifest(directory, system_opus())
-    monkeypatch.setenv("VIBE_VOICE_CODEC_MANIFEST_PATH", str(manifest))
-    voice_codec_runtime.set_manager_for_tests(None)
-    monkeypatch.setattr(voice_codec_runtime, "bundled_library", lambda: None)
+    use_test_manifest(directory, monkeypatch)
     result = voice_codec_runtime.install()
     assert result["ok"], result
     installed = voice_codec_runtime.verified_library()

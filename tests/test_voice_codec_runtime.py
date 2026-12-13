@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from core import voice_codec_runtime as codec
-from tests.fixtures.voice_codec import install_test_codec, system_opus, write_test_manifest
+from tests.fixtures.voice_codec import install_test_codec, system_opus, use_test_manifest, write_test_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,10 +24,21 @@ def fresh(monkeypatch):
     codec.set_manager_for_tests(None)
 
 
-def _use_manifest(tmp_path, monkeypatch, **archive) -> Path:
+REAL_SIGNATURE_CHECK = object()
+
+
+def _use_manifest(tmp_path, monkeypatch, *, signed=True, **archive) -> Path:
+    """Inject a test manifest as a constructor argument; the environment is never read.
+
+    This machine's libopus is not signed by the pinned team, so unless a test is about that, the
+    signature check is replaced by ``signed`` (the rest of the contract is real). Pass
+    ``signed=REAL_SIGNATURE_CHECK`` to run the real one.
+    """
+    archive.setdefault("team_id", "68B2SQ6YK3")  # A manifest naming no team installs nothing.
     manifest = write_test_manifest(tmp_path, system_opus(), **archive)
-    monkeypatch.setenv("VIBE_VOICE_CODEC_MANIFEST_PATH", str(manifest))
-    codec.set_manager_for_tests(None)
+    codec.set_manager_for_tests(codec.VoiceCodecRuntimeManager(manifest_path=manifest))
+    if signed is not REAL_SIGNATURE_CHECK:
+        monkeypatch.setattr(codec, "satisfies_team", lambda binary, team: signed)
     return manifest
 
 
@@ -123,7 +134,6 @@ def test_an_unpublished_pin_installs_nothing(tmp_path, monkeypatch, fresh):
 
 
 def test_the_shipped_pin_is_pending_until_its_assets_are_published(fresh, monkeypatch):
-    monkeypatch.delenv("VIBE_VOICE_CODEC_MANIFEST_PATH", raising=False)
     pin = json.loads((ROOT / "vibe" / "voice_codec_runtime_manifest.json").read_text())
     assert pin["release_state"] in {"pending", "published"}
     if pin["release_state"] == "pending":
@@ -134,20 +144,99 @@ def test_the_shipped_pin_is_pending_until_its_assets_are_published(fresh, monkey
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS code signatures")
 def test_a_download_without_the_pinned_team_signature_is_refused(tmp_path, monkeypatch, fresh):
-    _use_manifest(tmp_path, monkeypatch, team_id="68B2SQ6YK3")
+    _use_manifest(tmp_path, monkeypatch, team_id="68B2SQ6YK3", signed=REAL_SIGNATURE_CHECK)  # The real check.
     assert codec.install() == {"ok": False, "error": "signature_rejected"}
     assert codec.verified_library() is None
 
 
+def test_a_library_signed_by_another_team_is_refused(tmp_path, monkeypatch, fresh):
+    """A real signature that is not the pinned team's: Apple's own dylib against a team it is not."""
+    other = Path("/usr/lib/libSystem.B.dylib")
+    assert codec.satisfies_team(other, "0000000000") is False
+    assert codec.satisfies_team(other, 'x" or anchor apple') is False  # Never a requirement string.
+    assert codec._TEAM_ID.fullmatch("68B2SQ6YK3")
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS code signatures")
+def test_an_ad_hoc_signature_satisfies_no_team(tmp_path, fresh):
+    """Ad-hoc signed (what a local build produces): not Apple-anchored, so it vouches for no team."""
+    binary = tmp_path / "libopus.dylib"
+    shutil.copyfile(system_opus(), binary)
+    subprocess.run(["codesign", "--force", "--sign", "-", str(binary)], check=True, capture_output=True)
+    assert codec.satisfies_team(binary, "68B2SQ6YK3") is False
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS code signatures")
+def test_the_requirement_is_evaluated_by_the_system_not_parsed(tmp_path, fresh, monkeypatch):
+    """The team travels inside one inline requirement and nothing reads signature text.
+
+    Codesign takes `-R` either as a file or, after `=`, as the requirement itself. Without the `=`
+    it looks for a file and fails every library, which looks exactly like a correct refusal, so
+    this pins the form: the exact argument, and that no `-dv` (details) call is made.
+    """
+    seen = []
+
+    def fake_codesign(*arguments):
+        seen.append(arguments)
+        return subprocess.CompletedProcess(arguments, 0, "", "")
+    monkeypatch.setattr(codec, "_codesign", fake_codesign)
+    assert codec.satisfies_team(Path("/nonexistent/libopus.dylib"), "68B2SQ6YK3") is True
+    assert seen == [("--verify", "--strict", "-R",
+                     '=anchor apple generic and certificate leaf[subject.OU] = "68B2SQ6YK3"',
+                     "/nonexistent/libopus.dylib")]
+    seen.clear()
+    assert codec.satisfies_team(Path("/nonexistent/libopus.dylib"), "not a team") is False
+    assert seen == []  # An unpinnable team never reaches codesign.
+
+
+def test_nothing_in_the_environment_chooses_the_manifest(monkeypatch, fresh, tmp_path):
+    """The variable that once selected a manifest is ignored: a shipped build takes none.
+
+    A manifest that names no team must not become installable because a process inherited a path to
+    one. The only way to give a test or a development build a manifest is the constructor argument.
+    """
+    monkeypatch.setenv("VIBE_VOICE_CODEC_MANIFEST_PATH", str(write_test_manifest(tmp_path, system_opus())))
+    monkeypatch.setattr(codec, "bundled_library", lambda: None)
+    checked = []
+    monkeypatch.setattr(codec, "satisfies_team", lambda binary, team: checked.append(team) or True)
+    manager = codec.VoiceCodecRuntimeManager()
+    assert manager.manifest_path is None
+    # The shipped pin is what loads, and (until its assets are published) it installs nothing.
+    assert manager._load_manifest(allow_network=False) is None
+    assert codec.install() == {"ok": False, "error": "unavailable"}
+    assert checked == [] and codec.verified_library() is None
+
+
 def test_the_shipped_pin_never_accepts_a_macos_library_without_its_team(fresh, monkeypatch):
     from types import SimpleNamespace
 
-    monkeypatch.delenv("VIBE_VOICE_CODEC_MANIFEST_PATH", raising=False)
     manager = codec.VoiceCodecRuntimeManager()
     assert manager.manifest_path is None
+    checked = []
+    monkeypatch.setattr(codec, "satisfies_team", lambda binary, team: checked.append(team) or True)
     manifest = SimpleNamespace(payload={"archives": {codec.runtime_platform_tag(): {"sha256": "0" * 64}}})
-    assert manager._check_signature(Path("/nonexistent"), manifest)["ok"] is False
+    # Whatever the platform, a manifest naming no team pins no signer and installs nothing.
+    unchecked = codec.VoiceCodecRuntimeManager(manifest_path=None)
+    assert unchecked._check_signature(Path("/nonexistent"), manifest)["ok"] is False
+    assert checked == []
+    named = SimpleNamespace(payload={"archives": {codec.runtime_platform_tag(): {"team_id": "68B2SQ6YK3"}}})
+    assert unchecked._check_signature(Path("/nonexistent"), named)["ok"] is True
+    assert checked == ["68B2SQ6YK3"]
+
+
+def test_an_installed_codec_resolves_only_while_the_current_manifest_names_it(tmp_path, monkeypatch, fresh):
+    """require_current_manifest: a selection the shipped pin no longer names does not resolve."""
+    _use_manifest(tmp_path, monkeypatch)
+    assert codec.install()["ok"] and codec.verified_library() is not None
+    manager = codec.manager()
+    stale = tmp_path / "stale.json"
+    payload = json.loads(Path(manager.manifest_path).read_text())
+    platform = next(iter(payload["archives"]))
+    payload["archives"][platform]["sha256"] = "0" * 64  # The pin moved on to another archive.
+    stale.write_text(json.dumps(payload))
+    moved = codec.VoiceCodecRuntimeManager(manifest_path=stale)
+    moved._install_reason = None
+    assert moved.resolve_binary() is None and moved.spec.require_current_manifest is True
 
 
 @pytest.mark.parametrize(("result", "kind"), [

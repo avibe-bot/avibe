@@ -436,6 +436,55 @@ def _validate_npm_links(npm_source: Path) -> None:
 VOICE_CODEC_DIR = PurePosixPath("python/lib/avibe-voice-codec")
 
 
+# The build needs a compiler and the system tools, nothing else from the host.
+_VOICE_CODEC_ENV = ("PATH", "TMPDIR", "TMP", "TEMP", "HOME", "USER", "LANG", "LC_ALL", "SDKROOT")
+_VOICE_CODEC_INSTALL_NAME = "@rpath/libopus.dylib"
+_VOICE_CODEC_ALLOWED_LINKS = {"/usr/lib/libSystem.B.dylib"}
+
+
+def _voice_codec_build_env(arch: str, minimum: str) -> dict[str, str]:
+    """A minimal environment plus the target flags: no inherited CFLAGS, CC or library paths."""
+    flags = f"-arch {arch} -mmacosx-version-min={minimum}"
+    return {
+        **{name: os.environ[name] for name in _VOICE_CODEC_ENV if os.environ.get(name)},
+        "CFLAGS": f"{flags} -O2",
+        "LDFLAGS": f"{flags} -Wl,-install_name,{_VOICE_CODEC_INSTALL_NAME}",
+    }
+
+
+def _macho_info(tool: str, *arguments: str) -> str:
+    return subprocess.run([tool, *arguments], capture_output=True, text=True, check=True).stdout
+
+
+def _voice_codec_verified(library: Path, *, arch: str, minimum: str, version: str) -> None:
+    """Refuse the built library unless the file itself is what was asked for.
+
+    libtool sets its own install name at link time, so the flag passed to configure is not the
+    answer; the file is. It must be a single architecture, carry the install name the host loads,
+    link only the system library, be built for the minimum macOS, and load and report the version.
+    """
+    install_name = _macho_info("otool", "-D", str(library)).splitlines()[-1].strip()
+    if install_name != _VOICE_CODEC_INSTALL_NAME:
+        raise SystemExit(f"Voice codec install name is {install_name}, not {_VOICE_CODEC_INSTALL_NAME}")
+    linked = [line.split()[0] for line in _macho_info("otool", "-L", str(library)).splitlines()[1:]
+              if line.startswith("	")]
+    unexpected = set(linked) - _VOICE_CODEC_ALLOWED_LINKS - {_VOICE_CODEC_INSTALL_NAME}
+    if unexpected:
+        raise SystemExit(f"Voice codec links libraries it must not: {sorted(unexpected)}")
+    if _macho_info("lipo", "-info", str(library)).strip() != f"Non-fat file: {library} is architecture: {arch}":
+        raise SystemExit(f"Voice codec is not a single {arch} binary")
+    if f"minos {minimum}" not in _macho_info("otool", "-l", str(library)):
+        raise SystemExit(f"Voice codec was not built for macOS {minimum}")
+    loaded = subprocess.run(
+        [sys.executable, "-c",
+         "import ctypes,sys;lib=ctypes.CDLL(sys.argv[1]);"
+         "lib.opus_get_version_string.restype=ctypes.c_char_p;"
+         "print(lib.opus_get_version_string().decode())", str(library)],
+        capture_output=True, text=True, check=False)
+    if loaded.returncode != 0 or loaded.stdout.strip() != f"libopus {version}":
+        raise SystemExit(f"Voice codec did not load and report {version}")
+
+
 def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], cache_dir: Path,
                         payload: Path, work_dir: Path) -> None:
     """Build libopus from the pinned Xiph source into the Runtime (macOS only).
@@ -449,9 +498,13 @@ def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], c
     arch = {"aarch64": "arm64", "x86_64": "x86_64"}[target_config["arch"]]
     minimum = target_config["voice_codec_minimum_macos"]
     tree = extract_source(download(source, cache_dir), work_dir / "voice-codec-source")
+    # A binary build must be redistributed with its licence and the patent notices in COPYING.
+    # Checked before anything is built, so nothing can enter the bundle without it.
+    copying = tree / "COPYING"
+    if not copying.is_file():
+        raise SystemExit("Opus source has no COPYING; refusing to ship the library without its licence")
     prefix = work_dir / "voice-codec-prefix"
-    flags = f"-arch {arch} -mmacosx-version-min={minimum}"
-    env = {**os.environ, "CFLAGS": f"{flags} -O2", "LDFLAGS": f"{flags} -Wl,-install_name,@rpath/libopus.dylib"}
+    env = _voice_codec_build_env(arch, minimum)
     run(["./configure", f"--host={arch.replace('arm64', 'aarch64')}-apple-darwin", "--disable-static",
          "--enable-shared", "--disable-doc", "--disable-extra-programs", f"--prefix={prefix}"], cwd=tree, env=env)
     run(["make", f"-j{os.cpu_count() or 2}"], cwd=tree, env=env)
@@ -460,9 +513,13 @@ def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], c
     destination.mkdir(parents=True, exist_ok=True)
     library = destination / "libopus.dylib"
     shutil.copyfile(prefix / "lib" / "libopus.0.dylib", library)
+    _voice_codec_verified(library, arch=arch, minimum=minimum, version=source["version"])
     # Like every other Runtime Mach-O it carries a signature before the tree is signed: ad-hoc here,
     # replaced by the release (or acceptance) identity when the Runtime is signed.
     run(["codesign", "--force", "--sign", "-", str(library)])
+    licenses = payload / "licenses"
+    licenses.mkdir(exist_ok=True)
+    shutil.copy2(copying, licenses / "opus-COPYING")
 
 
 def record_voice_codec(payload: Path, version: str) -> None:
