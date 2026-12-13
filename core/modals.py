@@ -21,6 +21,7 @@ DEFAULT_OPTION_VALUE = "__default__"
 # The value of the option showing a stored choice the platform cannot carry as an option value of its own (too
 # long, or a reserved value). Saving it keeps the stored choice (``SettingsHandler.handle_routing_update``).
 STORED_OPTION_VALUE = "__stored__"
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -103,7 +104,7 @@ class BackendRouteMenu:
         options, aliases = self._effort_catalog(model)
         return self._bounded(options, current, self.stored.reasoning_effort, aliases=aliases)
 
-    def default_option(self, field: str) -> RouteOption:
+    def default_option(self, field: str, model: object = _UNSET) -> RouteOption:
         """A select's Default option, named after what it inherits from the Agent where that is known."""
         inherited = getattr(self.inherited, field, None) if field in ("model", "reasoning_effort") else None
         if not inherited:
@@ -111,7 +112,8 @@ class BackendRouteMenu:
         if field == "model":
             label = next((option.label for option in self.models if option.value == inherited), inherited)
             return RouteOption(DEFAULT_OPTION_VALUE, label)
-        options, aliases = self._effort_catalog(self.stored.model)
+        effective_model = self.stored.model if model is _UNSET else model
+        options, aliases = self._effort_catalog(effective_model if isinstance(effective_model, str) else None)
         target = aliases.get(inherited) if aliases else None
         if target:
             target_option = next((option for option in options if option.value == target), None)

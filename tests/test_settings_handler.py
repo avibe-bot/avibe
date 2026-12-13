@@ -1139,25 +1139,58 @@ def test_hub_route_menu_projects_effort_aliases_and_keeps_one_choice_per_wire_va
         "High",
     ]
     # Inherited Agent model with a saved channel alias also collapses to one choice per wire value,
-    # and an inherited Default effort alias displays the representative label when known (and raw when refused).
+    # and an inherited Default effort alias follows the draft model (including Default/inherited and STORED_OPTION_VALUE).
+    catalog_with_neon = {
+        **menu.efforts,
+        "gemini-4-neon": [RouteOption(e, e) for e in ("low", "medium", "high", "xhigh")],
+    }
     inherited = BackendRouteMenu(
         "vibey",
-        efforts=menu.efforts,
+        efforts=catalog_with_neon,
         effort_aliases=menu.effort_aliases,
+        stored=RouteDraft(model="gemini-4-carbon"),
+        inherited=RouteDraft(model="gemini-4-neon", reasoning_effort="xhigh"),
+    )
+    assert inherited.effort_options("gemini-4-carbon", "xhigh") == aliased
+    # Draft Neon (with stored Carbon) shows raw Extra High; draft Default inherits Neon so also Extra High.
+    assert route_option_label(
+        lambda key: t(key, "en"), inherited.default_option("reasoning_effort", model="gemini-4-neon"), effort=True
+    ) == f"{t('common.default', 'en')} · Extra High"
+    assert route_option_label(
+        lambda key: t(key, "en"), inherited.default_option("reasoning_effort", model=None), effort=True
+    ) == f"{t('common.default', 'en')} · Extra High"
+    # Draft Carbon or STORED_OPTION_VALUE (resolving to stored Carbon) shows representative High.
+    assert route_option_label(
+        lambda key: t(key, "en"), inherited.default_option("reasoning_effort", model="gemini-4-carbon"), effort=True
+    ) == f"{t('common.default', 'en')} · High"
+    assert route_option_label(
+        lambda key: t(key, "en"), inherited.default_option("reasoning_effort", model=STORED_OPTION_VALUE), effort=True
+    ) == f"{t('common.default', 'en')} · High"
+    # Vice versa: stored Neon with draft Carbon or draft Default (inheriting Carbon) shows representative High.
+    stored_neon = BackendRouteMenu(
+        "vibey",
+        efforts=catalog_with_neon,
+        effort_aliases=menu.effort_aliases,
+        stored=RouteDraft(model="gemini-4-neon"),
         inherited=RouteDraft(model="gemini-4-carbon", reasoning_effort="xhigh"),
     )
-    assert inherited.effort_options(None, "xhigh") == aliased
     assert route_option_label(
-        lambda key: t(key, "en"), inherited.default_option("reasoning_effort"), effort=True
+        lambda key: t(key, "en"), stored_neon.default_option("reasoning_effort", model="gemini-4-carbon"), effort=True
     ) == f"{t('common.default', 'en')} · High"
+    assert route_option_label(
+        lambda key: t(key, "en"), stored_neon.default_option("reasoning_effort", model=None), effort=True
+    ) == f"{t('common.default', 'en')} · High"
+    assert route_option_label(
+        lambda key: t(key, "en"), stored_neon.default_option("reasoning_effort", model="gemini-4-neon"), effort=True
+    ) == f"{t('common.default', 'en')} · Extra High"
     inherited_refused = BackendRouteMenu(
         "vibey",
-        efforts=menu.efforts,
+        efforts=catalog_with_neon,
         effort_aliases=menu.effort_aliases,
         inherited=RouteDraft(model="gemini-4-carbon-refused", reasoning_effort="xhigh"),
     )
     assert route_option_label(
-        lambda key: t(key, "en"), inherited_refused.default_option("reasoning_effort"), effort=True
+        lambda key: t(key, "en"), inherited_refused.default_option("reasoning_effort", model=None), effort=True
     ) == f"{t('common.default', 'en')} · Extra High"
 
     # Option cap and value cap keep exactly one choice per wire value.
@@ -1256,3 +1289,55 @@ def test_saving_an_unchanged_slack_form_with_aliased_effort_keeps_saved_spelling
         ("Medium", "medium"),
         ("High", "high"),
     ]
+
+    # Switching draft model on a Slack modal updates the inherited Default effort label to match the draft model.
+    from core.modals import RouteDraft
+
+    vibey_agent = handler.controller.vibe_agent_store.get("vibey")
+    vibey_agent.model = "gemini-4-neon"
+    vibey_agent.reasoning_effort = "xhigh"
+    handler.controller.model_hub_service.read_agent_sources = AsyncMock(
+        return_value={
+            "backend": "vibey",
+            "mode": "hub",
+            "catalog_models": [
+                {
+                    "id": "gemini-4-carbon",
+                    "display_name": "Gemini 4 Carbon",
+                    "routeable": True,
+                    "supports_reasoning": True,
+                    "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+                    "effort_menu": {"omitted": [], "not_on": {}, "aliases": {"xhigh": "high"}},
+                },
+                {
+                    "id": "gemini-4-neon",
+                    "display_name": "Gemini 4 Neon",
+                    "routeable": True,
+                    "supports_reasoning": True,
+                    "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+                    "effort_menu": {"omitted": [], "not_on": {}},
+                },
+            ],
+        }
+    )
+    settings_manager.routing = RoutingSettings(agent_name="vibey", model="gemini-4-carbon", reasoning_effort=None)
+    draft_neon_view = bot._build_routing_modal_view(
+        channel_id="-100123",
+        routing=asyncio.run(handler._gather_routing_modal_data(context)),
+        draft=RouteDraft(model="gemini-4-neon", reasoning_effort=None),
+    )
+    draft_neon_block = next(
+        block for block in draft_neon_view["blocks"] if block.get("block_id", "").startswith("route_effort:")
+    )
+    assert draft_neon_block["element"]["options"][0]["text"]["text"] == f"{t('common.default', 'en')} · Extra High"
+
+    settings_manager.routing = RoutingSettings(agent_name="vibey", model="gemini-4-neon", reasoning_effort=None)
+    draft_carbon_view = bot._build_routing_modal_view(
+        channel_id="-100123",
+        routing=asyncio.run(handler._gather_routing_modal_data(context)),
+        draft=RouteDraft(model="gemini-4-carbon", reasoning_effort=None),
+    )
+    draft_carbon_block = next(
+        block for block in draft_carbon_view["blocks"] if block.get("block_id", "").startswith("route_effort:")
+    )
+    assert draft_carbon_block["element"]["options"][0]["text"]["text"] == f"{t('common.default', 'en')} · High"

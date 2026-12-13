@@ -2450,7 +2450,7 @@ class FeishuBot(BaseIMClient):
                             "text": {"tag": "plain_text", "content": route_option_label(t, option, effort=effort)[:60]},
                             "value": option.value,
                         }
-                        for option in [menu.default_option(field), *options]
+                        for option in [menu.default_option(field, model=draft.model), *options]
                     ],
                     "initial_option": menu.shown_value(current),
                 }
