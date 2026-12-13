@@ -92,7 +92,7 @@ never consume a queue, run hooks, resolve credentials, publish a capsule,
 export an artifact or call a provider. An open tool batch returns `busy`.
 
 All three return `ok`, `base_head`, `version_id` (active base, null if none)
-and `restore_points_enabled`, plus `save_enabled` (both gates open). Send `base_head` back on later reads to detect
+and `restore_points_enabled`, plus `save_enabled` (the shared Save predicate: both release constants and restore points). Send `base_head` back on later reads to detect
 movement across pages, detail and preview. It binds the Session, physical
 head, carry and display revisions, active base, selected prefix and route.
 The controller checks the head across detached assembly. A stale read fails
@@ -146,11 +146,14 @@ membership, privacy, order, cost, locked system rows and races.
 FLOOR_TAG: gh-v3.2.13rc8
 
 `POST .../context-rewrite/save` requires exactly `{base_head, changes}`.
-Owner checks precede the internal
-`CONTEXT_EDIT_ENABLED` gate (`feature_off` while it is `False`; no instance
-override).
+Owner checks precede one shared Save predicate that
+requires both internal release constants, `CONTEXT_EDIT_ENABLED` and the
+return gate `RESTORE_POINT_RETURN_ENABLED` (`feature_off` while either is
+`False`; no instance override). It applies at read and at admission, so
+reverting Return also blocks Save.
 The editor setting and [restore points](vibey-restore-points.md) must both
-be on (`needs_restore_points` if the latter is off). Revalidate the proposal
+be on; `needs_restore_points` (if the latter is off) is returned before
+prompt assembly and the fence, and the transaction rechecks it. Revalidate the proposal
 against the detached capture, not a client preview. The same admission fence,
 non-waiting adapter lock, cancellation shield, queue hand-off and cache
 invalidation as return apply. Running Turns, recovery and open calls are
@@ -204,13 +207,15 @@ Turning the setting off does not undo a save or make that downgrade safe.
 the dormant real-provider answers recorded below (`--simulate-flip`), **both
 the designer's and the owner's approval of the editor frames**, and Product's
 and the release lead's clearance. Record evidence here first. The simulation
-enables Save for the test; it does not simulate provider calls. Merging does
+patches only `CONTEXT_EDIT_ENABLED`; a build with the shared predicate also
+needs Return on to simulate Edit. Earlier historical probes are unaffected.
+It does not simulate provider calls. Merging does
 not ship it: the flip and enabled-matrix proofs are required before shipping,
 not before cutting a candidate.
 
-The only runtime change is `CONTEXT_EDIT_ENABLED = True` in
-`core/handlers/context_rewrite.py`. No change to the return gate or compatibility
-epoch. **Before shipping the enabled candidate**, require the flip proof and the enabled
+Merge #5415 (Return enabled) first. The flip sets `CONTEXT_EDIT_ENABLED = True`
+in `core/handlers/context_rewrite.py` and requires Return as described above.
+The compatibility epoch is unchanged. **Before shipping the enabled candidate**, require the flip proof and the enabled
 matrix (Claude and GPT) on that candidate **without** `--simulate-flip`. Stop the
 release if any proof is missing or the candidate fails.
 

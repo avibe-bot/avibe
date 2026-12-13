@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from core.handlers import context_rewrite as api
+from core.handlers import context_rewrite as api, restore_points as points_api
 from scripts import context_rewrite_guest as proof
 from tests.agent_core.ai.test_hosted_pause_turn import _response, _text, _thinking
 from tests.test_vibey_agent import engine  # noqa: F401
@@ -148,6 +148,12 @@ def test_live_guest_and_clean_runner_identity_are_both_required(tmp_path, monkey
     path.write_text(json.dumps(meta))
     with pytest.raises(RuntimeError):
         proof.guard(args)
+
+
+@pytest.fixture(autouse=True)
+def return_enabled(monkeypatch):
+    # Exercise the combined release even before the independent Return flip lands.
+    monkeypatch.setattr(points_api, 'RESTORE_POINT_RETURN_ENABLED', True)
 
 
 def stream(route, code):
