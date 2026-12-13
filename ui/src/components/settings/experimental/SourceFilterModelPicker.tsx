@@ -21,12 +21,15 @@ import {
 } from '@/lib/effortOptions';
 import { rememberModelLabels, useRememberedModelLabel } from '@/lib/modelLabelMemory';
 import { ResponsiveMenu } from '@/components/ui/responsive-menu';
+import { AgentRouteTrigger } from '@/components/workbench/AgentRouteTrigger';
 
 export interface SourceFilterModelPickerProps {
   model: string;
   effort: string | null;
   disabled?: boolean;
   defaultOpen?: boolean;
+  /** Desktop Variant A uses the chat composer's AgentRouteTrigger at its natural width. */
+  variant?: 'default' | 'route-trigger';
   onChange: (next: { model: string; effort: string | null }) => void;
 }
 
@@ -35,6 +38,7 @@ export const SourceFilterModelPicker: React.FC<SourceFilterModelPickerProps> = (
   effort,
   disabled = false,
   defaultOpen = false,
+  variant = 'default',
   onChange,
 }) => {
   const { t } = useTranslation();
@@ -137,7 +141,32 @@ export const SourceFilterModelPicker: React.FC<SourceFilterModelPickerProps> = (
     : t('settings.experimental.sourceFilter.simple.modelPlaceholder');
   const triggerEffortText = model && effort ? effortLabel(effort) : null;
 
-  const trigger = (
+  const trigger = variant === 'route-trigger' ? (
+    <AgentRouteTrigger
+      compact={false}
+      disabled={disabled}
+      backend=""
+      displayValue={{ agent_backend: 'vibey', model: triggerModelText, reasoning_effort: model ? effort : null }}
+      displayedAgent={null}
+      displayedAgentIsArchivedDirectConfigured={false}
+      agentLocked={false}
+      showSwitchModelShortcutHint={false}
+      lockedModel={null}
+      lockedModelLabel={null}
+      agentLabel={triggerModelText}
+      triggerLabel={triggerModelText}
+      currentModel={null}
+      currentEffort={model ? effort : null}
+      fastActive={false}
+      fastUnconfirmed={false}
+      aria-label={t('settings.experimental.sourceFilter.simple.modelTitle')}
+      data-testid="source-filter-model-trigger"
+      triggerClassName={clsx(
+        'h-9 max-w-none gap-2 px-3 text-[13px]',
+        !model && '[&>span:first-child]:font-normal [&>span:first-child]:text-muted',
+      )}
+    />
+  ) : (
     <button
       type="button"
       disabled={disabled}

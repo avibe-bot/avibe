@@ -14,6 +14,7 @@ import { FilesApiError, fileBrowserErrorMessage, fileMeta, joinPath } from '@/li
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { copyTextToClipboard } from '@/lib/utils';
+import { useIsDesktop } from '@/lib/useIsDesktop';
 import { formatDayTime } from '../models/format';
 import { SettingsPanel, ToggleSwitch } from '../SettingsPrimitives';
 import { SettingsPageShell } from '../SettingsPageShell';
@@ -39,7 +40,16 @@ import {
   SourceFilterScopePanel,
 } from './SourceFilterScopePanel';
 import { SessionWhitelistPickerDialog } from './SessionWhitelistPickerDialog';
-import { SourceFilterSimplePanel } from './SourceFilterSimplePanel';
+import {
+  SourceFilterControlBand,
+  SourceFilterDesktopScriptsCard,
+  SourceFilterHeaderActions,
+} from './SourceFilterDesktopPrimitives';
+import {
+  SourceFilterSimpleDesktopSheet,
+  SourceFilterSimplePanel,
+} from './SourceFilterSimplePanel';
+import { useSourceFilterSimpleDraft } from './useSourceFilterSimpleDraft';
 
 export const SOURCE_FILTER_PATH = '/settings/experimental/source-filter';
 
@@ -518,6 +528,9 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
   const [pickerReloadNonce, setPickerReloadNonce] = useState(0);
   const [logSummary, setLogSummary] = useState<{ count: number; bytes: number; maxDays: number } | null>(null);
   const [logUnavailable, setLogUnavailable] = useState(false);
+  const [headerOutOfView, setHeaderOutOfView] = useState(false);
+  const headerSentinelRef = useRef<HTMLDivElement | null>(null);
+  const isDesktop = useIsDesktop();
   const launchApp = useAppLaunch('deep-link');
   const openRequest = useRef(0);
   // Retire the previous panel's requests during commit, before its replacement can be clicked.
@@ -525,6 +538,28 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
   useLayoutEffect(() => () => { openRequest.current += 1; }, [status?.dir, status?.enabled]);
 
   const showSimple = Boolean(status?.enabled && status.mode === 'simple');
+  const showScripts = Boolean(status?.enabled && status.mode === 'scripts');
+  const useDesktopLayout = isDesktop && status !== null;
+  const useDesktopSimpleLayout = useDesktopLayout && showSimple;
+
+  // Keep the header log link + Save actions pinned when a long instruction scrolls the page header out of view.
+  useEffect(() => {
+    if (!useDesktopSimpleLayout || typeof IntersectionObserver === 'undefined') {
+      return;
+    }
+    const sentinel = headerSentinelRef.current;
+    if (!sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        setHeaderOutOfView(!entry.isIntersecting && entry.boundingClientRect.top < 0);
+      },
+      { threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [useDesktopSimpleLayout]);
 
   // Load rewrite log count + size ONLY when simple mode is active on the settings page.
   useEffect(() => {
@@ -595,6 +630,8 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
       return false;
     }
   };
+
+  const draftState = useSourceFilterSimpleDraft(status, saving, handleSaveSimple);
 
   const handleSavePicker = async (sessionIds: string[]) => {
     setPickerSaveError(null);
@@ -669,6 +706,18 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
     </div>
   );
 
+  const desktopHeaderActions = useDesktopSimpleLayout ? (
+    <SourceFilterHeaderActions
+      logSummary={logSummary}
+      logUnavailable={logUnavailable}
+      dirty={draftState.dirty}
+      ready={draftState.ready}
+      canSave={draftState.canSave}
+      saving={saving}
+      onSave={() => void draftState.handleSave()}
+    />
+  ) : undefined;
+
   return (
     <div className="flex flex-col gap-4">
       <Link
@@ -682,28 +731,93 @@ export const SettingsSourceFilterPage: React.FC<SettingsSourceFilterPageProps> =
         activeTab="experimental"
         title={t('settings.experimental.sourceFilter.title')}
         subtitle={t('settings.experimental.sourceFilter.summary')}
+        actions={desktopHeaderActions}
       >
-        {masterAndScope}
-        {showSimple && status && (
-          <SourceFilterSimplePanel
-            status={status}
-            saving={saving}
-            errorCode={simpleErrorCode}
-            logSummary={logSummary}
-            logUnavailable={logUnavailable}
-            defaultModelPickerOpen={defaultModelPickerOpen}
-            defaultRulesExpanded={defaultRulesExpanded}
-            onSaveSimple={handleSaveSimple}
-          />
-        )}
-        {status?.enabled && status.mode === 'scripts' && (
-          <SourceFilterScriptsPanel
-            dir={status.dir}
-            hooks={status.hooks}
-            copied={copied}
-            onCopy={() => void copy()}
-            onOpenScript={(file) => void openScript(file)}
-          />
+        {useDesktopLayout && status ? (
+          <>
+            {useDesktopSimpleLayout && (
+              <div ref={headerSentinelRef} aria-hidden="true" className="-mt-4 h-px w-full" />
+            )}
+            <SourceFilterControlBand
+              enabled={status.enabled}
+              mode={status.mode}
+              scope={status.scope}
+              selectedSessions={status.selected_sessions}
+              selectedCount={status.selected_count}
+              eligibleCount={status.eligible_count}
+              saving={saving}
+              onToggleEnabled={handleToggleEnabled}
+              onModeChange={(nextMode) => {
+                setSimpleErrorCode(null);
+                void setMode(nextMode).catch(() => undefined);
+              }}
+              onScopeChange={(nextScope) => { void setScope(nextScope).catch(() => undefined); }}
+              onOpenPicker={() => {
+                setPickerSaveError(null);
+                setPickerOpen(true);
+              }}
+              onRemoveSession={(sessionId) => { void removeSessionId(sessionId).catch(() => undefined); }}
+            />
+            {errorKind && (
+              <p role="alert" className="text-[12px] text-destructive">
+                {t(errorKind === 'save' ? 'settings.experimental.sourceFilter.saveFailed' : 'settings.experimental.loadFailed')}
+              </p>
+            )}
+            {openError && <p role="alert" className="text-[12px] text-destructive">{openError}</p>}
+            {showSimple && (
+              <SourceFilterSimpleDesktopSheet
+                status={status}
+                draftState={draftState}
+                saving={saving}
+                errorCode={simpleErrorCode}
+                defaultModelPickerOpen={defaultModelPickerOpen}
+              />
+            )}
+            {showScripts && (
+              <SourceFilterDesktopScriptsCard
+                dir={status.dir}
+                copied={copied}
+                onCopy={() => void copy()}
+                renderHookRow={(name) => (
+                  <HookRow
+                    file={`${name}.py`}
+                    hook={status.hooks[name]}
+                    onOpen={() => void openScript(`${name}.py`)}
+                  />
+                )}
+              />
+            )}
+            {useDesktopSimpleLayout && headerOutOfView && (
+              <div className="sticky bottom-4 z-20 ml-auto w-fit rounded-xl border border-edge bg-surface/95 px-3 py-2 shadow-elevation-2 backdrop-blur-xl">
+                {desktopHeaderActions}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            {masterAndScope}
+            {showSimple && status && (
+              <SourceFilterSimplePanel
+                status={status}
+                draftState={draftState}
+                saving={saving}
+                errorCode={simpleErrorCode}
+                logSummary={logSummary}
+                logUnavailable={logUnavailable}
+                defaultModelPickerOpen={defaultModelPickerOpen}
+                defaultRulesExpanded={defaultRulesExpanded}
+              />
+            )}
+            {status?.enabled && status.mode === 'scripts' && (
+              <SourceFilterScriptsPanel
+                dir={status.dir}
+                hooks={status.hooks}
+                copied={copied}
+                onCopy={() => void copy()}
+                onOpenScript={(file) => void openScript(file)}
+              />
+            )}
+          </>
         )}
       </SettingsPageShell>
 

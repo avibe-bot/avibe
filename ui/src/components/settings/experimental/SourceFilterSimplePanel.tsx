@@ -3,7 +3,7 @@
 // rewrite prompt (<=2000 chars + fixed rules disclosure), failure policy,
 // quiet rewrite log link row, sticky save bar with field-specific 400 error mapping,
 // and timing footnote.
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import clsx from 'clsx';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -21,98 +21,192 @@ import { Button } from '@/components/ui/button';
 import { SettingsPanel } from '../SettingsPrimitives';
 import {
   formatRewriteLogBytes,
-  isSimpleConfigReady,
   SOURCE_FILTER_PROMPT_MAX_LENGTH,
   type SourceFilterFailurePolicy,
-  type SourceFilterSimpleConfig,
-  type SourceFilterSimpleTool,
   type SourceFilterStatus,
 } from './sourceFilterApi';
 import { SourceFilterModelPicker } from './SourceFilterModelPicker';
 import { mapSourceFilterError } from './sourceFilterFormat';
+import {
+  AutoGrowInstructionField,
+  LabelWithHint,
+  SourceFilterFailureSegment,
+  SourceFilterGlassCard,
+  SourceFilterInstructionNotes,
+  SourceFilterRow,
+  SourceFilterRowLabel,
+  SourceFilterToolGrid,
+  VDivider,
+} from './SourceFilterDesktopPrimitives';
+import type { SimpleDraftState } from './useSourceFilterSimpleDraft';
 
-const BASE_TOOLS: readonly SourceFilterSimpleTool[] = ['web_search', 'web_fetch', 'read', 'bash'];
-const ALL_TOOLS_WITH_X: readonly SourceFilterSimpleTool[] = ['web_search', 'web_fetch', 'x_search', 'read', 'bash'];
+const K = 'settings.experimental.sourceFilter';
 
-function sameSimpleConfig(a: SourceFilterSimpleConfig, b: SourceFilterSimpleConfig): boolean {
-  if (a.model !== b.model || a.effort !== b.effort || a.prompt !== b.prompt || a.on_failure !== b.on_failure) {
-    return false;
-  }
-  if (a.tools.length !== b.tools.length) return false;
-  return a.tools.every((tool, idx) => tool === b.tools[idx]);
+export interface SourceFilterSimpleDesktopSheetProps {
+  status: SourceFilterStatus;
+  draftState: SimpleDraftState;
+  saving: boolean;
+  errorCode: string | null;
+  defaultModelPickerOpen?: boolean;
 }
+
+/** Variant A desktop simple-mode sheet: 128px label-column rows inside one frosted card. */
+export const SourceFilterSimpleDesktopSheet: React.FC<SourceFilterSimpleDesktopSheetProps> = ({
+  status,
+  draftState,
+  saving,
+  errorCode,
+  defaultModelPickerOpen = false,
+}) => {
+  const { t } = useTranslation();
+  const {
+    draft,
+    visibleTools,
+    ready,
+    promptTooLong,
+    missingItems,
+    toggleTool,
+    setModelAndEffort,
+    setPrompt,
+    setOnFailure,
+  } = draftState;
+  const errorMessage = mapSourceFilterError(errorCode, t);
+  const failureDescKey = draft.on_failure === 'block'
+    ? `${K}.simple.failureBlockDesc`
+    : `${K}.simple.failurePassDesc`;
+
+  return (
+    <>
+      {errorMessage && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-destructive-ink"
+        >
+          <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+          <span>{errorMessage}</span>
+        </div>
+      )}
+
+      {!ready && (
+        <p className="rounded-xl border border-border/80 bg-surface/75 px-4 py-2.5 text-[12.5px] text-muted">
+          {t(`${K}.simple.incompleteHint`, {
+            items: missingItems.join(t(`${K}.simple.incompleteSeparator`)),
+          })}
+        </p>
+      )}
+
+      <SourceFilterGlassCard>
+        <SourceFilterRow first label={<SourceFilterRowLabel>{t(`${K}.simple.toolsTitle`)}</SourceFilterRowLabel>}>
+          <SourceFilterToolGrid
+            tools={visibleTools}
+            selected={draft.tools}
+            xSearchSupported={status.x_search_supported}
+            disabled={saving}
+            onToggle={toggleTool}
+          />
+        </SourceFilterRow>
+
+        <SourceFilterRow
+          label={<LabelWithHint label={t(`${K}.simple.modelTitle`)} hint={t(`${K}.simple.modelHint`)} />}
+        >
+          <div className="flex flex-wrap items-start gap-4">
+            <SourceFilterModelPicker
+              variant="route-trigger"
+              model={draft.model}
+              effort={draft.effort}
+              disabled={saving}
+              defaultOpen={defaultModelPickerOpen}
+              onChange={setModelAndEffort}
+            />
+            <span className="mt-1.5 hidden sm:inline-flex"><VDivider /></span>
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <div className="flex flex-wrap items-center gap-3">
+                <LabelWithHint
+                  className="whitespace-nowrap"
+                  label={t(`${K}.simple.failureTitle`)}
+                  hint={t(`${K}.simple.failureHint`)}
+                />
+                <SourceFilterFailureSegment
+                  value={draft.on_failure}
+                  disabled={saving}
+                  onChange={setOnFailure}
+                />
+              </div>
+              <span className="text-[12px] leading-snug text-muted">{t(failureDescKey)}</span>
+            </div>
+          </div>
+        </SourceFilterRow>
+
+        <SourceFilterRow
+          label={(
+            <div className="flex flex-col gap-1">
+              <SourceFilterRowLabel>{t(`${K}.simple.promptTitle`)}</SourceFilterRowLabel>
+              <span
+                className={clsx(
+                  'font-mono text-[11.5px] tabular-nums',
+                  promptTooLong ? 'font-semibold text-destructive-ink' : 'text-muted',
+                )}
+              >
+                {t(`${K}.simple.promptCount`, {
+                  current: draft.prompt.length,
+                  max: SOURCE_FILTER_PROMPT_MAX_LENGTH,
+                })}
+              </span>
+            </div>
+          )}
+        >
+          <div className="flex flex-col gap-3">
+            <AutoGrowInstructionField
+              value={draft.prompt}
+              disabled={saving}
+              onChange={setPrompt}
+            />
+            <SourceFilterInstructionNotes />
+          </div>
+        </SourceFilterRow>
+      </SourceFilterGlassCard>
+    </>
+  );
+};
 
 export interface SourceFilterSimplePanelProps {
   status: SourceFilterStatus;
+  draftState: SimpleDraftState;
   saving: boolean;
   errorCode: string | null;
   logSummary: { count: number; bytes: number; maxDays: number } | null;
   logUnavailable?: boolean;
   defaultModelPickerOpen?: boolean;
   defaultRulesExpanded?: boolean;
-  onSaveSimple: (next: SourceFilterSimpleConfig) => Promise<boolean>;
 }
 
 export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = ({
   status,
+  draftState,
   saving,
   errorCode,
   logSummary,
   logUnavailable = false,
   defaultModelPickerOpen = false,
   defaultRulesExpanded = false,
-  onSaveSimple,
 }) => {
   const { t } = useTranslation();
-  const [draft, setDraft] = useState<SourceFilterSimpleConfig>(() => ({
-    ...status.simple,
-    tools: [...status.simple.tools],
-  }));
   const [rulesOpen, setRulesOpen] = useState(defaultRulesExpanded);
-  const [justSaved, setJustSaved] = useState(false);
-
-  // Sync draft when server-stored simple config updates (e.g. after save or reload).
-  const serverKey = useMemo(
-    () => JSON.stringify(status.simple),
-    [status.simple],
-  );
-  const [prevServerKey, setPrevServerKey] = useState(serverKey);
-  if (prevServerKey !== serverKey) {
-    setPrevServerKey(serverKey);
-    setDraft({
-      ...status.simple,
-      tools: [...status.simple.tools],
-    });
-  }
-
-  const visibleTools = status.x_search_supported ? ALL_TOOLS_WITH_X : BASE_TOOLS;
-  const dirty = !sameSimpleConfig(draft, status.simple);
-  const ready = isSimpleConfigReady(draft);
-  const promptTooLong = draft.prompt.length > SOURCE_FILTER_PROMPT_MAX_LENGTH;
-  const canSave = !saving && dirty && !promptTooLong;
-
-  const toggleTool = (tool: SourceFilterSimpleTool) => {
-    setJustSaved(false);
-    setDraft((prev) => {
-      const exists = prev.tools.includes(tool);
-      const nextTools = exists
-        ? prev.tools.filter((item) => item !== tool)
-        : visibleTools.filter((item) => item === tool || prev.tools.includes(item));
-      return { ...prev, tools: nextTools };
-    });
-  };
-
-  const handleSave = async () => {
-    if (!canSave) return;
-    setJustSaved(false);
-    const ok = await onSaveSimple({
-      ...draft,
-      tools: [...draft.tools],
-    });
-    if (ok) {
-      setJustSaved(true);
-    }
-  };
+  const {
+    draft,
+    visibleTools,
+    dirty,
+    ready,
+    promptTooLong,
+    canSave,
+    justSaved,
+    missingItems,
+    toggleTool,
+    setModelAndEffort,
+    setPrompt,
+    setOnFailure,
+    handleSave,
+  } = draftState;
 
   const errorMessage = mapSourceFilterError(errorCode, t);
   const logSummaryLine = logUnavailable
@@ -123,20 +217,6 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
         bytes: formatRewriteLogBytes(logSummary.bytes),
       })
       : t('settings.experimental.sourceFilter.log.summaryEmpty');
-
-  const missingItems = useMemo(() => {
-    const items: string[] = [];
-    if (draft.tools.length === 0) {
-      items.push(t('settings.experimental.sourceFilter.simple.incompleteMissingTools'));
-    }
-    if (!draft.model.trim()) {
-      items.push(t('settings.experimental.sourceFilter.simple.incompleteMissingModel'));
-    }
-    if (!draft.prompt.trim()) {
-      items.push(t('settings.experimental.sourceFilter.simple.incompleteMissingPrompt'));
-    }
-    return items;
-  }, [draft.tools.length, draft.model, draft.prompt, t]);
 
   return (
     <div className="space-y-4">
@@ -201,10 +281,7 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
             effort={draft.effort}
             disabled={saving}
             defaultOpen={defaultModelPickerOpen}
-            onChange={({ model, effort }) => {
-              setJustSaved(false);
-              setDraft((prev) => ({ ...prev, model, effort }));
-            }}
+            onChange={setModelAndEffort}
           />
         </div>
       </SettingsPanel>
@@ -234,10 +311,7 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
             rows={5}
             aria-label={t('settings.experimental.sourceFilter.simple.promptTitle')}
             placeholder={t('settings.experimental.sourceFilter.simple.promptPlaceholder')}
-            onChange={(event) => {
-              setJustSaved(false);
-              setDraft((prev) => ({ ...prev, prompt: event.target.value }));
-            }}
+            onChange={(event) => setPrompt(event.target.value)}
             className="w-full resize-y rounded-xl border border-border bg-background px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground placeholder:text-muted/80 focus:border-mint focus:outline-none disabled:opacity-60"
           />
 
@@ -301,10 +375,7 @@ export const SourceFilterSimplePanel: React.FC<SourceFilterSimplePanelProps> = (
                       value={option}
                       checked={selected}
                       disabled={saving}
-                      onChange={() => {
-                        setJustSaved(false);
-                        setDraft((prev) => ({ ...prev, on_failure: option }));
-                      }}
+                      onChange={() => setOnFailure(option)}
                       className="size-4 accent-mint"
                     />
                   </span>

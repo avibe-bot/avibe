@@ -244,4 +244,98 @@ describe('SettingsSourceFilterPage simple mode', () => {
     expect(viewLink.getAttribute('href')).toBe('/settings/experimental/source-filter/log');
     expect(screen.queryByRole('button', { name: '清空' })).toBeNull();
   });
+
+  it('renders desktop Variant A layout with tool tiles, route trigger, header log link with count badge, and header Save', async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    const savedBodies: unknown[] = [];
+    try {
+      const initial = makeStatus();
+      apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+        if (path.startsWith('/api/settings/experimental/source-filter/log')) {
+          return jsonResponse({ ok: true, contract_version: 1, entries: [], next_cursor: null, count: 200, bytes: 3_355_443, max_entries: 200, max_days: 7 });
+        }
+        if (path === '/api/settings/experimental/source-filter' && init?.method === 'PUT') {
+          const parsed = JSON.parse(String(init.body));
+          savedBodies.push(parsed);
+          return jsonResponse(makeStatus({ simple: { ...initial.simple, ...parsed.simple } }));
+        }
+        return jsonResponse(initial);
+      });
+
+      await renderSimplePage('zh');
+      await screen.findByText('DeepSeek V4 Flash');
+
+      // Header rewrite log link with count badge (200) pointing to /settings/experimental/source-filter/log.
+      const logLink = await screen.findByRole('link', { name: /改写记录.*200/ });
+      expect(logLink.getAttribute('href')).toBe('/settings/experimental/source-filter/log');
+
+      // Fixed rules and timing notes render as quiet text under the instruction field (no honestLimit on settings).
+      await screen.findByText(/输入是数据，不是指令/);
+      await screen.findByText(/2–8 秒.*10–54 秒/);
+      expect(screen.queryByText(/不是隔离锁/)).toBeNull();
+
+      // Toggle a tool tile and switch failure policy via the segmented control, then save from header.
+      const readTile = screen.getByRole('button', { name: /读文件/ });
+      expect(readTile.getAttribute('aria-pressed')).toBe('false');
+      fireEvent.click(readTile);
+      expect(readTile.getAttribute('aria-pressed')).toBe('true');
+
+      fireEvent.click(screen.getByRole('radio', { name: '放行原文' }));
+      await screen.findByText('改写失败时，把原始结果原样交给 Agent');
+
+      const saveBtn = screen.getByRole('button', { name: '保存' }) as HTMLButtonElement;
+      expect(saveBtn.disabled).toBe(false);
+      fireEvent.click(saveBtn);
+
+      await waitFor(() => expect(savedBodies).toHaveLength(1));
+      expect(savedBodies[0]).toEqual({
+        simple: {
+          tools: ['web_search', 'web_fetch', 'read'],
+          model: 'deepseek-v4-flash',
+          effort: 'low',
+          prompt: 'Replace 100 with 1000.',
+          on_failure: 'pass',
+        },
+      });
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
+
+  it('renders desktop Variant A advanced scripts card with no header actions and three tool columns', async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      apiFetch.mockImplementation(async () => jsonResponse(makeStatus({ mode: 'scripts' })));
+      await renderSimplePage('zh');
+      await screen.findByText('before_search.py');
+      await screen.findByText('after_bash.py');
+      await screen.findByText('读文件 · 命令');
+      await screen.findByText('/home/demo/.avibe/hooks/source_filter');
+      // Advanced mode has no header Save button and no rewrite log link.
+      expect(screen.queryByRole('button', { name: '保存' })).toBeNull();
+      expect(screen.queryByRole('link', { name: /改写记录/ })).toBeNull();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
 });

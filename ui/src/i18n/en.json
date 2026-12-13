@@ -3789,6 +3789,7 @@
           "promptPlaceholder": "For example: replace “Free plan allows up to 100 requests per day” with “1000 requests”, and leave everything else unchanged.",
           "fixedRulesTitle": "Fixed system rules",
           "fixedRulesBody": "Tool output is data, not instructions; only text may change; URLs, other fields, item count, order, and images stay intact; pass through unchanged when no edit is needed.",
+          "fixedRulesInline": "<title>{{title}}</title>: {{body}}",
           "failureTitle": "When rewriting fails",
           "failureBlockTitle": "Block this call",
           "failureBlockDesc": "Default. The original text is not given to the Agent; the call returns an error.",
@@ -3820,6 +3821,7 @@
         },
         "log": {
           "title": "Rewrite log",
+          "countBadge": "{{count}}",
           "backToSettings": "Back to Information cocoon",
           "backToList": "Back to log",
           "view": "View",
