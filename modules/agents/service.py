@@ -509,10 +509,7 @@ class AgentService:
             manager = getattr(self.controller, "session_turns", None)
             if manager is not None:
                 on_running_async = getattr(manager, "on_running_async", None)
-                if (
-                    inspect.iscoroutinefunction(on_running_async)
-                    and "on_running" not in getattr(manager, "__dict__", {})
-                ):
+                if inspect.iscoroutinefunction(on_running_async):
                     await on_running_async(request.context)
                 else:
                     manager.on_running(request.context)
@@ -653,6 +650,10 @@ class AgentService:
                         except Exception:
                             logger.debug("Failed to emit terminal tidy on cancellation", exc_info=True)
                         finally:
+                            try:
+                                await self._flush_pending_session_bind(request.context)
+                            except Exception:
+                                logger.debug("Failed to flush session bind on cancellation", exc_info=True)
                             self.release_runtime_turn(request.context)
 
                     tidy_task = asyncio.create_task(_tidy_on_cancel())
@@ -798,7 +799,7 @@ class AgentService:
                 if manager is not None and hasattr(type(manager), "schedule_native_start")
                 else None
             )
-            if callable(schedule_native) and "on_native_start" not in getattr(manager, "__dict__", {}):
+            if callable(schedule_native):
                 schedule_native(
                     context,
                     backend=str(gate.backend or ""),

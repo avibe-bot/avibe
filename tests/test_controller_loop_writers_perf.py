@@ -591,3 +591,335 @@ def test_concurrent_same_session_p3_admissions_preserve_fifo_without_deadlock(
         assert started_texts == ["first-msg"]
 
     asyncio.run(_exercise())
+
+
+def test_recover_and_shutdown_join_pending_native_starts(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """recover_durable_delivery_state and release_for_service_shutdown join in-flight schedule_native_start."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_rec_ns", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend="vibey"))
+    ctrl.session_turns = manager
+    agent_service = AgentService(ctrl)
+    ctrl.agent_service = agent_service
+
+    async def _noop_run(session_id, context, text, **kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+    manager._active_identity = lambda _backend, _sid, tid: (tid, f"native-{tid}")
+
+    real_commit = manager._commit_native_start_db
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _paused_commit(**kwargs):
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return real_commit(**kwargs)
+
+    monkeypatch.setattr(manager, "_commit_native_start_db", _paused_commit)
+
+    async def _exercise() -> None:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id="ses_rec_ns", priority="p1", content="recover me"),
+            context=_context("ses_rec_ns", backend="vibey"),
+        )
+        turn_id = str(admitted.turn_id)
+        ctx = _context("ses_rec_ns", backend="vibey")
+        ctx.platform_specific["turn_token"] = turn_id
+        ctx.platform_specific[AGENT_RUNTIME_TURN_KEY] = "rt-rec"
+        ctx.platform_specific[AGENT_RUNTIME_TURN_TOKEN] = "tok-rec"
+        gate = agent_service._get_turn_gate("rt-rec")
+        gate.token = "tok-rec"
+        gate.backend = "vibey"
+        gate.context = ctx
+
+        agent_service.mark_runtime_turn_started(ctx)
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        rec_task = asyncio.create_task(manager.recover_durable_delivery_state(session_id="ses_rec_ns"))
+        shutdown_task = asyncio.create_task(manager.release_for_service_shutdown())
+        await asyncio.sleep(0.02)
+        assert not rec_task.done()
+        assert not shutdown_task.done()
+
+        release.set()
+        await asyncio.wait_for(asyncio.gather(rec_task, shutdown_task), timeout=2.0)
+        with engine.connect() as conn:
+            row = delivery_store.get_turn(conn, turn_id)
+            assert row is not None
+            assert row["runtime_key"] == "rt-rec"
+            assert row["runtime_turn_id"] == "tok-rec"
+            assert row["start_receipt_outcome"] == "accepted"
+
+    asyncio.run(_exercise())
+
+
+def test_run_aborts_launch_if_turn_terminalized_during_status_write(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """If Stop terminalizes a Turn while _run awaits set_agent_status_async('running'),
+    _run must revalidate and abort without launching _runner or dispatching."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_run_abort", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend="vibey"))
+    ctrl.session_turns = manager
+
+    import core.session_turns as session_turns_module
+
+    dispatched: list[str] = []
+
+    async def _forbid_dispatch(*_args, **_kwargs):
+        dispatched.append("dispatched")
+        raise AssertionError("stopped Turn must never reach dispatch")
+
+    monkeypatch.setattr(session_turns_module, "dispatch_turn_with_outcome", _forbid_dispatch)
+
+    status_entered = threading.Event()
+    release_status = threading.Event()
+    real_write = ctrl._write_agent_status
+    paused_once = False
+
+    def _paused_running_write(session_id: str, status: str, *, expected_seq: int | None = None) -> None:
+        nonlocal paused_once
+        if status == "running" and not paused_once:
+            paused_once = True
+            status_entered.set()
+            assert release_status.wait(timeout=2.0)
+        real_write(session_id, status, expected_seq=expected_seq)
+
+    monkeypatch.setattr(ctrl, "_write_agent_status", _paused_running_write)
+
+    async def _exercise() -> None:
+        deliver_task = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id="ses_run_abort", priority="p1", content="stop before launch"),
+                context=_context("ses_run_abort", backend="vibey"),
+            )
+        )
+        await asyncio.to_thread(status_entered.wait, 2.0)
+        assert "ses_run_abort" not in manager.in_flight
+
+        cancel_res = await manager.cancel("ses_run_abort")
+        assert cancel_res.get("ok") is True
+
+        release_status.set()
+        await asyncio.wait_for(deliver_task, timeout=2.0)
+        await asyncio.sleep(0.02)
+
+        assert dispatched == []
+        assert "ses_run_abort" not in manager.in_flight
+        with engine.connect() as conn:
+            assert get_session(conn, "ses_run_abort")["agent_status"] == "idle"
+            assert delivery_store.active_turn(conn, "ses_run_abort") is None
+
+    asyncio.run(_exercise())
+
+
+def test_admit_p3_compensates_if_backend_drain_engages_during_off_loop_write(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """If begin_backend_drain engages while _admit_p3 is writing off-loop, the claimed Turn is compensated."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_drain_race", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend="vibey"))
+    ctrl.session_turns = manager
+
+    started: list[str] = []
+
+    async def _capture_run(session_id, context, text, **kwargs):
+        started.append(text)
+
+    monkeypatch.setattr(manager, "_run", _capture_run)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise() -> None:
+        task = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id="ses_drain_race", priority="p3", content="drain race"),
+                context=_context("ses_drain_race", backend="vibey"),
+            )
+        )
+        await asyncio.to_thread(entered.wait, 2.0)
+        manager._draining_backends.add("vibey")
+        release.set()
+
+        res = await asyncio.wait_for(task, timeout=2.0)
+        assert res.state == "queued"
+        assert started == []
+        assert "ses_drain_race" in manager._deferred_restart_sessions.get("vibey", set())
+        with engine.connect() as conn:
+            assert delivery_store.active_turn(conn, "ses_drain_race") is None
+
+    asyncio.run(_exercise())
+
+
+def test_sync_set_agent_status_cannot_be_overwritten_by_stale_inflight_async_write(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """A newer sync set_agent_status('idle') cannot be overwritten by a stale in-flight async 'running' write,
+    and per-session sequence bookkeeping prunes cleanly when idle."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_sync_async_race", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    entered = threading.Event()
+    release = threading.Event()
+
+    import storage.agent_session_rows as asr
+
+    real_reserve = asr.reserve_write_lock
+    paused_once = False
+
+    def _paused_reserve(conn) -> None:
+        nonlocal paused_once
+        if threading.current_thread() is not threading.main_thread() and not paused_once:
+            paused_once = True
+            entered.set()
+            assert release.wait(timeout=2.0)
+        real_reserve(conn)
+
+    monkeypatch.setattr(asr, "reserve_write_lock", _paused_reserve)
+
+    async def _exercise() -> None:
+        async_task = asyncio.create_task(ctrl.set_agent_status_async("ses_sync_async_race", "running"))
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        # Sync write supersedes the in-flight async write while the async worker waits before lock.
+        ctrl.set_agent_status("ses_sync_async_race", "idle")
+        release.set()
+        await asyncio.wait_for(async_task, timeout=2.0)
+
+    asyncio.run(_exercise())
+
+    with engine.connect() as conn:
+        assert get_session(conn, "ses_sync_async_race")["agent_status"] == "idle"
+    assert ctrl._agent_status_seq == {}
+    assert ctrl._agent_status_inflight == {}
+
+
+def test_deferred_terminalize_preserves_guard_args_and_cancelled_native_start_cleans_up(
+    isolated_loop_census,
+    monkeypatch,
+) -> None:
+    """Deferring _terminalize_durable_turn behind pending_start preserves expected_start_attempt_id,
+    and cancelling a scheduled native start before it runs removes its _pending_native_starts entry."""
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_guard_args", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend="vibey"))
+    ctrl.session_turns = manager
+
+    async def _noop_run(session_id, context, text, **kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+    manager._active_identity = lambda _backend, _sid, tid: (tid, f"native-{tid}")
+
+    real_commit = manager._commit_native_start_db
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _paused_commit(**kwargs):
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return real_commit(**kwargs)
+
+    monkeypatch.setattr(manager, "_commit_native_start_db", _paused_commit)
+
+    async def _exercise() -> None:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id="ses_guard_args", priority="p1", content="guarded"),
+            context=_context("ses_guard_args", backend="vibey"),
+        )
+        turn_id = str(admitted.turn_id)
+        ctx = _context("ses_guard_args", backend="vibey")
+        ctx.platform_specific["turn_token"] = turn_id
+
+        # 1. Cancel a scheduled native start BEFORE its coroutine even starts executing.
+        cancelled_task = manager.schedule_native_start(
+            ctx, backend="vibey", runtime_key="rt-cancel", runtime_turn_id="tok-cancel"
+        )
+        assert cancelled_task is not None
+        assert turn_id in manager._pending_native_starts
+        cancelled_task.cancel()
+        await asyncio.gather(cancelled_task, return_exceptions=True)
+        assert turn_id not in manager._pending_native_starts
+
+        # 2. Schedule real native start, defer a mismatched-attempt terminalization behind it.
+        task = manager.schedule_native_start(
+            ctx, backend="vibey", runtime_key="rt-real", runtime_turn_id="tok-real"
+        )
+        assert task is not None
+        await asyncio.to_thread(entered.wait, 2.0)
+        deferred = manager._terminalize_durable_turn(
+            turn_id,
+            "not_written",
+            settled_by="pre_write_failure",
+            evidence_kind="guard_test",
+            expected_start_attempt_id="wrong-attempt-id",
+        )
+        assert deferred.get("contended") is True
+        release.set()
+        final = await asyncio.wait_for(manager._join_terminal_cleanup(turn_id), timeout=2.0)
+        assert final.get("changed") is False
+        with engine.connect() as conn:
+            row = delivery_store.get_turn(conn, turn_id)
+            assert row is not None and row["state"] == "active"
+
+    asyncio.run(_exercise())
+
+
+def test_schedule_session_bind_survives_cancelled_predecessor_and_drains(
+    isolated_loop_census,
+) -> None:
+    """Cancelling an earlier queued session bind does not cancel the chained successor bind."""
+    ctrl = _minimal_controller()
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_ran = threading.Event()
+
+    def _op1() -> None:
+        first_started.set()
+        release_first.wait(timeout=2.0)
+
+    def _op2() -> None:
+        second_ran.set()
+
+    async def _exercise() -> None:
+        t1 = ctrl.schedule_session_bind("ses_bind_cancel", _op1)
+        assert t1 is not None
+        await asyncio.to_thread(first_started.wait, 2.0)
+        t2 = ctrl.schedule_session_bind("ses_bind_cancel", _op2)
+        assert t2 is not None
+        t1.cancel()
+        release_first.set()
+        await asyncio.wait_for(ctrl.drain_pending_session_binds(), timeout=2.0)
+        assert second_ran.is_set()
+        assert ctrl._pending_session_binds == {}
+
+    asyncio.run(_exercise())

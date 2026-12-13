@@ -493,6 +493,19 @@ class BaseAgent(ABC):
         if not working_path:
             return
 
+        tasks = getattr(self, "_title_backfill_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._title_backfill_tasks = tasks
+
+        def _spawn(delay: float | None = None) -> None:
+            task = asyncio.create_task(
+                _run(delay),
+                name=f"session-title-backfill:{agent_session_id}",
+            )
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
         async def _run(delay: float | None = None) -> None:
             if delay:
                 await asyncio.sleep(delay)
@@ -510,14 +523,23 @@ class BaseAgent(ABC):
                 if supervisor is not None and hasattr(type(supervisor), "run_sync")
                 else None
             )
-            if callable(run_sync):
-                updated = await run_sync(backfill_call)
-            else:
-                updated = await asyncio.to_thread(backfill_call)
+            try:
+                if callable(run_sync):
+                    updated = await run_sync(backfill_call)
+                else:
+                    updated = await asyncio.to_thread(backfill_call)
+            except Exception:
+                logger.debug(
+                    "session-title: off-loop backfill skipped for agent=%s session=%s",
+                    self.name,
+                    agent_session_id,
+                    exc_info=True,
+                )
+                return
             if updated is None and delay is None and retry_delay_seconds:
-                asyncio.create_task(_run(retry_delay_seconds))
+                _spawn(retry_delay_seconds)
 
-        asyncio.create_task(_run())
+        _spawn()
 
     @staticmethod
     def _session_id_from_context(context: Any) -> Optional[str]:

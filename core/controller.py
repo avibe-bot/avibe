@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 from contextlib import contextmanager
+import itertools
 import json
 import logging
 import threading
@@ -210,6 +211,25 @@ def _refresh_status_bubble_config(controller: Any) -> None:
 # Idle eviction and the runtime generation sweep run on this cadence.
 _IDLE_SWEEP_INTERVAL_SECONDS = 60
 
+
+@contextmanager
+def _sqlite_engine_scope() -> Iterator[Any]:
+    """Reuse the process-local pooled SQLite engine outside migration locks."""
+    from storage.db import (
+        create_sqlite_engine,
+        get_cached_sqlite_engine,
+        is_migration_lock_held_by_current_thread,
+    )
+
+    owns_engine = is_migration_lock_held_by_current_thread()
+    engine = create_sqlite_engine() if owns_engine else get_cached_sqlite_engine()
+    try:
+        yield engine
+    finally:
+        if owns_engine:
+            engine.dispose()
+
+
 class Controller:
     """Main controller that coordinates all bot operations"""
 
@@ -237,7 +257,9 @@ class Controller:
         self._reconcile_lock: Optional[asyncio.Lock] = None
         self._removed_im_clients: Dict[str, BaseIMClient] = {}
         self._agent_status_seq_lock = threading.Lock()
+        self._agent_status_seq_counter = itertools.count(1)
         self._agent_status_seq: Dict[str, int] = {}
+        self._agent_status_inflight: Dict[str, int] = {}
         self._agent_status_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -1826,24 +1848,6 @@ class Controller:
         sid = spec.get("agent_session_id")
         return sid if isinstance(sid, str) and sid else None
 
-    @staticmethod
-    @contextmanager
-    def _sqlite_engine_scope() -> Iterator[Any]:
-        """Reuse the process-local pooled SQLite engine outside migration locks."""
-        from storage.db import (
-            create_sqlite_engine,
-            get_cached_sqlite_engine,
-            is_migration_lock_held_by_current_thread,
-        )
-
-        owns_engine = is_migration_lock_held_by_current_thread()
-        engine = create_sqlite_engine() if owns_engine else get_cached_sqlite_engine()
-        try:
-            yield engine
-        finally:
-            if owns_engine:
-                engine.dispose()
-
     def _run_off_loop(self, operation: Callable[[], Any]):
         supervisor = getattr(self, "runtime_work_supervisor", None)
         if isinstance(supervisor, RuntimeWorkSupervisor):
@@ -1852,30 +1856,55 @@ class Controller:
 
     def _agent_status_state(
         self,
-    ) -> tuple[threading.Lock, Dict[str, int], weakref.WeakValueDictionary[str, asyncio.Lock]]:
+    ) -> tuple[
+        threading.Lock,
+        itertools.count,
+        Dict[str, int],
+        Dict[str, int],
+        weakref.WeakValueDictionary[str, asyncio.Lock],
+    ]:
         seq_lock = getattr(self, "_agent_status_seq_lock", None)
         if seq_lock is None:
             seq_lock = threading.Lock()
             self._agent_status_seq_lock = seq_lock
+        counter = getattr(self, "_agent_status_seq_counter", None)
+        if counter is None:
+            counter = itertools.count(1)
+            self._agent_status_seq_counter = counter
         seq_map = getattr(self, "_agent_status_seq", None)
         if seq_map is None:
             seq_map = {}
             self._agent_status_seq = seq_map
+        inflight = getattr(self, "_agent_status_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._agent_status_inflight = inflight
         locks = getattr(self, "_agent_status_locks", None)
         if locks is None:
             locks = weakref.WeakValueDictionary()
             self._agent_status_locks = locks
-        return seq_lock, seq_map, locks
+        return seq_lock, counter, seq_map, inflight, locks
 
-    def _bump_agent_status_seq(self, session_id: str) -> int:
-        seq_lock, seq_map, _locks = self._agent_status_state()
+    def _begin_agent_status_write(self, session_id: str) -> int:
+        seq_lock, counter, seq_map, inflight, _locks = self._agent_status_state()
         with seq_lock:
-            seq = seq_map.get(session_id, 0) + 1
+            seq = next(counter)
             seq_map[session_id] = seq
+            inflight[session_id] = inflight.get(session_id, 0) + 1
             return seq
 
+    def _finish_agent_status_write(self, session_id: str, seq: int) -> None:
+        seq_lock, _counter, seq_map, inflight, _locks = self._agent_status_state()
+        with seq_lock:
+            remaining = inflight.get(session_id, 0) - 1
+            if remaining <= 0:
+                inflight.pop(session_id, None)
+                seq_map.pop(session_id, None)
+            else:
+                inflight[session_id] = remaining
+
     def _current_agent_status_seq(self, session_id: str) -> int:
-        seq_lock, seq_map, _locks = self._agent_status_state()
+        seq_lock, _counter, seq_map, _inflight, _locks = self._agent_status_state()
         with seq_lock:
             return seq_map.get(session_id, 0)
 
@@ -1889,11 +1918,14 @@ class Controller:
         if expected_seq is not None and self._current_agent_status_seq(session_id) != expected_seq:
             return
         from core.services import sessions as workbench_sessions_service
+        from storage.agent_session_rows import reserve_write_lock
 
-        with self._sqlite_engine_scope() as engine:
-            if expected_seq is not None and self._current_agent_status_seq(session_id) != expected_seq:
-                return
+        changed = False
+        with _sqlite_engine_scope() as engine:
             with engine.begin() as conn:
+                reserve_write_lock(conn)
+                if expected_seq is not None and self._current_agent_status_seq(session_id) != expected_seq:
+                    return
                 changed = workbench_sessions_service.set_agent_status(conn, session_id, status)
         if changed and (
             expected_seq is None or self._current_agent_status_seq(session_id) == expected_seq
@@ -1913,40 +1945,43 @@ class Controller:
 
         if not session_id:
             return
-        self._bump_agent_status_seq(session_id)
+        seq = self._begin_agent_status_write(session_id)
         try:
-            self._write_agent_status(session_id, status)
+            self._write_agent_status(session_id, status, expected_seq=seq)
         except Exception:
             logger.debug("set_agent_status failed for session=%s", session_id, exc_info=True)
+        finally:
+            self._finish_agent_status_write(session_id, seq)
 
     async def set_agent_status_async(self, session_id: Optional[str], status: str) -> None:
         """Persist a session's agent_status off the controller event loop.
 
-        Serialized per ``session_id`` with a monotonic sequence guard so an
-        older ``running`` write can never overtake or overwrite a newer ``idle``
-        or ``failed`` write for the same session.
+        Serialized per ``session_id`` with a monotonic sequence guard verified
+        inside SQLite's write lock so an older ``running`` write can never
+        overtake or overwrite a newer ``idle`` or ``failed`` write across sync
+        and async callers.
         """
 
         if not session_id:
             return
-        if "set_agent_status" in getattr(self, "__dict__", {}):
-            self.set_agent_status(session_id, status)
-            return
-        seq = self._bump_agent_status_seq(session_id)
-        _seq_lock, _seq_map, locks = self._agent_status_state()
+        seq = self._begin_agent_status_write(session_id)
+        _seq_lock, _counter, _seq_map, _inflight, locks = self._agent_status_state()
         lock = locks.get(session_id)
         if lock is None:
             lock = asyncio.Lock()
             locks[session_id] = lock
-        async with lock:
-            if self._current_agent_status_seq(session_id) != seq:
-                return
-            try:
-                await self._run_off_loop(
-                    lambda: self._write_agent_status(session_id, status, expected_seq=seq)
-                )
-            except Exception:
-                logger.debug("set_agent_status_async failed for session=%s", session_id, exc_info=True)
+        try:
+            async with lock:
+                if self._current_agent_status_seq(session_id) != seq:
+                    return
+                try:
+                    await self._run_off_loop(
+                        lambda: self._write_agent_status(session_id, status, expected_seq=seq)
+                    )
+                except Exception:
+                    logger.debug("set_agent_status_async failed for session=%s", session_id, exc_info=True)
+        finally:
+            self._finish_agent_status_write(session_id, seq)
 
     def schedule_session_bind(
         self,
@@ -1975,6 +2010,10 @@ class Controller:
             if previous is not None and not previous.done():
                 try:
                     await asyncio.shield(previous)
+                except asyncio.CancelledError:
+                    current_task = asyncio.current_task()
+                    if current_task is not None and current_task.cancelling() > 0:
+                        raise
                 except Exception:
                     pass
             try:
@@ -2009,6 +2048,18 @@ class Controller:
             except Exception:
                 return
 
+    async def drain_pending_session_binds(self) -> None:
+        """Wait for all scheduled off-loop reserved-session binds before shutdown."""
+
+        pending = getattr(self, "_pending_session_binds", None)
+        if not pending:
+            return
+        while True:
+            tasks = [task for task in pending.values() if not task.done()]
+            if not tasks:
+                return
+            await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
+
     def get_settings_manager_for_context(self, context: Optional[MessageContext] = None) -> SettingsManager:
         if context is None:
             return self.platform_settings_managers[self.primary_platform]
@@ -2037,7 +2088,7 @@ class Controller:
         if is_bot_session_id(raw_session_id):
 
             def owned_by_bot() -> bool:
-                with self._sqlite_engine_scope() as engine:
+                with _sqlite_engine_scope() as engine:
                     with engine.connect() as conn:
                         return is_reserved_bot_session(conn, raw_session_id)
 
@@ -2068,7 +2119,7 @@ class Controller:
                 )
 
         def read_session() -> dict[str, Any]:
-            with self._sqlite_engine_scope() as engine:
+            with _sqlite_engine_scope() as engine:
                 with engine.connect() as conn:
                     return workbench_sessions_service.get_session(
                         conn,
@@ -2089,7 +2140,7 @@ class Controller:
             return existing
 
         def archive_session() -> dict[str, Any]:
-            with self._sqlite_engine_scope() as engine:
+            with _sqlite_engine_scope() as engine:
                 with engine.begin() as conn:
                     return workbench_sessions_service.archive_session(
                         conn,
@@ -2513,6 +2564,10 @@ class Controller:
                 await drain_close_after()
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
+        try:
+            await self.drain_pending_session_binds()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
         stop_supervisor = getattr(supervisor, "stop", None)
         if callable(stop_supervisor):
             try:
