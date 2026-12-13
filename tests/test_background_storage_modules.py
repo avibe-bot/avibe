@@ -8,7 +8,8 @@ Protects three invariants across the modularized SQLite background task store:
    ``storage.background`` facade re-export identity for all extracted symbols.
 3. Live dynamic monkeypatch seam preservation on ``storage.background`` across
    the extracted module boundaries (``_publish_run_rows_updated``,
-   ``enqueue_run_in_connection``, ``retry_sqlite_write``, and ``_utc_now_iso``).
+   ``enqueue_run_in_connection``, ``retry_sqlite_write``, ``_utc_now_iso``,
+   ``_json_loads``, and ``_json_dumps``).
 """
 
 from __future__ import annotations
@@ -291,7 +292,8 @@ def test_dynamic_monkeypatch_seams_across_extracted_modules(tmp_path: Path, monk
             "background._publish_run_rows_updated patch did not intercept run_update_event_transaction"
         )
 
-        # Verify dynamic _utc_now_iso patch reaches _BackgroundFailureNoticeMixin
+        # Verify dynamic _utc_now_iso, _json_loads, and _json_dumps patches reach
+        # _BackgroundFailureNoticeMixin (protects SQL-pushdown spy tests).
         frozen_now = "2026-12-13T05:00:00+00:00"
         monkeypatch.setattr(background, "_utc_now_iso", lambda: frozen_now)
         store.settle_run_terminal(
@@ -300,6 +302,31 @@ def test_dynamic_monkeypatch_seams_across_extracted_modules(tmp_path: Path, monk
             error="boom",
             updated_at=when,
         )
+
+        orig_json_loads = background._json_loads
+        orig_json_dumps = background._json_dumps
+        loads_calls: list[int] = []
+        dumps_calls: list[int] = []
+
+        def _spy_json_loads(raw, default):
+            loads_calls.append(1)
+            return orig_json_loads(raw, default)
+
+        def _spy_json_dumps(value):
+            dumps_calls.append(1)
+            return orig_json_dumps(value)
+
+        monkeypatch.setattr(background, "_json_loads", _spy_json_loads)
+        monkeypatch.setattr(background, "_json_dumps", _spy_json_dumps)
+
+        owed_rows = store.list_owed_failure_notices(now=frozen_now)
+        assert [row["id"] for row in owed_rows] == ["seam-run-1"]
+        assert len(loads_calls) > 0, (
+            "background._json_loads patch did not intercept list_owed_failure_notices"
+        )
+
+        loads_before_update = len(loads_calls)
+        dumps_before_update = len(dumps_calls)
         notice_before = store.owed_failure_notice("seam-run-1")
         assert notice_before is not None
         assert notice_before["state"] == background.NOTICE_PENDING
@@ -312,6 +339,12 @@ def test_dynamic_monkeypatch_seams_across_extracted_modules(tmp_path: Path, monk
         )
         assert updated is not None
         assert updated["updated_at"] == frozen_now
+        assert len(loads_calls) > loads_before_update, (
+            "background._json_loads patch did not intercept update_owed_failure_notice"
+        )
+        assert len(dumps_calls) > dumps_before_update, (
+            "background._json_dumps patch did not intercept update_owed_failure_notice"
+        )
         notice_after = store.owed_failure_notice("seam-run-1")
         assert notice_after is not None
         assert notice_after["state"] == background.NOTICE_SENT

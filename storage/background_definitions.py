@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from sqlalchemy import case, func, insert, select, update
 
-from config.json_time import json_dumps as _json_dumps, json_loads as _json_loads
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import agent_runs, agent_sessions, command_failure_incidents, run_definitions
 from storage.pagination import PageRequest, PageResult
@@ -223,7 +222,7 @@ class _BackgroundDefinitionsMixin:
                     if current["definition_type"] == "scheduled":
                         bg.require_task_resumable(
                             definition_id,
-                            metadata=_json_loads(current["metadata_json"], {}),
+                            metadata=bg._json_loads(current["metadata_json"], {}),
                             session_id=current["session_id"],
                             schedule_type=current["schedule_type"],
                             retired_at=current["retired_at"],
@@ -233,8 +232,8 @@ class _BackgroundDefinitionsMixin:
                     )
                     values.update(dict.fromkeys(clear_columns, None))
                     if current["definition_type"] == "watch":
-                        metadata = _json_loads(current["metadata_json"], {})
-                        values["metadata_json"] = _json_dumps(
+                        metadata = bg._json_loads(current["metadata_json"], {})
+                        values["metadata_json"] = bg._json_dumps(
                             bg.watch_metadata_after_resume(
                                 metadata if isinstance(metadata, dict) else {},
                                 resumed_at=values["updated_at"],
@@ -462,7 +461,7 @@ class _BackgroundDefinitionsMixin:
         targets: list[dict[str, Any]] = []
         with self.engine.connect() as conn:
             for row in conn.execute(stmt).mappings():
-                target = bg.watch_job_target(_json_loads(row["metadata_json"], {}))
+                target = bg.watch_job_target(bg._json_loads(row["metadata_json"], {}))
                 if target is None:
                     continue
                 targets.append(

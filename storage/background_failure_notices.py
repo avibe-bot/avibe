@@ -14,7 +14,6 @@ from typing import Any, Optional, Sequence
 
 from sqlalchemy import Integer, Text, and_, case, cast, exists, func, literal, literal_column, or_, select, tuple_, update
 
-from config.json_time import json_dumps as _json_dumps, json_loads as _json_loads
 from storage.models import agent_runs, message_deliveries, run_definitions
 from storage.sqlite_semantics import sqlite_cast_integer
 
@@ -278,6 +277,7 @@ def owed_notice_eligible(notice: Optional[dict[str, Any]], now: str) -> bool:
     as a second column — which is also what makes the claim expire on its own if the
     claimant dies.
     """
+    bg = _background()
 
     if not isinstance(notice, dict) or notice.get("state") != NOTICE_PENDING:
         return False
@@ -295,7 +295,7 @@ def owed_notice_eligible(notice: Optional[dict[str, Any]], now: str) -> bool:
     # bracket and therefore sorts above every ISO instant — ineligible on both sides,
     # and spelled out as a comparison rather than hardcoded as ``False`` so the two
     # sides stay one rule rather than two agreeing accidents.
-    return _json_dumps(raw) <= now
+    return bg._json_dumps(raw) <= now
 
 
 #: ``attempts``, read in SQL. Unlike ``OWED_NOTICE_STATE_SQL`` this one is NOT pinned
@@ -930,7 +930,7 @@ def rearm_notices_for_escalations_canceled_with_session(
         )
         if parent is None:
             continue
-        metadata = _json_loads(parent["metadata_json"], {})
+        metadata = bg._json_loads(parent["metadata_json"], {})
         if not isinstance(metadata, dict):
             continue
         if bg.normalize_run_status(parent["status"]) in {"running", "queued"}:
@@ -964,7 +964,7 @@ def rearm_notices_for_escalations_canceled_with_session(
         conn.execute(
             update(agent_runs)
             .where(agent_runs.c.id == parent_id)
-            .values(metadata_json=_json_dumps(metadata), updated_at=now)
+            .values(metadata_json=bg._json_dumps(metadata), updated_at=now)
         )
         rearmed.append(parent_id)
     if rearmed:
@@ -979,6 +979,7 @@ def _callback_parent_owns_failure_notice(
     parent_run_id: Any,
 ) -> bool:
     """Whether a callback child's parent already owns the user-visible notice."""
+    bg = _background()
 
     if str(source_kind or "").strip() != "callback":
         return False
@@ -988,19 +989,20 @@ def _callback_parent_owns_failure_notice(
     raw_metadata = conn.execute(
         select(agent_runs.c.metadata_json).where(agent_runs.c.id == parent_id).limit(1)
     ).scalar_one_or_none()
-    metadata = _json_loads(raw_metadata, {})
+    metadata = bg._json_loads(raw_metadata, {})
     notice = metadata.get(OWED_FAILURE_NOTICE_KEY) if isinstance(metadata, dict) else None
     return isinstance(notice, dict) and bool(str(notice.get("state") or "").strip())
 
 
 def _decoded_failure_notice_metadata(raw: Any) -> Optional[dict[str, Any]]:
     """Return the writable metadata object used by every notice owner decision."""
+    bg = _background()
 
     if isinstance(raw, (bytes, bytearray)):
         raw = bytes(raw).decode("utf-8", "replace")
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}
-    decoded = _json_loads(raw if isinstance(raw, str) else None, None)
+    decoded = bg._json_loads(raw if isinstance(raw, str) else None, None)
     return decoded if isinstance(decoded, dict) else None
 
 
@@ -1111,7 +1113,7 @@ def _merge_owed_failure_notice(
         return
     if notice is not None:
         merged[OWED_FAILURE_NOTICE_KEY] = notice
-    values["metadata_json"] = _json_dumps(merged)
+    values["metadata_json"] = bg._json_dumps(merged)
 
 
 _ACK_EVIDENCE_PRIORITY = {"": 0, "delivery_only": 1, "receipt": 2}
@@ -1176,7 +1178,7 @@ def _merge_replayed_turn_delivery_evidence(
                     bg._status_query_values(normalized_incoming_status)
                 )
             )
-            .values(metadata_json=_json_dumps(metadata), updated_at=now)
+            .values(metadata_json=bg._json_dumps(metadata), updated_at=now)
         )
         if updated.rowcount:
             return True
@@ -1308,7 +1310,7 @@ class _BackgroundFailureNoticeMixin:
         stmt = stmt.limit(max(1, limit))
         with self.engine.connect() as conn:
             for row in conn.execute(stmt).mappings():
-                notice = _json_loads(row["metadata_json"], {})
+                notice = bg._json_loads(row["metadata_json"], {})
                 notice = notice.get(OWED_FAILURE_NOTICE_KEY) if isinstance(notice, dict) else None
                 # The same predicate the delivery pass re-checks before it claims, so
                 # the listing and the claim cannot disagree about what "eligible" is.
@@ -1493,7 +1495,7 @@ class _BackgroundFailureNoticeMixin:
                 return None
             if bool(row["cancel_requested"]) or bg.normalize_run_status(row["status"]) == "canceled":
                 return None
-            metadata = _json_loads(row["metadata_json"], {})
+            metadata = bg._json_loads(row["metadata_json"], {})
             if not isinstance(metadata, dict):
                 return None
             existing = metadata.get(OWED_FAILURE_NOTICE_KEY)
@@ -1552,7 +1554,7 @@ class _BackgroundFailureNoticeMixin:
                         metadata_json=func.json_set(
                             metadata_source,
                             f"$.{OWED_FAILURE_NOTICE_KEY}",
-                            func.json(_json_dumps(notice)),
+                            func.json(bg._json_dumps(notice)),
                         ),
                         updated_at=instant,
                     )
@@ -1576,7 +1578,7 @@ class _BackgroundFailureNoticeMixin:
             )
             winner = bg.normalize_run_status(settled["status"]) if settled else None
             if winner == "succeeded":
-                later = _json_loads(settled["metadata_json"], {})
+                later = bg._json_loads(settled["metadata_json"], {})
                 occupant = later.get(OWED_FAILURE_NOTICE_KEY) if isinstance(later, dict) else None
                 slot_is_empty = isinstance(later, dict) and not (
                     isinstance(occupant, dict) and str(occupant.get("state") or "").strip()
@@ -1655,7 +1657,7 @@ class _BackgroundFailureNoticeMixin:
             ).mappings().first()
             if not row:
                 return None
-            metadata = _json_loads(row["metadata_json"], {})
+            metadata = bg._json_loads(row["metadata_json"], {})
             if not isinstance(metadata, dict):
                 return None
             notice = metadata.get(OWED_FAILURE_NOTICE_KEY)
@@ -1669,7 +1671,7 @@ class _BackgroundFailureNoticeMixin:
             if expect is not None:
                 stmt = stmt.where(*owed_notice_state_unchanged(expect))
             result = conn.execute(
-                stmt.values(metadata_json=_json_dumps(metadata), updated_at=now)
+                stmt.values(metadata_json=bg._json_dumps(metadata), updated_at=now)
             )
             if expect is not None and not result.rowcount:
                 # LOST, and nothing was written. Reporting ``None`` rather than the
@@ -1749,7 +1751,7 @@ class _BackgroundFailureNoticeMixin:
         for status, metadata_json in rows:
             if bg.normalize_run_status(status) != "failed":
                 break
-            metadata = _json_loads(metadata_json, {})
+            metadata = bg._json_loads(metadata_json, {})
             if not isinstance(metadata, dict) or metadata.get("failure_code") != failure_code:
                 break
             count += 1
@@ -2186,7 +2188,7 @@ class _BackgroundFailureNoticeMixin:
         # table, so the bound-parameter count is constant in the number of definitions
         # — which is what lets the unpaged harness list stay a single statement where
         # an ``IN`` list had to be chunked by ``_id_batches``.
-        id_list = func.json_each(_json_dumps(ids)).table_valued("value").alias("d")
+        id_list = func.json_each(bg._json_dumps(ids)).table_valued("value").alias("d")
         # READABILITY, selected alongside the verdict rather than read separately — see
         # the note on ``json_array`` below for why it belongs in this statement.
         #
@@ -2265,7 +2267,7 @@ class _BackgroundFailureNoticeMixin:
 
         def _collect(active: Any) -> None:
             for row in active.execute(statement):
-                entries = _json_loads(row[1], [])
+                entries = bg._json_loads(row[1], [])
                 if not isinstance(entries, list) or not entries:
                     # A definition with no verdicts is ABSENT from the mapping rather
                     # than mapped to an empty list, exactly as the batched form was:

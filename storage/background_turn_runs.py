@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Iterable, Optional, Sequence
 
 from sqlalchemy import Integer, and_, cast, func, insert, or_, select, update
 
-from config.json_time import json_dumps as _json_dumps, json_loads as _json_loads
 from storage.models import agent_runs, agent_sessions, agents, run_definitions, runtime_records
 
 if TYPE_CHECKING:
@@ -50,7 +49,7 @@ def _publish_run_rows_updated(rows: list[Any]) -> None:
             continue
         try:
             status = bg.normalize_run_status(row.get("status"))
-            metadata = _json_loads(row.get("metadata_json"), {})
+            metadata = bg._json_loads(row.get("metadata_json"), {})
             command = metadata.get(bg.COMMAND_SNAPSHOT_METADATA_KEY) if isinstance(metadata, dict) else None
             command_cron = command.get("cron") if isinstance(command, dict) else None
             payload = run_updated_payload(
@@ -456,7 +455,7 @@ def attach_agent_run_delivery_in_connection(
     ).mappings().first()
     if row is None:
         return False
-    metadata = _json_loads(row["metadata_json"], {})
+    metadata = bg._json_loads(row["metadata_json"], {})
     if not isinstance(metadata, dict):
         metadata = {}
     if bool(row["cancel_requested"]):
@@ -503,7 +502,7 @@ def attach_agent_run_delivery_in_connection(
             session_id=normalized_session_id,
             delivery_id=normalized_delivery_id,
             updated_at=now,
-            metadata_json=_json_dumps(metadata),
+            metadata_json=bg._json_dumps(metadata),
         )
     )
     if not result.rowcount:
@@ -742,7 +741,7 @@ def record_agent_run_delivery_outcome_in_connection(
             metadata_json=func.json_set(
                 agent_runs.c.metadata_json,
                 "$.delivery_outcome",
-                func.json(_json_dumps(dict(outcome))),
+                func.json(bg._json_dumps(dict(outcome))),
             ),
         )
     )
@@ -949,7 +948,7 @@ def _runs_blocked_by_live_activities(
         ):
             if record_type != ACTIVITY_RECORD_TYPE:
                 continue
-            payload = _json_loads(payload_json, {})
+            payload = bg._json_loads(payload_json, {})
             if not isinstance(payload, dict):
                 continue
             activity = payload.get("activity")
