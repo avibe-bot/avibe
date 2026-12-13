@@ -423,9 +423,9 @@ def _engine_for(controller: Any) -> Engine:
     engine = getattr(controller, "sqlite_engine", None)
     if engine is not None:
         return engine
-    from storage.db import create_sqlite_engine
+    from storage.db import get_cached_sqlite_engine
 
-    engine = create_sqlite_engine()
+    engine = get_cached_sqlite_engine()
     try:
         setattr(controller, "sqlite_engine", engine)
     except Exception:

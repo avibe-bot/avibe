@@ -32,7 +32,11 @@ from config.v2_settings import (
     split_thread_native_id,
 )
 from storage.agent_session_rows import reserve_write_lock
-from storage.db import create_sqlite_engine
+from storage.db import (
+    create_sqlite_engine,
+    get_cached_sqlite_engine,
+    is_migration_lock_held_by_current_thread,
+)
 from storage.models import agents, auth_codes, scope_settings, scopes
 from storage.settings_revision import (
     RUNTIME_SETTINGS_SCOPE_TYPES,
@@ -179,10 +183,16 @@ class ScopeAgentIsBotError(ScopeAgentUnavailableError):
 class SQLiteSettingsService:
     def __init__(self, db_path: Path):
         self.db_path = db_path
-        self.engine = create_sqlite_engine(db_path)
+        self._owns_engine = is_migration_lock_held_by_current_thread(db_path)
+        self.engine = (
+            create_sqlite_engine(db_path)
+            if self._owns_engine
+            else get_cached_sqlite_engine(db_path)
+        )
 
     def close(self) -> None:
-        self.engine.dispose()
+        if self._owns_engine:
+            self.engine.dispose()
 
     def current_revision(self) -> str | None:
         with self.engine.connect() as conn:

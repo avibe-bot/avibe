@@ -6,6 +6,7 @@ import re
 import secrets
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from threading import RLock
 from typing import Any, Mapping
 
 from sqlalchemy import Connection, and_, case, func, literal_column, or_, select, update
@@ -43,7 +44,12 @@ from storage.agent_session_rows import (
     snapshot_scope_workdir,
 )
 from storage.configured_assistants import configured_id
-from storage.db import SqliteInvalidationProbe, create_sqlite_engine
+from storage.db import (
+    SqliteInvalidationProbe,
+    create_sqlite_engine,
+    get_cached_sqlite_engine,
+    is_migration_lock_held_by_current_thread,
+)
 from storage.models import (
     agents,
     agent_events,
@@ -271,46 +277,43 @@ def read_session_display_meta(
     ids = [str(value) for value in session_ids if str(value or "").strip()]
     if not ids:
         return {}
-    engine = create_sqlite_engine(db_path or paths.get_sqlite_state_path())
-    try:
-        with engine.connect() as conn:
-            rows = (
-                conn.execute(
-                    select(
-                        agent_sessions.c.id,
-                        agent_sessions.c.title,
-                        agent_sessions.c.agent_id,
-                        agent_sessions.c.metadata_json,
-                        agent_sessions.c.agent_name,
-                        agent_sessions.c.agent_backend,
-                        agents.c.name.label("catalog_agent_name"),
-                        agents.c.archived_at.label("catalog_agent_archived_at"),
-                        agents.c.metadata_json.label("catalog_agent_metadata_json"),
-                        scopes.c.platform,
-                    )
-                    .select_from(
-                        agent_sessions
-                        .join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
-                        .join(
-                            agents,
-                            or_(
-                                agents.c.id == agent_sessions.c.agent_id,
-                                and_(
-                                    agent_sessions.c.agent_id.is_(None),
-                                    agents.c.name == agent_sessions.c.agent_name,
-                                ),
-                            ),
-                            isouter=True,
-                        )
-                    )
-                    .where(agent_sessions.c.id.in_(ids))
+    engine = get_cached_sqlite_engine(db_path or paths.get_sqlite_state_path())
+    with engine.connect() as conn:
+        rows = (
+            conn.execute(
+                select(
+                    agent_sessions.c.id,
+                    agent_sessions.c.title,
+                    agent_sessions.c.agent_id,
+                    agent_sessions.c.metadata_json,
+                    agent_sessions.c.agent_name,
+                    agent_sessions.c.agent_backend,
+                    agents.c.name.label("catalog_agent_name"),
+                    agents.c.archived_at.label("catalog_agent_archived_at"),
+                    agents.c.metadata_json.label("catalog_agent_metadata_json"),
+                    scopes.c.platform,
                 )
-                .mappings()
-                .all()
+                .select_from(
+                    agent_sessions
+                    .join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
+                    .join(
+                        agents,
+                        or_(
+                            agents.c.id == agent_sessions.c.agent_id,
+                            and_(
+                                agent_sessions.c.agent_id.is_(None),
+                                agents.c.name == agent_sessions.c.agent_name,
+                            ),
+                        ),
+                        isouter=True,
+                    )
+                )
+                .where(agent_sessions.c.id.in_(ids))
             )
-            names = assistant_history.binding_names(conn, rows)
-    finally:
-        engine.dispose()
+            .mappings()
+            .all()
+        )
+        names = assistant_history.binding_names(conn, rows)
     meta: dict[str, dict[str, str | None]] = {}
     for row in rows:
         title = str(row["title"] or "").strip() or None
@@ -345,38 +348,62 @@ RESERVED_BY_DEFINITION_METADATA_KEY = "reserved_by_harness_definition"
 class SQLiteSessionsService:
     def __init__(self, db_path: Path):
         self.db_path = db_path
-        self.engine = create_sqlite_engine(db_path)
+        self._owns_engine = is_migration_lock_held_by_current_thread(db_path)
+        self.engine = (
+            create_sqlite_engine(db_path)
+            if self._owns_engine
+            else get_cached_sqlite_engine(db_path)
+        )
         # Preserve explicit-path Session bootstrap on admitted pre-cut schemas.
         # A sealed schedule's old names must never be recreated; bind the cut
         # check and any metadata work to the same physical SQLite transaction.
         from storage.device_migration_target import check_connection_cut
 
-        with self.engine.begin() as conn:
-            with loop_writers.track_autocommit_write(conn):
-                conn.exec_driver_sql('BEGIN')
-                if not check_connection_cut(conn.connection.driver_connection, db_path):
-                    metadata.create_all(conn)
         try:
-            self._probe = SqliteInvalidationProbe(self.engine)
-            self._session_lookup_probe = SqliteInvalidationProbe(self.engine)
+            with self.engine.begin() as conn:
+                with loop_writers.track_autocommit_write(conn):
+                    conn.exec_driver_sql('BEGIN')
+                    if not check_connection_cut(conn.connection.driver_connection, db_path):
+                        metadata.create_all(conn)
         except BaseException:
-            probe = getattr(self, "_probe", None)
-            if probe is not None:
-                probe.close()
-            self.engine.dispose()
+            if self._owns_engine:
+                self.engine.dispose()
             raise
+        self._probe_lock = RLock()
+        self._probe: SqliteInvalidationProbe | None = None
+        self._session_lookup_probe: SqliteInvalidationProbe | None = None
 
     def close(self) -> None:
-        self._probe.close()
-        self._session_lookup_probe.close()
-        self.engine.dispose()
+        with self._probe_lock:
+            probe, self._probe = self._probe, None
+            lookup_probe, self._session_lookup_probe = self._session_lookup_probe, None
+        if probe is not None:
+            probe.close()
+        if lookup_probe is not None:
+            lookup_probe.close()
+        if self._owns_engine:
+            self.engine.dispose()
+
+    def _ensure_probe(self) -> SqliteInvalidationProbe:
+        with self._probe_lock:
+            if self._probe is None:
+                self._probe = SqliteInvalidationProbe(self.engine)
+            return self._probe
 
     def has_external_write(self) -> bool:
-        return self._probe.has_external_write()
+        with self._probe_lock:
+            if self._probe is None:
+                self._probe = SqliteInvalidationProbe(self.engine)
+                return True
+            return self._probe.has_external_write()
 
     def has_external_session_lookup_write(self) -> bool:
         """Detect writes for the point-lookup cache without consuming bulk-state invalidation."""
-        return self._session_lookup_probe.has_external_write()
+        with self._probe_lock:
+            if self._session_lookup_probe is None:
+                self._session_lookup_probe = SqliteInvalidationProbe(self.engine)
+                return True
+            return self._session_lookup_probe.has_external_write()
 
     def get_agent_session_row_id(
         self,
@@ -1717,6 +1744,7 @@ class SQLiteSessionsService:
         return deleted
 
     def load_state(self) -> SessionState:
+        self._ensure_probe()
         with self.engine.connect() as conn:
             return SessionState(
                 session_mappings=self._load_session_mappings(conn),

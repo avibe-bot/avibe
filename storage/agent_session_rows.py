@@ -13,7 +13,7 @@ from sqlalchemy.exc import OperationalError
 
 from config import paths
 from storage import loop_writers
-from storage.db import create_sqlite_engine
+from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions, scope_settings
 from storage.session_reclaim import (
     OVERRIDABLE_SETTING_COLUMNS,
@@ -993,7 +993,7 @@ def load_agent_session_metadata_entry(
     if not path.is_file():
         return None
 
-    engine = create_sqlite_engine(path, read_only=True)
+    engine = get_cached_sqlite_engine(path, read_only=True)
     try:
         with engine.connect() as conn:
             row = (
@@ -1017,8 +1017,6 @@ def load_agent_session_metadata_entry(
     except Exception:
         logger.debug("Agent session metadata load failed for %s[%s]", cleaned_id, key, exc_info=True)
         return None
-    finally:
-        engine.dispose()
 
 
 def save_agent_session_metadata_entry(
@@ -1037,7 +1035,7 @@ def save_agent_session_metadata_entry(
     if not path.is_file():
         return False
 
-    engine = create_sqlite_engine(path)
+    engine = get_cached_sqlite_engine(path)
     try:
         with engine.begin() as conn:
             reserve_write_lock(conn)
@@ -1070,8 +1068,6 @@ def save_agent_session_metadata_entry(
     except Exception:
         logger.debug("Agent session metadata save failed for %s[%s]", cleaned_id, key, exc_info=True)
         return False
-    finally:
-        engine.dispose()
 
 
 def unchanged_text(column: Any, value: Any) -> Any:
