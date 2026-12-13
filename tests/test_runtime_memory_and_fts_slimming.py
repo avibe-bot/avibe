@@ -334,7 +334,9 @@ def test_posix_identity_anchor_reduces_rss_vs_legacy_python_anchor(
         anchor_rss = psutil.Process(anchor.pid).memory_info().rss
         assert anchor_rss < legacy_rss
         if watch_worker._find_posix_sleep_binary() is not None:
-            assert anchor_rss < 5 * 1024 * 1024
+            # Native sleep (GNU/BSD ~1 MB, Ubuntu 26.04 uutils ~7.5 MB) stays
+            # substantially below a full Python watch_worker process (~20-25 MB).
+            assert anchor_rss < legacy_rss * 0.6
     finally:
         legacy.kill()
         legacy.wait(timeout=5)

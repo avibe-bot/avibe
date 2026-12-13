@@ -39,6 +39,7 @@ _DARWIN_SIP_PREFIXES = (
     "/sbin/",
     "/usr/bin/",
     "/usr/sbin/",
+    "/usr/lib/",
     "/usr/libexec/",
     "/System/",
 )
@@ -294,7 +295,12 @@ def _is_macos_sip_protected_path(path: str) -> bool:
         resolved = os.path.realpath(path)
     except OSError:
         return True
-    return any(resolved.startswith(prefix) for prefix in _DARWIN_SIP_PREFIXES)
+    normalized = os.path.normpath(path)
+    return any(
+        candidate.startswith(prefix)
+        for candidate in (normalized, resolved)
+        for prefix in _DARWIN_SIP_PREFIXES
+    )
 
 
 def _is_shebang_script(path: str) -> bool:
