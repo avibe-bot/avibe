@@ -2736,7 +2736,8 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
         ]
 
     plan = [step for steps in plans for step in steps]
-    unread_steps = [step for step in plan if "ix_messages_unread_session" in step]
+    expected_index = "ix_messages_unread_scope" if reader == "scope_counts" else "ix_messages_unread_session"
+    unread_steps = [step for step in plan if expected_index in step]
     assert len(unread_steps) == (1 if reader == "scope_counts" else 2), plan
     catalog = unread_steps[0]
     prefix = "platform=? AND type=? AND author=? AND read_at=?"
@@ -2756,11 +2757,13 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
         assert any("ix_message_deliveries_message (message_id=?)" in step for step in plan), plan
     elif reader == "feed":
         assert "session_id=?" in catalog, catalog
-    elif reader != "scope_counts":
+    elif reader == "scope_counts":
+        assert "COVERING INDEX ix_messages_unread_scope" in catalog and "scope_id>?" in catalog, catalog
+    else:
         assert "session_id>?" in catalog, catalog
-    # Only the existing scope aggregate groups scope ids over unread results.
-    # Scope-NULL workspace notices add no query or new GROUP BY materialization.
-    assert sum("B-TREE FOR GROUP BY" in step for step in plan) == (1 if reader == "scope_counts" else 0), plan
+    # Scope-NULL workspace notices add no query or GROUP BY materialization, and
+    # scope_counts groups directly in ix_messages_unread_scope index order.
+    assert sum("B-TREE FOR GROUP BY" in step for step in plan) == 0, plan
     assert not [step for step in plan if step.startswith("SCAN message")], plan
 
 
