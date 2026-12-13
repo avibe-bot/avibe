@@ -32,6 +32,8 @@ def _arguments(request: ControlRequest) -> Namespace:
         defaults = {"request_id": "", "timeout": 0.0, "session_id": None}
     if request.arguments.keys() - defaults.keys():
         raise ValueError("Unknown Vault fetch arguments")
+    if request.operation == "vault.fetch" and "grant_id" in request.arguments and request.arguments["grant_id"] is None:
+        raise ValueError("Invalid Vault fetch arguments")
     values = {**defaults, **request.arguments}
     for key in (
         "auth", "url", "method", "body_b64", "session_id",
@@ -260,10 +262,15 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
         grants = [one_shot_grant] if one_shot_grant else []
         execution = "execution_unknown" if handoff_started else "not_executed"
         if isinstance(exc, api.AvaultError):
-            cli._finish_one_shot_after_avault_error(engine, grants, exc, reason="vault-fetch-one-shot")
             if isinstance(exc, api.AvaultPreHandoffError):
                 execution = "not_executed"
             if isinstance(grant, dict) and cli._agent_missing_grant(exc) and grant.get("id"):
+                # Expire directly from reserved without first reopening to active,
+                # so another caller cannot reserve the same grant in between.
+                cli._release_one_shot_reservations(
+                    engine,
+                    [g for g in grants if g.get("id") != grant.get("id")],
+                )
                 if requested_grant_id is not None:
                     cli._expire_agent_grant_after_missing(
                         engine, grant["id"], [name], requester=requester, delivery=delivery, purpose="fetch",
@@ -286,6 +293,7 @@ def _fetch(args: Namespace, engine) -> dict[str, Any]:
                         help_command=HELP,
                     )
             else:
+                cli._finish_one_shot_after_avault_error(engine, grants, exc, reason="vault-fetch-one-shot")
                 error = cli._avault_cli_error(exc, f"request failed: {exc}", code="request_failed", help_command=HELP)
         else:
             if handoff_started:

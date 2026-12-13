@@ -308,7 +308,16 @@ def test_vault_fetch_grant_id_succeeds_once_fails_closed_without_card(vault_engi
     assert res3["payload"]["code"] == "grant_unavailable"
     assert _pending_request_ids(vault_engine) == []
 
-    # 4. Resident agent missing grant expires grant_b without creating replacement card.
+    # 4. Resident agent missing grant expires grant_b directly from reserved (never reopened to active)
+    # without creating a replacement card.
+    released_ids: list[str] = []
+    real_release = vault_service.release_one_shot_reservation
+
+    def _track_release(conn, gid, **kw):
+        released_ids.append(gid)
+        return real_release(conn, gid, **kw)
+
+    monkeypatch.setattr(vault_service, "release_one_shot_reservation", _track_release)
     monkeypatch.setattr(
         api,
         "avault_agent_deliver_fetch",
@@ -318,8 +327,32 @@ def test_vault_fetch_grant_id_succeeds_once_fails_closed_without_card(vault_engi
     assert res4["execution"] == "not_executed"
     assert res4["payload"]["code"] == "grant_unavailable"
     assert res4.get("approval") is None
+    assert grant_b["id"] not in released_ids
     assert _grant_status(vault_engine, grant_b["id"]) == "expired"
     assert _pending_request_ids(vault_engine) == []
+
+    # 5. Explicit grant_id: null at the IPC boundary must be rejected (never treated as unbound).
+    null_req = ControlRequest(
+        operation="vault.fetch",
+        arguments={
+            "auth": "API_PROD",
+            "url": "https://api.example.com/v1/deploy",
+            "method": "POST",
+            "header": None,
+            "body_b64": None,
+            "input_error": None,
+            "session_id": "ses_bound_test",
+            "caller_pid": 12345,
+            "approval_wait": None,
+            "no_approval_wait": False,
+            "grant_id": None,
+        },
+        caller_env={},
+        cwd=".",
+        deadline=time.monotonic() + 30.0,
+    )
+    with pytest.raises(ValueError, match="Invalid Vault fetch arguments"):
+        vault_requests._arguments(null_req)
 
 
 def test_vault_inject_grant_id_succeeds_once_and_fails_closed(vault_engine, tmp_path, monkeypatch, capfd):
@@ -346,7 +379,15 @@ def test_vault_inject_grant_id_succeeds_once_and_fails_closed(vault_engine, tmp_
     assert _grant_status(vault_engine, grant_b["id"]) == "active"
     assert _pending_request_ids(vault_engine) == []
 
-    # Resident agent missing grant expires grant_b without creating replacement card.
+    # Resident agent missing grant expires grant_b directly from reserved without creating replacement card.
+    released_ids: list[str] = []
+    real_release = vault_service.release_one_shot_reservation
+
+    def _track_release(conn, gid, **kw):
+        released_ids.append(gid)
+        return real_release(conn, gid, **kw)
+
+    monkeypatch.setattr(vault_service, "release_one_shot_reservation", _track_release)
     monkeypatch.setattr(
         api,
         "avault_agent_deliver_inject",
@@ -354,6 +395,7 @@ def test_vault_inject_grant_id_succeeds_once_and_fails_closed(vault_engine, tmp_
     )
     assert cli.cmd_vault_inject(_ns(env=["INJ_PROT"], out=str(out_file), grant_id=grant_b["id"])) == 1
     assert json.loads(capfd.readouterr().err)["code"] == "grant_unavailable"
+    assert grant_b["id"] not in released_ids
     assert _grant_status(vault_engine, grant_b["id"]) == "expired"
     assert _pending_request_ids(vault_engine) == []
 
@@ -402,7 +444,15 @@ def test_vault_totp_grant_id_succeeds_once_and_fails_closed(vault_engine, monkey
     assert _grant_status(vault_engine, grant_b["id"]) == "active"
     assert _pending_request_ids(vault_engine) == []
 
-    # Resident agent missing grant expires grant_b without creating replacement card.
+    # Resident agent missing grant expires grant_b directly from reserved without creating replacement card.
+    released_ids: list[str] = []
+    real_release = vault_service.release_one_shot_reservation
+
+    def _track_release(conn, gid, **kw):
+        released_ids.append(gid)
+        return real_release(conn, gid, **kw)
+
+    monkeypatch.setattr(vault_service, "release_one_shot_reservation", _track_release)
     monkeypatch.setattr(
         api,
         "avault_agent_totp",
@@ -410,5 +460,6 @@ def test_vault_totp_grant_id_succeeds_once_and_fails_closed(vault_engine, monkey
     )
     assert cli.cmd_vault_totp(_ns(ref="LOGIN_2FA", grant_id=grant_b["id"])) == 1
     assert json.loads(capfd.readouterr().err)["code"] == "grant_unavailable"
+    assert grant_b["id"] not in released_ids
     assert _grant_status(vault_engine, grant_b["id"]) == "expired"
     assert _pending_request_ids(vault_engine) == []

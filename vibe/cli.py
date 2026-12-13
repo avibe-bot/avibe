@@ -9750,8 +9750,12 @@ def cmd_vault_inject(args):
         _print_task_error(TaskCliError(str(exc), code=exc.code, help_command=help_command))
         return 1
     except api.AvaultError as exc:
-        _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-inject-one-shot")
         if engine is not None and isinstance(grant, dict) and _agent_missing_grant(exc):
+            # Expire directly from reserved without first releasing back to active.
+            _release_one_shot_reservations(
+                engine,
+                [g for g in one_shot_grants if g.get("id") != grant.get("id")],
+            )
             requester, delivery, _session_id = _vault_cli_delivery_context(
                 args,
                 mode="inject",
@@ -9799,6 +9803,7 @@ def cmd_vault_inject(args):
                 )
             )
             return 1
+        _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-inject-one-shot")
         _print_task_error(_avault_cli_error(exc, f"avault inject failed: {exc}", help_command=help_command))
         return 1
     except Exception as exc:
@@ -9987,7 +9992,10 @@ def cmd_vault_totp(args):
     except api.AvaultError as exc:
         if engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
             if one_shot_grants:
-                _release_one_shot_reservations(engine, one_shot_grants)
+                _release_one_shot_reservations(
+                    engine,
+                    [g for g in one_shot_grants if g.get("id") != grant.get("id")],
+                )
             if requested_grant_id is not None:
                 _expire_agent_grant_after_missing(
                     engine,
