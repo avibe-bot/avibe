@@ -1,15 +1,16 @@
-import { useEffect, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 
 import { useApi, type ApiContextType } from '../context/ApiContext';
 import type { FastModels } from './backendModels';
 import type { EffortMenuRef } from './effortOptions';
+import { useRouteSurfaceActive } from './routeSurfaceActivity';
 
 // Friendly model names ("Opus 5.5") for closed pickers, which otherwise only
 // know the raw id the route stores. Every catalog answer a picker already reads
 // is remembered here and in localStorage, so a trigger normally names its model
 // from the first paint without a request. Only a model this browser has never
 // seen a label for costs one read — per backend per page load, of what is
-// already on disk (see fetchBackendModelLabels) — and a model with no label
+// already on disk (see fetchBackendPickerSummary) — and a model with no label
 // simply keeps its id.
 
 const STORAGE_KEY = 'avibe.model-labels.v1';
@@ -71,22 +72,32 @@ const labelOf = (backend: string, model: string): string | null => {
  *  browser has none for it. Null keeps the caller on the raw id. */
 export function useRememberedModelLabel(backend: string, model: string | null | undefined): string | null {
   const api = useApi();
-  const label = useSyncExternalStore(subscribe, () => (backend && model ? labelOf(backend, model) : null));
+  const surfaceActive = useRouteSurfaceActive();
+  const getLabel = () => (backend && model ? labelOf(backend, model) : null);
+  const label = useSyncExternalStore(subscribe, getLabel, getLabel);
   useEffect(() => {
-    if (!backend || !model || label !== null || readThisLoad.has(backend)) return;
+    if (!surfaceActive || !backend || !model || label !== null || readThisLoad.has(backend)) return;
     readThisLoad.add(backend);
     effortMenuReadThisLoad.add(backend);
+    const epoch = effortMenuEpoch;
+    const startSeq = effortMenuSeqByBackend.get(backend) ?? 0;
     void import('./backendModels')
       .then(({ fetchBackendPickerSummary }) => fetchBackendPickerSummary(api, backend, true))
       .then(
         (summary) => {
           rememberModelLabels(backend, summary.labels ?? {});
-          if (summary.effortMenus !== undefined) rememberEffortMenus(backend, summary.effortMenus);
+          if (
+            summary.effortMenus !== undefined
+            && epoch === effortMenuEpoch
+            && (effortMenuSeqByBackend.get(backend) ?? 0) === startSeq
+          ) {
+            rememberEffortMenus(backend, summary.effortMenus);
+          }
         },
         // No answer this load; the open menu still reads the full list.
         () => undefined,
       );
-  }, [api, backend, model, label]);
+  }, [api, backend, model, label, surfaceActive]);
   return label;
 }
 
@@ -94,18 +105,23 @@ export function useRememberedModelLabel(backend: string, model: string | null | 
 // (never persisted to localStorage, because alias/refusal state follows live
 // routing). Passive summaries read only what is already known here; a closed
 // route trigger with an explicit effort reads Model Hub's persisted catalog at
-// most once per backend per load (coalesced with `useRememberedModelLabel`).
+// most once per backend per surface activation (coalesced with `useRememberedModelLabel`).
+// Visiting Settings invalidates `effortMenuReadThisLoad` and bumps `effortMenuEpoch`
+// so active surfaces refresh once on return and stale in-flight reads are dropped.
 
 type EffortMenusByBackend = Record<string, Record<string, EffortMenuRef>>;
 
 let effortMenusByBackend: EffortMenusByBackend = Object.create(null) as EffortMenusByBackend;
 const effortMenuListeners = new Set<() => void>();
 const effortMenuReadThisLoad = new Set<string>();
+const effortMenuSeqByBackend = new Map<string, number>();
+let effortMenuEpoch = 0;
 
 /** Record a backend's complete in-memory `effort_menu` answer, replacing what was known for it. */
 export function rememberEffortMenus(backend: string, menus: Record<string, EffortMenuRef>): void {
   if (!backend) return;
   effortMenuReadThisLoad.add(backend);
+  effortMenuSeqByBackend.set(backend, (effortMenuSeqByBackend.get(backend) ?? 0) + 1);
   const next = Object.assign(Object.create(null), effortMenusByBackend) as EffortMenusByBackend;
   const copy = Object.create(null) as Record<string, EffortMenuRef>;
   for (const [modelId, menu] of Object.entries(menus)) {
@@ -114,6 +130,23 @@ export function rememberEffortMenus(backend: string, menus: Record<string, Effor
   next[backend] = copy;
   effortMenusByBackend = next;
   for (const listener of effortMenuListeners) listener();
+}
+
+/** Drop remembered `effort_menu` state (e.g. when Settings covers a surface)
+ *  so nothing read before the visit survives, active triggers refresh once on
+ *  return, and in-flight pre-Settings reads are dropped. */
+export function invalidateEffortMenus(): void {
+  effortMenuEpoch += 1;
+  effortMenuReadThisLoad.clear();
+  if (Object.keys(effortMenusByBackend).length > 0) {
+    effortMenusByBackend = Object.create(null) as EffortMenusByBackend;
+    for (const listener of effortMenuListeners) listener();
+  }
+}
+
+/** Current invalidation epoch for guarding async callers against pre-Settings writes. */
+export function currentEffortMenuEpoch(): number {
+  return effortMenuEpoch;
 }
 
 const subscribeEffortMenus = (listener: () => void) => {
@@ -129,29 +162,41 @@ export function knownEffortMenus(backend: string | null | undefined): Record<str
 
 /** Passively subscribe to a backend's already-known in-memory `effort_menu` map (zero fetches). */
 export function useKnownEffortMenus(backend: string | null | undefined): Record<string, EffortMenuRef> | undefined {
-  return useSyncExternalStore(subscribeEffortMenus, () => knownEffortMenus(backend));
+  const getSnapshot = () => knownEffortMenus(backend);
+  return useSyncExternalStore(subscribeEffortMenus, getSnapshot, getSnapshot);
 }
 
 /** Passively subscribe to all already-known in-memory `effort_menu` maps (zero fetches). */
 export function useAllKnownEffortMenus(): EffortMenusByBackend {
-  return useSyncExternalStore(subscribeEffortMenus, () => effortMenusByBackend);
+  const getSnapshot = () => effortMenusByBackend;
+  return useSyncExternalStore(subscribeEffortMenus, getSnapshot, getSnapshot);
 }
 
 /** A backend's in-memory `effort_menu` map; when `wanted`, reads Model Hub's
- *  persisted catalog at most once per backend per load (coalesced with label reads). */
+ *  persisted catalog at most once per backend per surface activation (coalesced with label reads). */
 export function useRememberedEffortMenus(
   backend: string,
   wanted: boolean,
 ): Record<string, EffortMenuRef> | undefined {
   const api = useApi();
+  const surfaceActive = useRouteSurfaceActive();
   const menus = useKnownEffortMenus(backend);
+  const prevActiveRef = useRef(surfaceActive);
   useEffect(() => {
-    if (!wanted || !backend || effortMenuReadThisLoad.has(backend)) return;
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = surfaceActive;
+    if (wasActive && !surfaceActive) invalidateEffortMenus();
+  }, [surfaceActive]);
+  useEffect(() => {
+    if (!wanted || !surfaceActive || !backend || effortMenuReadThisLoad.has(backend)) return;
+    const epoch = effortMenuEpoch;
+    const startSeq = effortMenuSeqByBackend.get(backend) ?? 0;
     effortMenuReadThisLoad.add(backend);
     void import('./backendModels')
       .then(({ fetchBackendPickerSummary }) => fetchBackendPickerSummary(api, backend, false))
       .then(
         (summary) => {
+          if (epoch !== effortMenuEpoch || (effortMenuSeqByBackend.get(backend) ?? 0) !== startSeq) return;
           if (summary.labels && Object.keys(summary.labels).length > 0 && !readThisLoad.has(backend)) {
             rememberModelLabels(backend, summary.labels);
           }
@@ -159,7 +204,7 @@ export function useRememberedEffortMenus(
         },
         () => undefined,
       );
-  }, [api, backend, wanted]);
+  }, [api, backend, wanted, surfaceActive]);
   return menus;
 }
 
@@ -247,7 +292,8 @@ export function useRememberedFastModel(
   wanted: boolean,
 ): FastModelState {
   const api = useApi();
-  const known = useSyncExternalStore(subscribeFast, () => (backend ? currentFast()[backend] ?? null : null));
+  const getFast = () => (backend ? currentFast()[backend] ?? null : null);
+  const known = useSyncExternalStore(subscribeFast, getFast, getFast);
   useEffect(() => {
     if (!wanted || !backend || fastReadThisLoad.has(backend)) return;
     refreshFastModels(api, backend);

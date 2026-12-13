@@ -52,7 +52,7 @@ import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, hubCatalogModels, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
-import { rememberEffortMenus } from '../../lib/modelLabelMemory';
+import { currentEffortMenuEpoch, invalidateEffortMenus, rememberEffortMenus } from '../../lib/modelLabelMemory';
 import { compatibleEffort, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 // Backend order / labels / accent classes live in lib/backendAccent, shared
 // with the Skills surface (BACKEND_TEXT is this page's old BACKEND_ICON_CLASS).
@@ -1122,14 +1122,25 @@ export const AgentsPage: React.FC = () => {
     void refreshOnboarding();
   }, [refreshOnboarding]);
 
+  const agentsSurfaceActive = useRouteSurfaceActive();
+  const prevAgentsSurfaceActiveRef = useRef(agentsSurfaceActive);
+  useEffect(() => {
+    const wasActive = prevAgentsSurfaceActiveRef.current;
+    prevAgentsSurfaceActiveRef.current = agentsSurfaceActive;
+    if (wasActive && !agentsSurfaceActive) invalidateEffortMenus();
+  }, [agentsSurfaceActive]);
+
   // The Models page's per-Agent projection: an Agent shown as enabled whose next turn fails
   // for want of a model says so here too. A role that cannot read it sees no marker.
   useEffect(() => {
+    if (!agentsSurfaceActive) return;
     let active = true;
+    const epoch = currentEffortMenuEpoch();
     modelsApi.listAgents().then(
       (supplies) => {
         if (!active) return;
         setWithoutModel(new Set(agentsWithoutModel(supplies).map((named) => named.name)));
+        if (epoch !== currentEffortMenuEpoch()) return;
         for (const supply of supplies) {
           const projected = hubCatalogModels(supply, supply.backend);
           if (projected?.effortMenus) rememberEffortMenus(supply.backend, projected.effortMenus);
@@ -1141,7 +1152,7 @@ export const AgentsPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [agents]);
+  }, [agents, agentsSurfaceActive]);
 
   // Auto-select the default agent on first load so the detail panel has
   // something to show — eliminates the empty "select an agent" state
@@ -2163,12 +2174,12 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
     markFieldSubmitted('model');
     setModel(value);
     const patch: Partial<VibeAgentFull> = { model: value };
-    // If the new model can't use the current effort, resolve an alias target
-    // when offered or fall back to a valid one and persist it in the same patch
-    // — otherwise the record keeps an effort the model can't run (Codex P2).
+    // If the new model can't use the current effort (directly or via working
+    // alias), fall back to a valid one and persist it in the same patch —
+    // otherwise preserve the raw saved effort across round-trips (Codex P2).
     const opts = resolveEffortOptions(agent.backend, value, catalogReasoning);
-    if (effort && !opts.includes(effort)) {
-      const fallback = matchedMenuEffort(effort, value, opts, catalogEffortMenus) ?? compatibleEffort(effort, opts);
+    if (effort && !matchedMenuEffort(effort, value, opts, catalogEffortMenus)) {
+      const fallback = compatibleEffort(effort, opts);
       markFieldEdit('effort');
       markFieldSubmitted('effort');
       setEffort(fallback);

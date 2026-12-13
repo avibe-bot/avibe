@@ -27,6 +27,7 @@ import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { displayEffortForMenu, isEffortSupported, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 import { useSourceNames } from '../../lib/useSourceNames';
 import {
+  invalidateEffortMenus,
   rememberEffortMenus,
   rememberFastModels,
   rememberModelLabels,
@@ -287,11 +288,15 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
       setCatalogSourceByBackend({});
     }
   }
+  const prevMenuSurfaceActiveRef = useRef(surfaceActive);
   useEffect(() => {
+    const wasActive = prevMenuSurfaceActiveRef.current;
+    prevMenuSurfaceActiveRef.current = surfaceActive;
     if (surfaceActive) return;
     loadedModelBackendsRef.current.clear();
     hubBackendsRef.current.clear();
     directTrialBackendsRef.current.clear();
+    if (wasActive) invalidateEffortMenus();
   }, [surfaceActive]);
 
   const grouped = useMemo(() => {
@@ -525,16 +530,13 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
     });
   const pickModel = (model: string, reasoning = backendReasoning, menus = effortMenus) => {
     const patch: AgentRoutePatch = { model };
-    // Switching to a model whose effort set no longer includes
-    // the current effort: resolve an alias target when the new model maps
-    // this effort to an offered representative, else clear it in the same
-    // patch so the displayed route matches what dispatches. Choosing the
-    // current model again changes nothing, a refused or aliased saved effort included.
-    if (model !== currentModel && currentEffort) {
-      const nextOptions = resolveEffortOptions(backend, model, reasoning);
-      if (!nextOptions.includes(currentEffort)) {
-        patch.reasoning_effort = matchedMenuEffort(currentEffort, model, nextOptions, menus);
-      }
+    // Switching to a model whose effort set (including working aliases) no
+    // longer accepts the current effort: clear it in the same patch so the
+    // displayed route matches what dispatches. Preserving a supported alias
+    // keeps the raw saved value intact across round-trips (e.g. Neon xhigh ->
+    // Carbon -> Neon) while Carbon displays the canonical representative.
+    if (model !== currentModel && !isEffortSupported(backend, model, currentEffort, reasoning, menus)) {
+      patch.reasoning_effort = null;
     }
     applyPatch(patch);
   };
@@ -792,12 +794,9 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
       const patch: AgentRoutePatch = {};
       if (modelChanged) {
         patch.model = nextModel;
-        const nextOptions = resolveEffortOptions(backend, nextModel, backendReasoning);
         const validEffort =
-          nextEffort !== null
-            ? (nextOptions.includes(nextEffort)
-              ? nextEffort
-              : matchedMenuEffort(nextEffort, nextModel, nextOptions, effortMenus))
+          nextEffort !== null && isEffortSupported(backend, nextModel, nextEffort, backendReasoning, effortMenus)
+            ? nextEffort
             : null;
         if (validEffort !== (currentEffort ?? null)) {
           patch.reasoning_effort = validEffort;

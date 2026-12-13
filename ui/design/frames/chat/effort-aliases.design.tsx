@@ -11,8 +11,8 @@ import { consolePage, workbenchFixtures } from '../workbench/fixtures';
 import { agentSays, chatDesktop, chatFixtures, chatPhone, chatRoute, userSays } from './fixtures';
 
 const messages = [
-  userSays('把 Gemini 4 Carbon 的思考强度选项去重，已保存的 xhigh 保持可用。', 12),
-  agentSays('已按 `effort_menu.aliases` 收敛重复档位：Carbon 的 `xhigh` 对应到 `high`，关闭态触发器、打开菜单与 Agent 列表均显示高档位，不误报拒绝。', 10),
+  userSays('Inbox 的未读数和侧边栏对不上，帮我查一下。', 12),
+  agentSays('找到了：侧边栏只数了项目会话，伙伴的未读没算进去。改成从同一个 `unreadByCategory` 读，两边就一致了。要我直接改吗？', 10),
 ];
 
 const geminiCatalog = (carbonOmitted: string[] = []) => ({
@@ -60,11 +60,11 @@ const geminiCatalog = (carbonOmitted: string[] = []) => ({
 const carbonAgent = agentBrief('gemini-carbon', 'vibey', {
   model: 'gemini-4-carbon',
   reasoning_effort: 'xhigh',
-  description: '已保存 xhigh 的 Carbon Agent，列表摘要与详情均显示高档位且不误报拒绝',
+  description: '日常研发问答与代码协助',
 });
 
 const carbonSession = {
-  title: 'Gemini 4 Carbon',
+  title: 'Inbox 未读数',
   agent_name: 'vibey',
   agent_backend: 'vibey',
   agent_variant: 'vibey',
@@ -73,7 +73,7 @@ const carbonSession = {
 };
 
 const neonSession = {
-  title: 'Gemini 4 Neon',
+  title: 'Inbox 未读数',
   agent_name: 'vibey',
   agent_backend: 'vibey',
   agent_variant: 'vibey',
@@ -173,7 +173,7 @@ const designFrames = frames([
     status: 'shipped',
     route: chatRoute(),
     fixtures: chatFixtures({
-      session: { ...carbonSession, title: 'Gemini 4 Carbon（真实拒绝）' },
+      session: carbonSession,
       messages,
       api: {
         '/api/models/agents/vibey/models': ok({ agent: geminiCatalog(['high', 'xhigh']) }),

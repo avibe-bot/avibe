@@ -8,7 +8,7 @@ import type { VibeAgentFull } from '../../context/ApiContext';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, loadBackendModelsWithRefresh, readHubBackendModels, supersedesHubAnswer } from '../../lib/backendModels';
 import { rememberEffortMenus } from '../../lib/modelLabelMemory';
-import { matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
+import { matchedMenuEffort, resolveEffortOptions } from '../../lib/effortOptions';
 import type { EffortMenu } from '../settings/models/types';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
@@ -170,16 +170,20 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
 
   // Keep the chosen effort valid as backend/model (and thus the option list)
   // change, so handleSubmit never sends an effort the backend would reject
-  // (e.g. picking Codex `xhigh` then switching to Claude). It moves during
-  // render, not in an effect: an effect runs after the new menu is committed,
-  // and Create, enabled in that commit, would send the effort the menu dropped.
+  // (e.g. picking Codex `xhigh` then switching to Claude). Supported aliases
+  // keep the raw draft effort intact across model switches (e.g. Neon `xhigh`
+  // -> Carbon -> Neon) while highlighting the canonical representative on Carbon.
+  // It moves during render, not in an effect: an effect runs after the new menu
+  // is committed, and Create, enabled in that commit, would send the effort the
+  // menu dropped.
+  const matchedEffort = matchedMenuEffort(effort, model, effortOptions, effortMenus);
   const offeredEffort = effortOptions.length === 0
     ? null
-    : effort !== null && effortOptions.includes(effort)
+    : effort !== null && (effortOptions.includes(effort) || matchedEffort !== null)
       ? effort
-      : (matchedMenuEffort(effort, model, effortOptions, effortMenus)
-        ?? (effortOptions.includes('medium') ? 'medium' : effortOptions[0]));
+      : (effortOptions.includes('medium') ? 'medium' : effortOptions[0]);
   if (offeredEffort !== effort) setEffort(offeredEffort);
+  const activeEffort = matchedEffort ?? offeredEffort;
 
   const canSubmit = name.trim().length > 0 && !submitting && catalogAnswered;
 
@@ -210,13 +214,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
             // The menu follows the answer, which moves the effort to one it offers.
             setReasoningOptions(fresh.reasoningOptions ?? {});
             setEffortMenus(fresh.effortMenus);
-            setError(
-              refusedSavedEffort(effort, model, fresh.effortMenus)
-                ? t('agents.create.effortRefused', { effort })
-                : t('agents.detail.effortUnavailable', {
-                    effort: effort === 'none' ? t('chat.picker.effortOptions.none') : effort,
-                  }),
-            );
+            setError(t('agents.create.effortRefused', { effort }));
             return;
           }
           submittedEffort = resolvedEffort;
@@ -377,7 +375,7 @@ export const NewAgentDialog: React.FC<NewAgentDialogProps> = ({ open, onClose, o
                     disabled={!catalogAnswered}
                     className={clsx(
                       'truncate rounded px-0.5 py-1.5 text-[11px] capitalize transition disabled:opacity-60',
-                      effort === opt ? 'bg-mint-soft font-bold text-mint-ink' : 'font-medium text-muted hover:text-foreground',
+                      activeEffort === opt ? 'bg-mint-soft font-bold text-mint-ink' : 'font-medium text-muted hover:text-foreground',
                     )}
                   >
                     {opt === 'none' ? t('chat.picker.effortOptions.none') : opt}

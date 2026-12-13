@@ -366,6 +366,65 @@ describe('NewAgentDialog', () => {
     expect(screen.queryByText(/agents\.create\.effortRefused/)).toBeNull();
   });
 
+  it('preserves raw draft xhigh across Neon -> Carbon -> Neon switches and reports effortRefused on true non-match at Create', async () => {
+    modelCatalog = {
+      models: ['gemini-4-neon', 'gemini-4-carbon'],
+      reasoningOptions: {
+        'gemini-4-neon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+          { value: 'xhigh', label: 'xhigh' },
+        ],
+        'gemini-4-carbon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+        ],
+      },
+      effortMenus: {
+        'gemini-4-neon': { omitted: [], not_on: {} },
+        'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      },
+    };
+    const { createVibeAgent } = renderDialog();
+    apiRef.current!.readModelHubAgentCatalogForModelPicker = vi.fn().mockResolvedValueOnce({
+      backend: 'claude',
+      mode: 'hub',
+      catalog_models: [{
+        id: 'gemini-4-neon',
+        routeable: true,
+        reasoning_efforts: ['low', 'medium'],
+        effort_menu: { omitted: [], not_on: {} },
+      }],
+    });
+
+    const pickListedModel = (value: string) => {
+      fireEvent.click(screen.getByRole('combobox'));
+      fireEvent.click(screen.getByRole('option', { name: value }));
+    };
+
+    fireEvent.change(screen.getByPlaceholderText('agents.create.namePlaceholder'), { target: { value: 'neon-agent' } });
+    pickListedModel('gemini-4-neon');
+    fireEvent.click(screen.getByRole('button', { name: 'xhigh', exact: true }));
+    expect(screen.getByRole('button', { name: 'xhigh', exact: true }).className).toContain('bg-mint-soft');
+
+    // Switching to Carbon highlights canonical `high` while preserving raw draft `xhigh`.
+    pickListedModel('gemini-4-carbon');
+    expect(screen.getByRole('button', { name: 'high', exact: true }).className).toContain('bg-mint-soft');
+    expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
+
+    // Switching back to Neon restores `xhigh` active.
+    pickListedModel('gemini-4-neon');
+    expect(screen.getByRole('button', { name: 'xhigh', exact: true }).className).toContain('bg-mint-soft');
+
+    // True non-match at Create (effort dropped from fresh catalog without alias or omitted entry) uses agents.create.effortRefused.
+    submit();
+    await waitFor(() => expect(screen.getByText('agents.create.effortRefused:{"effort":"xhigh"}')).toBeTruthy());
+    expect(screen.queryByText(/agents\.detail\.effortUnavailable/)).toBeNull();
+    expect(createVibeAgent).not.toHaveBeenCalled();
+  });
+
   it('creates nothing when Model Hub cannot answer at Create, and says to try again', async () => {
     modelCatalog = {
       models: [],

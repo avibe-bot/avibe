@@ -66,6 +66,7 @@ vi.mock('../../context/ApiContext', async (importOriginal) => ({
 // What the catalog answers for this render. A Hub catalog states one entry per
 // model, so a test can say "this model has no efforts" the same way the server
 // does — and an empty default keeps the backend fallback in play.
+let catalogModels: string[] | null = null;
 let catalogReasoning: Record<string, { value: string; label: string }[]> = {};
 let catalogMenus: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }> = {};
 let catalogLabels: Record<string, string> = {};
@@ -110,7 +111,7 @@ vi.mock('../../lib/backendModels', async (importOriginal) => {
         );
       }
       const answer = () => onLoaded({
-        models: ['sonnet', 'opus'],
+        models: catalogModels ?? ['sonnet', 'opus'],
         modelLabels: catalogLabels,
         reasoningOptions: catalogReasoning,
         // As the real loader answers: only a Hub catalog carries effort menus.
@@ -242,6 +243,7 @@ describe('AgentRoutePicker', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     cleanup();
+    catalogModels = null;
     catalogReasoning = {};
     catalogMenus = {};
     catalogLabels = {};
@@ -714,6 +716,7 @@ describe('AgentRoutePicker', () => {
 describe('AgentRoutePicker compact presentation', () => {
   afterEach(() => {
     cleanup();
+    catalogModels = null;
     catalogReasoning = {};
     catalogMenus = {};
     catalogFast = [];
@@ -1077,6 +1080,80 @@ describe('AgentRoutePicker compact presentation', () => {
     expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
     expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
   });
+
+  it('preserves raw xhigh across Neon -> Carbon -> Neon pointer round-trip and clears only on incompatible models', async () => {
+    try {
+      hubMode = 'hub';
+      catalogModels = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-basic'];
+      catalogReasoning = {
+        'gemini-4-neon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+          { value: 'xhigh', label: 'xhigh' },
+        ],
+        'gemini-4-carbon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+        ],
+        'gemini-basic': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+        ],
+      };
+      catalogMenus = {
+        'gemini-4-neon': { omitted: [], not_on: {} },
+        'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+        'gemini-basic': { omitted: [], not_on: {} },
+      };
+      const patches: AgentRoutePatch[] = [];
+      const StatefulPicker = () => {
+        const [route, setRoute] = useState<AgentRouteValue>({
+          agent_name: 'claude',
+          agent_backend: 'claude',
+          model: 'gemini-4-neon',
+          reasoning_effort: 'xhigh',
+        });
+        return (
+          <MemoryRouter>
+            <AgentRoutePicker
+              presentation="compact"
+              value={route}
+              agents={[agent({ model: 'gemini-4-neon', reasoning_effort: 'xhigh' })]}
+              onChange={(patch) => {
+                patches.push(patch);
+                setRoute((prev) => ({ ...prev, ...patch }));
+              }}
+            />
+          </MemoryRouter>
+        );
+      };
+      const user = userEvent.setup();
+      render(<StatefulPicker />);
+
+      await openMenu(user);
+      expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
+
+      // Switch Neon -> Carbon: preserves raw `xhigh` (no reasoning_effort rewrite) while displaying canonical `high`.
+      await user.click(screen.getByRole('button', { name: 'gemini-4-carbon' }));
+      expect(patches.at(-1)).toEqual({ model: 'gemini-4-carbon' });
+      expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.high');
+      expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.high' }).getAttribute('aria-checked')).toBe('true');
+
+      // Switch Carbon -> Neon: raw `xhigh` is still intact and highlights `xhigh` again.
+      await user.click(screen.getByRole('button', { name: 'gemini-4-neon' }));
+      expect(patches.at(-1)).toEqual({ model: 'gemini-4-neon' });
+      expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.xhigh');
+      expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
+
+      // Switching to an incompatible model without an alias still clears reasoning_effort.
+      await user.click(screen.getByRole('button', { name: 'gemini-basic' }));
+      expect(patches.at(-1)).toEqual({ model: 'gemini-basic', reasoning_effort: null });
+    } finally {
+      catalogModels = null;
+    }
+  });
 });
 
 describe('AgentRoutePicker Vibey new-model hint', () => {
@@ -1159,6 +1236,7 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
     updateHomePreferences.mockClear();
     hubMode = 'direct';
     hubUnread = false;
+    catalogModels = null;
     catalogReasoning = {};
     catalogMenus = {};
     catalogLabels = {};
@@ -1849,6 +1927,7 @@ describe('AgentRoutePicker stale unrouteable selected model', () => {
     hubMode = 'direct';
     hubUnread = false;
     directTrialPayload = undefined;
+    catalogModels = null;
     catalogReasoning = {};
     catalogMenus = {};
     catalogLabels = {};

@@ -1837,6 +1837,72 @@ describe('AgentsPage reconnect reconciliation', () => {
     expect(screen.getByRole('button', { name: 'medium', exact: true }).className).not.toContain('bg-mint-soft');
   });
 
+  it('preserves raw saved xhigh across Neon -> Carbon -> Neon model switches and falls back only on incompatible models', async () => {
+    modelCatalog = {
+      models: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-basic'],
+      reasoningOptions: {
+        'gemini-4-neon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+          { value: 'xhigh', label: 'xhigh' },
+        ],
+        'gemini-4-carbon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+        ],
+        'gemini-basic': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+        ],
+      },
+      effortMenus: {
+        'gemini-4-neon': { omitted: [], not_on: {} },
+        'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+        'gemini-basic': { omitted: [], not_on: {} },
+      },
+    };
+    let stored = { ...brief('agent-a', 'round-trip note'), model: 'gemini-4-neon', reasoning_effort: 'xhigh' as string | null };
+    const listVibeAgents = vi.fn().mockImplementation(async () => listResult(stored));
+    const getVibeAgent = vi.fn().mockImplementation(async () => fullAgent(stored, 'initial prompt'));
+    const updateVibeAgent = vi.fn().mockImplementation(async (_name: string, patch: Partial<typeof stored>) => {
+      stored = { ...stored, ...patch };
+      return { ok: true, agent: fullAgent(stored, 'initial prompt') };
+    });
+    const api = makeApi(listVibeAgents, getVibeAgent, undefined, undefined, updateVibeAgent);
+    renderPage(api, { canManageAgents: true });
+
+    await waitFor(() => expect(shown('round-trip note')).toBeTruthy());
+    expect(screen.getByRole('button', { name: 'xhigh', exact: true }).className).toContain('bg-mint-soft');
+    expect(screen.getByText('gemini-4-neon · xhigh')).toBeTruthy();
+
+    const pickModel = (value: string) => {
+      fireEvent.click(screen.getByRole('combobox'));
+      fireEvent.click(screen.getByRole('option', { name: value }));
+    };
+
+    // Neon -> Carbon: persists only `{ model: 'gemini-4-carbon' }`, preserving raw `xhigh`, while displaying canonical `high`.
+    pickModel('gemini-4-carbon');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(1, 'agent-a', { model: 'gemini-4-carbon' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'high', exact: true }).className).toContain('bg-mint-soft'));
+    expect(screen.getByText('gemini-4-carbon · high')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
+
+    // Carbon -> Neon: raw `xhigh` survived and returns active on Neon.
+    pickModel('gemini-4-neon');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(2, 'agent-a', { model: 'gemini-4-neon' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'xhigh', exact: true }).className).toContain('bg-mint-soft'));
+    expect(screen.getByText('gemini-4-neon · xhigh')).toBeTruthy();
+
+    // Neon -> incompatible model without alias: falls back via compatibleEffort and persists the fallback.
+    pickModel('gemini-basic');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(3, 'agent-a', {
+      model: 'gemini-basic',
+      reasoning_effort: 'medium',
+    }));
+  });
+
   it('reads the effort menu again as the effort field is used, since any turn can change it', async () => {
     modelCatalog = {
       models: [],

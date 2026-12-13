@@ -308,13 +308,6 @@ export async function fetchBackendPickerSummary(
   };
 }
 
-export async function fetchBackendModelLabels(
-  api: ApiContextType,
-  backend: string,
-): Promise<Record<string, string>> {
-  return (await fetchBackendPickerSummary(api, backend, true)).labels ?? {};
-}
-
 async function nativeBackendModels(api: ApiContextType, backend: string): Promise<BackendModels> {
   if (!getBackendUiMeta(backend).capabilities.supports_cli) return { models: [] };
   if (backend === 'claude') {

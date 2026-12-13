@@ -748,4 +748,87 @@ describe('AgentRoutePicker keyboard model switching', () => {
       catalogEffortMenus = undefined;
     }
   });
+
+  it('preserves raw xhigh across Neon -> Carbon -> Neon keyboard round-trip and displays canonical High on Carbon', async () => {
+    catalogModels = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-basic'];
+    catalogLabels = {
+      'gemini-4-neon': 'Gemini 4 Neon',
+      'gemini-4-carbon': 'Gemini 4 Carbon',
+      'gemini-basic': 'Gemini 4 Basic',
+    };
+    catalogReasoning = {
+      'gemini-4-neon': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+        { value: 'xhigh', label: 'Extra High' },
+      ],
+      'gemini-4-carbon': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+      ],
+      'gemini-basic': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+      ],
+    };
+    catalogEffortMenus = {
+      'gemini-4-neon': { omitted: [], not_on: {} },
+      'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      'gemini-basic': { omitted: [], not_on: {} },
+    };
+    const onPatch = vi.fn();
+    try {
+      render(
+        <ConversationHarness
+          initialRoute={{
+            agent_name: 'claude',
+            agent_id: 'agt-claude',
+            agent_backend: 'claude',
+            agent_variant: 'claude',
+            model: 'gemini-4-neon',
+            reasoning_effort: 'xhigh',
+          }}
+          onPatch={onPatch}
+        />,
+      );
+
+      // Neon (xhigh) -> ArrowDown Carbon + Enter: preserves raw xhigh, shows High on Carbon.
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const firstOpen = pickerSurface()!;
+      fireEvent.keyDown(firstOpen, { key: 'ArrowDown' });
+      expect(within(firstOpen).getByRole('radio', { name: 'High' }).getAttribute('aria-checked')).toBe('true');
+      fireEvent.keyDown(firstOpen, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).toHaveBeenNthCalledWith(1, { model: 'gemini-4-carbon' });
+      expect(pickerTrigger().textContent).toContain('High');
+      expect(pickerTrigger().textContent).not.toContain('Extra High');
+
+      // Reopen on Carbon -> ArrowUp Neon + Enter: restores Extra High because raw xhigh was never rewritten.
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const secondOpen = pickerSurface()!;
+      expect(within(secondOpen).getByRole('radio', { name: 'High' }).getAttribute('aria-checked')).toBe('true');
+      fireEvent.keyDown(secondOpen, { key: 'ArrowUp' });
+      expect(within(secondOpen).getByRole('radio', { name: 'Extra High' }).getAttribute('aria-checked')).toBe('true');
+      fireEvent.keyDown(secondOpen, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).toHaveBeenNthCalledWith(2, { model: 'gemini-4-neon' });
+      expect(pickerTrigger().textContent).toContain('Extra High');
+
+      // Reopen on Neon -> ArrowDown x2 to incompatible Gemini 4 Basic + Enter: clears reasoning_effort.
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const thirdOpen = pickerSurface()!;
+      fireEvent.keyDown(thirdOpen, { key: 'ArrowDown' });
+      fireEvent.keyDown(thirdOpen, { key: 'ArrowDown' });
+      fireEvent.keyDown(thirdOpen, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).toHaveBeenNthCalledWith(3, { model: 'gemini-basic', reasoning_effort: null });
+    } finally {
+      catalogEffortMenus = undefined;
+    }
+  });
 });

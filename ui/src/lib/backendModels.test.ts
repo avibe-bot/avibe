@@ -6,8 +6,8 @@ import { ApiError, type ApiContextType } from '../context/ApiContext';
 import {
   directTrialCatalogModels,
   fetchBackendFastModels,
-  fetchBackendModelLabels,
   fetchBackendModels,
+  fetchBackendPickerSummary,
   loadBackendModelsWithRefresh,
   modelOptionLabel,
   readHubBackendModels,
@@ -672,10 +672,12 @@ describe('direct assistant_trial catalog', () => {
     expect(readOpencodeOptionsForModelPicker).not.toHaveBeenCalled();
 
     // Closed pickers read persisted display labels; Hub-only and fast-tier reads ignore direct trial catalogs.
-    await expect(fetchBackendModelLabels(api, 'acp_kimi')).resolves.toEqual({
-      'kimi-k2': 'Kimi K2',
-      'kimi-fast': 'Kimi Fast',
-      constructor: 'Constructor Safe',
+    await expect(fetchBackendPickerSummary(api, 'acp_kimi')).resolves.toMatchObject({
+      labels: {
+        'kimi-k2': 'Kimi K2',
+        'kimi-fast': 'Kimi Fast',
+        constructor: 'Constructor Safe',
+      },
     });
     await expect(fetchBackendFastModels(api, 'acp_kimi')).resolves.toEqual({ offered: [], unconfirmed: [] });
     await expect(readHubBackendModels(api, 'acp_kimi')).resolves.toBeNull();
@@ -698,7 +700,7 @@ describe('direct assistant_trial catalog', () => {
     expect(result.effortMenus).toBeUndefined();
     expect(result.hubUnread).toBeUndefined();
     expect(resolveEffortOptions('acp_goose', null, result.reasoningOptions)).toEqual([]);
-    await expect(fetchBackendModelLabels(api, 'acp_goose')).resolves.toEqual({});
+    await expect(fetchBackendPickerSummary(api, 'acp_goose')).resolves.toMatchObject({ labels: {} });
   });
 
   it('ignores non-trial direct replies and backend mismatches', () => {
