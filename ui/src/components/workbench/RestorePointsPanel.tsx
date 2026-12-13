@@ -735,7 +735,7 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
     return (
       <div
         data-testid="restore-points-phone-page"
-        className="page-glow-settings fixed inset-0 z-40 flex flex-col overflow-hidden"
+        className="page-glow-settings absolute inset-0 z-30 flex flex-col overflow-hidden"
       >
         <header className="flex min-h-14 shrink-0 items-center gap-1.5 border-b border-border bg-surface/90 px-2 pb-2 pt-[calc(0.5rem+env(safe-area-inset-top))] backdrop-blur-xl">
           <Button
@@ -812,18 +812,24 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
       aria-label={t('chat.restorePoints.title')}
       className="flex w-96 shrink-0 flex-col overflow-hidden border-l border-border bg-surface/95 backdrop-blur-xl"
     >
-      <div className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-3">
-        <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-mint-soft text-mint-ink shadow-decor-sm-mint">
-          <History className="size-3.5" aria-hidden="true" />
+      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-2 border-b border-border px-4 py-3">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-mint-soft text-mint-ink shadow-decor-sm-mint">
+            <History className="size-3.5" aria-hidden="true" />
+          </span>
+          <h2 className="shrink-0 text-[14px] font-bold text-foreground">
+            {t('chat.restorePoints.title')}
+          </h2>
+          <span className="shrink-0 text-[11.5px] text-muted">
+            {t('chat.restorePoints.experimental')}
+          </span>
+          <InfoHint
+            content={t('chat.restorePoints.footerLimit')}
+            label={t('chat.restorePoints.footerLimit')}
+            hover
+          />
         </span>
-        <h2 className="text-[14px] font-bold text-foreground">{t('chat.restorePoints.title')}</h2>
-        <span className="text-[11.5px] text-muted">{t('chat.restorePoints.experimental')}</span>
-        <InfoHint
-          content={t('chat.restorePoints.footerLimit')}
-          label={t('chat.restorePoints.footerLimit')}
-          hover
-        />
-        <span className="ml-auto flex items-center gap-1">
+        <span className="ml-auto flex shrink-0 items-center gap-1">
           <Button
             type="button"
             variant="outline"
