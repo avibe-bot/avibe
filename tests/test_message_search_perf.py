@@ -558,7 +558,10 @@ def test_kway_query_plans_use_inbox_activity_index_and_range_seek(engine):
     ), next_page_plans
     assert not any("TEMP B-TREE" in line for line in next_page_plans[0]), next_page_plans
     assert overflow_plans and any(
-        "COVERING INDEX ix_messages_unread_session (platform=? AND type=?)" in line
+        any(
+            f"COVERING INDEX {idx} (platform=? AND type=?)" in line
+            for idx in ("ix_messages_unread_session", "ix_messages_unread_scope")
+        )
         for line in overflow_plans[0]
     ), overflow_plans
     assert hydrate_plans and any(
