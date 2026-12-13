@@ -91,7 +91,10 @@ def compact_runtime(
     # Do not replay retained OLD rows over the prefix's winner on equal clocks.
     # CacheTracker deliberately chooses the later row when started_at ties.
     tracker.restore([row for row in ordered if row.context_seq > previous_head], ())
+    boundary = next((row.context_seq for row in reversed(ordered) if row.kind == "context_return"), 0)
     for row in ordered:
+        if row.context_seq <= boundary:
+            continue  # An old reply is context, not evidence of a warm provider cache.
         if row.kind == "response" and row.created_at is not None:
             origin = row.message.origin
             key = (origin.provider, origin.model)
@@ -132,7 +135,7 @@ def compact_runtime(
         state = next((row for row in reversed(ordered) if row.kind == "agent_state"), None)
         if state is not None and (view.reset is None or state.context_seq > view.reset.context_seq):
             selected.add(state.context_seq)
-        selected.update(row.context_seq for row in ordered if row.kind == "replay_refusal")
+        selected.update(row.context_seq for row in ordered if row.kind in {"replay_refusal", "context_return"})
         selected.update(owner.context_seq for owner, _ in pending.values())
 
         # Mirror _memo_bounds: v4's first v5 consolidation offers ALL older

@@ -786,7 +786,7 @@ def _latest_clean_compaction_info(
         if row is None:
             return None
         seq = row["context_seq"]
-        if type(seq) is not int or seq <= 0:
+        if type(seq) is not int or seq <= projection.floor:
             return None
         try:
             entry = _event_entry(session_id, row)
@@ -2114,9 +2114,17 @@ def _flush_thinking_batch(
                     messages.c.id.in_(ids)
                 )
             ).all()
+            # A returned Session (including a frozen fork) may be archived or
+            # stale. Its suffix is still the live continuation of a durable
+            # root. Recheck under the writer, even for a pre-return slim plan.
+            rooted = set()
+            if "context_roots" in tables:
+                rooted = {sid for sid in batch_sids if conn.exec_driver_sql(
+                    "SELECT 1 FROM context_roots WHERE session_id=? OR source_id=? LIMIT 1", (sid, sid),
+                ).first()}
             for row_id, sid, ctx_seq, content_json in rows:
                 expected_sid, strip_all, strip_before = rules_by_id[str(row_id)]
-                if str(sid or "") != expected_sid or expected_sid in running_sessions:
+                if str(sid or "") != expected_sid or expected_sid in running_sessions or expected_sid in rooted:
                     continue
                 cap = tx_ancestor_caps.get(expected_sid)
                 if strip_all:

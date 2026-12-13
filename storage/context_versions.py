@@ -15,7 +15,9 @@ from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import AssistantMessage, ImageBlock, message_from_dict, message_to_dict
 from storage import agent_transcript, media_service, message_deliveries, messages_service
 from storage.agent_runtime_transcript import read_runtime
-from storage.models import messages
+from storage.context_boundary import display_rows
+from storage.delivery_states import DELIVERY_STATE_MATRIX
+from storage.models import message_deliveries as deliveries, messages
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 
 
@@ -24,31 +26,53 @@ class PointError(Exception):
 
 
 @dataclass(frozen=True)
-class Version:
+class Head:
+    head: int
+    carry: str
+    message_count: int
+
+
+@dataclass(frozen=True)
+class Version(Head):
     id: str
     body: bytes = field(repr=False)
     tokens: int
-    # Optimistic concurrency, deliberately outside content identity.
-    head: int
-    carry: str
 
 
 _PENDING_INPUT = text(
     "SELECT 1 FROM messages CROSS JOIN message_deliveries d ON d.message_id = messages.id "
-    f"WHERE messages.session_id = :sid AND {VIBEY_RECOVERY_INPUT_PREDICATE} AND d.state = 'accepted' LIMIT 1"
+    "CROSS JOIN session_turns t ON t.id=d.turn_id "
+    f"WHERE messages.session_id = :sid AND {VIBEY_RECOVERY_INPUT_PREDICATE} "
+    "AND d.state = 'accepted' AND t.backend = 'vibey' LIMIT 1"
 )
 
 
 def check_idle(conn: Connection, session_id: str) -> None:
     # An accepted input can outlive its Turn (T3). A queued input is NOT accepted.
-    if message_deliveries.active_turn(conn, session_id) or conn.scalar(_PENDING_INPUT, {"sid": session_id}):
+    recovering = tuple(state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.run_cancel == "turn_owner")
+    if (message_deliveries.recovery_turns(conn, session_id)
+            or conn.scalar(select(deliveries.c.id).where(deliveries.c.session_id == session_id,
+                                                        deliveries.c.state.in_(recovering)).limit(1))
+            or conn.scalar(_PENDING_INPUT, {"sid": session_id})):
         raise PointError("busy")
 
 
 def display_ids(conn: Connection, session_id: str) -> list[str]:
-    return list(conn.scalars(select(messages.c.id).where(
-        messages.c.session_id == session_id, messages.c.type.in_(messages_service.TRANSCRIPT_TYPES),
-    ).order_by(messages.c.created_at, messages.c.id)))
+    return display_rows(conn, session_id, messages_service.TRANSCRIPT_TYPES)
+
+
+def message_count(conn: Connection, sid: str) -> int:
+    # Include late display-only inserts, which do not advance context_seq.
+    return conn.exec_driver_sql("SELECT count(*) FROM messages WHERE session_id=?", (sid,)).scalar_one()
+
+
+def settled(conn: Connection, session_id: str):
+    check_idle(conn, session_id)
+    head = agent_transcript._next_context_seq(conn, session_id) - 1
+    runtime, _ = read_runtime(conn, session_id)
+    if open_tool_calls(runtime.entries):
+        raise PointError("busy")
+    return Head(head, runtime.carry_projection, message_count(conn, session_id)), runtime
 
 
 def capture(conn: Connection, session_id: str) -> Version:
@@ -58,14 +82,16 @@ def capture(conn: Connection, session_id: str) -> Version:
     export a request. context_view is the dry tick's canonical history before
     any adapter-specific transformations (which remain live on the next Turn).
     """
-    check_idle(conn, session_id)
-    head = agent_transcript._next_context_seq(conn, session_id) - 1
-    runtime, _ = read_runtime(conn, session_id)
-    if open_tool_calls(runtime.entries):
-        raise PointError("busy")
+    head, runtime = settled(conn, session_id)
     view = context_view(runtime.entries)
-    input_ids = [unit.lead.row_id for unit in view.units if unit.lead.kind == "input"]
-    typed = {}
+    memo = view.compaction.payload if view.compaction else {}
+    summarized = memo.get("summarized_to_seq", 0) if "memo" in memo else 0
+    visible = {unit.lead.row_id for unit in view.units}
+    # Do not freeze extra rows kept solely for an old usage anchor.
+    inputs = [row for row in runtime.entries if row.kind == "input" and
+              (row.context_seq > summarized or row.row_id in visible)]
+    typed = {row.row_id: row.payload["saved_input"] for row in inputs if "saved_input" in row.payload}
+    input_ids = [row.row_id for row in inputs if row.row_id not in typed]
     for start in range(0, len(input_ids), 500):
         for mid, kind, value in conn.execute(select(messages.c.id, messages.c.type, messages.c.content_text)
                                               .where(messages.c.id.in_(input_ids[start:start + 500]))):
@@ -112,8 +138,14 @@ def capture(conn: Connection, session_id: str) -> Version:
         "media": media,
         "display": display_ids(conn, session_id),
     }
+    # Runtime also keeps unsummarized inputs outside the projected units
+    # (e.g. the first v5 memo over a legacy checkpoint). Keep their sources.
+    extra = [encode(row, row.message) for row in inputs if row.row_id not in visible]
+    if extra:
+        document["memo_inputs"] = extra
     body = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-    return Version(hashlib.sha256(body).hexdigest(), body, messages_tokens(view.messages), head, runtime.carry_projection)
+    return Version(head.head, head.carry, head.message_count, hashlib.sha256(body).hexdigest(), body,
+                   messages_tokens(view.messages))
 
 
 def decode(version_id: str, body: bytes) -> tuple[dict, tuple[ContextEntry, ...]]:
@@ -124,10 +156,11 @@ def decode(version_id: str, body: bytes) -> tuple[dict, tuple[ContextEntry, ...]
     if document["format"] != 1:
         raise PointError("unavailable")
     entries = [ContextEntry(**document[key]) for key in ("compaction", "state") if document[key]]
-    for unit in document["units"]:
+    for unit in (*document["units"], document.get("memo_inputs", [])):
         for record in unit:
             item = dict(record)
-            item.pop("input", None)  # typed provenance is for the memo reader, not the provider
+            if "input" in item:
+                item["payload"] = {"saved_input": item.pop("input")}  # memo only, not provider content
             if "edit" in item:
                 entries.append(ContextEntry(**item.pop("edit")))
             message = message_from_dict(item.pop("message"))

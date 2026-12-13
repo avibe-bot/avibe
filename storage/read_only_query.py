@@ -30,7 +30,7 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 _DENIED_TABLES = frozenset({"configured_assistants", "vault_secrets", "vault_audit_access_snapshots", "remote_account_refs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",
-                            "restore_points", "context_versions", "restore_point_budget",
+                            "restore_points", "context_versions", "restore_point_budget", "context_roots", "context_message_epochs",
                             "remote_signout_receipt_roles",
                             "instance_address_clearings", "instance_address_clearing_receipts"})
 

@@ -83,7 +83,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import utc_now_iso_z
-from core.agent_core.harness.fork import fork_point, latest_cut
+from core.agent_core.harness.fork import ForkPointError, fork_point, latest_cut
 from core.agent_core.harness.projection import open_tool_calls
 from core.agent_core.harness.runtime import RunTranscript
 from core.agent_core.harness.store import ContextEntry, EntryKind
@@ -102,6 +102,7 @@ from core.agent_core.messages import (
 )
 from storage import agent_events_service, media_service, message_deliveries as delivery_store, messages_service, session_cache
 from storage.agent_session_rows import reserve_write_lock
+from storage.context_boundary import latest as latest_return
 from storage.db import retry_sqlite_write
 from storage.delivery_states import CLAIMABLE_QUEUE_STATES, FENCE_STATES
 from storage.message_deliveries import TURN_OWNER_STATES
@@ -297,6 +298,8 @@ class SQLiteTranscriptStore:
             if seq > (rows[-1].context_seq if rows else 0):
                 raise ValueError("context_seq is beyond the committed context")
             mask = read_projection(conn, _ancestry(conn, session_id))
+            if seq < mask.floor:
+                raise ValueError("context_seq precedes the active version")
             return compact_runtime(list(mask.apply(row for row in rows if row.context_seq <= seq)))
 
     def _load_runtime(self, session_id: str):
@@ -421,6 +424,8 @@ class SQLiteTranscriptStore:
         def read():
             tracker = CacheTracker()
             with self._engine.connect() as conn:
+                conn.exec_driver_sql("BEGIN")
+                boundary = latest_return(conn, [(session_id, None)])
                 for event_type in ("model_attempt", "fork_turn"):
                     row = conn.execute(text(CACHE_ATTEMPTS_SQL), {
                         "session_id": session_id, "event_type": event_type,
@@ -445,7 +450,8 @@ class SQLiteTranscriptStore:
                             tracker.restore((), [record])
                     except (ValueError, TypeError, RecursionError):
                         continue
-            return list(tracker.latest.values())
+            return [record for record in tracker.latest.values()
+                    if not boundary or record["context_seq"] >= boundary.seq]
 
         return await asyncio.to_thread(read)
 
@@ -879,6 +885,8 @@ def resolve_fork_point(
     """
     entries = _context_entries(conn, source_session_id)
     if as_of is not None:
+        if any(row.kind == "context_return" and as_of < row.context_seq for row in entries):
+            raise ForkPointError("out_of_range", "fork point precedes the active version")
         return fork_point(entries, as_of).as_of
     unended = None if self_fork else _unended_input_seq(conn, source_session_id, entries)
     return latest_cut(entries, unended_input_seq=unended)
@@ -908,11 +916,12 @@ def _unended_input_seq(conn: Connection, session_id: str, entries: Sequence[Cont
             {"session_id": session_id},
         ).scalars()
     )
-    inputs = sorted(seq for _, _, seq in turns if seq is not None)
+    floor = next((row.context_seq for row in reversed(entries) if row.kind == "context_return"), 0)
+    inputs = sorted(seq for _, _, seq in turns if seq is not None and seq > floor)
     candidates = [
         seq
         for turn_id, state, seq in turns
-        if seq is not None and (state in TURN_OWNER_STATES or turn_id in awaiting_input)
+        if seq is not None and seq > floor and (state in TURN_OWNER_STATES or turn_id in awaiting_input)
     ]
     open_calls = open_tool_calls(entries)
     if open_calls:
@@ -931,18 +940,22 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
     """
     with conn.begin_nested():
         chain = _ancestry(conn, session_id)
+        boundary = latest_return(conn, chain)
+        # A return has no open calls. A fresh settlement can only be for a
+        # suffix response; a reused call id must never find an abandoned result.
+        floor = boundary.seq if boundary else 0
         owner_seq: Optional[int] = None
         for member, bound in chain:
             query = (
                 "SELECT MAX(m.context_seq) FROM messages AS m, "
                 "json_each(json_extract(m.content_json, '$.model.message.content')) AS block "
-                "WHERE m.session_id = :member AND m.context_seq IS NOT NULL "
+                "WHERE m.session_id = :member AND m.context_seq > :floor "
                 "AND json_extract(block.value, '$.type') = 'tool_call' "
                 "AND json_extract(block.value, '$.id') = :call_id"
                 + (" AND m.context_seq <= :bound" if bound is not None else "")
             )
             seq = conn.execute(
-                text(query), {"member": member, "call_id": tool_call_id, "bound": bound}
+                text(query), {"member": member, "call_id": tool_call_id, "bound": bound, "floor": floor}
             ).scalar()
             if seq is not None and (owner_seq is None or seq > owner_seq):
                 owner_seq = seq
@@ -1327,7 +1340,13 @@ def _ancestry(conn: Connection, session_id: str) -> list[tuple[str, Optional[int
 
 def _context_entries(conn: Connection, session_id: str) -> list[ContextEntry]:
     """The Session's context rows and its fork ancestry's, in ``context_seq`` order, read on ``conn``."""
-    entries = [entry for member, bound in _ancestry(conn, session_id) for entry in _context_rows(conn, member, bound)]
+    from storage.context_boundary import base_rows
+
+    chain = _ancestry(conn, session_id)
+    boundary = latest_return(conn, chain)
+    entries = list(base_rows(conn, chain, boundary).values()) if boundary else []
+    for member, bound in chain:
+        entries.extend(_context_rows(conn, member, bound, after=boundary.seq if boundary else None))
     entries.sort(key=lambda entry: entry.context_seq)
     for previous, current in zip(entries, entries[1:]):
         if previous.context_seq == current.context_seq:
@@ -1335,13 +1354,15 @@ def _context_entries(conn: Connection, session_id: str) -> list[ContextEntry]:
     return entries
 
 
-def _context_rows(conn: Connection, session_id: str, bound: Optional[int]) -> list[ContextEntry]:
+def _context_rows(conn: Connection, session_id: str, bound: Optional[int], *, after: int | None) -> list[ContextEntry]:
     entries: list[ContextEntry] = []
     for table, columns, to_entry in (
         (messages, (messages.c.type, messages.c.metadata_json), _message_entry),
         (agent_events, (agent_events.c.event_type, agent_events.c.visibility, agent_events.c.metadata_json), _event_entry),
     ):
         conditions = [table.c.session_id == session_id, table.c.context_seq.is_not(None)]
+        if after is not None:
+            conditions.append(table.c.context_seq > after)
         if bound is not None:
             conditions.append(table.c.context_seq <= bound)
         rows = list(

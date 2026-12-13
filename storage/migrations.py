@@ -220,7 +220,7 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
 SEALED_SCHEDULE_TABLES = {
     "device_sealed_system_schedule_operations", "device_sealed_system_schedule_attempts",
 }
-RESTORE_POINT_TABLES = {"restore_points", "context_versions", "restore_point_budget"}
+RESTORE_POINT_TABLES = {"restore_points", "context_versions", "restore_point_budget", "context_roots", "context_message_epochs"}
 HEAD_TABLES = (
     (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"})
     | SEALED_SCHEDULE_TABLES

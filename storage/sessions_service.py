@@ -2862,6 +2862,14 @@ def _delete_agent_session_rows(
                 .limit(1)
             ).first()
         )
+        # A message-less return or intermediate fork can still own the
+        # boundary/ancestry of another Session. Preserve that link like history.
+        if not has_retained_history and conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_roots'"
+        ).first():
+            has_retained_history = bool(conn.exec_driver_sql(
+                "SELECT 1 FROM context_roots WHERE source_id=? AND session_id!=? LIMIT 1", (session_id, session_id),
+            ).first())
         if has_retained_history:
             row = conn.execute(
                 select(agent_sessions.c.session_anchor).where(
