@@ -412,14 +412,24 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
         for method, url in [*routes, (client.put, SETTING), (client.get, SETTING)]:
             response = method(url, **options)
             assert response.status_code == 403 and response.get_json()["code"] == "not_owner"
+        boot = client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()
+        assert "restore_points" not in boot
         return
     assert client.get(SETTING, **options).get_json() == {"enabled": False}
+    assert client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()["restore_points"] == {
+        "enabled": False,
+        "return_available": False,
+    }
     ipc = AsyncMock(side_effect=AssertionError("no controller call while off"))
     monkeypatch.setattr(internal_client, "restore_points", ipc)
     for method, url in routes:
         assert method(url, **options).get_json()["code"] == "feature_off"
     ipc.assert_not_called()
     assert client.put(SETTING, json={"enabled": True}, **options).get_json() == {"enabled": True}
+    assert client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()["restore_points"] == {
+        "enabled": True,
+        "return_available": False,
+    }
     app = create_app(manager.controller)
 
     async def send(data):

@@ -11826,6 +11826,17 @@ def _read_session_bootstrap(session_id, authorization_context):
             if can_access_draft
             else None
         )
+        restore_points_payload = None
+        if authorization_context and authorization_context.is_instance_owner:
+            try:
+                from storage import restore_points as restore_points_store
+
+                restore_points_payload = {
+                    "enabled": bool(restore_points_store.enabled(conn)),
+                    "return_available": False,
+                }
+            except Exception:
+                restore_points_payload = {"enabled": False, "return_available": False}
 
     agents_payload = {"agents": [], "default_agent_name": None}
     if can_chat and not shared_bot:
@@ -11860,6 +11871,7 @@ def _read_session_bootstrap(session_id, authorization_context):
         "draft": _session_draft_payload(draft) if can_access_draft else {"text": ""},
         "unread_count": unread_summary["unread_count"],
         "first_unread_message_id": unread_summary["first_unread_message_id"],
+        **({"restore_points": restore_points_payload} if restore_points_payload is not None else {}),
     }
 
 

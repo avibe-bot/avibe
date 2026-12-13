@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext';
 import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, EyeOff, MessageSquarePlus, Pencil, Search } from 'lucide-react';
+import { ArrowLeft, EyeOff, History, MessageSquarePlus, Pencil, Search } from 'lucide-react';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
@@ -285,6 +285,8 @@ export interface ChatHeaderBarProps {
   sessionActions?: SessionActionDescriptor[];
   /** Open the in-conversation Find bar (avibe-bot/avibe#4238). */
   onOpenFind?: () => void;
+  /** Open the Vibey Restore Points panel (desktop) or page (phone). */
+  onOpenRestorePoints?: () => void;
   /** Open the reset-conversation confirmation for a Bot's permanent Session. */
   onResetConversation?: () => void;
   // Lets the menu's Rename row focus the title field that already lives here.
@@ -293,7 +295,7 @@ export interface ChatHeaderBarProps {
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onResetConversation, titleFieldRef }) => {
+export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onResetConversation, titleFieldRef }) => {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -368,7 +370,25 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
         },
       ]
     : [];
-  const writableHeaderActions = writable ? [...botActions, ...(sessionActions ?? [])] : [];
+  const restorePointsActions: SessionActionDescriptor[] = onOpenRestorePoints && !showPageMode
+    ? [
+        {
+          id: 'restorePoints',
+          group: 'continue',
+          icon: History,
+          label: t('chat.restorePoints.menuAction'),
+          onSelect: onOpenRestorePoints,
+        },
+      ]
+    : [];
+  const baseWritableActions = [...botActions, ...(sessionActions ?? [])];
+  const writableHeaderActions = writable
+    ? [
+        ...baseWritableActions.filter((action) => action.group !== 'lifecycle'),
+        ...restorePointsActions,
+        ...baseWritableActions.filter((action) => action.group === 'lifecycle'),
+      ]
+    : [];
   const headerSessionActions = [...findActions, ...writableHeaderActions];
   const hasSessionActions = headerSessionActions.length > 0;
   // Compact also serves narrow desktop windows, which keep their session menu.
