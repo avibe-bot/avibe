@@ -126,6 +126,10 @@ def conversation(view: ContextView) -> list[Block]:
     result = []
     for unit in view.units:
         lead = unit.messages[0]
+        # Provider transforms always discard failed attempts and all their
+        # results, independently of the target protocol or source identity.
+        if isinstance(lead, AssistantMessage) and lead.stop_reason in {"error", "aborted"}:
+            continue
         kind = "tool" if len(unit.messages) > 1 or any(isinstance(p, HostedToolBlock) for p in lead.content) else lead.role
         result.append(Block(unit.lead.row_id, kind, unit.messages))
     if view.checkpoint:
@@ -214,9 +218,12 @@ def plan(system: SystemBlocks, history: list[Block], changes: list) -> Plan:
     prefix = system.candidate(proposed) if updates else system.selected
     if updates:
         # Never silently omit an existing rendered replacement to fit a new one.
+        # An inert edit can also mean the selected warm snapshot still
+        # mentions a source that has since disappeared or become empty.
         for key in prefix.inert_ids:
             if key in updates or key not in system.inert_ids:
-                raise PointError("limit" if overrides[key].action == "replace" else "stale_head")
+                omitted = any(c.id == key and c.path and c.content for c in prefix.components)
+                raise PointError("limit" if omitted else "stale_head")
     native = {
         name: HostedToolRoute(mode="native", replay=False, declaration=raw["declaration"], include=tuple(raw["include"]))
         for name, raw in prefix.hosted.items() if raw["mode"] == "native"
@@ -263,5 +270,7 @@ def plan(system: SystemBlocks, history: list[Block], changes: list) -> Plan:
             warnings.append({"code": "adjacent_role", "index": position, "role": role})
         previous = "tool_result" if isinstance(item, Block) and len(item.messages) > 1 else role
         position += 1
-    _check(position > 0)
+    # Before the first Turn or just after a reset, system-only edits need
+    # no conversation. Never allow deleting the entire existing conversation.
+    _check(position > 0 or not history)
     return Plan(ordered, proposed, warnings, total - unchanged, total)

@@ -140,6 +140,40 @@ async def test_detached_public_order_private_search_and_parallel_pair(editor, en
     assert (await request(editor, session, base_head=page["base_head"]))["code"] == "stale_head"
 
 
+async def test_system_only_before_first_message_and_vanished_sources(editor, session, tmp_path):
+    # The selected snapshot can still show a source the next fresh prefix lacks.
+    path = tmp_path / "AGENTS.md"
+    path.write_text("active")
+    change = {"id": "file:" + str(path), "op": "replace", "text": "new"}
+    result = await request(editor, session, "preview-edit", changes=[change])
+    assert result["ok"] and result["tokens"] > 1000 and not result["warnings"]
+    selected = await editor.harness.agent.list_system_blocks(session)
+    path.write_text("")
+    fresh = await editor.harness.agent.list_system_blocks(session)
+    with pytest.raises(PointError, match="stale_head"):
+        plan(replace(selected, candidate=fresh.candidate), [], [change])
+    insert = {"op": "insert", "role": "assistant", "text": "first", "before": None}
+    assert (await request(editor, session, "preview-edit", changes=[insert]))["code"] == "invalid_change"
+
+
+async def test_failed_responses_are_not_replayed_or_charged(editor, session, engine):
+    # The raw projection retains failed attempts, but no provider replays them.
+    # These must neither be editable nor interfere with the first-user rule.
+    transcript = SQLiteTranscriptStore(engine)
+    first = _input(engine, session, "first")
+    await transcript.consume_input(session, first, UserMessage((text("first"),)))
+    await transcript.append_response(session, assistant("", stop_reason="error"), final=False)
+    failed = await transcript.append_response(session, assistant("partial", stop_reason="aborted"), final=False)
+    last = _input(engine, session, "last")
+    await transcript.consume_input(session, last, UserMessage((text("last"),)))
+    assert (await request(editor, session, "detail", id=failed.row_id))["code"] == "not_found"
+    result = await request(editor, session, "preview-edit", changes=[{"op": "delete", "id": first}])
+    assert result["ok"] and result["tokens"] == 1
+    assert (await request(editor, session, "preview-edit", changes=[
+        {"op": "delete", "id": first}, {"op": "delete", "id": last},
+    ]))["code"] == "invalid_change"
+
+
 async def test_preview_cost_evaluates_edited_suffix_and_live_file_budget(editor, session, engine, tmp_path):
     transcript = SQLiteTranscriptStore(engine)
     mid = _input(engine, session, "hello")
@@ -162,6 +196,14 @@ async def test_preview_cost_evaluates_edited_suffix_and_live_file_budget(editor,
     assert (await check(last))["tokens"] == 1
     assert (await check(last, first))["tokens"] == 3
     assert (await check(first, last))["cost_usd"] == pytest.approx(12 / 1_000_000)
+    # One changed token, but the whole request exceeds the tier. The higher
+    # tier has no listed cache rate, so the full input price is the estimate.
+    (paths.get_state_dir() / PRICE_OVERRIDE_FILENAME).write_text(json.dumps({"models": {
+        "menu-alias": {"input": 5, "output": 4, "cache_read": 1, "tiers": [
+            {"input": 9, "output": 4, "tier": {"type": "context", "size": 1000}},
+        ]},
+    }}))
+    assert (await check(last))["cost_usd"] == pytest.approx(9 / 1_000_000)
     assert (await check({"op": "delete", "id": aid}))["tokens"] == 0
     assert (await check(new))["warnings"] == [{"code": "adjacent_role", "index": 1, "role": "user"}]
     assert (await check({**new, "before": aid}))["tokens"] == 4
@@ -266,6 +308,18 @@ async def test_returned_context_only_and_attachment_protection(editor, session, 
     history = conversation(context_view(await transcript.load(session)))
     revision = plan(system, history, [{**change, "id": mid}])
     assert revision.conversation[-1].messages[0].content == (text("revised" + suffix),)
+
+
+async def test_invalid_head_and_archived_target_refused_before_assembly(editor, engine, session, monkeypatch):
+    # Neither a malformed request nor an archived Session should read sources.
+    build = AsyncMock(side_effect=AssertionError("unexpected prompt assembly"))
+    monkeypatch.setattr(editor.harness.agent, "list_system_blocks", build)
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(status="archived"))
+    assert (await request(editor, session))["code"] == "archived"
+    for base in (None, 1, "", []):
+        assert (await request(editor, session, base_head=base))["code"] == "invalid_payload"
+    build.assert_not_called()
 
 
 async def test_target_and_snapshot_race(editor, engine, session, monkeypatch):

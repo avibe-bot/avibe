@@ -30,11 +30,13 @@ def set_enabled(conn: Connection, value: bool) -> None:
 def head(conn: Connection, sid: str) -> Head:
     if not enabled(conn):
         raise PointError("feature_off")
-    backend = conn.exec_driver_sql("SELECT agent_backend FROM agent_sessions WHERE id=?", (sid,)).first()
-    if not backend:
+    target = conn.exec_driver_sql("SELECT agent_backend,status FROM agent_sessions WHERE id=?", (sid,)).first()
+    if not target:
         raise PointError("not_found")
-    if backend[0] != "vibey":
+    if target.agent_backend != "vibey":
         raise PointError("not_vibey")
+    if target.status != "active":
+        raise PointError("archived")
     carry = carry_projection.read_projection(conn, agent_transcript._ancestry(conn, sid))
     return Head(agent_transcript._next_context_seq(conn, sid) - 1, carry.identity, display_head(conn, sid))
 

@@ -23,10 +23,16 @@ def _page(blocks, payload):
         raise PointError("invalid_payload")
     result = []
     count = 0
+    query = query.casefold()
     for block in blocks:
-        item = block.describe(query.casefold())
+        in_page = offset <= count < offset + limit
+        if not query and not in_page:
+            # Count without rendering or budgeting off-page tool results.
+            count += int(block.visible)
+            continue
+        item = block.describe(query)
         if item is not None:
-            if offset <= count < offset + limit:
+            if in_page:
                 result.append(item)
             count += 1
     return {"blocks": result, "count": count, "next_offset": offset + limit if count > offset + limit else None}
@@ -72,6 +78,8 @@ async def handle(manager, data: dict) -> dict:
         fields = {"list": {"query", "offset", "limit"}, "detail": {"id"}, "preview-edit": {"changes"}}
         if (not isinstance(action, str) or action not in fields or not isinstance(payload, dict) or
                 set(payload) - fields[action] - {"base_head"} or not isinstance(sid, str) or not sid):
+            raise PointError("invalid_payload")
+        if "base_head" in payload and (not isinstance(payload["base_head"], str) or not payload["base_head"].strip()):
             raise PointError("invalid_payload")
         engine = manager._sqlite_engine()
 

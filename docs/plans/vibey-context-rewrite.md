@@ -107,9 +107,10 @@ reads. There is no save endpoint in this change.
 
 Use JSON `POST` under `/api/sessions/{session_id}/context-rewrite/` so that
 search strings and file IDs stay out of URL logs. The Web and controller
-both check Owner authority. Only Vibey Sessions (including permanent Bots)
-qualify. The reads select the same detached prompt and active, carry-aware
-history as request preview, before provider-specific transformations. They
+both check Owner authority. Only active Vibey Sessions (including permanent Bots)
+qualify; archived targets return `archived` before prompt assembly. The reads
+select the same detached prompt and active, carry-aware history as request
+preview, before provider-specific transformations. They
 never consume a queue, run hooks, resolve credentials, publish a capsule,
 export an artifact or call a provider. An open tool batch returns `busy`.
 
@@ -129,7 +130,8 @@ with `stale_head`, not a partial merge. This is not a lock on external files.
   hint, origin and source path. Conversation rows use the projected lead ID,
   not a tool-call ID or position. Pinned inputs precede the `memo`, then the
   kept tail. A `tool` row owns the entire assistant and all results in call
-  order, including parallel calls. No thinking-only row is addressable.
+  order, including parallel calls. Failed and aborted attempts and their
+  results are never replayed and are excluded. No thinking-only row is addressable.
 - `detail`: `{id}` returns system `text` and `edit_text`, or ordered `parts`
   for a conversation unit. Only `text` parts with `editable: true` can be
   replaced. Use `edit_text` if present: a rendered file attachment suffix
@@ -145,7 +147,8 @@ with `stale_head`, not a partial merge. This is not a lock on external files.
   override's source. `{op: 'insert', before, role, text}` inserts before an
   original conversation unit or at the end (`before: null`), in submission
   order. Only `user` and `assistant` can be inserted. The first remaining
-  message must be a nonempty user message. No splitting, duplicate edits,
+  message must be a nonempty user message. An empty or reset Session can
+  still preview system-only edits. No splitting, duplicate edits,
   editing removed units, or implicit file reads. At most 1,024 operations,
   1 MB per text and 4 MB total (decimal UTF-8); system limits above also apply.
 
