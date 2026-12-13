@@ -8,6 +8,7 @@ import i18n from '@/i18n';
 import { ApiProvider } from '@/context/ApiContext';
 import { ToastProvider } from '@/context/ToastProvider';
 import { ContextRewritePage } from './ContextRewritePage';
+import { ContextRewriteSaveDialog } from './ContextRewriteSaveDialog';
 import { ContextRewriteSessionPickerPage } from './ContextRewriteSessionPickerPage';
 import type { ContextRewriteBlock } from './contextRewriteApi';
 import { formatContextTokens } from './contextRewriteFormat';
@@ -1019,5 +1020,305 @@ describe('ContextRewritePage & SessionPicker UI', () => {
       Object.defineProperty(window, 'visualViewport', { configurable: true, writable: true, value: prevVisualViewport });
       Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia });
     }
+  });
+
+  it.each([
+    {
+      name: 'restore points off (save_enabled=false): shows needs-restore-points with link, never dormant note',
+      restorePointsEnabled: false,
+      saveEnabled: false,
+      expectNeedsPoints: true,
+      expectDormant: false,
+      expectActiveHint: false,
+    },
+    {
+      name: 'restore points on + save not released: shows dormant note and hint, never needs-restore-points',
+      restorePointsEnabled: true,
+      saveEnabled: false,
+      expectNeedsPoints: false,
+      expectDormant: true,
+      expectActiveHint: false,
+    },
+    {
+      name: 'both restore points and save on: shows active save hints, never dormant or needs-restore-points',
+      restorePointsEnabled: true,
+      saveEnabled: true,
+      expectNeedsPoints: false,
+      expectDormant: false,
+      expectActiveHint: true,
+    },
+  ])(
+    'separates restore-points-off from unreleased save across desktop, phone, and confirm dialog ($name)',
+    async ({ restorePointsEnabled, saveEnabled, expectNeedsPoints, expectDormant, expectActiveHint }) => {
+      const mockApi = async (path: string) => {
+        if (path === '/api/sessions/ses_demo') return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+        if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: restorePointsEnabled,
+            save_enabled: saveEnabled,
+            blocks: [SAMPLE_BLOCKS[3]],
+            count: 1,
+            next_offset: null,
+          });
+        }
+        if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: restorePointsEnabled,
+            save_enabled: saveEnabled,
+            id: 'blk_u1',
+            kind: 'user',
+            parts: [{ type: 'text', role: 'user', editable: true, text: 'First user question' }],
+          });
+        }
+        if (path === '/api/sessions/ses_demo/context-rewrite/preview-edit') {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: restorePointsEnabled,
+            save_enabled: saveEnabled,
+            tokens: 400,
+            cost_usd: 0.01,
+            warnings: [],
+          });
+        }
+        return jsonResponse({ ok: false, code: 'not_found' }, 404);
+      };
+
+      // 1. Desktop (idle + pending edit)
+      viewportState.isDesktop = true;
+      apiFetch.mockImplementation(mockApi);
+      renderEditor();
+      const desktopBox = await screen.findByRole('textbox', { name: '改后文字' });
+      if (expectNeedsPoints) {
+        expect(screen.getByText(/保存改写前需要先开启「存档点」/)).toBeTruthy();
+        expect(screen.getByRole('link', { name: '前往「设置 › 实验性」开启' })).toBeTruthy();
+        expect(screen.getByText(/保存前请先在「设置 › 实验性」开启「存档点」/)).toBeTruthy();
+        expect(screen.queryByText(/保存功能尚未开放/)).toBeNull();
+      } else if (expectDormant) {
+        expect(screen.getByText(/保存功能尚未开放。点选任意块查看/)).toBeTruthy();
+        expect(screen.getByText(/保存功能尚未开放，现在可以先试改/)).toBeTruthy();
+        expect(screen.queryByText(/保存改写前需要先开启「存档点」/)).toBeNull();
+      } else {
+        expect(screen.getByText(/改完需点顶部「保存并生效」/)).toBeTruthy();
+        expect(screen.queryByText(/保存功能尚未开放/)).toBeNull();
+        expect(screen.queryByText(/保存改写前需要先开启「存档点」/)).toBeNull();
+      }
+
+      fireEvent.change(desktopBox, { target: { value: 'Edited desktop question' } });
+      await waitFor(() => {
+        const trigger = document.querySelector('[data-context-save-trigger]') as HTMLButtonElement | null;
+        expect(trigger?.disabled).toBe(!expectActiveHint);
+      });
+      if (expectDormant) {
+        expect(document.querySelector('[data-context-dormant-note]')).not.toBeNull();
+      } else {
+        expect(document.querySelector('[data-context-dormant-note]')).toBeNull();
+        expect(screen.queryByText(/保存功能尚未开放/)).toBeNull();
+      }
+      cleanup();
+
+      // 2. Phone (idle + edit sheet + pinned save bar)
+      viewportState.isDesktop = false;
+      try {
+        apiFetch.mockImplementation(mockApi);
+        renderEditor();
+        const rowBtn = await screen.findByText('First user question');
+        if (expectDormant) {
+          expect(screen.getByText(/保存功能尚未开放。现在可以查看上下文/)).toBeTruthy();
+        } else {
+          expect(screen.queryByText(/保存功能尚未开放/)).toBeNull();
+        }
+        fireEvent.click(rowBtn);
+        const phoneBox = await screen.findByRole('textbox', { name: '改后文字' });
+        if (expectNeedsPoints) {
+          expect(screen.getByText(/保存前请先在「设置 › 实验性」开启「存档点」/)).toBeTruthy();
+          expect(screen.queryByText(/保存功能尚未开放/)).toBeNull();
+        } else if (expectDormant) {
+          expect(screen.getByText(/保存功能尚未开放，现在可以先试改/)).toBeTruthy();
+        } else {
+          expect(screen.getByText(/改完需点「保存并生效」/)).toBeTruthy();
+        }
+        fireEvent.change(phoneBox, { target: { value: 'Edited phone question' } });
+        fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+        const saveBar = document.querySelector('[data-context-phone-save-bar]') as HTMLElement;
+        expect(saveBar).not.toBeNull();
+        if (expectNeedsPoints) {
+          expect(saveBar.textContent).toContain('保存改写前需要先开启「存档点」');
+          expect(saveBar.textContent).toContain('前往「设置 › 实验性」开启');
+          expect(saveBar.textContent).not.toContain('保存功能尚未开放');
+        } else if (expectDormant) {
+          expect(saveBar.textContent).toContain('保存功能尚未开放');
+          expect(saveBar.textContent).not.toContain('保存改写前需要先开启「存档点」');
+        } else {
+          expect(saveBar.textContent).not.toContain('保存功能尚未开放');
+          expect(saveBar.textContent).not.toContain('保存改写前需要先开启「存档点」');
+        }
+      } finally {
+        viewportState.isDesktop = true;
+        cleanup();
+      }
+
+      // 3. Confirm dialog
+      render(
+        <I18nextProvider i18n={i18n.cloneInstance({ lng: 'zh' })}>
+          <MemoryRouter>
+            <ContextRewriteSaveDialog
+              open
+              onOpenChange={() => undefined}
+              items={[{ id: 'blk_u1', kind: 'user', change: 'edited', preview: 'Edited' }]}
+              costLine="改动位置之后的约 400 token，下一轮要重新读，约多花 $0.01。"
+              warnings={[]}
+              restorePointsEnabled={restorePointsEnabled}
+              saveEnabled={saveEnabled}
+              saving={false}
+              errorMessage={null}
+              onConfirm={() => undefined}
+            />
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+      const confirmBtn = document.querySelector('[data-context-save-confirm]') as HTMLButtonElement;
+      expect(confirmBtn.disabled).toBe(!expectActiveHint);
+      if (expectNeedsPoints) {
+        expect(screen.getByText(/保存改写前需要先开启「存档点」/)).toBeTruthy();
+        expect(screen.getByRole('link', { name: '前往「设置 › 实验性」开启' })).toBeTruthy();
+        expect(screen.queryByText(/保存功能尚未开放/)).toBeNull();
+      } else if (expectDormant) {
+        expect(screen.getByText(/保存功能尚未开放/)).toBeTruthy();
+        expect(screen.queryByText(/保存改写前需要先开启「存档点」/)).toBeNull();
+      } else {
+        expect(screen.queryByText(/保存功能尚未开放/)).toBeNull();
+        expect(screen.queryByText(/保存改写前需要先开启「存档点」/)).toBeNull();
+      }
+    },
+  );
+
+  it('clears both capability bits, drops the auto-point promise, disables confirm, and shows the settings link after a live needs_restore_points save error', async () => {
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/sessions/ses_demo') return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+      if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          blocks: [SAMPLE_BLOCKS[3]],
+          count: 1,
+          next_offset: null,
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          id: 'blk_u1',
+          kind: 'user',
+          parts: [{ type: 'text', role: 'user', editable: true, text: 'First user question' }],
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/preview-edit') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          tokens: 400,
+          cost_usd: 0.01,
+          warnings: [],
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/save') {
+        return jsonResponse({ ok: false, code: 'needs_restore_points' }, 409);
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    renderEditor();
+    const box = await screen.findByRole('textbox', { name: '改后文字' });
+    fireEvent.change(box, { target: { value: 'Updated before toggle flipped off' } });
+
+    await waitFor(() => {
+      const trigger = document.querySelector('[data-context-save-trigger]') as HTMLButtonElement | null;
+      expect(trigger?.disabled).toBe(false);
+    });
+    fireEvent.click(document.querySelector('[data-context-save-trigger]') as HTMLButtonElement);
+    await screen.findByText(/会先自动存一个存档点/);
+
+    // Submit save -> backend returns live needs_restore_points (restore points turned off in another tab).
+    fireEvent.click(document.querySelector('[data-context-save-confirm]') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(screen.queryByText(/会先自动存一个存档点/)).toBeNull();
+    });
+    const dialog = document.querySelector('[data-context-save-dialog]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain('保存改写前需要先开启「存档点」');
+    expect(dialog.textContent).toContain('前往「设置 › 实验性」开启');
+    expect(dialog.textContent).not.toContain('保存功能尚未开放');
+    expect((document.querySelector('[data-context-save-confirm]') as HTMLButtonElement).disabled).toBe(true);
+    expect((document.querySelector('[data-context-save-trigger]') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('refreshes restore_points_enabled and save_enabled capabilities when loading block detail', async () => {
+    let detailCaps = { restore_points_enabled: true, save_enabled: true };
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/sessions/ses_demo') return jsonResponse({ id: 'ses_demo', title: '竞品调研' });
+      if (path === '/api/sessions/ses_demo/context-rewrite/list') {
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          restore_points_enabled: true,
+          save_enabled: true,
+          blocks: [SAMPLE_BLOCKS[3], SAMPLE_BLOCKS[4]],
+          count: 2,
+          next_offset: null,
+        });
+      }
+      if (path === '/api/sessions/ses_demo/context-rewrite/detail') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id?: string };
+        return jsonResponse({
+          ok: true,
+          base_head: 'head_1',
+          version_id: 'v1',
+          ...detailCaps,
+          id: body.id ?? 'blk_u1',
+          kind: body.id === 'blk_a1' ? 'assistant' : 'user',
+          parts: [
+            {
+              type: 'text',
+              role: body.id === 'blk_a1' ? 'assistant' : 'user',
+              editable: true,
+              text: body.id === 'blk_a1' ? 'Original assistant reply' : 'First user question',
+            },
+          ],
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+
+    renderEditor();
+    await screen.findByDisplayValue('First user question');
+    expect(screen.getByText(/改完需点顶部「保存并生效」/)).toBeTruthy();
+
+    // Capabilities change server-side before selecting another block -> detail refreshes them immediately.
+    detailCaps = { restore_points_enabled: false, save_enabled: false };
+    fireEvent.click(document.querySelector('[data-ctx-row="blk_a1"]') as HTMLButtonElement);
+    await screen.findByDisplayValue('Original assistant reply');
+    await screen.findByText(/保存改写前需要先开启「存档点」/);
+    expect(screen.getByText(/保存前请先在「设置 › 实验性」开启「存档点」/)).toBeTruthy();
+    expect(screen.queryByText(/保存功能尚未开放/)).toBeNull();
   });
 });

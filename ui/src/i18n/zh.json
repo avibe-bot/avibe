@@ -3782,6 +3782,7 @@
         "assistantReasoningNote": "改助手回复会同时去掉它的推理记录（模型的思考），这是正常的。",
         "paneCostHint": "这块之后的内容下一轮要重新读；改完需点顶部「保存并生效」才会写入会话。",
         "paneCostHintDormant": "这块之后的内容下一轮要重新读；保存功能尚未开放，现在可以先试改，预览重读费用。",
+        "paneCostHintNeedsRestorePoints": "这块之后的内容下一轮要重新读；保存前请先在「设置 › 实验性」开启「存档点」。",
         "moreActions": "更多操作",
         "phoneEditHint": "这块之后的内容下一轮要重新读；改完需点「保存并生效」才会写入会话。",
         "phoneToolDeleteHint": "删除会同时删除调用和结果。这块之后的内容下一轮要重新读。",

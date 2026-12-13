@@ -335,11 +335,12 @@ const DEMO_PLAN: ContextEditPlan = {
 
 function editorFixtures(
   detail: ContextRewriteDetailResponse,
-  options: { running?: boolean; saveEnabled?: boolean } = {},
+  options: { running?: boolean; saveEnabled?: boolean; restorePointsEnabled?: boolean } = {},
 ) {
   const sid = options.running ? RUNNING_SESSION_ID : SESSION_ID;
   const title = options.running ? '定价对比整理' : '竞品调研';
-  const saveEnabled = options.saveEnabled ?? false;
+  const restorePointsEnabled = options.restorePointsEnabled ?? true;
+  const saveEnabled = restorePointsEnabled ? (options.saveEnabled ?? false) : false;
   return settingsFixtures({
     '/api/settings/experimental/context-rewrite': { enabled: true },
     [`/api/sessions/${sid}`]: session(sid, 'proj_avibe', title),
@@ -348,13 +349,15 @@ function editorFixtures(
         status: 409,
         headers: { 'Content-Type': 'application/json' },
       })
-      : { ...LIST_RESPONSE, save_enabled: saveEnabled },
+      : { ...LIST_RESPONSE, restore_points_enabled: restorePointsEnabled, save_enabled: saveEnabled },
     [`POST /api/sessions/${sid}/context-rewrite/detail`]: {
       ...detail,
+      restore_points_enabled: restorePointsEnabled,
       save_enabled: saveEnabled,
     },
     [`POST /api/sessions/${sid}/context-rewrite/preview-edit`]: {
       ...PREVIEW_RESPONSE,
+      restore_points_enabled: restorePointsEnabled,
       save_enabled: saveEnabled,
     },
   });
@@ -595,6 +598,23 @@ const designFrames: FrameSpec[] = frames([
     ),
   },
   {
+    name: 'desktop-context-needs-restore-points',
+    title: '桌面 · 上下文编辑器 · 未开启「存档点」（提示开启存档点，不显示尚未开放）',
+    width: 1440,
+    height: 900,
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT, { restorePointsEnabled: false, saveEnabled: false }),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage
+        defaultSelectedId="blk_a1"
+        defaultPlan={DEMO_PLAN}
+      />,
+    ),
+  },
+  {
     name: 'desktop-context-stale',
     title: '桌面 · 上下文编辑器 · 保存被拒（会话有新消息，保留未保存修改）',
     width: 1440,
@@ -793,6 +813,19 @@ const designFrames: FrameSpec[] = frames([
         defaultSaveConfirmOpen
         defaultAutoPointPreviewName="改写前 · 今天 02:31"
       />,
+    ),
+  },
+  {
+    name: 'phone-context-needs-restore-points',
+    title: '手机 · 上下文改写 · 未开启「存档点」（底部条提示开启存档点，不显示尚未开放）',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT, { restorePointsEnabled: false, saveEnabled: false }),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage defaultPlan={DEMO_PLAN} />,
     ),
   },
   {

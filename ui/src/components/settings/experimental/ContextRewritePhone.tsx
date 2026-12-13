@@ -373,6 +373,7 @@ export interface PhoneSaveBarProps {
   costLine: string;
   stale: boolean;
   canSave: boolean;
+  restorePointsEnabled: boolean;
   saveEnabled: boolean;
   onDiscard: () => void;
   onRefresh: () => void;
@@ -385,6 +386,7 @@ export const PhoneSaveBar: React.FC<PhoneSaveBarProps> = ({
   costLine,
   stale,
   canSave,
+  restorePointsEnabled,
   saveEnabled,
   onDiscard,
   onRefresh,
@@ -450,11 +452,18 @@ export const PhoneSaveBar: React.FC<PhoneSaveBarProps> = ({
       >
         {costLine}
       </p>
-      {!saveEnabled && (
+      {!restorePointsEnabled ? (
+        <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] leading-snug text-gold-ink">
+          <span>{t('settings.experimental.contextRewrite.errors.needsRestorePoints')}</span>
+          <Link to="/settings/experimental" className="font-medium text-cyan-ink hover:underline">
+            {t('settings.experimental.contextRewrite.openExperimentalSettings')}
+          </Link>
+        </p>
+      ) : !saveEnabled ? (
         <p className="mt-1 text-[11.5px] leading-snug text-muted">
           {t('settings.experimental.contextRewrite.saveDormantNote')}
         </p>
-      )}
+      ) : null}
       <div className="mt-3 flex gap-2.5">
         <Button
           type="button"
@@ -665,6 +674,7 @@ export interface PhoneEditSheetProps {
   partEdits: Readonly<Record<number, string>>;
   deleted: boolean;
   readOnly: boolean;
+  restorePointsEnabled: boolean;
   saveEnabled: boolean;
   onEditPart: (partIndex: number, nextText: string, originalText: string) => void;
   onClose: () => void;
@@ -676,6 +686,7 @@ export const PhoneEditSheet: React.FC<PhoneEditSheetProps> = ({
   partEdits,
   deleted,
   readOnly,
+  restorePointsEnabled,
   saveEnabled,
   onEditPart,
   onClose,
@@ -786,9 +797,11 @@ export const PhoneEditSheet: React.FC<PhoneEditSheetProps> = ({
           </p>
         )}
         <SheetHint>
-          {saveEnabled
-            ? t('settings.experimental.contextRewrite.phoneEditHint')
-            : t('settings.experimental.contextRewrite.paneCostHintDormant')}
+          {!restorePointsEnabled
+            ? t('settings.experimental.contextRewrite.paneCostHintNeedsRestorePoints')
+            : saveEnabled
+              ? t('settings.experimental.contextRewrite.phoneEditHint')
+              : t('settings.experimental.contextRewrite.paneCostHintDormant')}
         </SheetHint>
       </div>
     </PhoneSheet>
@@ -1094,6 +1107,7 @@ export const PhoneInsertSheet: React.FC<PhoneInsertSheetProps> = ({
 export interface PhoneInsertEditSheetProps {
   insert: PendingInsert;
   readOnly: boolean;
+  restorePointsEnabled: boolean;
   saveEnabled: boolean;
   onChangeText: (text: string) => void;
   onRemove: () => void;
@@ -1104,6 +1118,7 @@ export interface PhoneInsertEditSheetProps {
 export const PhoneInsertEditSheet: React.FC<PhoneInsertEditSheetProps> = ({
   insert,
   readOnly,
+  restorePointsEnabled,
   saveEnabled,
   onChangeText,
   onRemove,
@@ -1167,9 +1182,11 @@ export const PhoneInsertEditSheet: React.FC<PhoneInsertEditSheetProps> = ({
         </div>
       )}
       <SheetHint>
-        {saveEnabled
-          ? t('settings.experimental.contextRewrite.phoneEditHint')
-          : t('settings.experimental.contextRewrite.paneCostHintDormant')}
+        {!restorePointsEnabled
+          ? t('settings.experimental.contextRewrite.paneCostHintNeedsRestorePoints')
+          : saveEnabled
+            ? t('settings.experimental.contextRewrite.phoneEditHint')
+            : t('settings.experimental.contextRewrite.paneCostHintDormant')}
       </SheetHint>
     </PhoneSheet>
   );

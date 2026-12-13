@@ -442,6 +442,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
       )
       .then((res) => {
         if (controller.signal.aborted || !mountedRef.current) return;
+        setRestorePointsEnabled(res.restore_points_enabled);
+        setSaveEnabled(res.save_enabled);
         setSearchState({
           query: debouncedQuery,
           baseHead,
@@ -500,6 +502,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         ) {
           return;
         }
+        setRestorePointsEnabled(res.restore_points_enabled);
+        setSaveEnabled(res.save_enabled);
         setSearchState((prev) => {
           if (!prev || prev.query !== debouncedQuery || prev.baseHead !== requestBaseHead) return prev;
           const seen = new Set(prev.blocks.map((block) => block.id));
@@ -557,6 +561,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
       ) {
         return;
       }
+      setRestorePointsEnabled(res.restore_points_enabled);
+      setSaveEnabled(res.save_enabled);
       setBlocks((prev) => {
         const seen = new Set(prev.map((block) => block.id));
         return [...prev, ...res.blocks.filter((block) => !seen.has(block.id))];
@@ -714,6 +720,8 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
       .then((res) => {
         if (controller.signal.aborted || !mountedRef.current) return;
         setDetailState({ id: activeBlock.id, baseHead, detail: res, errorCode: null });
+        setRestorePointsEnabled(res.restore_points_enabled);
+        setSaveEnabled(res.save_enabled);
       })
       .catch((cause) => {
         if (controller.signal.aborted || !mountedRef.current) return;
@@ -761,6 +769,10 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
           const code = cause instanceof ContextRewriteApiError ? cause.code : 'unavailable';
           if (code === 'stale_head') setStaleHead(true);
           if (code === 'busy') setRunningReadOnly(true);
+          if (code === 'needs_restore_points') {
+            setRestorePointsEnabled(false);
+            setSaveEnabled(false);
+          }
           setPreviewState({ key: previewRequestKey, preview: null, errorCode: code });
         });
     }, PREVIEW_DEBOUNCE_MS);
@@ -1032,6 +1044,10 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
       } else if (code === 'busy') {
         setRunningReadOnly(true);
         setSaveConfirmOpen(false);
+      } else if (code === 'needs_restore_points') {
+        setRestorePointsEnabled(false);
+        setSaveEnabled(false);
+        setSaveErrorCode(null);
       } else {
         setSaveErrorCode(code);
       }
@@ -1114,8 +1130,9 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     );
   }, [insertPrevNeighbour, t]);
 
+  const saveDormant = restorePointsEnabled && !saveEnabled;
   const canOpenSave =
-    saveEnabled && counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
+    restorePointsEnabled && saveEnabled && counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
 
   const resolvedTitle =
     sessionTitle
@@ -1185,6 +1202,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         <PhoneInsertEditSheet
           insert={activeInsert}
           readOnly={runningReadOnly}
+          restorePointsEnabled={restorePointsEnabled}
           saveEnabled={saveEnabled}
           onChangeText={(text) => {
             setPlan((prev) => updateInsertText(prev, activeInsert.tempId, text));
@@ -1273,6 +1291,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
         partEdits={blockEdits}
         deleted={blockDeleted}
         readOnly={runningReadOnly}
+        restorePointsEnabled={restorePointsEnabled}
         saveEnabled={saveEnabled}
         onEditPart={(partIndex, nextText, originalText) => {
           setPlan((prev) => setPartEdit(prev, activeBlock.id, partIndex, nextText, originalText));
@@ -1287,9 +1306,11 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     const onBack = undefined;
     const paneCostHint = staleHead
       ? ''
-      : saveEnabled
-        ? t('settings.experimental.contextRewrite.paneCostHint')
-        : t('settings.experimental.contextRewrite.paneCostHintDormant');
+      : !restorePointsEnabled
+        ? t('settings.experimental.contextRewrite.paneCostHintNeedsRestorePoints')
+        : saveDormant
+          ? t('settings.experimental.contextRewrite.paneCostHintDormant')
+          : t('settings.experimental.contextRewrite.paneCostHint');
 
     if (insertDraft) {
       const firstPos = isInsertFirstPosition(conversationBlocks, plan, insertDraft.afterId);
@@ -1559,7 +1580,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
                 }}
                 onLoadMore={() => void handleLoadMore()}
               />
-              {!runningReadOnly && counts.total === 0 && !staleHead && !saveEnabled && (
+              {!runningReadOnly && counts.total === 0 && !staleHead && saveDormant && (
                 <p className="px-5 pb-4 text-[12px] leading-relaxed text-muted">
                   {t('settings.experimental.contextRewrite.saveDormantNote')}
                 </p>
@@ -1575,6 +1596,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
             costLine={costLine ?? t('settings.experimental.contextRewrite.costMinimal')}
             stale={staleHead}
             canSave={canOpenSave}
+            restorePointsEnabled={restorePointsEnabled}
             saveEnabled={saveEnabled}
             onDiscard={handleDiscard}
             onRefresh={handleRefresh}
@@ -1777,12 +1799,12 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
             counts={counts}
             costLine={costLine}
             idleLine={
-              saveEnabled
-                ? t('settings.experimental.contextRewrite.meterIdle')
-                : t('settings.experimental.contextRewrite.saveDormantMeterNote')
+              saveDormant
+                ? t('settings.experimental.contextRewrite.saveDormantMeterNote')
+                : t('settings.experimental.contextRewrite.meterIdle')
             }
             dormantNote={
-              !saveEnabled
+              saveDormant
                 ? t('settings.experimental.contextRewrite.saveDormantNote')
                 : undefined
             }
