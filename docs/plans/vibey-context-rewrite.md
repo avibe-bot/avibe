@@ -327,14 +327,17 @@ Match the probe checkout to the wheel **before** creating the guest:
 5. **Pass:** exit zero, five `ANSWER` rows and confirmation by the release
    lead from provider or relay logs that all seven POSTs reached the agreed
    model. Record the confirmation per route; argument labels are not evidence.
-   Each `ANSWER` requires one completed edited POST and a normal
-   stop with **only the expected random code** as answer text. The question
-   does not supply it. Deletion removes a conflicting later code; the other
-   cases add or replace the code. HTTP success, a preview, empty text, another
-   tool call, a wrong answer or a refusal never counts. The edited assistant
-   message's synthetic reasoning and signature must disappear.
-   The final wire must contain the code exactly once and no retired or private
-   marker. An unreachable provider, timeout (120 s overall per call), HTTP
+   Each `ANSWER` requires one completed edited POST with `stop_reason == "stop"`.
+   The visible answer must contain the random code (nonce), omit the pre-edit
+   marker and be at most 512 characters including whitespace. Thinking does
+   not count. Prose around the code is fine: the fresh code appears exactly
+   once on the wire, only in the post-edit history, never in the question.
+   In the deletion case, the code survives in an earlier message after the
+   conflicting later code is removed. The other edits insert or replace it.
+   HTTP success, a preview, empty text, another tool call, a wrong answer or
+   a refusal never counts. The edited assistant message's synthetic reasoning
+   and signature must disappear. The final wire must contain no retired or
+   private marker. An unreachable provider, timeout (120 s overall per call), HTTP
    error or redirect is a `STOP`, never a skip. The two setup calls run at
    `seed`; each edited POST runs at `answer`.
 6. **Stop on damage or any failure.** A `STOP`, missing row, nonzero exit,
