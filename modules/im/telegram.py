@@ -1938,7 +1938,7 @@ class TelegramBot(BaseIMClient):
         else:
             return []
         effort = field_name == "reasoning_effort"
-        default = route_option_label(self._t, menu.default_option(field_name), effort=effort)
+        default = route_option_label(self._t, menu.default_option(field_name, model=draft.model), effort=effort)
         return [(default, None)] + [
             (route_option_label(self._t, option, effort=effort), option.value) for option in options
         ]

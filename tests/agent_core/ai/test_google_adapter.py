@@ -122,6 +122,12 @@ async def test_the_request_is_native_gemini_at_the_stream_endpoint() -> None:
 @pytest.mark.parametrize(
     ("model", "effort", "thinking"),
     [
+        ("models/gemini-4-hydrogen", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
+        ("gemini-4-neon", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
+        ("gemini-4-neon", None, {"includeThoughts": True}),
+        ("models/gemini-4-carbon", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
+        ("gemini-3.8-flash", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
+        ("models/gemini-2.5-pro", "xhigh", {"includeThoughts": True, "thinkingBudget": 24576}),
         ("gemini-4-argon", "high", {"includeThoughts": True, "thinkingLevel": "high"}),
         ("gemini-4-argon", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
         # Pro-class models refuse MINIMAL (measured on gemini-4-argon); Google's own Chat layer sends LOW.

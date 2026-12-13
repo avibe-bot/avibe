@@ -45,7 +45,7 @@ vi.mock('./CapabilityTabs', () => ({ CapabilityTabs: () => null }));
 type FakeCatalog = {
   models: string[];
   reasoningOptions?: Record<string, { value: string; label: string }[]>;
-  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]> }>;
+  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }>;
 };
 let modelCatalog: FakeCatalog = { models: [] };
 
@@ -176,6 +176,51 @@ describe('AgentsPage reasoning-effort labels', () => {
         return node as HTMLElement;
       });
       expect(within(refusedField).getByText(refusedLabel, { exact: true }).getAttribute('title')).toBeTruthy();
+    },
+  );
+
+  it.each([
+    { lng: 'zh' as const, activeLabel: '高', aliasLabel: '极高' },
+    { lng: 'en' as const, activeLabel: 'High', aliasLabel: 'Extra High' },
+  ])(
+    'localizes canonical aliased effort and truly refused alias in $lng while keeping raw id summary',
+    async ({ lng, activeLabel, aliasLabel }) => {
+      await i18n.changeLanguage(lng);
+      modelCatalog = {
+        models: ['gemini-4-carbon'],
+        reasoningOptions: {
+          'gemini-4-carbon': ['low', 'medium', 'high'].map((value) => ({ value, label: value })),
+        },
+        effortMenus: { 'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } } },
+      };
+
+      mountAgentsPage({ ...sampleAgent, reasoning_effort: 'xhigh' });
+      const effortField = await waitFor(() => {
+        const node = document.querySelector('[data-effort-field]') as HTMLElement | null;
+        expect(node).not.toBeNull();
+        return node as HTMLElement;
+      });
+      expect(within(effortField).getByRole('button', { name: activeLabel, exact: true }).className).toContain('bg-mint-soft');
+      expect(within(effortField).queryByRole('button', { name: aliasLabel, exact: true })).toBeNull();
+      expect(screen.getByText('gemini-4-carbon · high')).toBeTruthy();
+
+      // When both alias and target are omitted, the refused badge uses the localized saved alias label.
+      cleanup();
+      modelCatalog = {
+        models: ['gemini-4-carbon'],
+        reasoningOptions: {
+          'gemini-4-carbon': ['low', 'medium'].map((value) => ({ value, label: value })),
+        },
+        effortMenus: { 'gemini-4-carbon': { omitted: ['high', 'xhigh'], not_on: {}, aliases: { xhigh: 'high' } } },
+      };
+      mountAgentsPage({ ...sampleAgent, reasoning_effort: 'xhigh' });
+      const refusedField = await waitFor(() => {
+        const node = document.querySelector('[data-effort-field]') as HTMLElement | null;
+        expect(node).not.toBeNull();
+        return node as HTMLElement;
+      });
+      expect(within(refusedField).getByText(aliasLabel, { exact: true }).getAttribute('title')).toBeTruthy();
+      expect(screen.getByText('gemini-4-carbon · xhigh')).toBeTruthy();
     },
   );
 });

@@ -99,7 +99,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = (props) => {
       triggerLabel={triggerData.triggerLabel}
       currentModel={triggerData.currentModel}
       currentModelLabel={triggerData.currentModelLabel}
-      currentEffort={triggerData.currentEffort}
+      currentEffort={triggerData.displayedEffort}
       fastActive={triggerData.fastActive}
       fastUnconfirmed={triggerData.fastUnconfirmed}
       aria-haspopup="dialog"

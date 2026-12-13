@@ -6418,14 +6418,34 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # One request carries one token to every hop it may try: the one the backend writes for the hop it builds
         # the request on, the first. ``_effort_refused`` reads that same token from the request.
         primary = hops[0]
-        for effort in model.reasoning_efforts:
-            token = _sent_effort(backend, primary.source, primary.model_id, effort)
+        tokens = {
+            effort: _sent_effort(backend, primary.source, primary.model_id, effort)
+            for effort in model.reasoning_efforts
+        }
+        for effort, token in tokens.items():
             refusing = [hop.source.id for hop in hops if self._refuses_effort(hop.source, hop.model_id, token, now)]
             if refusing and len(refusing) == len(hops):
                 omitted.append(effort)
             elif refusing:
                 not_on[effort] = list(dict.fromkeys(refusing))
-        return {"omitted": omitted, "not_on": not_on}
+        menu = {"omitted": omitted, "not_on": not_on}
+        if (
+            backend == "vibey"
+            and primary.source.kind == "api_key"
+            and primary.source.vendor == "gemini"
+            and primary.source.protocol == "google"
+        ):
+            # Prefer the declared spelling matching the level/budget; otherwise keep the first.
+            # No token means no known control, not evidence that two custom values are equivalent.
+            representatives: dict[str, str] = {}
+            for effort, token in tokens.items():
+                if token is not None and (token not in representatives or effort == token):
+                    representatives[token] = effort
+            aliases = {effort: representatives[token] for effort, token in tokens.items()
+                       if token is not None and effort != representatives[token]}
+            if aliases:
+                menu["aliases"] = aliases
+        return menu
 
     def _effort_capable_hop_may_recover(
         self, backend: str, model_id: str, supply_channel: Any, request: Any

@@ -547,6 +547,23 @@ def _menu_entry(menu: dict, model: Optional[str]) -> Optional[dict]:
     return entry or next((entry for entry in cli._with_removed_entries(menu) if entry.get("value") == model), None)
 
 
+def _accepted_efforts(entry: Mapping[str, Any]) -> set[str]:
+    """Offered reasoning efforts plus valid alias spellings that map to one."""
+    offered = {
+        effort
+        for effort in (entry.get("reasoning_efforts") or ())
+        if isinstance(effort, str) and effort
+    }
+    aliases = entry.get("effort_aliases")
+    if isinstance(aliases, Mapping):
+        offered.update(
+            alias
+            for alias, target in aliases.items()
+            if isinstance(alias, str) and alias and isinstance(target, str) and target in offered
+        )
+    return offered
+
+
 def _check_session_route(
     menu: dict,
     *,
@@ -605,8 +622,9 @@ def _check_session_route(
         target_model = model
     entry = cli._menu_entry(menu, target_model)
     allowed = list(entry.get("reasoning_efforts") or []) if entry else None
+    accepted = _accepted_efforts(entry) if entry else None
     if reasoning_effort:
-        if allowed is not None and reasoning_effort not in allowed and (allowed or authoritative):
+        if allowed is not None and accepted is not None and reasoning_effort not in accepted and (allowed or authoritative):
             message = (
                 f"reasoning effort '{reasoning_effort}' is not offered for model '{target_model}'"
                 + (f"; it offers {', '.join(allowed)}" if allowed else "; it takes none")
@@ -621,7 +639,7 @@ def _check_session_route(
                 )
             notes.append(message)
         writes["reasoning_effort"] = reasoning_effort
-    elif model and current.get("reasoning_effort") and allowed is not None and current["reasoning_effort"] not in allowed:
+    elif model and current.get("reasoning_effort") and accepted is not None and current["reasoning_effort"] not in accepted:
         writes["reasoning_effort"] = None
         notes.append(
             f"reasoning effort '{current['reasoning_effort']}' is not offered for '{model}', so it was cleared and the "

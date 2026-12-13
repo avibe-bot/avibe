@@ -111,6 +111,7 @@ def cmd_agent_default(args):
 def _agent_models_current(agent, options: dict) -> dict:
     """Echo an Agent's currently-set model/effort and whether they remain valid."""
     from vibe import cli
+    from vibe.cli_session import _accepted_efforts
 
     by_value = {entry.get("value"): entry for entry in cli._with_removed_entries(options)}
     model = agent.model
@@ -126,7 +127,7 @@ def _agent_models_current(agent, options: dict) -> dict:
     model_known: bool | None = (resolved in by_value) if model else None
     effort_valid: bool | None = None
     if effort and model and model_known:
-        effort_valid = effort in (by_value[resolved].get("reasoning_efforts") or [])
+        effort_valid = effort in _accepted_efforts(by_value[resolved])
     valid = not (model_known is False or effort_valid is False)
     return {
         "model": model,
@@ -241,6 +242,7 @@ def _catalog_mismatches(
     is not checked here, keeping the commands fast; ``vibe agent models`` is the place for the full OpenCode check.
     """
     from vibe import api, cli
+    from vibe.cli_session import _accepted_efforts
 
     if backend == "opencode" or (not model and not reasoning_effort):
         return [], False
@@ -265,7 +267,7 @@ def _catalog_mismatches(
         )
     if reasoning_effort:
         if model and not model_unknown:
-            allowed = set(by_value[model].get("reasoning_efforts") or [])
+            allowed = _accepted_efforts(by_value[model])
             # An authoritative model that lists no efforts takes none.
             constrained = bool(allowed) or authoritative
             message = f"reasoning_effort '{reasoning_effort}' is not valid for model '{model}'"
@@ -274,7 +276,7 @@ def _catalog_mismatches(
             # (Codex efforts are backend-wide; Claude's widest set still lives in some model)
             allowed = set()
             for entry in by_value.values():
-                allowed.update(entry.get("reasoning_efforts") or [])
+                allowed.update(_accepted_efforts(entry))
             constrained = bool(allowed)
             message = f"reasoning_effort '{reasoning_effort}' is not valid for backend '{backend}'"
         if constrained and reasoning_effort not in allowed:

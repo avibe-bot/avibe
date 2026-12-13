@@ -19,6 +19,7 @@ vi.mock('react-i18next', () => ({
 vi.mock('../../lib/modelLabelMemory', () => ({
   useRememberedModelLabel: () => null,
   useRememberedFastModel: () => null,
+  useRememberedEffortMenus: () => undefined,
 }));
 
 vi.mock('./AgentRoutePickerMenu', () => ({

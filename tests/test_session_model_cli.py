@@ -397,3 +397,108 @@ def test_agent_run_model_change_clears_only_inherited_incompatible_effort(
     assert run["model"] == model and run["reasoning_effort"] == expected_effort
     assert any(default_effort in note and "cleared" in note for note in payload.get("warnings", [])) == incompatible
     assert cli._agent_store().get(agent.name).reasoning_effort == default_effort
+
+
+def test_saved_effort_alias_stays_valid_across_agent_models_and_session_checks(monkeypatch, tmp_path, capsys):
+    """A saved duplicate spelling listed in ``effort_aliases`` stays valid without adding duplicate options or changing copy."""
+    engine = _setup(monkeypatch, tmp_path)
+    aliased_menu = {
+        "ok": True,
+        "backend": "vibey",
+        "mode": "hub",
+        "source": "model_hub",
+        "live": True,
+        "authoritative": True,
+        "models": [
+            {
+                "value": "gemini-4-carbon",
+                "label": "Gemini 4 Carbon",
+                "reasoning_efforts": ["low", "medium", "high"],
+                "effort_aliases": {"xhigh": "high"},
+            },
+            {
+                "value": "gemini-4-carbon-refused",
+                "label": "Gemini 4 Carbon Refused",
+                "reasoning_efforts": ["low", "medium"],
+            },
+            {
+                "value": "gpt-6.1-sol",
+                "label": "GPT 6.1 Sol",
+                "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+            },
+        ],
+    }
+    monkeypatch.setattr(api, "route_menu_options", lambda backend, **kwargs: aliased_menu)
+    monkeypatch.setattr(api, "agent_model_options", lambda backend, **kwargs: aliased_menu)
+
+    # 1. `vibe agent models <name>` considers a saved valid alias valid, keeps the saved spelling,
+    #    does not add duplicates to listed efforts, and still rejects a refused alias.
+    cli._agent_store().create(name="carbon-alias", backend="vibey", model="gemini-4-carbon", reasoning_effort="xhigh")
+    cli._agent_store().create(
+        name="carbon-refused", backend="vibey", model="gemini-4-carbon-refused", reasoning_effort="xhigh"
+    )
+    code, valid_payload = _run(cli.cmd_agent_models, ["agent", "models", "carbon-alias"], capsys)
+    assert code == 0, valid_payload
+    assert valid_payload["current"] == {
+        "model": "gemini-4-carbon",
+        "reasoning_effort": "xhigh",
+        "model_known": True,
+        "reasoning_effort_valid": True,
+        "valid": True,
+    }
+    carbon_row = next(row for row in valid_payload["models"] if row["value"] == "gemini-4-carbon")
+    assert carbon_row["reasoning_efforts"] == ["low", "medium", "high"]
+
+    code, refused_payload = _run(cli.cmd_agent_models, ["agent", "models", "carbon-refused"], capsys)
+    assert code == 0, refused_payload
+    assert refused_payload["current"]["reasoning_effort_valid"] is False
+    assert refused_payload["current"]["valid"] is False
+
+    # 2. `_catalog_mismatches` accepts valid aliases (model-specific and backend-wide) and keeps error copy intact.
+    assert cli._catalog_mismatches("vibey", "gemini-4-carbon", "xhigh") == ([], True)
+    assert cli._catalog_mismatches("vibey", None, "xhigh") == ([], True)
+    assert cli._catalog_mismatches("vibey", "gemini-4-carbon", "max") == (
+        ["reasoning_effort 'max' is not valid for model 'gemini-4-carbon'"],
+        True,
+    )
+    assert cli._catalog_mismatches("vibey", "gemini-4-carbon-refused", "xhigh") == (
+        ["reasoning_effort 'xhigh' is not valid for model 'gemini-4-carbon-refused'"],
+        True,
+    )
+
+    # 3. `vibe session update` keeps a saved alias across a model switch to an aliasing model, accepts explicit alias,
+    #    keeps invalid-effort error copy/allowed list duplicate-free, and refuses/clears when the alias is omitted.
+    _seed(engine, "sesalias", backend="vibey", model="gpt-6.1-sol", effort="xhigh")
+    code, switched = _update(capsys, "sesalias", "--model", "gemini-4-carbon")
+    assert code == 0, switched
+    assert _row(engine, "sesalias") == ("gemini-4-carbon", "xhigh", None)
+    assert not switched.get("notes")
+
+    code, explicit = _update(capsys, "sesalias", "--reasoning-effort", "xhigh")
+    assert code == 0, explicit
+    assert _row(engine, "sesalias") == ("gemini-4-carbon", "xhigh", None)
+
+    status, err = _update(capsys, "sesalias", "--reasoning-effort", "max")
+    assert status == 1 and err["code"] == "session_effort_unavailable"
+    assert err["error"] == "reasoning effort 'max' is not offered for model 'gemini-4-carbon'; it offers low, medium, high"
+    assert err["details"]["allowed"] == ["low", "medium", "high"]
+
+    status, refused_err = _update(capsys, "sesalias", "--model", "gemini-4-carbon-refused", "--reasoning-effort", "xhigh")
+    assert status == 1 and refused_err["code"] == "session_effort_unavailable"
+
+    code, cleared = _update(capsys, "sesalias", "--model", "gemini-4-carbon-refused")
+    assert code == 0, cleared
+    assert _row(engine, "sesalias") == ("gemini-4-carbon-refused", None, None)
+    assert any("'xhigh' is not offered" in note for note in cleared["notes"])
+
+    # 4. `vibe agent run` keeps an Agent's inherited alias when overriding to a model that aliases it.
+    cli._agent_store().create(name="sol-alias", backend="vibey", model="gpt-6.1-sol", reasoning_effort="xhigh")
+    with patch.object(lent, "model_hub_service", SimpleNamespace(read_agent_sources=_read_agent_sources)):
+        code, run_payload = _run(
+            cli.cmd_agent_run,
+            ["agent", "run", "--agent", "sol-alias", "--model", "gemini-4-carbon", "--no-callback", "--message", "hi"],
+            capsys,
+        )
+    assert code == 0, run_payload
+    assert _row(engine, run_payload["run"]["session_id"]) == ("gemini-4-carbon", "xhigh", None)
+    assert not run_payload.get("warnings")

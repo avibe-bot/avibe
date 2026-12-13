@@ -6,8 +6,8 @@ import { ApiError, type ApiContextType } from '../context/ApiContext';
 import {
   directTrialCatalogModels,
   fetchBackendFastModels,
-  fetchBackendModelLabels,
   fetchBackendModels,
+  fetchBackendPickerSummary,
   loadBackendModelsWithRefresh,
   modelOptionLabel,
   readHubBackendModels,
@@ -239,6 +239,47 @@ describe('fetchBackendModels in gateway mode', () => {
     expect(result.effortMenus).toEqual({ 'gpt-6-astra': { omitted: ['ultra'], not_on: { xhigh: ['src_relaygpt1'] } } });
     // A model with no evidence is offered exactly what its row declares.
     expect(resolveEffortOptions('vibey', 'grok-4.6', result.reasoningOptions)).toEqual(['low', 'high']);
+  });
+
+  it('omits duplicate wire spellings from effort_menu.aliases while keeping distinct tiers and prototype-safe lookups', async () => {
+    const api = {
+      readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue(
+        hubAgent('vibey', {
+          catalog_models: [
+            {
+              ...model('gemini-4-carbon', { supports_reasoning: true, reasoning_efforts: ['low', 'medium', 'high', 'xhigh'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+            },
+            {
+              ...model('gemini-4-flash', { supports_reasoning: true, reasoning_efforts: ['none', 'minimal', 'low', 'medium', 'high'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: { none: 'minimal' } },
+            },
+            {
+              ...model('gemini-4-neon', { supports_reasoning: true, reasoning_efforts: ['low', 'medium', 'high', 'xhigh'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+            },
+            {
+              ...model('gpt-6-astra', { supports_reasoning: true, reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: { max: 'high' } },
+            },
+            {
+              ...model('proto-safe', { supports_reasoning: true, reasoning_efforts: ['constructor', 'toString', 'high'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: {} },
+            },
+          ],
+        }),
+      ),
+    } as unknown as ApiContextType;
+
+    const result = await fetchBackendModels(api, 'vibey');
+
+    expect(resolveEffortOptions('vibey', 'gemini-4-carbon', result.reasoningOptions)).toEqual(['low', 'medium', 'high']);
+    expect(resolveEffortOptions('vibey', 'gemini-4-flash', result.reasoningOptions)).toEqual(['minimal', 'low', 'medium', 'high']);
+    expect(resolveEffortOptions('vibey', 'gemini-4-neon', result.reasoningOptions)).toEqual(['low', 'medium', 'high']);
+    expect(resolveEffortOptions('vibey', 'gpt-6-astra', result.reasoningOptions)).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(resolveEffortOptions('vibey', 'proto-safe', result.reasoningOptions)).toEqual(['constructor', 'toString', 'high']);
+    expect(result.effortMenus?.['gemini-4-carbon']).toEqual({ omitted: [], not_on: {}, aliases: { xhigh: 'high' } });
+    expect(result.effortMenus?.['gemini-4-neon']).toEqual({ omitted: [], not_on: {}, aliases: { xhigh: 'high' } });
   });
 
   it('tells an unread Model Hub from a confirmed Direct answer, so a Hub answer is replaced only by an answer', async () => {
@@ -637,10 +678,12 @@ describe('direct assistant_trial catalog', () => {
     expect(readOpencodeOptionsForModelPicker).not.toHaveBeenCalled();
 
     // Closed pickers read persisted display labels; Hub-only and fast-tier reads ignore direct trial catalogs.
-    await expect(fetchBackendModelLabels(api, 'acp_kimi')).resolves.toEqual({
-      'kimi-k2': 'Kimi K2',
-      'kimi-fast': 'Kimi Fast',
-      constructor: 'Constructor Safe',
+    await expect(fetchBackendPickerSummary(api, 'acp_kimi')).resolves.toMatchObject({
+      labels: {
+        'kimi-k2': 'Kimi K2',
+        'kimi-fast': 'Kimi Fast',
+        constructor: 'Constructor Safe',
+      },
     });
     await expect(fetchBackendFastModels(api, 'acp_kimi')).resolves.toEqual({ offered: [], unconfirmed: [] });
     await expect(readHubBackendModels(api, 'acp_kimi')).resolves.toBeNull();
@@ -663,7 +706,7 @@ describe('direct assistant_trial catalog', () => {
     expect(result.effortMenus).toBeUndefined();
     expect(result.hubUnread).toBeUndefined();
     expect(resolveEffortOptions('acp_goose', null, result.reasoningOptions)).toEqual([]);
-    await expect(fetchBackendModelLabels(api, 'acp_goose')).resolves.toEqual({});
+    await expect(fetchBackendPickerSummary(api, 'acp_goose')).resolves.toMatchObject({ labels: {} });
   });
 
   it('ignores non-trial direct replies and backend mismatches', () => {

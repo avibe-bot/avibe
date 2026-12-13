@@ -26,6 +26,7 @@ import { copyTextToClipboard } from '../../lib/utils';
 import { PlatformIcon } from '../visual';
 import { RoutingConfigPanel } from '../shared/RoutingConfigPanel';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
+import { useAllKnownEffortMenus } from '../../lib/modelLabelMemory';
 import { scopeSettingsChange, USER_SCOPE_FIELDS } from '../../lib/scopeSettingsPatch';
 import { startVisibleTicker } from '../../lib/useVisibleNow';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
@@ -446,6 +447,7 @@ export const UserList: React.FC = () => {
   const { capabilities } = useInstanceAuthorization();
   const canManageAccessMembers = capabilities.can_manage_access_members;
   const { t } = useTranslation();
+  const knownEffortMenusByBackend = useAllKnownEffortMenus();
   const api = useApi();
   const { showToast } = useToast();
   const [savingRows, setSavingRows] = useState<Record<string, number>>({});
@@ -729,7 +731,7 @@ export const UserList: React.FC = () => {
               const initials = getInitials(userConfig.display_name, u.userId);
               const displayName = displayNameForUser(u);
               const metaPrefix = userConfig.enabled
-                ? scopeRouteSummary(userConfig.routing, agentByName, defaultAgentName, t)
+                ? scopeRouteSummary(userConfig.routing, agentByName, defaultAgentName, t, knownEffortMenusByBackend)
                 : t('userList.disabled');
               const saving = (savingRows[u.key] || 0) > 0;
 

@@ -66,8 +66,9 @@ vi.mock('../../context/ApiContext', async (importOriginal) => ({
 // What the catalog answers for this render. A Hub catalog states one entry per
 // model, so a test can say "this model has no efforts" the same way the server
 // does — and an empty default keeps the backend fallback in play.
+let catalogModels: string[] | null = null;
 let catalogReasoning: Record<string, { value: string; label: string }[]> = {};
-let catalogMenus: Record<string, { omitted: string[]; not_on: Record<string, string[]> }> = {};
+let catalogMenus: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }> = {};
 let catalogLabels: Record<string, string> = {};
 // The models a Hub catalog asks for their vendor's fast tier on, and those whose
 // last fast response did not confirm it ran.
@@ -91,7 +92,7 @@ vi.mock('../../lib/backendModels', async (importOriginal) => {
         models: string[];
         modelLabels?: Record<string, string>;
         reasoningOptions?: Record<string, { value: string; label: string }[]>;
-        effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]> }>;
+        effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }>;
         fastModels?: string[];
         fastUnconfirmed?: string[];
         hubUnread?: true;
@@ -110,7 +111,7 @@ vi.mock('../../lib/backendModels', async (importOriginal) => {
         );
       }
       const answer = () => onLoaded({
-        models: ['sonnet', 'opus'],
+        models: catalogModels ?? ['sonnet', 'opus'],
         modelLabels: catalogLabels,
         reasoningOptions: catalogReasoning,
         // As the real loader answers: only a Hub catalog carries effort menus.
@@ -242,6 +243,7 @@ describe('AgentRoutePicker', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     cleanup();
+    catalogModels = null;
     catalogReasoning = {};
     catalogMenus = {};
     catalogLabels = {};
@@ -714,6 +716,7 @@ describe('AgentRoutePicker', () => {
 describe('AgentRoutePicker compact presentation', () => {
   afterEach(() => {
     cleanup();
+    catalogModels = null;
     catalogReasoning = {};
     catalogMenus = {};
     catalogFast = [];
@@ -959,6 +962,198 @@ describe('AgentRoutePicker compact presentation', () => {
       .toBe('chat.picker.effortNotOn:relay-gpt');
     expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.medium' }).getAttribute('title')).toBeNull();
   });
+
+  it('shows one active choice for an aliased saved effort without refusal, across compact, columns, and inherited routes', async () => {
+    hubMode = 'hub';
+    catalogReasoning = {
+      sonnet: [
+        { value: 'low', label: 'low' },
+        { value: 'medium', label: 'medium' },
+        { value: 'high', label: 'high' },
+      ],
+    };
+    catalogMenus = { sonnet: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } } };
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+
+    // 1. Explicit route holding saved `xhigh` (compact): only `high` is active, no duplicate `xhigh`, no refusal.
+    // Both closed/opened trigger and menu display canonical `high` once the menu is known.
+    const { unmount } = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          value={{ agent_name: 'claude', agent_backend: 'claude', model: 'sonnet', reasoning_effort: 'xhigh' }}
+          agents={[agent({ model: 'sonnet', reasoning_effort: 'xhigh' })]}
+          onChange={onChange}
+        />
+      </MemoryRouter>,
+    );
+    await openMenu(user);
+    expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.high');
+    expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.high' }).getAttribute('aria-checked')).toBe('true');
+    expect(effortGroup().queryByRole('radio', { name: /xhigh/ })).toBeNull();
+    expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
+    // Clicking the current model again preserves raw `xhigh` without clearing or rewriting.
+    await user.click(screen.getByRole('button', { name: 'sonnet' }));
+    expect(onChange).toHaveBeenCalledWith({ model: 'sonnet' });
+    // Closing keeps canonical `high` on the closed trigger; re-opening after the route gains
+    // distinct `xhigh` restores `xhigh` on both trigger and menu because raw state was never mutated.
+    await user.keyboard('{Escape}');
+    expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.high');
+    catalogReasoning = {
+      sonnet: [
+        { value: 'low', label: 'low' },
+        { value: 'medium', label: 'medium' },
+        { value: 'high', label: 'high' },
+        { value: 'xhigh', label: 'xhigh' },
+      ],
+    };
+    catalogMenus = { sonnet: { omitted: [], not_on: {} } };
+    await openMenu(user);
+    expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.xhigh');
+    expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
+    unmount();
+
+    // Restore aliased Carbon-like menu for subsequent assertions.
+    catalogReasoning = {
+      sonnet: [
+        { value: 'low', label: 'low' },
+        { value: 'medium', label: 'medium' },
+        { value: 'high', label: 'high' },
+      ],
+    };
+    catalogMenus = { sonnet: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } } };
+
+    // 2. Inherited global-default route (columns): `defaultRoute` carries `xhigh` -> highlights `high`, no refusal.
+    const onDefaultChange = vi.fn();
+    const { unmount: unmountCols } = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          value={{}}
+          defaultLabel="Default · claude"
+          defaultRoute={{ agent_name: 'claude', agent_backend: 'claude', model: 'sonnet', reasoning_effort: 'xhigh' }}
+          isDefaultRoute
+          agents={[agent({ model: 'sonnet', reasoning_effort: 'xhigh' })]}
+          onChange={onDefaultChange}
+        />
+      </MemoryRouter>,
+    );
+    await openMenu(user);
+    expect(effortColumn().getByRole('button', { name: 'chat.picker.effortOptions.high' }).className).toContain('text-cyan-ink');
+    expect(effortColumn().queryByRole('button', { name: /xhigh/ })).toBeNull();
+    expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
+    expect(onDefaultChange).not.toHaveBeenCalled();
+    unmountCols();
+
+    // 3. Explicit-agent session with null effort inheriting Agent `xhigh` -> Default names canonical `high`.
+    const { unmount: unmountInherited } = render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          value={{ agent_name: 'claude', agent_backend: 'claude', model: 'sonnet', reasoning_effort: null }}
+          agents={[agent({ model: 'sonnet', reasoning_effort: 'xhigh' })]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    await openMenu(user);
+    expect(
+      effortGroup().getByRole('radio', { name: 'chat.picker.effortDefaultNamed' }).getAttribute('aria-checked'),
+    ).toBe('true');
+    expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
+    unmountInherited();
+
+    // 4. True refusal on both alias and target still renders the gold refusal treatment.
+    catalogReasoning = { sonnet: [{ value: 'low', label: 'low' }, { value: 'medium', label: 'medium' }] };
+    catalogMenus = { sonnet: { omitted: ['high', 'xhigh'], not_on: {}, aliases: { xhigh: 'high' } } };
+    render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          presentation="compact"
+          value={{ agent_name: 'claude', agent_backend: 'claude', model: 'sonnet', reasoning_effort: 'xhigh' }}
+          agents={[agent({ model: 'sonnet', reasoning_effort: 'xhigh' })]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    await openMenu(user);
+    expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
+  });
+
+  it('preserves raw xhigh across GPT -> Carbon -> GPT pointer round-trip and clears only on incompatible models', async () => {
+    try {
+      hubMode = 'hub';
+      catalogModels = ['gpt-6-astra', 'gemini-4-carbon', 'gemini-basic'];
+      catalogReasoning = {
+        'gpt-6-astra': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+          { value: 'xhigh', label: 'xhigh' },
+        ],
+        'gemini-4-carbon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+        ],
+        'gemini-basic': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+        ],
+      };
+      catalogMenus = {
+        'gpt-6-astra': { omitted: [], not_on: {} },
+        'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+        'gemini-basic': { omitted: [], not_on: {} },
+      };
+      const patches: AgentRoutePatch[] = [];
+      const StatefulPicker = () => {
+        const [route, setRoute] = useState<AgentRouteValue>({
+          agent_name: 'claude',
+          agent_backend: 'claude',
+          model: 'gpt-6-astra',
+          reasoning_effort: 'xhigh',
+        });
+        return (
+          <MemoryRouter>
+            <AgentRoutePicker
+              presentation="compact"
+              value={route}
+              agents={[agent({ model: 'gpt-6-astra', reasoning_effort: 'xhigh' })]}
+              onChange={(patch) => {
+                patches.push(patch);
+                setRoute((prev) => ({ ...prev, ...patch }));
+              }}
+            />
+          </MemoryRouter>
+        );
+      };
+      const user = userEvent.setup();
+      render(<StatefulPicker />);
+
+      await openMenu(user);
+      expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
+
+      // Switch GPT -> Carbon: preserves raw `xhigh` (no reasoning_effort rewrite) while displaying canonical `high`.
+      await user.click(screen.getByRole('button', { name: 'gemini-4-carbon' }));
+      expect(patches.at(-1)).toEqual({ model: 'gemini-4-carbon' });
+      expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.high');
+      expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.high' }).getAttribute('aria-checked')).toBe('true');
+
+      // Switch Carbon -> GPT: raw `xhigh` is still intact and highlights `xhigh` again.
+      await user.click(screen.getByRole('button', { name: 'gpt-6-astra' }));
+      expect(patches.at(-1)).toEqual({ model: 'gpt-6-astra' });
+      expect(document.querySelector('[data-route-detail="effort"]')?.textContent).toBe('chat.picker.effortOptions.xhigh');
+      expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.xhigh' }).getAttribute('aria-checked')).toBe('true');
+
+      // Switching to an incompatible model without an alias still clears reasoning_effort.
+      await user.click(screen.getByRole('button', { name: 'gemini-basic' }));
+      expect(patches.at(-1)).toEqual({ model: 'gemini-basic', reasoning_effort: null });
+    } finally {
+      catalogModels = null;
+    }
+  });
 });
 
 describe('AgentRoutePicker Vibey new-model hint', () => {
@@ -1041,6 +1236,7 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
     updateHomePreferences.mockClear();
     hubMode = 'direct';
     hubUnread = false;
+    catalogModels = null;
     catalogReasoning = {};
     catalogMenus = {};
     catalogLabels = {};
@@ -1731,6 +1927,7 @@ describe('AgentRoutePicker stale unrouteable selected model', () => {
     hubMode = 'direct';
     hubUnread = false;
     directTrialPayload = undefined;
+    catalogModels = null;
     catalogReasoning = {};
     catalogMenus = {};
     catalogLabels = {};

@@ -1686,7 +1686,7 @@ class DiscordBot(BaseIMClient):
                 effort_select = self._select(
                     t("modal.routing.selectReasoningEffort"),
                     t("discord.labels.reasoningEffort"),
-                    menu.default_option("reasoning_effort"),
+                    menu.default_option("reasoning_effort", model=draft.model),
                     menu.effort_options(draft.model, draft.reasoning_effort),
                     menu.shown_value(draft.reasoning_effort),
                     effort=True,

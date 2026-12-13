@@ -5,6 +5,7 @@
 // one read per backend per load of what is already on disk, and OpenCode's live
 // list — which may start OpenCode — is never read for a label.
 
+import { createElement, type ReactNode } from 'react';
 import { renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -140,5 +141,153 @@ describe('remembered fast-tier models', () => {
     api.readModelHubAgentCatalogForModelPicker.mockResolvedValue(hubCatalog(['claude-opus-5-5']));
     refreshFastModels(api as never, 'claude');
     await waitFor(() => expect(result.current).toBe('offered'));
+  });
+});
+
+describe('remembered effort menus', () => {
+  it('coalesces closed-trigger label and effort-menu reads into one request and keeps passive reads fetch-free', async () => {
+    api.readModelHubAgentCatalogForModelPicker.mockResolvedValue({
+      backend: 'vibey',
+      mode: 'hub',
+      catalog_models: [{
+        id: 'gemini-4-carbon',
+        display_name: 'Gemini 4 Carbon',
+        routeable: true,
+        supports_reasoning: true,
+        reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+        effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      }],
+    });
+    const {
+      rememberEffortMenus,
+      useAllKnownEffortMenus,
+      useKnownEffortMenus,
+      useRememberedEffortMenus,
+      useRememberedModelLabel,
+    } = await freshMemory();
+    const { scopeRouteSummary } = await import('./scopeRouteSummary');
+
+    // Passive readers never fetch on their own.
+    const passive = renderHook(() => useKnownEffortMenus('vibey'));
+    const allPassive = renderHook(() => useAllKnownEffortMenus());
+    expect(passive.result.current).toBeUndefined();
+    expect(api.readModelHubAgentCatalogForModelPicker).not.toHaveBeenCalled();
+
+    // Closed trigger reading both label and effort menu makes ONE shared request.
+    const combined = renderHook(() => ({
+      label: useRememberedModelLabel('vibey', 'gemini-4-carbon'),
+      menus: useRememberedEffortMenus('vibey', true),
+    }));
+    await waitFor(() => expect(combined.result.current.label).toBe('Gemini 4 Carbon'));
+    expect(combined.result.current.menus?.['gemini-4-carbon']).toEqual({
+      omitted: [],
+      not_on: {},
+      aliases: { xhigh: 'high' },
+    });
+    expect(passive.result.current?.['gemini-4-carbon']?.aliases).toEqual({ xhigh: 'high' });
+    expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledTimes(1);
+
+    // Passive scope summary reflects the known alias without fetching.
+    const t = ((key: string) => key) as unknown as Parameters<typeof scopeRouteSummary>[3];
+    expect(
+      scopeRouteSummary(
+        { agent_name: 'vibey', model: 'gemini-4-carbon', reasoning_effort: 'xhigh' },
+        { vibey: { name: 'vibey', backend: 'vibey', model: 'gemini-4-carbon', reasoning_effort: 'xhigh' } },
+        'vibey',
+        t,
+        allPassive.result.current,
+      ),
+    ).toBe('vibey/gemini-4-carbon · chat.picker.effortOptions.high');
+
+    // When a route update drops the alias (e.g. a non-key source with distinct xhigh), passive readers update immediately.
+    rememberEffortMenus('vibey', { 'gemini-4-carbon': { omitted: [], not_on: {} } });
+    await waitFor(() => expect(passive.result.current?.['gemini-4-carbon']?.aliases).toBeUndefined());
+    expect(
+      scopeRouteSummary(
+        { agent_name: 'vibey', model: 'gemini-4-carbon', reasoning_effort: 'xhigh' },
+        { vibey: { name: 'vibey', backend: 'vibey', model: 'gemini-4-carbon', reasoning_effort: 'xhigh' } },
+        'vibey',
+        t,
+        allPassive.result.current,
+      ),
+    ).toBe('vibey/gemini-4-carbon · chat.picker.effortOptions.xhigh');
+  });
+
+  it('invalidates remembered effort menus across a Settings visit, drops stale in-flight writes, and avoids refetch loops', async () => {
+    let resolveStale!: (value: unknown) => void;
+    const stalePromise = new Promise((resolve) => { resolveStale = resolve; });
+    api.readModelHubAgentCatalogForModelPicker
+      .mockReturnValueOnce(stalePromise)
+      .mockResolvedValueOnce({
+        backend: 'vibey',
+        mode: 'hub',
+        catalog_models: [{
+          id: 'gemini-4-carbon',
+          display_name: 'Gemini 4 Carbon',
+          routeable: true,
+          supports_reasoning: true,
+          reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+          effort_menu: { omitted: [], not_on: {} },
+        }],
+      })
+      .mockResolvedValueOnce(null);
+
+    const { useKnownEffortMenus, useRememberedEffortMenus } = await freshMemory();
+    const { RouteSurfaceActiveContext } = await import('./routeSurfaceActivity');
+
+    let surfaceActive = true;
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(RouteSurfaceActiveContext.Provider, { value: surfaceActive }, children);
+
+    // Two active triggers on the same backend share one in-flight read; passive rows make zero reads.
+    const passive = renderHook(() => useKnownEffortMenus('vibey'));
+    const first = renderHook(() => useRememberedEffortMenus('vibey', true), { wrapper });
+    const second = renderHook(() => useRememberedEffortMenus('vibey', true), { wrapper });
+    await waitFor(() => expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledTimes(1));
+
+    // Settings covers the surface while the first read is still in flight.
+    surfaceActive = false;
+    first.rerender();
+    second.rerender();
+
+    // The stale pre-Settings answer arrives after Settings opened and is dropped.
+    resolveStale({
+      backend: 'vibey',
+      mode: 'hub',
+      catalog_models: [{
+        id: 'gemini-4-carbon',
+        display_name: 'Gemini 4 Carbon',
+        routeable: true,
+        supports_reasoning: true,
+        reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+        effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      }],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(passive.result.current).toBeUndefined();
+
+    // Returning from Settings reads once (coalesced across both triggers) and publishes the fresh route.
+    surfaceActive = true;
+    first.rerender();
+    second.rerender();
+    await waitFor(() => expect(first.result.current?.['gemini-4-carbon']).toEqual({ omitted: [], not_on: {} }));
+    expect(passive.result.current?.['gemini-4-carbon']).toEqual({ omitted: [], not_on: {} });
+    expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledTimes(2);
+
+    // Another Settings visit clears the pre-visit menus; an unreadable null return does not restore stale menus or loop.
+    surfaceActive = false;
+    first.rerender();
+    second.rerender();
+    await waitFor(() => expect(passive.result.current).toBeUndefined());
+
+    surfaceActive = true;
+    first.rerender();
+    second.rerender();
+    await waitFor(() => expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledTimes(3));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(passive.result.current).toBeUndefined();
+    expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledTimes(3);
   });
 });

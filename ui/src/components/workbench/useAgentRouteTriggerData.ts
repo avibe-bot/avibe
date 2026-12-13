@@ -6,9 +6,11 @@ import {
   useActionShortcuts,
 } from '../../lib/actionShortcuts';
 import {
+  useRememberedEffortMenus,
   useRememberedFastModel,
   useRememberedModelLabel,
 } from '../../lib/modelLabelMemory';
+import { displayEffortForMenu } from '../../lib/effortOptions';
 import { agentDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
 
 // The route fields the picker reads. A subset of WorkbenchSession (chat) and of
@@ -133,6 +135,11 @@ export function useAgentRouteTriggerData({
   const fastControls = compact && Boolean(onSpeedChange);
   const fastOn = speed === 'fast';
   const effectiveModel = currentModel || displayedAgent?.model || null;
+  const rememberedEffortMenus = useRememberedEffortMenus(
+    backend,
+    Boolean(backend && effectiveModel && currentEffort),
+  );
+  const displayedEffort = displayEffortForMenu(currentEffort, effectiveModel, rememberedEffortMenus);
   const fastState = useRememberedFastModel(backend, effectiveModel, fastControls && (fastOn || open));
   const fastOffered = fastState === 'offered';
   const fastActive = fastControls && fastOn && fastOffered;
@@ -184,6 +191,7 @@ export function useAgentRouteTriggerData({
     currentAgent,
     currentModel,
     currentEffort,
+    displayedEffort,
     currentModelLabel,
     fastControls,
     fastOn,
