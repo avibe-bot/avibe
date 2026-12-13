@@ -82,7 +82,11 @@ vi.mock('../../lib/backendModels', async (importOriginal) => ({
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, values?: Record<string, unknown>) => (values ? `${key}:${JSON.stringify(values)}` : key),
+    t: (key: string, values?: Record<string, unknown>) => {
+      if (!values) return key;
+      const { defaultValue: _defaultValue, ...rest } = values;
+      return Object.keys(rest).length > 0 ? `${key}:${JSON.stringify(rest)}` : key;
+    },
   }),
 }));
 
@@ -1630,7 +1634,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
-    expect(screen.getByRole('button', { name: 'medium', exact: true }).className).toContain('bg-mint-soft');
+    expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).toContain('bg-mint-soft');
 
     fireEvent.click(screen.getByRole('combobox'));
     fireEvent.change(screen.getByPlaceholderText('Search...'), { target: { value: 'no-effort-model' } });
@@ -1643,7 +1647,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     expect(updateVibeAgent).toHaveBeenCalledTimes(1);
     // The whole field goes, not just its segments: an empty outline under a
     // heading reads as a control that failed to load.
-    expect(screen.queryByRole('button', { name: 'medium', exact: true })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true })).toBeNull();
     expect(screen.queryByText('agents.detail.effort')).toBeNull();
   });
 
@@ -1685,12 +1689,12 @@ describe('AgentsPage reconnect reconciliation', () => {
     // cmdk scrolls its highlighted row into view; jsdom implements no scrolling.
     Element.prototype.scrollIntoView = vi.fn();
     // Neither a model nor an effort read before the visit can be picked meanwhile.
-    expect((screen.getByRole('button', { name: 'medium', exact: true }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole('combobox'));
     expect(screen.queryByRole('option', { name: 'gpt-hub' })).toBeNull();
     act(() => pendingModelReads.shift()!());
     expect(screen.getByRole('option', { name: 'gpt-hub' })).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'medium', exact: true, hidden: true }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true, hidden: true }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(await screen.findByText('chat.picker.addModel'));
     // The add dialog opens over the page instead of leaving for Settings.
     expect(await screen.findByRole('dialog', { name: /^settings\.models\.gateway\.picker\.title/ })).toBeTruthy();
@@ -1734,7 +1738,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     // The column is back because this model has one, but no segment is chosen:
     // the server holds no effort, and the panel may not invent one.
     expect(screen.getByText('agents.detail.effort')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'medium', exact: true }).className).not.toContain('bg-mint-soft');
+    expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).not.toContain('bg-mint-soft');
   });
 
   it('MH-EFFORT-MENU-003: shows a saved effort routing now refuses on every hop as itself, and says so', async () => {
@@ -1756,7 +1760,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
     // It is not offered: only what routing still serves can be picked.
     expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.none' })).toBeNull();
-    expect(screen.getByRole('button', { name: 'medium', exact: true }).className).not.toContain('bg-mint-soft');
+    expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).not.toContain('bg-mint-soft');
   });
 
   it('writes nothing, and keeps a refused saved effort, when the current model is chosen again', async () => {
@@ -1777,7 +1781,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     fireEvent.click(screen.getByText('Use "reasoning-model"'));
 
     expect(updateVibeAgent).not.toHaveBeenCalled();
-    expect(screen.getByText('xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
+    expect(screen.getByText('chat.picker.effortOptions.xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
   });
 
   it('reads the effort menu again as the effort field is used, since any turn can change it', async () => {
@@ -1790,7 +1794,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const getVibeAgent = vi.fn().mockResolvedValue(fullAgent(initial, 'initial prompt'));
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent);
     renderPage(api, { canManageAgents: true });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'xhigh', exact: true })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy());
 
     // Another session's turn records that every hop refuses `xhigh`.
     modelCatalog = {
@@ -1799,7 +1803,7 @@ describe('AgentsPage reconnect reconciliation', () => {
       effortMenus: { 'reasoning-model': { omitted: ['xhigh'], not_on: {} } },
     };
     fireEvent.pointerEnter(document.querySelector('[data-effort-field]') as HTMLElement);
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeNull());
   });
 
   it.each(['settled hover', 'pending hover', 'keyboard', 'touch'] as const)(
@@ -1820,7 +1824,7 @@ describe('AgentsPage reconnect reconciliation', () => {
         undefined, undefined, updateVibeAgent,
       );
       renderPage(api, { canManageAgents: true });
-      const high = await screen.findByRole('button', { name: 'high', exact: true });
+      const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
       const reads = modelCatalogReads;
       deferModelReads = true;
 
@@ -1844,7 +1848,7 @@ describe('AgentsPage reconnect reconciliation', () => {
       await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { reasoning_effort: 'high' }));
       expect(updateVibeAgent).toHaveBeenCalledTimes(1);
       expect(modelCatalogReads).toBe(reads + 1);
-      await waitFor(() => expect(screen.getByRole('button', { name: 'high', exact: true }).className).toContain('bg-mint-soft'));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true }).className).toContain('bg-mint-soft'));
     },
   );
 
@@ -1862,10 +1866,10 @@ describe('AgentsPage reconnect reconciliation', () => {
       undefined, undefined, updateVibeAgent,
     );
     renderPage(api, { canManageAgents: true });
-    const high = await screen.findByRole('button', { name: 'high', exact: true });
+    const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
     deferModelReads = true;
     await user.click(high);
-    await user.click(screen.getByRole('button', { name: 'medium', exact: true }));
+    await user.click(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }));
     expect(updateVibeAgent).not.toHaveBeenCalled();
     act(() => pendingModelReads.shift()!());
     await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { reasoning_effort: 'medium' }));
@@ -1885,7 +1889,7 @@ describe('AgentsPage reconnect reconciliation', () => {
       undefined, undefined, updateVibeAgent,
     );
     renderPage(api, { canManageAgents: true });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'xhigh', exact: true })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy());
 
     // Another session's turn records that every hop refuses `xhigh`; the re-read is still out.
     modelCatalog = {
@@ -1895,7 +1899,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     };
     deferModelReads = true;
     fireEvent.pointerEnter(document.querySelector('[data-effort-field]') as HTMLElement);
-    const xhigh = screen.getByRole('button', { name: 'xhigh', exact: true }) as HTMLButtonElement;
+    const xhigh = screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true }) as HTMLButtonElement;
     expect(xhigh.disabled).toBe(false);
     fireEvent.click(xhigh);
     // A model choice keeps or falls back from the effort, so it waits for the answer too.
@@ -1903,10 +1907,10 @@ describe('AgentsPage reconnect reconciliation', () => {
     expect(updateVibeAgent).not.toHaveBeenCalled();
 
     act(() => pendingModelReads.shift()!());
-    expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeNull();
     expect(updateVibeAgent).not.toHaveBeenCalled();
-    expect(showToast).toHaveBeenCalledWith('agents.detail.effortUnavailable:{"effort":"xhigh"}', 'error');
-    expect((screen.getByRole('button', { name: 'medium', exact: true }) as HTMLButtonElement).disabled).toBe(false);
+    expect(showToast).toHaveBeenCalledWith('agents.detail.effortUnavailable:{"effort":"chat.picker.effortOptions.xhigh"}', 'error');
+    expect((screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('keeps the last Hub effort menu when a refresh falls back to the native list, and asks Hub again next time', async () => {
@@ -1919,14 +1923,14 @@ describe('AgentsPage reconnect reconciliation', () => {
     const initial = { ...brief('agent-a', 'description'), model: 'reasoning-model', reasoning_effort: 'medium' };
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), vi.fn().mockResolvedValue(fullAgent(initial, 'prompt')));
     renderPage(api, { canManageAgents: true });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'medium', exact: true })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true })).toBeTruthy());
     const field = () => document.querySelector('[data-effort-field]') as HTMLElement;
 
     // A refresh whose Hub read failed answers with the native ladder, which offers `xhigh`.
     const native = { models: [], reasoningOptions: { 'reasoning-model': [{ value: 'medium', label: 'Medium' }, { value: 'xhigh', label: 'xhigh' }] } };
     modelCatalog = { ...native, hubUnread: true };
     fireEvent.pointerEnter(field());
-    expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeNull();
 
     // Hub answers again, and the next use of the field still asks it.
     modelCatalog = hub;
@@ -1937,7 +1941,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     // Another tab switched the backend to Direct: a confirmed answer replaces the Hub one.
     modelCatalog = native;
     fireEvent.pointerEnter(field());
-    expect(screen.getByRole('button', { name: 'xhigh', exact: true })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy();
     // And the Hub-only re-reads end with it: a native read may start a CLI.
     const directReads = modelCatalogReads;
     fireEvent.pointerEnter(field());
@@ -1958,7 +1962,7 @@ describe('AgentsPage reconnect reconciliation', () => {
       undefined, undefined, updateVibeAgent,
     );
     renderPage(api, { canManageAgents: true });
-    const high = await screen.findByRole('button', { name: 'high', exact: true });
+    const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
     const field = document.querySelector('[data-effort-field]') as HTMLElement;
     deferModelReads = true;
     modelCatalog = {
@@ -1987,8 +1991,8 @@ describe('AgentsPage reconnect reconciliation', () => {
     expect(field.getAttribute('aria-busy')).toBe('true');
     act(() => pendingModelReads.shift()!());
     expect(updateVibeAgent).not.toHaveBeenCalled();
-    expect(screen.queryByRole('button', { name: 'high', exact: true })).toBeNull();
-    expect(showToast).toHaveBeenCalledWith('agents.detail.effortUnavailable:{"effort":"high"}', 'error');
+    expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.high', exact: true })).toBeNull();
+    expect(showToast).toHaveBeenCalledWith('agents.detail.effortUnavailable:{"effort":"chat.picker.effortOptions.high"}', 'error');
   });
 
   it('validates a queued choice against the last Hub menu when the refresh falls back to a native list', async () => {
@@ -2006,7 +2010,7 @@ describe('AgentsPage reconnect reconciliation', () => {
       undefined, undefined, updateVibeAgent,
     );
     renderPage(api, { canManageAgents: true });
-    const high = await screen.findByRole('button', { name: 'high', exact: true });
+    const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
     // The native fallback does not know about high, but an unread Hub cannot
     // revoke what its last accepted answer offered.
     modelCatalog = {
@@ -2021,7 +2025,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     act(() => pendingModelReads.shift()!());
     await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { reasoning_effort: 'high' }));
     expect(updateVibeAgent).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(screen.getByRole('button', { name: 'high', exact: true }).className).toContain('bg-mint-soft'));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true }).className).toContain('bg-mint-soft'));
     expect(showToast).not.toHaveBeenCalledWith(expect.stringContaining('agents.detail.effortUnavailable'), 'error');
   });
 
@@ -2034,10 +2038,10 @@ describe('AgentsPage reconnect reconciliation', () => {
     const initial = { ...brief('agent-a', 'description'), model: 'reasoning-model', reasoning_effort: 'medium' };
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), vi.fn().mockResolvedValue(fullAgent(initial, 'prompt')));
     renderPage(api, { canManageAgents: true });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'high', exact: true })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true })).toBeTruthy());
     const field = document.querySelector('[data-effort-field]') as HTMLElement;
-    const medium = screen.getByRole('button', { name: 'medium', exact: true });
-    const high = screen.getByRole('button', { name: 'high', exact: true });
+    const medium = screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true });
+    const high = screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
 
     deferModelReads = true;
     const reads = modelCatalogReads;
@@ -2065,7 +2069,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const getVibeAgent = vi.fn().mockResolvedValue(fullAgent(initial, 'prompt'));
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent);
     renderPage(api, { canManageAgents: true });
-    const high = await screen.findByRole('button', { name: 'high', exact: true });
+    const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
     deferModelReads = true;
     fireEvent.pointerEnter(high);
     fireEvent.click(high);
@@ -2082,7 +2086,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     // entry must still refresh rather than inheriting that old pointer presence.
     getVibeAgent.mockResolvedValue(fullAgent(initial, 'prompt'));
     act(() => handlers?.onConnected?.());
-    const restoredHigh = await screen.findByRole('button', { name: 'high', exact: true });
+    const restoredHigh = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
     const reads = modelCatalogReads;
     act(() => restoredHigh.focus());
     expect(modelCatalogReads).toBe(reads + 1);
@@ -2103,7 +2107,7 @@ describe('AgentsPage reconnect reconciliation', () => {
       vi.fn((name: string) => Promise.resolve(fullAgent(name === a.name ? a : b, 'prompt'))),
     );
     renderPage(api, { canManageAgents: true });
-    const high = await screen.findByRole('button', { name: 'high', exact: true });
+    const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
     deferModelReads = true;
     fireEvent.pointerEnter(high);
     fireEvent.click(high);
@@ -2134,13 +2138,13 @@ describe('AgentsPage reconnect reconciliation', () => {
       </InstanceAuthorizationContext.Provider>
     );
     const view = render(page(true));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'xhigh', exact: true })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy());
 
     // A refresh goes out with the old menu, then Settings covers the page while a
     // turn elsewhere records that every hop refuses `xhigh`.
     deferModelReads = true;
     fireEvent.pointerEnter(document.querySelector('[data-effort-field]') as HTMLElement);
-    fireEvent.click(screen.getByRole('button', { name: 'xhigh', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true }));
     expect(api.updateVibeAgent).not.toHaveBeenCalled();
     modelCatalog = {
       models: [],
@@ -2151,10 +2155,10 @@ describe('AgentsPage reconnect reconciliation', () => {
     view.rerender(page(true));
     const [stale, fresh] = pendingModelReads;
     act(() => fresh());
-    expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeNull();
     // The read from before the visit lands last, and must not bring `xhigh` back.
     act(() => stale());
-    expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeNull();
     expect(api.updateVibeAgent).not.toHaveBeenCalled();
   });
 
@@ -2229,7 +2233,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { model: 'reasoning-model' }));
     // A model that has an effort keeps the field, still showing the current one.
     expect(screen.getByText('agents.detail.effort')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'medium', exact: true }).className).toContain('bg-mint-soft');
+    expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).toContain('bg-mint-soft');
   });
 
   it('preserves a declared Off while editing another Agent field, and allows selecting medium', async () => {
@@ -2248,14 +2252,14 @@ describe('AgentsPage reconnect reconciliation', () => {
 
     const description = await findShown('description');
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.none' }).className).toContain('bg-mint-soft');
-    expect(screen.getByRole('button', { name: 'medium', exact: true }).className).not.toContain('bg-mint-soft');
+    expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).not.toContain('bg-mint-soft');
     expect(updateVibeAgent).not.toHaveBeenCalled();
     fireEvent.change(description, { target: { value: 'updated description' } });
     fireEvent.blur(description);
     await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { description: 'updated description' }));
     expect(updateVibeAgent).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole('button', { name: 'medium', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }));
     await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { reasoning_effort: 'medium' }));
   });
 
@@ -2280,7 +2284,7 @@ describe('AgentsPage reconnect reconciliation', () => {
       fireEvent.click(screen.getByText('Use "new-model"'));
       await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { model: 'new-model' }));
     } else {
-      fireEvent.click(screen.getByRole('button', { name: 'high', exact: true }));
+      fireEvent.click(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true }));
       await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { reasoning_effort: 'high' }));
     }
 
@@ -2289,7 +2293,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     if (field === 'model') {
       await waitFor(() => expect(screen.getByRole('combobox', { hidden: true }).textContent).toContain('old-model'));
     } else {
-      await waitFor(() => expect(screen.getByRole('button', { name: 'medium', exact: true }).className).toContain('bg-mint-soft'));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).toContain('bg-mint-soft'));
     }
     expect(screen.queryByText(`${field} failed`)).toBeTruthy();
   });

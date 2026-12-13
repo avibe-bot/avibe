@@ -53,6 +53,7 @@ import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
 import { compatibleEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
+import { effortLabel } from '../../lib/effortLabel';
 // Backend order / labels / accent classes live in lib/backendAccent, shared
 // with the Skills surface (BACKEND_TEXT is this page's old BACKEND_ICON_CLASS).
 import { BACKEND_LABEL, type Backend } from '../../lib/backendAccent';
@@ -2083,7 +2084,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       const options = resolveEffortOptions(agent.backend, model, result ? result.reasoningOptions ?? {} : reasoningOptions);
       if (!options.includes(choice.value)) {
         showToast(t('agents.detail.effortUnavailable', {
-          effort: choice.value === 'none' ? t('chat.picker.effortOptions.none') : choice.value,
+          effort: effortLabel(t, choice.value),
         }), 'error');
         return;
       }
@@ -2360,7 +2361,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
               title={t('chat.picker.effortRefused')}
               className="truncate rounded-md bg-gold/10 px-1 py-1.5 text-center text-[11px] font-bold capitalize text-gold-ink"
             >
-              {refusedEffort === 'none' ? t('chat.picker.effortOptions.none') : refusedEffort}
+              {effortLabel(t, refusedEffort)}
             </span>
           )}
           {effortOptions.map((opt) => {
@@ -2384,7 +2385,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
                   !canEdit && !active && 'opacity-70 hover:text-muted',
                 )}
               >
-                {opt === 'none' ? t('chat.picker.effortOptions.none') : opt}
+                {effortLabel(t, opt)}
               </button>
             );
           })}
