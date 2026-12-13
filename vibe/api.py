@@ -7432,10 +7432,10 @@ def _extract_settings_scopes_from_config_payload(
 
 
 def init_sessions() -> None:
-    store = SessionsStore()
-    if store.sessions_path.exists():
-        return
-    store.save()
+    with contextlib.closing(SessionsStore()) as store:
+        if store.sessions_path.exists():
+            return
+        store.save()
 
 
 def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None, str | None]:

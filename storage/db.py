@@ -23,6 +23,12 @@ _T = TypeVar("_T")
 #: Pauses between the attempts of ``retry_sqlite_write``: three attempts in all.
 SQLITE_WRITE_RETRY_DELAYS = (0.05, 0.1)
 _SQLITE_BUSY = 5
+#: QueuePool sizing for file-backed SQLite engines. Active multi-Agent runtimes
+#: exceed SQLAlchemy's default pool_size=5 from concurrent worker threads, which
+#: otherwise opens, runs startup pragmas on, and closes overflow connections on
+#: every checkin. QueuePool opens connections lazily on concurrent demand.
+SQLITE_POOL_SIZE = 16
+SQLITE_MAX_OVERFLOW = 16
 
 
 @contextmanager
@@ -138,6 +144,8 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
         url,
         future=True,
         hide_parameters=True,
+        pool_size=SQLITE_POOL_SIZE,
+        max_overflow=SQLITE_MAX_OVERFLOW,
         connect_args={"factory": loop_writers.CensusConnection},
     )
 
@@ -159,11 +167,13 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
         if read_only:
             cursor.execute("PRAGMA query_only = ON")
         else:
-            with loop_writers.track_autocommit_write(dbapi_connection):
-                page_count_row = cursor.execute("PRAGMA page_count").fetchone()
-                if page_count_row is not None and int(page_count_row[0] or 0) == 0:
-                    cursor.execute("PRAGMA auto_vacuum = INCREMENTAL")
-                cursor.execute("PRAGMA journal_mode = WAL")
+            mode_row = cursor.execute("PRAGMA journal_mode").fetchone()
+            if mode_row is None or str(mode_row[0]).lower() != "wal":
+                with loop_writers.track_autocommit_write(dbapi_connection):
+                    page_count_row = cursor.execute("PRAGMA page_count").fetchone()
+                    if page_count_row is not None and int(page_count_row[0] or 0) == 0:
+                        cursor.execute("PRAGMA auto_vacuum = INCREMENTAL")
+                    cursor.execute("PRAGMA journal_mode = WAL")
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA busy_timeout = 5000")
         cursor.close()

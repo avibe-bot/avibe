@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import gc
 import os
 import signal
 import sys
@@ -223,10 +224,31 @@ def _request_controller_loop_stop(controller: Any) -> bool:
     return True
 
 
+_DEFAULT_CPYTHON_GC_THRESHOLD = (700, 10, 10)
+SERVICE_GC_THRESHOLD = (50_000, 20, 20)
+
+
+def configure_service_gc() -> bool:
+    """Raise CPython's cyclic-GC thresholds for the long-lived service process.
+
+    Reference counting still frees acyclic objects immediately; raising the
+    default ``(700, 10, 10)`` thresholds cuts redundant full Gen-2 stop-the-world
+    walks of the warm heap under active multi-Agent load while leaving
+    already-customized thresholds and non-default collectors untouched.
+    """
+    if sys.implementation.name != "cpython" or not gc.isenabled():
+        return False
+    if gc.get_threshold() != _DEFAULT_CPYTHON_GC_THRESHOLD:
+        return False
+    gc.set_threshold(*SERVICE_GC_THRESHOLD)
+    return True
+
+
 def main():
     """Main entry point"""
     process_started_at = time.monotonic()
     observe_service_startup()
+    configure_service_gc()
     lock_acquired = False
     macos_session_diagnostics = None
     controller = None

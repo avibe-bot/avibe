@@ -49,7 +49,7 @@ from storage import assistant_history
 from storage.agent_session_rows import session_openable_in_chat
 from storage.background import _status_query_values, normalize_run_status
 from storage.configured_assistants import configured_id, display_names
-from storage.db import create_sqlite_engine
+from storage.db import get_cached_sqlite_engine
 from storage.models import agents, agent_runs, agent_sessions, run_definitions, scope_settings, scopes
 
 # History window → lookback seconds. ``24h`` is the default (contract §3).
@@ -353,114 +353,109 @@ def build_graph(
     timings = timings if timings is not None else {}
     timings.update(execute=0.0, fetch=0.0, candidates=0.0, lineage=0.0, histories=0.0, edges=0.0)
     opening = perf_counter()
-    owned_engine = engine is None
-    engine = engine or create_sqlite_engine()
-    try:
-        with engine.connect() as connection:
-            timings["open"] = perf_counter() - opening
-            # Pin one SQLite snapshot: compact index passes use implicit rowids
-            # to join facts from the same run without rereading its payload.
-            if not connection.connection.driver_connection.in_transaction:
-                connection.exec_driver_sql("BEGIN")
-            conn = _GraphReader(connection, timings, history_spans)
-            # The candidate source differs by view. History (include_ended) uses
-            # the window scan. Active (contract A5 = live + queued) uses the live
-            # set plus every session with a non-terminal run, independent of the
-            # window and of the raw status alias — so a stuck-queued job older
-            # than the cutoff, or a controller-down stale ``running`` row, can't
-            # disappear from the active view.
-            stage = perf_counter()
-            if include_ended:
-                candidate_ids = _resolve_candidates(conn, live_ids, cutoff_iso)
-            else:
-                nonterminal = _active_run_session_ids(conn)
-                candidate_ids = live_ids | nonterminal
-            if not candidate_ids:
-                timings["candidates"] = perf_counter() - stage
-                return _empty_payload(now, window, live_unreachable)
-
-            # Bound the expensive run-history load by choosing which candidate
-            # SESSIONS to load runs for (cheap — no runs) before ``_load_runs``,
-            # after the session-level visibility filters (project, background,
-            # archived/disabled) so hidden rows can't consume the cap and starve
-            # visible ones. A busy install can have far more candidates than
-            # survive the response, and the graph refetches on SSE/poll.
-            candidate_rows = _load_sessions(conn, candidate_ids)
-            eligible = _prefilter_candidate_rows(
-                candidate_rows, project=project,
-                include_background=include_background, live_ids=live_ids,
-            )
-            ranked = sorted(eligible, key=lambda r: _session_sort_key(r, live_ids))
-            candidate_truncated = len(ranked) > node_cap
-            session_by_id = {r["id"]: r for r in ranked[:node_cap]}
-            loaded_ids = set(session_by_id)
+    engine = engine or get_cached_sqlite_engine()
+    with engine.connect() as connection:
+        timings["open"] = perf_counter() - opening
+        # Pin one SQLite snapshot: compact index passes use implicit rowids
+        # to join facts from the same run without rereading its payload.
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN")
+        conn = _GraphReader(connection, timings, history_spans)
+        # The candidate source differs by view. History (include_ended) uses
+        # the window scan. Active (contract A5 = live + queued) uses the live
+        # set plus every session with a non-terminal run, independent of the
+        # window and of the raw status alias — so a stuck-queued job older
+        # than the cutoff, or a controller-down stale ``running`` row, can't
+        # disappear from the active view.
+        stage = perf_counter()
+        if include_ended:
+            candidate_ids = _resolve_candidates(conn, live_ids, cutoff_iso)
+        else:
+            nonterminal = _active_run_session_ids(conn)
+            candidate_ids = live_ids | nonterminal
+        if not candidate_ids:
             timings["candidates"] = perf_counter() - stage
-            stage = perf_counter()
+            return _empty_payload(now, window, live_unreachable)
 
-            # Discover lineage using only reference columns. The cap is on the
-            # final visible nodes, not on depth: a hidden or missing intermediate
-            # can still lead to a visible ancestor. Keep discovery waves so edge
-            # ordering stays the same as when full histories were read per wave.
-            # A non-truncated Active seed already contains every visible live
-            # or nonterminal session. An ended ancestor can't survive that
-            # filter or contribute an edge. Use the status index to check the
-            # sole exception: an imported spelling normalized only in Python
-            # (e.g. ' pending '). Such an ancestor still needs discovery.
-            check_imported = not include_ended and _has_noncanonical_pending_status(conn)
-            follow_refs = include_ended or candidate_truncated or check_imported
-            waves = [loaded_ids]
-            while follow_refs and waves[-1]:
-                extra = _lineage_refs(conn, waves[-1], loaded_ids)
-                if not extra:
-                    break
-                waves.append(extra)
-                loaded_ids = loaded_ids | extra
-                for row in _load_sessions(conn, extra):
-                    session_by_id[row["id"]] = row
+        # Bound the expensive run-history load by choosing which candidate
+        # SESSIONS to load runs for (cheap — no runs) before ``_load_runs``,
+        # after the session-level visibility filters (project, background,
+        # archived/disabled) so hidden rows can't consume the cap and starve
+        # visible ones. A busy install can have far more candidates than
+        # survive the response, and the graph refetches on SSE/poll.
+        candidate_rows = _load_sessions(conn, candidate_ids)
+        eligible = _prefilter_candidate_rows(
+            candidate_rows, project=project,
+            include_background=include_background, live_ids=live_ids,
+        )
+        ranked = sorted(eligible, key=lambda r: _session_sort_key(r, live_ids))
+        candidate_truncated = len(ranked) > node_cap
+        session_by_id = {r["id"]: r for r in ranked[:node_cap]}
+        loaded_ids = set(session_by_id)
+        timings["candidates"] = perf_counter() - stage
+        stage = perf_counter()
 
-            # Construct and rank the nodes before fetching the expensive run
-            # projections (timestamps and metadata can follow large result blobs
-            # in SQLite overflow pages). History visibility doesn't need runs at
-            # all. Active visibility needs only whether any run is nonterminal.
-            nodes = _build_nodes(list(session_by_id.values()), live_by_session)
-            if not include_ended:
-                # Normalize only statuses on discovered sessions, using the
-                # covering session/status index. Missing/hidden intermediates
-                # don't need status checks, though their lineage must be read.
-                if check_imported:
-                    for wave in waves:
-                        for batch in conn.batches(s for s in wave if s in session_by_id and s not in nonterminal):
-                            stmt = select(agent_runs.c.session_id, agent_runs.c.status).where(
-                                agent_runs.c.session_id.in_(batch)
-                            ).distinct()
-                            nonterminal.update(sid for sid, status in conn.rows(stmt)
-                                               if normalize_run_status(status) in {"queued", "running"})
-                for node in nodes:
-                    if not node["live"] and node["session_id"] in nonterminal:
-                        node["status"] = "queued"
-            nodes = _filter_nodes(nodes, project=project, include_ended=include_ended,
-                                  include_background=include_background)
-            nodes, cap_truncated = _cap_nodes(nodes, node_cap)
-            _project_assistant_labels(conn, nodes, session_by_id)
-            node_ids = {n["session_id"] for n in nodes}
-            timings["lineage"] = perf_counter() - stage
-            stage = perf_counter()
-            runs_by_session = {}
-            counts_by_session = _run_totals(conn, node_ids)
-            for wave in waves:
-                if visible := wave & node_ids:
-                    runs_by_session.update(_load_runs(conn, visible, node_ids, cutoff, counts_by_session))
+        # Discover lineage using only reference columns. The cap is on the
+        # final visible nodes, not on depth: a hidden or missing intermediate
+        # can still lead to a visible ancestor. Keep discovery waves so edge
+        # ordering stays the same as when full histories were read per wave.
+        # A non-truncated Active seed already contains every visible live
+        # or nonterminal session. An ended ancestor can't survive that
+        # filter or contribute an edge. Use the status index to check the
+        # sole exception: an imported spelling normalized only in Python
+        # (e.g. ' pending '). Such an ancestor still needs discovery.
+        check_imported = not include_ended and _has_noncanonical_pending_status(conn)
+        follow_refs = include_ended or candidate_truncated or check_imported
+        waves = [loaded_ids]
+        while follow_refs and waves[-1]:
+            extra = _lineage_refs(conn, waves[-1], loaded_ids)
+            if not extra:
+                break
+            waves.append(extra)
+            loaded_ids = loaded_ids | extra
+            for row in _load_sessions(conn, extra):
+                session_by_id[row["id"]] = row
+
+        # Construct and rank the nodes before fetching the expensive run
+        # projections (timestamps and metadata can follow large result blobs
+        # in SQLite overflow pages). History visibility doesn't need runs at
+        # all. Active visibility needs only whether any run is nonterminal.
+        nodes = _build_nodes(list(session_by_id.values()), live_by_session)
+        if not include_ended:
+            # Normalize only statuses on discovered sessions, using the
+            # covering session/status index. Missing/hidden intermediates
+            # don't need status checks, though their lineage must be read.
+            if check_imported:
+                for wave in waves:
+                    for batch in conn.batches(s for s in wave if s in session_by_id and s not in nonterminal):
+                        stmt = select(agent_runs.c.session_id, agent_runs.c.status).where(
+                            agent_runs.c.session_id.in_(batch)
+                        ).distinct()
+                        nonterminal.update(sid for sid, status in conn.rows(stmt)
+                                           if normalize_run_status(status) in {"queued", "running"})
             for node in nodes:
-                sid = node["session_id"]
-                _add_run_details(node, runs_by_session.get(sid, []), counts_by_session.get(sid, (0, 0, False)))
-            timings["histories"] = perf_counter() - stage
-            stage = perf_counter()
-            edges, trigger_ids = _build_edges(runs_by_session, node_ids, cutoff)
-            trigger_nodes = _load_trigger_nodes(conn, trigger_ids)
-            timings["edges"] = perf_counter() - stage
-    finally:
-        if owned_engine:
-            engine.dispose()
+                if not node["live"] and node["session_id"] in nonterminal:
+                    node["status"] = "queued"
+        nodes = _filter_nodes(nodes, project=project, include_ended=include_ended,
+                              include_background=include_background)
+        nodes, cap_truncated = _cap_nodes(nodes, node_cap)
+        _project_assistant_labels(conn, nodes, session_by_id)
+        node_ids = {n["session_id"] for n in nodes}
+        timings["lineage"] = perf_counter() - stage
+        stage = perf_counter()
+        runs_by_session = {}
+        counts_by_session = _run_totals(conn, node_ids)
+        for wave in waves:
+            if visible := wave & node_ids:
+                runs_by_session.update(_load_runs(conn, visible, node_ids, cutoff, counts_by_session))
+        for node in nodes:
+            sid = node["session_id"]
+            _add_run_details(node, runs_by_session.get(sid, []), counts_by_session.get(sid, (0, 0, False)))
+        timings["histories"] = perf_counter() - stage
+        stage = perf_counter()
+        edges, trigger_ids = _build_edges(runs_by_session, node_ids, cutoff)
+        trigger_nodes = _load_trigger_nodes(conn, trigger_ids)
+        timings["edges"] = perf_counter() - stage
 
     truncated = candidate_truncated or cap_truncated
 
