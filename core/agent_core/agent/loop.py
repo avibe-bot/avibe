@@ -828,6 +828,13 @@ class Agent:
                 self._check_model_route(selected)
                 runtime = await self._scope.call(lambda: self.store.load_for_run(self.session_id))
                 self._rows = list(runtime.entries)
+                if any(row.kind == "context_return" for row in self._rows):
+                    # Immutable provenance wins even on a reused Agent. Do not ask
+                    # the host for the mutable source of a restored input again.
+                    self._typed = {row.row_id: row.payload["saved_input"]["typed"] for row in self._rows
+                                   if row.kind == "input" and "saved_input" in row.payload}
+                    self._typed_failure = None
+                    self._last_model_at.clear()
                 self._carry_projection = runtime.carry_projection
                 for route, used_at in runtime.response_clocks.items():
                     self._last_model_at[route] = max(self._last_model_at.get(route, used_at), used_at)

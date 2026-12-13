@@ -1297,13 +1297,27 @@ final class DeviceLinkTests: XCTestCase {
 
     func testDeviceOpenRequestValidatesAndForwardsToAdmission() async throws {
         var openedIDs: [String] = []
+        let openedID = "dreq_0123456789abcdef0123456789abcdef"
+        let notPendingID = "dreq_fedcba9876543210fedcba9876543210"
+        let busyID = "dreq_11111111111111111111111111111111"
+        let coveredID = "dreq_22222222222222222222222222222222"
+        let linkUnavailableID = "dreq_33333333333333333333333333333333"
+        let retryLaterID = "dreq_44444444444444444444444444444444"
         let webView = try await bridgeWebView(enabled: true) { _, _ in
             DeviceLinkAdmission(
                 challenge: { .forbidden },
                 redeem: { _, _ in .forbidden },
                 openRequest: { id in
                     openedIDs.append(id)
-                    return id == "dreq_0123456789abcdef0123456789abcdef"
+                    switch id {
+                    case openedID: return .opened
+                    case notPendingID: return .notOpened(.notPending)
+                    case busyID: return .notOpened(.busy)
+                    case coveredID: return .notOpened(.covered)
+                    case linkUnavailableID: return .notOpened(.linkUnavailable)
+                    case retryLaterID: return .notOpened(.retryLater)
+                    default: return .notOpened(.retryLater)
+                    }
                 }
             )
         }
@@ -1314,13 +1328,19 @@ final class DeviceLinkTests: XCTestCase {
               try { return await window.avibeNative.call("device.openRequest", params); }
               catch (error) { return {error: error.code}; }
             };
+            const validOpened = await outcome({requestId: "\(openedID)"});
             return JSON.stringify({
               cap: info.capabilities.deviceOpenRequest,
               missing: await outcome({}),
               badPrefix: await outcome({requestId: "mreq_0123456789abcdef0123456789abcdef"}),
-              extra: await outcome({requestId: "dreq_0123456789abcdef0123456789abcdef", x: 1}),
-              validOpened: await outcome({requestId: "dreq_0123456789abcdef0123456789abcdef"}),
-              validNotOpened: await outcome({requestId: "dreq_fedcba9876543210fedcba9876543210"})
+              extra: await outcome({requestId: "\(openedID)", x: 1}),
+              validOpened: validOpened,
+              validOpenedHasReason: Object.prototype.hasOwnProperty.call(validOpened, "reason"),
+              validNotPending: await outcome({requestId: "\(notPendingID)"}),
+              validBusy: await outcome({requestId: "\(busyID)"}),
+              validCovered: await outcome({requestId: "\(coveredID)"}),
+              validLinkUnavailable: await outcome({requestId: "\(linkUnavailableID)"}),
+              validRetryLater: await outcome({requestId: "\(retryLaterID)"})
             });
             """,
             in: webView
@@ -1330,10 +1350,24 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertEqual((payload["badPrefix"] as? [String: Any])?["error"] as? String, "invalid_argument")
         XCTAssertEqual((payload["extra"] as? [String: Any])?["error"] as? String, "invalid_argument")
         XCTAssertEqual((payload["validOpened"] as? [String: Any])?["opened"] as? Bool, true)
-        XCTAssertEqual((payload["validNotOpened"] as? [String: Any])?["opened"] as? Bool, false)
+        XCTAssertEqual(payload["validOpenedHasReason"] as? Bool, false)
+        XCTAssertEqual((payload["validNotPending"] as? [String: Any])?["opened"] as? Bool, false)
+        XCTAssertEqual((payload["validNotPending"] as? [String: Any])?["reason"] as? String, "not_pending")
+        XCTAssertEqual((payload["validBusy"] as? [String: Any])?["opened"] as? Bool, false)
+        XCTAssertEqual((payload["validBusy"] as? [String: Any])?["reason"] as? String, "busy")
+        XCTAssertEqual((payload["validCovered"] as? [String: Any])?["opened"] as? Bool, false)
+        XCTAssertEqual((payload["validCovered"] as? [String: Any])?["reason"] as? String, "covered")
+        XCTAssertEqual((payload["validLinkUnavailable"] as? [String: Any])?["opened"] as? Bool, false)
+        XCTAssertEqual((payload["validLinkUnavailable"] as? [String: Any])?["reason"] as? String, "link_unavailable")
+        XCTAssertEqual((payload["validRetryLater"] as? [String: Any])?["opened"] as? Bool, false)
+        XCTAssertEqual((payload["validRetryLater"] as? [String: Any])?["reason"] as? String, "retry_later")
         XCTAssertEqual(openedIDs, [
-            "dreq_0123456789abcdef0123456789abcdef",
-            "dreq_fedcba9876543210fedcba9876543210",
+            openedID,
+            notPendingID,
+            busyID,
+            coveredID,
+            linkUnavailableID,
+            retryLaterID,
         ])
     }
 

@@ -56,6 +56,10 @@ class EngineStateError(RuntimeError):
     pass
 
 
+class EngineCredentialHelperUnavailableError(EngineStateError):
+    """The local credential custody helper (avault) is temporarily unavailable."""
+
+
 class EngineStateContentError(EngineStateError):
     """A state file that was read but does not hold a JSON object: its contents, not its access, are bad."""
 
@@ -1231,7 +1235,18 @@ class EngineStateStore:
             items.append({"key": key, "envelope": doc["envelope"]})
         if items:
             try:
-                for result in system_secrets._unseal(items):
+                results = system_secrets._unseal(items)
+            except Exception:
+                raise EngineStateError("API key credential is unavailable") from None
+            if any(
+                isinstance(result, dict)
+                and not result.get("ok")
+                and result.get("code") == "avault_unavailable"
+                for result in results
+            ):
+                raise EngineCredentialHelperUnavailableError("API key credential is unavailable")
+            try:
+                for result in results:
                     ref, payload = pending.pop(result["key"])
                     if not result["ok"]:
                         raise ValueError

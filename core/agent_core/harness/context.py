@@ -750,15 +750,16 @@ def cache_cold(
 
     Unknown use leans warm; a route without its own use takes the latest use of any route.
     """
+    returned = max((row.context_seq for row in entries if row.kind == "context_return"), default=0)
     used = dict(last_model_at or {})
     for row in entries:
-        if row.kind == "response" and row.created_at is not None:
+        if row.context_seq > returned and row.kind == "response" and row.created_at is not None:
             origin = row.message.origin
             key = (origin.provider, origin.model)
             used[key] = max(used.get(key, row.created_at), row.created_at)
     key = (request.endpoint.provider, request.endpoint.model_id)
     last = used.get(key, max(used.values(), default=None))
-    return last is not None and now - last > cache_ttl_s(request.endpoint, request=request)
+    return bool(returned) if last is None else now - last > cache_ttl_s(request.endpoint, request=request)
 
 
 def _cache_family(endpoint: ModelEndpoint) -> Optional[str]:

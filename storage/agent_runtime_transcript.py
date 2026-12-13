@@ -52,7 +52,8 @@ def _ordered(rows: Sequence[ContextEntry]) -> list[ContextEntry]:
 def _range(conn: Connection, chain: Chain, after: int = 0, *, projection: CarryProjection) -> list[ContextEntry]:
     from storage.agent_transcript import _event_entry, _message_entry
 
-    entries = []
+    entries = list(projection.base.values()) if after < projection.floor else []
+    after = max(after, projection.floor)
     for member, bound in chain:
         if bound is not None and bound <= after:
             continue
@@ -85,7 +86,8 @@ def _checkpoint(conn: Connection, chain: Chain, before: int | None = None, *, pr
                 + "ORDER BY context_seq DESC LIMIT 1"
             )
             row = conn.execute(query, {"member": member, "bound": bound}).mappings().first()
-            if row is None:
+            if row is None or row["context_seq"] <= projection.floor:
+                row = None
                 break
             from storage.agent_transcript import _event_entry
 
@@ -165,7 +167,7 @@ def _cached(
                     return None
                 kind, member, seq, row_id = ref
                 if (kind not in {"input", "response", "tool_result", "compaction", "context_edit",
-                                 "agent_state", "replay_refusal"}
+                                 "agent_state", "replay_refusal", "context_return"}
                         or not isinstance(member, str) or member not in bounds
                         or type(seq) is not int or not 0 < seq <= bounds[member]
                         or not isinstance(row_id, str) or not row_id
@@ -202,7 +204,16 @@ def _cached(
         fetched: list[tuple[str, str, Mapping[str, Any]]] = []
         event_positions: list[int] = []
         event_rows: list[Mapping[str, Any]] = []
+        entries = []
         for kind, member, seq, row_id in refs:
+            if seq <= projection.floor:
+                # Reusing a physical row here could undo edits, replay an old
+                # usage anchor or lose a signature to online slimming.
+                restored = projection.base.get(seq)
+                if restored is None or _ref(restored) != [kind, member, seq, row_id]:
+                    return None
+                entries.append(restored)
+                continue
             table = messages if kind in {"input", "response"} else agent_events
             row = conn.execute(select(table).where(table.c.id == row_id)).mappings().first()
             if row is None or row["session_id"] != member or row["context_seq"] != seq:
@@ -215,7 +226,8 @@ def _cached(
             for pos, hydrated_row in zip(event_positions, hydrate_event_rows(conn, event_rows)):
                 kind, member, _ = fetched[pos]
                 fetched[pos] = (kind, member, hydrated_row)
-        entries = []
+        if projection.boundary and projection.boundary.marker() not in entries:
+            return None
         for kind, member, row in fetched:
             decode = _message_entry if kind in {"input", "response"} else _event_entry
             entry = decode(member, row)
@@ -287,13 +299,13 @@ def read_runtime(conn: Connection, session_id: str) -> tuple[RunTranscript, list
     This synchronous helper belongs off the controller event loop. The caller
     must not acquire a write lock until it has left this function/read snapshot.
     """
-    from storage.agent_transcript import _ancestry, _context_entries
+    from storage.agent_transcript import _ancestry
 
     chain = _ancestry(conn, session_id)
     projection = read_projection(conn, chain)
     checkpoint = _checkpoint(conn, chain, projection=projection)
     if checkpoint is None:
-        return replace(compact_runtime(list(projection.apply(_context_entries(conn, session_id)))),
+        return replace(compact_runtime(_range(conn, chain, projection=projection)),
                        carry_projection=projection.identity), []
     prefix_chain = _prefix_chain(conn, checkpoint)
     suffix = _range(conn, chain, checkpoint["context_seq"], projection=projection)
@@ -323,7 +335,7 @@ def read_runtime(conn: Connection, session_id: str) -> tuple[RunTranscript, list
     except ProjectionError:
         # A newly appended edit can reach behind the certified closure. Validate
         # once against canonical history, then repair the prefix for future runs.
-        canonical = list(projection.apply(_context_entries(conn, session_id)))
+        canonical = _range(conn, chain, projection=projection)
         runtime = compact_runtime(canonical)
         prefix_rows = [row for row in canonical if row.context_seq <= checkpoint["context_seq"]]
         extra = _repair_dependencies(canonical, checkpoint["context_seq"])

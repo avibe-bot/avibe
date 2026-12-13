@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, Filter, MessageSquareReply, TriangleAlert } from 'lucide-react';
+import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, Filter, History, MessageSquareReply, TriangleAlert } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useAppLaunch } from '@/apps/useAppLaunch';
@@ -19,6 +19,7 @@ import { SettingsPanel, ToggleSwitch } from '../SettingsPrimitives';
 import { SettingsPageShell } from '../SettingsPageShell';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { botRepliesApi } from './botRepliesApi';
+import { restorePointsSettingApi } from '@/components/workbench/restorePointsApi';
 import { VoiceboxExperimentRow } from './SettingsVoiceboxPage';
 import {
   SOURCE_FILTER_HOOKS,
@@ -197,13 +198,70 @@ function useBotRepliesSetting() {
   return { enabled, errorKind, saving, setEnabled };
 }
 
+function useRestorePointsSetting(owner: boolean) {
+  const [enabled, setEnabledState] = useState<boolean | null>(null);
+  const [errorKind, setErrorKind] = useState<'load' | 'save' | null>(null);
+  const [saving, setSaving] = useState(false);
+  const liveRef = useRef(true);
+  const mutationChain = useRef<Promise<void>>(Promise.resolve());
+  const pendingMutations = useRef(0);
+  const mutated = useRef(false);
+
+  useEffect(() => {
+    if (!owner) return;
+    liveRef.current = true;
+    const controller = new AbortController();
+    restorePointsSettingApi.get(controller.signal).then(
+      (next) => {
+        if (!liveRef.current || mutated.current || controller.signal.aborted) return;
+        setEnabledState(next.enabled);
+        setErrorKind(null);
+      },
+      () => {
+        if (liveRef.current && !mutated.current && !controller.signal.aborted) setErrorKind('load');
+      },
+    );
+    return () => {
+      liveRef.current = false;
+      controller.abort();
+    };
+  }, [owner]);
+
+  const setEnabled = useCallback((nextEnabled: boolean): Promise<boolean> => {
+    mutated.current = true;
+    pendingMutations.current += 1;
+    setSaving(true);
+    const task = mutationChain.current.then(async () => {
+      try {
+        const next = await restorePointsSettingApi.setEnabled(nextEnabled);
+        if (liveRef.current) {
+          setEnabledState(next.enabled);
+          setErrorKind(null);
+        }
+        return next.enabled;
+      } catch (cause) {
+        if (liveRef.current) setErrorKind('save');
+        throw cause;
+      } finally {
+        pendingMutations.current -= 1;
+        if (liveRef.current && pendingMutations.current === 0) setSaving(false);
+      }
+    });
+    mutationChain.current = task.then(() => undefined, () => undefined);
+    return task;
+  }, []);
+
+  return { enabled, errorKind, saving, setEnabled };
+}
+
 export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useSourceFilter();
   const botReplies = useBotRepliesSetting();
-  // Voice hardware is the instance Owner's alone; gate on capability, never role name.
+  // Voice hardware and Restore points are the instance Owner's alone; gate on capability, never role name.
   const { capabilities, provisional } = useInstanceAuthorization();
   const owner = capabilities.is_instance_owner && !provisional;
+  const restorePoints = useRestorePointsSetting(owner);
   return (
     <SettingsPageShell
       activeTab="experimental"
@@ -255,6 +313,28 @@ export const SettingsExperimentalPage: React.FC = () => {
             label={t('settings.experimental.botReplies.title')}
           />
         </div>
+        {owner && (
+          <div
+            data-experiment="restore-points"
+            className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5"
+          >
+            <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
+              <History className="size-4 text-mint-ink" />
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col gap-1">
+              <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.restorePoints.title')}</span>
+              <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.restorePoints.description')}</span>
+            </span>
+            <ToggleSwitch
+              enabled={restorePoints.enabled ?? false}
+              disabled={restorePoints.enabled === null || restorePoints.saving}
+              onClick={() => {
+                if (restorePoints.enabled !== null) void restorePoints.setEnabled(!restorePoints.enabled).catch(() => undefined);
+              }}
+              label={t('settings.experimental.restorePoints.title')}
+            />
+          </div>
+        )}
         {owner && <VoiceboxExperimentRow />}
       </div>
       {botReplies.errorKind && (
@@ -263,6 +343,15 @@ export const SettingsExperimentalPage: React.FC = () => {
             botReplies.errorKind === 'save'
               ? 'settings.experimental.botReplies.saveFailed'
               : 'settings.experimental.botReplies.loadFailed',
+          )}
+        </p>
+      )}
+      {owner && restorePoints.errorKind && (
+        <p role="alert" className="text-[12px] text-destructive">
+          {t(
+            restorePoints.errorKind === 'save'
+              ? 'settings.experimental.restorePoints.saveFailed'
+              : 'settings.experimental.restorePoints.loadFailed',
           )}
         </p>
       )}

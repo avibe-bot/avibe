@@ -119,6 +119,7 @@ describe('Experimental list scope badge (selected vs eligible)', () => {
   ])('renders $expected ($lng, enabled=$enabled, scope=$scope, $selected/$eligible)', async ({ lng, enabled, scope, selected, eligible, expected }) => {
     apiFetch.mockImplementation(async (path: string) => {
       if (path === '/api/settings/experimental/bot-replies') return jsonResponse({ enabled: false });
+      if (path === '/api/settings/experimental/restore-points') return jsonResponse({ enabled: false });
       return jsonResponse(makeStatus({
         enabled,
         scope,

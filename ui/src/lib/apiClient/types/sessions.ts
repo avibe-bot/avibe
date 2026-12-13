@@ -403,6 +403,10 @@ export type WorkbenchSessionBootstrap = {
   turn_state: SessionRuntimeState;
   unread_count?: number;
   first_unread_message_id?: string | null;
+  restore_points?: {
+    enabled: boolean;
+    return_available?: boolean;
+  };
 };
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.

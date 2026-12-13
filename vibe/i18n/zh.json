@@ -340,6 +340,7 @@
     "avault": {
       "ready": "avault 已就绪。",
       "missing": "尚未安装 avault。请先在本地构建 avault 并放到 PATH 上，或设置 agents.avault.cli_path。",
+      "unverified": "已安装的 avault 辅助程序不受当前版本 Avibe 信任。请联网后重启 Avibe（或运行 'vibe doctor repair avault --yes'）以安装已校验版本。",
       "installed": "avault {version} 已安装。",
       "noBuild": "没有适用于 {platform} 的 avault 构建。",
       "checksumMismatch": "avault 下载校验失败。",
@@ -464,6 +465,7 @@
       "session_reset_not_bot": "只能重置伙伴的对话。",
       "session_reset_unsupported_backend": "这个伙伴的后端无法重置对话。",
       "session_reset_busy": "对话正在重置，请稍后再试。",
+      "session_reset_point_busy": "正在保存或回到存档点，请稍后再试。",
       "session_reset_stop_failed": "当前轮次未能停止，对话没有重置。",
       "session_reset_unavailable": "暂时无法重置对话，请稍后再试。"
     },

@@ -146,7 +146,9 @@ class AdapterTranscriptStore:
             # summarized inputs are gone, so the next input carries every field the context no longer shows.
             entries = (await self._store.load_for_run(session_id)).entries
             view = context_view(entries)
-            previous = environment_state([unit.lead for unit in view.units if unit.lead.kind == "input"])
+            boundary = next((row.context_seq for row in reversed(entries) if row.kind == "context_return"), 0)
+            previous = environment_state([unit.lead for unit in view.units
+                                          if unit.lead.kind == "input" and unit.seq > boundary])
             if not any(entry.session_id == session_id for entry in entries):
                 # No row of its own yet: a fork's first own input carries the notice, an empty prefix included.
                 message = await asyncio.to_thread(self._with_fork_notice, session_id, message)

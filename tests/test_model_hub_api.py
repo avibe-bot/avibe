@@ -1507,6 +1507,215 @@ def test_runtime_dependency_ensure_crosses_the_controller_rpc_boundary(monkeypat
     ]
 
 
+def test_runtime_ensure_dependency_resumes_model_hub_after_avault_reconcile(tmp_path, monkeypatch):
+    """Startup race: reconcile retries an authorized failed/in-flight resume without bypassing custody gates."""
+    import core.avault_verification as av
+    import core.handlers.model_hub.service as mh_service_mod
+    from core.handlers.model_hub.migration import TakeoverStateError
+    from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+    from core.handlers.model_hub.service import EngineUnavailableError
+
+    cache_clears: list[int] = []
+    real_clear = av.clear_avault_verification_cache
+
+    def _track_clear():
+        cache_clears.append(1)
+        real_clear()
+
+    monkeypatch.setattr(av, "clear_avault_verification_cache", _track_clear)
+
+    class FlakyAvaultAdapter(FakeAdapter):
+        def __init__(self, *, fail_before_reconcile: bool = True):
+            super().__init__()
+            self.fail_before_reconcile = fail_before_reconcile
+            self.in_first_attempt = asyncio.Event()
+            self.release_first_attempt = asyncio.Event()
+            self.block_first_attempt = False
+
+        async def ensure_installed(self, *, force=False, offline=False):
+            if self.block_first_attempt:
+                self.block_first_attempt = False
+                self.in_first_attempt.set()
+                await self.release_first_attempt.wait()
+                raise EngineUnavailableError("avault unverified during startup race")
+            if self.fail_before_reconcile:
+                raise EngineUnavailableError("avault unverified during startup")
+            return await super().ensure_installed(force=force, offline=offline)
+
+    # Case 1: initial authorized resume already failed before avault was repaired -> retries and starts.
+    # Also works when another installer (e.g. controller credential migration) repaired avault earlier
+    # so UI startup reconcile sees changed=False and sends ordinary runtime_ensure_dependency.
+    async def run_completed_failure_case():
+        adapter = FlakyAvaultAdapter(fail_before_reconcile=True)
+        service, _store, _ = _service(tmp_path / "case1", adapter)
+        await _recover_runtime(service)
+        assert adapter.start_calls == 0
+        assert service._engine_preparation_failed is True
+        assert service._runtime_resume_failed is True
+
+        adapter.fail_before_reconcile = False
+        payload = await dispatch_model_hub_rpc(
+            service,
+            "runtime_ensure_dependency",
+            {"force": False, "offline": False},
+        )
+        assert payload["enabled"] is True
+        assert service._runtime_resume_task is not None
+        await asyncio.wait_for(service._runtime_resume_task, 1)
+        assert adapter.start_calls == 1
+        assert service._engine_preparation_failed is False
+        assert service._runtime_resume_failed is False
+
+        # Subsequent ensure_dependency after resume already succeeded must not restart the engine.
+        await dispatch_model_hub_rpc(service, "runtime_ensure_dependency", {"force": False, "offline": False})
+        assert adapter.start_calls == 1
+        await service.stop()
+
+    asyncio.run(run_completed_failure_case())
+    assert len(cache_clears) == 2
+
+    # Case 2: initial authorized resume is still in-flight and fails after reconcile runs -> retries once and starts.
+    async def run_inflight_race_case():
+        adapter = FlakyAvaultAdapter(fail_before_reconcile=False)
+        adapter.block_first_attempt = True
+        service, _store, _ = _service(tmp_path / "case2", adapter)
+        await service.recover_runtime_intent()
+        await asyncio.wait_for(adapter.in_first_attempt.wait(), 1)
+        assert adapter.start_calls == 0
+
+        await service.runtime_ensure_dependency(force=False, offline=False)
+        assert service._runtime_resume_retry_requested is True
+        adapter.release_first_attempt.set()
+        await asyncio.wait_for(service._runtime_resume_task, 1)
+        assert adapter.start_calls == 1
+        assert service._engine_preparation_failed is False
+        assert service._runtime_resume_failed is False
+        await service.stop()
+
+    asyncio.run(run_inflight_race_case())
+
+    # Case 3: native credential recovery failed -> runtime_ensure_dependency MUST NOT bypass the gate.
+    async def run_failed_custody_recovery_case():
+        adapter = FlakyAvaultAdapter(fail_before_reconcile=False)
+        service, _store, _ = _service(tmp_path / "case3", adapter)
+
+        async def _fail_migration(_svc):
+            raise TakeoverStateError("exposed native takeover check failed")
+
+        monkeypatch.setattr(mh_service_mod, "recover_native_migration", _fail_migration)
+        with pytest.raises(ModelHubError) as exc_info:
+            await service.recover_runtime_intent()
+        assert exc_info.value.code == "migration_item_conflict"
+        assert service._runtime_resume_authorized is False
+        assert service._runtime_resume_task is None
+
+        await service.runtime_ensure_dependency(force=False, offline=False)
+        assert service._runtime_resume_task is None
+        assert adapter.start_calls == 0
+        await service.stop()
+
+    asyncio.run(run_failed_custody_recovery_case())
+    monkeypatch.undo()
+
+    # Case 4: disabled Model Hub stays disabled and is NOT started.
+    async def run_disabled_intent_case():
+        adapter = FlakyAvaultAdapter(fail_before_reconcile=False)
+        service, store, _ = _service(tmp_path / "case4", adapter)
+        store.config.enabled = False
+        await _recover_runtime(service)
+        payload = await service.runtime_ensure_dependency(force=False, offline=False)
+        assert payload["enabled"] is False
+        assert adapter.start_calls == 0
+        await service.stop()
+
+    asyncio.run(run_disabled_intent_case())
+
+    # Case 5: stop() retired the service before recover_runtime_intent() finishes -> must not enqueue resume.
+    async def run_stopped_before_recovery_case():
+        adapter = FlakyAvaultAdapter(fail_before_reconcile=False)
+        service, _store, _ = _service(tmp_path / "case5", adapter)
+        await service.stop()
+        await service.recover_runtime_intent()
+        assert service._runtime_resume_authorized is False
+        assert service._runtime_resume_task is None
+        assert adapter.start_calls == 0
+
+    asyncio.run(run_stopped_before_recovery_case())
+
+    # Case 6: deferred INSTALLING start whose post-install start failed before avault repair must be retried,
+    # whereas a deferred start that already reached OK must not be restarted.
+    class DeferredStartAdapter(FakeAdapter):
+        def __init__(self, *, post_install_health: EngineHealth):
+            super().__init__()
+            self.post_install_health = post_install_health
+            self.first_start = True
+
+        async def start(self):
+            self.start_calls += 1
+            if self.first_start:
+                self.first_start = False
+                return EngineStatus(
+                    health=EngineHealth.INSTALLING,
+                    installed_version=None,
+                    verified=False,
+                    listen_host="127.0.0.1",
+                    listen_port=None,
+                    last_check_iso=None,
+                )
+            return EngineStatus(
+                health=EngineHealth.OK,
+                installed_version="v7.2.149",
+                verified=True,
+                listen_host="127.0.0.1",
+                listen_port=15132,
+                last_check_iso=None,
+            )
+
+        async def ensure_installed(self, *, force=False, offline=False):
+            self.ensure_calls.append(force)
+            self.ensure_offline_calls.append(offline)
+            return EngineEnsureResult(
+                status=EngineStatus(
+                    health=self.post_install_health,
+                    installed_version="v7.2.149",
+                    verified=True,
+                    listen_host="127.0.0.1",
+                    listen_port=15132 if self.post_install_health is EngineHealth.OK else None,
+                    last_check_iso=None,
+                ),
+                changed=False,
+            )
+
+    async def run_deferred_start_cases():
+        # Subcase 6a: deferred start did not reach OK -> runtime_ensure_dependency retries resume.
+        failed_adapter = DeferredStartAdapter(post_install_health=EngineHealth.NOT_STARTED)
+        service, _store, _ = _service(tmp_path / "case6a", failed_adapter)
+        await _recover_runtime(service)
+        assert failed_adapter.start_calls == 1
+        assert service._runtime_resume_deferred is True
+
+        await service.runtime_ensure_dependency(force=False, offline=False)
+        assert service._runtime_resume_task is not None
+        await asyncio.wait_for(service._runtime_resume_task, 1)
+        assert failed_adapter.start_calls == 2
+        assert service._runtime_resume_deferred is False
+        await service.stop()
+
+        # Subcase 6b: deferred start already reached OK -> runtime_ensure_dependency clears deferred, no retry.
+        ok_adapter = DeferredStartAdapter(post_install_health=EngineHealth.OK)
+        ok_service, _ok_store, _ = _service(tmp_path / "case6b", ok_adapter)
+        await _recover_runtime(ok_service)
+        assert ok_adapter.start_calls == 1
+        assert ok_service._runtime_resume_deferred is True
+
+        await ok_service.runtime_ensure_dependency(force=False, offline=False)
+        assert ok_service._runtime_resume_deferred is False
+        assert ok_adapter.start_calls == 1
+        await ok_service.stop()
+
+    asyncio.run(run_deferred_start_cases())
+
+
 def test_reenable_client_and_controller_rpc_forward_payload(monkeypatch):
     from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
     from vibe import model_hub_client
@@ -5293,14 +5502,20 @@ async def _confirm_guard(call):
 
 
 def test_public_mutation_surface_has_one_engine_projection_owner(tmp_path):
-    service_node = next(
-        node
-        for node in ast.parse(Path("core/handlers/model_hub/service.py").read_text(encoding="utf-8")).body
-        if isinstance(node, ast.ClassDef) and node.name == "ModelHubService"
-    )
-    methods = {
-        node.name: node for node in service_node.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    methods = {}
+    for rel_path, class_name in (
+        ("core/handlers/model_hub/service.py", "ModelHubService"),
+        ("core/handlers/model_hub/service_hosted_tools.py", "_ModelHubHostedToolsMixin"),
+        ("core/handlers/model_hub/service_usage_probe.py", "_ModelHubUsageAndProbeMixin"),
+    ):
+        class_node = next(
+            node
+            for node in ast.parse(Path(rel_path).read_text(encoding="utf-8")).body
+            if isinstance(node, ast.ClassDef) and node.name == class_name
+        )
+        for node in class_node.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                methods[node.name] = node
 
     def called_service_methods(method: ast.AST) -> set[str]:
         calls = set()

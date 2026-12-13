@@ -793,16 +793,50 @@ enum DeviceLinkOutcome {
     case busy
 }
 
+/// Closed reason alphabet when `device.openRequest` does not raise a confirmation card.
+enum DeviceOpenRequestReason: String, CaseIterable, Equatable {
+    case busy
+    case covered
+    case notPending = "not_pending"
+    case linkUnavailable = "link_unavailable"
+    case retryLater = "retry_later"
+}
+
+/// Additive result of `device.openRequest`: `{opened: true}` or `{opened: false, reason}`.
+enum DeviceOpenRequestOutcome: Equatable {
+    case opened
+    case notOpened(DeviceOpenRequestReason)
+
+    var opened: Bool {
+        if case .opened = self { return true }
+        return false
+    }
+
+    var reason: DeviceOpenRequestReason? {
+        if case .notOpened(let reason) = self { return reason }
+        return nil
+    }
+
+    var jsonObject: [String: Any] {
+        switch self {
+        case .opened:
+            return ["opened": true]
+        case .notOpened(let reason):
+            return ["opened": false, "reason": reason.rawValue]
+        }
+    }
+}
+
 /// One admitted bridge call, bound to its context.
 struct DeviceLinkAdmission {
     let challenge: @MainActor () async -> DeviceLinkOutcome
     let redeem: @MainActor (_ attempt: String, _ code: String) async -> DeviceLinkOutcome
-    let openRequest: @MainActor (_ requestID: String) async -> Bool
+    let openRequest: @MainActor (_ requestID: String) async -> DeviceOpenRequestOutcome
 
     init(
         challenge: @escaping @MainActor () async -> DeviceLinkOutcome,
         redeem: @escaping @MainActor (_ attempt: String, _ code: String) async -> DeviceLinkOutcome,
-        openRequest: @escaping @MainActor (_ requestID: String) async -> Bool = { _ in false }
+        openRequest: @escaping @MainActor (_ requestID: String) async -> DeviceOpenRequestOutcome = { _ in .notOpened(.linkUnavailable) }
     ) {
         self.challenge = challenge
         self.redeem = redeem

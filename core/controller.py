@@ -2508,6 +2508,11 @@ class Controller:
         from storage import device_activity, device_health_registry, source_filter_log
         if cancel_event is None or not cancel_event.is_set():
             source_filter_log.maintain()
+            try:
+                from storage import restore_points
+                restore_points.maintain(engine)
+            except Exception:
+                logger.warning("Restore point maintenance deferred")
         for cleanup in (device_activity.prune, device_health_registry.maintain):
             try:
                 cleanup(engine, int(time.time()), cancel_event)

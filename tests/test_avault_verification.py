@@ -772,3 +772,57 @@ def test_install_avault_ignores_overlong_configured_cli_path_without_raising(mon
     out = api.install_avault(force=False)
     assert out["ok"] is False
     assert out["reason"] == "avault_platform_unsupported"
+
+
+def test_unverified_managed_binary_detection_and_truthful_offline_refusal_message(tmp_path, monkeypatch):
+    from vibe.i18n import t as i18n_t
+
+    verified_bytes = b"#!/bin/sh\necho avault-verified\n"
+    unlisted_bytes = b"#!/bin/sh\necho avault-future-unlisted\n"
+    _patch_single_binary_table(monkeypatch, content=verified_bytes, version="0.1.17", target="macos-arm64")
+    monkeypatch.setattr(av, "avault_platform_target", lambda: ("macos-arm64", "Darwin-arm64"))
+    monkeypatch.setattr(api, "_avault_target", lambda: ("macos-arm64", "Darwin-arm64"))
+
+    managed = tmp_path / ".local" / "bin" / "avault"
+    monkeypatch.setattr(api, "_avault_managed_bin_path", lambda target=None: managed)
+    monkeypatch.setattr(api, "_configured_avault_cli_path", lambda: str(managed))
+    monkeypatch.setattr(av, "iter_passive_avault_candidates", lambda _c, path_env=None, target=None: [str(managed)])
+
+    # Absent binary: still reports "missing" / "avault is required for ...".
+    assert av.managed_avault_path_is_unverified(managed, target="macos-arm64") is False
+    assert av.has_unverified_avault_candidate(str(managed), target="macos-arm64") is False
+    with pytest.raises(api.AvaultPreHandoffError) as exc_missing:
+        api._prepare_verified_avault_launch()
+    assert str(exc_missing.value) == i18n_t("dependencies.avault.missing")
+    with pytest.raises(api.AvaultPreHandoffError, match="avault is required for Standard reveal"):
+        api._require_avault_min_version("Standard reveal", "0.1.17", managed_available=True)
+
+    # Unlisted/newer executable on disk (e.g. after rollback while offline):
+    # reports the truthful untrusted-helper message, never "not installed / build locally".
+    managed.parent.mkdir(parents=True, exist_ok=True)
+    managed.write_bytes(unlisted_bytes)
+    managed.chmod(0o755)
+    assert av.managed_avault_path_is_unverified(managed, target="macos-arm64") is True
+    assert av.has_unverified_avault_candidate(str(managed), target="macos-arm64") is True
+
+    expected_en = i18n_t("dependencies.avault.unverified", "en")
+    expected_zh = i18n_t("dependencies.avault.unverified", "zh")
+    assert "not trusted" in expected_en.lower()
+    assert "build avault locally" not in expected_en.lower()
+    assert "不受当前版本" in expected_zh
+    assert "本地构建" not in expected_zh
+
+    for call in (
+        lambda: api._prepare_verified_avault_launch(),
+        lambda: api._require_avault_path(),
+        lambda: api._require_avault_min_version("Standard reveal", "0.1.17", managed_available=True),
+    ):
+        with pytest.raises(api.AvaultPreHandoffError) as exc_unverified:
+            call()
+        assert str(exc_unverified.value) == i18n_t("dependencies.avault.unverified")
+
+    # Verified binary at the managed path clears the unverified flag.
+    managed.write_bytes(verified_bytes)
+    managed.chmod(0o755)
+    assert av.managed_avault_path_is_unverified(managed, target="macos-arm64") is False
+    assert av.has_unverified_avault_candidate(str(managed), target="macos-arm64") is False

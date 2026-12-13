@@ -40,6 +40,13 @@ import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } f
 import { needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
 import type { FailureRetryOptions } from './FailureRetry';
 import { ResetConversationDialog } from './ResetConversationDialog';
+import { RestorePointsPanel } from './RestorePointsPanel';
+import { RestorePointReturnToast } from './RestorePointReturnConfirm';
+import {
+  onRestorePointsSettingChanged,
+  type RestorePointReturnResult,
+  type RestorePointsSettingStatus,
+} from './restorePointsApi';
 import { isBotResetSupported, requestResetConversation, resetConversationErrorKey } from '../../lib/botReset';
 import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryRequest';
 import { useFileDrop } from '../../lib/useFileDrop';
@@ -745,6 +752,20 @@ export const ChatPage: React.FC = () => {
   // Tool-row visibility (``config.ui.show_tool_calls``, default on). Global +
   // cross-device: the eye pill and the Settings toggle write the same config field.
   const [showToolCalls, setShowToolCalls] = useState(true);
+  const [restorePointsStatus, setRestorePointsStatus] = useState<RestorePointsSettingStatus>({
+    enabled: false,
+    return_available: false,
+  });
+  const [restoreReturnToast, setRestoreReturnToast] = useState<{ sessionId: string; message: string } | null>(null);
+  useEffect(
+    () => onRestorePointsSettingChanged((next) => {
+      setRestorePointsStatus((prev) => ({
+        enabled: next.enabled,
+        return_available: next.return_available || prev.return_available,
+      }));
+    }),
+    [],
+  );
   const toggleToolCalls = useCallback(() => {
     setShowToolCalls((prev) => {
       const next = !prev;
@@ -2247,6 +2268,12 @@ export const ChatPage: React.FC = () => {
       // Default on: only an explicit ``false`` hides tool rows.
       setShowToolCalls(bootstrap.config?.ui?.show_tool_calls !== false);
       setCachedBootstrapConfig(bootstrap.config ?? null);
+      if (bootstrap.restore_points) {
+        setRestorePointsStatus({
+          enabled: bootstrap.restore_points.enabled === true,
+          return_available: bootstrap.restore_points.return_available === true,
+        });
+      }
       // Merge (not replace) so a row that arrived over the stream during the
       // load isn't clobbered; the session-change reset keeps prior sessions out.
       // Filtered like every other entry point: the transcript decides what it
@@ -4318,6 +4345,46 @@ export const ChatPage: React.FC = () => {
 
   // A runtime-owned row never inherits the default Agent, so it borrows no avatar from it.
   const agentBackend = sessionAgentBackend(session, agents, readOnlyReason === 'system' ? null : defaultAgentName);
+  const canUseRestorePoints = Boolean(
+    capabilities.is_instance_owner
+    && !readerProvisional
+    && restorePointsStatus.enabled
+    && agentBackend === 'vibey'
+    && writable
+    && session,
+  );
+  const restorePointsOpen = canUseRestorePoints && searchParams.get('panel') === 'restore-points';
+  const openRestorePoints = () => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set('panel', 'restore-points');
+      return next;
+    });
+  };
+  const closeRestorePoints = () => {
+    setSearchParams((prev) => {
+      if (prev.get('panel') !== 'restore-points') return prev;
+      const next = new URLSearchParams(prev);
+      next.delete('panel');
+      return next;
+    }, { replace: true });
+  };
+  const handleRestorePointReturned = (
+    _result: RestorePointReturnResult,
+    targetLabel: string,
+    savedLabel: string | null,
+  ) => {
+    if (!session) return;
+    const message = savedLabel
+      ? t('chat.restorePoints.returnToastWithBackup', { target: targetLabel, saved: savedLabel })
+      : t('chat.restorePoints.returnToast', { target: targetLabel });
+    setRestoreReturnToast({ sessionId: session.id, message });
+    void reloadLatestMessages();
+    if (!isDesktop) closeRestorePoints();
+  };
+  const activeRestoreReturnToast =
+    restoreReturnToast && restoreReturnToast.sessionId === session.id ? restoreReturnToast.message : null;
+  const restorePointsTitle = conversationBotName ?? (session.title || t('chat.untitled'));
   // Harness input waiting for its Turn is hidden with the delivered Harness rows;
   // what the user sent, and anything else, stays in the strip. Only the rows drawn
   // change: Send now still acts on the real queue head.
@@ -4361,11 +4428,12 @@ export const ChatPage: React.FC = () => {
       <div
         ref={chatSurfaceRef}
         style={windowChrome ? { paddingTop: 'var(--desktop-chat-toolbar-h)' } : undefined}
-        className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:bg-transparent"
+        className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:flex-row md:bg-transparent"
         onKeyDown={annotation.handleShortcutKeyDown}
         onPointerDownCapture={focusCanvas}
         {...fileDropHandlers}
       >
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Drag-and-drop overlay: shown while files hover anywhere over the chat
             surface. ``pointer-events-none`` lets the drag events bubble to this
             container, whose drop handler stages them on the composer. */}
@@ -4401,6 +4469,7 @@ export const ChatPage: React.FC = () => {
           canPinToDock={capabilities.can_chat}
           sessionActions={sessionActions}
           onOpenFind={chatFind.openFind}
+          onOpenRestorePoints={canUseRestorePoints ? openRestorePoints : undefined}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
           titleFieldRef={titleFieldRef}
         />
@@ -4562,6 +4631,26 @@ export const ChatPage: React.FC = () => {
         />}
         </AttachmentDownloadAnchor>
       </div>
+      {activeRestoreReturnToast && (
+        <RestorePointReturnToast
+          message={activeRestoreReturnToast}
+          placement={isDesktop ? 'desktop' : 'phone'}
+          onDismiss={() => setRestoreReturnToast(null)}
+        />
+      )}
+      </div>
+      {restorePointsOpen && (
+        <RestorePointsPanel
+          variant={isDesktop ? 'desktop' : 'phone'}
+          sessionId={session.id}
+          sessionTitle={restorePointsTitle}
+          isBot={isBotTarget}
+          running={working}
+          returnAvailable={restorePointsStatus.return_available}
+          onClose={closeRestorePoints}
+          onReturned={handleRestorePointReturned}
+        />
+      )}
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}

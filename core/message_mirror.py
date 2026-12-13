@@ -968,6 +968,10 @@ def _write_committed_row(
     if scope_id is not None:
         values.update(platform=platform, scope_id=scope_id)
     if message_type in _FINAL_ROW_TYPES:
+        if message_type != row["type"]:
+            from storage.context_boundary import bump_display
+
+            bump_display(conn, row["session_id"])
         values["type"] = message_type
     if parent_native_message_id and not row["parent_native_message_id"]:
         values["parent_native_message_id"] = parent_native_message_id

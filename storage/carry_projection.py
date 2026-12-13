@@ -19,6 +19,7 @@ from sqlalchemy.engine import Connection
 from core.agent_core.harness.projection import is_reset_payload
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import UserMessage
+from storage.context_boundary import Boundary, base_rows, latest
 from storage.models import agent_sessions, message_deliveries, messages, session_turns
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,16 @@ class CarryProjection:
     # Edge identities certify the prefix without decoding compacted-away input bodies.
     occurrences: dict[str, tuple[int, tuple[str, ...]]] = field(default_factory=dict)
     replacements: dict[str, UserMessage | None] = field(default_factory=dict)
+    boundary: Boundary | None = None
+    chain: tuple = ()
+
+    @property
+    def floor(self) -> int:
+        return self.boundary.seq if self.boundary else 0
+
+    @cached_property
+    def base(self) -> dict[int, ContextEntry]:
+        return base_rows(self.conn, self.chain, self.boundary) if self.boundary else {}
 
     @property
     def identity(self) -> str:
@@ -62,6 +73,9 @@ class CarryProjection:
 
     def apply(self, entries: Iterable[ContextEntry]):
         for row in entries:
+            if self.boundary and row.context_seq <= self.floor:
+                yield row  # already projected, including the checkpoint's original carry stamp
+                continue
             if row.kind == "compaction" and not self.clean_checkpoint(row.context_seq, row.payload):
                 continue  # Its opaque summary and/or pinned inputs may contain superseded work.
             if row.kind == "response" and (request := row.payload.get("request")) is not None:
@@ -125,9 +139,12 @@ def fork_mask(conn: Connection, member: str, bound: int) -> list[str]:
 
 
 def read_projection(conn: Connection, chain) -> CarryProjection:
-    projection = CarryProjection(conn)
+    chain = tuple(chain)
+    projection = CarryProjection(conn, boundary=latest(conn, chain), chain=chain)
     child = None
     for member, bound in chain:
+        if projection.boundary and bound is not None and bound <= projection.floor:
+            break
         frozen = None
         cutoff = None
         if child is not None:
@@ -142,7 +159,7 @@ def read_projection(conn: Connection, chain) -> CarryProjection:
         removed: dict[str, list[str]] = {}
         seqs = {}
         for delivery, mid, seq, created in conn.execute(_CARRY_EDGES, {"member": member, "bound": bound}):
-            if frozen is not None and delivery not in frozen:
+            if seq <= projection.floor or (frozen is not None and delivery not in frozen):
                 continue
             if cutoff and created and _epoch(created) > _epoch(cutoff):
                 continue

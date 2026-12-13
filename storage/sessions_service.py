@@ -2862,6 +2862,14 @@ def _delete_agent_session_rows(
                 .limit(1)
             ).first()
         )
+        # A message-less return or intermediate fork can still own the
+        # boundary/ancestry of another Session. Preserve that link like history.
+        if not has_retained_history and conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_roots'"
+        ).first():
+            has_retained_history = bool(conn.exec_driver_sql(
+                "SELECT 1 FROM context_roots WHERE source_id=? AND session_id!=? LIMIT 1", (session_id, session_id),
+            ).first())
         if has_retained_history:
             row = conn.execute(
                 select(agent_sessions.c.session_anchor).where(
@@ -2911,6 +2919,9 @@ def _delete_agent_session_rows(
         )
         if not removed:
             raise RuntimeError(f"claimed Session {session_id} disappeared during teardown")
+        from storage import restore_points
+
+        restore_points.release_session(conn, session_id)
         conn.execute(session_who_lines.delete().where(session_who_lines.c.session_id == session_id))
         deleted += 1
     return deleted

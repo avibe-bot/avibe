@@ -10931,16 +10931,20 @@ AVAULT_SYSTEM_SECRETS_MIN_VERSION = "0.1.15"
 # unknown fields on `deliver run`/`inject` and would inject the raw TOTP seed.
 AVAULT_TOTP_MIN_VERSION = "0.1.16"
 AVAULT_REBOX_MIN_VERSION = "0.1.17"
-AVAULT_VERSION = "0.1.17"
+# Resident-agent `deliver.run` isolates its child in a fresh process group and
+# cancels the entire group (SIGINT -> SIGTERM -> SIGKILL) when the client
+# socket closes. Older resident binaries leave interrupted children running.
+AVAULT_RUN_CANCEL_MIN_VERSION = "0.1.18"
+AVAULT_VERSION = "0.1.18"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
-    "linux-arm64": ("64b3c9ba513c84cf00ce37fc4c1d5e653535a23898feada92c66959ddd5253e4", 3461693),
-    "linux-x64": ("ab2417261407af589230bbb644451056011a93c134cd2092439413a4c7608746", 3802773),
-    "macos-arm64": ("48349c66c9ced60e0ce3bbb841c7085bc633fcf5d0e25d04ba93d52554b5a98d", 1693809),
-    "macos-x64": ("f182269d4d6597528c1348ee87d592c3a8f4f50a5380e8f81761b4ccadda2840", 1842317),
-    "windows-arm64": ("4a64d2ef47f6f605082a7f5e1516ff98423b11467f658a316fa939360d0120a8", 1456774),
-    "windows-x64": ("1196cbfdf6eb1dad8b7badba8255f37cbb62fa09d2daaf5ad449913eb495ee53", 1554098),
+    "linux-arm64": ("8905f3ab38f9db0f6c3f3419b9eddd22b1e3a48ab9575c0a12dea79f8ba69095", 3462846),
+    "linux-x64": ("c1cd25d0d8544257b88621964fea599f2efb0093c96244cde9b92da11c22a78d", 3803155),
+    "macos-arm64": ("c0f9c887ed1b0c07c0a45439082fff5e4506694eba5e568ae32a2437f368f90a", 1695115),
+    "macos-x64": ("c5be89043bedb4ae7fa7dea9baef2f31d88f0bf9804019b64d1f084350d46122", 1843920),
+    "windows-arm64": ("56ffb72235cb5feb2217a880ed0ef32114130a18626977d534cdb11501eb0a7d", 1456770),
+    "windows-x64": ("8a3f3f4299862d022e1a57f895930600fec02df5c3cc198159002f4e4d022f64", 1554123),
 }
 
 
@@ -11602,6 +11606,30 @@ def install_avault(force: bool = False) -> dict:
         return result
 
 
+def _managed_avault_is_unverified() -> bool:
+    from core.avault_verification import managed_avault_path_is_unverified
+
+    target, _ = _avault_target()
+    if target is None:
+        return False
+    return managed_avault_path_is_unverified(_avault_managed_bin_path(target), target=target)
+
+
+def _has_unverified_avault_candidate() -> bool:
+    from core.avault_verification import has_unverified_avault_candidate
+
+    target, _ = _avault_target()
+    if target is None:
+        return False
+    return has_unverified_avault_candidate(_configured_avault_cli_path(), target=target)
+
+
+def _avault_missing_or_unverified_message() -> str:
+    if _has_unverified_avault_candidate():
+        return backend_t("dependencies.avault.unverified")
+    return backend_t("dependencies.avault.missing")
+
+
 def ensure_avault_installed(force: bool = False) -> dict:
     """Ensure avault is present.
 
@@ -11622,18 +11650,19 @@ def ensure_avault_installed(force: bool = False) -> dict:
         ready_minimum = _avault_ready_min_version()
         existing_is_ready = _version_at_least(existing_version, ready_minimum)
         can_managed_install_ready = _managed_avault_release_satisfies_ready_minimum()
-        # Never downgrade: keep an existing binary that is strictly newer than the
-        # managed pin, even under ``force``. ``force`` may still reinstall an equal
-        # or older managed version to repair a binary, but it must not replace a
-        # newer user/custom avault (e.g. 0.1.6) with the older managed release. A
-        # genuinely broken binary can't report a version, so it isn't matched here
-        # and still gets repaired below.
+        managed_unverified = _managed_avault_is_unverified()
+        replace_unverified_managed = managed_unverified and can_managed_install_ready
+        # Never downgrade a verified binary that is strictly newer than the
+        # managed pin, even under ``force``. An unverified binary in Avibe's
+        # managed path (e.g. left behind after rolling back from a newer release)
+        # is never treated as current even if another verified copy exists later
+        # on PATH, and is replaced with this release's pinned verified helper.
         existing_newer_than_pin = (
             existing_is_ready
             and _version_at_least(existing_version, AVAULT_VERSION)
             and not _version_at_least(AVAULT_VERSION, existing_version)
         )
-        if existing and existing_newer_than_pin:
+        if existing and existing_newer_than_pin and not replace_unverified_managed:
             return {
                 "ok": True,
                 "installed": True,
@@ -11647,7 +11676,7 @@ def ensure_avault_installed(force: bool = False) -> dict:
                 existing_version=existing_version,
                 required=ready_minimum,
             )
-        if existing and (
+        if existing and not replace_unverified_managed and (
             (existing_is_ready and (not force or not can_managed_install_ready))
             or (not existing_is_ready and not force and not can_managed_install_ready)
         ):
@@ -11659,13 +11688,17 @@ def ensure_avault_installed(force: bool = False) -> dict:
                 "version": existing_version,
             }
         needs_upgrade = bool(existing and not existing_is_ready and can_managed_install_ready)
-        result = install_avault(force=force or needs_upgrade)
+        result = install_avault(force=force or needs_upgrade or replace_unverified_managed)
         resolved, resolved_version = _resolve_avault_uncached()
         installed = bool(resolved)
         result["installed"] = installed
         result["version"] = resolved_version
         if "changed" not in result:
-            result["changed"] = installed and bool(result.get("ok")) and (not existing or force or needs_upgrade)
+            result["changed"] = (
+                installed
+                and bool(result.get("ok"))
+                and (not existing or force or needs_upgrade or replace_unverified_managed)
+            )
         result["path"] = resolved
         if result.get("ok") and not installed:
             result["ok"] = False
@@ -11719,8 +11752,10 @@ def refresh_avault_if_stale() -> dict:
     whole, not of the version alone.
     """
     status = _avault_status_uncached()
+    managed_unverified = _managed_avault_is_unverified()
     current = (
-        bool(status.get("installed"))
+        not managed_unverified
+        and bool(status.get("installed"))
         and status.get("status") == "ready"
         and _version_at_least(status.get("version"), AVAULT_VERSION)
     )
@@ -11768,6 +11803,8 @@ def _version_at_least(current: str | None, minimum: str) -> bool:
 def _require_avault_min_version(feature: str, minimum: str, *, managed_available: bool) -> None:
     status = avault_status()
     if not status.get("installed"):
+        if _has_unverified_avault_candidate():
+            raise AvaultPreHandoffError(backend_t("dependencies.avault.unverified"))
         raise AvaultPreHandoffError(f"avault is required for {feature}")
     version = status.get("version")
     if not _version_at_least(version, minimum):
@@ -11852,6 +11889,18 @@ def _require_avault_rebox_surface(feature: str) -> None:
         feature,
         AVAULT_REBOX_MIN_VERSION,
         managed_available=_version_at_least(AVAULT_VERSION, AVAULT_REBOX_MIN_VERSION),
+    )
+
+
+def _require_avault_agent_run_surface(feature: str, *, floor: str | None = None) -> None:
+    """Fail closed before handoff when installed avault lacks ``deliver.run`` cancellation."""
+    minimum = AVAULT_RUN_CANCEL_MIN_VERSION
+    if floor and not _version_at_least(minimum, floor):
+        minimum = floor
+    _require_avault_min_version(
+        feature,
+        minimum,
+        managed_available=_version_at_least(AVAULT_VERSION, minimum),
     )
 
 
@@ -11961,7 +12010,7 @@ def _avault_detail(proc: "subprocess.CompletedProcess") -> str:
 def _require_avault_path() -> str:
     path = _resolve_avault_cli_path()
     if not path:
-        raise AvaultPreHandoffError(backend_t("dependencies.avault.missing"))
+        raise AvaultPreHandoffError(_avault_missing_or_unverified_message())
     return path
 
 
@@ -11976,6 +12025,7 @@ def _prepare_verified_avault_launch(
     managed_available: bool = True,
 ):
     from core.avault_verification import (
+        AvaultStagingError,
         AvaultVerificationError,
         AvaultVersionTooOldError,
         prepare_verified_avault_launch,
@@ -11999,8 +12049,10 @@ def _prepare_verified_avault_launch(
         err = AvaultPreHandoffError(detail)
         err.minimum_version = exc.minimum_version  # type: ignore[attr-defined]
         raise err from exc
-    except AvaultVerificationError as exc:
+    except AvaultStagingError as exc:
         raise AvaultPreHandoffError(backend_t("dependencies.avault.missing")) from exc
+    except AvaultVerificationError as exc:
+        raise AvaultPreHandoffError(_avault_missing_or_unverified_message()) from exc
 
 
 def _avault_subprocess_env(
@@ -12697,6 +12749,19 @@ def _agent_release_failure_is_absent(exc: AvaultError) -> bool:
     return _avault_agent_error_is_absent(detail)
 
 
+def _agent_release_failure_is_busy(exc: AvaultError) -> bool:
+    detail = str(exc).lower()
+    return "agent is busy" in detail
+
+
+def _installed_avault_supports_run_cancel() -> bool:
+    try:
+        status = avault_status()
+    except Exception:
+        return False
+    return bool(status.get("installed") and _version_at_least(status.get("version"), AVAULT_RUN_CANCEL_MIN_VERSION))
+
+
 def _avault_agent_error_is_absent(detail: str) -> bool:
     text = detail.lower()
     return (
@@ -12742,28 +12807,58 @@ def _quarantine_resident_agent_socket(path: Path) -> None:
 _UNCONDITIONAL_RESET = object()
 
 
-def _fail_closed_resident_agent_after_release_failure(*, expected_identity: Any = _UNCONDITIONAL_RESET) -> None:
+def _fail_closed_resident_agent_after_release_failure(
+    *,
+    expected_identity: Any = _UNCONDITIONAL_RESET,
+    allow_drain: bool = False,
+) -> None:
     from storage import vault_service
-    from vibe.avault_agent import RESET_DEFERRED, AvaultAgentManager, fcntl as _fcntl
+    from vibe.avault_agent import (
+        RESET_DEFERRED,
+        AvaultAgentManager,
+        _socket_path_has_untrusted_symlink,
+        fcntl as _fcntl,
+    )
 
     manager = _avault_agent_manager()
     with _avault_agent_lock(manager, create_parent=False):
         if expected_identity is not _UNCONDITIONAL_RESET and hasattr(manager, "recorded_identity"):
             if manager.recorded_identity() != expected_identity:
                 return
-        reset_result = manager.reset()
-        # Revocation fail-closed path: never signal an unattested PID (reset() already skipped
-        # signaling when returning RESET_DEFERRED), but still quarantine a trusted locked socket
-        # and expire resident grants in SQLite so a revoked grant can never keep authorizing.
         flock_held = (
             not isinstance(manager, AvaultAgentManager)
             or _fcntl is None
             or manager._file_lock_fd is not None
         )
-        if reset_result is RESET_DEFERRED and flock_held and isinstance(manager, AvaultAgentManager):
-            manager.binary_identity_path.unlink(missing_ok=True)
-        if flock_held:
-            _quarantine_resident_agent_socket(manager.socket_path)
+        if allow_drain:
+            # The resident agent may be saturated or draining active child
+            # process-group cancellations (returning "busy", closing with EPIPE /
+            # ECONNRESET, timing out, or truncating a reply). Record the draining
+            # generation under the lifecycle lock, quarantine the socket, and
+            # expire SQLite grants for immediate fail-closed revocation without
+            # killing the agent PID so avault 0.1.18+ can observe socket
+            # supersession, finish escalating child cancellations, zeroize DEKs,
+            # and exit cleanly.
+            if hasattr(manager, "quarantine_for_drain"):
+                manager.quarantine_for_drain()
+            else:
+                safe_path = (
+                    not isinstance(manager, AvaultAgentManager)
+                    or not _socket_path_has_untrusted_symlink(manager.socket_path)
+                )
+                if flock_held and safe_path:
+                    _quarantine_resident_agent_socket(manager.socket_path)
+                    if hasattr(manager, "binary_identity_path"):
+                        manager.binary_identity_path.unlink(missing_ok=True)
+        else:
+            reset_result = manager.reset()
+            # Revocation fail-closed path: never signal an unattested PID (reset() already skipped
+            # signaling when returning RESET_DEFERRED), but still quarantine a trusted locked socket
+            # and expire resident grants in SQLite so a revoked grant can never keep authorizing.
+            if reset_result is RESET_DEFERRED and flock_held and isinstance(manager, AvaultAgentManager):
+                manager.binary_identity_path.unlink(missing_ok=True)
+            if flock_held:
+                _quarantine_resident_agent_socket(manager.socket_path)
         engine = _vault_engine()
         with engine.begin() as conn:
             vault_service.expire_active_grants(
@@ -12801,14 +12896,24 @@ def release_vault_agent_scopes(scopes: list[dict[str, str]], *, reason: str) -> 
             if _agent_release_failure_is_absent(exc):
                 logger.debug("%s: resident agent absent while releasing grant %s", reason, grant_id)
                 continue
+            allow_drain = hasattr(manager, "quarantine_for_drain") and (
+                _agent_release_failure_is_busy(exc) or _installed_avault_supports_run_cancel()
+            )
             try:
-                _fail_closed_resident_agent_after_release_failure(expected_identity=observed_identity)
+                if allow_drain:
+                    _fail_closed_resident_agent_after_release_failure(
+                        expected_identity=observed_identity,
+                        allow_drain=True,
+                    )
+                else:
+                    _fail_closed_resident_agent_after_release_failure(expected_identity=observed_identity)
             except OSError as reset_exc:
                 raise AvaultError("failed to clear resident agent after release failure") from reset_exc
             logger.warning(
-                "%s: release failed for resident agent grant %s; reset resident agent cache",
+                "%s: release failed for resident agent grant %s; %s",
                 reason,
                 grant_id,
+                "quarantined resident agent socket for drain" if allow_drain else "reset resident agent cache",
                 exc_info=True,
             )
 
@@ -12823,11 +12928,16 @@ def avault_agent_deliver_run(
     """Run a child under a protected grant. Plaintext stays inside avault."""
     from vibe.avault_agent import AvaultAgentError
 
-    _require_avault_grant_delivery_surface("resident agent deliver run")
     if any(s.get("totp") for s in secrets):
-        _require_avault_totp_surface("resident agent TOTP delivery (deliver run)", resident_agent=True)
+        _require_avault_totp_surface("resident agent TOTP delivery (deliver run)", resident_agent=False)
+    _require_avault_agent_run_surface("resident agent deliver run", floor=_avault_ready_min_version())
+    manager = _avault_agent_manager()
+    # The version check above probed the executable on disk; a resident agent
+    # started from an older binary lacks process-group disconnect cancellation
+    # (and possibly TOTP support) and must not receive the credential.
+    _require_current_resident_agent_binary(manager)
     try:
-        result = _avault_agent_manager().client(timeout=None).deliver_run(
+        result = manager.client(timeout=None).deliver_run(
             grant_id=grant_id,
             command=command,
             secrets=[_agent_secret_payload(secret, target_field="env") for secret in secrets],

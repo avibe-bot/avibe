@@ -47,6 +47,7 @@
 /scripts/release_workflow_artifacts.py @cyhhao
 /scripts/show_runtime_canonical.py @cyhhao
 /scripts/show_runtime_manifest_asset.py @cyhhao
+/scripts/show_runtime_source_pin.json @cyhhao
 /scripts/sync_install_dependencies.py @cyhhao
 /scripts/testflight_source_gate.py @cyhhao
 /scripts/verify-certum.ps1 @cyhhao

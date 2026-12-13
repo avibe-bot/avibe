@@ -12,6 +12,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
+import {
+  InstanceAuthorizationContext,
+  type InstanceAuthorizationValue,
+} from '@/context/InstanceAuthorizationContext';
+import { capabilitiesFor } from '@/lib/testing/instanceRoleCapabilities';
 import { SettingsExperimentalPage, SettingsSourceFilterPage } from './SettingsExperimentalPages';
 
 const { apiFetch, launchApp } = vi.hoisted(() => ({ apiFetch: vi.fn(), launchApp: vi.fn() }));
@@ -37,16 +42,25 @@ const status = (enabled: boolean) => ({
 });
 const answer = (body: unknown, code = 200) => new Response(JSON.stringify(body), { status: code });
 
+const OWNER_AUTH: InstanceAuthorizationValue = {
+  remote: false,
+  instanceKind: 'personal',
+  instanceRole: 'owner',
+  capabilities: capabilitiesFor('owner'),
+};
+
 async function page(lng: string, detail = false, onCommit: ProfilerOnRenderCallback = () => {}) {
   const i18n = createInstance();
   await i18n.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } }, interpolation: { escapeValue: false } });
   return render(
     <I18nextProvider i18n={i18n}>
-      <MemoryRouter>
-        <Profiler id="experimental" onRender={onCommit}>
-          {detail ? <SettingsSourceFilterPage /> : <SettingsExperimentalPage />}
-        </Profiler>
-      </MemoryRouter>
+      <InstanceAuthorizationContext.Provider value={OWNER_AUTH}>
+        <MemoryRouter>
+          <Profiler id="experimental" onRender={onCommit}>
+            {detail ? <SettingsSourceFilterPage /> : <SettingsExperimentalPage />}
+          </Profiler>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>
     </I18nextProvider>,
   );
 }
@@ -67,6 +81,9 @@ describe.each([
     botRepliesTitle: 'Bots reply while working',
     botRepliesDesc: 'A Bot can answer you while it works, then carry on. Applies to every Bot.',
     botRepliesSaveFailed: "Couldn't save Bots reply while working. Try again.",
+    restorePointsTitle: 'Restore points',
+    restorePointsDesc: 'Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did.',
+    restorePointsSaveFailed: "Couldn't save restore points setting. Try again.",
   },
   {
     lng: 'zh',
@@ -77,14 +94,24 @@ describe.each([
     botRepliesTitle: '伙伴中途回复',
     botRepliesDesc: '伙伴干活时可以先回你一条，再接着做。对所有伙伴生效。',
     botRepliesSaveFailed: '没能保存伙伴中途回复设置，请重试。',
+    restorePointsTitle: '存档点',
+    restorePointsDesc: '实验中：给对话保存存档点。只保存对话上下文，不包括文件、工作目录、Show Page 和命令做过的事。',
+    restorePointsSaveFailed: '没能保存存档点设置，请重试。',
   },
-])('Settings › Experimental ($lng)', ({ lng, title, use, onAll, missing, botRepliesTitle, botRepliesDesc, botRepliesSaveFailed }) => {
+])('Settings › Experimental ($lng)', ({ lng, title, use, onAll, missing, botRepliesTitle, botRepliesDesc, botRepliesSaveFailed, restorePointsTitle, restorePointsDesc, restorePointsSaveFailed }) => {
   it('lists Information cocoon without a switch in its row and shows the global Bots reply while working switch (default off, persists PUT)', async () => {
     apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === '/api/settings/experimental/source-filter') return answer(status(true));
       if (path === '/api/settings/experimental/bot-replies' && !init?.method) return answer({ enabled: false });
       if (path === '/api/settings/experimental/bot-replies' && init?.method === 'PUT') {
         return answer(JSON.parse(String(init.body)));
+      }
+      if (path === '/api/settings/experimental/restore-points' && !init?.method) return answer({ enabled: false });
+      if (path === '/api/settings/experimental/restore-points' && init?.method === 'PUT') {
+        return answer(JSON.parse(String(init.body)));
+      }
+      if (path === '/api/settings/experimental/voicebox') {
+        return answer({ ok: true, installed: false, state_unavailable: false, running: false, paired: false, binding: null, ota_address: null, can_unpair: false, bots: [] });
       }
       return answer({ error: 'unexpected' }, 404);
     });
@@ -113,6 +140,20 @@ describe.each([
       '/api/settings/experimental/bot-replies',
       expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false }) }),
     );
+
+    // Owner-only Restore points switch: default off, ONE plain scope sentence, persists PUT.
+    await screen.findByText(restorePointsTitle);
+    await screen.findByText(restorePointsDesc);
+    const restoreToggle = screen.getByRole('switch', { name: restorePointsTitle }) as HTMLButtonElement;
+    await waitFor(() => expect(restoreToggle.disabled).toBe(false));
+    expect(restoreToggle.getAttribute('aria-checked')).toBe('false');
+
+    fireEvent.click(restoreToggle);
+    await waitFor(() => expect(restoreToggle.getAttribute('aria-checked')).toBe('true'));
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/api/settings/experimental/restore-points',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
+    );
   });
 
   it('keeps Bots reply while working off and reports an error when saving fails', async () => {
@@ -122,6 +163,13 @@ describe.each([
       if (path === '/api/settings/experimental/bot-replies' && init?.method === 'PUT') {
         return answer({ error: 'failed' }, 500);
       }
+      if (path === '/api/settings/experimental/restore-points' && !init?.method) return answer({ enabled: false });
+      if (path === '/api/settings/experimental/restore-points' && init?.method === 'PUT') {
+        return answer({ ok: false, code: 'unavailable' }, 503);
+      }
+      if (path === '/api/settings/experimental/voicebox') {
+        return answer({ ok: true, installed: false, state_unavailable: false, running: false, paired: false, binding: null, ota_address: null, can_unpair: false, bots: [] });
+      }
       return answer({ error: 'unexpected' }, 404);
     });
     await page(lng);
@@ -130,6 +178,12 @@ describe.each([
     fireEvent.click(toggle);
     expect((await screen.findByRole('alert')).textContent).toBe(botRepliesSaveFailed);
     expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    const restoreToggle = screen.getByRole('switch', { name: restorePointsTitle }) as HTMLButtonElement;
+    await waitFor(() => expect(restoreToggle.disabled).toBe(false));
+    fireEvent.click(restoreToggle);
+    await screen.findByText(restorePointsSaveFailed);
+    expect(restoreToggle.getAttribute('aria-checked')).toBe('false');
   });
 
   it('uses the new title and switch label while keeping the API and script directory', async () => {
