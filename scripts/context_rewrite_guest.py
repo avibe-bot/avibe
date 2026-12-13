@@ -34,20 +34,29 @@ PRIVATE = 'fixture-private'
 
 
 class ProofFailure(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, *, stop_reason=None, answer_len=None, nonce_in_answer=None):
         super().__init__('proof failed')
         self.code = code
+        self.stop_reason = stop_reason
+        self.answer_len = answer_len
+        self.nonce_in_answer = nonce_in_answer
 
 
-def require(ok, code):
+def require(ok, code, **facts):
     if not ok:
-        raise ProofFailure(code)
+        raise ProofFailure(code, **facts)
 
 
 def failure_fields(error):
     # Only require's fixed site codes cross the output boundary, never exception text.
     code = error.code if isinstance(error, ProofFailure) else 'unexpected-error'
     fields = {'fail': code}
+    if isinstance(error, ProofFailure):
+        if error.stop_reason is not None:
+            reasons = ('stop', 'length', 'tool_use', 'refusal', 'safety', 'aborted', 'error')
+            fields['stop_reason'] = next((r for r in reasons if r == error.stop_reason), 'unknown')
+        if error.answer_len is not None:
+            fields.update(answer_len=error.answer_len, nonce_in_answer=error.nonce_in_answer)
     if code == 'seed-signature-missing':
         fields['hint'] = 'use --reasoning-effort high or a thinking-capable model'
     return fields
@@ -105,6 +114,7 @@ def options(argv):
     # install_fixture also requires an exact match with the installed wheel.
     require(args.version != '3.2.13rc8', 'rc8-probe-required')
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', args.model), 'invalid-model')
+    args.cases = tuple(case for case in CASES if not args.case or case in args.case)
     return args
 
 
@@ -250,14 +260,19 @@ async def send(client, endpoint, effort, messages, tools, code=None):
         client.event_hooks['request'].remove(inspect)
         if blocked is not None:
             raise blocked from None
-    require(done and len(sent) == len(request.successful_wires) == 1 and not done.error_message, 'stream-incomplete')
-    require(endpoint.token not in json.dumps(message_to_dict(done), ensure_ascii=False), 'response-forbidden-content')
+    require(done and len(sent) == len(request.successful_wires) == 1 and not done.error_message, 'stream-incomplete',
+            stop_reason=done.stop_reason if done else None)
+    require(endpoint.token not in json.dumps(message_to_dict(done), ensure_ascii=False), 'response-forbidden-content',
+            stop_reason=done.stop_reason)
     if code:
+        # Count all visible characters, including whitespace. Thinking is never evidence.
+        answer = ''.join(b.text for b in done.content if isinstance(b, TextBlock))
+        facts = dict(stop_reason=done.stop_reason, answer_len=len(answer), nonce_in_answer=code in answer)
         require(done.stop_reason == 'stop' and all(isinstance(b, (TextBlock, ThinkingBlock)) for b in done.content),
-                'answer-not-final')
-        answer = ''.join(b.text for b in done.content if isinstance(b, TextBlock)).strip()
-        require(answer, 'answer-empty')
-        require(answer == code, 'answer-mismatch')
+                'answer-not-final', **facts)
+        require(code in answer, 'answer-mismatch', **facts)
+        require(OLD not in answer, 'answer-retired-marker', **facts)
+        require(len(answer) <= 512, 'answer-too-long', **facts)
     return done, sent[0]
 
 
@@ -288,9 +303,10 @@ async def seed(case, client, endpoint, effort, code):
         # Keep a real signed reply alongside the one whose reasoning Save must drop.
         task = user('Compute 137 times 83 plus 29 times 41. Reply with just the integer, no separators.')
         kept, _ = await send(client, endpoint, effort, [task], ())
-        require(any(signed_payloads([kept], endpoint.protocol)), 'seed-signature-missing')
-        require(kept.stop_reason == 'stop', 'seed-not-final')
-        require(any(isinstance(block, TextBlock) and block.text.strip() for block in kept.content), 'seed-text-missing')
+        require(kept.stop_reason == 'stop', 'seed-not-final', stop_reason=kept.stop_reason)
+        require(any(signed_payloads([kept], endpoint.protocol)), 'seed-signature-missing', stop_reason=kept.stop_reason)
+        require(any(isinstance(block, TextBlock) and block.text.strip() for block in kept.content), 'seed-text-missing',
+                stop_reason=kept.stop_reason)
         original = [task, kept, start, reply(old, ThinkingBlock(PRIVATE, PRIVATE + '-signature'))]
         expected = [task, kept, start, reply(value)]
         edit = ('replace', 3, value)
@@ -309,9 +325,10 @@ async def seed(case, client, endpoint, effort, code):
         start = user('Call fixture_lookup once with no arguments. After its result, reply with only the code, no punctuation.')
         owner, _ = await send(client, endpoint, effort, [start], tools)
         calls = [block for block in owner.content if isinstance(block, ToolCallBlock)]
-        require(len(calls) == 1, 'seed-tool-count')
+        require(len(calls) == 1, 'seed-tool-count', stop_reason=owner.stop_reason)
         call = calls[0]
-        require(owner.stop_reason == 'tool_use' and call.name == TOOL and not call.arguments, 'seed-tool-mismatch')
+        require(owner.stop_reason == 'tool_use' and call.name == TOOL and not call.arguments, 'seed-tool-mismatch',
+                stop_reason=owner.stop_reason)
         # Never execute a model action. Replay its real call and signatures with a canned result.
         result = ToolResultMessage(call.id, call.name, (text(old),))
         original = [start, owner, result]
@@ -431,9 +448,7 @@ async def matrix(args, engine, home, key, report, phase):
     with closing(_agent_store(engine)) as store:
         turns = await controller_for(engine, home, store, args.model)
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=90) as client:
-            for case in CASES:
-                if args.case and case not in args.case:
-                    continue
+            for case in args.cases:
                 phase('seed', case)
                 guard(args)
                 digest = await exercise(args, engine, turns, client, endpoint, case, phase)
@@ -453,6 +468,7 @@ def main():
         os.dup2(sink.fileno(), 2)
     logging.disable(sys.maxsize)
     state = {}
+    filtered = ()
 
     def report(**row):
         print(json.dumps(row), file=out, flush=True)
@@ -465,6 +481,8 @@ def main():
     try:
         phase('arguments')
         args = options(sys.argv[1:])
+        if args.case:
+            filtered = args.cases
         phase('guest')
         guard(args)
         phase('credential')
@@ -484,6 +502,9 @@ def main():
     except BaseException as error:
         report(status='STOP', **state, **failure_fields(error))
         return 1
+    finally:
+        if filtered:
+            print('filtered cases=' + ','.join(filtered), file=out, flush=True)
 
 
 if __name__ == '__main__':
