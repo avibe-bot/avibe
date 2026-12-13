@@ -810,6 +810,9 @@ final class MobileSessionCoordinator {
     /// origins outside the given set (the instances it now lists), leaving
     /// the others bound. Called with the account that lists them.
     private let onReconcileInstancePush: @MainActor (Set<String>, String) async -> Void
+    /// Called on the main actor after a selection-keeping exclusive operation
+    /// restores `phase` to `.ready` and resumes its waiters.
+    private let onSelectionKeepingOperationEnded: @MainActor () -> Void
 
     private var transport: MobileAuthTransporting?
     private var snapshot: MobileSessionSnapshot? {
@@ -942,6 +945,7 @@ final class MobileSessionCoordinator {
         onHealthAccountEvent: @escaping @MainActor (HealthAccountEvent) -> Void = { _ in },
         onPreparePushLogout: @escaping @MainActor (PushRevokeReason) async -> Void = { _ in },
         onReconcileInstancePush: @escaping @MainActor (Set<String>, String) async -> Void = { _, _ in },
+        onSelectionKeepingOperationEnded: @escaping @MainActor () -> Void = {},
         now: @escaping () -> Date = Date.init
     ) {
         self.defaults = defaults
@@ -965,6 +969,7 @@ final class MobileSessionCoordinator {
         self.onPreparePushLogout = onPreparePushLogout
         self.onHealthAccountEvent = onHealthAccountEvent
         self.onReconcileInstancePush = onReconcileInstancePush
+        self.onSelectionKeepingOperationEnded = onSelectionKeepingOperationEnded
         transport = nil
         // A build from before `pushAccountID` was recorded: the saved
         // selection's account is the one its push may be bound to. Record it
@@ -2434,7 +2439,8 @@ final class MobileSessionCoordinator {
             if transportOperationToken == token {
                 finishTransportOperation(token)
             }
-            if phase == .operation(token) {
+            let returnedToReady = phase == .operation(token)
+            if returnedToReady {
                 phase = .ready
             }
             if keptSelection {
@@ -2442,6 +2448,9 @@ final class MobileSessionCoordinator {
                 selectionKeepingOperationWaiters = [:]
                 for waiter in waiters {
                     waiter.resume()
+                }
+                if returnedToReady, phase == .ready {
+                    onSelectionKeepingOperationEnded()
                 }
             }
         }
