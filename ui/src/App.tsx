@@ -37,6 +37,8 @@ import {
   SettingsExperimentalPage,
   SettingsSourceFilterPage,
   SettingsSourceFilterLogPage,
+  ContextRewriteSessionPickerPage,
+  ContextRewritePage,
   SettingsVoiceboxPage,
   SettingsDiagnosticsPage,
   SettingsGeneralPage,
@@ -1040,6 +1042,14 @@ const settingsRoute = () => (
     <Route
       path="experimental/source-filter/log/:entryId"
       element={<InstanceOwnerGate><SettingsSourceFilterLogPage /></InstanceOwnerGate>}
+    />
+    <Route
+      path="experimental/source-filter/context"
+      element={<InstanceOwnerGate><ContextRewriteSessionPickerPage /></InstanceOwnerGate>}
+    />
+    <Route
+      path="experimental/source-filter/context/:sessionId"
+      element={<InstanceOwnerGate><ContextRewritePage /></InstanceOwnerGate>}
     />
     <Route
       path="experimental/voicebox"

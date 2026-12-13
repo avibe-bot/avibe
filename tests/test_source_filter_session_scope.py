@@ -267,6 +267,30 @@ def test_unicode_title_search_filters_before_paging_and_escapes_wildcards(catalo
         assert {row["id"] for row in included["sessions"]} == {"sesUnicodeA", "sesUnicodeB", "sesUnicodeBackground"}
 
 
+def test_list_source_filter_sessions_projects_runtime_status_and_context_edited(catalog):
+    engine, insert = catalog
+    insert("sesIdlePlain", title="Plain Idle")
+    insert("sesBusyEdited", title="Busy Edited")
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == "sesBusyEdited")
+            .values(agent_status="running", metadata_json='{"context_edited": true, "secret_note": "hidden"}')
+        )
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == "sesIdlePlain")
+            .values(metadata_json='{"context_edited": 1}')
+        )
+    with engine.connect() as conn:
+        rows = {row["id"]: row for row in list_source_filter_sessions(conn, authorization_context=OWNER)["sessions"]}
+    assert rows["sesBusyEdited"]["agent_status"] == "running"
+    assert rows["sesBusyEdited"]["context_edited"] is True
+    assert "metadata_json" not in rows["sesBusyEdited"]
+    assert rows["sesIdlePlain"]["agent_status"] == "idle"
+    assert "context_edited" not in rows["sesIdlePlain"]
+
+
 @pytest.mark.asyncio
 async def test_partial_saves_empty_scope_lifecycle_and_no_config_collateral(tmp_path, catalog):
     engine, _ = catalog

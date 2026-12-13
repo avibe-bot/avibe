@@ -72,6 +72,8 @@ class Block:
             names = [source.label, source.source_path or ""]
             extra = {"label": source.label, "hint": source.hint, "source_path": source.source_path,
                      "origin": source.origin, "source_kind": source.source_kind}
+            if source.global_file:
+                extra["global_file"] = True
         else:
             parts = data["parts"]
             if not parts:  # private-only assistant message

@@ -56,6 +56,10 @@ export type SourceFilterSessionEntry = {
   last_active_at: string | null;
   visibility: 'foreground' | 'background' | null;
   status: SourceFilterSessionStatus;
+  /** Live runtime status; present on recent backends for running-session checks. */
+  agent_status?: 'idle' | 'running' | 'failed';
+  /** Present and true only when this Session's context has been rewritten. */
+  context_edited?: boolean;
   /** Eligibility fact (usable active Vibey session), not whether currently selected. */
   selectable: boolean;
   inactive_reason: SourceFilterInactiveReason | null;
