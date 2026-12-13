@@ -1,9 +1,4 @@
-"""Scheduled task definition store (SQLite-backed with legacy JSON mirror support).
-
-Test-patchable seams (``paths``, ``SQLiteBackgroundTaskStore``, ``_path_signature``,
-``_utc_now_iso``, ``_publish_task_definitions_updated``, ``write_atomic``) resolve
-dynamically via ``core.scheduled_tasks`` when loaded.
-"""
+"""Scheduled task definition store (SQLite-backed with legacy JSON mirror support)."""
 
 from __future__ import annotations
 
@@ -24,10 +19,9 @@ from core.scheduled_tasks_models import (
     ScheduledTask,
     TERMINAL_RUN_STATUSES,
     _PathSignature,
-    _current_utc_now_iso,
     _path_signature,
     _publish_task_definitions_updated,
-    _st_attr,
+    _utc_now_iso,
 )
 from storage.background import (
     COMMAND_TIMED_OUT_METADATA_KEY,
@@ -70,8 +64,8 @@ def _serialize_task_mirror(
 
 class ScheduledTaskStore:
     def __init__(self, path: Optional[Path] = None):
-        self.path = path or (_st_attr("paths", paths).get_state_dir() / "scheduled_tasks.json")
-        self._sqlite = _st_attr("SQLiteBackgroundTaskStore", SQLiteBackgroundTaskStore)() if path is None else None
+        self.path = path or (paths.get_state_dir() / "scheduled_tasks.json")
+        self._sqlite = SQLiteBackgroundTaskStore() if path is None else None
         self._signature: Optional[_PathSignature] = None
         # The published mirror and its generation, one tuple so a reader takes both at once.
         self._published: tuple[int, Dict[str, ScheduledTask]] = (0, {})
@@ -114,7 +108,7 @@ class ScheduledTaskStore:
             task = ScheduledTask.from_dict(item)
             tasks[task.id] = task
         self._tasks = tasks
-        self._signature = _st_attr("_path_signature", _path_signature)(self.path)
+        self._signature = _path_signature(self.path)
         self._reload_required = False
 
     def maybe_reload(self) -> bool:
@@ -166,7 +160,7 @@ class ScheduledTaskStore:
                     self._reload_required = True
                     raise
             return changed
-        signature = _st_attr("_path_signature", _path_signature)(self.path)
+        signature = _path_signature(self.path)
         if signature == self._signature and not self._reload_required:
             return False
         self.load()
@@ -184,8 +178,8 @@ class ScheduledTaskStore:
             key=lambda item: (item.created_at, item.id),
         )
         payload = {"tasks": [task.to_dict() for task in ordered]}
-        _st_attr("write_atomic", write_atomic)(self.path, json.dumps(payload, indent=2))
-        self._signature = _st_attr("_path_signature", _path_signature)(self.path)
+        write_atomic(self.path, json.dumps(payload, indent=2))
+        self._signature = _path_signature(self.path)
 
     # The mirror is PUBLISHED, never edited in place: a writer changes a private copy
     # (``_working_copy``), writes it, and only then swaps in a new dict
@@ -342,7 +336,7 @@ class ScheduledTaskStore:
                     )
                 self._save({**self._tasks, task.id: task})
                 self._publish(task)
-                _st_attr("_publish_task_definitions_updated", _publish_task_definitions_updated)()
+                _publish_task_definitions_updated()
                 return True
             if queued_run is None and repeat_failure_key is None:
                 landed = self._sqlite.upsert_scheduled_task(
@@ -371,7 +365,7 @@ class ScheduledTaskStore:
             raise
         if landed:
             self._publish(task)
-            _st_attr("_publish_task_definitions_updated", _publish_task_definitions_updated)()
+            _publish_task_definitions_updated()
             return True
         self.load()
         return False
@@ -417,7 +411,7 @@ class ScheduledTaskStore:
         no durable row to stop it and nothing to reload it away.
         """
 
-        task.updated_at = _current_utc_now_iso()
+        task.updated_at = _utc_now_iso()
         try:
             if self._sqlite is not None:
                 # No ``expect``: this is the create/adopt entry point (``add_task``),
@@ -429,17 +423,17 @@ class ScheduledTaskStore:
                 )
                 if expected_reference_agent_id is not None:
                     self.load()
-                    _st_attr("_publish_task_definitions_updated", _publish_task_definitions_updated)()
+                    _publish_task_definitions_updated()
                     return self._required_working_copy(task.id)
                 self._publish(task)
-                _st_attr("_publish_task_definitions_updated", _publish_task_definitions_updated)()
+                _publish_task_definitions_updated()
                 return task
             self._save({**self._tasks, task.id: task})
         except Exception:
             self._reload_after_lost_write(task.id)
             raise
         self._publish(task)
-        _st_attr("_publish_task_definitions_updated", _publish_task_definitions_updated)()
+        _publish_task_definitions_updated()
         return task
 
     def add_task(
@@ -517,14 +511,14 @@ class ScheduledTaskStore:
             if self._sqlite is not None:
                 self._sqlite.remove_task(task_id)
                 self._unpublish(task_id)
-                _st_attr("_publish_task_definitions_updated", _publish_task_definitions_updated)()
+                _publish_task_definitions_updated()
                 return True
             self._save({key: value for key, value in self._tasks.items() if key != task_id})
         except Exception:
             self._reload_after_lost_write(task_id)
             raise
         self._unpublish(task_id)
-        _st_attr("_publish_task_definitions_updated", _publish_task_definitions_updated)()
+        _publish_task_definitions_updated()
         return True
 
     @_serialize_task_mirror
@@ -542,7 +536,7 @@ class ScheduledTaskStore:
         task.enabled = enabled
         if not enabled and task.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED:
             task.metadata[TASK_PAUSED_AFTER_CONSUMPTION] = "paused"
-        task.updated_at = _current_utc_now_iso()
+        task.updated_at = _utc_now_iso()
         if not self._write_task(task, expect):
             # A pause/resume that lost to a teardown must not be reported as applied:
             # this write also restores ``last_error`` and ``session_id`` from the stale
@@ -569,7 +563,7 @@ class ScheduledTaskStore:
                 BINDING_FOLLOWS_SESSION_METADATA_KEY: True,
             }
             task.agent_name = None
-        task.updated_at = _current_utc_now_iso()
+        task.updated_at = _utc_now_iso()
         if not self._write_task(task, expect):
             raise DefinitionWriteConflict(task_id, definition_type="scheduled task")
 
@@ -674,7 +668,7 @@ class ScheduledTaskStore:
         )
         if schedule_changed:
             task.metadata.pop(TASK_PAUSED_AFTER_CONSUMPTION, None)
-        task.updated_at = _current_utc_now_iso()
+        task.updated_at = _utc_now_iso()
         if not self._write_task(
             task,
             expect,
@@ -724,7 +718,7 @@ class ScheduledTaskStore:
                 self.load()
             return landed
         task.enabled = False
-        task.retired_at = _current_utc_now_iso()
+        task.retired_at = _utc_now_iso()
         task.retirement_reason = TASK_RETIREMENT_SCHEDULE_MISSED
         task.last_run_at = None
         task.last_run_id = None
@@ -762,7 +756,7 @@ class ScheduledTaskStore:
         metadata = dict(task.metadata or {})
         metadata[BINDING_RECOVERY_METADATA_KEY] = dict(payload)
         task.metadata = metadata
-        task.updated_at = _current_utc_now_iso()
+        task.updated_at = _utc_now_iso()
         # A runtime stamp, not a user action: a lost write is reported by the return
         # value (the caller already treats ``False`` as "nothing recorded") rather than
         # by an exception through the fire path.
@@ -823,7 +817,7 @@ class ScheduledTaskStore:
         else:
             metadata.pop(ORPHANED_RESERVATIONS_METADATA_KEY, None)
         task.metadata = metadata
-        task.updated_at = _current_utc_now_iso()
+        task.updated_at = _utc_now_iso()
         return self._write_task(task, expect)
 
     @_serialize_task_mirror
@@ -941,7 +935,7 @@ class ScheduledTaskStore:
             ):
                 return False
         expect = self._read_state(task)
-        task.last_run_at = _current_utc_now_iso()
+        task.last_run_at = _utc_now_iso()
         task.last_error = error
         normalized_result_status = str(result_status or "").strip()
         if normalized_result_status in TERMINAL_RUN_STATUSES:
@@ -986,9 +980,9 @@ class ScheduledTaskStore:
         if disable_one_shot and task.enabled and task.schedule_type == "at" and self._sqlite is None:
             task.enabled = False
             if task.retired_at is None:
-                task.retired_at = _current_utc_now_iso()
+                task.retired_at = _utc_now_iso()
                 task.retirement_reason = TASK_RETIREMENT_SCHEDULE_CONSUMED
-        task.updated_at = _current_utc_now_iso()
+        task.updated_at = _utc_now_iso()
         # Same reasoning as ``record_binding_recovery``, and the same reason it must be
         # guarded: this payload carries the mirror's ``session_id`` and ``enabled``, so
         # a run result landing after a ``/new`` reclaim would re-enable the definition
@@ -1016,8 +1010,8 @@ class ScheduledTaskStore:
         task.enabled = False
         if task.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED:
             task.metadata[TASK_PAUSED_AFTER_CONSUMPTION] = "paused"
-        task.last_run_at = _current_utc_now_iso()
+        task.last_run_at = _utc_now_iso()
         task.last_error = error
-        task.updated_at = _current_utc_now_iso()
+        task.updated_at = _utc_now_iso()
         return self._write_task(task, expect)
 

@@ -1,10 +1,4 @@
-"""Task execution request and run ledger store (SQLite and file-backed compatibility).
-
-Test-patchable seams (``paths``, ``SQLiteBackgroundTaskStore``,
-``_directory_entry_signature``, ``_utc_now_iso``, ``write_atomic``,
-``command_snapshot``, ``normalize_agent_run_delivery_intent``, ``i18n_t``) resolve
-dynamically via ``core.scheduled_tasks`` when loaded.
-"""
+"""Task execution request and run ledger store (SQLite and file-backed compatibility)."""
 
 from __future__ import annotations
 
@@ -33,12 +27,11 @@ from core.scheduled_tasks_models import (
     TERMINAL_RUN_STATUSES,
     TaskExecutionRequest,
     _DirectoryEntrySignature,
-    _current_utc_now_iso,
     _directory_entry_signature,
     _normalize_file_run_status,
     _normalize_requested_run_status,
     _run_file_state_for_status,
-    _st_attr,
+    _utc_now_iso,
     command_snapshot,
     normalize_agent_run_delivery_intent,
 )
@@ -64,11 +57,10 @@ class TaskExecutionStore:
     def __init__(self, root: Optional[Path] = None, *, read_only: bool = False):
         if read_only and root is not None:
             raise ValueError("read_only requires the SQLite backend")
-        self.root = root or (_st_attr("paths", paths).get_state_dir() / "task_requests")
-        sqlite_store_cls = _st_attr("SQLiteBackgroundTaskStore", SQLiteBackgroundTaskStore)
+        self.root = root or (paths.get_state_dir() / "task_requests")
         self._sqlite = (
-            sqlite_store_cls(read_only=True)
-            if read_only else sqlite_store_cls() if root is None else None
+            SQLiteBackgroundTaskStore(read_only=True)
+            if read_only else SQLiteBackgroundTaskStore() if root is None else None
         )
         self.pending_dir = self.root / "pending"
         self.processing_dir = self.root / "processing"
@@ -99,11 +91,10 @@ class TaskExecutionStore:
     def _state_signature(self) -> tuple[_DirectoryEntrySignature, ...] | None:
         if self._sqlite is not None:
             return None
-        dir_sig = _st_attr("_directory_entry_signature", _directory_entry_signature)
         return (
-            dir_sig(self.pending_dir),
-            dir_sig(self.processing_dir),
-            dir_sig(self.completed_dir),
+            _directory_entry_signature(self.pending_dir),
+            _directory_entry_signature(self.processing_dir),
+            _directory_entry_signature(self.completed_dir),
         )
 
     def maybe_reload(self) -> bool:
@@ -141,12 +132,11 @@ class TaskExecutionStore:
         ``_MAX_COMMAND_WORKER_REAP_ATTEMPTS``.
         """
 
-        translate = _st_attr("i18n_t", i18n_t)
-        interruption_error = interruption_error or translate(
+        interruption_error = interruption_error or i18n_t(
             SETTLEMENT_I18N_KEYS[interrupt_reason],
             "en",
         )
-        cancellation_error = cancellation_error or translate(
+        cancellation_error = cancellation_error or i18n_t(
             SETTLEMENT_I18N_KEYS[SETTLED_BY_STOPPED],
             "en",
         )
@@ -208,7 +198,7 @@ class TaskExecutionStore:
         could answer, and the answer never came.
         """
 
-        now = _current_utc_now_iso()
+        now = _utc_now_iso()
         metadata = payload.get("metadata")
         canceled = bool(payload.get("cancel_requested"))
         status = "canceled" if canceled else "failed"
@@ -225,7 +215,7 @@ class TaskExecutionStore:
                 },
             }
         )
-        _st_attr("write_atomic", write_atomic)(self.completed_dir / path.name, json.dumps(payload, indent=2))
+        write_atomic(self.completed_dir / path.name, json.dumps(payload, indent=2))
         path.unlink(missing_ok=True)
         return status
 
@@ -274,7 +264,7 @@ class TaskExecutionStore:
     def mark_execution_started(self, request_id: str) -> bool:
         """Persist the boundary between a bare claim and executing its coroutine."""
 
-        now = _current_utc_now_iso()
+        now = _utc_now_iso()
         if self._sqlite is not None:
             return self._sqlite.mark_run_execution_started(
                 request_id,
@@ -291,7 +281,7 @@ class TaskExecutionStore:
         if not isinstance(payload, dict):
             return False
         payload.update({"pid": os.getpid(), "started_at": now, "updated_at": now})
-        _st_attr("write_atomic", write_atomic)(processing_path, json.dumps(payload, indent=2))
+        write_atomic(processing_path, json.dumps(payload, indent=2))
         return True
 
     def record_command_worker(
@@ -318,7 +308,7 @@ class TaskExecutionStore:
         metadata = task.metadata or {}
         owner = snapshot_task_failure_owner(metadata, task.session_id, task.session_policy, request.id)
         facts = {
-            COMMAND_SNAPSHOT_METADATA_KEY: _st_attr("command_snapshot", command_snapshot)(task),
+            COMMAND_SNAPSHOT_METADATA_KEY: command_snapshot(task),
             "on_failure": task.on_failure if task.has_command else None,
             "created_by": metadata.get("created_by"),
         }
@@ -361,8 +351,8 @@ class TaskExecutionStore:
             metadata[key] = dict(value)
         metadata.update(also_set or {})
         payload["metadata"] = metadata
-        payload["updated_at"] = _current_utc_now_iso()
-        _st_attr("write_atomic", write_atomic)(processing_path, json.dumps(payload, indent=2))
+        payload["updated_at"] = _utc_now_iso()
+        write_atomic(processing_path, json.dumps(payload, indent=2))
         return True
 
     def list_running_command_workers(self) -> list[dict[str, Any]]:
@@ -451,7 +441,7 @@ class TaskExecutionStore:
         # rename and hide the claimed run from readers as still queued.
         payload.pop("status", None)
         payload.pop("updated_at", None)
-        _st_attr("write_atomic", write_atomic)(path, json.dumps(payload, indent=2))
+        write_atomic(path, json.dumps(payload, indent=2))
         return request
 
     def _enqueue_identified_run(
@@ -519,7 +509,7 @@ class TaskExecutionStore:
                     return None
                 return self.enqueue(request)
         metadata = dict(task.metadata or {})
-        snapshot = _st_attr("command_snapshot", command_snapshot)(task)
+        snapshot = command_snapshot(task)
         if snapshot is not None:
             # Taken HERE, where the run row is created, because this is the last moment
             # at which the definition and the work about to run are the same thing. The
@@ -767,9 +757,7 @@ class TaskExecutionStore:
             existing = self.get_run(run_id)
             if existing is not None:
                 return TaskExecutionRequest.from_dict(existing)
-        normalized_delivery_intent = _st_attr(
-            "normalize_agent_run_delivery_intent", normalize_agent_run_delivery_intent
-        )(delivery_intent)
+        normalized_delivery_intent = normalize_agent_run_delivery_intent(delivery_intent)
         run_metadata = dict(metadata or {})
         run_metadata[AGENT_RUN_DELIVERY_INTENT_METADATA_KEY] = normalized_delivery_intent
         request = TaskExecutionRequest(
@@ -1191,7 +1179,7 @@ class TaskExecutionStore:
                 callback_run_id=callback_run_id,
             )
             return
-        now = _current_utc_now_iso()
+        now = _utc_now_iso()
         for state in ("pending", "processing", "completed"):
             path = self._request_path(run_id, state=state)
             if not path.exists():
@@ -1211,14 +1199,14 @@ class TaskExecutionStore:
                     "updated_at": now,
                 }
             )
-            _st_attr("write_atomic", write_atomic)(path, json.dumps(payload, indent=2))
+            write_atomic(path, json.dumps(payload, indent=2))
             return
 
     def mark_callback_pending(self, run_id: str, *, deliver_result: bool = False) -> None:
         if self._sqlite is not None:
             self._sqlite.mark_callback_pending(run_id, deliver_result=deliver_result)
             return
-        now = _current_utc_now_iso()
+        now = _utc_now_iso()
         for state in ("pending", "processing", "completed"):
             path = self._request_path(run_id, state=state)
             if not path.exists():
@@ -1239,7 +1227,7 @@ class TaskExecutionStore:
                     "updated_at": now,
                 }
             )
-            _st_attr("write_atomic", write_atomic)(path, json.dumps(payload, indent=2))
+            write_atomic(path, json.dumps(payload, indent=2))
             return
 
     def list_runs_page(
@@ -1341,7 +1329,7 @@ class TaskExecutionStore:
     def cancel_run(self, run_id: str, *, suppress_callback: bool = False) -> bool:
         if self._sqlite is not None:
             return self._sqlite.cancel_run(run_id, suppress_callback=suppress_callback)
-        now = _current_utc_now_iso()
+        now = _utc_now_iso()
         pending_path = self._request_path(run_id, state="pending")
         if pending_path.exists():
             try:
@@ -1370,7 +1358,7 @@ class TaskExecutionStore:
                 }
             )
             completed_path = self._request_path(run_id, state="completed")
-            _st_attr("write_atomic", write_atomic)(completed_path, json.dumps(payload, indent=2))
+            write_atomic(completed_path, json.dumps(payload, indent=2))
             pending_path.unlink(missing_ok=True)
             return True
 
@@ -1399,7 +1387,7 @@ class TaskExecutionStore:
                     ),
                 }
             )
-            _st_attr("write_atomic", write_atomic)(processing_path, json.dumps(payload, indent=2))
+            write_atomic(processing_path, json.dumps(payload, indent=2))
             return True
         return False
 
@@ -1410,7 +1398,7 @@ class TaskExecutionStore:
         completed_at: Optional[str] = None,
         suppress_callback: bool = False,
     ) -> bool:
-        now = completed_at or _current_utc_now_iso()
+        now = completed_at or _utc_now_iso()
         existing = self.get_run(run_id)
         if existing is None:
             return False
@@ -1465,7 +1453,7 @@ class TaskExecutionStore:
                 }
             )
             completed_path = self._request_path(run_id, state="completed")
-            _st_attr("write_atomic", write_atomic)(completed_path, json.dumps(payload, indent=2))
+            write_atomic(completed_path, json.dumps(payload, indent=2))
             if state != "completed":
                 source_path.unlink(missing_ok=True)
             return True
@@ -1473,7 +1461,7 @@ class TaskExecutionStore:
 
     def claim(self, request_id: str) -> Optional[TaskExecutionRequest]:
         if self._sqlite is not None:
-            now = _current_utc_now_iso()
+            now = _utc_now_iso()
             payload = self._sqlite.claim_pending_run(request_id, started_at=now)
             if payload is None:
                 return None
@@ -1502,7 +1490,7 @@ class TaskExecutionStore:
         if self._sqlite is not None:
             self._sqlite.mark_run_queued_from_running(
                 request_id,
-                updated_at=_current_utc_now_iso(),
+                updated_at=_utc_now_iso(),
                 metadata=metadata,
             )
             return
@@ -1587,7 +1575,7 @@ class TaskExecutionStore:
                 request.id,
                 terminal_status="succeeded" if ok else "failed",
                 error=error,
-                updated_at=_current_utc_now_iso(),
+                updated_at=_utc_now_iso(),
                 task_id=task_id if task_id is not None else request.task_id,
                 session_key=session_key if session_key is not None else request.session_key,
                 session_id=session_id if session_id is not None else request.session_id,
@@ -1608,7 +1596,7 @@ class TaskExecutionStore:
             {
                 "ok": ok,
                 "error": error,
-                "completed_at": _current_utc_now_iso(),
+                "completed_at": _utc_now_iso(),
                 "task_id": task_id if task_id is not None else request.task_id,
                 "session_key": session_key if session_key is not None else request.session_key,
                 "session_id": session_id if session_id is not None else request.session_id,
@@ -1647,7 +1635,7 @@ class TaskExecutionStore:
                 **(payload.get("metadata") or {}),
                 "definition_projection_error": definition_projection_error,
             }
-        _st_attr("write_atomic", write_atomic)(completed_path, json.dumps(payload, indent=2))
+        write_atomic(completed_path, json.dumps(payload, indent=2))
         processing_path.unlink(missing_ok=True)
         return terminal_status
 

@@ -24,8 +24,6 @@ from apscheduler.triggers.date import DateTrigger
 from sqlalchemy import select
 
 from config import paths
-from config.atomic_io import write_atomic as write_atomic
-from config.platform_registry import PLATFORM_REGISTRY as PLATFORM_REGISTRY
 from config.v2_config import (
     DEFAULT_HARNESS_RUN_ORPHAN_GRACE_SECONDS,
     DEFAULT_HARNESS_RUN_QUEUED_TTL_SECONDS,
@@ -124,7 +122,7 @@ from storage.background import (
 from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, is_failure_notice_run, is_outage_action_run
 from storage.models import agent_sessions, scope_settings
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
-from storage.session_delegations import has_dispatch_pair, turn_took_person_input as turn_took_person_input
+from storage.session_delegations import has_dispatch_pair
 from vibe import runtime
 from vibe.i18n import t as i18n_t
 

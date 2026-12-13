@@ -1,16 +1,8 @@
-"""Domain models, constants, target resolvers, and helpers for scheduled tasks.
-
-Shared test-patchable seams (``datetime``, ``_utc_now_iso``, ``paths``,
-``_path_signature``, ``resolve_session_id_target``, ``SQLiteBackgroundTaskStore``,
-``create_sqlite_engine``, ``i18n_t``) are resolved dynamically via
-``core.scheduled_tasks`` when loaded so existing monkeypatches on
-``core.scheduled_tasks`` remain effective without circular imports.
-"""
+"""Domain models, constants, target resolvers, and helpers for scheduled tasks."""
 
 from __future__ import annotations
 
 import logging
-import sys
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -58,15 +50,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _st_attr(name: str, default: Any) -> Any:
-    """Resolve a module-level seam dynamically via ``core.scheduled_tasks`` when loaded."""
-
-    mod = sys.modules.get("core.scheduled_tasks")
-    if mod is None:
-        return default
-    return getattr(mod, name, default)
-
-
 AGENT_RUN_DELIVERY_STEER = "steer"
 AGENT_RUN_DELIVERY_QUEUE = "queue"
 LEGACY_AGENT_RUN_DELIVERY_SEND_NOW = "send_now"
@@ -108,11 +91,7 @@ class _ClaimedRequestBackendResolution(NamedTuple):
 
 
 def _utc_now_iso() -> str:
-    return _st_attr("datetime", datetime).now(timezone.utc).isoformat()
-
-
-def _current_utc_now_iso() -> str:
-    return _st_attr("_utc_now_iso", _utc_now_iso)()
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _adopt_delivery_evidence(target: DeliveryEvidence, source: DeliveryEvidence) -> None:
@@ -190,9 +169,8 @@ def _path_signature(path: Path) -> Optional[_PathSignature]:
 
 
 def _directory_entry_signature(path: Path) -> _DirectoryEntrySignature:
-    path_sig = _st_attr("_path_signature", _path_signature)
     return tuple(
-        (entry.name, path_sig(entry))
+        (entry.name, _path_signature(entry))
         for entry in sorted(path.glob("*.json"), key=lambda candidate: candidate.name)
     )
 
@@ -430,7 +408,7 @@ def failure_notice_target_class(target: ParsedSessionKey) -> tuple[str, str]:
     ``scope_type`` comes from a parser whose vocabulary is ``LADDER_SCOPE_TYPES``.
     """
 
-    descriptor = _st_attr("PLATFORM_REGISTRY", PLATFORM_REGISTRY).get(target.platform)
+    descriptor = PLATFORM_REGISTRY.get(target.platform)
     kind = descriptor.kind if descriptor is not None else LADDER_PLATFORM_KIND_UNREGISTERED
     return (kind, target.scope_type)
 
@@ -438,9 +416,9 @@ def failure_notice_target_class(target: ParsedSessionKey) -> tuple[str, str]:
 def failure_notice_ack_source(target: ParsedSessionKey) -> str:
     """The one evidence source that may acknowledge a notice sent to *target*."""
 
-    return _st_attr("LADDER_ACK_SOURCES", LADDER_ACK_SOURCES).get(
+    return LADDER_ACK_SOURCES.get(
         failure_notice_target_class(target),
-        _st_attr("UNDECLARED_LADDER_ACK_SOURCE", UNDECLARED_LADDER_ACK_SOURCE),
+        UNDECLARED_LADDER_ACK_SOURCE,
     )
 
 
@@ -526,7 +504,7 @@ class TurnResultPrivacy(Enum):
 
 def private_turn_result_message(status: str) -> str:
     outcome = status if status in {"failed", "canceled"} else "ended"
-    return _st_attr("i18n_t", i18n_t)(f"harness.run.privateCallback.{outcome}", "en")
+    return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
 
 
 def classify_turn_result(
@@ -540,8 +518,7 @@ def classify_turn_result(
     delivery_id = str(run.get("delivery_id") or "").strip()
     if recipient_session_id == run_session_id or not (terminal_turn_id or delivery_id):
         return TurnResultPrivacy.SHAREABLE
-    sqlite_store_cls = _st_attr("SQLiteBackgroundTaskStore", SQLiteBackgroundTaskStore)
-    store = request_store if isinstance(request_store, sqlite_store_cls) else request_store.sqlite_backend
+    store = request_store if isinstance(request_store, SQLiteBackgroundTaskStore) else request_store.sqlite_backend
     if store is None:
         # Without the store, a referenced Delivery cannot be classified as queued or accepted.
         return TurnResultPrivacy.UNKNOWN
@@ -568,28 +545,25 @@ def classify_turn_result(
         if not require_settled or turn["state"] == "terminal":
             unresolved_steer = turn_has_unresolved_steer(conn, turn_id)
             if not require_settled or not unresolved_steer:
-                took_person_input = _st_attr("turn_took_person_input", turn_took_person_input)
-                if took_person_input(conn, turn_id):
+                if turn_took_person_input(conn, turn_id):
                     return TurnResultPrivacy.PERSON_INPUT
                 return TurnResultPrivacy.UNKNOWN if unresolved_steer else TurnResultPrivacy.SHAREABLE
-        if wait_for_inputs and _st_attr("_within_turn_input_wait", _within_turn_input_wait)(run.get("completed_at")):
+        if wait_for_inputs and _within_turn_input_wait(run.get("completed_at")):
             raise TurnInputsPending(turn_id)
-        took_person_input = _st_attr("turn_took_person_input", turn_took_person_input)
-        return TurnResultPrivacy.PERSON_INPUT if took_person_input(conn, turn_id) else TurnResultPrivacy.UNKNOWN
+        return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id) else TurnResultPrivacy.UNKNOWN
 
 
 def _within_turn_input_wait(completed_at: object) -> bool:
     # The durable completion time keeps the deadline across restarts. A legacy
     # or damaged timestamp cannot establish a wait.
-    dt = _st_attr("datetime", datetime)
     try:
-        completed = dt.fromisoformat(str(completed_at or ""))
+        completed = datetime.fromisoformat(str(completed_at or ""))
     except ValueError:
         return False
     if completed.tzinfo is None:
         completed = completed.replace(tzinfo=timezone.utc)
-    age = dt.now(timezone.utc) - completed
-    return timedelta(0) <= age < _st_attr("_CALLBACK_INPUT_WAIT", _CALLBACK_INPUT_WAIT)
+    age = datetime.now(timezone.utc) - completed
+    return timedelta(0) <= age < _CALLBACK_INPUT_WAIT
 
 
 class _TerminalDefinitionProjectionError(RuntimeError):
@@ -829,8 +803,8 @@ def resolve_session_id_target(
         raise ValueError("session id is required")
 
     from contextlib import nullcontext
-    engine = None if _serving_conn is not None else _st_attr("create_sqlite_engine", create_sqlite_engine)(
-        db_path or _st_attr("paths", paths).get_sqlite_state_path(),
+    engine = None if _serving_conn is not None else create_sqlite_engine(
+        db_path or paths.get_sqlite_state_path(),
         read_only=read_only,
     )
     try:
@@ -1004,12 +978,8 @@ def enqueue_session_callback(
     session_id = (session_id or "").strip()
     if not session_id or not (message or "").strip():
         return None
-    resolve_target = _st_attr("resolve_session_id_target", resolve_session_id_target)
-    target = (
-        resolve_target(session_id, _serving_conn=serving_conn)
-        if serving_conn is not None
-        else resolve_target(session_id)
-    )
+    target = (resolve_session_id_target(session_id, _serving_conn=serving_conn) if serving_conn is not None
+              else resolve_session_id_target(session_id))
     from core.message_priority import delivery_intent_for_trigger
 
     callback_metadata = dict(metadata or {})
@@ -1128,8 +1098,8 @@ class ScheduledTask:
     run_at: Optional[str] = None
     timezone: str = "UTC"
     enabled: bool = True
-    created_at: str = field(default_factory=_current_utc_now_iso)
-    updated_at: str = field(default_factory=_current_utc_now_iso)
+    created_at: str = field(default_factory=_utc_now_iso)
+    updated_at: str = field(default_factory=_utc_now_iso)
     last_run_at: Optional[str] = None
     last_run_id: Optional[str] = None
     retired_at: Optional[str] = None
@@ -1181,8 +1151,8 @@ class ScheduledTask:
             run_at=payload.get("run_at"),
             timezone=str(payload.get("timezone") or "UTC"),
             enabled=bool(payload.get("enabled", True)),
-            created_at=str(payload.get("created_at") or _current_utc_now_iso()),
-            updated_at=str(payload.get("updated_at") or _current_utc_now_iso()),
+            created_at=str(payload.get("created_at") or _utc_now_iso()),
+            updated_at=str(payload.get("updated_at") or _utc_now_iso()),
             last_run_at=payload.get("last_run_at"),
             last_run_id=payload.get("last_run_id"),
             retired_at=payload.get("retired_at"),
@@ -1200,7 +1170,7 @@ class ScheduledTask:
 class TaskExecutionRequest:
     id: str
     request_type: str
-    created_at: str = field(default_factory=_current_utc_now_iso)
+    created_at: str = field(default_factory=_utc_now_iso)
     task_id: Optional[str] = None
     session_key: Optional[str] = None
     session_id: Optional[str] = None
@@ -1258,7 +1228,7 @@ class TaskExecutionRequest:
         return cls(
             id=str(payload.get("id") or uuid4().hex[:12]),
             request_type=str(payload.get("request_type") or ""),
-            created_at=str(payload.get("created_at") or _current_utc_now_iso()),
+            created_at=str(payload.get("created_at") or _utc_now_iso()),
             task_id=payload.get("task_id"),
             session_key=payload.get("session_key"),
             session_id=payload.get("session_id"),
@@ -1317,7 +1287,7 @@ def _retire_stale_agent_run_queue_rows(
     from storage import message_deliveries
     from storage.models import agent_runs
 
-    engine = _st_attr("create_sqlite_engine", create_sqlite_engine)()
+    engine = create_sqlite_engine()
     with engine.begin() as conn:
         reserve_write_lock(conn)
         bindings = {
