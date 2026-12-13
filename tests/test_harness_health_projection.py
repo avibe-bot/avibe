@@ -169,7 +169,9 @@ def test_the_cli_is_a_projection_consumer_not_a_second_health_read_model(
     assert "_task_health" not in cli_source
     for store_file in {
         Path(scheduled_tasks_module.__file__),
+        Path(inspect.getfile(scheduled_tasks.ScheduledTask)),
         Path(inspect.getfile(scheduled_tasks.ScheduledTaskStore)),
+        Path(inspect.getfile(scheduled_tasks.TaskExecutionStore)),
     }:
         assert "definition_health_batch" not in store_file.read_text(encoding="utf-8")
 
