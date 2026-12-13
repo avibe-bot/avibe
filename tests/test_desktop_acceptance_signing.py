@@ -102,12 +102,16 @@ def package(tmp_path, monkeypatch):
     return app, payload
 
 
+def put_profile(app, profile):
+    for name in ("policy.yaml", "tools-v0.31.0.json"):
+        put(app, f"Contents/Resources/computer-use/{profile}/{name}", b"synthetic resource")
+
+
 @pytest.fixture
 def profile_app(package):
     app, _ = package
     for profile in ("legacy", "menu"):
-        for name in ("policy.yaml", "tools-v0.31.0.json"):
-            put(app, f"Contents/Resources/computer-use/{profile}/{name}", b"synthetic resource")
+        put_profile(app, profile)
     return app
 
 
@@ -115,15 +119,22 @@ def test_admit_computer_use_profiles(profile_app, tmp_path):
     acceptance.admit_app(make_tar(profile_app), tmp_path / "work", VERSION)
 
 
-def test_empty_profile_directory_is_not_a_flat_bundle(package, tmp_path):
+@pytest.mark.parametrize("profile", ["legacy", "menu"])
+@pytest.mark.parametrize("complete", [False, True], ids=["empty", "complete"])
+def test_refuse_single_computer_use_profile(package, tmp_path, profile, complete):
     app, _ = package
-    (app / "Contents/Resources/computer-use/legacy").mkdir()
-    with pytest.raises(archives.AdmissionError, match="missing app file: Contents/Resources/computer-use/legacy/"):
+    if complete:
+        put_profile(app, profile)
+    else:
+        (app / "Contents/Resources/computer-use" / profile).mkdir()
+    with pytest.raises(archives.AdmissionError, match="missing app file: Contents/Resources/computer-use/"):
         acceptance.admit_app(make_tar(app), tmp_path / "work", VERSION)
 
 
 @pytest.mark.parametrize(("path", "kind"), [
     ("legacy/extra.json", "file"), ("menu/extra.json", "file"), ("menu/extra/policy.yaml", "directory"),
+    ("other/policy.yaml", "directory"), ("legacy2/policy.yaml", "directory"),
+    ("legacy/policy.yaml.bak", "file"), ("menu/tools-v0.31.0.json.bak", "file"),
 ])
 def test_refuse_extra_computer_use_resources(profile_app, tmp_path, path, kind):
     put(profile_app, f"Contents/Resources/computer-use/{path}", b"extra")
