@@ -1016,13 +1016,21 @@ def notify_vault_request_created_sync(
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
+async def context_rewrite(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
+    return await _context_request("/internal/context-rewrite", data, socket_path)
+
+
 async def restore_points(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
+    return await _context_request("/internal/restore-points", data, socket_path)
+
+
+async def _context_request(path: str, data: dict[str, Any], socket_path: Optional[Path]) -> dict[str, Any]:
     endpoint = await _resolve_endpoint_async(socket_path)
     async with httpx.AsyncClient(
         transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
         timeout=httpx.Timeout(30.0, connect=1.0),
     ) as client:
-        response = await client.post("/internal/restore-points", json=data)
+        response = await client.post(path, json=data)
         _validate_response(response, endpoint)
         response.raise_for_status()
         return response.json()

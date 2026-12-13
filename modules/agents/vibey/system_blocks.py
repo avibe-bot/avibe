@@ -6,6 +6,7 @@ never search for boundaries in the contents of a person's files or instructions.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -38,6 +39,11 @@ class SystemBlocks:
     blocks: tuple[SystemBlock, ...]
     overrides: tuple[Override, ...]
     inert_ids: frozenset[str]
+    # Rebuild from the same detached source set, including omitted files, for a
+    # hypothetical override set. No caller-supplied path is ever opened.
+    candidate: Callable[[Sequence[Override]], Prefix] = field(repr=False)
+    selected: Prefix = field(repr=False)
+    route: tuple[str, ...] = field(repr=False)
 
 
 def split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:

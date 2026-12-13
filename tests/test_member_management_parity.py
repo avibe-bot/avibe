@@ -111,6 +111,11 @@ _RETAINED_OWNER_ROUTES = {
     ("DELETE", "/api/mcp/{name}"),
     ("GET", "/api/settings/experimental/bot-replies"),
     ("PUT", "/api/settings/experimental/bot-replies"),
+    ("GET", "/api/settings/experimental/context-rewrite"),
+    ("PUT", "/api/settings/experimental/context-rewrite"),
+    ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
+    ("POST", "/api/sessions/{session_id}/context-rewrite/detail"),
+    ("POST", "/api/sessions/{session_id}/context-rewrite/preview-edit"),
     ("GET", "/api/settings/experimental/restore-points"),
     ("PUT", "/api/settings/experimental/restore-points"),
     ("GET", "/api/sessions/{session_id}/restore-points"),
@@ -339,7 +344,8 @@ def test_complete_registered_api_management_inventory():
     # + 2 single-definition Harness GET routes (Member namespace, matching GET /api/harness/tasks, /watches, and /runs/{run_id}).
     # + 5 Owner-only source filter rewrite log methods.
     # + 2 Owner-only restore-point settings methods and 5 Session point methods.
-    assert len(endpoints) == 455
+    # + 2 Owner-only context editor settings methods and 3 detached Session reads.
+    assert len(endpoints) == 460
     assert ("GET", "/api/harness/tasks/{task_id}") in endpoints
     assert http_authorization_policy("GET", "/api/harness/tasks/task-1").minimum_role == "member"
     assert ("GET", "/api/harness/watches/{watch_id}") in endpoints

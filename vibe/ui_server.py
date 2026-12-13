@@ -2990,7 +2990,7 @@ def enforce_instance_role_capabilities():
             {
                 "ok": False,
                 "error": "instance_access_forbidden",
-                **({"code": "not_owner"} if _restore_point_path(request.path) else {}),
+                **({"code": "not_owner"} if _context_owner_path(request.path) else {}),
                 "required_role": minimum_role,
             }
         ), 403
@@ -5618,8 +5618,61 @@ _POINT_SETTING = "/api/settings/experimental/restore-points"
 _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
-def _restore_point_path(path: str) -> bool:
-    return path == _POINT_SETTING or (path.startswith("/api/sessions/") and "/restore-points" in path)
+_EDIT_SETTING = "/api/settings/experimental/context-rewrite"
+_EDITOR = "/api/sessions/{session_id}/context-rewrite"
+
+
+def _context_owner_path(path: str) -> bool:
+    return path in {_POINT_SETTING, _EDIT_SETTING} or (
+        path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
+    )
+
+
+@app.get(_EDIT_SETTING, include_in_schema=False)
+@app.put(_EDIT_SETTING, include_in_schema=False)
+@app.post(_EDITOR + "/list", include_in_schema=False)
+@app.post(_EDITOR + "/detail", include_in_schema=False)
+@app.post(_EDITOR + "/preview-edit", include_in_schema=False)
+async def context_rewrite_api(starlette_request: FastAPIRequest):
+    async def handler():
+        from core.handlers.request_preview import preview_caller
+        from storage import context_rewrite
+        from vibe import internal_client
+
+        def refuse(code):
+            status = {"not_owner": 403, "not_found": 404, "unavailable": 503, "invalid_payload": 400}.get(code, 409)
+            return jsonify({"ok": False, "code": code}), status
+
+        authority = getattr(g, "authorization_context", None)
+        if not authority or not authority.is_instance_owner:
+            return refuse("not_owner")
+        try:
+            if request.path == _EDIT_SETTING and request.method == "PUT":
+                body = request.json
+                if not isinstance(body, dict) or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+                    return refuse("invalid_payload")
+                await _session_db(lambda: _projects_engine().begin(), context_rewrite.set_enabled, body["enabled"])
+                return jsonify(body)
+            enabled = await _session_db(lambda: _projects_engine().connect(), context_rewrite.enabled)
+            if request.path == _EDIT_SETTING:
+                return jsonify({"enabled": enabled})
+            if not enabled:
+                return refuse("feature_off")
+            payload = request.json
+            if not isinstance(payload, dict):
+                return refuse("invalid_payload")
+            result = await internal_client.context_rewrite({
+                "caller": preview_caller(authority), "session_id": starlette_request.path_params["session_id"],
+                "action": request.path.rsplit("/", 1)[-1], "payload": payload, "language": _request_ui_language(),
+            })
+            if not result["ok"]:
+                return refuse(result["code"])
+            return jsonify(result), 200, {"Cache-Control": "private, no-store"}
+        except Exception as error:
+            logger.warning("Context editor unavailable: %s", type(error).__name__)
+            return refuse("unavailable")
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_POINT_SETTING, include_in_schema=False)
