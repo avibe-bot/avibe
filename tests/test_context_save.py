@@ -1,10 +1,9 @@
-"""End-to-end dormant editor save, synthetic SQLite and detached providers only."""
+"""End-to-end editor save, synthetic SQLite and detached providers only."""
 from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
 import json
-from pathlib import Path
 import threading
 from unittest.mock import AsyncMock
 
@@ -28,14 +27,13 @@ from tests.test_vibey_agent import _owner_settled, engine, session  # noqa: F401
 
 
 @pytest.fixture
-async def ready(editor, engine, session, transcript, monkeypatch):
+async def ready(editor, engine, session, transcript):
     await commit_input(editor)
     _owner_settled(engine, editor.request)
     turns = SessionTurnManager(editor.controller)
     turns._engine = engine
     turns._resume_post_terminal = AsyncMock()
     editor.controller.session_turns = turns
-    monkeypatch.setattr(api, 'CONTEXT_EDIT_ENABLED', True)
     return editor
 
 
@@ -60,14 +58,17 @@ async def back(host, sid, point, monkeypatch):
     })
 
 
-async def test_dormant_owner_only_and_busy(editor, session, engine, transcript, monkeypatch):
-    if 'FLOOR_TAG: TBD' in (Path(__file__).parents[1] / 'docs/plans/vibey-context-rewrite.md').read_text():
-        assert api.CONTEXT_EDIT_ENABLED is False
-    monkeypatch.setenv('CONTEXT_EDIT_ENABLED', 'true')
+async def test_release_gate_owner_only_and_busy(editor, session, engine, transcript, monkeypatch):
+    assert api.CONTEXT_EDIT_ENABLED is True
     turns = editor.controller.session_turns
+    with monkeypatch.context() as dormant:
+        dormant.setattr(api, 'CONTEXT_EDIT_ENABLED', False)
+        dormant.setenv('CONTEXT_EDIT_ENABLED', 'true')
+        assert (await api.handle(turns, {'action': 'save'}))['code'] == 'not_owner'
+        assert (await request(editor, session))['save_enabled'] is False
+        assert (await save(editor, session, insert('a')))['code'] == 'feature_off'
     assert (await api.handle(turns, {'action': 'save'}))['code'] == 'not_owner'
-    assert (await save(editor, session, insert('a')))['code'] == 'feature_off'
-    monkeypatch.setattr(api, 'CONTEXT_EDIT_ENABLED', True)
+    assert (await request(editor, session))['save_enabled'] is True
     assert (await request(editor, session, 'save'))['code'] == 'invalid_payload'
     assert (await save(editor, session, insert('a')))['code'] == 'busy'
     await commit_input(editor)
@@ -397,6 +398,8 @@ async def test_stale_busy_gates_and_atomicity(ready, engine, session, transcript
         assert (await save(ready, session, insert('x'), base=base))['code'] == 'busy'
     with engine.begin() as conn:
         restore_points.set_enabled(conn, False)
+    page = await request(ready, session)
+    assert page['restore_points_enabled'] is False and page['save_enabled'] is False
     assert (await save(ready, session, insert('x'), base=base))['code'] == 'needs_restore_points'
     with engine.begin() as conn:
         restore_points.set_enabled(conn, True)

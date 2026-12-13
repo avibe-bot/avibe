@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 # Release gate. No instance override. Requires the provider matrix and
 # FLOOR_TAG in docs/plans/vibey-context-rewrite.md before activation.
-CONTEXT_EDIT_ENABLED = False
+CONTEXT_EDIT_ENABLED = True
 
 
 def _page(blocks, payload):

@@ -49,7 +49,7 @@ async def request(host, sid, action="list", **payload):
 
 
 @pytest.mark.parametrize("role", ["member", "owner"])
-def test_owner_only_web_and_ipc_default_off_no_save(preview_host, session, engine, tmp_path, monkeypatch, role):
+def test_owner_only_web_and_ipc_default_off(preview_host, session, engine, tmp_path, monkeypatch, role):
     client, options = _client(tmp_path, role)
     base = f"/api/sessions/{session}/context-rewrite/"
     routes = [base + action for action in ("list", "detail", "preview-edit", "save")]
@@ -91,7 +91,11 @@ def test_owner_only_web_and_ipc_default_off_no_save(preview_host, session, engin
     assert client.post(routes[1], json={"id": item["id"]}, **options).get_json()["text"].startswith(item["preview"])
     body = {"changes": [{"op": "delete", "id": item["id"]}]}
     assert client.post(routes[2], json=body, **options).get_json()["code"] == "locked_block"
-    assert client.post(routes[3], json=body, **options).get_json()["code"] == "feature_off"
+    assert response.get_json()["save_enabled"] is False
+    assert client.post(routes[3], json=body, **options).get_json()["code"] == "invalid_payload"
+    with monkeypatch.context() as dormant:
+        dormant.setattr(api, "CONTEXT_EDIT_ENABLED", False)
+        assert client.post(routes[3], json=body, **options).get_json()["code"] == "feature_off"
     assert client.put(SETTING, json={"enabled": False}, **options).get_json() == {"enabled": False}
     assert asyncio.run(request(preview_host, session))["code"] == "feature_off"
 
