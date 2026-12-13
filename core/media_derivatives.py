@@ -1,0 +1,416 @@
+"""Disk-cached media derivatives: WebP image thumbnails and faststart video previews.
+
+Derivatives are purely derived, evictable cache entries stored under
+``<state_dir>/cache/media_derivatives`` (owner-private ``0o700``). Every entry
+is keyed by the canonical source path, ``st_mtime_ns``, ``st_size``, and
+variant parameters, published atomically via ``replace_snapshot``, and guarded
+by a per-cache-key lock so concurrent browser requests never run duplicate
+Pillow or ffmpeg work.
+
+Both entry points degrade cleanly to ``None`` (caller serves the original
+file) whenever a derivative cannot be produced, is animated, is below the
+video size threshold, or is not strictly smaller than the original.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import logging
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from config import paths
+from config.atomic_io import replace_snapshot
+
+logger = logging.getLogger(__name__)
+
+ALLOWED_THUMB_WIDTHS: tuple[int, ...] = (320, 640, 800, 1280, 1600)
+DEFAULT_THUMB_WIDTH = 800
+WEBP_THUMB_QUALITY = 82
+WEBP_THUMB_METHOD = 4
+
+# Cap decoded pixels well below Pillow's ~89M default decompression-bomb warning
+# threshold so a single hostile image cannot exhaust process memory.
+MAX_THUMB_IMAGE_PIXELS = 50_000_000
+
+# Videos at or below 4 MiB already start quickly without transcode overhead.
+VIDEO_PREVIEW_MIN_SOURCE_BYTES = 4 * 1024 * 1024
+VIDEO_PREVIEW_TIMEOUT_SECONDS = 90
+
+# Default bounded disk cache cap (512 MiB).
+DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class DerivativeResult:
+    """One materialized derivative file ready to stream to the browser."""
+
+    path: Path
+    content_type: str
+    size_bytes: int
+    etag: str
+
+
+@dataclass
+class _KeyLockEntry:
+    lock: threading.Lock
+    users: int = 0
+
+
+_KEY_LOCKS_GUARD = threading.Lock()
+_KEY_LOCKS: dict[str, _KeyLockEntry] = {}
+_EVICTION_LOCK = threading.Lock()
+
+
+def clamp_thumb_width(max_width: int) -> int:
+    """Round ``max_width`` up to the nearest allowed width bucket (capped at 1600)."""
+    for bucket in ALLOWED_THUMB_WIDTHS:
+        if max_width <= bucket:
+            return bucket
+    return ALLOWED_THUMB_WIDTHS[-1]
+
+
+def get_media_derivatives_cache_dir() -> Path:
+    """Return the owner-private disk cache directory for media derivatives."""
+    return paths.get_state_dir() / "cache" / "media_derivatives"
+
+
+def _ensure_cache_dir() -> Path:
+    cache_dir = get_media_derivatives_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(cache_dir, 0o700)
+        except OSError:
+            pass
+    return cache_dir
+
+
+@contextmanager
+def _cache_key_lock(cache_key: str):
+    """Serialize generation for one cache key without leaking lock entries."""
+    with _KEY_LOCKS_GUARD:
+        entry = _KEY_LOCKS.get(cache_key)
+        if entry is None:
+            entry = _KeyLockEntry(lock=threading.Lock())
+            _KEY_LOCKS[cache_key] = entry
+        entry.users += 1
+    entry.lock.acquire()
+    try:
+        yield
+    finally:
+        entry.lock.release()
+        with _KEY_LOCKS_GUARD:
+            entry.users -= 1
+            if entry.users == 0:
+                _KEY_LOCKS.pop(cache_key, None)
+
+
+def _format_etag(cache_key: str) -> str:
+    return f'"{cache_key[:32]}"'
+
+
+def _touch_and_read_cached(target_path: Path, *, content_type: str, cache_key: str) -> DerivativeResult | None:
+    try:
+        st = target_path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return None
+    try:
+        os.utime(target_path, None)
+    except OSError:
+        pass
+    return DerivativeResult(
+        path=target_path,
+        content_type=content_type,
+        size_bytes=st.st_size,
+        etag=_format_etag(cache_key),
+    )
+
+
+def _is_temp_cache_file(name: str) -> bool:
+    return name.startswith(".") or name.endswith(".tmp")
+
+
+def _evict_cache_if_needed(
+    cache_dir: Path,
+    *,
+    keep_path: Path | None = None,
+    max_bytes: int | None = None,
+) -> None:
+    """Enforce bounded LRU disk usage by removing oldest ``st_mtime_ns`` entries."""
+    cap = DEFAULT_MAX_CACHE_BYTES if max_bytes is None else max(0, int(max_bytes))
+    keep_name = keep_path.name if keep_path is not None else None
+    with _EVICTION_LOCK:
+        entries: list[tuple[int, str, int, Path]] = []
+        total_bytes = 0
+        try:
+            with os.scandir(cache_dir) as it:
+                for entry in it:
+                    if _is_temp_cache_file(entry.name):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    total_bytes += st.st_size
+                    entries.append((st.st_mtime_ns, entry.name, st.st_size, Path(entry.path)))
+        except OSError:
+            return
+
+        if total_bytes <= cap:
+            return
+
+        entries.sort(key=lambda item: (item[0], item[1]))
+        for _mtime_ns, name, size, path in entries:
+            if total_bytes <= cap:
+                break
+            if keep_name is not None and name == keep_name:
+                continue
+            try:
+                path.unlink()
+                total_bytes -= size
+            except OSError:
+                continue
+
+
+def _resolve_regular_source(source_path: Path) -> tuple[Path, str, os.stat_result] | None:
+    try:
+        resolved = source_path.resolve(strict=True)
+        st = resolved.stat()
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return None
+    return resolved, str(resolved), st
+
+
+def _effective_max_image_pixels() -> int:
+    pillow_limit = Image.MAX_IMAGE_PIXELS
+    if isinstance(pillow_limit, int) and pillow_limit > 0:
+        return min(MAX_THUMB_IMAGE_PIXELS, pillow_limit)
+    return MAX_THUMB_IMAGE_PIXELS
+
+
+def _cleanup_path(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def get_or_create_image_thumbnail(source_path: Path, *, max_width: int = DEFAULT_THUMB_WIDTH) -> DerivativeResult | None:
+    """Return a cached WebP thumbnail for ``source_path``, or ``None`` to serve original.
+
+    Blocking: run off the event loop (e.g. ``asyncio.to_thread``).
+    """
+    source = _resolve_regular_source(source_path)
+    if source is None:
+        return None
+    resolved, canonical, st = source
+    bucket = clamp_thumb_width(max_width)
+    cache_key = hashlib.sha256(
+        f"thumb:v1:{canonical}:{st.st_mtime_ns}:{st.st_size}:{bucket}".encode("utf-8")
+    ).hexdigest()
+
+    try:
+        cache_dir = _ensure_cache_dir()
+    except OSError:
+        logger.debug("media_derivatives: unable to initialize cache dir", exc_info=True)
+        return None
+
+    target_path = cache_dir / f"{cache_key}.webp"
+    cached = _touch_and_read_cached(target_path, content_type="image/webp", cache_key=cache_key)
+    if cached is not None:
+        return cached
+
+    with _cache_key_lock(cache_key):
+        cached = _touch_and_read_cached(target_path, content_type="image/webp", cache_key=cache_key)
+        if cached is not None:
+            return cached
+
+        tmp_path: Path | None = None
+        try:
+            with Image.open(resolved) as img:
+                if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                    return None
+                width, height = img.size
+                if width <= 0 or height <= 0 or width * height > _effective_max_image_pixels():
+                    return None
+
+                transposed = ImageOps.exif_transpose(img)
+                try:
+                    if transposed.mode not in ("RGB", "RGBA"):
+                        transposed = transposed.convert("RGBA" if transposed.has_transparency_data else "RGB")
+                    transposed.thumbnail((bucket, bucket), Image.Resampling.LANCZOS)
+
+                    fd, raw_tmp = tempfile.mkstemp(
+                        prefix=f".{cache_key}.",
+                        suffix=".tmp.webp",
+                        dir=str(cache_dir),
+                    )
+                    os.close(fd)
+                    tmp_path = Path(raw_tmp)
+                    transposed.save(
+                        tmp_path,
+                        format="WEBP",
+                        quality=WEBP_THUMB_QUALITY,
+                        method=WEBP_THUMB_METHOD,
+                    )
+                finally:
+                    if transposed is not img:
+                        transposed.close()
+
+            deriv_size = tmp_path.stat().st_size
+            if deriv_size <= 0 or deriv_size >= st.st_size:
+                return None
+
+            if os.name != "nt":
+                os.chmod(tmp_path, 0o600)
+            replace_snapshot(tmp_path, target_path)
+            tmp_path = None
+        except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError):
+            logger.debug("media_derivatives: skipping image thumbnail for %s", canonical, exc_info=True)
+            return None
+        finally:
+            _cleanup_path(tmp_path)
+
+    _evict_cache_if_needed(cache_dir, keep_path=target_path)
+    return DerivativeResult(
+        path=target_path,
+        content_type="image/webp",
+        size_bytes=deriv_size,
+        etag=_format_etag(cache_key),
+    )
+
+
+def get_or_create_video_preview(source_path: Path) -> DerivativeResult | None:
+    """Return a cached faststart H.264/AAC MP4 preview, or ``None`` to serve original.
+
+    Blocking: run off the event loop (e.g. ``asyncio.to_thread``).
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+
+    source = _resolve_regular_source(source_path)
+    if source is None:
+        return None
+    _resolved, canonical, st = source
+    if st.st_size <= VIDEO_PREVIEW_MIN_SOURCE_BYTES:
+        return None
+
+    cache_key = hashlib.sha256(
+        f"video-preview:v1:{canonical}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8")
+    ).hexdigest()
+
+    try:
+        cache_dir = _ensure_cache_dir()
+    except OSError:
+        logger.debug("media_derivatives: unable to initialize cache dir", exc_info=True)
+        return None
+
+    target_path = cache_dir / f"{cache_key}.mp4"
+    cached = _touch_and_read_cached(target_path, content_type="video/mp4", cache_key=cache_key)
+    if cached is not None:
+        return cached
+
+    with _cache_key_lock(cache_key):
+        cached = _touch_and_read_cached(target_path, content_type="video/mp4", cache_key=cache_key)
+        if cached is not None:
+            return cached
+
+        tmp_path: Path | None = None
+        try:
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=f".{cache_key}.",
+                suffix=".tmp.mp4",
+                dir=str(cache_dir),
+            )
+            os.close(fd)
+            tmp_path = Path(raw_tmp)
+
+            cmd = [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                canonical,
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "26",
+                "-maxrate",
+                "2200k",
+                "-bufsize",
+                "4400k",
+                "-vf",
+                "scale=min(1280,iw):-2",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                str(tmp_path),
+            ]
+            completed = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=VIDEO_PREVIEW_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if completed.returncode != 0:
+                logger.debug(
+                    "media_derivatives: ffmpeg failed (rc=%s) for %s",
+                    completed.returncode,
+                    canonical,
+                )
+                return None
+
+            deriv_size = tmp_path.stat().st_size
+            if deriv_size <= 0 or deriv_size >= st.st_size:
+                return None
+
+            if os.name != "nt":
+                os.chmod(tmp_path, 0o600)
+            replace_snapshot(tmp_path, target_path)
+            tmp_path = None
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            logger.debug("media_derivatives: skipping video preview for %s", canonical, exc_info=True)
+            return None
+        finally:
+            _cleanup_path(tmp_path)
+
+    _evict_cache_if_needed(cache_dir, keep_path=target_path)
+    return DerivativeResult(
+        path=target_path,
+        content_type="video/mp4",
+        size_bytes=deriv_size,
+        etag=_format_etag(cache_key),
+    )

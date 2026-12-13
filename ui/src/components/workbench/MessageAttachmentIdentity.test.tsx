@@ -98,7 +98,7 @@ describe('attachment identity survives delivery', () => {
     // <img>, the log is a click-through, on both surfaces.
     expect(queued).toContain('data-queue-attachment="image"');
     expect(queued).toContain('data-queue-attachment="file"');
-    expect(delivered).toContain('<img src="/api/media/med_im1"');
+    expect(delivered).toContain('<img src="/api/media/med_im1/thumb?w=800"');
     expect(delivered).not.toContain('<img src="/api/media/med_im2"');
     expect(delivered).toContain('href="/api/media/med_im2"');
   });
