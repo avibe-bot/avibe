@@ -1312,11 +1312,27 @@ fn expand_tilde_path(raw: &OsStr, home: Option<&Path>) -> Option<PathBuf> {
             return home.map(Path::to_path_buf);
         }
         if let Some(rest) = text.strip_prefix("~/") {
-            return home.map(|dir| dir.join(rest));
+            let trimmed = rest.trim_start_matches('/');
+            #[cfg(windows)]
+            let trimmed = trimmed.trim_start_matches(['/', '\\']);
+            if trimmed.is_empty() {
+                return home.map(Path::to_path_buf);
+            }
+            if Path::new(trimmed).has_root() {
+                return None;
+            }
+            return home.map(|dir| dir.join(trimmed));
         }
         #[cfg(windows)]
         if let Some(rest) = text.strip_prefix("~\\") {
-            return home.map(|dir| dir.join(rest));
+            let trimmed = rest.trim_start_matches(['/', '\\']);
+            if trimmed.is_empty() {
+                return home.map(Path::to_path_buf);
+            }
+            if Path::new(trimmed).has_root() {
+                return None;
+            }
+            return home.map(|dir| dir.join(trimmed));
         }
         if text.starts_with('~') {
             // `~otheruser/...` requires passwd lookup; defer to Python.
@@ -3373,11 +3389,25 @@ mod tests {
             avibe_home_dir(Some(custom.as_os_str()), Some(&home)),
             Some(custom.clone())
         );
-        // Leading `~` and `~/` expand against `home`; `~otheruser` defers to Python.
+        // Leading `~` and `~/` expand against `home` (including redundant slashes);
+        // `~otheruser` defers to Python.
         assert_eq!(avibe_home_dir(Some(OsStr::new("~")), Some(&home)), Some(home.clone()));
+        assert_eq!(avibe_home_dir(Some(OsStr::new("~/")), Some(&home)), Some(home.clone()));
+        assert_eq!(
+            avibe_home_dir(Some(OsStr::new("~///")), Some(&home)),
+            Some(home.clone())
+        );
         assert_eq!(
             avibe_home_dir(Some(OsStr::new("~/alt-avibe")), Some(&home)),
             Some(home.join("alt-avibe"))
+        );
+        assert_eq!(
+            avibe_home_dir(Some(OsStr::new("~//custom")), Some(&home)),
+            Some(home.join("custom"))
+        );
+        assert_eq!(
+            avibe_home_dir(Some(OsStr::new("~///nested/avibe")), Some(&home)),
+            Some(home.join("nested/avibe"))
         );
         assert_eq!(avibe_home_dir(Some(OsStr::new("~otheruser/.avibe")), Some(&home)), None);
 

@@ -574,9 +574,14 @@ impl RuntimeHost {
     pub async fn bootstrap(&self, sink: &dyn StatusSink, trigger: BootstrapTrigger) -> BootstrapStatus {
         let run = self.launched_runtime().begin_run();
         publish(sink, BootstrapStatus::preparing());
-        let (origin, resolved_launcher) = match self.resolve_for_bootstrap(run, sink, trigger).await {
+        let (origin, resolved_launcher, observed_presence) = match self.resolve_for_bootstrap(run, sink, trigger).await
+        {
             Ok(BootstrapResolution::Adopted(status)) => return status,
-            Ok(BootstrapResolution::Endpoint(resolved)) => resolved,
+            Ok(BootstrapResolution::Endpoint {
+                origin,
+                launcher,
+                observed,
+            }) => (origin, launcher, observed),
             Err(error) => {
                 return publish(
                     sink,
@@ -603,7 +608,14 @@ impl RuntimeHost {
         // are adopted. A predecessor with another desktop identity, and this
         // app's own Runtime left in another login session, are replaced only by
         // this app's `vibe start`, and only when this run may hand over.
-        let presence = self.observe_presence(run, &origin, resolved_launcher.as_ref()).await;
+        let presence = match observed_presence {
+            Some(presence) => {
+                self.launched_runtime()
+                    .observe(run, &presence, resolved_launcher.as_ref());
+                presence
+            }
+            None => self.observe_presence(run, &origin, resolved_launcher.as_ref()).await,
+        };
         match presence {
             Presence::Mine { ready: true } if replaces_own => {}
             Presence::Mine { ready: true } | Presence::Unmanaged => {
@@ -952,7 +964,11 @@ impl RuntimeHost {
     ) -> Result<BootstrapResolution, LaunchError> {
         if let Some(origin) = self.settings.origin_override.as_deref() {
             return LoopbackOrigin::parse(origin)
-                .map(|origin| BootstrapResolution::Endpoint((origin, None)))
+                .map(|origin| BootstrapResolution::Endpoint {
+                    origin,
+                    launcher: None,
+                    observed: None,
+                })
                 .map_err(|_| LaunchError::InvalidOrigin);
         }
         let launcher = self.launcher.clone();
@@ -964,6 +980,7 @@ impl RuntimeHost {
         .await
         .map_err(|_| LaunchError::EndpointOutput)??;
 
+        let mut hint_probe: Option<(LoopbackOrigin, Presence)> = None;
         if let Some(hint_origin) = hint_origin {
             let expected = resolved.expected_runtime_id();
             let identified = expected.is_some();
@@ -996,13 +1013,21 @@ impl RuntimeHost {
                     .await;
                 return Ok(BootstrapResolution::Adopted(status));
             }
+            hint_probe = Some((hint_origin, presence));
         }
 
         let endpoint_launcher = resolved.clone();
         let origin = tokio::task::spawn_blocking(move || endpoint_launcher.endpoint())
             .await
             .map_err(|_| LaunchError::EndpointOutput)??;
-        Ok(BootstrapResolution::Endpoint((origin, Some(resolved))))
+        let observed = hint_probe
+            .filter(|(hint, _)| *hint == origin)
+            .map(|(_, presence)| presence);
+        Ok(BootstrapResolution::Endpoint {
+            origin,
+            launcher: Some(resolved),
+            observed,
+        })
     }
 
     /// Probes the origin, and records the answer only if `epoch`, read when
@@ -1246,7 +1271,11 @@ impl RuntimeHost {
 
 enum BootstrapResolution {
     Adopted(BootstrapStatus),
-    Endpoint((LoopbackOrigin, Option<Arc<dyn ResolvedRuntimeLauncher>>)),
+    Endpoint {
+        origin: LoopbackOrigin,
+        launcher: Option<Arc<dyn ResolvedRuntimeLauncher>>,
+        observed: Option<Presence>,
+    },
 }
 
 /// Whether `presence` observed at a config-derived hint origin can be adopted
@@ -2716,6 +2745,134 @@ mod tests {
             .expect("watcher joins")
             .expect("prune_superseded ran in background");
         release_tx.send(()).expect("release blocked prune");
+    }
+
+    /// Cold start on a matching config hint must not probe the same absent
+    /// loopback port twice before calling `launch`, while a mismatching hint
+    /// must still probe the authoritative `endpoint()` origin before launching.
+    #[tokio::test(start_paused = true)]
+    async fn cold_launch_reuses_matching_hint_probe_and_reprobes_on_origin_mismatch() {
+        struct RecordingColdProbe {
+            probed_origins: Mutex<Vec<String>>,
+            launched: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl HealthProbe for RecordingColdProbe {
+            async fn presence(&self, origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+                self.probed_origins
+                    .lock()
+                    .expect("probed origins")
+                    .push(origin.as_str().to_owned());
+                if self.launched.load(Ordering::SeqCst) > 0 {
+                    Presence::Mine { ready: true }
+                } else {
+                    Presence::Absent
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct ColdLauncher {
+            hint: LoopbackOrigin,
+            runtime_id: String,
+            endpoint_calls: Arc<AtomicUsize>,
+            launches: Arc<AtomicUsize>,
+            probes_before_launch: Arc<Mutex<Option<Vec<String>>>>,
+            probe: Arc<RecordingColdProbe>,
+        }
+        impl RuntimeLauncher for ColdLauncher {
+            fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        impl ResolvedRuntimeLauncher for ColdLauncher {
+            fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+                self.endpoint_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(LoopbackOrigin::parse(ORIGIN).expect("endpoint origin"))
+            }
+            fn fast_origin_hint(&self) -> Option<LoopbackOrigin> {
+                Some(self.hint.clone())
+            }
+            fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+                *self.probes_before_launch.lock().expect("snapshot") =
+                    Some(self.probe.probed_origins.lock().expect("probed origins").clone());
+                self.launches.fetch_add(1, Ordering::SeqCst);
+                Ok(LaunchedRuntime {
+                    pid: 4242,
+                    watch: LaunchWatch::exited(LaunchExit::Started),
+                })
+            }
+            fn expected_runtime_id(&self) -> Option<&str> {
+                Some(&self.runtime_id)
+            }
+        }
+
+        // 1. Matching hint origin: probes only once before calling launch().
+        let launches = Arc::new(AtomicUsize::new(0));
+        let probe = Arc::new(RecordingColdProbe {
+            probed_origins: Mutex::new(Vec::new()),
+            launched: launches.clone(),
+        });
+        let launcher = ColdLauncher {
+            hint: LoopbackOrigin::parse(ORIGIN).expect("hint"),
+            runtime_id: "b".repeat(64),
+            endpoint_calls: Arc::new(AtomicUsize::new(0)),
+            launches: launches.clone(),
+            probes_before_launch: Arc::new(Mutex::new(None)),
+            probe: probe.clone(),
+        };
+        let host = RuntimeHost::new(
+            probe.clone(),
+            Arc::new(launcher.clone()),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(10),
+                ready_timeout: Duration::from_secs(2),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        let status = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert_eq!(status.notice.code, BootstrapNoticeCode::Ready);
+        assert_eq!(launcher.endpoint_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            launcher.probes_before_launch.lock().expect("snapshot").as_deref(),
+            Some([ORIGIN.to_owned()].as_slice()),
+            "matching hint origin must not be probed twice before launch()"
+        );
+
+        // 2. Mismatching hint origin: discards stale hint probe and probes
+        // authoritative endpoint() origin before launching.
+        let other_hint = "http://127.0.0.1:5199";
+        let launches = Arc::new(AtomicUsize::new(0));
+        let probe = Arc::new(RecordingColdProbe {
+            probed_origins: Mutex::new(Vec::new()),
+            launched: launches.clone(),
+        });
+        let launcher = ColdLauncher {
+            hint: LoopbackOrigin::parse(other_hint).expect("other hint"),
+            runtime_id: "b".repeat(64),
+            endpoint_calls: Arc::new(AtomicUsize::new(0)),
+            launches: launches.clone(),
+            probes_before_launch: Arc::new(Mutex::new(None)),
+            probe: probe.clone(),
+        };
+        let host = RuntimeHost::new(
+            probe.clone(),
+            Arc::new(launcher.clone()),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(10),
+                ready_timeout: Duration::from_secs(2),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        let status = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert_eq!(
+            launcher.probes_before_launch.lock().expect("snapshot").as_deref(),
+            Some([other_hint.to_owned(), ORIGIN.to_owned()].as_slice()),
+            "mismatching hint origin must still probe authoritative endpoint before launch()"
+        );
     }
 }
 
