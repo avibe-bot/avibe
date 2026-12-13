@@ -22,22 +22,6 @@ protocol RuntimeOpenHealthProbing: Sendable {
     ) async -> RuntimeOpenHealthProbeResult
 }
 
-/// Static probe result, for tests that do not exercise live HTTP health checks.
-struct StaticRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
-    let result: RuntimeOpenHealthProbeResult
-
-    init(_ result: RuntimeOpenHealthProbeResult) {
-        self.result = result
-    }
-
-    func probe(
-        instanceURL: URL,
-        route: DeviceChannelRoute
-    ) async -> RuntimeOpenHealthProbeResult {
-        result
-    }
-}
-
 /// Live unauthenticated `GET <origin>/health` probe over the same route
 /// (direct listener proxy or tunnel) that the open attempt uses.
 ///
@@ -54,17 +38,6 @@ struct LiveRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
     static let migratingPhaseValue = "database_migrating"
     static let timeout: TimeInterval = 3
     static let maxResponseBytes = 4096
-
-    private let timeout: TimeInterval
-    private let protocolClasses: [AnyClass]
-
-    init(
-        timeout: TimeInterval = LiveRuntimeOpenHealthProbe.timeout,
-        protocolClasses: [AnyClass] = []
-    ) {
-        self.timeout = timeout
-        self.protocolClasses = protocolClasses
-    }
 
     /// Builds `<origin>/health` strictly from `instanceURL`'s origin.
     /// Rejects non-HTTPS origins other than loopback test servers and strips
@@ -110,9 +83,7 @@ struct LiveRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
     /// Ephemeral, cookie-free, credential-free, cache-free configuration using
     /// the exact route (tunnel or direct listener CONNECT proxy) of the open.
     static func sessionConfiguration(
-        route: DeviceChannelRoute,
-        timeout: TimeInterval = LiveRuntimeOpenHealthProbe.timeout,
-        protocolClasses: [AnyClass] = []
+        route: DeviceChannelRoute
     ) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -122,8 +93,8 @@ struct LiveRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
         configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.waitsForConnectivity = false
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = timeout
+        configuration.timeoutIntervalForRequest = Self.timeout
+        configuration.timeoutIntervalForResource = Self.timeout
         if case .listener(let port, let allowsFailover) = route,
            let endpointPort = NWEndpoint.Port(rawValue: port)
         {
@@ -132,9 +103,6 @@ struct LiveRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
             )
             proxy.allowFailover = allowsFailover
             configuration.proxyConfigurations = [proxy]
-        }
-        if !protocolClasses.isEmpty {
-            configuration.protocolClasses = protocolClasses + (configuration.protocolClasses ?? [])
         }
         return configuration
     }
@@ -152,16 +120,12 @@ struct LiveRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.timeoutInterval = timeout
+        request.timeoutInterval = Self.timeout
         request.httpShouldHandleCookies = false
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let configuration = Self.sessionConfiguration(
-            route: route,
-            timeout: timeout,
-            protocolClasses: protocolClasses
-        )
+        let configuration = Self.sessionConfiguration(route: route)
         let delegate = ProbeDelegate(maxBytes: Self.maxResponseBytes)
         let session = URLSession(
             configuration: configuration,

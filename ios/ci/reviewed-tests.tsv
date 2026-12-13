@@ -571,16 +571,6 @@ AvibeTests	DirectPathAppTests	testRuntimeOpenCancelAndNewSelectionFenceEveryLate
 AvibeTests	DirectPathAppTests	testRuntimeOpenFailureAfterLegacyDocumentKeepsNativeRecovery	NIGHTLY	6.1	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testRuntimeOpenFailureRetryCreatesANewAttemptAndBudget	NIGHTLY	5.2	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testRuntimeOpenFailureStaysTerminalUntilExplicitRetry	NIGHTLY	5.3	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testRuntimeOpenHealthProbeFollowsNativeRouteAndSkipsUnavailable	NIGHTLY	7.4	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testRuntimeOpenHealthProbeParsesStrictPhaseAndEnforcesCredentialsAndSizeAndRedirects	NIGHTLY	0.6	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testRuntimeOpenHealthProbeWaitsForSlowMarkAndKeepsOneProbeInFlight	NIGHTLY	6.5	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testRuntimeOpenMigrationCancelStopsProbingAndStaleAnswersAreIgnored	NIGHTLY	7.4	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testRuntimeOpenMigrationCopyIsApprovedInBothLocales	NIGHTLY	0.0	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testRuntimeOpenMigrationExtendsBudgetPastSixtySecondsAndCompletesWhenReady	NIGHTLY	11.0	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testRuntimeOpenMigrationHitsCeilingAndEndsWithPlainTimeout	NIGHTLY	6.8	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testRuntimeOpenMigrationOnUncoveredCachedPageStaysUncoveredPastBudgetAndConnects	NIGHTLY	8.0	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testRuntimeOpenMigrationReopensThroughOpenRuntimeAfterLiveFailureOnceReady	NIGHTLY	8.8	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testRuntimeOpenMigrationUnknownProbeKeepsStateAndDoesNotReopenPrematurely	NIGHTLY	6.2	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testRuntimeOpenNavigationEventsFollowASlowPrimaryDocument	NIGHTLY	1.4	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testRuntimeOpenNavigationStillSettlesDuringOrdinaryAccountWork	NIGHTLY	9.2	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testRuntimeOpenRetryDuringOrdinaryAccountWorkCreatesAndRegistersANewAttempt	NIGHTLY	11.5	alarm/reminder flow

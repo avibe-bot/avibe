@@ -10712,6 +10712,21 @@ private final class RuntimeOpenManualTiming: RuntimeOpenTiming {
     }
 }
 
+private struct StaticRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
+    let result: RuntimeOpenHealthProbeResult
+
+    init(_ result: RuntimeOpenHealthProbeResult) {
+        self.result = result
+    }
+
+    func probe(
+        instanceURL: URL,
+        route: DeviceChannelRoute
+    ) async -> RuntimeOpenHealthProbeResult {
+        result
+    }
+}
+
 @MainActor
 private final class ControllableRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
     struct Call {

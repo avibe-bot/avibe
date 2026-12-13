@@ -388,8 +388,6 @@ final class AppModel: ObservableObject {
     private let runtimeOpenBudget: Duration
     private let runtimeOpenLongWait: Duration
     private let runtimeOpenHealthProbe: any RuntimeOpenHealthProbing
-    private let runtimeOpenMigrationProbeInterval: Duration
-    private let runtimeOpenMigrationBudgetCeiling: Duration
     private let runtimeOpenNotificationCenter: NotificationCenter
     private var runtimeOpenLifecycleObservers: [NSObjectProtocol] = []
     private var runtimeOpenDeadlineTimer: (any RuntimeOpenTimer)?
@@ -915,8 +913,6 @@ final class AppModel: ObservableObject {
         runtimeOpenBudget: Duration = AppModel.runtimeOpenAutomaticBudget,
         runtimeOpenLongWait: Duration = .seconds(8),
         runtimeOpenHealthProbe: (any RuntimeOpenHealthProbing)? = nil,
-        runtimeOpenMigrationProbeInterval: Duration = AppModel.runtimeOpenMigrationProbeInterval,
-        runtimeOpenMigrationBudgetCeiling: Duration = AppModel.runtimeOpenMigrationBudgetCeiling,
         runtimeOpenNotificationCenter: NotificationCenter = .default,
         badgeCenter: AppBadgeCentering? = nil,
         healthSync: HealthSyncCoordinator? = nil,
@@ -967,8 +963,6 @@ final class AppModel: ObservableObject {
         self.runtimeOpenBudget = runtimeOpenBudget
         self.runtimeOpenLongWait = runtimeOpenLongWait
         self.runtimeOpenHealthProbe = runtimeOpenHealthProbe ?? LiveRuntimeOpenHealthProbe()
-        self.runtimeOpenMigrationProbeInterval = runtimeOpenMigrationProbeInterval
-        self.runtimeOpenMigrationBudgetCeiling = runtimeOpenMigrationBudgetCeiling
         self.runtimeOpenNotificationCenter = runtimeOpenNotificationCenter
         nativeBadge = NativeBadge(center: badgeCenter ?? SystemAppBadgeCenter())
         sessionNotifications = SessionNotificationCleaner(
@@ -2568,7 +2562,7 @@ final class AppModel: ObservableObject {
         }
         return max(
             .zero,
-            runtimeOpenMigrationBudgetCeiling
+            Self.runtimeOpenMigrationBudgetCeiling
                 - (attempt.migrationExtensionElapsed + activeSpan)
         )
     }
@@ -2701,7 +2695,7 @@ final class AppModel: ObservableObject {
             return
         }
         runtimeOpenHealthProbeTimer = runtimeOpenTiming.schedule(
-            after: runtimeOpenMigrationProbeInterval
+            after: Self.runtimeOpenMigrationProbeInterval
         ) { [weak self] in
             self?.runtimeOpenHealthProbeTimer = nil
             self?.startRuntimeOpenHealthProbeNow(attemptID: attemptID)
