@@ -18,6 +18,10 @@ from storage.models import agents
 
 logger = logging.getLogger(__name__)
 
+# Release floor: see docs/plans/vibey-restore-points.md. No setting, request
+# or environment override. Reads must honor existing returns in either build.
+RESTORE_POINT_RETURN_ENABLED = False
+
 
 def _estimate(conn, sid: str, tokens: int) -> float | None:
     from core.vibe_agents import normalize_agent_name
@@ -104,6 +108,8 @@ def _operate(engine, sid, action, point_id, label, busy):
 
 
 async def _dispatch(manager, sid, action, payload, language):
+    if action == "return" and not RESTORE_POINT_RETURN_ENABLED:
+        raise PointError("feature_off")
     engine = manager._sqlite_engine()
 
     def authorize_target():
@@ -112,12 +118,16 @@ async def _dispatch(manager, sid, action, payload, language):
 
     await manager._run_off_loop(authorize_target)
     fields = {"create": {"label"}, "list": set(), "preview-return": {"point_id"},
-              "delete": {"point_id"}, "rename": {"point_id", "label"}}
+              "return": {"point_id", "save_present"}, "delete": {"point_id"}, "rename": {"point_id", "label"}}
     if action not in fields or not isinstance(payload, dict) or set(payload) - fields[action]:
         raise PointError("invalid_payload")
     pid = payload.get("point_id")
     if "point_id" in fields[action] and (not isinstance(pid, str) or not pid):
         raise PointError("invalid_payload")
+    if action == "return":
+        if type(payload.get("save_present")) is not bool:
+            raise PointError("invalid_payload")
+        return await _return_to_point(manager, sid, pid, save_present=payload["save_present"])
     label = payload.get("label")
     if action == "create" and (label is None or label == ""):
         label = None  # structured default: kind + created_at, in the reader's locale
@@ -134,7 +144,7 @@ async def _dispatch(manager, sid, action, payload, language):
 
 
 async def _return_to_point(manager, sid, point_id, *, save_present):
-    """Private engine only. Do not dispatch until display and recall enforce the boundary."""
+    """Called only after the release gate and owner and target checks."""
     from storage.context_return import switch
 
     engine = manager._sqlite_engine()

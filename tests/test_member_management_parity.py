@@ -116,6 +116,7 @@ _RETAINED_OWNER_ROUTES = {
     ("GET", "/api/sessions/{session_id}/restore-points"),
     ("POST", "/api/sessions/{session_id}/restore-points"),
     ("POST", "/api/sessions/{session_id}/restore-points/preview-return"),
+    ("POST", "/api/sessions/{session_id}/restore-points/return"),
     ("PATCH", "/api/sessions/{session_id}/restore-points/{point_id}"),
     ("DELETE", "/api/sessions/{session_id}/restore-points/{point_id}"),
     # The source filter runs the Owner's local hook scripts on every search and fetch: Owner-only.
@@ -338,7 +339,7 @@ def test_complete_registered_api_management_inventory():
     # + 2 single-definition Harness GET routes (Member namespace, matching GET /api/harness/tasks, /watches, and /runs/{run_id}).
     # + 5 Owner-only source filter rewrite log methods.
     # + 2 Owner-only restore-point settings methods and 5 Session point methods.
-    assert len(endpoints) == 454
+    assert len(endpoints) == 455
     assert ("GET", "/api/harness/tasks/{task_id}") in endpoints
     assert http_authorization_policy("GET", "/api/harness/tasks/task-1").minimum_role == "member"
     assert ("GET", "/api/harness/watches/{watch_id}") in endpoints
