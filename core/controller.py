@@ -1145,6 +1145,13 @@ class Controller:
         finally:
             loop = self._loop
             if loop is not None:
+                def _stop_loop_if_unowned() -> None:
+                    # Once cleanup_sync owns the loop to run shutdown phases via
+                    # run_until_complete(), an exiting IM thread must not call
+                    # loop.stop() and abort in-flight cleanup tasks.
+                    if not getattr(self, "_cleanup_owns_loop", False):
+                        loop.stop()
+
                 try:
                     # Scheduled whether or not the loop has started yet. The
                     # `is_running()` guard that used to stand here dropped the
@@ -1155,7 +1162,7 @@ class Controller:
                     # discarded. `run_forever()` then ran forever with no IM
                     # runtime and nothing left to ask it to stop. A callback
                     # queued before the loop starts runs as soon as it does.
-                    loop.call_soon_threadsafe(loop.stop)
+                    loop.call_soon_threadsafe(_stop_loop_if_unowned)
                 except RuntimeError:
                     # A closed loop has already stopped; nothing left to ask.
                     logger.debug("IM runtime could not signal the event loop to stop", exc_info=True)
@@ -2882,6 +2889,11 @@ class Controller:
         """Best-effort synchronous cleanup without cross-loop awaits"""
         if (cancel := getattr(self, "_bot_session_cancel", None)) is not None:
             cancel.set()  # Never join optional Bot maintenance, even when its reader is stalled.
+        self._cleanup_owns_loop = True
+        # Snapshot whether the loop was already running externally before any
+        # run_until_complete() call transiently sets loop.is_running() to True.
+        initial_loop = getattr(self, "_loop", None)
+        loop_was_running = bool(initial_loop and not initial_loop.is_closed() and initial_loop.is_running())
         cleanup_started_at = time.monotonic()
         logger.info("Shutdown phase=controller_cleanup_sync start")
 
@@ -2891,7 +2903,7 @@ class Controller:
             results: dict[str, bool] = {}
             if not factories:
                 return results
-            loop = self._loop
+            loop = getattr(self, "_loop", None)
             if not loop or loop.is_closed():
                 for label, _factory, _timeout in factories:
                     results[label] = False
@@ -2906,7 +2918,7 @@ class Controller:
                     else:
                         await coro
                     return label, True
-                except Exception as e:
+                except (Exception, asyncio.CancelledError) as e:
                     logger.debug(f"{label} cleanup skipped: {e}")
                     return label, False
 
@@ -2919,13 +2931,21 @@ class Controller:
 
             try:
                 if running:
+                    timeouts = [timeout for _label, _factory, timeout in factories]
+                    outer_timeout = (
+                        max(timeouts) + 1.0 if all(timeout is not None for timeout in timeouts) else None
+                    )
                     future = asyncio.run_coroutine_threadsafe(_gather_all(), loop)
-                    pairs = future.result()
+                    try:
+                        pairs = future.result(timeout=outer_timeout)
+                    except Exception:
+                        future.cancel()
+                        raise
                 else:
                     pairs = loop.run_until_complete(_gather_all())
                 for label, ok in pairs:
                     results[label] = ok
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
                 for label, _factory, _timeout in factories:
                     if label not in results:
                         logger.debug(f"{label} cleanup skipped: {e}")
@@ -2941,13 +2961,7 @@ class Controller:
 
         mcp_runtime = getattr(self, "mcp_runtime", None)
         if mcp_runtime is not None:
-            def _stop_mcp() -> None:
-                try:
-                    mcp_runtime.stop()
-                except Exception as e:
-                    logger.debug(f"MCP runtime cleanup skipped: {e}")
-
-            _start_bg("cleanup-mcp-runtime", _stop_mcp)
+            mcp_runtime.stop()
 
         def _stop_im_client_and_thread() -> None:
             # Attempt to call stop if it's a plain function; skip if coroutine to avoid cross-loop awaits
@@ -2968,8 +2982,8 @@ class Controller:
                     import inspect
 
                     if inspect.iscoroutinefunction(shutdown_attr):
-                        loop = self._loop
-                        if loop and loop.is_running():
+                        loop = getattr(self, "_loop", None)
+                        if loop_was_running and loop and not loop.is_closed() and loop.is_running():
                             try:
                                 future = asyncio.run_coroutine_threadsafe(shutdown_attr(), loop)
                                 future.result(timeout=5)

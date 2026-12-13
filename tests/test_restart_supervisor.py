@@ -1930,3 +1930,44 @@ def test_restart_supervisor_prewarms_login_path_concurrently_with_stop(monkeypat
 
     assert code == 0
     assert events.index("prewarm_done") < events.index("start_runtime")
+
+
+def test_restart_supervisor_joins_prewarm_on_early_stop_failure(monkeypatch, tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX login-shell prewarm test")
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(restart_supervisor.DESKTOP_MANAGED_RUNTIME_ENV, raising=False)
+    paths.ensure_data_dirs()
+
+    prewarm_started = threading.Event()
+    prewarm_finished = threading.Event()
+
+    def slow_runtime_env():
+        prewarm_started.set()
+        time.sleep(0.05)
+        prewarm_finished.set()
+        return dict(os.environ)
+
+    def failing_stop_runtime(**kwargs):
+        prewarm_started.wait(timeout=2.0)
+        raise RuntimeError("stop failed")
+
+    monkeypatch.setattr(runtime, "runtime_environment", slow_runtime_env)
+    monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "desktop_caller_provenance", lambda: frozenset())
+    monkeypatch.setattr(runtime, "desktop_provenance_refusal", lambda **kwargs: None)
+    monkeypatch.setattr(restart_supervisor, "_carry_desktop_identity", lambda: "without a desktop identity")
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", failing_stop_runtime)
+
+    code = restart_supervisor._run_restart_job(
+        job_id="job-prewarm-early-fail",
+        delay_seconds=0.0,
+        vibe_path=None,
+        trigger="cli",
+        scope="all",
+    )
+
+    assert code == 2
+    assert prewarm_finished.is_set()

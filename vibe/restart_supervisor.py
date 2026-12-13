@@ -618,7 +618,7 @@ def _run_restart_job(
     safe_cwd = get_safe_cwd()
     _prune_restart_logs()
 
-    with log_path.open("a", encoding="utf-8") as log:
+    with log_path.open("a", encoding="utf-8") as log, contextlib.ExitStack() as stack:
         def write(message: str) -> None:
             log.write(f"{_now_iso()} {message}\n")
             log.flush()
@@ -696,6 +696,8 @@ def _run_restart_job(
             return fail(f"restart refused: {refusal}", 3, started_at=restart_started_at)
         write(f"relaunching {_carry_desktop_identity()}")
         env_prewarm = _start_runtime_environment_prewarm()
+        if env_prewarm is not None:
+            stack.callback(env_prewarm.join)
         write("stopping UI and service" if restart_ui else "stopping service (Web UI kept running)")
         stop_runtime_started_at = time.monotonic()
         try:
@@ -1180,7 +1182,7 @@ def _schedule_restart_locked(
             payload["upgrade_result"] = outcome
     _write_status(payload)
     try:
-        with log_path.open("a", encoding="utf-8") as log:
+        with log_path.open("a", encoding="utf-8") as log, contextlib.ExitStack() as stack:
             log.write(f"{_now_iso()} spawning restart supervisor job_id={job_id} delay_seconds={delay_seconds!r}\n")
             if note:
                 log.write(f"{_now_iso()} {note}\n")

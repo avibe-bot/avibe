@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -941,7 +942,7 @@ def test_cleanup_sync_makes_a_last_attempt_at_pending_backend_teardowns() -> Non
 
 
 def test_cleanup_sync_overlaps_independent_teardowns_after_runtime_work_drains(monkeypatch) -> None:
-    """IM, MCP, Show Git, and backend teardowns overlap while respecting drain ordering."""
+    """IM, Show Git, and backend teardowns overlap while respecting drain ordering."""
 
     controller = Controller.__new__(Controller)
     loop = asyncio.new_event_loop()
@@ -950,7 +951,7 @@ def test_cleanup_sync_overlaps_independent_teardowns_after_runtime_work_drains(m
     monkeypatch.setattr("modules.agents.model_hub.drain_turn_mode_stamps", lambda timeout=2.0: None)
 
     order: list[str] = []
-    # Both MCP stop and IM stop must enter concurrently; a serial implementation
+    # Both Show Git stop and IM stop must enter concurrently; a serial implementation
     # deadlocks this barrier until timeout.
     bg_barrier = threading.Barrier(2, timeout=3.0)
     # Both backend shutdowns must overlap on the loop; a serial implementation
@@ -972,11 +973,11 @@ def test_cleanup_sync_overlaps_independent_teardowns_after_runtime_work_drains(m
 
             return _noop().__await__()
 
-    class _McpRuntime:
+    class _ShowGitService:
         def stop(self) -> None:
-            order.append("mcp_enter")
+            order.append("show_git_enter")
             bg_barrier.wait()
-            order.append("mcp_exit")
+            order.append("show_git_exit")
 
     class _ImClient:
         def stop(self) -> None:
@@ -1001,7 +1002,7 @@ def test_cleanup_sync_overlaps_independent_teardowns_after_runtime_work_drains(m
     controller.watch_service = _Stopper()
     controller.runtime_command_watcher = _Stopper()
     controller.update_checker = type("UpdateChecker", (), {"stop": lambda self: None})()
-    controller.mcp_runtime = _McpRuntime()
+    controller.show_git_checkpoint_service = _ShowGitService()
     controller.im_client = _ImClient()
     controller._im_thread = None
     controller.receiver_tasks = {}
@@ -1015,5 +1016,273 @@ def test_cleanup_sync_overlaps_independent_teardowns_after_runtime_work_drains(m
     finally:
         loop.close()
 
-    assert {"mcp_exit", "im_exit", "backend:codex", "backend:antigravity"} <= set(order)
+    assert {"show_git_exit", "im_exit", "backend:codex", "backend:antigravity"} <= set(order)
     controller.agent_service.retry_pending.assert_awaited_once()
+
+
+def test_im_runtime_exit_during_cleanup_sync_does_not_abort_loop_phases(monkeypatch) -> None:
+    """Exiting _run_im_runtime() must not stop the loop once cleanup_sync owns it."""
+
+    controller = Controller.__new__(Controller)
+    loop = asyncio.new_event_loop()
+    controller._loop = loop
+    monkeypatch.setattr("modules.agents.opencode.server.stop_owned_generations_sync", lambda: None)
+    monkeypatch.setattr("modules.agents.model_hub.drain_turn_mode_stamps", lambda timeout=2.0: None)
+
+    im_stopped = threading.Event()
+    im_thread_exited = threading.Event()
+    backend_completed = False
+
+    class _ImClient:
+        def run(self) -> None:
+            im_stopped.wait(timeout=3.0)
+
+        def stop(self) -> None:
+            im_stopped.set()
+
+    class _DoneTask:
+        def done(self) -> bool:
+            return True
+
+        def __await__(self):
+            async def _noop():
+                return None
+
+            return _noop().__await__()
+
+    class _Stopper:
+        async def stop(self) -> None:
+            return None
+
+    class _SlowBackend:
+        async def shutdown_runtime(self) -> None:
+            nonlocal backend_completed
+            # Wait until _run_im_runtime has exited and posted its loop callback;
+            # yielding to the loop would fail with RuntimeError if loop.stop() ran.
+            deadline = time.monotonic() + 3.0
+            while not im_thread_exited.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.02)
+            backend_completed = True
+
+    controller.im_client = _ImClient()
+
+    def _run_im() -> None:
+        try:
+            controller._run_im_runtime()
+        finally:
+            im_thread_exited.set()
+
+    im_thread = threading.Thread(target=_run_im, daemon=True)
+    im_thread.start()
+    controller._im_thread = im_thread
+    controller._runtime_work_shutdown_task = _DoneTask()
+    controller.scheduled_task_service = _Stopper()
+    controller.watch_service = _Stopper()
+    controller.runtime_command_watcher = _Stopper()
+    controller.update_checker = type("UpdateChecker", (), {"stop": lambda self: None})()
+    controller.receiver_tasks = {}
+    controller.agent_service = SimpleNamespace(
+        agents={"codex": _SlowBackend()},
+        retry_pending=AsyncMock(),
+    )
+
+    try:
+        controller.cleanup_sync()
+    finally:
+        loop.close()
+
+    assert im_thread_exited.is_set()
+    assert backend_completed is True
+    assert not getattr(controller, "_shutdown_tainted", False)
+
+
+def test_cleanup_sync_does_not_submit_async_im_shutdown_to_transiently_running_stopped_loop(monkeypatch) -> None:
+    """Normal stopped-loop cleanup must not race run_until_complete() and stall 5s on im_client.shutdown()."""
+
+    controller = Controller.__new__(Controller)
+    loop = asyncio.new_event_loop()
+    controller._loop = loop
+    monkeypatch.setattr("modules.agents.opencode.server.stop_owned_generations_sync", lambda: None)
+    monkeypatch.setattr("modules.agents.model_hub.drain_turn_mode_stamps", lambda timeout=2.0: None)
+
+    phase_entered = threading.Event()
+    im_stop_ran = threading.Event()
+    async_shutdown_called = False
+
+    class _ImClient:
+        def stop(self) -> None:
+            # Wait until run_until_complete() has flipped loop.is_running() to True.
+            phase_entered.wait(timeout=3.0)
+            im_stop_ran.set()
+
+        async def shutdown(self) -> None:
+            nonlocal async_shutdown_called
+            async_shutdown_called = True
+            await asyncio.to_thread(time.sleep, 0.05)
+
+    class _DoneTask:
+        def done(self) -> bool:
+            return True
+
+        def __await__(self):
+            async def _noop():
+                return None
+
+            return _noop().__await__()
+
+    class _Stopper:
+        async def stop(self) -> None:
+            phase_entered.set()
+            deadline = time.monotonic() + 3.0
+            while not im_stop_ran.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+
+    controller.im_client = _ImClient()
+    controller._im_thread = None
+    controller._runtime_work_shutdown_task = _DoneTask()
+    controller.scheduled_task_service = _Stopper()
+    controller.watch_service = _Stopper()
+    controller.runtime_command_watcher = _Stopper()
+    controller.update_checker = type("UpdateChecker", (), {"stop": lambda self: None})()
+    controller.receiver_tasks = {}
+
+    started = time.monotonic()
+    try:
+        controller.cleanup_sync()
+    finally:
+        loop.close()
+    elapsed = time.monotonic() - started
+
+    assert im_stop_ran.is_set()
+    assert async_shutdown_called is False
+    assert elapsed < 2.0
+
+
+def test_cleanup_sync_isolates_cancelled_coroutine_in_same_phase(monkeypatch) -> None:
+    """A CancelledError in one cleanup coroutine must not abort sibling cleanups in the same phase."""
+
+    controller = Controller.__new__(Controller)
+    loop = asyncio.new_event_loop()
+    controller._loop = loop
+    monkeypatch.setattr("modules.agents.opencode.server.stop_owned_generations_sync", lambda: None)
+    monkeypatch.setattr("modules.agents.model_hub.drain_turn_mode_stamps", lambda timeout=2.0: None)
+
+    sibling_ran = False
+
+    class _Stopper:
+        async def stop(self) -> None:
+            return None
+
+    class _CancellingBackend:
+        async def shutdown_runtime(self) -> None:
+            raise asyncio.CancelledError("simulated cancel")
+
+    class _SiblingBackend:
+        async def shutdown_runtime(self) -> None:
+            nonlocal sibling_ran
+            await asyncio.sleep(0.01)
+            sibling_ran = True
+
+    controller.scheduled_task_service = _Stopper()
+    controller.watch_service = _Stopper()
+    controller.runtime_command_watcher = _Stopper()
+    controller.update_checker = type("UpdateChecker", (), {"stop": lambda self: None})()
+    controller.im_client = None
+    controller._im_thread = None
+    controller.receiver_tasks = {}
+    controller.agent_service = SimpleNamespace(
+        agents={"codex": _CancellingBackend(), "antigravity": _SiblingBackend()},
+        retry_pending=AsyncMock(),
+    )
+
+    try:
+        controller.cleanup_sync()
+    finally:
+        loop.close()
+
+    assert sibling_ran is True
+    assert not getattr(controller, "_shutdown_tainted", False)
+    controller.agent_service.retry_pending.assert_awaited_once()
+
+
+def test_cleanup_sync_outer_timeout_taints_when_running_loop_is_wedged(monkeypatch) -> None:
+    """A wedged running loop must hit the outer future timeout and mark shutdown tainted."""
+    from core import configured_backend_runtime as configured
+
+    controller = Controller.__new__(Controller)
+    loop = asyncio.new_event_loop()
+    controller._loop = loop
+    monkeypatch.setattr("modules.agents.opencode.server.stop_owned_generations_sync", lambda: None)
+    monkeypatch.setattr("modules.agents.model_hub.drain_turn_mode_stamps", lambda timeout=2.0: None)
+    monkeypatch.setattr(configured, "CONTROLLER_SHUTDOWN_SECONDS", 0.05)
+
+    loop_wedged = threading.Event()
+    unblock_loop = threading.Event()
+
+    def _wedge_loop() -> None:
+        loop_wedged.set()
+        unblock_loop.wait(timeout=3.0)
+
+    class _Stopper:
+        async def stop(self) -> None:
+            return None
+
+    class _DoneTask:
+        def done(self) -> bool:
+            return True
+
+        def __await__(self):
+            async def _noop():
+                return None
+
+            return _noop().__await__()
+
+    class _WedgeBeforePhase3:
+        def get(self, name: str):
+            if name == "codex":
+                loop.call_soon_threadsafe(_wedge_loop)
+                loop_wedged.wait(timeout=2.0)
+            return None
+
+    controller._runtime_work_shutdown_task = _DoneTask()
+    controller.scheduled_task_service = _Stopper()
+    controller.watch_service = _Stopper()
+    controller.runtime_command_watcher = _Stopper()
+    controller.update_checker = type("UpdateChecker", (), {"stop": lambda self: None})()
+    controller.im_client = None
+    controller._im_thread = None
+    controller.receiver_tasks = {}
+    class _AgentService:
+        agents = _WedgeBeforePhase3()
+
+        @property
+        def retry_pending(self):
+            # Phase 3 already returned on outer timeout; release the wedged loop
+            # before Phase 4 runs.
+            unblock_loop.set()
+            return AsyncMock()
+
+    controller.agent_service = _AgentService()
+
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    try:
+        controller.cleanup_sync()
+    finally:
+        unblock_loop.set()
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        # Drain cancelled tasks on the stopped loop before closing.
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.close()
+    elapsed = time.monotonic() - started
+
+    assert loop_wedged.is_set()
+    assert getattr(controller, "_shutdown_tainted", False) is True
+    assert elapsed < 2.5
