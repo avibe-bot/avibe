@@ -764,7 +764,7 @@ export const VersionBadge: React.FC<{
     disconnected: followDisconnected,
     receive: receiveVersion,
     resetOutage,
-  } = useFollowInstall(versionInfo, applyVersionRead, followEnabled, { migrating: serviceMigrating });
+  } = useFollowInstall(versionInfo, applyVersionRead, followEnabled);
   React.useEffect(() => {
     resetOutageRef.current = resetOutage;
   }, [resetOutage]);

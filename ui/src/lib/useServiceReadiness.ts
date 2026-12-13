@@ -54,7 +54,7 @@ export const STOPPED_SERVICE_READINESS: ServiceReadiness = {
   readyCode: null,
 };
 
-export const UNREACHABLE_SERVICE_READINESS: ServiceReadiness = {
+const UNREACHABLE_SERVICE_READINESS: ServiceReadiness = {
   state: 'unreachable',
   migrating: false,
   step: null,
@@ -70,7 +70,7 @@ export const MIGRATING_SERVICE_READINESS: ServiceReadiness = {
   readyCode: 'database_migrating',
 };
 
-export const RESTARTING_SERVICE_READINESS: ServiceReadiness = {
+const RESTARTING_SERVICE_READINESS: ServiceReadiness = {
   state: 'restarting',
   migrating: false,
   step: null,
@@ -128,12 +128,9 @@ interface JsonProbeResponse {
   body: Record<string, unknown> | null;
 }
 
-async function fetchJsonProbe(
-  url: string,
-  signal?: AbortSignal,
-): Promise<JsonProbeResponse | null> {
+async function fetchJsonProbe(url: string): Promise<JsonProbeResponse | null> {
   try {
-    const res = await fetch(url, { cache: 'no-store', signal });
+    const res = await fetch(url, { cache: 'no-store' });
     const raw = await res.json().catch(() => null);
     const body = raw && typeof raw === 'object' && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
@@ -162,7 +159,6 @@ function parseOptionalElapsedSeconds(body: Record<string, unknown>): number | nu
 export interface ProbeServiceReadinessOptions {
   /** Pre-fetched GET /status payload (avoids a duplicate /status request when StatusProvider already read it). */
   status?: RuntimeStatus | null;
-  signal?: AbortSignal;
 }
 
 /**
@@ -176,17 +172,15 @@ export interface ProbeServiceReadinessOptions {
 export async function probeServiceReadiness(
   options: ProbeServiceReadinessOptions = {},
 ): Promise<ServiceReadiness> {
-  const { signal } = options;
-
   // 1. Auth-exempt GET /health: only `phase === "database_migrating"` means migrating.
-  const healthProbe = await fetchJsonProbe('/health', signal);
+  const healthProbe = await fetchJsonProbe('/health');
   const healthOk = Boolean(healthProbe?.ok);
   if (healthOk && healthProbe?.body?.phase === 'database_migrating') {
     return { ...MIGRATING_SERVICE_READINESS, healthOk: true };
   }
 
   // 2. Same-origin GET /ready (signed-in / loopback).
-  const readyProbe = await fetchJsonProbe('/ready', signal);
+  const readyProbe = await fetchJsonProbe('/ready');
   if (readyProbe?.body) {
     const { body } = readyProbe;
     const code = typeof body.code === 'string' ? body.code : null;
@@ -216,7 +210,7 @@ export async function probeServiceReadiness(
     if (code === 'service_unavailable') {
       const status = options.status !== undefined
         ? options.status
-        : await fetchStatusFallback(signal);
+        : await fetchStatusFallback();
       if (status?.state === 'restarting' || status?.state === 'starting') {
         return {
           state: 'restarting',
@@ -237,7 +231,7 @@ export async function probeServiceReadiness(
   // 3. Fallback to GET /status when /health did not signal migration and /ready did not give a verdict.
   const status = options.status !== undefined
     ? options.status
-    : await fetchStatusFallback(signal);
+    : await fetchStatusFallback();
   if (status?.state === 'running') return READY_SERVICE_READINESS;
   if (status?.state === 'starting') return healthOk ? { ...MIGRATING_SERVICE_READINESS, healthOk: true } : MIGRATING_SERVICE_READINESS;
   if (status?.state === 'restarting') return healthOk ? { ...RESTARTING_SERVICE_READINESS, healthOk: true } : RESTARTING_SERVICE_READINESS;
@@ -245,8 +239,8 @@ export async function probeServiceReadiness(
   return healthOk ? { ...UNREACHABLE_SERVICE_READINESS, healthOk: true } : UNREACHABLE_SERVICE_READINESS;
 }
 
-async function fetchStatusFallback(signal?: AbortSignal): Promise<RuntimeStatus | null> {
-  const res = await fetchJsonProbe('/status', signal);
+async function fetchStatusFallback(): Promise<RuntimeStatus | null> {
+  const res = await fetchJsonProbe('/status');
   if (!res?.ok || !res.body) return null;
   return res.body as RuntimeStatus;
 }

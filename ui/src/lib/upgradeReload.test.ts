@@ -29,14 +29,7 @@ describe('scheduleUpgradeReload', () => {
     const reload = vi.fn();
     let migrating = true;
     try {
-      scheduleUpgradeReload(
-        reload,
-        (callback, delayMs) => setTimeout(callback, delayMs),
-        {
-          isMigrating: () => migrating,
-          cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
-        },
-      );
+      scheduleUpgradeReload(reload, undefined, { isMigrating: () => migrating });
 
       // Well past 30 s while migrating: reload stays paused.
       await vi.advanceTimersByTimeAsync(90_000);
@@ -51,18 +44,25 @@ describe('scheduleUpgradeReload', () => {
     }
   });
 
+  it('cancels a pending or migration-paused reload through real browser timers', async () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    try {
+      const cancel = scheduleUpgradeReload(reload, undefined, { isMigrating: () => true });
+      await vi.advanceTimersByTimeAsync(UPGRADE_RELOAD_DELAY_MS);
+      cancel();
+      await vi.advanceTimersByTimeAsync(UPGRADE_RELOAD_MIGRATING_RECHECK_MS * 3);
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not pause when isMigrating is false', async () => {
     vi.useFakeTimers();
     const reload = vi.fn();
     try {
-      scheduleUpgradeReload(
-        reload,
-        (callback, delayMs) => setTimeout(callback, delayMs),
-        {
-          isMigrating: () => false,
-          cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
-        },
-      );
+      scheduleUpgradeReload(reload, undefined, { isMigrating: () => false });
 
       await vi.advanceTimersByTimeAsync(UPGRADE_RELOAD_DELAY_MS);
       expect(reload).toHaveBeenCalledOnce();

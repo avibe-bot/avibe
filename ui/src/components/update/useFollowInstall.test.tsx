@@ -3,6 +3,11 @@
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { VersionInfo } from '../../context/ApiContext';
+import {
+  MIGRATING_SERVICE_READINESS,
+  READY_SERVICE_READINESS,
+  ServiceReadinessContext,
+} from '../../lib/useServiceReadiness';
 import { RECONNECT_LIMIT_MS, useFollowInstall } from './useFollowInstall';
 
 const api = vi.hoisted(() => ({ getVersion: vi.fn() }));
@@ -34,11 +39,17 @@ describe('useFollowInstall reconnect timeout pausing during database migration',
     vi.useFakeTimers();
     api.getVersion.mockRejectedValue(new TypeError('Failed to fetch'));
     const onRead = vi.fn();
+    let currentReadiness = READY_SERVICE_READINESS;
 
     const { result, rerender } = renderHook(
-      ({ migrating }: { migrating: boolean }) =>
-        useFollowInstall(managedInstallInfo, onRead, true, { migrating }),
-      { initialProps: { migrating: false } },
+      () => useFollowInstall(managedInstallInfo, onRead, true),
+      {
+        wrapper: ({ children }) => (
+          <ServiceReadinessContext.Provider value={currentReadiness}>
+            {children}
+          </ServiceReadinessContext.Provider>
+        ),
+      },
     );
 
     // First poll at 3 s fails and starts the 120 s reconnect window.
@@ -52,7 +63,8 @@ describe('useFollowInstall reconnect timeout pausing during database migration',
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    rerender({ migrating: true });
+    currentReadiness = MIGRATING_SERVICE_READINESS;
+    rerender();
 
     // Spend 180 s (well past 120 s) in database migration: must NOT time out.
     await act(async () => {
@@ -62,7 +74,8 @@ describe('useFollowInstall reconnect timeout pausing during database migration',
     expect(result.current.running).toBe(true);
 
     // Migration ends while still unreachable: remaining 90 s resumes.
-    rerender({ migrating: false });
+    currentReadiness = READY_SERVICE_READINESS;
+    rerender();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(89_000);
     });
@@ -79,8 +92,15 @@ describe('useFollowInstall reconnect timeout pausing during database migration',
     api.getVersion.mockRejectedValue(new TypeError('Failed to fetch'));
     const onRead = vi.fn();
 
-    const { result } = renderHook(() =>
-      useFollowInstall(managedInstallInfo, onRead, true, { migrating: false }),
+    const { result } = renderHook(
+      () => useFollowInstall(managedInstallInfo, onRead, true),
+      {
+        wrapper: ({ children }) => (
+          <ServiceReadinessContext.Provider value={READY_SERVICE_READINESS}>
+            {children}
+          </ServiceReadinessContext.Provider>
+        ),
+      },
     );
 
     // First poll fails at 3 s, arming the 120 s reconnect timeout.

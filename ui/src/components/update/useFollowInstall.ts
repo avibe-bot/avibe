@@ -77,12 +77,7 @@ export function useCoalescedVersionRead(): () => Promise<VersionInfo> {
  *  interface changed with it.
  *  Every read of the version while an install is followed goes through `receive`, whichever path made it, so
  *  none can show the new version on the old page. */
-export function useFollowInstall(
-  info: VersionInfo | null,
-  onRead: (info: VersionInfo) => void,
-  enabled = true,
-  options?: { migrating?: boolean },
-): {
+export function useFollowInstall(info: VersionInfo | null, onRead: (info: VersionInfo) => void, enabled = true): {
   running: boolean;
   timedOut: boolean;
   disconnected: boolean;
@@ -90,8 +85,7 @@ export function useFollowInstall(
   resetOutage: () => void;
 } {
   const readVersion = useCoalescedVersionRead();
-  const observedReadiness = useServiceReadiness();
-  const migrating = options?.migrating ?? observedReadiness.migrating;
+  const { migrating } = useServiceReadiness();
   const migratingRef = useRef(migrating);
   const reconnectControllerRef = useRef<{ pause: () => void; resume: () => void } | null>(null);
   const managed = info?.managed_by === 'desktop';
