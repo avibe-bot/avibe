@@ -69,9 +69,11 @@ continue to exchange that payload.
    drain, with make-before-break rollback when the new path is not better.
 5. `transport_protocol` is persisted as `auto`, `quic`, or `http2`. Pinned
    `quic`/`http2` modes permit route reselection but never change protocol.
-   `auto` may remember the last verified protocol across service restarts, but
-   a remembered explicit protocol that cannot establish four connections
-   within eight seconds is replaced by Cloudflare `auto`. Availability recovery
+   `auto` may remember the last verified protocol across service restarts for a
+   bounded TTL (12 hours) so a transient HTTP/2 fallback does not pin `auto`
+   indefinitely; an expired preference or a remembered explicit protocol that
+   cannot establish four connections within eight seconds is cleared and
+   replaced by Cloudflare `auto`. Availability recovery
    in `auto` mode also uses Cloudflare `auto` for partial availability. When the
    route is unavailable (zero ready connections, or a high-confidence request
    window with no successful probe) on QUIC, the candidate uses explicit HTTP/2;
@@ -133,7 +135,9 @@ request-path comparison:
 4. Reset only the rolling request window, then collect 20 persistent public
    probes over at least 30 seconds.
 5. During the same evaluation window, collect both request-path probes and the
-   promoted connector's availability, request-error, and packet-loss metrics.
+   promoted connector's availability and packet-loss metrics (live-traffic
+   `cloudflared_tunnel_request_errors` is not attributed to transport because it
+   also counts normal client-canceled streams such as media Range aborts).
    Accept only when those connector gates pass and either P95 improves by 20
    percent, P99 improves by 40 percent without P95 worsening by more than 25
    percent, the over-one-second rate is materially reduced, or a failure rate

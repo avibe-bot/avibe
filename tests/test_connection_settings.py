@@ -23,6 +23,8 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(cs, 'journal', cs.Journal(lambda: clock[0]))
     monkeypatch.setattr(cr, '_probe', None)
     monkeypatch.setattr(cr, '_probe_window', None)
+    monkeypatch.setattr(ra, '_PREFERRED_PROTOCOL', None)
+    monkeypatch.setattr(ra, '_PREFERRED_PROTOCOL_RECORD', None)
     active = {'pid': 111, 'started_at': 1, 'metrics_url': 'fixture-active'}
     monkeypatch.setattr(ra, '_state_connector', lambda key: active if key == 'active' else None)
     monkeypatch.setattr(ra, '_is_cloudflared_pid', lambda pid: pid == active['pid'])
@@ -770,6 +772,26 @@ def test_page_auto_verifies_explicit_opposite_and_remembers_winner(rig, monkeypa
         assert ra._initial_connector_protocol(V2Config.load()) == 'http2'
     else:
         assert state['operation']['state'] == 'restoring' and not ra._stored_preferred_protocol()
+
+
+def test_returning_from_pinned_quic_to_auto_prefers_live_quic_over_stale_http2_preference(rig, monkeypatch, pin_fleet):
+    rig.cfg.remote_access.vibe_cloud.transport_protocol = 'quic'
+    rig.cfg.save()
+    ra._set_preferred_protocol('http2')
+    # Active connector is already running pinned QUIC even while the cached monitor
+    # snapshot still reports the prior HTTP/2 sample before the next 15 s tick.
+    pin_fleet.slots['active']['requested_protocol'] = 'quic'
+    monkeypatch.setattr(ra, 'tunnel_quality_snapshot', lambda: {'protocol': 'http2'})
+    monkeypatch.setattr(ra, 'status', lambda *a, **kw: {'running': True, 'pid_state': 'cloudflared'})
+    monkeypatch.setattr(ra, '_connector_ready_now', lambda *args: True)
+    monkeypatch.setattr(cr, '_public_check', lambda url: True)
+    op = cr.prepare(rig.actor, 'protocol', 'auto')
+    cr.apply(rig.actor, op)
+    assert [row['requested_protocol'] for row in pin_fleet.starts] == ['quic']
+    state = cs.journal.load(V2Config.load())
+    assert state['outcome']['reason'] == 'verified' and not state['operation']
+    assert ra._stored_preferred_protocol() == 'quic'
+    assert ra._initial_connector_protocol(V2Config.load()) == 'quic'
 
 
 @pytest.mark.parametrize('same_generation', [True, False])

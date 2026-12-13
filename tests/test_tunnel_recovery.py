@@ -27,6 +27,7 @@ def isolated_recovery(monkeypatch):
     monkeypatch.setattr(remote_access, "_RECOVERY_CANCEL_EVENT", threading.Event())
     monkeypatch.setattr(remote_access, "_QUALITY_CONTEXT", None)
     monkeypatch.setattr(remote_access, "_PREFERRED_PROTOCOL", None)
+    monkeypatch.setattr(remote_access, "_PREFERRED_PROTOCOL_RECORD", None)
     monkeypatch.setattr(remote_access, "_QUALITY_EVALUATOR", remote_access.tunnel_quality.QualityEvaluator())
     monkeypatch.setattr(remote_access, "_QUALITY_MONITOR_STARTED", False)
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
@@ -612,8 +613,17 @@ def test_ra_tq_021_tail_rollback_stays_pending_if_replacement_loses_readiness(
     assert results[0]["result"] == "failed"
 
 
-def test_ra_tq_018_tail_candidate_must_pass_connector_error_gates(monkeypatch, tmp_path) -> None:
-    """RA-TQ-018: Tail candidates must pass connector availability and error gates."""
+@pytest.mark.parametrize(
+    "bad_overrides",
+    [
+        {"packet_loss_per_minute": 1},
+        {"ha_connections": 3},
+    ],
+)
+def test_ra_tq_018_tail_candidate_must_pass_connector_error_gates(
+    monkeypatch, tmp_path, bad_overrides
+) -> None:
+    """RA-TQ-018: Tail candidates must pass connector availability and packet-loss gates."""
 
     config, active_pid, first_candidate_pid, alive = _setup_recovery(
         monkeypatch,
@@ -634,7 +644,7 @@ def test_ra_tq_018_tail_candidate_must_pass_connector_error_gates(monkeypatch, t
     previous_path = _request_path(202, 900, 1840, slow_rate=0.08)
     previous = {**_quality(80), "protocol": "quic", "request_path": previous_path}
     better_path = _request_path(170, 386, 621)
-    bad_connector = {**_quality(80), "request_errors_per_minute": 1}
+    bad_connector = {**_quality(80), **bad_overrides}
     measurements = iter([(better_path, bad_connector), (previous_path, _quality(80))])
     spawned_pids = iter([first_candidate_pid, rollback_pid])
     results = []
@@ -661,6 +671,65 @@ def test_ra_tq_018_tail_candidate_must_pass_connector_error_gates(monkeypatch, t
     assert state["pending_tail_rollback"] is None
     assert active_pid not in alive
     assert results[0]["result"] == "no_improvement"
+
+
+def test_tail_latency_promotes_quic_over_http2_despite_live_client_request_errors(
+    monkeypatch, tmp_path
+) -> None:
+    """Live client stream cancellations during promoted evaluation must not pin auto on HTTP/2."""
+
+    config, active_pid, candidate_pid, alive = _setup_recovery(
+        monkeypatch,
+        tmp_path,
+        _quality(180),
+    )
+    config.remote_access.vibe_cloud.transport_protocol = "auto"
+    config.save()
+    remote_access._write_state(
+        active_pid,
+        config,
+        "/usr/local/bin/cloudflared",
+        "http://127.0.0.1:29001",
+        requested_protocol="http2",
+    )
+    remote_access._set_preferred_protocol("http2")
+    previous_path = _request_path(420, 3581.9, 3653.3, slow_rate=0.12)
+    previous = {
+        **_quality(80),
+        "protocol": "http2",
+        "request_errors_per_minute": None,
+        "request_path": previous_path,
+    }
+    better_path = _request_path(202.3, 244.7, 252.7)
+    quic_connector_with_client_cancels = {
+        **_quality(80),
+        "protocol": "quic",
+        "request_errors_per_minute": 37.5,
+    }
+    spawned_protocols = []
+    results = []
+
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+        spawned_protocols.append(env["TUNNEL_TRANSPORT_PROTOCOL"])
+        pid_path.write_text(str(candidate_pid), encoding="utf-8")
+        return candidate_pid
+
+    monkeypatch.setattr(runtime, "spawn_background", spawn_background)
+    monkeypatch.setattr(runtime, "stop_pid", lambda pid, timeout=8: alive.discard(pid) is None)
+    monkeypatch.setattr(
+        remote_access,
+        "_measure_promoted_route",
+        lambda cfg, protocol, metrics_url: (better_path, quic_connector_with_client_cancels),
+    )
+    monkeypatch.setattr(remote_access, "_finish_recovery", lambda **result: results.append(result))
+
+    remote_access._run_route_optimization(config, "tail_latency", previous)
+
+    assert spawned_protocols == ["quic"]
+    assert results[0]["result"] == "improved"
+    assert results[0]["result_protocol"] == "quic"
+    assert remote_access._stored_preferred_protocol() == "quic"
+    assert remote_access._initial_connector_protocol(config) == "quic"
 
 
 def test_tail_recovery_rechecks_cancellation_before_next_protocol(monkeypatch, tmp_path) -> None:
@@ -1913,6 +1982,7 @@ def _setup_exiting_connector(monkeypatch, tmp_path) -> tuple[V2Config, Path]:
     config.remote_access.vibe_cloud.cloudflared_path = str(binary)
     config.save()
     monkeypatch.setattr(remote_access, "_PREFERRED_PROTOCOL", None)
+    monkeypatch.setattr(remote_access, "_PREFERRED_PROTOCOL_RECORD", None)
     monkeypatch.setattr(remote_access, "_version", lambda path: "cloudflared version test")
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
 
@@ -2505,3 +2575,75 @@ def test_ra_tq_034_candidate_cleanup_gives_up_only_after_its_long_bound(monkeypa
     finally:
         holder.kill()
         holder.wait()
+
+
+def test_preferred_protocol_expires_after_ttl_across_storage_monitor_and_snapshot(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _config()
+    config.remote_access.vibe_cloud.transport_protocol = "auto"
+    config.save()
+
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(remote_access, "_wall_clock_now", lambda: now[0])
+
+    remote_access._set_preferred_protocol("http2")
+    assert remote_access._stored_preferred_protocol() == "http2"
+    assert remote_access._initial_connector_protocol(config) == "http2"
+
+    # Still active just before TTL boundary.
+    now[0] += remote_access.PREFERRED_PROTOCOL_TTL_SECONDS - 60
+    assert remote_access._stored_preferred_protocol() == "http2"
+    assert remote_access._initial_connector_protocol(config) == "http2"
+
+    # Past TTL boundary, memory and storage both expire back to auto.
+    now[0] += 120
+    assert remote_access._stored_preferred_protocol() is None
+    assert remote_access._initial_connector_protocol(config) == "auto"
+
+    # Persisting a quality snapshot clears expired preferred_protocol on disk too.
+    assert remote_access._persist_quality_snapshot({"schema_version": 2, "state": "healthy"}, publish=False)
+    persisted = runtime.read_json(remote_access._quality_history_path())
+    assert persisted["preferred_protocol"] is None
+    assert persisted["preferred_protocol_at"] is None
+
+    # A future timestamp beyond clock-skew tolerance also expires rather than pinning indefinitely.
+    future_ts = remote_access.tunnel_quality.utc_timestamp(
+        now[0] + remote_access.PREFERRED_PROTOCOL_MAX_FUTURE_SKEW_SECONDS + 60
+    )
+    runtime.write_json(
+        remote_access._quality_history_path(),
+        {"schema_version": 2, "preferred_protocol": "http2", "preferred_protocol_at": future_ts},
+    )
+    assert remote_access._stored_preferred_protocol() is None
+
+    # Legacy schema-v2 files without preferred_protocol_at respect file mtime TTL.
+    history_path = remote_access._quality_history_path()
+    runtime.write_json(history_path, {"schema_version": 2, "preferred_protocol": "http2"})
+    stale_mtime = now[0] - remote_access.PREFERRED_PROTOCOL_TTL_SECONDS - 10
+    os.utime(history_path, (stale_mtime, stale_mtime))
+    assert remote_access._stored_preferred_protocol() is None
+
+    # Fresh legacy file without preferred_protocol_at remains valid until TTL elapses.
+    fresh_mtime = now[0] - 60
+    os.utime(history_path, (fresh_mtime, fresh_mtime))
+    assert remote_access._stored_preferred_protocol() == "http2"
+
+    # start_tunnel_quality_monitor drops expired preference on boot instead of pinning http2.
+    os.utime(history_path, (stale_mtime, stale_mtime))
+    monkeypatch.setattr(remote_access, "_reconcile_orphan_candidate_when_free", lambda **kw: True)
+    monkeypatch.setattr(remote_access, "_reconcile_connector_lifecycle", lambda: None)
+    monkeypatch.setattr(remote_access, "_normalize_orphaned_recovery_state", lambda: None)
+
+    class _DummyThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(remote_access.threading, "Thread", _DummyThread)
+    assert remote_access.start_tunnel_quality_monitor() is True
+    assert remote_access._PREFERRED_PROTOCOL is None
+    assert remote_access._initial_connector_protocol(config) == "auto"

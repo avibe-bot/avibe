@@ -133,6 +133,8 @@ STATUS_LOG_TAIL_BYTES = 64 * 1024
 STATUS_REPORT_DRAIN_SECONDS = 1.0
 RECOVERY_READY_TIMEOUT_SECONDS = 30.0
 START_PREFERRED_READY_TIMEOUT_SECONDS = 8.0
+PREFERRED_PROTOCOL_TTL_SECONDS = 12 * 60 * 60
+PREFERRED_PROTOCOL_MAX_FUTURE_SKEW_SECONDS = 300
 CONNECTOR_RESTART_MAX_DELAY_SECONDS = 120.0
 AVAILABILITY_RECOVERY_MAX_DELAY_SECONDS = 60.0
 # Outlasts a start's worst-case hold: 8 s readiness + 8 s stop_pid + the respawn.
@@ -165,6 +167,7 @@ _RECOVERY_CANCEL_EVENT = threading.Event()
 # Local-only identity: never included in the hosted quality aggregate.
 _QUALITY_CONTEXT: dict[str, Any] | None = None
 _PREFERRED_PROTOCOL: str | None = None
+_PREFERRED_PROTOCOL_RECORD: tuple[str, float] | None = None
 _RESOURCE_ACL_SYNC_LOCK = threading.Lock()
 _RESOURCE_ACL_SYNC_POLL_LOCK = threading.Lock()
 _RESOURCE_ACL_SYNC_POLL_STARTED = False
@@ -612,19 +615,61 @@ def _remote_access_settings(config: V2Config) -> dict[str, Any]:
     }
 
 
-def _stored_preferred_protocol() -> str | None:
-    payload = runtime.read_json(_quality_history_path())
+def _wall_clock_now() -> float:
+    wall = getattr(time, "time", None)
+    if callable(wall):
+        return float(wall())
+    return datetime.now(timezone.utc).timestamp()
+
+
+def _preferred_protocol_expired(recorded_at: float | None, *, now: float) -> bool:
+    if recorded_at is None:
+        return False
+    return (
+        (now - recorded_at) >= PREFERRED_PROTOCOL_TTL_SECONDS
+        or (recorded_at - now) > PREFERRED_PROTOCOL_MAX_FUTURE_SKEW_SECONDS
+    )
+
+
+def _stored_preferred_protocol(*, now: float | None = None) -> str | None:
+    path = _quality_history_path()
+    payload = runtime.read_json(path)
     if not isinstance(payload, dict):
         return None
     protocol = payload.get("preferred_protocol")
-    return str(protocol) if protocol in {"quic", "http2"} else None
+    if protocol not in {"quic", "http2"}:
+        return None
+    current_time = _wall_clock_now() if now is None else now
+    recorded_at = _parse_timestamp(payload.get("preferred_protocol_at"))
+    if recorded_at is None:
+        try:
+            recorded_at = path.stat().st_mtime
+        except OSError:
+            recorded_at = None
+    if _preferred_protocol_expired(recorded_at, now=current_time):
+        return None
+    return str(protocol)
+
+
+def _active_preferred_protocol(*, now: float | None = None) -> str | None:
+    current_time = _wall_clock_now() if now is None else now
+    if _PREFERRED_PROTOCOL in {"quic", "http2"}:
+        recorded_at = (
+            _PREFERRED_PROTOCOL_RECORD[1]
+            if _PREFERRED_PROTOCOL_RECORD is not None and _PREFERRED_PROTOCOL_RECORD[0] == _PREFERRED_PROTOCOL
+            else None
+        )
+        if _preferred_protocol_expired(recorded_at, now=current_time):
+            return None
+        return _PREFERRED_PROTOCOL
+    return _stored_preferred_protocol(now=current_time)
 
 
 def _initial_connector_protocol(config: V2Config) -> str:
     configured = _configured_protocol(config)
     if configured != "auto":
         return configured
-    return _PREFERRED_PROTOCOL or _stored_preferred_protocol() or "auto"
+    return _active_preferred_protocol() or "auto"
 
 
 def _explicit_candidate_protocol(config: V2Config) -> str:
@@ -1749,9 +1794,26 @@ def apply_settings(payload: dict[str, Any], *, operation_id: str | None = None, 
                 )
 
     candidate_pid: int | None = None
+    used_auto_fallback = False
     try:
         page_auto = operation_id is not None and _configured_protocol(candidate_config) == 'auto'
-        requested_protocol = _explicit_candidate_protocol(candidate_config) if page_auto else _initial_connector_protocol(candidate_config)
+        if page_auto:
+            returning_to_auto = (
+                "transport_protocol" in payload
+                and _configured_protocol(current_config) in {"quic", "http2"}
+            )
+            observed_live = (
+                _effective_protocol(_state_connector("active"), None)
+                if returning_to_auto
+                else "unknown"
+            )
+            requested_protocol = (
+                observed_live
+                if observed_live in {"quic", "http2"}
+                else _explicit_candidate_protocol(candidate_config)
+            )
+        else:
+            requested_protocol = _initial_connector_protocol(candidate_config)
         started_candidate = start_settings_candidate(requested_protocol)
         if started_candidate is None:
             return {
@@ -1770,6 +1832,7 @@ def apply_settings(payload: dict[str, Any], *, operation_id: str | None = None, 
             if not fallback_to_auto:
                 raise RuntimeError("candidate_not_ready")
             fallback = _other_transport(requested_protocol) if page_auto else 'auto'
+            used_auto_fallback = not page_auto
             started_candidate = start_settings_candidate(fallback)
             if started_candidate is None:
                 return {
@@ -1804,6 +1867,11 @@ def apply_settings(payload: dict[str, Any], *, operation_id: str | None = None, 
                             api.save_config({"remote_access": {"vibe_cloud": restore}}, validate_remote_access_network=False)
                 raise
             candidate_pid = None  # now active; a journal I/O failure must never discard it as a candidate
+            if used_auto_fallback:
+                try:
+                    _set_preferred_protocol(None)
+                except OSError:
+                    logger.debug("Could not clear unready preferred protocol after settings fallback", exc_info=True)
             with config_file_lock():
                 if operation_id is not None:
                     journal.verifying(candidate_config, operation_id, connector_generation())
@@ -3302,7 +3370,7 @@ def _persist_quality_snapshot(
     publish: bool = True,
     expected_path: Path | None = None,
 ) -> bool:
-    global _QUALITY_SNAPSHOT, _QUALITY_SNAPSHOT_PATH
+    global _QUALITY_SNAPSHOT, _QUALITY_SNAPSHOT_PATH, _PREFERRED_PROTOCOL, _PREFERRED_PROTOCOL_RECORD
     quality_path = _quality_state_path()
     if expected_path is not None and quality_path != expected_path:
         return False
@@ -3320,7 +3388,25 @@ def _persist_quality_snapshot(
             "context": _QUALITY_CONTEXT,
         }
     with _QUALITY_HISTORY_LOCK:
+        now = _wall_clock_now()
+        if (
+            _PREFERRED_PROTOCOL in {"quic", "http2"}
+            and _PREFERRED_PROTOCOL_RECORD is not None
+            and _PREFERRED_PROTOCOL_RECORD[0] == _PREFERRED_PROTOCOL
+            and _preferred_protocol_expired(_PREFERRED_PROTOCOL_RECORD[1], now=now)
+        ):
+            _PREFERRED_PROTOCOL = None
+            _PREFERRED_PROTOCOL_RECORD = None
         monitor_state["preferred_protocol"] = _PREFERRED_PROTOCOL
+        monitor_state["preferred_protocol_at"] = (
+            tunnel_quality.utc_timestamp(_PREFERRED_PROTOCOL_RECORD[1])
+            if (
+                _PREFERRED_PROTOCOL in {"quic", "http2"}
+                and _PREFERRED_PROTOCOL_RECORD is not None
+                and _PREFERRED_PROTOCOL_RECORD[0] == _PREFERRED_PROTOCOL
+            )
+            else None
+        )
         runtime.write_json(quality_path.with_name(_quality_history_path().name), monitor_state)
     if publish and _snapshot_change_key(previous) != _snapshot_change_key(snapshot):
         try:
@@ -3552,17 +3638,24 @@ def _request_path_metric(request_path: dict[str, Any] | None, name: str) -> floa
 
 
 def _set_preferred_protocol(protocol: str | None) -> None:
-    global _PREFERRED_PROTOCOL
+    global _PREFERRED_PROTOCOL, _PREFERRED_PROTOCOL_RECORD
     if protocol not in {"quic", "http2", None}:
         return
+    now = _wall_clock_now() if protocol in {"quic", "http2"} else None
     with _QUALITY_HISTORY_LOCK:
         path = _quality_history_path()
         history = runtime.read_json(path)
         if not isinstance(history, dict):
             history = {"schema_version": 2}
         history["preferred_protocol"] = protocol
+        history["preferred_protocol_at"] = (
+            tunnel_quality.utc_timestamp(now) if now is not None else None
+        )
         runtime.write_json(path, history)
         _PREFERRED_PROTOCOL = protocol
+        _PREFERRED_PROTOCOL_RECORD = (
+            (protocol, now) if protocol in {"quic", "http2"} and now is not None else None
+        )
 
 
 def _tail_snapshot_matches_active_protocol(
@@ -4920,7 +5013,7 @@ def _normalize_orphaned_recovery_state() -> None:
 
 
 def start_tunnel_quality_monitor(interval_seconds: float = QUALITY_SAMPLE_SECONDS) -> bool:
-    global _PREFERRED_PROTOCOL, _QUALITY_EVALUATOR, _QUALITY_MONITOR_STARTED, _QUALITY_CONTEXT
+    global _PREFERRED_PROTOCOL, _PREFERRED_PROTOCOL_RECORD, _QUALITY_EVALUATOR, _QUALITY_MONITOR_STARTED, _QUALITY_CONTEXT
     with _QUALITY_MONITOR_LOCK:
         if _QUALITY_MONITOR_STARTED:
             return True
@@ -4930,10 +5023,23 @@ def start_tunnel_quality_monitor(interval_seconds: float = QUALITY_SAMPLE_SECOND
             _RECOVERY_STATE.update(tunnel_quality.empty_recovery())
             _QUALITY_CONTEXT = None
         with _QUALITY_HISTORY_LOCK:
-            persisted = runtime.read_json(_quality_history_path())
+            history_path = _quality_history_path()
+            persisted = runtime.read_json(history_path)
+            _PREFERRED_PROTOCOL = None
+            _PREFERRED_PROTOCOL_RECORD = None
             if isinstance(persisted, dict) and persisted.get("schema_version") in {1, 2}:
                 preferred = persisted.get("preferred_protocol")
-                _PREFERRED_PROTOCOL = preferred if preferred in {"quic", "http2"} else None
+                if preferred in {"quic", "http2"}:
+                    now = _wall_clock_now()
+                    recorded_at = _parse_timestamp(persisted.get("preferred_protocol_at"))
+                    if recorded_at is None:
+                        try:
+                            recorded_at = history_path.stat().st_mtime
+                        except OSError:
+                            recorded_at = now
+                    if not _preferred_protocol_expired(recorded_at, now=now):
+                        _PREFERRED_PROTOCOL = str(preferred)
+                        _PREFERRED_PROTOCOL_RECORD = (str(preferred), recorded_at)
         if isinstance(persisted, dict) and persisted.get("schema_version") in {1, 2}:
             evaluator_state = persisted.get("evaluator")
             if isinstance(evaluator_state, dict):
@@ -5314,6 +5420,10 @@ def _start(
                     }
                 _pid_path().unlink(missing_ok=True)
                 _state_path().unlink(missing_ok=True)
+                try:
+                    _set_preferred_protocol(None)
+                except OSError:
+                    logger.debug("Could not clear unready preferred protocol", exc_info=True)
                 requested_protocol = "auto"
                 pid, metrics_url, current = spawn_connector(requested_protocol)
         except Exception as exc:
