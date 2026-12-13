@@ -616,7 +616,7 @@ class SettingsHandler(BaseHandler):
                 if row.get("supports_reasoning") is False
                 else [
                     RouteOption(effort, effort)
-                    for effort in dict.fromkeys(row.get("reasoning_efforts") or [])
+                    for effort in dict.fromkeys(row.get("family_efforts", row.get("reasoning_efforts")) or [])
                     if effort not in omitted
                 ]
             )
