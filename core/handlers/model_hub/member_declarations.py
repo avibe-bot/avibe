@@ -13,6 +13,7 @@ from config.v2_config import ModelHubSourceConfig
 from .capability_evidence import identity_digest
 from .events import contains_credential_material
 from .identifiers import canonical_model_id
+from .reasoning_tiers import ordered_efforts
 from .state_file import write_state_document
 
 
@@ -135,6 +136,7 @@ def member_metadata(source):
             # Member eligibility limits offers, not effort tokens on another exact member.
             if m["family_id"] and m["family_level"]:
                 levels.setdefault(m["family_id"], []).append(m["family_level"])
+        levels = {family: ordered_efforts(values) for family, values in levels.items()}
     result = {}
     for m in members:
         fields = {"selectable": "no"} if m["selectable"] == "no" else {}

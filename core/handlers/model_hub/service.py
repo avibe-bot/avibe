@@ -249,7 +249,7 @@ from .provenance import (
 from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
 from .request import ModelHubRequest, without_opaque_history
-from .reasoning_tiers import catalog_wire_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
+from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .member_declarations import annotate_source, display_candidates, member_metadata, record_listing, route_metadata
@@ -5340,11 +5340,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     @staticmethod
     def _catalog_model_payload(model: ModelHubBackendModelConfig) -> dict:
-        return {
-            **model.to_payload(),
-            "locked": False,
-            "routeable": True,
-        }
+        row = model.to_payload()
+        if model.origin == "provider":
+            row["reasoning_efforts"] = ordered_efforts(model.reasoning_efforts)
+        return {**row, "locked": False, "routeable": True}
 
     def _catalog_models_payload(
         self,
@@ -5829,7 +5828,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 {
                     "id": admitted.id,
                     "display_name": admitted.display_name,
-                    "reasoning_efforts": admitted.reasoning_efforts,
+                    "reasoning_efforts": ordered_efforts(admitted.reasoning_efforts),
                     "suppliers": suppliers,
                     "origin": "provider",
                     **{
@@ -6931,6 +6930,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 raise ModelHubError("backend_model_conflict", status=409)
             if len(set(moves.values())) != len(moves) or set(moves).intersection(moves.values()):
                 raise ModelHubError("backend_model_conflict", status=409)
+            # An echoed picker order isn't an edit. Restore the stored order before
+            # optimistic comparisons, including when a row is renamed or removed.
+            originals = {row.id: row for row in agent.models if row.origin == "provider"}
+            drafts = {row.id: row for row in desired_models}
+            for row in baseline_models:
+                original = originals.get(row.id)
+                if original is None or row.reasoning_efforts != ordered_efforts(original.reasoning_efforts):
+                    continue
+                edited = drafts.get(moves.get(row.id, row.id))
+                if edited is not None and edited.reasoning_efforts == row.reasoning_efforts:
+                    edited.reasoning_efforts = original.reasoning_efforts
+                row.reasoning_efforts = original.reasoning_efforts
             if moves:
                 current = {row.id: row for row in agent.models}
                 base = {row.id: row for row in baseline_models}

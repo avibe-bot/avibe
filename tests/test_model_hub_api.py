@@ -2909,7 +2909,7 @@ def test_backend_catalog_candidates_project_builtin_provider_and_current_rows(
         {
             "id": "new-provider-model",
             "display_name": "First proposal",
-            "reasoning_efforts": ["high", "low"],
+            "reasoning_efforts": ["low", "high"],
             "suppliers": [
                 {
                     "source_id": second.id,
@@ -3213,6 +3213,21 @@ def test_candidates_exclude_only_noncanonical_ids(monkeypatch, tmp_path):
     ids = {item["id"] for group in candidates.values() for item in group}
     assert invalid_claude_id in ids
     assert unencodable not in ids
+
+
+def test_provider_order_is_a_projection_not_a_catalog_edit(tmp_path):
+    service, store, _adapter = _service(tmp_path)
+    raw = ["xhigh", "z-tier", "high", "a-tier", "medium", "low"]
+    agent = store.config.agents["vibey"]
+    agent.models = [ModelHubBackendModelConfig(id="provider-model", origin="provider", reasoning_efforts=raw),
+                    ModelHubBackendModelConfig(id="manual-model", origin="manual", reasoning_efforts=raw)]
+    baseline = service.get_agent_sources("vibey")["catalog_models"]
+    assert baseline[0]["reasoning_efforts"] == ["low", "medium", "high", "xhigh", "z-tier", "a-tier"]
+    assert baseline[1]["reasoning_efforts"] == raw
+    desired = [{**baseline[0], "display_name": "Edited"}, baseline[1]]
+    asyncio.run(service.set_agent_models("vibey", baseline, desired))
+    saved = store.config.agents["vibey"].models[0]
+    assert saved.display_name == "Edited" and saved.reasoning_efforts == raw
 
 
 def test_backend_catalog_add_validates_supplier_echo_and_stores_draft_literally(
