@@ -5150,11 +5150,11 @@ final class DirectPathAppTests: XCTestCase {
         }
         XCTAssertEqual(
             try localized("runtime.open.migrating", language: "en"),
-            "Updating the database. This can take a few minutes. Please keep Avibe open."
+            "This instance is updating its database. It may take a few minutes and will open by itself when done."
         )
         XCTAssertEqual(
             try localized("runtime.open.migrating", language: "zh-Hans"),
-            "正在更新数据库，可能需要几分钟。请先不要关闭 Avibe。"
+            "实例正在更新数据库，可能需要几分钟，好了会自动打开。"
         )
     }
 

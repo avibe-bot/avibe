@@ -40,6 +40,10 @@ struct StaticRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
 /// timeout and response body size cap, and classifies a response as migrating
 /// iff the strictly parsed JSON object carries `phase == "database_migrating"`.
 struct LiveRuntimeOpenHealthProbe: RuntimeOpenHealthProbing {
+    // Known-by-design: probes the already auth-exempt `/health` endpoint rather
+    // than `/ready` (which requires the remote-access session cookie on remote
+    // origins). The backend emits optional `"phase": "database_migrating"` on
+    // `/health` while migrating; older backends without it classify as `.notMigrating`.
     static let probePath = "/health"
     static let migratingPhaseValue = "database_migrating"
     static let timeout: TimeInterval = 3
