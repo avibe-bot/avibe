@@ -766,10 +766,17 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     return t('settings.experimental.contextRewrite.costEstimating');
   }, [counts.total, i18n.language, preview, previewErrorCode, t, validationError]);
 
-  const summaryMeta = t('settings.experimental.contextRewrite.headerMeta', {
-    count: totalCount || blocks.length,
-    tokens: formatContextTokens(totalTokens, t, i18n.language),
-  });
+  const summaryMeta =
+    nextOffset !== null
+      ? t('settings.experimental.contextRewrite.headerMetaPartial', {
+          loaded: blocks.length,
+          count: totalCount || blocks.length,
+          tokens: formatContextTokens(totalTokens, t, i18n.language),
+        })
+      : t('settings.experimental.contextRewrite.headerMeta', {
+          count: totalCount || blocks.length,
+          tokens: formatContextTokens(totalTokens, t, i18n.language),
+        });
 
   const handleToggleGroup = (key: SystemGroupKey) => {
     setExpandedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -891,6 +898,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
     setInsertDraft(null);
     setSaveErrorCode(null);
     setSavedNotice(false);
+    setSelectedId((prev) => (prev && blocks.some((block) => block.id === prev) ? prev : null));
   };
 
   const handleRefresh = () => {
@@ -1008,7 +1016,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const canOpenSave =
     counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
 
-  const mobileShowingPane = !isDesktop && Boolean(insertDraft || selectedId);
+  const mobileShowingPane = !isDesktop && Boolean(insertDraft || activeBlock || activeInsert);
 
   const renderRightPane = () => {
     const onBack = !isDesktop
@@ -1336,9 +1344,15 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
                 : t('settings.experimental.contextRewrite.saveDormantMeterNote')
             }
             stale={staleHead}
-            totalLabel={t('settings.experimental.contextRewrite.meterTotal', {
-              tokens: formatContextTokens(totalTokens, t, i18n.language),
-            })}
+            totalLabel={
+              nextOffset !== null
+                ? t('settings.experimental.contextRewrite.meterLoadedTotal', {
+                    tokens: formatContextTokens(totalTokens, t, i18n.language),
+                  })
+                : t('settings.experimental.contextRewrite.meterTotal', {
+                    tokens: formatContextTokens(totalTokens, t, i18n.language),
+                  })
+            }
           />
 
           {isDesktop ? (

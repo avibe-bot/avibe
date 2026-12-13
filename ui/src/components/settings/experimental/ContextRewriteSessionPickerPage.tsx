@@ -13,6 +13,7 @@ import {
   Info,
   Loader2,
   Pencil,
+  RefreshCw,
 } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';
@@ -31,8 +32,9 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
   const [featureEnabled, setFeatureEnabled] = useState<boolean | null>(null);
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [refreshNonce, setRefreshNonce] = useState(0);
   const [listState, setListState] = useState<{
-    query: string;
+    key: string;
     sessions: SourceFilterSessionEntry[];
     nextPage: number | null;
     error: boolean;
@@ -40,10 +42,11 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
   const [loadingMore, setLoadingMore] = useState(false);
   const listControllerRef = useRef<AbortController | null>(null);
 
-  const sessions = listState?.query === debouncedQuery ? listState.sessions : [];
-  const nextPage = listState?.query === debouncedQuery ? listState.nextPage : null;
-  const error = listState?.query === debouncedQuery ? listState.error : false;
-  const loading = featureEnabled === null || listState?.query !== debouncedQuery;
+  const requestKey = `${debouncedQuery}::${refreshNonce}`;
+  const sessions = listState?.key === requestKey ? listState.sessions : [];
+  const nextPage = listState?.key === requestKey ? listState.nextPage : null;
+  const error = listState?.key === requestKey ? listState.error : false;
+  const loading = featureEnabled === null || listState?.key !== requestKey;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -74,7 +77,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
       .then((res) => {
         if (controller.signal.aborted) return;
         setListState({
-          query: debouncedQuery,
+          key: requestKey,
           sessions: res.sessions.filter((entry) => entry.selectable),
           nextPage: res.next_page,
           error: false,
@@ -83,7 +86,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
       .catch(() => {
         if (controller.signal.aborted) return;
         setListState({
-          query: debouncedQuery,
+          key: requestKey,
           sessions: [],
           nextPage: null,
           error: true,
@@ -91,7 +94,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
       });
 
     return () => controller.abort();
-  }, [debouncedQuery, featureEnabled]);
+  }, [debouncedQuery, featureEnabled, requestKey]);
 
   const handleLoadMore = async () => {
     if (!nextPage || loadingMore) return;
@@ -103,7 +106,7 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
         limit: 50,
       });
       setListState((prev) => {
-        if (!prev || prev.query !== debouncedQuery) return prev;
+        if (!prev || prev.key !== requestKey) return prev;
         const seen = new Set(prev.sessions.map((item) => item.id));
         const additions = res.sessions.filter((item) => item.selectable && !seen.has(item.id));
         return {
@@ -150,14 +153,26 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
           </div>
         ) : (
           <div className="overflow-hidden rounded-xl border border-edge bg-surface/85 shadow-elevation-1 backdrop-blur-xl">
-            <div className="border-b border-border px-4 py-3">
+            <div className="flex items-center gap-2 border-b border-border px-4 py-3">
               <SearchBox
                 value={query}
                 onValueChange={setQuery}
                 size="sm"
                 placeholder={t('settings.experimental.contextRewrite.pickerSearchPlaceholder')}
                 aria-label={t('settings.experimental.contextRewrite.pickerSearchPlaceholder')}
+                className="min-w-0 flex-1"
               />
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-context-picker-refresh=""
+                disabled={loading}
+                onClick={() => setRefreshNonce((nonce) => nonce + 1)}
+              >
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                {t('settings.experimental.contextRewrite.refresh')}
+              </Button>
             </div>
 
             {error && (
