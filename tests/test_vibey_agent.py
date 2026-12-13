@@ -6368,9 +6368,13 @@ async def test_a_stop_kills_every_command_of_a_concurrent_group_and_settles_each
         body = entry.message.content[0].text
         assert body.startswith(f"started {name}\n") and body.endswith("Stopped by the user; the command was terminated.")
     assert harness.controller.terminals == [{"turn": _turn(request.context), "is_error": False, "settled_by": "stopped"}]
-    # No call outlived the batch: what is left is the adapter's own job pruning after the run.
+    # No call outlived the batch: what is left is post-run background maintenance
+    # (job pruning and best-effort off-loop session title backfill).
     left = {task.get_name() for task in asyncio.all_tasks() - before if not task.done()}
-    assert left <= {"vibey-agent-job-prune"}
+    assert all(
+        name == "vibey-agent-job-prune" or name.startswith("session-title-backfill:")
+        for name in left
+    ), left
 
 
 def _png(pixel: bytes) -> bytes:
