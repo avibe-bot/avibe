@@ -207,8 +207,130 @@ not erasure: the ledger and auto-point still preserve the originals.
 
 `tests/test_context_save.py` exercises fake Anthropic, Responses and Google
 wire replay, restore, interruptions, budget rollback, forks, condensation,
-chat, guarded recall and Activity. Activation requires **a later release**
-after the first published reader with these masks and memo support. Record
-that reader's exact tag above and prove rollback and real-provider acceptance
-on a guest first. The guest runbook and evidence are outstanding; do not flip
-this gate or the separate return gate here.
+chat, guarded recall and Activity. It does **not** establish that a provider
+will answer after an edit.
+
+## Release gate: Save stays off
+
+The release lead replaces `TBD` above with the exact tag **only after** the
+first release containing the complete reader has been published (an RC counts).
+Verify the published wheel reads the edited base, memo, overrides, display and
+recall masks, and protects active and fork roots during maintenance. A merged
+commit, unpublished build, two installs of one candidate or the return floor
+alone do not qualify. Never roll a home with an edit back below this floor:
+an older binary can expose hidden rows or collect a version still in use.
+Turning the setting off does not undo a save or make that downgrade safe.
+
+**Do not open the flip PR** until the tag exists, the floor proof passes,
+all 15 real-provider cells below pass and **both the designer and the owner
+have approved the editor frames**. Record evidence and approvals here first.
+Then, for a **later release**, a separate one-line PR changes only
+`CONTEXT_EDIT_ENABLED` in `core/handlers/context_rewrite.py` from `False` to
+`True`. No instance override; no change to the return gate or compatibility
+epoch. Stop the release if any proof is missing or the candidate fails.
+
+- **Floor proof — pending.** In a disposable guest, use the dormant candidate
+  with the test-only simulation below. Open an edited fixture in the published
+  floor wheel. Compare ordered displayed and model messages, edited markers,
+  saved point, active version and prepared bytes against the pre-rollback cut.
+  Check the old text stays out of chat, search and guarded recall. Complete a
+  Turn and tick maintenance: the active base and prior point must still resolve
+  to the same body hashes, even with Save off. Include a separate fixture with
+  a memo and a Session override; the provider matrix covers conversation only.
+- **Flip proof — pending.** Upgrade a fresh floor home to the enabled candidate,
+  save once without simulation, use the launcher to roll back to the floor,
+  repeat the floor checks, then re-upgrade and verify the resulting history.
+  Rerun the matrix without simulation. Record versions, commits, wheel SHA-256s,
+  ordered message IDs, boundary ID and sequence, point and version IDs, and
+  recomputed body and request hashes in the private release record. Link the
+  verdicts here. These rollback checks are separate from the script.
+- **Editor frames — pending:** designer approval and owner approval, each
+  naming the reviewed revision.
+
+## Guest runbook: does each provider answer after Save?
+
+Release QA only. These are billable calls. Use synthetic history, never a
+normal instance, a seeded guest, the shared regression target or a real home.
+
+1. From a clean checkout of the candidate, follow the [local Incus runner](../regression/README.md).
+   Check `reconcile` for conflicts. Pick a **new** slug such as `edit-proof-qa01`
+   and a unique hold owner. Substitute both consistently. Verify health and
+   full commit after `up`. Do not reset or take over an existing guest.
+
+   ```sh
+   python3 scripts/incus_regression.py up --target worktree --slug edit-proof-qa01 --seed none
+   python3 scripts/incus_regression.py hold --target worktree --slug edit-proof-qa01 --owner OWNER --reason context-rewrite-proof
+   python3 scripts/incus_regression.py status --target worktree --slug edit-proof-qa01
+   python3 scripts/incus_regression.py shell --target worktree --slug edit-proof-qa01
+   ```
+
+2. In the guest as the runner's unprivileged user, use a new Python 3.12 venv
+   with the verified **non-editable** candidate wheel, `pytest` and
+   `pytest-asyncio` as in the [return rehearsal](vibey-restore-points.md).
+   Use the synced checkout for scripts and fixtures only. Record the wheel
+   hash and distribution version. The probe checks runner metadata, hostname,
+   live Incus identity, seed and hold. Only fixed read-only guest socket queries
+   use non-interactive sudo. If unavailable, stop; never run the probe as root.
+3. Confirm the approved HTTPS endpoint, protocol and model for each route
+   with the release lead. Use direct protocol bases, including any API version
+   prefix but not the operation suffix: Claude → Messages (`/messages`), GPT →
+   Responses (`/responses`), Gemini → Google (`/models/MODEL:streamGenerateContent`).
+   No aliases routing to a different family, fallbacks or mock endpoints.
+   Have QA inject only a scoped, short-lived relay credential via Vault as
+   `CONTEXT_PROOF_TOKEN` for this process. Never put a credential in arguments,
+   the URL, guest configuration, shell history, trace output or the evidence.
+   No real user credentials. If secure delivery is unavailable, stop.
+4. Run once per route, in order, checking the exit code and all five rows
+   **before starting another route**. Replace `ROUTE` with `claude`, `gpt`,
+   then `gemini`; use each route's own `MODEL` and `HTTPS_BASE`. `SHA` is the
+   40-character checkout commit; `VERSION` is the installed distribution version.
+   The example shows only the probe arguments, not credential delivery.
+
+   ```sh
+   umask 077
+   /proof/forward/bin/python -IB /opt/avibe/source/scripts/context_rewrite_guest.py \
+     --commit SHA --version VERSION --owner OWNER --simulate-flip \
+     --route ROUTE --model MODEL --base-url HTTPS_BASE
+   ```
+
+   Each invocation creates a private fixture under `/tmp` and five independent
+   Sessions. `--simulate-flip` first verifies the shipped refusal, then patches
+   only the in-process Save handler for the single save in each case. Omit it
+   for the enabled candidate. Neither the wheel nor a service is changed.
+   The probe lists, inspects, previews and saves, checks the automatic point,
+   original rows, masks and reloaded projection, then sends **that history**
+   through the installed provider adapter with a synthetic prompt. No live
+   tools, agent dispatch, product prompt or gateway is under test. The tool
+   case first requests one native call, never executes it, and edits its canned
+   result while keeping the call and its signatures (six POSTs per route).
+5. **Pass:** exit zero, five `ANSWER` rows and independent confirmation of
+   the serving routes. Each requires one completed edited POST and a normal
+   stop with **only the expected random code** as answer text. The question
+   does not supply it. Deletion removes a conflicting later code; the other
+   cases add or replace the code. HTTP success, a preview, empty text, another
+   tool call, a wrong answer or a refusal never counts. For the assistant case
+   the original reasoning and signature are synthetic and must disappear.
+   The final wire must contain the code exactly once and no retired or private
+   marker. This is an acceptance test, not a provider identity attestation.
+6. **Stop on damage or any failure.** A `STOP`, missing row, nonzero exit,
+   unexpected mutation or uncertain route blocks the flip. Do not retry,
+   advance to another route or repair the fixture. Keep the guest held and
+   report the stage, case, exit code and private fixture path to the lead.
+   Keep all bodies, signatures, logs and databases private. After evidence
+   is accepted, check the hold, release it and delete only this disposable
+   worktree using the runner. Confirm deletion with `reconcile`.
+
+### Outcome record — not run
+
+Record UTC date, operator, commit, wheel version and SHA-256, simulation mode,
+verified model and protocol per route, exit codes and private evidence reference.
+For each cell record `ANSWER` and the edited wire SHA-256, or `STOP` and the
+stage. Leave unattempted cells pending. Never paste requests or answers.
+
+| Saved change | Claude / Messages | GPT / Responses | Gemini / Google |
+| --- | --- | --- | --- |
+| Delete a middle unit | pending | pending | pending |
+| Edit assistant text; drop reasoning | pending | pending | pending |
+| Insert the first user message | pending | pending | pending |
+| Insert adjacent assistant messages | pending | pending | pending |
+| Edit the result of a tool pair | pending | pending | pending |
