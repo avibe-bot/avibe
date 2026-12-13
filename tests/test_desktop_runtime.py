@@ -1785,6 +1785,36 @@ def test_ready_reports_a_live_owner_updating_its_database(monkeypatch):
     }
 
 
+def test_migration_progress_is_private_but_phase_is_public(monkeypatch, tmp_path):
+    _save_remote_access_config(monkeypatch, tmp_path)
+    client = app.test_client()
+    remote = dict(base_url='https://alex.avibe.bot', environ_base={'REMOTE_ADDR': '203.0.113.10'})
+    local = dict(base_url='http://127.0.0.1:5123')
+    ordinary = b'{"status":"ok"}'
+    assert client.get('/health', **remote).content == ordinary
+    runtime.acquire_service_instance_lock()
+    try:
+        with runtime.service_database_preparation():
+            runtime.publish_database_step('20261213_0115')
+            now = runtime.time.monotonic_ns()
+            monkeypatch.setattr(runtime.time, 'monotonic_ns', lambda: now + 131_000_000_000)
+            public = client.get('/health', **remote)
+            assert public.status_code == 200 and public.headers['Cache-Control'] == 'no-store'
+            assert public.get_json() == {'status': 'ok', 'phase': 'database_migrating'}
+            assert 'X-Avibe-Migration-Step' not in public.headers
+            assert client.get('/ready', **remote).status_code == 401
+            assert client.get('/status', **remote).status_code == 401
+            ready = client.get('/ready', **local)
+            assert ready.status_code == 503 and ready.get_json()['code'] == 'database_migrating'
+            assert ready.headers['X-Avibe-Migration-Step'] == '20261213_0115'
+            assert ready.headers['X-Avibe-Migration-Elapsed-Seconds'] == '131'
+            status = client.get('/status', **local).get_json()
+            assert status['step'] == '20261213_0115' and status['elapsed_seconds'] == 131
+        assert client.get('/health', **remote).content == ordinary
+    finally:
+        runtime.release_service_instance_lock()
+
+
 def test_ready_reports_owner_race_after_controller_probe(monkeypatch):
     response = _ready_response(monkeypatch, [1234, 5678], controller_ready=True)
     assert response.status_code == 503

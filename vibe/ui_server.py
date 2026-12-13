@@ -3997,7 +3997,7 @@ class _SetupNetworkMiddleware:
             and scope["method"] == "GET"
             and await asyncio.to_thread(_websocket_is_setup_host_request, conn, config)
         ):
-            response = FastAPIResponse('{"status":"ok"}', media_type="application/json")
+            response = JSONResponse(await asyncio.to_thread(_health_payload), headers={"Cache-Control": "no-store"})
         elif state is BindingState.BOUND and _is_retired_setup_document(conn, config, name):
             response = _retired_setup_notice(conn)
         else:
@@ -4353,9 +4353,25 @@ async def api_health():
     return jsonify({"ok": True, "system_credentials": identity["system_credentials"]})
 
 
+def _health_payload() -> dict[str, str]:
+    """Public liveness: only the phase, never the progress or runtime identity."""
+    from vibe import runtime
+
+    try:
+        record = runtime.read_service_instance_lock_record()
+        if record and record.get('phase') == runtime.SERVICE_PHASE_MIGRATING:
+            pid = runtime.resolve_service_owner_pid(include_starting=False)
+            if pid and runtime.service_instance_migrating(pid):
+                return {"status": "ok", "phase": "database_migrating"}
+    except Exception:
+        logger.debug('Could not probe database phase for liveness', exc_info=True)
+    return {"status": "ok"}
+
+
 @app.route("/health")
 async def health():
-    result = jsonify({"status": "ok"})
+    result = jsonify(await asyncio.to_thread(_health_payload))
+    result.headers["Cache-Control"] = "no-store"
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, acknowledgement
         result.headers.update(await acknowledgement(_DEVICE_LISTENER, request.headers.get(CHALLENGE)))
@@ -4429,7 +4445,14 @@ async def ready():
         logger.debug("Failed to read the service phase for readiness", exc_info=True)
         migrating = False
     if migrating:
-        return unavailable("database_migrating")
+        # Desktop recognizes only the exact four-field JSON body, including
+        # shells installed before progress was introduced.
+        result, status_code = unavailable("database_migrating")
+        progress = await asyncio.to_thread(runtime.database_progress, owner_before)
+        if progress:
+            result.headers['X-Avibe-Migration-Step'] = progress['step']
+            result.headers['X-Avibe-Migration-Elapsed-Seconds'] = str(progress['elapsed_seconds'])
+        return result, status_code
 
     controller_identity = await internal_client.health_identity()
     owner_after = await resolve_owner(include_starting=False)

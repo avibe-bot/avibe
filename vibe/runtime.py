@@ -636,6 +636,52 @@ def service_preparation_owns(path: Path) -> bool:
     return prepared is not None and prepared == path.resolve() and current_process_owns_service_instance()
 
 
+_OFFLINE_REGISTRY = ContextVar('offline_registry', default=None)
+
+
+def registry_upgrade_allowed(path: Path) -> bool:
+    """Called under the migration lock for an existing, selected home."""
+    offline = _OFFLINE_REGISTRY.get()
+    if service_preparation_owns(path) or (
+        offline and offline[:2] == (os.getpid(), path.resolve()) and not offline[2].closed
+    ):
+        return True
+    available, _ = service_instance_lock_available()
+    return available
+
+
+def publish_database_step(step: str) -> None:
+    """Never truncate the live lock record between revisions: waiters rely on its phase."""
+    if _PREPARING_SERVICE_REGISTRY.get() is None:
+        return
+    record = read_service_instance_lock_record()
+    if not record or record.get('pid') != os.getpid() or record.get('phase') != SERVICE_PHASE_MIGRATING:
+        return
+    try:
+        write_json(paths.get_runtime_dir() / 'database-step.json', {
+            'instance_id': record['instance_id'], 'step': step, 'started_ns': time.monotonic_ns(),
+        })
+    except OSError:
+        logger.debug('Could not publish SQLite progress', exc_info=True)
+
+
+def database_progress(pid: int) -> dict:
+    record = read_service_instance_lock_record()
+    if not record or record.get('pid') != pid or record.get('phase') != SERVICE_PHASE_MIGRATING:
+        return {}
+    try:
+        progress = read_json(paths.get_runtime_dir() / 'database-step.json')
+    except ValueError:
+        return {}
+    if not isinstance(progress, dict) or progress.get('instance_id') != record.get('instance_id'):
+        return {}
+    step, start = progress.get('step'), progress.get('started_ns')
+    if (not isinstance(step, str) or not re.fullmatch(r'preparation|validation|[0-9]{8}_[0-9]{4}', step)
+            or type(start) is not int or start < 0):
+        return {}
+    return {'step': step, 'elapsed_seconds': max(0, time.monotonic_ns() - start) // 1_000_000_000}
+
+
 @contextmanager
 def service_database_preparation():
     """Expose backup/migration/validation on the existing, process-owned record.
@@ -650,6 +696,7 @@ def service_database_preparation():
         _write_service_instance_lock_record(_SERVICE_INSTANCE_LOCK_HANDLE, SERVICE_PHASE_MIGRATING)
     token = _PREPARING_SERVICE_REGISTRY.set(paths.get_sqlite_state_path().resolve() if owned else None)
     try:
+        publish_database_step('preparation')
         yield
     finally:
         _PREPARING_SERVICE_REGISTRY.reset(token)
@@ -2480,6 +2527,9 @@ def render_status(*, detect_extra_processes: bool = True):
         status["code"] = failure["code"]
         if "startup_refusal" in failure:
             status["startup_refusal"] = failure["startup_refusal"]
+    elif owner_pid and resolved.state == 'starting' and resolved.detail == DATABASE_MIGRATING_DETAIL:
+        status['code'] = 'database_migrating'
+        status.update(database_progress(owner_pid))
     else:
         status.pop("code", None)
     if extra_pids:
@@ -3422,7 +3472,11 @@ def offline_maintenance():
             raise OfflineMaintenanceUnavailable("runtime absence could not be verified") from exc
         # Body failures are not admission failures: retention may already have
         # committed batches, so never relabel them as "No retention performed".
-        yield
+        token = _OFFLINE_REGISTRY.set((os.getpid(), paths.get_sqlite_state_path().resolve(), lock_file))
+        try:
+            yield
+        finally:
+            _OFFLINE_REGISTRY.reset(token)
 
 
 def resolve_localhost_family() -> str:

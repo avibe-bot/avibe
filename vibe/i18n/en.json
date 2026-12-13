@@ -161,7 +161,7 @@
   },
   "storage": {
     "update": {
-      "serviceUpdatePending": "Avibe has not finished updating. Restart Avibe, then try again.",
+      "serviceUpdatePending": "The Avibe service is still running the previous version, so this command did not run. It will work once the service has restarted. If you are an Agent, do not restart Avibe yourself: wait and try again, or tell the user.",
       "insufficientSpaceUnchanged": "Not enough free disk space, so the update didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry.",
       "cliCacheHint": "Old package files may be taking the space: uv cache prune frees them."
     },
