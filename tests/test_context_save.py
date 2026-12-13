@@ -216,6 +216,8 @@ async def test_compaction_dependencies_and_fork(ready, engine, session, transcri
     payload = after.compaction.payload
     assert payload['memo'][0]['seq'] == after.units[1].seq and payload['memo'][0]['text'] == 'new typed'
     assert payload['kept_inputs'] == [u.seq for u in after.units[:2]]
+    assert f'- (#{after.units[1].seq}) new typed' in after.checkpoint.content[0].text
+    assert '(#1) one' not in after.checkpoint.content[0].text
     assert _capture(engine, session).id == result['version_id']
     edit = await save(ready, session, change(checkpoint.row_id, 'new memo'))
     assert edit['ok'], edit
@@ -231,6 +233,125 @@ async def test_compaction_dependencies_and_fork(ready, engine, session, transcri
     await _turn(engine, transcript, session, 'after edit')
     await _condense(transcript, session, 'after condensing')
     assert 'retired memo' not in str((await _view(transcript, session)).messages)
+
+
+async def test_drop_memo_dependencies_and_replay_refusal(ready, engine, session, transcript, monkeypatch):
+    from core.agent_core.harness.context import CarriedSkill, compaction_payload, memo_item, skill_candidates
+
+    await _turn(engine, transcript, session, 'tail')
+    start = await _view(transcript, session)
+    first = start.units[0].lead.row_id
+    payload = compaction_payload(start, 1, mode='normal', reason='threshold', checkpoint='before', state=[],
+                                 earlier_record=None, tokens_before=5000, threshold=1000, window=32000,
+                                 summarizer=None, usage=None, memo=[memo_item(1, 'obsolete words')], turn_inputs=[1],
+                                 skills=[CarriedSkill('old-skill', 'r', 1., 'obsolete-skill-body')])
+    payload.update(files_read=['obsolete-in'], files_modified=['obsolete-out'], files_modified_omitted=True)
+    checkpoint = await transcript.append_payload(session, 'compaction', payload)
+    await transcript.append_payload(session, 'replay_refusal', {
+        'version': 1, 'source_identity': 'route', 'payloads': ['signature'],
+    })
+    assert (await _view(transcript, session)).opaque_refused == {('route', 'signature')}
+    changed = await save(ready, session, {'op': 'delete', 'id': first})
+    view = await _view(transcript, session)
+    assert changed['ok'] and 'obsolete words' not in view.checkpoint.content[0].text
+    assert view.opaque_refused == {('route', 'signature')}
+    saved = await save(ready, session, change(checkpoint.row_id, 'new'))
+    assert saved['ok'] and b'obsolete' not in _capture(engine, session).body
+    current = await _view(transcript, session)
+    assert not skill_candidates(current, 0)
+    assert not current.compaction.payload['files_modified_omitted']
+    await _turn(engine, transcript, session, 'next')
+    await _condense(transcript, session, 'after')
+    assert b'obsolete' not in _capture(engine, session).body
+    assert (await back(ready, session, saved['saved_point_id'], monkeypatch))['ok']
+    assert (await _view(transcript, session)).opaque_refused == {('route', 'signature')}
+
+
+async def test_warm_pending_file_and_im_insert(ready, engine, session, tmp_path):
+    from modules.agents.vibey.prompt_snapshot import decide
+    from tests.test_vibey_agent import _SCOPES
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE agent_sessions SET scope_id=? WHERE id=?', (_SCOPES['telegram'], session))
+    path = tmp_path / 'AGENTS.md'
+    path.write_text('old instructions')
+    agent = ready.harness.agent
+    system = await agent.list_system_blocks(session)
+    state = decide(None, system.selected, now=1., route=system.route, checkpoint_seq=0, cold=False).state
+    assert agent.prompt_snapshots.save(session, state, snapshot=True)
+    path.write_text('new instructions')
+    assert 'old instructions' in (await agent.list_system_blocks(session)).selected.system
+    result = await save(ready, session, insert('im-only'))
+    assert result['ok'] and result['base_head'] == (await request(ready, session))['base_head']
+    assert 'new instructions' in (await agent.list_system_blocks(session)).selected.system
+    with engine.connect() as conn:
+        row = conn.exec_driver_sql("SELECT * FROM messages WHERE content_text='im-only'").one()
+        assert row.platform == 'telegram' and row.scope_id == _SCOPES['telegram']
+        assert row.created_at == row.updated_at == row.read_at == messages_service.canonical_message_timestamp(row.created_at)
+
+
+async def test_model_headers_never_become_typed_words(ready, engine, session, transcript, tmp_path):
+    from core.agent_core.messages import ImageBlock
+    from core.agent_input import AgentInputMetadata
+    from modules.agents.vibey.media import MediaSnapshots
+
+    token = await MediaSnapshots(engine, tmp_path / 'images').snapshot(b'image bytes', 'image/png', session_id=session)
+    env = text('<environment>old</environment>')
+    image = _input(engine, session, '')
+    await transcript.consume_input(session, image, UserMessage((env, ImageBlock('image/png', token))))
+    header = AgentInputMetadata(user_id='u1', user_name='Alice', source='web').render('', None)
+    mid = _input(engine, session, 'typed')
+    await transcript.consume_input(session, mid, UserMessage((env, text(header + 'typed'))))
+    assert (await save(ready, session, change(image, 'env-only'), change(mid, 'env-change')))['ok']
+    units = json.loads(_capture(engine, session).body)['units']
+    assert [unit[0]['input']['typed'] for unit in units[-2:]] == ['', 'typed']
+    result = await save(ready, session, change(units[-1][0]['row_id'], header + 'corrected', 1))
+    assert result['ok']
+    assert json.loads(_capture(engine, session).body)['units'][-1][0]['input']['typed'] == 'corrected'
+    with engine.connect() as conn:
+        rows = messages_service.list_session_messages(conn, session_id=session)['messages']
+        assert [row['text'] for row in rows[-2:]] == ['', 'corrected']
+
+
+async def test_watch_arrival_resumes_after_edit(ready, engine, session, transcript, monkeypatch):
+    from core.session_turns import DeliveryRequest
+    from tests.test_session_delivery_fsm import _Controller, _context
+
+    def build(target):
+        context = _context(target)
+        context.platform_specific['agent_session_target']['agent_backend'] = 'vibey'
+        return context
+
+    controller = _Controller()
+    controller.agent_service.agents['vibey'] = ready.harness.agent
+    turns = SessionTurnManager(controller, build_context=build)
+    turns._engine = engine
+    ready.controller.session_turns = turns
+    starts = []
+
+    async def start(target, context, content, **kwargs):
+        starts.append((target, content, (await _view(transcript, session)).messages[-1].content[-1].text))
+
+    turns._run = start
+    entered, release = threading.Event(), threading.Event()
+    original = api.save
+
+    def hold(*args):
+        entered.set()
+        assert release.wait(5)
+        return original(*args)
+
+    monkeypatch.setattr(api, 'save', hold)
+    task = asyncio.create_task(save(ready, session, insert('before-watch')))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        delivered = await turns.deliver(DeliveryRequest(session_id=session, priority='p0', content='watch',
+                                        author='harness', source='harness', message_type='harness'))
+        assert delivered.state == 'queued' and not starts
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(task, 5))['ok']
+    assert starts == [(session, 'watch', 'before-watch')]
 
 
 async def test_attachment_and_parallel_batch(ready, engine, session, transcript, tmp_path):

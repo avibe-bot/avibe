@@ -13,7 +13,7 @@ import uuid
 
 from sqlalchemy import select
 
-from core.agent_core.harness.context import messages_tokens, memo_item
+from core.agent_core.harness.context import MemoItem, _framed, memo_text, messages_tokens, memo_item
 from core.agent_core.harness.projection import context_view, is_reset_payload, open_tool_calls
 from core.agent_core.messages import AssistantMessage, Origin, TextBlock, UserMessage, message_to_dict, text
 from modules.agents.vibey.context_edit import Block, Insertion, conversation, plan
@@ -42,21 +42,34 @@ def _insert(item, sid, now):
 
 
 def _public_text(message, old_message, lead):
-    parts = [p.text for p in message.content if isinstance(p, TextBlock) and p.text is not None]
+    old_parts = [p for p in old_message.content if isinstance(p, TextBlock)]
+    new_parts = [p for p in message.content if isinstance(p, TextBlock)]
     if not isinstance(message, UserMessage):
-        return '\n'.join(parts)
+        return '\n'.join(p.text for p in new_parts)
     # A model input may start with a separate environment block. It was
     # never chat text and must not become a typed memo item on an edit.
     typed = lead['input']['typed']
     if typed is not None:
-        for before, after in zip(old_message.content, message.content, strict=True):
-            if isinstance(before, TextBlock) and before.text and (before.text == typed or
-                    before.text.startswith(typed + '\n\n[User Attachments]')):
-                return after.text[:len(after.text) - (len(before.text) - len(typed))]
-    return parts[-1].partition('[User Attachments]\n- File: ')[0].rstrip('\n') if parts else ''
+        if not typed:
+            return ''
+        for before, after in zip(reversed(old_parts), reversed(new_parts), strict=True):
+            body, marker, files = before.text.partition('\n\n[User Attachments]\n- File: ')
+            if body != typed and not body.endswith('\n' + typed):
+                continue
+            if before is after:
+                return typed
+            # Strip only an unchanged, proven prefix. A full replacement
+            # need not retain any of the model-only metadata lines.
+            prefix = body[:-len(typed)]
+            return after.text.removesuffix(marker + files).removeprefix(prefix)
+        # Unknown legacy formatting: changing only the environment must
+        # never turn that block into the text a person typed.
+        if not new_parts or new_parts[-1] is old_parts[-1]:
+            return typed
+    return new_parts[-1].text.partition('[User Attachments]\n- File: ')[0].rstrip('\n') if new_parts else ''
 
 
-def _display_copy(sid, lead, value, now, old):
+def _display_copy(sid, lead, value, now, old, home):
     user = lead['kind'] == 'input'
     data = {'text': value}
     if old:
@@ -65,7 +78,7 @@ def _display_copy(sid, lead, value, now, old):
             data['attachments'] = content['attachments']
     author = 'user' if user else 'agent'
     return dict(id=lead['row_id'], session_id=sid, context_seq=lead['context_seq'],
-                scope_id=old.scope_id if old else None, platform=old.platform if old else 'avibe',
+                scope_id=old.scope_id if old else home.scope_id, platform=old.platform if old else home.platform or 'avibe',
                 author=old.author if old else author, type=old.type if old else ('user' if user else 'result'),
                 author_id=old.author_id if old else None, author_name=old.author_name if old else None,
                 source=old.source if old else author, content_text=value, content_json=json.dumps(data, ensure_ascii=False),
@@ -79,6 +92,9 @@ def _display(conn, sid, doc, altered, layout, now):
     Preserve non-model notices and condensed-away display history. Keep a
     separate rank for tied timestamps, repeated insertions and later returns.
     """
+    home = conn.exec_driver_sql(
+        'SELECT a.scope_id,s.platform FROM agent_sessions a LEFT JOIN scopes s ON s.id=a.scope_id WHERE a.id=?', (sid,),
+    ).one()
     previous = doc.get('rewrite', {})
     affected = set(previous.get('turns', ()))
     positions = dict(previous.get('positions', {}))
@@ -107,11 +123,11 @@ def _display(conn, sid, doc, altered, layout, now):
             positions[lead['row_id']] = lead['context_seq']
         if old_id is None:
             pending.append(lead['row_id'])
-            rows.append(_display_copy(sid, lead, value, now, None))
+            rows.append(_display_copy(sid, lead, value, now, None, home))
         elif old_id in display:
             if old_id in altered and lead:
                 pending.append(lead['row_id'])
-                rows.append(_display_copy(sid, lead, value, now, originals[old_id]))
+                rows.append(_display_copy(sid, lead, value, now, originals[old_id], home))
             before[old_id], pending = pending, []
     result = []
     for mid in order:
@@ -123,7 +139,36 @@ def _display(conn, sid, doc, altered, layout, now):
         stamps[row['id']] = (row['created_at'], row['created_at'])
     doc['display'] = sorted(result, key=lambda mid: (stamps[mid][0], mid))
     doc['rewrite'] = {'turns': sorted(affected), 'order': result, 'positions': positions}
-    return rows
+    return rows, home.scope_id
+
+
+def _remap_memo(payload, moved, deleted, changed):
+    memo = []
+    for entry in payload['memo']:
+        row = moved.get(entry['seq'])
+        if row:
+            typed = row.get('input', {}).get('typed')
+            if typed is not None:
+                if row['row_id'] in changed:
+                    memo.append(asdict(memo_item(row['context_seq'], typed)))
+                else:
+                    memo.append({**entry, 'seq': row['context_seq']})
+        elif entry['seq'] not in deleted:
+            memo.append(entry)
+    memo.sort(key=lambda entry: entry['seq'])
+    if memo == payload['memo']:
+        return False
+    # Match the renderer's exact framed section immediately before the
+    # saved checkpoint and artifacts. Never parse headings inside arbitrary
+    # user, mind or skill text. Fail closed on an unrecognized old format.
+    prior = _framed(memo_text([MemoItem(**item) for item in payload['memo']]))
+    revised = _framed(memo_text([MemoItem(**item) for item in memo]))
+    tail = '\n\n' + (_framed(payload['checkpoint']) + '\n\n' if payload['checkpoint'] else '') + '<artifacts>'
+    prefix, marker, rest = payload['summary'].partition(prior + tail)
+    if not marker:
+        raise PointError('unavailable')
+    payload.update(memo=memo, summary=prefix + revised + tail + rest)
+    return True
 
 
 def _compile(conn, sid, present, doc, history, proposal, now):
@@ -164,6 +209,7 @@ def _compile(conn, sid, present, doc, history, proposal, now):
                 place(row['edit'])
         ordered.append(unit)
 
+    memo_index = None
     for item in proposal.conversation:
         if isinstance(item, Insertion):
             row, message = _insert(item, sid, now)
@@ -174,12 +220,15 @@ def _compile(conn, sid, present, doc, history, proposal, now):
         expected.extend(item.messages)
         old = original[item.id]
         if item.kind == 'memo':
+            memo_index = len(expected) - 1
             payload = checkpoint['payload']
             if item is not old:
                 # The new free-form summary replaces every previous alternate
                 # rendering. Never feed old memo/mind text to the next cut.
                 value = item.messages[0].content[0].text
-                payload.update(summary=value, checkpoint=value, mind='', mind_truncated=False, memo=[])
+                payload.update(summary=value, checkpoint=value, mind='', mind_truncated=False, memo=[],
+                               files_read=[], files_read_omitted=False, files_modified=[], files_modified_omitted=False,
+                               skills=[], skills_omitted=False, skills_carried=[])
                 checkpoint['row_id'] = uuid.uuid4().hex
                 doc.pop('memo_inputs', None)
                 payload['summarized_to_seq'] = present.head
@@ -223,16 +272,10 @@ def _compile(conn, sid, present, doc, history, proposal, now):
     if checkpoint and 'memo' in checkpoint['payload']:
         payload = checkpoint['payload']
         deleted = {units[mid][0]['context_seq'] for mid in altered - renamed.keys()}
-        memo = []
-        for entry in payload['memo']:
-            row = moved.get(entry['seq'])
-            if row:
-                typed = row.get('input', {}).get('typed')
-                if typed is not None:
-                    memo.append(asdict(memo_item(row['context_seq'], typed)))
-            elif entry['seq'] not in deleted:
-                memo.append(entry)
-        payload['memo'] = sorted(memo, key=lambda entry: entry['seq'])
+        if _remap_memo(payload, moved, deleted, set(renamed.values())):
+            if memo_index is None:
+                raise PointError('unavailable')
+            expected[memo_index] = UserMessage((text(payload['summary']), *expected[memo_index].content[1:]))
     doc['units'] = ordered
     for unit in ordered:
         render = unit[0].get('render', {})
@@ -240,7 +283,7 @@ def _compile(conn, sid, present, doc, history, proposal, now):
             render['hosted_render_omitted'] = [renamed.get(mid, mid) for mid in render['hosted_render_omitted']
                                                if mid not in altered or mid in renamed]
     doc.pop('overrides', None)
-    rows = _display(conn, sid, doc, altered, layout, now.isoformat())
+    rows, scope_id = _display(conn, sid, doc, altered, layout, messages_service.canonical_message_timestamp(now))
     overrides = [replace(o, created_at=now.isoformat()) if o.created_at == 'preview' else o for o in proposal.overrides]
     if overrides:
         doc['overrides'] = [asdict(o) for o in sorted(overrides, key=lambda o: o.block_id)]
@@ -255,7 +298,7 @@ def _compile(conn, sid, present, doc, history, proposal, now):
     view = context_view(entries)
     if open_tool_calls(entries) or [m for b in conversation(view) for m in b.messages] != expected:
         raise PointError('unavailable')
-    return replace(version, tokens=messages_tokens(view.messages)), view, rows, seq + 1
+    return replace(version, tokens=messages_tokens(view.messages)), view, rows, seq + 1, scope_id
 
 
 def _check(conn, sid):
@@ -282,15 +325,17 @@ def save(engine, sid, expected, system, payload):
         proposal = plan(system, history, payload['changes'])
         if proposal.overrides != system.overrides and not payload['save_overrides']:
             raise PointError('invalid_payload')
-        version, view, rows, seq = _compile(conn, sid, present, doc, history, proposal, datetime.now(timezone.utc))
+        version, view, rows, seq, scope_id = _compile(conn, sid, present, doc, history, proposal, datetime.now(timezone.utc))
         updated = tuple(prompt_overrides.Override(**row) for row in doc.get('overrides', ()))
-        fresh = replace(system, selected=system.candidate(updated)) if updated != system.overrides else system
+        # The return boundary resets route clocks. The next detached read
+        # selects the fresh candidate even for a conversation-only change.
+        fresh = replace(system, selected=system.candidate(updated))
         new_base = base_head(sid, replace(expected, head=seq, carry=''), version.id, fresh)
     with engine.begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         _check(conn, sid)
         session = restore_points.check_head(conn, sid, present)
-        if system.overrides != prompt_overrides.list_overrides(conn, sid):
+        if session['scope_id'] != scope_id or system.overrides != prompt_overrides.list_overrides(conn, sid):
             raise PointError('stale_head')
         restore_points.stage(conn, version)
         if rows:
