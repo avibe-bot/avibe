@@ -1956,15 +1956,25 @@ def select_latest_prerelease(
 _RELEASE_INDEX_TTL_SECONDS = (300.0, 60.0)
 _UPDATE_METADATA_TTL_SECONDS = (300.0, 60.0)
 _REMOTE_FEED_CACHE_MAX_ENTRIES = 16
-_release_index_reads: dict[str, tuple[float, Mapping[str, object] | Exception]] = {}
-_update_metadata_reads: dict[str, tuple[float, Mapping[str, object] | Exception]] = {}
+
+
+@dataclass(frozen=True)
+class _CachedFeedError:
+    """Immutable error record so cached/in-flight failures never share mutable tracebacks."""
+
+    message: str
+
+
+_CachedFeedValue = Mapping[str, object] | _CachedFeedError | Exception
+_release_index_reads: dict[str, tuple[float, _CachedFeedValue]] = {}
+_update_metadata_reads: dict[str, tuple[float, _CachedFeedValue]] = {}
 
 
 @dataclass
 class _InFlightFeedRead:
     event: threading.Event = field(default_factory=threading.Event)
     value: Mapping[str, object] | None = None
-    error: BaseException | None = None
+    error: _CachedFeedError | None = None
 
 
 _remote_feed_lock = threading.Lock()
@@ -1975,11 +1985,11 @@ _remote_feed_seq = 0
 
 def _store_remote_feed(
     cache_name: str,
-    cache: dict[str, tuple[float, Mapping[str, object] | Exception]],
+    cache: dict[str, tuple[float, _CachedFeedValue]],
     url: str,
     seq: int,
     expires: float,
-    value: Mapping[str, object] | Exception,
+    value: _CachedFeedValue,
 ) -> None:
     """Record a feed result unless a newer fetch already populated ``url``."""
     key = (cache_name, url)
@@ -2004,7 +2014,7 @@ def _fetch_remote_feed(
     cache_name: str,
     url: str,
     *,
-    cache: dict[str, tuple[float, Mapping[str, object] | Exception]],
+    cache: dict[str, tuple[float, _CachedFeedValue]],
     ttls: tuple[float, float],
     invalid_message: str,
     cached: bool = False,
@@ -2020,8 +2030,10 @@ def _fetch_remote_feed(
         if cached:
             expires, kept = cache.get(url, (0.0, None))
             if kept is not None and time.monotonic() < expires:
+                if isinstance(kept, _CachedFeedError):
+                    raise RuntimeError(kept.message)
                 if isinstance(kept, Exception):
-                    raise kept
+                    raise RuntimeError(str(kept))
                 return kept
             wait_for = _remote_feed_inflight.get(flight_key)
         if wait_for is None:
@@ -2033,7 +2045,7 @@ def _fetch_remote_feed(
     if wait_for is not None:
         wait_for.event.wait()
         if wait_for.error is not None:
-            raise wait_for.error
+            raise RuntimeError(wait_for.error.message)
         assert wait_for.value is not None
         return wait_for.value
 
@@ -2065,16 +2077,19 @@ def _fetch_remote_feed(
                         result,
                     )
                 else:
-                    own_flight.error = caught
                     if isinstance(caught, Exception):
+                        error_record = _CachedFeedError(str(caught))
+                        own_flight.error = error_record
                         _store_remote_feed(
                             cache_name,
                             cache,
                             url,
                             seq,
                             time.monotonic() + ttls[1],
-                            caught,
+                            error_record,
                         )
+                    else:
+                        own_flight.error = _CachedFeedError(str(caught) or type(caught).__name__)
             finally:
                 if _remote_feed_inflight.get(flight_key) is own_flight:
                     _remote_feed_inflight.pop(flight_key, None)

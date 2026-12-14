@@ -301,6 +301,65 @@ def test_concurrent_unprompted_error_wakes_all_waiters_with_same_error(monkeypat
     assert "transient dns failure" in str(results[0]["error"])
 
 
+def test_cached_and_inflight_errors_raise_distinct_instances_without_shared_traceback(monkeypatch):
+    pypi_url = "https://example.test/pypi-distinct-exc.json"
+    monkeypatch.setenv("AVIBE_UPDATE_METADATA_URL", pypi_url)
+
+    entered = threading.Event()
+    release = threading.Event()
+    workers = 4
+
+    def fake_urlopen(req, timeout=10):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        raise urllib.error.URLError("isolated failure")
+
+    monkeypatch.setattr(vibe_upgrade.urllib.request, "urlopen", fake_urlopen)
+
+    start_barrier = threading.Barrier(workers)
+
+    def fetch_exc() -> Exception:
+        start_barrier.wait(timeout=5.0)
+        try:
+            vibe_upgrade._fetch_update_metadata(cached=True)
+        except Exception as exc:
+            return exc
+        raise AssertionError("expected exception")
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(fetch_exc) for _ in range(workers)]
+        assert entered.wait(timeout=5.0)
+        release.set()
+        inflight_excs = [future.result(timeout=5.0) for future in futures]
+
+    # Repeated cache hits must also raise fresh, distinct Exception instances.
+    cached_excs: list[Exception] = []
+    for _ in range(3):
+        with pytest.raises(RuntimeError) as exc_info:
+            vibe_upgrade._fetch_update_metadata(cached=True)
+        cached_excs.append(exc_info.value)
+
+    all_excs = inflight_excs + cached_excs
+    assert len({id(exc) for exc in all_excs}) == len(all_excs)
+    assert len({str(exc) for exc in all_excs}) == 1
+    assert "isolated failure" in str(all_excs[0])
+    # Cache stores an immutable _CachedFeedError, never the live Exception instance.
+    stored = vibe_upgrade._update_metadata_reads[pypi_url][1]
+    assert isinstance(stored, vibe_upgrade._CachedFeedError)
+
+    # Pre-seeded raw Exception entries are also wrapped into fresh RuntimeError instances.
+    seeded = ValueError("pre-seeded")
+    vibe_upgrade._release_index_reads["https://example.test/seeded.json"] = (
+        vibe_upgrade.time.monotonic() + 60.0,
+        seeded,
+    )
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", "https://example.test/seeded.json")
+    with pytest.raises(RuntimeError, match="pre-seeded") as seeded_hit:
+        vibe_upgrade._fetch_release_index(cached=True)
+    assert seeded_hit.value is not seeded
+    assert seeded.__traceback__ is None
+
+
 def test_slower_unprompted_fetch_does_not_overwrite_newer_explicit_check(monkeypatch):
     index_url = "https://example.test/releases-race.json"
     pypi_url = "https://example.test/pypi-race.json"
