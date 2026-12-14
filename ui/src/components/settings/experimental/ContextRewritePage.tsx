@@ -18,7 +18,9 @@ import {
 import { useAppLaunch } from '@/apps/useAppLaunch';
 import { Button } from '@/components/ui/button';
 import { useApi } from '@/context/ApiContext';
+import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { resolveSessionDisplayTitle } from '@/lib/bots';
 import { FilesApiError, fileBrowserErrorMessage, fileMeta } from '@/lib/filesApi';
 import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import { useIsDesktop } from '@/lib/useIsDesktop';
@@ -140,6 +142,7 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const api = useApi();
+  const { botForSession, displayName: botDisplayName } = useBots();
   const isDesktop = useIsDesktop();
   const { remote } = useInstanceAuthorization();
   const launchApp = useAppLaunch('deep-link');
@@ -1134,11 +1137,15 @@ export const ContextRewritePage: React.FC<ContextRewritePageProps> = ({
   const canOpenSave =
     restorePointsEnabled && saveEnabled && counts.total > 0 && !validationError && !staleHead && !runningReadOnly && !loading;
 
-  const resolvedTitle =
-    sessionTitle
-    || t('settings.experimental.contextRewrite.sessionFallbackTitle', {
+  const resolvedTitle = resolveSessionDisplayTitle({
+    sessionId,
+    title: sessionTitle,
+    botForSession,
+    botDisplayName,
+    fallback: t('settings.experimental.contextRewrite.sessionFallbackTitle', {
       suffix: sessionId.slice(-6),
-    });
+    }),
+  });
 
   const mobileRowMenuRow = useMemo(
     () => (mobileRowMenuId ? projectedCanonicalRows.find((row) => row.id === mobileRowMenuId) ?? null : null),

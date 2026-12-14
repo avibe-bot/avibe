@@ -227,7 +227,12 @@ HEAD_TABLES = (
     (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"})
     | SEALED_SCHEDULE_TABLES
     | RESTORE_POINT_TABLES
-    | {"vault_temporary_lifetimes", "payload_blobs", "session_prompt_overrides"}
+    | {
+        "vault_temporary_lifetimes",
+        "payload_blobs",
+        "session_prompt_overrides",
+        "device_channel_link_kinds",
+    }
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",

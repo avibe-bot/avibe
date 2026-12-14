@@ -12,4 +12,12 @@ The native backend's selectable inventory, a user's menu and permission to run a
 
 `PickerModel.id` is the native selection key, not its display name or resolved target (e.g. `opus`, or OpenCode `provider/id`). Snapshots persist in the existing instance `state_meta`, keyed by backend and a digest of an adapter-provided identity. Identity is a server-side, nonsecret key, never a URL parameter, token, shared `default`, Hub projection or a guess. Include the existing OpenCode working-directory boundary; when the adapter cannot establish scope, readers use `None` and discovery must not publish private rows. User removals are a separate document per **Direct backend**, independent of account, CLI upgrade or snapshot age. A confirmed withdrawal is not a user deletion. No changes to existing sessions, pins, Hub state or stable clients are needed to read these additive keys.
 
+Antigravity personal Google login cannot prove an account identity. A complete ACP model option can
+narrow the public fallback for the current Avibe login generation. Only the missing public IDs are
+saved. Private IDs, labels and effort choices stay in the session. Explicit sign-in requests an empty
+ACP session in a temporary directory to populate the first menu without inference. Ordinary session
+creation and connection tests refresh it. Passive status and menu reads never create sessions.
+Sign-in and sign-out in Avibe discard the filter even if the configuration is unchanged. An external
+account switch is visible on the next complete observation. The filter remains advisory for pinned models.
+
 Use storage calls off the controller/ASGI event loop. This contract lands before its producers (Direct discovery and Hub source reconciliation) and shared user-facing menu consumers. Those integrations must verify actual identity changes and read/refresh separation on the regression instance; store-level tests do not establish a vendor account's access.

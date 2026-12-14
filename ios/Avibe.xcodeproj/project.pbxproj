@@ -56,6 +56,7 @@
 		100000000000000000000004 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000004 /* RootView.swift */; };
 		100000000000000000000005 /* WebOrigin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000005 /* WebOrigin.swift */; };
 		3C0000000000000000000001 /* RuntimePageCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C0000000000000000000002 /* RuntimePageCache.swift */; };
+		4C0000000000000000000001 /* RuntimeOpenHealthProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C0000000000000000000002 /* RuntimeOpenHealthProbe.swift */; };
 		3D0000000000000000000001 /* DirectPathPreference.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000002 /* DirectPathPreference.swift */; };
 		3D0000000000000000000004 /* DirectPathSeams.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000005 /* DirectPathSeams.swift */; };
 		3D0000000000000000000007 /* DirectPathSeamsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000008 /* DirectPathSeamsTests.swift */; };
@@ -314,6 +315,7 @@
 		200000000000000000000004 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		200000000000000000000005 /* WebOrigin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebOrigin.swift; sourceTree = "<group>"; };
 		3C0000000000000000000002 /* RuntimePageCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimePageCache.swift; sourceTree = "<group>"; };
+		4C0000000000000000000002 /* RuntimeOpenHealthProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeOpenHealthProbe.swift; sourceTree = "<group>"; };
 		3D0000000000000000000002 /* DirectPathPreference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathPreference.swift; sourceTree = "<group>"; };
 		3D0000000000000000000005 /* DirectPathSeams.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathSeams.swift; sourceTree = "<group>"; };
 		3D0000000000000000000008 /* DirectPathSeamsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPathSeamsTests.swift; sourceTree = "<group>"; };
@@ -606,6 +608,7 @@
 				2000000000000000000000A4 /* PushKeychainStore.swift */,
 				200000000000000000000004 /* RootView.swift */,
 				3C0000000000000000000002 /* RuntimePageCache.swift */,
+				4C0000000000000000000002 /* RuntimeOpenHealthProbe.swift */,
 				3D0000000000000000000002 /* DirectPathPreference.swift */,
 				3D0000000000000000000005 /* DirectPathSeams.swift */,
 				3E0000000000000000000002 /* DepartedInstanceData.swift */,
@@ -1316,6 +1319,7 @@
 				1000000000000000000000AF /* PushNotificationProcessor.swift in Sources */,
 				100000000000000000000004 /* RootView.swift in Sources */,
 				3C0000000000000000000001 /* RuntimePageCache.swift in Sources */,
+				4C0000000000000000000001 /* RuntimeOpenHealthProbe.swift in Sources */,
 				3D0000000000000000000001 /* DirectPathPreference.swift in Sources */,
 				3D0000000000000000000004 /* DirectPathSeams.swift in Sources */,
 				3E0000000000000000000001 /* DepartedInstanceData.swift in Sources */,

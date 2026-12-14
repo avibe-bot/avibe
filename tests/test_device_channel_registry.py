@@ -3,15 +3,21 @@ import base64
 from contextlib import contextmanager
 import hashlib
 import secrets
+import sqlite3
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as r
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import device_channel_links as links, remote_device_sessions as sessions
+from storage.models import (
+    device_channel_link_kinds as link_kinds,
+    device_channel_links as links,
+    remote_device_sessions as sessions,
+)
 
 
 OWNER = r.Owner('binding', 'instance', 'subject', 'test-pairing')
@@ -40,16 +46,22 @@ def engine(monkeypatch, request):
     return engine
 
 
-def issue(engine, *, sid='signed', subject=OWNER.subject, now=100, rotate=False):
+def issue(engine, *, sid='signed', subject=OWNER.subject, now=100, rotate=False,
+          device_kind='iphone_app'):
     credential = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(credential.encode()).digest()).decode().rstrip('=')
     with write(engine) as db:
-        return credential, r.issue(db, OWNER, subject, sid, now, challenge=challenge, rotate=rotate)['code']
+        return credential, r.issue(
+            db, OWNER, subject, sid, now, challenge=challenge, rotate=rotate,
+            device_kind=device_kind,
+        )['code']
 
 
-def redeem(engine, code, credential, *, old=None, now=101):
+def redeem(engine, code, credential, *, old=None, now=101, device_kind='iphone_app'):
     with write(engine) as db:
-        return r.redeem(db, OWNER, code, credential, old, now)
+        return r.redeem(
+            db, OWNER, code, credential, old, now, device_kind=device_kind,
+        )
 
 
 def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(engine):
@@ -80,6 +92,101 @@ def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(e
         # No intervening owner GET or registry retirement after the pairing secret changed.
         assert not r.active_link_locked(db, **(scope | {'pairing_epoch': 'new-pairing'}),
                                         device_id='first', epoch=link['link_epoch'], now=103)
+
+
+def test_admission_and_redemption_recheck_the_same_device_kind(engine):
+    with write(engine) as db:
+        db.execute(
+            sessions.insert().values(
+                session_id='browser',
+                binding='binding',
+                subject='subject',
+                email='same',
+                login_role='owner',
+                device_id='browser-device',
+                identity_source='installation',
+                kind='browser_extension',
+                signed_in_at=1,
+                last_active_at=2,
+                cookie_exp=10000,
+                expires_at=20000,
+            )
+        )
+    candidate, code = issue(
+        engine, sid='browser', device_kind='browser_extension',
+    )
+    with pytest.raises(MobileError, match='device_kind_mismatch'):
+        redeem(engine, code, candidate)
+    link = redeem(
+        engine, code, candidate, device_kind='browser_extension',
+    )
+    assert link['device_id'] == 'browser-device'
+    with write(engine) as db:
+        row = r.known_device(
+            db, candidate, 102, expected_kind='browser_extension',
+        )
+        assert row['device_kind'] == 'browser_extension'
+        assert db.scalar(select(link_kinds.c.link_epoch)) == link['link_epoch']
+        with pytest.raises(MobileError, match='device_kind_mismatch'):
+            r.known_device(db, candidate, 102, expected_kind='iphone_app')
+
+
+def test_reenrollment_does_not_apply_a_revoked_browser_kind_to_an_iphone(engine):
+    with write(engine) as db:
+        db.execute(sessions.update().where(
+            sessions.c.session_id == 'signed',
+        ).values(kind='browser_extension'))
+    browser, code = issue(engine, device_kind='browser_extension')
+    browser_link = redeem(
+        engine, code, browser, device_kind='browser_extension',
+    )
+    with write(engine) as db:
+        r.revoke(db, r.scoped(links, OWNER, 'first'), 102)
+        db.execute(sessions.update().where(
+            sessions.c.session_id == 'signed',
+        ).values(kind='iphone_app'))
+
+    iphone, code = issue(engine, now=103)
+    iphone_link = redeem(engine, code, iphone, now=104)
+    assert iphone_link['link_epoch'] != browser_link['link_epoch']
+    rotated, code = issue(engine, now=105, rotate=True)
+    assert redeem(
+        engine, code, rotated, old=iphone, now=106,
+    ) == iphone_link
+    with write(engine) as db:
+        assert r.known_device(
+            db, rotated, 106, expected_kind='iphone_app',
+        )['device_kind'] == 'iphone_app'
+        assert db.scalar(select(link_kinds.c.link_epoch)) == browser_link['link_epoch']
+
+
+def test_released_registry_without_kind_metadata_keeps_iphone_behavior(engine):
+    iphone, code = issue(engine)
+    redeem(engine, code, iphone)
+    with write(engine) as db:
+        db.exec_driver_sql('DROP TABLE device_channel_link_kinds')
+        row = r.known_device(db, iphone, 102, expected_kind='iphone_app')
+        assert row['device_kind'] == 'iphone_app'
+
+
+def test_link_kind_does_not_hide_other_database_failures():
+    class BrokenConnection:
+        def scalar(self, _statement):
+            raise OperationalError(
+                'SELECT device_channel_link_kinds.device_kind',
+                {},
+                sqlite3.OperationalError('database is locked'),
+            )
+
+    row = {
+        'link_state': 'usable',
+        'binding': 'binding',
+        'subject': 'subject',
+        'device_id': 'device',
+        'epoch': '0123456789abcdef0123456789abcdef',
+    }
+    with pytest.raises(OperationalError, match='database is locked'):
+        r._link_kind(BrokenConnection(), row)
 
 
 def test_backward_clock_does_not_make_issued_link_replaceable(engine):

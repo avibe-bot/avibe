@@ -24,6 +24,7 @@ import {
 } from '@/components/ui/dialog';
 import { SearchBox } from '@/components/ui/search-box';
 import { Switch } from '@/components/ui/switch';
+import { useBots } from '@/context/BotsContext';
 import {
   sourceFilterApi,
   type SourceFilterSessionEntry,
@@ -65,7 +66,8 @@ const PickerSessionRow: React.FC<{
   onToggle: (entry: SourceFilterSessionEntry) => void;
 }> = ({ entry, checked, allowUncheck = false, disabled = false, onToggle }) => {
   const { t } = useTranslation();
-  const title = sessionDisplayTitle(entry, t);
+  const bots = useBots();
+  const title = sessionDisplayTitle(entry, t, bots);
   const canInteract = !disabled && (entry.selectable || (checked && allowUncheck));
   const unsupported = !entry.selectable && !checked;
 

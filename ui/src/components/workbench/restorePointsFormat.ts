@@ -4,7 +4,6 @@
 import type {
   RestorePointEntry,
   RestorePointKind,
-  RestorePointTargetDescriptor,
 } from './restorePointsApi';
 
 type Translate = (key: string, opts?: Record<string, unknown>) => string;
@@ -83,28 +82,10 @@ export function formatRestorePointTime(
   }
 }
 
-function formatDescriptorLabel(
-  descriptor: RestorePointTargetDescriptor,
-  nestedTarget: RestorePointTargetDescriptor | null | undefined,
-  locale: string,
-  t: Translate,
-  nowMs: number,
-): string {
-  if (descriptor.label && descriptor.label.trim()) {
-    return descriptor.label.trim();
-  }
-  const time = formatRestorePointTime(descriptor.created_at, locale, t, nowMs);
-  return formatStructuredKindLabel(descriptor.kind, time, nestedTarget, null, locale, t, nowMs);
-}
-
 function formatStructuredKindLabel(
   kind: RestorePointKind,
   time: string,
-  target: RestorePointTargetDescriptor | null | undefined,
-  nestedTarget: RestorePointTargetDescriptor | null | undefined,
-  locale: string,
   t: Translate,
-  nowMs: number,
 ): string {
   if (kind === 'manual') {
     return t('chat.restorePoints.defaultLabelManual', { time });
@@ -112,12 +93,7 @@ function formatStructuredKindLabel(
   if (kind === 'auto_before_edit') {
     return t('chat.restorePoints.defaultLabelBeforeEdit', { time });
   }
-  if (target) {
-    // One level of nested automatic descriptor is expanded; deeper names abbreviate by time.
-    const targetLabel = formatDescriptorLabel(target, nestedTarget, locale, t, nowMs);
-    return t('chat.restorePoints.defaultLabelBeforeReturn', { label: targetLabel, time });
-  }
-  return t('chat.restorePoints.defaultLabelBeforeReturnFallback', { time });
+  return t('chat.restorePoints.defaultLabelBeforeReturn', { time });
 }
 
 export function formatRestorePointLabel(
@@ -130,27 +106,20 @@ export function formatRestorePointLabel(
     return point.label.trim();
   }
   const time = formatRestorePointTime(point.created_at, locale, t, nowMs);
-  return formatStructuredKindLabel(
-    point.kind,
-    time,
-    point.label_params?.target ?? null,
-    point.label_params?.target_params ?? null,
-    locale,
-    t,
-    nowMs,
-  );
+  return formatStructuredKindLabel(point.kind, time, t);
 }
 
 /**
  * Row title without the timestamp (the timeline meta line already renders `time · tokens`).
  * Named points return the person's label; unnamed points use the short structured kind name
- * (`手动`, `改写前`, `回到「…」前`, `回到前`).
+ * (`手动`, `改写前`, `返回前`). Stored `label_params.target` on older points is ignored so
+ * automatic names never nest another point's name or duplicate timestamps.
  */
 export function formatRestorePointRowName(
   point: Pick<RestorePointEntry, 'kind' | 'label' | 'label_params' | 'created_at'>,
-  locale: string,
+  _locale: string,
   t: Translate,
-  nowMs: number = Date.now(),
+  _nowMs: number = Date.now(),
 ): string {
   if (point.label && point.label.trim()) {
     return point.label.trim();
@@ -161,18 +130,7 @@ export function formatRestorePointRowName(
   if (point.kind === 'auto_before_edit') {
     return t('chat.restorePoints.rowLabelBeforeEdit');
   }
-  const target = point.label_params?.target ?? null;
-  if (target) {
-    const targetLabel = formatDescriptorLabel(
-      target,
-      point.label_params?.target_params ?? null,
-      locale,
-      t,
-      nowMs,
-    );
-    return t('chat.restorePoints.rowLabelBeforeReturn', { label: targetLabel });
-  }
-  return t('chat.restorePoints.rowLabelBeforeReturnFallback');
+  return t('chat.restorePoints.rowLabelBeforeReturn');
 }
 
 export function formatRestorePointTokens(tokens: number, locale: string, t: Translate): string {

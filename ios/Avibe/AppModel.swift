@@ -152,6 +152,20 @@ struct RuntimeOpenAttempt: Equatable {
     /// remains visible until the user cancels or a later document arrives.
     var canResumeAutomaticBudget: Bool
     var isTakingLong: Bool
+    /// The instance's unauthenticated `/health` probe reported
+    /// `phase == "database_migrating"` while this open was taking long.
+    /// While true, the 60-second automatic budget is paused up to
+    /// `AppModel.runtimeOpenMigrationBudgetCeiling`.
+    var isDatabaseMigrating = false
+    /// Cumulative foreground time already spent in the migration extension
+    /// on this attempt (excluding any currently active span).
+    var migrationExtensionElapsed: Duration = .zero
+    /// Start of the active migration extension span on `runtimeOpenNow`.
+    var migrationExtensionStartedAt: Duration? = nil
+    /// A non-cached live navigation failed while the instance was migrating;
+    /// once `/health` stops reporting `database_migrating`, the attempt
+    /// reopens via `openRuntime`.
+    var liveNavigationFailedWhileMigrating = false
     /// avibe.bot lists the instance offline. Only a page shown uncovered
     /// from the cache keeps such an open (`.cachedOffline`); until that is
     /// decided the open waits, and any other outcome ends at the list.
@@ -254,6 +268,13 @@ final class AppModel: ObservableObject {
     /// cold cache on a cellular network) is never cut off before WebKit
     /// itself would give up on it.
     static let runtimeOpenAutomaticBudget: Duration = .seconds(60)
+    /// How often a slow runtime open probes `GET <origin>/health` to detect
+    /// a database migration (one probe in flight at a time).
+    static let runtimeOpenMigrationProbeInterval: Duration = .seconds(3)
+    /// Maximum foreground time a runtime open may stay extended while the
+    /// instance reports `phase == "database_migrating"`. Past this ceiling,
+    /// the open ends with the existing plain timeout behavior.
+    static let runtimeOpenMigrationBudgetCeiling: Duration = .seconds(30 * 60)
 
     private final class PendingSystemSchedule {
         let id: UUID
@@ -366,10 +387,14 @@ final class AppModel: ObservableObject {
     private let runtimeOpenTiming: any RuntimeOpenTiming
     private let runtimeOpenBudget: Duration
     private let runtimeOpenLongWait: Duration
+    private let runtimeOpenHealthProbe: any RuntimeOpenHealthProbing
     private let runtimeOpenNotificationCenter: NotificationCenter
     private var runtimeOpenLifecycleObservers: [NSObjectProtocol] = []
     private var runtimeOpenDeadlineTimer: (any RuntimeOpenTimer)?
     private var runtimeOpenLongWaitTimer: (any RuntimeOpenTimer)?
+    private var runtimeOpenHealthProbeTimer: (any RuntimeOpenTimer)?
+    private var runtimeOpenHealthProbeTask: Task<Void, Never>?
+    private var runtimeOpenHealthProbeToken: UUID?
     /// When the App went to the background, on `runtimeOpenTiming`'s clock;
     /// `nil` in the foreground. WebKit is suspended there, so the opening
     /// budget is not charged for that time. It starts `nil`: the App declares
@@ -887,6 +912,7 @@ final class AppModel: ObservableObject {
         runtimeOpenTiming: (any RuntimeOpenTiming)? = nil,
         runtimeOpenBudget: Duration = AppModel.runtimeOpenAutomaticBudget,
         runtimeOpenLongWait: Duration = .seconds(8),
+        runtimeOpenHealthProbe: (any RuntimeOpenHealthProbing)? = nil,
         runtimeOpenNotificationCenter: NotificationCenter = .default,
         badgeCenter: AppBadgeCentering? = nil,
         healthSync: HealthSyncCoordinator? = nil,
@@ -936,6 +962,7 @@ final class AppModel: ObservableObject {
         self.runtimeOpenTiming = runtimeOpenTiming ?? ContinuousRuntimeOpenTiming()
         self.runtimeOpenBudget = runtimeOpenBudget
         self.runtimeOpenLongWait = runtimeOpenLongWait
+        self.runtimeOpenHealthProbe = runtimeOpenHealthProbe ?? LiveRuntimeOpenHealthProbe()
         self.runtimeOpenNotificationCenter = runtimeOpenNotificationCenter
         nativeBadge = NativeBadge(center: badgeCenter ?? SystemAppBadgeCenter())
         sessionNotifications = SessionNotificationCleaner(
@@ -2488,6 +2515,15 @@ final class AppModel: ObservableObject {
         runtimeOpenDeadlineTimer = nil
         runtimeOpenLongWaitTimer?.cancel()
         runtimeOpenLongWaitTimer = nil
+        cancelRuntimeOpenHealthProbe()
+    }
+
+    private func cancelRuntimeOpenHealthProbe() {
+        runtimeOpenHealthProbeTimer?.cancel()
+        runtimeOpenHealthProbeTimer = nil
+        runtimeOpenHealthProbeToken = nil
+        runtimeOpenHealthProbeTask?.cancel()
+        runtimeOpenHealthProbeTask = nil
     }
 
     /// The clock every opening budget is measured on: `runtimeOpenTiming`'s
@@ -2512,16 +2548,86 @@ final class AppModel: ObservableObject {
         )
     }
 
-    private func scheduleRuntimeOpenTimers(attemptID: Int) {
-        cancelRuntimeOpenTimers()
+    private func migrationRemainingCeiling(
+        for attempt: RuntimeOpenAttempt,
+        at now: Duration
+    ) -> Duration {
+        let activeSpan: Duration
+        if attempt.isDatabaseMigrating,
+           let startedAt = attempt.migrationExtensionStartedAt
+        {
+            activeSpan = max(.zero, now - startedAt)
+        } else {
+            activeSpan = .zero
+        }
+        return max(
+            .zero,
+            Self.runtimeOpenMigrationBudgetCeiling
+                - (attempt.migrationExtensionElapsed + activeSpan)
+        )
+    }
+
+    private func canProbeRuntimeOpenMigration(
+        for attempt: RuntimeOpenAttempt
+    ) -> Bool {
+        guard runtimeOpenBackgroundedAt == nil, attempt.isTakingLong else {
+            return false
+        }
+        switch attempt.phase {
+        case .preparingRoute, .connecting, .loadingPage, .showingCached, .showingCachedLive:
+            break
+        case .authenticating, .awaitingUser, .cachedUnreachable, .cachedOffline,
+             .documentLoaded, .failed:
+            return false
+        }
+        return attempt.automaticStartedAt != nil || attempt.isDatabaseMigrating
+    }
+
+    private func scheduleRuntimeOpenTimers(
+        attemptID: Int,
+        probeNowIfTakingLong: Bool = false
+    ) {
+        runtimeOpenDeadlineTimer?.cancel()
+        runtimeOpenDeadlineTimer = nil
+        runtimeOpenLongWaitTimer?.cancel()
+        runtimeOpenLongWaitTimer = nil
         guard
             // The budget clock stands still in the background; the return
             // to the foreground schedules the remainder.
             runtimeOpenBackgroundedAt == nil,
             let attempt = runtimeOpenAttempt,
-            attempt.id == attemptID,
-            attempt.automaticStartedAt != nil
+            attempt.id == attemptID
         else {
+            cancelRuntimeOpenHealthProbe()
+            return
+        }
+        if attempt.isDatabaseMigrating {
+            let remainingCeiling = migrationRemainingCeiling(
+                for: attempt,
+                at: runtimeOpenNow
+            )
+            guard remainingCeiling > .zero else {
+                expireRuntimeOpenAttemptIfNeeded(attemptID: attemptID)
+                return
+            }
+            runtimeOpenDeadlineTimer = runtimeOpenTiming.schedule(
+                after: remainingCeiling
+            ) { [weak self] in
+                self?.expireRuntimeOpenAttemptIfNeeded(attemptID: attemptID)
+            }
+            if canProbeRuntimeOpenMigration(for: attempt) {
+                if probeNowIfTakingLong {
+                    startRuntimeOpenHealthProbeNow(attemptID: attemptID)
+                } else {
+                    scheduleNextRuntimeOpenHealthProbeIfIdle(attemptID: attemptID)
+                }
+            } else {
+                cancelRuntimeOpenHealthProbe()
+            }
+            return
+        }
+        guard attempt.automaticStartedAt != nil else {
+            cancelRuntimeOpenHealthProbe()
             return
         }
         let remaining = automaticRemaining(
@@ -2539,6 +2645,15 @@ final class AppModel: ObservableObject {
         }
 
         guard !attempt.isTakingLong else {
+            if canProbeRuntimeOpenMigration(for: attempt) {
+                if probeNowIfTakingLong {
+                    startRuntimeOpenHealthProbeNow(attemptID: attemptID)
+                } else {
+                    scheduleNextRuntimeOpenHealthProbeIfIdle(attemptID: attemptID)
+                }
+            } else {
+                cancelRuntimeOpenHealthProbe()
+            }
             return
         }
         let elapsed = runtimeOpenBudget - remaining
@@ -2566,21 +2681,200 @@ final class AppModel: ObservableObject {
         }
         attempt.isTakingLong = true
         runtimeOpenAttempt = attempt
+        startRuntimeOpenHealthProbeNow(attemptID: attemptID)
+    }
+
+    private func scheduleNextRuntimeOpenHealthProbeIfIdle(attemptID: Int) {
+        guard
+            runtimeOpenHealthProbeTask == nil,
+            runtimeOpenHealthProbeTimer == nil,
+            let attempt = runtimeOpenAttempt,
+            attempt.id == attemptID,
+            canProbeRuntimeOpenMigration(for: attempt)
+        else {
+            return
+        }
+        runtimeOpenHealthProbeTimer = runtimeOpenTiming.schedule(
+            after: Self.runtimeOpenMigrationProbeInterval
+        ) { [weak self] in
+            self?.runtimeOpenHealthProbeTimer = nil
+            self?.startRuntimeOpenHealthProbeNow(attemptID: attemptID)
+        }
+    }
+
+    private func startRuntimeOpenHealthProbeNow(attemptID: Int) {
+        guard
+            runtimeOpenHealthProbeTask == nil,
+            runtimeIdentity == attemptID,
+            let attempt = runtimeOpenAttempt,
+            attempt.id == attemptID,
+            canProbeRuntimeOpenMigration(for: attempt),
+            let origin = WebOrigin(
+                url: attempt.runtime.instance.url,
+                requiresHTTPS: false
+            )
+        else {
+            return
+        }
+        runtimeOpenHealthProbeTimer?.cancel()
+        runtimeOpenHealthProbeTimer = nil
+        let url = attempt.runtime.instance.url
+        let route = directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+        guard route != .unavailable else {
+            // The route is held or its port may be foreign: send nothing, keep
+            // the current migrating state, and try again on the next period.
+            scheduleNextRuntimeOpenHealthProbeIfIdle(attemptID: attemptID)
+            return
+        }
+        let probe = runtimeOpenHealthProbe
+        let token = UUID()
+        runtimeOpenHealthProbeToken = token
+        runtimeOpenHealthProbeTask = Task { @MainActor [weak self] in
+            let result = await probe.probe(instanceURL: url, route: route)
+            guard
+                let self,
+                !Task.isCancelled,
+                self.runtimeOpenHealthProbeToken == token
+            else {
+                return
+            }
+            self.runtimeOpenHealthProbeTask = nil
+            self.runtimeOpenHealthProbeToken = nil
+            self.applyRuntimeOpenHealthProbeResult(
+                result,
+                attemptID: attemptID,
+                instanceOrigin: origin
+            )
+        }
+    }
+
+    private func applyRuntimeOpenHealthProbeResult(
+        _ result: RuntimeOpenHealthProbeResult,
+        attemptID: Int,
+        instanceOrigin: WebOrigin
+    ) {
+        guard
+            !expireRuntimeOpenAttemptIfNeeded(attemptID: attemptID),
+            runtimeIdentity == attemptID,
+            var attempt = runtimeOpenAttempt,
+            attempt.id == attemptID,
+            WebOrigin(url: attempt.runtime.instance.url, requiresHTTPS: false) == instanceOrigin,
+            sessionCoordinator.keepsSelectedRuntime(attempt.runtime),
+            canProbeRuntimeOpenMigration(for: attempt)
+        else {
+            return
+        }
+        let now = runtimeOpenNow
+        switch result {
+        case .migrating:
+            if !attempt.isDatabaseMigrating {
+                let remainingCeiling = migrationRemainingCeiling(for: attempt, at: now)
+                guard remainingCeiling > .zero else {
+                    scheduleNextRuntimeOpenHealthProbeIfIdle(attemptID: attemptID)
+                    return
+                }
+                let remainingBudget = automaticRemaining(for: attempt, at: now)
+                guard remainingBudget > .zero else {
+                    expireRuntimeOpenAttemptIfNeeded(attemptID: attemptID)
+                    return
+                }
+                attempt.remainingAutomaticBudget = remainingBudget
+                attempt.automaticStartedAt = nil
+                attempt.isDatabaseMigrating = true
+                attempt.migrationExtensionStartedAt = now
+                attempt.deadline = now + remainingCeiling
+                runtimeOpenAttempt = attempt
+                scheduleRuntimeOpenTimers(attemptID: attemptID)
+            } else {
+                scheduleNextRuntimeOpenHealthProbeIfIdle(attemptID: attemptID)
+            }
+        case .notMigrating:
+            if attempt.isDatabaseMigrating {
+                if let startedAt = attempt.migrationExtensionStartedAt {
+                    attempt.migrationExtensionElapsed += max(.zero, now - startedAt)
+                }
+                attempt.migrationExtensionStartedAt = nil
+                attempt.isDatabaseMigrating = false
+                let needsLiveReopen = attempt.liveNavigationFailedWhileMigrating
+                attempt.liveNavigationFailedWhileMigrating = false
+                if needsLiveReopen {
+                    runtimeOpenAttempt = attempt
+                    if openRuntime(attempt.runtime) {
+                        return
+                    }
+                    guard let current = runtimeOpenAttempt, current.id == attemptID else {
+                        return
+                    }
+                    attempt = current
+                }
+                guard attempt.remainingAutomaticBudget > .zero else {
+                    attempt.automaticStartedAt = now
+                    attempt.deadline = now
+                    runtimeOpenAttempt = attempt
+                    expireRuntimeOpenAttemptIfNeeded(attemptID: attemptID)
+                    return
+                }
+                attempt.automaticStartedAt = now
+                attempt.deadline = now + attempt.remainingAutomaticBudget
+                runtimeOpenAttempt = attempt
+                scheduleRuntimeOpenTimers(attemptID: attemptID)
+            } else {
+                scheduleNextRuntimeOpenHealthProbeIfIdle(attemptID: attemptID)
+            }
+        case .unknown:
+            // Transient transport/tunnel/timeout failure (no parsed JSON HTTP
+            // answer from the origin): keep the current state (stay migrating
+            // without reopening, or stay non-migrating with the existing 60 s
+            // budget) and schedule the next probe.
+            scheduleNextRuntimeOpenHealthProbeIfIdle(attemptID: attemptID)
+        }
+    }
+
+    private func endRuntimeOpenMigrationExtensionForAuth(attemptID: Int) {
+        cancelRuntimeOpenHealthProbe()
+        guard var attempt = runtimeOpenAttempt,
+              attempt.id == attemptID,
+              attempt.isDatabaseMigrating
+        else {
+            return
+        }
+        let now = runtimeOpenNow
+        if let startedAt = attempt.migrationExtensionStartedAt {
+            attempt.migrationExtensionElapsed += max(.zero, now - startedAt)
+        }
+        attempt.migrationExtensionStartedAt = nil
+        attempt.isDatabaseMigrating = false
+        attempt.liveNavigationFailedWhileMigrating = false
+        attempt.automaticStartedAt = now
+        attempt.deadline = now + attempt.remainingAutomaticBudget
+        runtimeOpenAttempt = attempt
+        scheduleRuntimeOpenTimers(attemptID: attemptID)
     }
 
     @discardableResult
     private func expireRuntimeOpenAttemptIfNeeded(attemptID: Int) -> Bool {
         guard
             let attempt = runtimeOpenAttempt,
-            attempt.id == attemptID,
-            attempt.automaticStartedAt != nil
+            attempt.id == attemptID
         else {
             return false
         }
-        guard automaticRemaining(for: attempt, at: runtimeOpenNow) <= .zero else {
-            return false
+        let expiredByMigrationCeiling: Bool
+        if attempt.isDatabaseMigrating {
+            guard migrationRemainingCeiling(for: attempt, at: runtimeOpenNow) <= .zero else {
+                return false
+            }
+            expiredByMigrationCeiling = true
+        } else {
+            guard attempt.automaticStartedAt != nil,
+                  automaticRemaining(for: attempt, at: runtimeOpenNow) <= .zero
+            else {
+                return false
+            }
+            expiredByMigrationCeiling = false
         }
-        if revertTunnelOnlyIfUnreachable(attemptID: attemptID)
+        if !expiredByMigrationCeiling,
+           revertTunnelOnlyIfUnreachable(attemptID: attemptID)
             || revertDirectOnlyIfListenerDown(attemptID: attemptID)
             || fallBackFromListener(attemptID: attemptID, reason: .openTimedOut)
         {
@@ -2698,6 +2992,11 @@ final class AppModel: ObservableObject {
         }
         attempt.phase = phase
         runtimeOpenAttempt = attempt
+        if phase == .authenticating {
+            endRuntimeOpenMigrationExtensionForAuth(attemptID: attemptID)
+        } else if canProbeRuntimeOpenMigration(for: attempt) {
+            scheduleNextRuntimeOpenHealthProbeIfIdle(attemptID: attemptID)
+        }
     }
 
     private func pauseRuntimeOpenBudget(
@@ -2708,10 +3007,20 @@ final class AppModel: ObservableObject {
         guard var attempt = runtimeOpenAttempt, attempt.id == attemptID else {
             return
         }
-        attempt.remainingAutomaticBudget = automaticRemaining(
-            for: attempt,
-            at: runtimeOpenNow
-        )
+        let now = runtimeOpenNow
+        if attempt.isDatabaseMigrating {
+            if let startedAt = attempt.migrationExtensionStartedAt {
+                attempt.migrationExtensionElapsed += max(.zero, now - startedAt)
+            }
+            attempt.migrationExtensionStartedAt = nil
+            attempt.isDatabaseMigrating = false
+            attempt.liveNavigationFailedWhileMigrating = false
+        } else {
+            attempt.remainingAutomaticBudget = automaticRemaining(
+                for: attempt,
+                at: now
+            )
+        }
         attempt.automaticStartedAt = nil
         attempt.deadline = nil
         attempt.canResumeAutomaticBudget = canResume
@@ -2727,6 +3036,9 @@ final class AppModel: ObservableObject {
         }
         guard attempt.canResumeAutomaticBudget else {
             return false
+        }
+        guard !attempt.isDatabaseMigrating else {
+            return true
         }
         guard attempt.automaticStartedAt == nil else {
             return true
@@ -2972,9 +3284,14 @@ final class AppModel: ObservableObject {
         attempt.remainingAutomaticBudget = runtimeOpenBudget
         attempt.canResumeAutomaticBudget = true
         attempt.isTakingLong = false
+        attempt.isDatabaseMigrating = false
+        attempt.migrationExtensionElapsed = .zero
+        attempt.migrationExtensionStartedAt = nil
+        attempt.liveNavigationFailedWhileMigrating = false
         attempt.automaticStartedAt = now
         attempt.deadline = now + runtimeOpenBudget
         runtimeOpenAttempt = attempt
+        cancelRuntimeOpenHealthProbe()
         scheduleRuntimeOpenTimers(attemptID: attemptID)
     }
 
@@ -3211,6 +3528,15 @@ final class AppModel: ObservableObject {
                 let revertible = !isAuthenticationDestination(event.destination)
                     && attempt.phase != .authenticating
                     && attempt.phase != .awaitingUser
+                if attempt.isDatabaseMigrating, revertible {
+                    // WKWebView's own 60 s request timeout can fire while the
+                    // instance is still migrating. Keep the migrating open
+                    // alive up to the ceiling and reopen through `openRuntime`
+                    // once `/health` stops reporting `database_migrating`.
+                    attempt.liveNavigationFailedWhileMigrating = true
+                    runtimeOpenAttempt = attempt
+                    return
+                }
                 finishRuntimeOpenAutomaticBudget(
                     phase: .failed,
                     attemptID: attemptID
@@ -3859,7 +4185,10 @@ final class AppModel: ObservableObject {
         guard let attemptID = runtimeOpenAttempt?.id else {
             return
         }
-        scheduleRuntimeOpenTimers(attemptID: attemptID)
+        scheduleRuntimeOpenTimers(
+            attemptID: attemptID,
+            probeNowIfTakingLong: true
+        )
     }
 
     /// How long after a return the quiet read starts: what brought the App

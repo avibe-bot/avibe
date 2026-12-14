@@ -8,6 +8,7 @@ use iroh::{
 use serde::Serialize;
 use std::{
     future::poll_fn,
+    net::IpAddr,
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -41,12 +42,32 @@ fn family(addr: &TransportAddr) -> (usize, &'static str) {
         _ => (3, "unknown"),
     }
 }
-fn scope(addr: &TransportAddr) -> Option<&'static str> {
-    use std::net::IpAddr;
-    let TransportAddr::Ip(sock) = addr else {
-        return None;
+fn remote_ip(addr: &TransportAddr) -> Option<IpAddr> {
+    match addr {
+        TransportAddr::Ip(sock) => Some(sock.ip().to_canonical()),
+        _ => None,
+    }
+}
+
+fn eligible_link(interface: &netdev::Interface) -> bool {
+    const EXCLUDED: &[&str] = &[
+        "utun", "ipsec", "ppp", "tun", "tap", "wg", "gif", "stf", "awdl", "llw",
+    ];
+    let excluded = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        EXCLUDED.iter().any(|prefix| name.starts_with(prefix))
     };
-    let local = match sock.ip().to_canonical() {
+    interface.is_up()
+        && interface.is_running()
+        && !interface.is_loopback()
+        && !interface.is_point_to_point()
+        && !excluded(&interface.name)
+        // On Windows the adapter name is a GUID, not the connection name.
+        && (!cfg!(windows) || !interface.friendly_name.as_deref().is_some_and(excluded))
+}
+
+fn scope(remote: IpAddr, interfaces: impl FnOnce() -> Vec<netdev::Interface>) -> &'static str {
+    let local = match remote {
         IpAddr::V4(ip) => {
             ip.is_private()
                 || ip.is_link_local()
@@ -54,13 +75,37 @@ fn scope(addr: &TransportAddr) -> Option<&'static str> {
         }
         IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
     };
-    Some(if local { "local" } else { "global" })
+    if local {
+        return "local";
+    }
+    // The minimum masks ensure both ends share the same unicast address class.
+    match remote {
+        IpAddr::V6(ip) if ip.octets()[0] >> 5 != 1 => return "global", // outside 2000::/3
+        IpAddr::V4(ip) if matches!(ip.octets()[0], 0 | 127 | 224..=255) => return "global",
+        _ => {}
+    }
+    let on_link = interfaces().iter().any(|interface| {
+        eligible_link(interface)
+            && match remote {
+                IpAddr::V6(ip) => interface
+                    .ipv6
+                    .iter()
+                    .any(|net| net.prefix_len() >= 48 && net.contains(&ip)),
+                IpAddr::V4(ip) => interface
+                    .ipv4
+                    .iter()
+                    .any(|net| net.prefix_len() >= 16 && net.contains(&ip)),
+            }
+    });
+    if on_link { "local" } else { "global" }
 }
 
 #[derive(Clone, Serialize)]
 struct DeviceSample {
     peer: String,
     epoch: u64,
+    #[serde(skip)]
+    remote_ip: Option<IpAddr>,
     scope: Option<&'static str>,
     rtt_ms: Option<u64>,
 }
@@ -85,10 +130,19 @@ pub(super) enum Queued {
 }
 impl Queued {
     pub(super) fn take(self) -> Report {
-        match self {
+        let mut report = match self {
             Self::Sample(slot) => slot.lock().unwrap().take().expect("queued measurement"),
             Self::Close(report) => report,
+        };
+        // Enumerate only for measurements the writer actually consumes, after
+        // releasing the sample lock and off the QUIC connection's task.
+        if let Some(device) = &mut report.device {
+            device.scope = device
+                .remote_ip
+                .take()
+                .map(|ip| scope(ip, || tokio::task::block_in_place(netdev::get_interfaces)));
         }
+        report
     }
 }
 pub(super) fn queue(limit: usize) -> (mpsc::Sender<Queued>, mpsc::Receiver<Queued>) {
@@ -148,6 +202,32 @@ mod output_tests {
             partial: false,
             families,
         }
+    }
+
+    // The writer now defers classification; neither a pending nor a drained
+    // sample may expose the address or add a key to the strict v2 schema.
+    #[test]
+    fn queued_device_emits_only_the_scope_of_the_selected_address() {
+        let mut report = measurement(1, "close", 0);
+        report.selected = "ipv6";
+        report.device = Some(DeviceSample {
+            peer: "key".into(),
+            epoch: 1,
+            remote_ip: Some("fd00::42".parse().unwrap()),
+            scope: None,
+            rtt_ms: Some(3),
+        });
+        assert!(
+            serde_json::to_value(&report)
+                .unwrap()
+                .get("remote_ip")
+                .is_none()
+        );
+        let wire = serde_json::to_value(Queued::Close(report).take().device).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"peer":"key", "epoch":1, "scope":"local", "rtt_ms":3})
+        );
     }
 
     #[test]
@@ -241,17 +321,84 @@ fn scope_matches_device_address_classes() {
         ("[::ffff:192.168.1.2]:9", "local"),
         ("[2001:db8::1]:9", "global"),
     ] {
-        assert_eq!(
-            scope(&TransportAddr::Ip(host.parse().unwrap())),
-            Some(expected)
-        );
+        let ip = remote_ip(&TransportAddr::Ip(host.parse().unwrap())).unwrap();
+        assert_eq!(scope(ip, Vec::new), expected, "{host}");
     }
     assert_eq!(
-        scope(&TransportAddr::Relay(
+        remote_ip(&TransportAddr::Relay(
             "https://relay.invalid/".parse().unwrap()
         )),
         None
     );
+}
+
+#[cfg(test)]
+fn active_link() -> netdev::Interface {
+    use netdev::interface::flags;
+    let mut link = netdev::Interface::dummy();
+    link.name = "en0".into();
+    link.flags = flags::IFF_UP as u32;
+    #[cfg(unix)]
+    {
+        link.flags |= flags::IFF_RUNNING as u32;
+    }
+    link
+}
+
+#[cfg(test)]
+#[test]
+fn scope_requires_an_eligible_on_link_prefix() {
+    use netdev::interface::flags;
+    let peer = "2001:db8:1:2::42".parse().unwrap();
+    let mut link = active_link();
+    link.ipv6.push("2001:db8:1:2::1/64".parse().unwrap());
+    assert_eq!(scope(peer, || vec![link.clone()]), "local");
+    let other = "2001:db8:1:3::42".parse().unwrap();
+    assert_eq!(scope(other, || vec![link.clone()]), "global");
+    for name in [
+        "utun0", "ipsec0", "ppp0", "tun0", "tap0", "wg0", "gif0", "stf0", "awdl0", "llw0",
+    ] {
+        let mut tunnel = link.clone();
+        tunnel.name = name.into();
+        assert_eq!(scope(peer, || vec![tunnel]), "global", "{name}");
+    }
+    #[cfg(unix)]
+    let not_running = link.flags & !(flags::IFF_RUNNING as u32);
+    for flags in [
+        link.flags | flags::IFF_POINTOPOINT as u32,
+        link.flags | flags::IFF_LOOPBACK as u32,
+        link.flags & !(flags::IFF_UP as u32),
+        #[cfg(unix)]
+        not_running,
+    ] {
+        let mut invalid = link.clone();
+        invalid.flags = flags;
+        assert_eq!(scope(peer, || vec![invalid]), "global", "flags={flags}");
+    }
+    link.ipv6 = vec!["2001:db8:1:2::1/47".parse().unwrap()];
+    assert_eq!(scope(peer, || vec![link.clone()]), "global");
+    let mut non_unicast = active_link();
+    non_unicast.ipv6.push("ff02::1/64".parse().unwrap());
+    assert_eq!(
+        scope("ff02::2".parse().unwrap(), || vec![non_unicast]),
+        "global"
+    );
+    link.name = "bridge0".into();
+    link.ipv6.push("2001:db8:1::1/48".parse().unwrap());
+    assert_eq!(scope(peer, || vec![link]), "local");
+}
+
+#[cfg(test)]
+#[test]
+fn scope_matches_public_ipv4_only_on_link() {
+    let peer = "203.0.113.42".parse().unwrap();
+    let other = "203.1.113.42".parse().unwrap();
+    let mut link = active_link();
+    link.ipv4.push("203.0.113.1/15".parse().unwrap());
+    assert_eq!(scope(peer, || vec![link.clone()]), "global");
+    link.ipv4.push("203.0.113.1/16".parse().unwrap());
+    assert_eq!(scope(other, || vec![link.clone()]), "global");
+    assert_eq!(scope(peer, || vec![link]), "local");
 }
 
 #[cfg(test)]
@@ -272,6 +419,7 @@ impl Observer {
             device: epoch.map(|epoch| DeviceSample {
                 peer: conn.remote_id().to_string(),
                 epoch,
+                remote_ip: None,
                 scope: None,
                 rtt_ms: None,
             }),
@@ -318,7 +466,7 @@ impl Observer {
             PathEvent::Selected { remote_addr, .. } => {
                 self.selected = family(&remote_addr).1;
                 if let Some(d) = &mut self.device {
-                    d.scope = scope(&remote_addr);
+                    d.remote_ip = remote_ip(&remote_addr);
                     d.rtt_ms = None; // A selection event alone has no RTT sample.
                 }
             }
@@ -343,7 +491,7 @@ impl Observer {
             if p.is_selected() {
                 selected = Some(name);
                 if let Some(d) = &mut self.device {
-                    d.scope = scope(p.remote_addr());
+                    d.remote_ip = remote_ip(p.remote_addr());
                     d.rtt_ms = u64::try_from(stats.rtt.as_millis()).ok();
                 }
             }
@@ -354,7 +502,7 @@ impl Observer {
             Report {
                 device: self.device.clone().map(|mut d| {
                     if selected == "unknown" {
-                        d.scope = None;
+                        d.remote_ip = None;
                         d.rtt_ms = None;
                     }
                     d

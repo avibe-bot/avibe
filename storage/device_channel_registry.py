@@ -21,6 +21,7 @@ from storage import device_registry
 from storage.db import get_cached_sqlite_engine
 from storage.models import (
     device_channel_codes as codes, device_channel_links as links, device_channel_digests as digests,
+    device_channel_link_kinds as link_kinds,
     device_channel_observations as observations, remote_device_sessions as sessions,
 )
 
@@ -221,6 +222,31 @@ def active_link_idle_cutoff_locked(conn, *, instance_id, binding, owner_subject,
     return next((r['last_seen'] + IDLE for r in rows if r['link_state'] == 'usable'), None)
 
 
+def _admission_kind(device_kind):
+    return 'link' if device_kind == 'iphone_app' else 'link:' + device_kind
+
+
+def _link_kind(conn, row):
+    if row['link_state'] != 'usable':
+        return None
+    try:
+        device_kind = conn.scalar(select(link_kinds.c.device_kind).where(
+            link_kinds.c.binding == row['binding'],
+            link_kinds.c.subject == row['subject'],
+            link_kinds.c.device_id == row['device_id'],
+            link_kinds.c.link_epoch == row['epoch'],
+        ))
+    except DBAPIError as exc:
+        if (
+            not isinstance(exc.orig, sqlite3.OperationalError)
+            or str(exc.orig) != 'no such table: device_channel_link_kinds'
+        ):
+            raise
+        # Released v1 registries predate kind metadata and contain only iPhone links.
+        device_kind = None
+    return device_kind or 'iphone_app'
+
+
 def known_code(conn, raw, now, kind='link'):
     row = conn.execute(select(codes).where(codes.c.digest == digest(raw), codes.c.kind == kind,
                                           codes.c.expires_at > now)).mappings().first()
@@ -241,7 +267,7 @@ def settings_writer():
         yield conn
 
 
-def known_device(conn, credential, now):
+def known_device(conn, credential, now, *, expected_kind=None):
     key = digest(credential)
     rows = read_links(conn, links.c.credential_hash == key, now)
     if not rows:
@@ -259,6 +285,11 @@ def known_device(conn, credential, now):
         raise MobileError('instance_eligibility_unavailable', 503)
     if row['link_state'] != 'usable':
         raise MobileError('link_revoked', 403)
+    if expected_kind is not None:
+        device_kind = _link_kind(conn, row)
+        if device_kind != expected_kind:
+            raise MobileError('device_kind_mismatch', 403)
+        row = {**row, 'device_kind': device_kind}
     return row
 
 
@@ -274,14 +305,14 @@ def require_owner(row, owner):
         raise MobileError('instance_not_eligible', 403)
 
 
-def issuer(conn, binding, subject, sid, now):
+def issuer(conn, binding, subject, sid, now, *, device_kind='iphone_app'):
     from storage.models import state_meta
     from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
     if not sid or not subject or device_registry.binding_retired(conn, binding):
         raise MobileError('instance_not_eligible', 403)
     row = conn.execute(select(sessions).where(
         sessions.c.session_id == sid, sessions.c.binding == binding, sessions.c.subject == subject,
-        sessions.c.kind == 'iphone_app', sessions.c.identity_source == 'installation', sessions.c.cookie_exp > now,
+        sessions.c.kind == device_kind, sessions.c.identity_source == 'installation', sessions.c.cookie_exp > now,
         sessions.c.expires_at > now, ~select(state_meta.c.key).where(
             state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + sid).exists())).mappings().first()
     if not row:
@@ -289,19 +320,22 @@ def issuer(conn, binding, subject, sid, now):
     return row
 
 
-def issue(conn, owner, subject, sid, now, *, challenge=None, consent=None, rotate=False):
-    installation = issuer(conn, owner.binding, subject, sid, now)
+def issue(conn, owner, subject, sid, now, *, challenge=None, consent=None, rotate=False,
+          device_kind='iphone_app'):
+    installation = issuer(conn, owner.binding, subject, sid, now, device_kind=device_kind)
     device = installation['device_id']
     link_scope = scoped(links, owner, device, link_subject=subject)
     rows = read_links(conn, link_scope, now)
     link = rows[0] if rows else None
     if link and link['link_state'] == 'indeterminate':
         raise MobileError('instance_eligibility_unavailable', 503)
+    if link and link['link_state'] == 'usable' and device_kind != 'iphone_app' and _link_kind(conn, link) != device_kind:
+        raise MobileError('device_kind_mismatch', 403)
     if link and link['link_state'] == 'idle-expired':
         revoke(conn, link_scope, now)
     if link and link['link_state'] != 'usable':
         link = None
-    kind = 'link' if consent is None else 'consent'
+    kind = _admission_kind(device_kind) if consent is None else 'consent'
     key = and_(codes.c.issuer_sid == sid, codes.c.kind == kind)
     recent = conn.execute(select(codes.c.window_start, codes.c.issued).where(key)).first()
     window, count = (recent if recent and recent.window_start > now - 60 else (now, 0))
@@ -337,8 +371,21 @@ def _consume(conn, code):
     conn.execute(codes.update().where(codes.c.digest == code['digest']).values(digest=None))
 
 
-def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False):
-    code = known_code(conn, code_value, now)
+def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False,
+                    device_kind='iphone_app'):
+    try:
+        code = known_code(conn, code_value, now, kind=_admission_kind(device_kind))
+    except MobileError as error:
+        if error.code != 'device_unauthorized':
+            raise
+        mismatched = conn.scalar(select(codes.c.digest).where(
+            codes.c.digest == digest(code_value),
+            codes.c.expires_at > now,
+            codes.c.kind.like('link%'),
+        ))
+        if mismatched is not None:
+            raise MobileError('device_kind_mismatch', 403) from None
+        raise
     candidate_digest = digest(candidate)
     challenge = base64.urlsafe_b64encode(bytes.fromhex(candidate_digest)).decode().rstrip('=')
     if not isinstance(code['challenge'], str) or not TOKEN.fullmatch(code['challenge']):
@@ -355,7 +402,7 @@ def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False):
             raise MobileError('link_exists', 409)
         # Authenticate the prior bearer, then let the common reader classify
         # this saved admission's expected epoch on the same snapshot.
-        active = known_device(conn, prior, now)
+        active = known_device(conn, prior, now, expected_kind=device_kind)
         exact, = read_links(conn, links.c.credential_hash == expected, now, expected_epoch=code['epoch'])
         if exact['link_state'] == 'indeterminate':
             raise MobileError('instance_eligibility_unavailable', 503)
@@ -372,22 +419,28 @@ def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False):
     return code, candidate_digest
 
 
-def redeem(conn, owner, code_value, candidate, prior, now):
-    code, candidate_digest = precheck_redeem(conn, code_value, candidate, prior, now)
-    return _install_link(conn, owner, code, candidate_digest, now)
+def redeem(conn, owner, code_value, candidate, prior, now, *, device_kind='iphone_app'):
+    code, candidate_digest = precheck_redeem(
+        conn, code_value, candidate, prior, now, device_kind=device_kind,
+    )
+    return _install_link(conn, owner, code, candidate_digest, now, device_kind=device_kind)
 
 
-def _install_link(conn, owner, code, candidate_digest, now):
+def _install_link(conn, owner, code, candidate_digest, now, *, device_kind='iphone_app'):
     require_pairing(code, owner)
     subject = code['subject']
-    installation = issuer(conn, owner.binding, subject, code['issuer_sid'], now)
-    if installation['device_id'] != code['device_id']:
+    installation = issuer(
+        conn, owner.binding, subject, code['issuer_sid'], now, device_kind=device_kind,
+    )
+    if installation['device_id'] != code['device_id'] or installation['kind'] != device_kind:
         raise MobileError('device_unauthorized', 401)
     key = scoped(links, owner, installation['device_id'], link_subject=subject)
     current = read_links(conn, key, now, expected_epoch=code['epoch'] if code['prior_digest'] is not None else _UNSPECIFIED)
     old = current[0] if current else None
     if old and old['link_state'] == 'indeterminate':
         raise MobileError('instance_eligibility_unavailable', 503)
+    if old and old['link_state'] == 'usable' and device_kind != 'iphone_app' and _link_kind(conn, old) != device_kind:
+        raise MobileError('device_kind_mismatch', 403)
     if old and old['link_state'] == 'idle-expired':
         raise MobileError('device_revoked', 403)
     if old and old['link_state'] == 'ended':
@@ -408,6 +461,18 @@ def _install_link(conn, owner, code, candidate_digest, now):
                       poll_id=None, poll_until=None, **common)
         stmt = insert(links).values(binding=owner.binding, subject=subject, device_id=installation['device_id'], **values)
         conn.execute(stmt.on_conflict_do_update(index_elements=['binding','subject','device_id'], set_=values))
+    if device_kind != 'iphone_app':
+        kind_row = insert(link_kinds).values(
+            binding=owner.binding,
+            subject=subject,
+            device_id=installation['device_id'],
+            link_epoch=epoch,
+            device_kind=device_kind,
+        )
+        conn.execute(kind_row.on_conflict_do_update(
+            index_elements=['binding', 'subject', 'device_id'],
+            set_={'link_epoch': epoch, 'device_kind': device_kind},
+        ))
     conn.execute(digests.update().where(digests.c.digest == candidate_digest).values(state='installed'))
     if active:
         conn.execute(digests.update().where(digests.c.digest == old['credential_hash']).values(state='retired'))

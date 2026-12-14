@@ -30,6 +30,7 @@ import {
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { useBots } from '@/context/BotsContext';
 import { InfoHint } from '@/components/ui/info-hint';
 import { SegmentedRadio } from '@/components/ui/segmented';
 import { Textarea } from '@/components/ui/textarea';
@@ -209,7 +210,8 @@ const DesktopSessionChip: React.FC<{
   onRemove: (sessionId: string) => void;
 }> = ({ entry, disabled, onRemove }) => {
   const { t } = useTranslation();
-  const title = sessionDisplayTitle(entry, t);
+  const bots = useBots();
+  const title = sessionDisplayTitle(entry, t, bots);
   const origin = sessionContextLabel(entry, t);
   const eligible = isEntryEligible(entry);
   const tooltip = origin ? t('settings.experimental.sourceFilter.scope.metaPair', { origin, time: entry.id }) : entry.id;

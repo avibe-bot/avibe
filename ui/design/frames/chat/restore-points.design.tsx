@@ -40,7 +40,7 @@ const phone = (height = IPHONE_17_PRO.height) => ({ ...IPHONE_17_PRO, height });
 
 const SESSION_POINTS: RestorePointEntry[] = [
   { id: 'pt_01', label: null, created_at: at(18), kind: 'auto_before_edit', version_id: 'ver_01', tokens: 52_000, bytes: 420_000, current: true },
-  { id: 'pt_02', label: '对比表定稿', created_at: at(115), kind: 'manual', version_id: 'ver_02', tokens: 49_000, bytes: 390_000, current: false },
+  { id: 'pt_02', label: '三家文档平台免费额度与突发限流对比表定稿（含并发指标与重试策略整理）', created_at: at(115), kind: 'manual', version_id: 'ver_02', tokens: 49_000, bytes: 390_000, current: false },
   { id: 'pt_03', label: null, created_at: at(280), kind: 'auto_before_edit', version_id: 'ver_03', tokens: 46_000, bytes: 370_000, current: false },
   { id: 'pt_04', label: null, created_at: at(358), kind: 'manual', version_id: 'ver_04', tokens: 44_000, bytes: 350_000, current: false },
   { id: 'pt_05', label: null, created_at: at(24 * 60 + 50), kind: 'manual', version_id: 'ver_05', tokens: 41_000, bytes: 330_000, current: false },
@@ -302,13 +302,13 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'desktop-points-return',
-    title: '桌面 · 存档点时间线面板（开放返回后：悬停一行出现「回到这里」）',
+    title: '桌面 · 存档点时间线面板（开放返回后：悬停长名称行出现「回到这里」，不挤压行布局）',
     width: 1440,
     height: 900,
     status: 'proposed',
     route: `/chat/${SES_MAIN}?panel=restore-points`,
     fixtures: activeReturnFixtures,
-    hover: '[data-rp-row="pt_05"]',
+    hover: '[data-rp-row="pt_02"]',
     render: chatDesktop,
   },
   {

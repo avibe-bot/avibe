@@ -21,7 +21,7 @@ import type { ContextEditPlan } from '@/components/settings/experimental/context
 import { frames, type FrameSpec } from '../../frame';
 import { DesktopScreen } from '../../shell/DesktopScreen';
 import { PhoneScreen } from '../../shell/PhoneScreen';
-import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, session } from '../../shell/fixtures';
+import { demoBots, demoProjects, demoSessions, IPHONE_17_PRO, mainBot, session } from '../../shell/fixtures';
 import {
   agentSays,
   chatFixtures,
@@ -35,6 +35,7 @@ const phone = (height = IPHONE_17_PRO.height) => ({ ...IPHONE_17_PRO, height });
 
 const SESSION_ID = 'sesc0m8p2r4x1k';
 const RUNNING_SESSION_ID = 'sesq4n7v2m9k3p';
+const BOT_SESSION_ID = mainBot.session_id;
 const BASE_HEAD = 'head_demo_001';
 
 // 17 built-in read-only rules for an ordinary Web Vibey Session (synthetic data only).
@@ -335,15 +336,17 @@ const DEMO_PLAN: ContextEditPlan = {
 
 function editorFixtures(
   detail: ContextRewriteDetailResponse,
-  options: { running?: boolean; saveEnabled?: boolean; restorePointsEnabled?: boolean } = {},
+  options: { running?: boolean; saveEnabled?: boolean; restorePointsEnabled?: boolean; botConversation?: boolean } = {},
 ) {
-  const sid = options.running ? RUNNING_SESSION_ID : SESSION_ID;
-  const title = options.running ? '定价对比整理' : '竞品调研';
+  const sid = options.botConversation ? BOT_SESSION_ID : options.running ? RUNNING_SESSION_ID : SESSION_ID;
+  const title = options.botConversation ? '' : options.running ? '定价对比整理' : '竞品调研';
   const restorePointsEnabled = options.restorePointsEnabled ?? true;
   const saveEnabled = restorePointsEnabled ? (options.saveEnabled ?? false) : false;
   return settingsFixtures({
     '/api/settings/experimental/context-rewrite': { enabled: true },
-    [`/api/sessions/${sid}`]: session(sid, 'proj_avibe', title),
+    [`/api/sessions/${sid}`]: options.botConversation
+      ? session(sid, 'proj_avibe', '', { project_id: null, scope_id: null })
+      : session(sid, 'proj_avibe', title),
     [`POST /api/sessions/${sid}/context-rewrite/list`]: options.running
       ? new Response(JSON.stringify({ ok: false, code: 'busy' }), {
         status: 409,
@@ -360,7 +363,7 @@ function editorFixtures(
       restore_points_enabled: restorePointsEnabled,
       save_enabled: saveEnabled,
     },
-  });
+  }, options.botConversation ? { bots: [{ ...mainBot, display_name: '奶酪包' }] } : undefined);
 }
 
 const pickerFixtures = settingsFixtures({
@@ -402,7 +405,7 @@ const pickerFixtures = settingsFixtures({
       },
       {
         id: 'ses_main',
-        title: '奶酪包',
+        title: '',
         backend: 'vibey',
         agent_name: 'main',
         kind: 'bot',
@@ -419,7 +422,7 @@ const pickerFixtures = settingsFixtures({
     ],
     next_page: null,
   },
-});
+}, { bots: [{ ...mainBot, display_name: '奶酪包' }] });
 
 const editedAsk1 = userSays('查一下 CloudDoc API 的免费版额度，顺便确认新注册团队的试用期是几天。', 20);
 const editedReply1 = {
@@ -661,6 +664,20 @@ const designFrames: FrameSpec[] = frames([
     ),
   },
   {
+    name: 'desktop-context-bot',
+    title: '桌面 · 上下文改写 · 伙伴对话头部显示伙伴名称（非 #s_main）',
+    width: 1440,
+    height: 900,
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${BOT_SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT, { botConversation: true, restorePointsEnabled: true, saveEnabled: true }),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage defaultSelectedId="blk_a1" />,
+    ),
+  },
+  {
     name: 'desktop-session-picker',
     title: '桌面 · 上下文改写 · 选择会话（含运行中禁用与已改写标签）',
     width: 1440,
@@ -703,6 +720,19 @@ const designFrames: FrameSpec[] = frames([
     render: settingsPage(
       'experimental/source-filter/context',
       <ContextRewriteSessionPickerPage />,
+    ),
+  },
+  {
+    name: 'phone-context-bot',
+    title: '手机 · 上下文改写 · 伙伴对话头部显示伙伴名称（非 #s_main）',
+    ...phone(IPHONE_17_PRO.height),
+    themes: ['light'],
+    status: 'shipped',
+    route: `/settings/experimental/source-filter/context/${BOT_SESSION_ID}`,
+    fixtures: editorFixtures(DETAIL_ASSISTANT, { botConversation: true, restorePointsEnabled: true, saveEnabled: true }),
+    render: settingsPage(
+      'experimental/source-filter/context/:sessionId',
+      <ContextRewritePage />,
     ),
   },
   {

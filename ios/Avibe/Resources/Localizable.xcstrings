@@ -792,6 +792,22 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "暂时连不上 %@" } }
       }
     },
+    "runtime.open.migrating" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This instance is updating its database. It may take a few minutes and will open by itself when done."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实例正在更新数据库，可能需要几分钟，好了会自动打开。"
+          }
+        }
+      }
+    },
     "runtime.open.offline.body" : {
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Instance offline. Showing your last content." } },

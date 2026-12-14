@@ -2160,6 +2160,8 @@ dependencies = [
  "futures-core",
  "iroh",
  "iroh-relay",
+ "netdev 0.45.1",
+ "netdev 0.46.3",
  "serde",
  "serde_json",
  "tokio",

@@ -19,6 +19,8 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { SearchBox } from '@/components/ui/search-box';
+import { useBots } from '@/context/BotsContext';
+import { resolveSessionDisplayTitle } from '@/lib/bots';
 import { SettingsPageShell } from '../SettingsPageShell';
 import { contextRewriteSettingApi } from './contextRewriteApi';
 import { sourceFilterApi, type SourceFilterSessionEntry } from './sourceFilterApi';
@@ -28,6 +30,7 @@ const SEARCH_DEBOUNCE_MS = 220;
 export const ContextRewriteSessionPickerPage: React.FC = () => {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const { botForSession, displayName: botDisplayName } = useBots();
 
   const [featureEnabled, setFeatureEnabled] = useState<boolean | null>(null);
   const [query, setQuery] = useState('');
@@ -200,11 +203,15 @@ export const ContextRewriteSessionPickerPage: React.FC = () => {
               <ul className="divide-y divide-border" data-context-session-list="">
                 {sessions.map((entry) => {
                   const isRunning = entry.agent_status === 'running';
-                  const title =
-                    entry.title?.trim()
-                    || t('settings.experimental.contextRewrite.sessionFallbackTitle', {
+                  const title = resolveSessionDisplayTitle({
+                    sessionId: entry.id,
+                    title: entry.title,
+                    botForSession,
+                    botDisplayName,
+                    fallback: t('settings.experimental.contextRewrite.sessionFallbackTitle', {
                       suffix: entry.id.slice(-6),
-                    });
+                    }),
+                  });
                   const subLabel =
                     entry.kind === 'bot'
                       ? t('settings.experimental.contextRewrite.pickerKindBot')
