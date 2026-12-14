@@ -45,6 +45,7 @@ Or, with "Use this browser without asking" turned on for that browser (off by de
 - **Sign-in, two-step checks, CAPTCHAs** (2026-12-10): the Agent stops and the user finishes them in the tab. OAuth and payment pop-up windows opened from a tab in the group are part of the lease; which origins a pop-up may follow and when it leaves is **待 cyh** (question 3 below).
 - **Files** (2026-12-10): downloads go to the user's own computer (the browser's Downloads), never to the instance, and are in the first version. Uploads are not part of the first version.
 - **Chrome only** in the first version. Other browsers that can install it (Edge, Brave) get a one-line explanation. No Safari, Firefox or phone browsers. Cross-device Computer Use is not part of this.
+- **How the extension is built** (owner, 2026-12-14 12:55): a Chrome Manifest V3 extension, built with WXT and React. The popup reuses Avibe's own React components and design tokens. WXT owns the service-worker entry, the content script and the store packaging; the browser actions stay the typed list in this design, with no raw protocol. Other frameworks were considered and not chosen: a bare Vite build, and Plasmo.
 - Outside the group nothing is reachable: other tabs, history, bookmarks. No cookie is exported; sign-in state does not leave the device. Page content is data, never instructions. Every step is recorded in the chat by the instance, not by the Agent.
 
 ## Design frames
@@ -203,6 +204,9 @@ Decided by the owner on 2026-12-10, after the tunnel review: the extension dials
 - The edge still sees metadata (that a connection exists, when, and how much).
 
 The user-facing sentence, in `popup/connect`: "Page content is encrypted so that only this browser and the instance you hand a tab to can see it." / 「页面内容加密传输，只有这个浏览器和你交出标签页的那个实例能看到。」 It promises page content only, toward the one instance a tab was handed to at that time. It does not suggest that other connected instances share it, and it makes no promise about what that instance's later chats or models do with it.
+
+
+The extension is built with WXT and React (owner, 2026-12-14), which does not change any of the Chrome behaviour measured here: the debugging bar, the group rule and the install dialog are Chrome's, not the build tool's.
 
 ## What the technical validation showed
 
