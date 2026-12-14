@@ -333,7 +333,8 @@ class BrowserChannel:
                         self.holds.finish_run_chain_member(wait.hold_id, session_id=session_id, run_chain_id=previous)
                     except Exception:
                         self.holds.release(wait.hold_id, session_id=session_id, reason="round_finished")
-                        raise
+                        logger.warning("Browser continuation failed; hold released")
+                        continue
                 connection.member = turn_id
                 _clear_wait(connection)
                 self._send(connection, {"type": "hold.resumed", "hold_id": wait.hold_id})
@@ -350,7 +351,7 @@ class BrowserChannel:
                         self.holds.finish_run_chain_member(hold.id, session_id=caller.session_id, run_chain_id=chain)
                     except Exception:
                         self.holds.release(hold.id, session_id=caller.session_id, reason="round_finished")
-                        raise
+                        logger.warning("Browser member cleanup failed; hold released")
             if pending := self._pending.get(key):
                 try:
                     cancelled = await _write(_cancel_pending, pending)
