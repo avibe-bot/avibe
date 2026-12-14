@@ -3256,30 +3256,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         self.sessions.remove_active_poll(session_id)
                         continue
                     if not session_still_active:
-                        if start_attempt_id and logical_turn_id:
-                            try:
-                                self.controller.session_turns.reconcile_start_attempt_not_written(
-                                    logical_turn_id,
-                                    start_attempt_id,
-                                    backend="opencode",
-                                )
-                            except Exception:
-                                logger.exception(
-                                    "Failed to persist definitive missing OpenCode start "
-                                    "attempt for Turn=%s",
-                                    logical_turn_id,
-                                )
-                                await self._release_binding(binding)
-                                self._polls_awaiting_restore.add(session_id)
-                                continue
-                        logger.info(
-                            "OpenCode session %s has no active execution on replacement generation %s; removing stale poll",
-                            session_id,
-                            server.generation_id,
-                        )
-                        await self._release_binding(binding)
-                        await self._poll_loop.remove_restored_ack(poll_info)
-                        stale_poll_ids.append(session_id)
+                        if await self._retire_missing_restored_poll(
+                            poll_info,
+                            binding=binding,
+                            server=server,
+                            start_attempt_id=start_attempt_id,
+                            logical_turn_id=logical_turn_id,
+                            clear_run_marker=False,
+                        ):
+                            stale_poll_ids.append(session_id)
                         continue
                     logger.warning(
                         "Settling interrupted OpenCode session %s read-only: original generation %s is gone and replacement %s is idle",
@@ -3329,37 +3314,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     continue
 
                 if not session_still_active:
-                    if start_attempt_id and logical_turn_id:
-                        try:
-                            self.controller.session_turns.reconcile_start_attempt_not_written(
-                                logical_turn_id,
-                                start_attempt_id,
-                                backend="opencode",
-                            )
-                        except Exception:
-                            logger.exception(
-                                "Failed to persist definitive missing OpenCode start "
-                                "attempt for Turn=%s",
-                                logical_turn_id,
-                            )
-                            await self._release_binding(binding)
-                            self._polls_awaiting_restore.add(session_id)
-                            continue
-                    logger.info(f"OpenCode session {session_id} has completed, removing from active polls")
-                    try:
-                        await server.mark_run_inactive(poll_info.opencode_session_id)
-                    except Exception:
-                        logger.exception(
-                            "Failed to clear OpenCode run marker for session=%s; "
-                            "preserving its active poll and continuing restoration",
-                            poll_info.opencode_session_id,
-                        )
-                        await self._release_binding(binding)
-                        self._polls_awaiting_restore.add(session_id)
-                        continue
-                    await self._release_binding(binding)
-                    await self._poll_loop.remove_restored_ack(poll_info)
-                    stale_poll_ids.append(session_id)
+                    if await self._retire_missing_restored_poll(
+                        poll_info,
+                        binding=binding,
+                        server=server,
+                        start_attempt_id=start_attempt_id,
+                        logical_turn_id=logical_turn_id,
+                        clear_run_marker=True,
+                    ):
+                        stale_poll_ids.append(session_id)
                     continue
 
                 if binding is not None:
@@ -3802,6 +3765,58 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 await self._release_binding(generation_binding)
                 if restoration_ready is not None and not restoration_ready.done():
                     restoration_ready.set_result(False)
+
+    async def _retire_missing_restored_poll(
+        self,
+        poll_info,
+        *,
+        binding: RuntimeBinding | None,
+        server: OpenCodeGeneration | None,
+        start_attempt_id: str,
+        logical_turn_id: str,
+        clear_run_marker: bool,
+    ) -> bool:
+        """Reconcile a definitively missing start attempt and retire its stale poll."""
+
+        session_id = poll_info.opencode_session_id
+        if start_attempt_id and logical_turn_id:
+            try:
+                self.controller.session_turns.reconcile_start_attempt_not_written(
+                    logical_turn_id,
+                    start_attempt_id,
+                    backend="opencode",
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to persist definitive missing OpenCode start "
+                    "attempt for Turn=%s",
+                    logical_turn_id,
+                )
+                await self._release_binding(binding)
+                self._polls_awaiting_restore.add(session_id)
+                return False
+        if clear_run_marker and server is not None:
+            logger.info(f"OpenCode session {session_id} has completed, removing from active polls")
+            try:
+                await server.mark_run_inactive(session_id)
+            except Exception:
+                logger.exception(
+                    "Failed to clear OpenCode run marker for session=%s; "
+                    "preserving its active poll and continuing restoration",
+                    session_id,
+                )
+                await self._release_binding(binding)
+                self._polls_awaiting_restore.add(session_id)
+                return False
+        else:
+            logger.info(
+                "OpenCode session %s has no active execution on replacement generation %s; removing stale poll",
+                session_id,
+                getattr(server, "generation_id", None),
+            )
+        await self._release_binding(binding)
+        await self._poll_loop.remove_restored_ack(poll_info)
+        return True
 
     def _restored_poll_continuity_checkpoint(self, poll_info) -> dict[str, Any] | None:
         return read_continuity_checkpoint(

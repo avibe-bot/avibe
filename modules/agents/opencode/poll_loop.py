@@ -830,7 +830,6 @@ class OpenCodePollLoop:
         baseline_message_ids = set(poll_info.baseline_message_ids)
         seen_tool_calls = set(poll_info.seen_tool_calls)
         emitted_assistant_messages = set(poll_info.emitted_assistant_messages)
-        final_text: Optional[str] = None
 
         started_at = time.monotonic()
 
@@ -1006,80 +1005,21 @@ class OpenCodePollLoop:
                     last_info = _message_info(last_message) if last_message else {}
                     if last_info.get("id"):
                         time_info = last_info.get("time") or {}
-                        if time_info.get("completed"):
-                            msg_error = last_info.get("error")
-                            if msg_error:
-                                error_text = _opencode_error_text(msg_error)
-                                hub_recovery_ended = _is_model_hub_recovery_exhausted(context, msg_error)
-                                await self._record_model_hub_failure(context, error_text)
-                                message = (
-                                    self._t("modelHub.recovery.ended")
-                                    if hub_recovery_ended
-                                    else self._t("error.opencodeBackendError", error=error_text)
-                                )
-                                await emit_backend_failure(
-                                    self._agent.controller,
-                                    context,
-                                    "opencode",
-                                    error_text,
-                                    display_text=message,
-                                    request=restored_request,
-                                    failure_id=str(last_info.get("id") or ""),
-                                )
-                                await self.remove_restored_ack(poll_info)
-                                return True
-
-                            if last_info.get("finish") != "tool-calls":
-                                final_text = await self._settle_final_text(
-                                    context,
-                                    session_id,
-                                    messages,
-                                    baseline_message_ids,
-                                    last_message,
-                                    emitted_assistant_messages,
-                                )
-                                if not final_text and not msg_error:
-                                    logger.warning(
-                                        "Restored poll: last message %s has no text parts (finish=%s); "
-                                        "searching earlier messages for response text",
-                                        last_info.get("id"),
-                                        last_info.get("finish"),
-                                    )
-                                    final_text = self._fallback_extract_text(
-                                        messages,
-                                        baseline_message_ids,
-                                        last_message_id=last_info.get("id"),
-                                        emitted_message_ids=emitted_assistant_messages,
-                                    )
-                                if not final_text and not msg_error and is_empty_terminal_opencode_message(last_message):
-                                    logger.warning(
-                                        "Restored OpenCode session %s completed without text/error",
-                                        session_id,
-                                    )
-                                    break
-                                break
+                        if time_info.get("completed") and (
+                            last_info.get("error") or last_info.get("finish") != "tool-calls"
+                        ):
+                            return await self._settle_restored_terminal_message(
+                                poll_info,
+                                restored_request,
+                                context,
+                                messages,
+                                baseline_message_ids,
+                                last_message,
+                                emitted_assistant_messages,
+                                started_at=started_at,
+                            )
 
                 await asyncio.sleep(_POLL_INTERVAL_SECONDS)
-
-            if final_text:
-                await self._agent.emit_result_message(
-                    context,
-                    final_text,
-                    subtype="success",
-                    started_at=started_at,
-                    parse_mode="markdown",
-                )
-            else:
-                await self._agent.emit_result_message(
-                    context,
-                    "(No response from OpenCode)",
-                    subtype="warning",
-                    started_at=started_at,
-                )
-
-            # Clean up ack reaction after result is sent
-            await self.remove_restored_ack(poll_info)
-            return True
 
         except asyncio.CancelledError:
             logger.info(f"Restored OpenCode poll cancelled for {poll_info.base_session_id}")
@@ -1115,6 +1055,90 @@ class OpenCodePollLoop:
             )
             return True
 
+    async def _settle_restored_terminal_message(
+        self,
+        poll_info,
+        restored_request: AgentRequest,
+        context: MessageContext,
+        messages: list[Dict[str, Any]],
+        baseline_message_ids: set[str],
+        last_message: Optional[Dict[str, Any]],
+        emitted_assistant_messages: set[str],
+        *,
+        started_at: float,
+    ) -> bool:
+        """Deliver one terminal restored assistant reply or error and clear its ack."""
+
+        session_id = poll_info.opencode_session_id
+        last_info = _message_info(last_message) if last_message else {}
+        msg_error = last_info.get("error")
+        if msg_error:
+            error_text = _opencode_error_text(msg_error)
+            hub_recovery_ended = _is_model_hub_recovery_exhausted(context, msg_error)
+            await self._record_model_hub_failure(context, error_text)
+            message = (
+                self._t("modelHub.recovery.ended")
+                if hub_recovery_ended
+                else self._t("error.opencodeBackendError", error=error_text)
+            )
+            await emit_backend_failure(
+                self._agent.controller,
+                context,
+                "opencode",
+                error_text,
+                display_text=message,
+                request=restored_request,
+                failure_id=str(last_info.get("id") or ""),
+            )
+            await self.remove_restored_ack(poll_info)
+            return True
+
+        final_text = await self._settle_final_text(
+            context,
+            session_id,
+            messages,
+            baseline_message_ids,
+            last_message,
+            emitted_assistant_messages,
+        )
+        if not final_text and last_info.get("id"):
+            logger.warning(
+                "Restored poll: last message %s has no text parts (finish=%s); "
+                "searching earlier messages for response text",
+                last_info.get("id"),
+                last_info.get("finish"),
+            )
+            final_text = self._fallback_extract_text(
+                messages,
+                baseline_message_ids,
+                last_message_id=last_info.get("id"),
+                emitted_message_ids=emitted_assistant_messages,
+            )
+        if not final_text and is_empty_terminal_opencode_message(last_message):
+            logger.warning(
+                "Restored OpenCode session %s completed without text/error",
+                session_id,
+            )
+
+        if final_text:
+            await self._agent.emit_result_message(
+                context,
+                final_text,
+                subtype="success",
+                started_at=started_at,
+                parse_mode="markdown",
+            )
+        else:
+            await self._agent.emit_result_message(
+                context,
+                "(No response from OpenCode)",
+                subtype="warning",
+                started_at=started_at,
+            )
+
+        await self.remove_restored_ack(poll_info)
+        return True
+
     async def settle_restored_readonly_completed(
         self,
         poll_info,
@@ -1149,63 +1173,16 @@ class OpenCodePollLoop:
             baseline_message_ids,
             native_live=False,
         )
-        last_info = _message_info(last_message) if last_message else {}
-        msg_error = last_info.get("error")
-        if msg_error:
-            error_text = _opencode_error_text(msg_error)
-            hub_recovery_ended = _is_model_hub_recovery_exhausted(context, msg_error)
-            await self._record_model_hub_failure(context, error_text)
-            message = (
-                self._t("modelHub.recovery.ended")
-                if hub_recovery_ended
-                else self._t("error.opencodeBackendError", error=error_text)
-            )
-            await emit_backend_failure(
-                self._agent.controller,
-                context,
-                "opencode",
-                error_text,
-                display_text=message,
-                request=restored_request,
-                failure_id=str(last_info.get("id") or session_id),
-            )
-            await self.remove_restored_ack(poll_info)
-            return True
-
-        final_text = await self._settle_final_text(
+        return await self._settle_restored_terminal_message(
+            poll_info,
+            restored_request,
             context,
-            session_id,
             messages,
             baseline_message_ids,
             last_message,
             emitted_assistant_messages,
+            started_at=started_at,
         )
-        if not final_text and last_info.get("id"):
-            final_text = self._fallback_extract_text(
-                messages,
-                baseline_message_ids,
-                last_message_id=last_info.get("id"),
-                emitted_message_ids=emitted_assistant_messages,
-            )
-
-        if final_text:
-            await self._agent.emit_result_message(
-                context,
-                final_text,
-                subtype="success",
-                started_at=started_at,
-                parse_mode="markdown",
-            )
-        else:
-            await self._agent.emit_result_message(
-                context,
-                "(No response from OpenCode)",
-                subtype="warning",
-                started_at=started_at,
-            )
-
-        await self.remove_restored_ack(poll_info)
-        return True
 
     async def settle_restored_readonly_interrupted(
         self,
