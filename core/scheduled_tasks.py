@@ -67,7 +67,7 @@ from storage.agent_session_rows import (
     INBOX_SESSION_VISIBILITIES,
     WORKSPACE_NOTICE_SESSION_ID,
 )
-from storage.db import _is_sqlite_busy, create_sqlite_engine, get_cached_sqlite_engine
+from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, sqlite_engine_scope
 from core import failure_notices
 from core.backend_failure import emit_replayed_backend_failure
 from core.caller_context import background_command_env
@@ -8309,16 +8309,13 @@ class ScheduledTaskService:
         from storage.settings_service import make_scope_id
 
         scope_id = make_scope_id(target.platform, target.scope_type, target.scope_id)
-        engine = create_sqlite_engine(config_paths.get_sqlite_state_path())
-        try:
+        with sqlite_engine_scope(config_paths.get_sqlite_state_path()) as engine:
             with engine.connect() as conn:
                 value = conn.execute(
                     select(scope_settings.c.agent_name)
                     .where(scope_settings.c.scope_id == scope_id)
                     .limit(1)
                 ).first()
-        finally:
-            engine.dispose()
         if value is None:
             return _ScopeAgentTarget(None)
         agent_name = str(value.agent_name).strip() if value.agent_name else None

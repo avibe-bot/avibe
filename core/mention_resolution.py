@@ -34,7 +34,7 @@ from core.avibe_cloud import workbench_url
 from core.bots import bot_display_name, bot_handle_for_session_id, list_visible_bots_in
 from core.vibe_agents import normalize_agent_name
 from storage.agent_session_rows import is_bot_session, session_openable_in_chat
-from storage.db import create_sqlite_engine
+from storage.db import sqlite_engine_scope
 from storage.models import agent_sessions, agents, scopes
 from vibe.authorization import AuthorizationContext, require_instance_role
 
@@ -736,23 +736,21 @@ def render_im_mentions(
         except Exception:
             resolved_config = None
 
-    engine = create_sqlite_engine(db_path)
-    try:
-        with engine.connect() as conn:
-            resolved = resolve_mentions_in_conn(
-                conn,
-                session_ids=session_ids,
-                bot_handles=bot_handles,
-                agent_names=agent_names,
-                authorization_context=None,
-                language=language,
-                config=resolved_config,
-            )
-    except Exception:
-        logger.debug("mention_resolution: IM lookup failed", exc_info=True)
-        return text
-    finally:
-        engine.dispose()
+    with sqlite_engine_scope(db_path) as engine:
+        try:
+            with engine.connect() as conn:
+                resolved = resolve_mentions_in_conn(
+                    conn,
+                    session_ids=session_ids,
+                    bot_handles=bot_handles,
+                    agent_names=agent_names,
+                    authorization_context=None,
+                    language=language,
+                    config=resolved_config,
+                )
+        except Exception:
+            logger.debug("mention_resolution: IM lookup failed", exc_info=True)
+            return text
 
     if resolved.is_empty():
         return text

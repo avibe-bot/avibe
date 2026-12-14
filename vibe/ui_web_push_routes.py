@@ -662,7 +662,7 @@ def _read_storage_compact_job(*, lang: str = "en") -> dict[str, Any]:
 
 def _scan_storage_slim_snapshot(db_path: Path, *, fast_only: bool) -> dict[str, Any]:
     from storage import sqlite_slimming
-    from storage.db import create_sqlite_engine
+    from storage.db import sqlite_engine_scope
 
     auto_slim_enabled = _read_auto_slim_enabled()
     if not db_path.exists():
@@ -689,16 +689,13 @@ def _scan_storage_slim_snapshot(db_path: Path, *, fast_only: bool) -> dict[str, 
                 "last_status": None,
             },
         }
-    engine = create_sqlite_engine(db_path=db_path, read_only=True)
-    try:
+    with sqlite_engine_scope(db_path=db_path, read_only=True) as engine:
         return sqlite_slimming.build_storage_status_snapshot(
             engine,
             db_path,
             fast_only=fast_only,
             auto_slim_enabled=auto_slim_enabled,
         )
-    finally:
-        engine.dispose()
 
 
 def _derive_storage_slim_state(
@@ -875,7 +872,7 @@ def _run_storage_online_slim_worker(
     cancel_event: threading.Event,
 ) -> None:
     from storage import sqlite_slimming
-    from storage.db import create_sqlite_engine
+    from storage.db import sqlite_engine_scope
 
     ui_server = _ui_server()
 
@@ -891,17 +888,16 @@ def _run_storage_online_slim_worker(
             ui_server._STORAGE_SLIM_ONLINE_JOB["freed_bytes"] = int(progress.get("freed_bytes") or 0)
             ui_server._STORAGE_SLIM_ONLINE_JOB["percent"] = int(progress.get("percent") or 0)
 
-    engine = None
     try:
-        engine = create_sqlite_engine(db_path=db_path, read_only=False)
-        result = sqlite_slimming.run_slim(
-            engine,
-            compact=False,
-            max_batches=ui_server._STORAGE_ONLINE_MAX_BATCHES,
-            cancel_event=cancel_event,
-            db_path=db_path,
-            on_progress=_on_progress,
-        )
+        with sqlite_engine_scope(db_path=db_path, read_only=False) as engine:
+            result = sqlite_slimming.run_slim(
+                engine,
+                compact=False,
+                max_batches=ui_server._STORAGE_ONLINE_MAX_BATCHES,
+                cancel_event=cancel_event,
+                db_path=db_path,
+                on_progress=_on_progress,
+            )
         run_status = str(result.get("status") or "")
         finished_at = _storage_now_iso()
         with ui_server._STORAGE_SLIM_LOCK:
@@ -954,8 +950,6 @@ def _run_storage_online_slim_worker(
                 ui_server._STORAGE_SLIM_ONLINE_JOB["error"] = t("storageSlim.onlineFailed", "en", detail=safe_error)
             _invalidate_storage_slim_cache_locked()
     finally:
-        if engine is not None:
-            engine.dispose()
         with ui_server._STORAGE_SLIM_LOCK:
             if ui_server._STORAGE_SLIM_ONLINE_JOB.get("job_id") == job_id:
                 ui_server._STORAGE_SLIM_ONLINE_THREAD = None

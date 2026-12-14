@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import sqlite3
 import subprocess
 import sys
+import threading
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import event
 
 import main as service_main
@@ -80,13 +83,29 @@ def test_configure_service_gc_respects_custom_threshold_disabled_gc_free_threade
     assert calls == [service_main.SERVICE_GC_THRESHOLD]
 
 
-def test_sqlite_pool_reuses_more_than_five_concurrent_connections_without_reconnecting(tmp_path: Path) -> None:
-    """Pool sizing (16/16) keeps >5 concurrent connections warm instead of churning overflow connections."""
+@pytest.mark.parametrize(
+    ("read_only", "expected_pool_size"),
+    [
+        (False, 6),
+        (True, 4),
+    ],
+)
+def test_sqlite_pool_caps_idle_retention_while_burst_overflow_succeeds(
+    tmp_path: Path,
+    read_only: bool,
+    expected_pool_size: int,
+) -> None:
+    """Pool sizing (6 rw / 4 ro, 16 overflow) handles 16-way bursts and closes surplus connections on checkin."""
     db_path = tmp_path / "pool.sqlite"
+    run_migrations(db_path)
     sqlite_db.dispose_cached_sqlite_engines(db_path)
-    engine = sqlite_db.get_cached_sqlite_engine(db_path)
+    engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=read_only)
     try:
-        assert engine.pool.size() == sqlite_db.SQLITE_POOL_SIZE == 16
+        assert sqlite_db.SQLITE_POOL_SIZE == 6
+        assert sqlite_db.SQLITE_READ_ONLY_POOL_SIZE == 4
+        assert sqlite_db.SQLITE_MAX_OVERFLOW == 16
+        assert sqlite_db.SQLITE_CACHE_SIZE_PRAGMA == -16384
+        assert engine.pool.size() == expected_pool_size
         assert engine.pool._max_overflow == sqlite_db.SQLITE_MAX_OVERFLOW == 16
 
         physical_connects = 0
@@ -96,25 +115,32 @@ def test_sqlite_pool_reuses_more_than_five_concurrent_connections_without_reconn
             nonlocal physical_connects
             physical_connects += 1
 
-        # First wave of 10 concurrent checkouts exceeds SQLAlchemy's old default pool_size=5.
-        wave_one = [engine.connect() for _ in range(10)]
+        # 16 concurrent checkouts exceed idle pool_size via overflow without TimeoutError.
+        burst_size = 16
+        wave_burst = [engine.connect() for _ in range(burst_size)]
         try:
-            for conn in wave_one:
+            for conn in wave_burst:
                 assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
         finally:
-            for conn in wave_one:
+            for conn in wave_burst:
                 conn.close()
-        assert physical_connects == 10
+        assert physical_connects == burst_size
 
-        # Second wave of 10 concurrent checkouts must reuse all 10 pooled connections.
-        wave_two = [engine.connect() for _ in range(10)]
+        # After burst checkin, overflow connections are closed and retained idle connections stay capped.
+        assert engine.pool.checkedin() == expected_pool_size
+        assert engine.pool.checkedout() == 0
+        assert engine.pool.overflow() <= 0
+
+        # A follow-up wave up to pool_size reuses the warm retained connections with 0 reconnects.
+        wave_warm = [engine.connect() for _ in range(expected_pool_size)]
         try:
-            for conn in wave_two:
+            for conn in wave_warm:
                 assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
         finally:
-            for conn in wave_two:
+            for conn in wave_warm:
                 conn.close()
-        assert physical_connects == 10
+        assert physical_connects == burst_size
+        assert engine.pool.checkedin() == expected_pool_size
     finally:
         sqlite_db.dispose_cached_sqlite_engines(db_path)
 
@@ -367,5 +393,337 @@ def test_services_opened_under_migration_lock_do_not_populate_cached_engine_pool
             sessions_svc.close()
 
     assert sqlite_db.is_migration_lock_held_by_current_thread(db_path) is False
+    assert sqlite_db._cached_engines == {}
+    assert sqlite_db._cached_bindings == {}
+
+
+def test_sqlite_engine_scope_reuses_cached_engine_and_disposes_private_under_migration_lock(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """sqlite_engine_scope reuses cached RW/RO engines normally and disposes private engines under MigrationFileLock."""
+    from storage.lock import MigrationFileLock, migration_lock_path_for
+
+    db_path = tmp_path / "scope.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    rw_engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=False)
+    ro_engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=True)
+    # Pre-warm two RW connections (to cover nested read helpers inside one caller) and one RO connection.
+    with rw_engine.connect() as conn1, rw_engine.connect() as conn2:
+        assert conn1.exec_driver_sql("SELECT 1").scalar_one() == 1
+        assert conn2.exec_driver_sql("SELECT 1").scalar_one() == 1
+    with ro_engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
+
+    rw_connects = 0
+    ro_connects = 0
+    dispose_calls: list[object] = []
+
+    @event.listens_for(rw_engine, "connect")
+    def _on_rw_connect(_dbapi_conn, _record) -> None:
+        nonlocal rw_connects
+        rw_connects += 1
+
+    @event.listens_for(ro_engine, "connect")
+    def _on_ro_connect(_dbapi_conn, _record) -> None:
+        nonlocal ro_connects
+        ro_connects += 1
+
+    for cached in (rw_engine, ro_engine):
+        orig_dispose = cached.dispose
+
+        def _forbid_dispose(*args, _eng=cached, _orig=orig_dispose, **kwargs):
+            dispose_calls.append(_eng)
+            return _orig(*args, **kwargs)
+
+        monkeypatch.setattr(cached, "dispose", _forbid_dispose)
+
+    try:
+        with sqlite_db.sqlite_engine_scope(db_path) as scoped_rw:
+            assert scoped_rw is rw_engine
+            with scoped_rw.connect() as conn:
+                assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
+
+        with sqlite_db.sqlite_engine_scope(db_path, read_only=True) as scoped_ro:
+            assert scoped_ro is ro_engine
+            with scoped_ro.connect() as conn:
+                assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with sqlite_db.sqlite_engine_scope(db_path) as scoped_err:
+                assert scoped_err is rw_engine
+                raise RuntimeError("boom")
+
+        # Shared engines were never disposed: subsequent checkouts reuse warm connections.
+        with rw_engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
+        with ro_engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
+        assert dispose_calls == []
+        assert rw_connects == 0
+        assert ro_connects == 0
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    disposed: list[object] = []
+    real_create = sqlite_db.create_sqlite_engine
+
+    def _track_create(*args, **kwargs):
+        eng = real_create(*args, **kwargs)
+        orig_dispose = eng.dispose
+
+        def _wrapped_dispose(*d_args, **d_kwargs):
+            disposed.append(eng)
+            return orig_dispose(*d_args, **d_kwargs)
+
+        eng.dispose = _wrapped_dispose  # type: ignore[method-assign]
+        return eng
+
+    monkeypatch.setattr(sqlite_db, "create_sqlite_engine", _track_create)
+
+    with MigrationFileLock(migration_lock_path_for(db_path), timeout_seconds=5.0):
+        with sqlite_db.sqlite_engine_scope(db_path) as priv_rw:
+            assert priv_rw not in sqlite_db._cached_engines.values()
+            with priv_rw.connect() as conn:
+                assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with sqlite_db.sqlite_engine_scope(db_path, read_only=True) as priv_ro:
+                assert priv_ro not in sqlite_db._cached_engines.values()
+                with priv_ro.connect() as conn:
+                    assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
+                raise RuntimeError("boom")
+
+    assert len(disposed) == 2
+    assert sqlite_db._cached_engines == {}
+    assert sqlite_db._cached_bindings == {}
+
+
+def test_migrated_runtime_callers_reuse_cached_engine_without_leaking_or_disposing(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Migrated service_main/ui_server callers reuse cached pools, allocate 0 private engines, and never dispose them."""
+    from config.v2_config import RemoteAccessConfig, VibeCloudRemoteAccessConfig
+    from core import (
+        chat_discovery,
+        mention_resolution,
+        scheduled_tasks,
+        scheduled_tasks_models,
+        system_prompt_injection,
+        web_push_notifications,
+    )
+    from core.live_activities import LiveActivityService
+    from core.message_dispatcher import ConsolidatedMessageDispatcher
+    from modules.im import MessageContext
+    from storage import sqlite_slimming
+    from storage.importer import ensure_sqlite_state
+    from storage.lock import MigrationFileLock, migration_lock_path_for
+    from vibe import project_access_sync, ui_web_push_routes
+
+    db_path = tmp_path / "runtime.sqlite"
+    monkeypatch.setattr("config.paths.get_state_dir", lambda: tmp_path)
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: db_path)
+    ensure_sqlite_state(db_path=db_path, state_dir=tmp_path)
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    rw_engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=False)
+    ro_engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=True)
+    # Pre-warm two RW connections (to cover nested read helpers inside one caller) and one RO connection.
+    with rw_engine.connect() as conn1, rw_engine.connect() as conn2:
+        assert conn1.exec_driver_sql("SELECT 1").scalar_one() == 1
+        assert conn2.exec_driver_sql("SELECT 1").scalar_one() == 1
+    with ro_engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
+
+    rw_connects = 0
+    ro_connects = 0
+    dispose_calls: list[object] = []
+
+    @event.listens_for(rw_engine, "connect")
+    def _on_rw_connect(_dbapi_conn, _record) -> None:
+        nonlocal rw_connects
+        rw_connects += 1
+
+    @event.listens_for(ro_engine, "connect")
+    def _on_ro_connect(_dbapi_conn, _record) -> None:
+        nonlocal ro_connects
+        ro_connects += 1
+
+    for cached in (rw_engine, ro_engine):
+        orig_dispose = cached.dispose
+
+        def _forbid_dispose(*args, _eng=cached, _orig=orig_dispose, **kwargs):
+            dispose_calls.append(_eng)
+            return _orig(*args, **kwargs)
+
+        monkeypatch.setattr(cached, "dispose", _forbid_dispose)
+
+    allocations: list[object] = []
+    real_create = sqlite_db._create_sqlite_engine
+
+    def _record_create(*args, **kwargs):
+        engine = real_create(*args, **kwargs)
+        allocations.append(engine)
+        return engine
+
+    monkeypatch.setattr(sqlite_db, "_create_sqlite_engine", _record_create)
+    monkeypatch.setattr(web_push_notifications, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0.0)
+
+    try:
+        # 1. message_dispatcher._register_public_file_download_url
+        sample_file = tmp_path / "reply.txt"
+        sample_file.write_text("hello", encoding="utf-8")
+        dispatcher = ConsolidatedMessageDispatcher.__new__(ConsolidatedMessageDispatcher)
+        dispatcher.controller = SimpleNamespace(
+            config=SimpleNamespace(
+                remote_access=RemoteAccessConfig(
+                    vibe_cloud=VibeCloudRemoteAccessConfig(enabled=True, public_url="https://demo.avibe.bot")
+                )
+            )
+        )
+        url = dispatcher._register_public_file_download_url(
+            MessageContext(user_id="u1", channel_id="c1", platform="wechat"),
+            file_path=str(sample_file),
+            file_name="reply.txt",
+        )
+        assert url is not None and "/api/media/" in url
+
+        # 2. scheduled_tasks_models: resolve_session_id_target (rw + ro) & _retire_stale_agent_run_queue_rows
+        for ro_flag in (False, True):
+            with pytest.raises(scheduled_tasks_models.UnresolvableSessionTarget):
+                scheduled_tasks_models.resolve_session_id_target("ses_missing", db_path=db_path, read_only=ro_flag)
+        assert (
+            scheduled_tasks_models._retire_stale_agent_run_queue_rows(
+                session_id="ses_missing",
+                execution_ids=["exec_1"],
+            )
+            == 0
+        )
+
+        # 3. web_push_notifications: _reconcile_badge_for_owner & _send_to_enabled_subscriptions
+        assert web_push_notifications._reconcile_badge_for_owner("local", None) is None
+        web_push_notifications._send_to_enabled_subscriptions(
+            {"message_id": "msg_missing", "title": "Notice", "body": "Body"}
+        )
+
+        # 4. live_activities.LiveActivityService
+        live = LiveActivityService()
+        assert live.engine is rw_engine
+        assert live._owns_engine is False
+        assert live._rows() == []
+        asyncio.run(live.close())
+
+        # 5. scheduled_tasks.ScheduledTaskService._resolve_scope_agent_target
+        service = scheduled_tasks.ScheduledTaskService.__new__(scheduled_tasks.ScheduledTaskService)
+        assert service._resolve_scope_agent_target("avibe::project::proj_missing").agent_name is None
+
+        # 6. mention_resolution.render_im_mentions
+        assert (
+            mention_resolution.render_im_mentions("Check #<ses_missing>", platform="discord", db_path=db_path)
+            == "Check #<ses_missing>"
+        )
+
+        # 7. system_prompt_injection.get_enabled_projects_for_prompt
+        assert system_prompt_injection.get_enabled_projects_for_prompt() == []
+
+        # 8. project_access_sync: project_index_descriptors & sync_project_access_once
+        assert project_access_sync.project_index_descriptors() == []
+        monkeypatch.setattr(
+            project_access_sync,
+            "_request_json",
+            lambda method, url, **_kwargs: (
+                {"poll_after_seconds": 30} if method == "PUT" else {"poll_after_seconds": 30, "intents": []}
+            ),
+        )
+        sync_cfg = SimpleNamespace(
+            remote_access=RemoteAccessConfig(
+                vibe_cloud=VibeCloudRemoteAccessConfig(
+                    enabled=True,
+                    backend_url="https://control.avibe.bot",
+                    instance_id="inst-1",
+                    instance_secret="sec-1",
+                )
+            )
+        )
+        assert project_access_sync.sync_project_access_once(sync_cfg)["ok"] is True
+
+        # 9. ui_web_push_routes: _scan_storage_slim_snapshot & _run_storage_online_slim_worker
+        snap = ui_web_push_routes._scan_storage_slim_snapshot(db_path, fast_only=True)
+        assert snap["db_bytes"] >= 0
+        seen_slim_engines: list[object] = []
+
+        def _fake_run_slim(engine, **_kwargs):
+            seen_slim_engines.append(engine)
+            return {"status": "ok", "batches": 0, "saved_bytes": 0}
+
+        monkeypatch.setattr(sqlite_slimming, "run_slim", _fake_run_slim)
+        ui_web_push_routes._run_storage_online_slim_worker("job-reuse", db_path, threading.Event())
+        assert seen_slim_engines == [rw_engine]
+
+        # 10. chat_discovery internal helpers
+        assert chat_discovery.get_state_meta("missing.key", db_path=db_path) is None
+        assert chat_discovery.list_chats("telegram", db_path=db_path) == []
+
+        # Zero private engines allocated, zero dispose() calls, and zero reconnects.
+        assert allocations == []
+        assert dispose_calls == []
+        assert rw_connects == 0
+        assert ro_connects == 0
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    # Under MigrationFileLock, LiveActivityService allocates and disposes a private engine.
+    with MigrationFileLock(migration_lock_path_for(db_path), timeout_seconds=5.0):
+        locked_live = LiveActivityService()
+        assert locked_live._owns_engine is True
+        assert sqlite_db._cached_engines == {}
+        asyncio.run(locked_live.close())
+    assert sqlite_db._cached_engines == {}
+
+
+def test_chat_discovery_engine_scope_reuses_symlinked_cached_engine_under_ships_v1(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """chat_discovery passes the unresolved path to sqlite_engine_scope so SHIPS_V1 symlink layouts share 1 RW pool."""
+    from core import chat_discovery, device_channel_release
+    from storage.importer import ensure_sqlite_state
+
+    state_dir = tmp_path / "state"
+    device_home = tmp_path / "device_home"
+    state_dir.mkdir()
+    device_home.mkdir()
+    real_db = device_home / "vibe.sqlite"
+    run_migrations(real_db)
+    link_db = state_dir / "vibe.sqlite"
+    link_db.symlink_to(real_db)
+
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    monkeypatch.setattr("config.paths.get_state_dir", lambda: state_dir)
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: link_db)
+    ensure_sqlite_state(db_path=link_db, state_dir=state_dir)
+    sqlite_db.dispose_cached_sqlite_engines()
+
+    try:
+        rw_engine = sqlite_db.get_cached_sqlite_engine()
+        expected_key = (link_db.expanduser().absolute(), False, True, False)
+        assert list(sqlite_db._cached_engines.keys()) == [expected_key]
+        assert sqlite_db._cached_bindings[expected_key].original == link_db.expanduser().absolute()
+
+        # Both default (db_path=None) and explicit symlink path must hit the single bound RW engine.
+        chat_discovery.set_state_meta("symlink.test", {"ok": True})
+        assert chat_discovery.get_state_meta("symlink.test") == {"ok": True}
+        assert chat_discovery.get_state_meta("symlink.test", db_path=link_db) == {"ok": True}
+        assert chat_discovery.list_chats("telegram") == []
+
+        assert list(sqlite_db._cached_engines.keys()) == [expected_key]
+        assert sqlite_db._cached_engines[expected_key] is rw_engine
+        assert sqlite_db._cached_bindings[expected_key].original == link_db.expanduser().absolute()
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines(link_db)
+
     assert sqlite_db._cached_engines == {}
     assert sqlite_db._cached_bindings == {}
