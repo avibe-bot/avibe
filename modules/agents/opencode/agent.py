@@ -93,6 +93,7 @@ from .client_manager import OpenCodeRuntime
 from .message_processor import OpenCodeMessageProcessorMixin
 from .poll_loop import (
     OpenCodePollLoop,
+    restored_agent_session_id_from_poll_info,
     restored_context_from_poll_info,
     restored_platform_from_poll_info,
     restored_session_key_from_poll_info,
@@ -114,7 +115,7 @@ from .session import (
     newest_native_message_id,
     read_continuity_checkpoint,
     requires_message_order_repair,
-    verify_session_continuity,
+    verify_session_checkpoint_history,
     write_continuity_checkpoint,
 )
 from .v2_client import (
@@ -257,6 +258,25 @@ class _OpenCodeSteerState:
     @property
     def native_turn_id(self) -> str:
         return f"opencode:{self.native_session_id}:{id(self.task)}"
+
+
+def _steering_read_boundary(
+    state: Optional[_OpenCodeSteerState],
+    *,
+    prefer_turn_baseline: bool = False,
+    fallback_poll: Any = None,
+) -> Optional[set[str]]:
+    """Choose the bounded V2 message-read stop boundary for steering or attempt reconciliation."""
+    if state is not None:
+        primary = state.baseline_message_ids if prefer_turn_baseline else state.awaiting_after_message_ids
+        secondary = state.awaiting_after_message_ids if prefer_turn_baseline else state.baseline_message_ids
+        if primary:
+            return set(primary)
+        if secondary:
+            return set(secondary)
+    if fallback_poll is not None and getattr(fallback_poll, "baseline_message_ids", None):
+        return set(fallback_poll.baseline_message_ids)
+    return None
 
 
 class _SteeringAwareOpenCodeServer:
@@ -752,11 +772,7 @@ class _SteeringAwareOpenCodeServer:
                 session_id = str(kwargs_map.get("session_id") or "")
                 directory = str(kwargs_map.get("directory") or "")
                 if session_id and directory:
-                    stop_at_ids = (
-                        set(self._state.awaiting_after_message_ids)
-                        if self._state.awaiting_after_message_ids
-                        else (set(self._state.baseline_message_ids) if self._state.baseline_message_ids else None)
-                    )
+                    stop_at_ids = _steering_read_boundary(self._state)
                     try:
                         current = await list_session_messages(
                             self._server,
@@ -1902,49 +1918,32 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     logger.debug("Failed to resolve OpenCode model variant support: %s", err)
 
             baseline_message_ids: set[str] = set()
-            baseline_messages = None
             target_agent_session_id = _target_agent_session_id(request)
-            checkpoint = read_continuity_checkpoint(
+            is_v2_server = getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+            baseline_messages = await verify_session_checkpoint_history(
                 self.sessions,
                 target_agent_session_id,
                 session_id,
+                server,
+                request.working_path,
                 backend=self.name,
             )
-            checkpoint_stop_ids = (
-                {str(checkpoint["last_completed_message_id"])}
-                if isinstance(checkpoint, dict) and checkpoint.get("last_completed_message_id")
-                else None
-            )
-            is_v2_server = getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
-            try:
-                baseline_messages = await list_session_messages(
-                    server,
-                    session_id,
-                    request.working_path,
-                    stop_at_ids=checkpoint_stop_ids,
-                    tail_only=bool(is_v2_server and checkpoint_stop_ids is None),
-                )
-            except Exception as err:
-                if checkpoint is not None:
-                    raise OpenCodeHistoryContinuityError(
-                        "read_failed",
-                        f"Could not verify saved OpenCode session history before continuing: {err}",
-                    ) from err
-                if is_v2_server:
-                    raise RuntimeError(
-                        f"Could not establish OpenCode V2 message baseline before submitting prompt: {err}"
-                    ) from err
-                logger.debug(f"Failed to snapshot OpenCode messages before prompt: {err}")
+            if baseline_messages is None:
+                try:
+                    baseline_messages = await list_session_messages(
+                        server,
+                        session_id,
+                        request.working_path,
+                        tail_only=is_v2_server,
+                    )
+                except Exception as err:
+                    if is_v2_server:
+                        raise RuntimeError(
+                            f"Could not establish OpenCode V2 message baseline before submitting prompt: {err}"
+                        ) from err
+                    logger.debug(f"Failed to snapshot OpenCode messages before prompt: {err}")
 
             if baseline_messages is not None:
-                verify_session_continuity(
-                    self.sessions,
-                    target_agent_session_id,
-                    session_id,
-                    server,
-                    baseline_messages,
-                    backend=self.name,
-                )
                 if requires_message_order_repair(baseline_messages):
                     session_id = await self._session_manager.repair_message_order(
                         request,
@@ -2516,11 +2515,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         reason="no_active_native_run",
                         backend=self.name,
                     )
-                stop_at_ids = (
-                    set(state.awaiting_after_message_ids)
-                    if state.awaiting_after_message_ids
-                    else (set(state.baseline_message_ids) if state.baseline_message_ids else None)
-                )
+                stop_at_ids = _steering_read_boundary(state)
                 try:
                     messages = await list_session_messages(
                         server,
@@ -2731,28 +2726,27 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     native_part_id=native_part_id,
                 )
         state = self._steering_states.get(base_session_id)
-        boundary_ids: set[str] = set()
-        if state is not None and state.native_session_id == native_session_id:
-            if state.baseline_message_ids:
-                boundary_ids.update(state.baseline_message_ids)
-            elif state.awaiting_after_message_ids:
-                boundary_ids.update(state.awaiting_after_message_ids)
-        if not boundary_ids:
+        active_state = state if (state is not None and state.native_session_id == native_session_id) else None
+        fallback_poll = None
+        if active_state is None or (not active_state.baseline_message_ids and not active_state.awaiting_after_message_ids):
             get_polls = getattr(self.sessions, "get_all_active_polls", None)
             if callable(get_polls):
                 try:
-                    poll = (get_polls() or {}).get(native_session_id)
-                    if poll is not None and getattr(poll, "baseline_message_ids", None):
-                        boundary_ids.update(poll.baseline_message_ids)
+                    fallback_poll = (get_polls() or {}).get(native_session_id)
                 except Exception:
-                    pass
+                    fallback_poll = None
+        boundary_ids = _steering_read_boundary(
+            active_state,
+            prefer_turn_baseline=True,
+            fallback_poll=fallback_poll,
+        )
         try:
             messages = await list_session_messages(
                 server,
                 native_session_id,
                 directory,
-                stop_at_ids=boundary_ids or None,
-                tail_only=not boundary_ids,
+                stop_at_ids=boundary_ids,
+                tail_only=boundary_ids is None,
             )
         except Exception as exc:  # noqa: BLE001 - absence is not negative proof
             return steer_result(
@@ -2823,7 +2817,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     stop_baseline_ids = set(getattr(active_poll_before_stop, "baseline_message_ids", None) or ())
                     stop_agent_session_id = (
                         self._session_manager.get_agent_session_id(request.base_session_id)
-                        or self._restored_poll_agent_session_id(active_poll_before_stop)
+                        or restored_agent_session_id_from_poll_info(active_poll_before_stop)
                         or _target_agent_session_id(request)
                     )
             # Claimed BEFORE the abort: the request coroutine is what owns the 👀,
@@ -3628,7 +3622,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         self._steering_states.pop(poll_info.base_session_id, None)
                 if interrupted and server is not None:
                     await self._capture_stopped_turn_continuity_evidence(
-                        agent_session_id=self._restored_poll_agent_session_id(poll_info),
+                        agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
                         native_session_id=poll_info.opencode_session_id,
                         directory=poll_info.working_path,
                         server=server,
@@ -3671,28 +3665,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 if restoration_ready is not None and not restoration_ready.done():
                     restoration_ready.set_result(False)
 
-    def _restored_poll_agent_session_id(self, poll_info) -> str | None:
-        processing_snapshot = (
-            poll_info.processing_indicator
-            if isinstance(poll_info.processing_indicator, dict)
-            else {}
-        )
-        steering_snapshot = processing_snapshot.get(_STEERING_SNAPSHOT_KEY)
-        target_id = (
-            str(steering_snapshot.get("target_session_id") or "").strip()
-            if isinstance(steering_snapshot, dict)
-            else ""
-        )
-        if target_id:
-            return target_id
-        if hasattr(poll_info, "platform") and hasattr(poll_info, "base_session_id"):
-            return self._workbench_session_id_for_poll(poll_info)
-        return None
-
     def _restored_poll_continuity_checkpoint(self, poll_info) -> dict[str, Any] | None:
         return read_continuity_checkpoint(
             self.sessions,
-            self._restored_poll_agent_session_id(poll_info),
+            restored_agent_session_id_from_poll_info(poll_info),
             poll_info.opencode_session_id,
             backend=self.name,
         )
@@ -3705,14 +3681,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         wait_mig = getattr(server, "wait_for_migration", None)
         if callable(wait_mig):
             await wait_mig()
-        agent_session_id = self._restored_poll_agent_session_id(poll_info)
-        checkpoint = read_continuity_checkpoint(
-            self.sessions,
-            agent_session_id,
-            poll_info.opencode_session_id,
-            backend=self.name,
-        )
-        expected_id = str((checkpoint or {}).get("last_completed_message_id") or "").strip()
         # Keep the pre-turn read boundary separate from latest continuity evidence:
         # stopping at a moved-forward checkpoint would omit the turn's user message
         # (carrying delivery_start_attempt_id) while restoring an idle completed turn.
@@ -3723,29 +3691,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             poll_info.working_path,
             stop_at_ids=baseline_stop_ids,
         )
-        verification_messages = messages
-        if (
-            expected_id
-            and baseline_stop_ids
-            and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
-            and not any(
-                str((msg.get("info") or {}).get("id") or "").strip() == expected_id
-                for msg in messages
-                if isinstance(msg, dict)
-            )
-        ):
-            verification_messages = await list_session_messages(
-                server,
-                poll_info.opencode_session_id,
-                poll_info.working_path,
-                stop_at_ids={expected_id},
-            )
-        verify_session_continuity(
+        await verify_session_checkpoint_history(
             self.sessions,
-            agent_session_id,
+            restored_agent_session_id_from_poll_info(poll_info),
             poll_info.opencode_session_id,
             server,
-            verification_messages,
+            poll_info.working_path,
+            already_read_messages=messages,
+            already_read_is_bounded=bool(baseline_stop_ids),
             backend=self.name,
         )
         return messages

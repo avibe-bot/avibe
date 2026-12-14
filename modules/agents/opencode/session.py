@@ -519,35 +519,14 @@ class OpenCodeSessionManager:
                         await wait_mig()
                     fork_source = str(fork.get("source_native_session_id") or "").strip()
                     source_session_id = str(fork.get("source_session_id") or "").strip() or None
-                    source_checkpoint = read_continuity_checkpoint(
+                    await verify_session_checkpoint_history(
                         sessions,
                         source_session_id,
                         fork_source,
+                        server,
+                        request.working_path,
                         backend=self._agent_name,
                     )
-                    if source_checkpoint is not None:
-                        expected_id = str(source_checkpoint.get("last_completed_message_id") or "").strip()
-                        if expected_id:
-                            try:
-                                source_messages = await list_session_messages(
-                                    server,
-                                    fork_source,
-                                    request.working_path,
-                                    stop_at_ids={expected_id},
-                                )
-                            except Exception as err:
-                                raise OpenCodeHistoryContinuityError(
-                                    "unavailable",
-                                    f"Failed to verify source OpenCode session {fork_source} continuity before fork: {err}",
-                                ) from err
-                            verify_session_continuity(
-                                sessions,
-                                source_session_id,
-                                fork_source,
-                                server,
-                                source_messages,
-                                backend=self._agent_name,
-                            )
                     should_fork, message_id = await self._resolve_running_fork_point(
                         server,
                         fork_source,
@@ -696,11 +675,16 @@ def verify_session_continuity(
     messages: list[Dict[str, Any]],
     *,
     backend: str = "opencode",
+    checkpoint: Optional[Dict[str, Any]] = None,
 ) -> None:
-    checkpoint = read_continuity_checkpoint(sessions, agent_session_id, native_session_id, backend=backend)
-    if not checkpoint:
+    resolved_checkpoint = (
+        checkpoint
+        if checkpoint is not None
+        else read_continuity_checkpoint(sessions, agent_session_id, native_session_id, backend=backend)
+    )
+    if not resolved_checkpoint:
         return
-    expected_id = str(checkpoint.get("last_completed_message_id") or "").strip()
+    expected_id = str(resolved_checkpoint.get("last_completed_message_id") or "").strip()
     if not expected_id:
         return
     present_ids = {
@@ -710,7 +694,7 @@ def verify_session_continuity(
     }
     if expected_id in present_ids:
         return
-    saved_protocol = str(checkpoint.get("protocol") or PROTOCOL_V1)
+    saved_protocol = str(resolved_checkpoint.get("protocol") or PROTOCOL_V1)
     current_protocol = getattr(server, "protocol", PROTOCOL_V1)
     if saved_protocol == PROTOCOL_V2 and current_protocol == PROTOCOL_V1:
         raise OpenCodeHistoryContinuityError(
@@ -721,3 +705,61 @@ def verify_session_continuity(
         "missing_history",
         f"Expected saved message {expected_id} is missing from OpenCode session {native_session_id}.",
     )
+
+
+async def verify_session_checkpoint_history(
+    sessions: Any,
+    agent_session_id: Optional[str],
+    native_session_id: str,
+    server: Any,
+    directory: str,
+    *,
+    already_read_messages: Optional[list[Dict[str, Any]]] = None,
+    already_read_is_bounded: bool = True,
+    backend: str = "opencode",
+) -> Optional[list[Dict[str, Any]]]:
+    """Verify saved continuity evidence without disturbing a caller's active-turn read boundary.
+
+    When *already_read_messages* already covers the saved checkpoint (or came from an
+    unbounded read / V1 server), verifies in place with zero extra HTTP calls.
+    Otherwise performs a bounded ``stop_at_ids={expected_id}`` lookup and verifies it.
+    """
+    checkpoint = read_continuity_checkpoint(sessions, agent_session_id, native_session_id, backend=backend)
+    if not checkpoint:
+        return already_read_messages
+    expected_id = str(checkpoint.get("last_completed_message_id") or "").strip()
+    if not expected_id:
+        return already_read_messages
+    messages = already_read_messages
+    need_lookup = messages is None or (
+        already_read_is_bounded
+        and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+        and not any(
+            str((msg.get("info") or {}).get("id") or "").strip() == expected_id
+            for msg in messages
+            if isinstance(msg, dict)
+        )
+    )
+    if need_lookup:
+        try:
+            messages = await list_session_messages(
+                server,
+                native_session_id,
+                directory,
+                stop_at_ids={expected_id},
+            )
+        except Exception as err:
+            raise OpenCodeHistoryContinuityError(
+                "read_failed",
+                f"Could not verify saved OpenCode session history before continuing: {err}",
+            ) from err
+    verify_session_continuity(
+        sessions,
+        agent_session_id,
+        native_session_id,
+        server,
+        messages or [],
+        backend=backend,
+        checkpoint=checkpoint,
+    )
+    return messages

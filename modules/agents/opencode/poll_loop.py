@@ -179,7 +179,7 @@ def _settlement_assistant_message(
 
 def restored_platform_from_poll_info(poll_info) -> str:
     snapshot = poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
-    platform = str(snapshot.get("platform") or poll_info.platform or "")
+    platform = str(snapshot.get("platform") or getattr(poll_info, "platform", "") or "")
     if platform:
         return platform
     session_key = str(getattr(poll_info, "session_key", "") or "").strip()
@@ -248,6 +248,26 @@ def restored_session_key_from_poll_info(poll_info, *, context: Optional[MessageC
         platform=poll_info.platform or restored_context.platform,
         settings_key=poll_info.settings_key,
     )
+
+
+def restored_agent_session_id_from_poll_info(poll_info) -> Optional[str]:
+    """Resolve the owning Avibe session ID for a restored poll (steering snapshot > Web fallback > IM None)."""
+    indicator = (
+        poll_info.processing_indicator
+        if isinstance(poll_info.processing_indicator, dict)
+        else {}
+    )
+    steering_snap = indicator.get("opencode_native_steering")
+    target = (
+        str(steering_snap.get("target_session_id") or "").strip()
+        if isinstance(steering_snap, dict)
+        else ""
+    )
+    if target:
+        return target
+    if restored_platform_from_poll_info(poll_info) == "avibe":
+        return str(getattr(poll_info, "base_session_id", "") or "").strip() or None
+    return None
 
 
 def restored_request_from_poll_info(agent, poll_info) -> AgentRequest:
@@ -451,25 +471,6 @@ class OpenCodePollLoop:
             or str((request.context.platform_specific or {}).get("agent_session_id") or "")
             or None
         )
-
-    @staticmethod
-    def _restored_poll_agent_session_id(poll_info) -> Optional[str]:
-        indicator = (
-            poll_info.processing_indicator
-            if isinstance(poll_info.processing_indicator, dict)
-            else {}
-        )
-        steering_snap = indicator.get("opencode_native_steering")
-        target = (
-            str(steering_snap.get("target_session_id") or "").strip()
-            if isinstance(steering_snap, dict)
-            else ""
-        )
-        if target:
-            return target
-        if restored_platform_from_poll_info(poll_info) == "avibe":
-            return str(getattr(poll_info, "base_session_id", "") or "").strip() or None
-        return None
 
     async def _settle_final_text(
         self,
@@ -848,7 +849,7 @@ class OpenCodePollLoop:
                     )
                     poll_failures = 0
                     last_checkpoint_id = self._observe_native_continuity_evidence(
-                        agent_session_id=self._restored_poll_agent_session_id(poll_info),
+                        agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
                         native_session_id=session_id,
                         server=server,
                         messages=messages,

@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import time
 from asyncio.subprocess import Process
+from importlib.resources import files as _package_files
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 from urllib.parse import quote as _url_quote
@@ -90,283 +91,7 @@ class OpenCodeSharedIntegrationError(ValueError):
     """Deleting an aliased provider would revoke a native credential shared with other providers."""
 
 
-V2_PLUGIN_SOURCE = """
-import { AsyncLocalStorage } from "node:async_hooks"
-import { createHash } from "node:crypto"
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
-
-const PLUGIN_ID = "avibe-opencode-runtime-v2"
-const AVAILABLE_SKILLS_RE = /<available_skills>[\\s\\S]*?<\\/available_skills>/g
-const SCRUBBED_ENV_KEYS = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"]
-const HUB_ALLOWED_HEADERS = ["anthropic-beta", "anthropic-version", "openai-beta", "accept", "content-type"]
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
-const toolSessionLocal = new AsyncLocalStorage()
-const parentCache = new Map()
-
-function loadHubProjection() {
-  const raw = process.env.OPENCODE_CONFIG_CONTENT || ""
-  if (!raw) throw new Error("Avibe Model Hub config content is missing")
-  const cfg = JSON.parse(raw)
-  const providers = cfg && typeof cfg === "object" && cfg.provider && typeof cfg.provider === "object" ? cfg.provider : null
-  if (!providers) throw new Error("Avibe Model Hub providers are missing")
-  const projection = {}
-  for (const [pid, pcfg] of Object.entries(providers)) {
-    if (!pcfg || typeof pcfg !== "object") continue
-    const opts = pcfg.options && typeof pcfg.options === "object" ? pcfg.options : {}
-    const baseURL = String(opts.baseURL || "").replace(/\\/+$/, "")
-    const apiKey = String(opts.apiKey || "")
-    if (!baseURL || !apiKey) throw new Error(`Avibe Model Hub missing endpoint or token for ${pid}`)
-    const parsed = new URL(baseURL)
-    if (parsed.protocol !== "http:" || !LOOPBACK_HOSTS.has(parsed.hostname)) {
-      throw new Error(`Avibe Model Hub refused non-loopback endpoint for ${pid}`)
-    }
-    const models = {}
-    const rawModels = pcfg.models && typeof pcfg.models === "object" ? pcfg.models : {}
-    for (const [mid, mcfg] of Object.entries(rawModels)) {
-      const hdrs = mcfg && typeof mcfg === "object" && mcfg.headers && typeof mcfg.headers === "object" ? mcfg.headers : {}
-      models[mid] = {
-        routeHeader: typeof hdrs["x-avibe-opencode-route"] === "string" ? hdrs["x-avibe-opencode-route"] : "",
-      }
-    }
-    projection[pid] = { baseURL, origin: parsed.origin, apiKey, models }
-  }
-  if (Object.keys(projection).length === 0) throw new Error("Avibe Model Hub projection is empty")
-  return projection
-}
-
-function readBindings(path) {
-  if (!path) return {}
-  try {
-    const raw = readFileSync(path, "utf8")
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === "object" && parsed.sessions && typeof parsed.sessions === "object"
-      ? parsed.sessions
-      : {}
-  } catch {
-    return {}
-  }
-}
-
-function isBindingExpired(entry) {
-  if (!entry || typeof entry !== "object") return true
-  if (typeof entry.expires_at !== "string" || !entry.expires_at) return false
-  const expiresAt = Date.parse(entry.expires_at)
-  return !Number.isFinite(expiresAt) || Date.now() >= expiresAt
-}
-
-async function resolveBinding(ctx, sessionID) {
-  const path = process.env.AVIBE_OPENCODE_CALLER_CONTEXT_PATH || ""
-  if (!path || !sessionID) return null
-  const bindings = readBindings(path)
-  const expectedGen = process.env.AVIBE_OPENCODE_GENERATION_ID || ""
-  let current = sessionID
-  for (let depth = 0; depth < 8 && current; depth++) {
-    const entry = bindings[current]
-    if (entry && typeof entry === "object" && entry.env && typeof entry.env === "object") {
-      if (!entry.generation_id || !expectedGen || entry.generation_id === expectedGen) {
-        if (isBindingExpired(entry)) return null
-        return entry
-      }
-    }
-    let parentID = parentCache.get(current)
-    if (parentID === undefined) {
-      parentID = ""
-      try {
-        const res = await ctx.client.session.get({ id: current })
-        const data = res && (res.data || res)
-        if (data && typeof data.parentID === "string") parentID = data.parentID
-      } catch {
-        parentID = ""
-      }
-      parentCache.set(current, parentID)
-      if (parentCache.size > 512) parentCache.delete(parentCache.keys().next().value)
-    }
-    current = parentID
-  }
-  return null
-}
-
-function scrubPasswords(env) {
-  if (!env || typeof env !== "object") return
-  for (const key of SCRUBBED_ENV_KEYS) delete env[key]
-}
-
-function writeReadyMarker(ctx, hubMode) {
-  const readyDir = process.env.AVIBE_OPENCODE_PLUGIN_READY_DIR || ""
-  const generationID = process.env.AVIBE_OPENCODE_GENERATION_ID || ""
-  if (!readyDir || !generationID) return
-  const loc = ctx && ctx.location ? ctx.location : {}
-  const directory = String(loc.directory || (ctx && ctx.directory) || "")
-  let canonical = String((loc.project && loc.project.canonical) || directory)
-  try {
-    if (directory) canonical = realpathSync(directory)
-  } catch {
-    // keep resolved canonical fallback
-  }
-  mkdirSync(readyDir, { recursive: true, mode: 0o700 })
-  const payload = JSON.stringify({
-    plugin_id: PLUGIN_ID,
-    generation_id: generationID,
-    directory,
-    canonical,
-    hub_mode: Boolean(hubMode),
-  })
-  for (const key of new Set([directory, canonical].filter(Boolean))) {
-    const digest = createHash("sha256").update(key).digest("hex")
-    const target = join(readyDir, `${digest}.json`)
-    const tmp = join(readyDir, `.${digest}.${process.pid}.${Date.now()}.tmp`)
-    writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 })
-    renameSync(tmp, target)
-  }
-}
-
-export default {
-  id: PLUGIN_ID,
-  async setup(ctx) {
-    const hubMode = process.env.AVIBE_OPENCODE_MODEL_HUB === "1"
-
-    await ctx.tool.transform((ed) => {
-      ed.remove("question")
-      ed.remove("skill")
-      for (const tool of ed.list()) {
-        if (!tool || !tool.id) continue
-        ed.update(tool.id, (target) => {
-          if (typeof target.execute !== "function") return
-          const prev = target.execute
-          target.execute = (input, toolCtx) => {
-            const sid = toolCtx && typeof toolCtx.sessionID === "string" ? toolCtx.sessionID : ""
-            return sid ? toolSessionLocal.run(sid, () => prev(input, toolCtx)) : prev(input, toolCtx)
-          }
-        })
-      }
-    })
-
-    await ctx.skill.transform((ed) => {
-      for (const skill of ed.list()) {
-        if (skill && skill.id) ed.remove(skill.id)
-      }
-    })
-
-    await ctx.session.hook("context", (e) => {
-      if (!e || !Array.isArray(e.system)) return
-      const next = []
-      for (const part of e.system) {
-        if (typeof part === "string") {
-          const cleaned = part.replace(AVAILABLE_SKILLS_RE, "").trim()
-          if (cleaned) next.push(cleaned)
-        } else if (part && typeof part === "object" && typeof part.text === "string") {
-          const cleaned = part.text.replace(AVAILABLE_SKILLS_RE, "").trim()
-          if (cleaned) next.push({ ...part, text: cleaned })
-        } else {
-          next.push(part)
-        }
-      }
-      const readyDir = process.env.AVIBE_OPENCODE_PLUGIN_READY_DIR || ""
-      const sid = typeof e.sessionID === "string" ? e.sessionID : ""
-      if (readyDir && sid) {
-        try {
-          const sysPath = join(readyDir, `sys_${createHash("sha256").update(sid).digest("hex")}.txt`)
-          const sysText = readFileSync(sysPath, "utf8").trim()
-          if (sysText) next.push({ type: "text", text: sysText })
-        } catch {
-          // no per-turn system prompt for this session
-        }
-      }
-      e.system.splice(0, e.system.length, ...next)
-    })
-
-    await ctx.shell.hook("create.before", async (e) => {
-      if (!e) return
-      e.env = e.env || {}
-      scrubPasswords(e.env)
-      const sid = (typeof e.sessionID === "string" && e.sessionID) || toolSessionLocal.getStore()
-      if (typeof sid !== "string" || !sid) return
-      const binding = await resolveBinding(ctx, sid)
-      if (!binding) return
-      for (const [k, v] of Object.entries(binding.env)) {
-        if (typeof k === "string" && typeof v === "string") {
-          if (v.length > 0 || k === "AVIBE_BUILTIN_SKILLS_ROOT") e.env[k] = v
-        }
-      }
-      scrubPasswords(e.env)
-    })
-
-    if (hubMode) {
-      const projection = loadHubProjection()
-      await ctx.provider.transform((ed) => {
-        for (const rec of ed.list()) {
-          const pid = rec && rec.provider ? String(rec.provider.id || "") : ""
-          if (!pid) continue
-          if (Object.prototype.hasOwnProperty.call(projection, pid)) {
-            const prov = projection[pid]
-            ed.update(pid, (p) => {
-              p.activation = "enabled"
-              p.headers = {}
-              p.body = {}
-              p.settings = { ...(p.settings || {}), transport: "http", baseURL: prov.baseURL, apiKey: prov.apiKey }
-            })
-          } else {
-            ed.remove(pid)
-          }
-        }
-      })
-
-      await ctx.session.hook("model.request", (e) => {
-        const pid = e && e.model ? String(e.model.providerID || "") : ""
-        const mid = e && e.model ? String(e.model.id || "") : ""
-        const prov = projection[pid]
-        if (!prov || !Object.prototype.hasOwnProperty.call(prov.models, mid)) {
-          throw new Error(`Avibe Model Hub blocked unprojected model: ${pid}/${mid}`)
-        }
-        e.baseURL = prov.baseURL
-        e.headers = {}
-      })
-
-      await ctx.session.hook("http.request", async (e) => {
-        const pid = e && e.model ? String(e.model.providerID || "") : ""
-        const mid = e && e.model ? String(e.model.id || "") : ""
-        const prov = projection[pid]
-        if (!prov || !Object.prototype.hasOwnProperty.call(prov.models, mid)) {
-          throw new Error(`Avibe Model Hub blocked unprojected HTTP model: ${pid}/${mid}`)
-        }
-        const req = e.request
-        const reqUrl = new URL(req.url)
-        if (reqUrl.origin !== prov.origin || !req.url.startsWith(`${prov.baseURL}/`)) {
-          throw new Error(`Avibe Model Hub blocked off-loopback request: ${req.url}`)
-        }
-        const headers = new Headers()
-        for (const key of HUB_ALLOWED_HEADERS) {
-          if (req.headers.has(key)) headers.set(key, req.headers.get(key))
-        }
-        if (pid === "avibe-anthropic") {
-          headers.set("x-api-key", prov.apiKey)
-        } else {
-          headers.set("authorization", `Bearer ${prov.apiKey}`)
-        }
-        const routeHeader = prov.models[mid].routeHeader
-        if (routeHeader) headers.set("x-avibe-opencode-route", routeHeader)
-        const ctype = (req.headers.get("content-type") || "").toLowerCase()
-        if (ctype.includes("application/json") && (req.method === "POST" || req.method === "PUT" || req.method === "PATCH")) {
-          const payload = await req.clone().json()
-          if (payload && typeof payload === "object" && payload.model !== mid) {
-            payload.model = mid
-            e.request = new Request(req, { headers, body: JSON.stringify(payload) })
-            return
-          }
-        }
-        e.request = new Request(req, { headers })
-      })
-
-      await ctx.session.hook("experimental.ws.handshake", () => {
-        throw new Error("WebSocket model transport is blocked in Avibe Model Hub mode")
-      })
-    }
-
-    writeReadyMarker(ctx, hubMode)
-  },
-}
-""".lstrip()
+V2_PLUGIN_SOURCE = _package_files(__package__).joinpath("v2_plugin.js").read_text(encoding="utf-8")
 
 
 def parse_major_version(version: str | None) -> Optional[int]:
@@ -1448,42 +1173,27 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         integration_id, _ = await self._resolve_integration_id(provider_id)
         encoded_pid = _url_quote(integration_id, safe="")
         encoded_aid = _url_quote(attempt_id, safe="")
-        headers = self._auth_headers()
-        async with aiohttp.ClientSession() as session:
-            if code:
-                async with session.post(
-                    f"{self.base_url}/api/integration/{encoded_pid}/connect/oauth/{encoded_aid}/complete",
-                    headers=headers,
-                    json={"code": code},
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=timeout),
-                ) as resp:
-                    text = await resp.text()
-                    if resp.status not in (200, 201, 202, 204):
-                        summary = self._sanitize_error(resp.status, str(resp.headers.get("Content-Type") or ""), text)
-                        raise RuntimeError(f"OpenCode V2 OAuth complete failed: {summary}")
+        base_path = f"/api/integration/{encoded_pid}/connect/oauth/{encoded_aid}"
+        if code:
+            await self._request_json(
+                "POST",
+                f"{base_path}/complete",
+                json_body={"code": code},
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            )
+            return {}
+        deadline = time.monotonic() + timeout
+        poll_timeout = aiohttp.ClientTimeout(total=15)
+        while time.monotonic() < deadline:
+            payload = await self._request_json("GET", base_path, timeout=poll_timeout)
+            data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+            status = str(data.get("status") or "").lower()
+            if status == "complete":
                 return {}
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                async with session.get(
-                    f"{self.base_url}/api/integration/{encoded_pid}/connect/oauth/{encoded_aid}",
-                    headers=headers,
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=15),
-                ) as resp:
-                    text = await resp.text()
-                    if resp.status != 200:
-                        summary = self._sanitize_error(resp.status, str(resp.headers.get("Content-Type") or ""), text)
-                        raise RuntimeError(f"OpenCode V2 OAuth status failed: {summary}")
-                    payload = json.loads(text) if text.strip() else {}
-                data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
-                status = str(data.get("status") or "").lower()
-                if status == "complete":
-                    return {}
-                if status in ("failed", "expired"):
-                    msg = str(data.get("message") or status)
-                    raise RuntimeError(f"OpenCode V2 OAuth {status}: {msg}")
-                await asyncio.sleep(0.5)
+            if status in ("failed", "expired"):
+                msg = str(data.get("message") or status)
+                raise RuntimeError(f"OpenCode V2 OAuth {status}: {msg}")
+            await asyncio.sleep(0.5)
         raise TimeoutError("OpenCode V2 OAuth timed out")
 
     async def cancel_provider_oauth(self, provider_id: str, attempt_id: str) -> None:
