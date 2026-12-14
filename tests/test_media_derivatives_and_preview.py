@@ -771,8 +771,10 @@ def test_preview_route_supports_range_206_and_blocks_active_and_unsafe_files(
 def test_preview_route_slow_ffmpeg_falls_back_within_wait_budget_then_serves_cached_derivative(
     tmp_path, monkeypatch, sqlite_schema_db_factory
 ):
-    """Cold slow transcodes must not block HTTP /preview beyond wait_seconds; once the
-    background worker finishes, the next request immediately serves the faststart MP4."""
+    """Cold slow transcodes must not block HTTP /preview beyond wait_seconds; they redirect
+    (307, private, no-store) to /api/media/<token> so subsequent Range requests stay on one
+    stable representation even after background warmup finishes, while future /preview opens
+    immediately serve the cached faststart MP4."""
     from vibe import ui_media_preview_routes
 
     ui_server, engine, _home = _setup_media_app(tmp_path, monkeypatch, sqlite_schema_db_factory)
@@ -817,33 +819,47 @@ def test_preview_route_slow_ffmpeg_falls_back_within_wait_budget_then_serves_cac
 
     client = ui_server.app.test_client()
 
-    # 1. Cold request exceeds wait budget -> falls back immediately to original without cancelling warmup.
+    # 1. Cold request exceeds wait budget -> 307 redirect to original media URL without cancelling warmup.
     t0 = time.monotonic()
-    first = client.get(f"/api/media/{video_tok}/preview")
+    first = client.get(f"/api/media/{video_tok}/preview", headers={"Range": "bytes=0-15"})
     elapsed = time.monotonic() - t0
-    assert first.status_code == 200
-    assert first.content == original_payload
-    assert first.headers["Cache-Control"] == "private, no-cache"
+    assert first.status_code == 307
+    assert first.headers["Location"] == f"/api/media/{video_tok}"
+    assert first.headers["Cache-Control"] == "private, no-store"
     assert first.headers["Vary"] == "Cookie"
+    assert first.headers["X-Content-Type-Options"] == "nosniff"
+    assert first.headers["Referrer-Policy"] == "no-referrer"
     assert elapsed < 1.0
     assert ffmpeg_started.wait(timeout=2)
-    orig_etag = first.headers["ETag"]
+
+    # Following the 307 streams the original video with Range 206.
+    initial_range = client.get(first.headers["Location"], headers={"Range": "bytes=0-15"})
+    assert initial_range.status_code == 206
+    assert initial_range.content == original_payload[:16]
 
     # 2. Let background transcode finish; wait for the warmup pool to settle.
     release_ffmpeg.set()
     media_derivatives.shutdown_warmup_executor(wait=True)
 
-    # 3. Subsequent request (even carrying the original ETag) gets the warmed faststart derivative!
-    t1 = time.monotonic()
-    second = client.get(
-        f"/api/media/{video_tok}/preview",
-        headers={"If-None-Match": orig_etag},
+    # Subsequent Range requests on the redirected original URL stay stable even for offsets
+    # past the smaller transcoded derivative's length (never 416 or mixed representations).
+    later_offset = len(preview_payload) + 4096
+    continued_range = client.get(
+        first.headers["Location"],
+        headers={"Range": f"bytes={later_offset}-{later_offset + 15}"},
     )
+    assert continued_range.status_code == 206
+    assert continued_range.content == original_payload[later_offset : later_offset + 16]
+
+    # 3. A fresh open of /preview immediately serves the cached faststart MP4 derivative!
+    t1 = time.monotonic()
+    second = client.get(f"/api/media/{video_tok}/preview")
     hit_elapsed = time.monotonic() - t1
     assert second.status_code == 200
     assert second.content == preview_payload
     assert second.headers["Content-Type"].startswith("video/mp4")
-    assert second.headers["ETag"] != orig_etag
+    assert second.headers["Cache-Control"] == "private, no-cache"
+    assert second.headers["Vary"] == "Cookie"
     assert hit_elapsed < 0.5
     assert len(ffmpeg_calls) == 1
 
@@ -1236,3 +1252,193 @@ def test_workbench_media_registration_warms_safe_media_and_skips_active_types(
         )
         assert mat.created is True
     engine.dispose()
+
+
+def test_shutdown_warmup_executor_uses_daemon_threads_and_cancels_queued_without_deadlock(
+    tmp_path, monkeypatch
+):
+    """Daemon workers never block interpreter shutdown, and cancelling queued warmups
+    releases _WARMUP_LOCK before calling Future.cancel() so done callbacks never deadlock."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    videos = []
+    for idx in range(media_derivatives.MAX_WARMUP_WORKERS + 1):
+        vid = tmp_path / f"cancel_{idx}.mp4"
+        vid.write_bytes(bytes([70 + idx]) * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024 + idx))
+        videos.append(vid)
+
+    release = threading.Event()
+    workers_busy = threading.Event()
+    started = 0
+    started_lock = threading.Lock()
+
+    def _blocking_ffmpeg(cmd, **_kwargs):
+        nonlocal started
+        with started_lock:
+            started += 1
+            if started >= media_derivatives.MAX_WARMUP_WORKERS:
+                workers_busy.set()
+        assert release.wait(timeout=5)
+        Path(cmd[-1]).write_bytes(b"done")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _blocking_ffmpeg)
+
+    running = [
+        media_derivatives.schedule_video_preview_warmup(videos[i], require_canonical=True)
+        for i in range(media_derivatives.MAX_WARMUP_WORKERS)
+    ]
+    assert all(f is not None for f in running)
+    assert workers_busy.wait(timeout=5)
+
+    queued = media_derivatives.schedule_video_preview_warmup(videos[-1], require_canonical=True)
+    assert queued is not None
+
+    with media_derivatives._WARMUP_LOCK:
+        pool = media_derivatives._WARMUP_EXECUTOR
+    assert pool is not None
+    assert pool._threads and all(t.daemon for t in pool._threads)
+
+    # Must complete promptly without deadlocking on _WARMUP_LOCK.
+    t0 = time.monotonic()
+    media_derivatives.shutdown_warmup_executor(wait=False, cancel_futures=True)
+    assert time.monotonic() - t0 < 1.0
+    assert queued.cancelled()
+    with media_derivatives._WARMUP_LOCK:
+        assert media_derivatives._WARMUP_INFLIGHT == {}
+
+    release.set()
+    for fut in running:
+        assert fut is not None
+        fut.result(timeout=5)
+
+
+def test_warmup_captures_cache_dir_at_schedule_time_across_avibe_home_change(tmp_path, monkeypatch):
+    """Mutating AVIBE_HOME between scheduling and worker execution must write only into the
+    originally captured cache_dir and create nothing in the new AVIBE_HOME."""
+    home_a = tmp_path / "home_a"
+    home_b = tmp_path / "home_b"
+    monkeypatch.setenv("AVIBE_HOME", str(home_a))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    blockers = []
+    for idx in range(media_derivatives.MAX_WARMUP_WORKERS):
+        b = tmp_path / f"pin_blocker_{idx}.mp4"
+        b.write_bytes(b"P" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024 + idx))
+        blockers.append(b)
+
+    release_blockers = threading.Event()
+    blockers_running = threading.Event()
+    started = 0
+    started_lock = threading.Lock()
+
+    def _blocking_ffmpeg(cmd, **_kwargs):
+        nonlocal started
+        with started_lock:
+            started += 1
+            if started >= media_derivatives.MAX_WARMUP_WORKERS:
+                blockers_running.set()
+        assert release_blockers.wait(timeout=5)
+        Path(cmd[-1]).write_bytes(b"blocker-preview")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _blocking_ffmpeg)
+
+    blocker_futs = [
+        media_derivatives.schedule_video_preview_warmup(b, require_canonical=True)
+        for b in blockers
+    ]
+    assert all(f is not None for f in blocker_futs)
+    assert blockers_running.wait(timeout=5)
+
+    img = _make_large_png(tmp_path / "capture_home.png", (1200, 900))
+    thumb_fut = media_derivatives.schedule_image_thumbnail_warmup(img.resolve(), require_canonical=True)
+    assert thumb_fut is not None
+
+    # Switch AVIBE_HOME before the queued thumbnail worker runs.
+    monkeypatch.setenv("AVIBE_HOME", str(home_b))
+    release_blockers.set()
+
+    for bf in blocker_futs:
+        assert bf is not None
+        bf.result(timeout=5)
+    result = thumb_fut.result(timeout=5)
+    assert result is not None
+    assert result.path.exists()
+    assert str(result.path).startswith(str(home_a))
+    assert not home_b.exists()
+
+
+def test_warmup_inflight_separates_require_canonical_keys(tmp_path, monkeypatch):
+    """A require_canonical=True caller must not join an in-flight Future created by
+    a require_canonical=False caller."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    vid = tmp_path / "canon_split.mp4"
+    vid.write_bytes(b"C" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 2048))
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocking_ffmpeg(cmd, **_kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        Path(cmd[-1]).write_bytes(b"preview")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _blocking_ffmpeg)
+
+    f_non_canonical = media_derivatives.schedule_video_preview_warmup(vid, require_canonical=False)
+    assert f_non_canonical is not None
+    assert started.wait(timeout=5)
+
+    f_canonical = media_derivatives.schedule_video_preview_warmup(vid.resolve(), require_canonical=True)
+    assert f_canonical is not None
+    assert f_canonical is not f_non_canonical
+
+    release.set()
+    assert f_non_canonical.result(timeout=5) is not None
+    assert f_canonical.result(timeout=5) is not None
+
+
+def test_get_or_warm_video_preview_uses_remaining_wait_budget(tmp_path, monkeypatch):
+    """Once an in-flight transcode has exceeded wait_seconds, follow-up calls must return
+    None immediately instead of waiting another full wait_seconds."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    vid = tmp_path / "budget.mp4"
+    vid.write_bytes(b"W" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 2048))
+
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[list[str]] = []
+
+    def _slow_ffmpeg(cmd, **_kwargs):
+        calls.append(list(cmd))
+        started.set()
+        assert release.wait(timeout=5)
+        Path(cmd[-1]).write_bytes(b"warmed-budget")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _slow_ffmpeg)
+
+    # First call consumes the 0.15s budget and falls back to None.
+    assert media_derivatives.get_or_warm_video_preview(vid, wait_seconds=0.15, require_canonical=True) is None
+    assert started.wait(timeout=2)
+
+    # Second call while the same transcode is still running must return immediately (< 0.05s).
+    t0 = time.monotonic()
+    assert media_derivatives.get_or_warm_video_preview(vid, wait_seconds=0.15, require_canonical=True) is None
+    second_elapsed = time.monotonic() - t0
+    assert second_elapsed < 0.05
+    assert len(calls) == 1
+
+    release.set()
+    media_derivatives.shutdown_warmup_executor(wait=True)
+    hit = media_derivatives.get_or_warm_video_preview(vid, wait_seconds=0.15, require_canonical=True)
+    assert hit is not None
+    assert hit.path.read_bytes() == b"warmed-budget"
+    assert len(calls) == 1

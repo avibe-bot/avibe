@@ -20,18 +20,20 @@ from __future__ import annotations
 import atexit
 from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import logging
 import os
 from pathlib import Path
+import queue
 import shutil
 import stat
 import subprocess
 import tempfile
 import threading
+import time
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -112,6 +114,87 @@ class _KeyLockEntry:
     users: int = 0
 
 
+@dataclass(frozen=True)
+class _WarmupEntry:
+    future: Future[DerivativeResult | None]
+    started_at: float
+
+
+class _DaemonWarmupPool:
+    """Bounded pool of daemon worker threads returning standard ``Future`` objects.
+
+    Unlike ``ThreadPoolExecutor``, daemon workers are never joined by CPython's
+    ``threading._shutdown()`` hook before ``atexit``, so service stop/restart
+    never blocks draining queued background transcodes.
+    """
+
+    def __init__(self, max_workers: int, *, thread_name_prefix: str) -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._thread_name_prefix = thread_name_prefix
+        self._lock = threading.Lock()
+        self._queue: queue.SimpleQueue[
+            tuple[Future[DerivativeResult | None], Callable[[], DerivativeResult | None]] | None
+        ] = queue.SimpleQueue()
+        self._threads: list[threading.Thread] = []
+        self._shutdown = False
+
+    def submit(self, fn: Callable[[], DerivativeResult | None]) -> Future[DerivativeResult | None]:
+        future: Future[DerivativeResult | None] = Future()
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            self._queue.put((future, fn))
+            if len(self._threads) < self._max_workers:
+                idx = len(self._threads)
+                worker = threading.Thread(
+                    target=self._run_worker,
+                    name=f"{self._thread_name_prefix}_{idx}",
+                    daemon=True,
+                )
+                self._threads.append(worker)
+                worker.start()
+        return future
+
+    def _run_worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn()
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+    def shutdown(self, *, wait: bool = True, cancel_futures: bool = False) -> None:
+        cancelled: list[Future[DerivativeResult | None]] = []
+        with self._lock:
+            self._shutdown = True
+            if cancel_futures:
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is not None:
+                        cancelled.append(item[0])
+            threads = list(self._threads)
+            for _ in threads:
+                self._queue.put(None)
+        # Cancel outside all locks so Future done callbacks cannot re-enter locks.
+        for fut in cancelled:
+            fut.cancel()
+        if wait:
+            current = threading.current_thread()
+            for worker in threads:
+                if worker is not current:
+                    worker.join()
+
+
 _KEY_LOCKS_GUARD = threading.Lock()
 _KEY_LOCKS: dict[str, _KeyLockEntry] = {}
 _EVICTION_LOCK = threading.Lock()
@@ -120,8 +203,8 @@ _FFMPEG_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_FFMPEG_JOBS)
 _NEGATIVE_CACHE_LOCK = threading.Lock()
 _NEGATIVE_CACHE: OrderedDict[str, None] = OrderedDict()
 _WARMUP_LOCK = threading.Lock()
-_WARMUP_EXECUTOR: ThreadPoolExecutor | None = None
-_WARMUP_INFLIGHT: dict[str, Future[DerivativeResult | None]] = {}
+_WARMUP_EXECUTOR: _DaemonWarmupPool | None = None
+_WARMUP_INFLIGHT: dict[tuple[str, str, bool], _WarmupEntry] = {}
 
 
 def clamp_thumb_width(max_width: int) -> int:
@@ -137,15 +220,15 @@ def get_media_derivatives_cache_dir() -> Path:
     return paths.get_state_dir() / "cache" / "media_derivatives"
 
 
-def _ensure_cache_dir() -> Path:
-    cache_dir = get_media_derivatives_cache_dir()
-    cache_dir.mkdir(parents=True, exist_ok=True)
+def _ensure_cache_dir(cache_dir: Path | None = None) -> Path:
+    target_dir = cache_dir if cache_dir is not None else get_media_derivatives_cache_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         try:
-            os.chmod(cache_dir, 0o700)
+            os.chmod(target_dir, 0o700)
         except OSError:
             pass
-    return cache_dir
+    return target_dir
 
 
 @contextmanager
@@ -200,10 +283,10 @@ def _video_preview_cache_key(canonical: str, st: os.stat_result) -> str:
     ).hexdigest()
 
 
-def _get_warmup_executor_locked() -> ThreadPoolExecutor:
+def _get_warmup_executor_locked() -> _DaemonWarmupPool:
     global _WARMUP_EXECUTOR
     if _WARMUP_EXECUTOR is None:
-        _WARMUP_EXECUTOR = ThreadPoolExecutor(
+        _WARMUP_EXECUTOR = _DaemonWarmupPool(
             max_workers=MAX_WARMUP_WORKERS,
             thread_name_prefix="media-derivative-warmup",
         )
@@ -216,10 +299,12 @@ def shutdown_warmup_executor(*, wait: bool = True, cancel_futures: bool = False)
     with _WARMUP_LOCK:
         executor = _WARMUP_EXECUTOR
         _WARMUP_EXECUTOR = None
-        if cancel_futures:
-            for fut in list(_WARMUP_INFLIGHT.values()):
-                fut.cancel()
+        inflight = [entry.future for entry in _WARMUP_INFLIGHT.values()] if cancel_futures else []
         _WARMUP_INFLIGHT.clear()
+    # Cancel outside _WARMUP_LOCK because Future.cancel() invokes done callbacks synchronously.
+    if cancel_futures:
+        for fut in inflight:
+            fut.cancel()
     if executor is not None:
         executor.shutdown(wait=wait, cancel_futures=cancel_futures)
 
@@ -227,13 +312,13 @@ def shutdown_warmup_executor(*, wait: bool = True, cancel_futures: bool = False)
 atexit.register(shutdown_warmup_executor, wait=False, cancel_futures=True)
 
 
-def _submit_warmup(
-    cache_key: str,
+def _submit_warmup_entry(
+    inflight_key: tuple[str, str, bool],
     worker: Callable[[], DerivativeResult | None],
-) -> Future[DerivativeResult | None] | None:
+) -> _WarmupEntry | None:
     """Submit or join a deduplicated, bounded background warmup task."""
     with _WARMUP_LOCK:
-        existing = _WARMUP_INFLIGHT.get(cache_key)
+        existing = _WARMUP_INFLIGHT.get(inflight_key)
         if existing is not None:
             return existing
         if len(_WARMUP_INFLIGHT) >= MAX_WARMUP_PENDING:
@@ -241,7 +326,7 @@ def _submit_warmup(
                 "media_derivatives: warmup queue saturated (%d/%d); skipping %s",
                 len(_WARMUP_INFLIGHT),
                 MAX_WARMUP_PENDING,
-                cache_key[:12],
+                inflight_key[1][:12],
             )
             return None
         executor = _get_warmup_executor_locked()
@@ -249,15 +334,17 @@ def _submit_warmup(
             future: Future[DerivativeResult | None] = executor.submit(worker)
         except RuntimeError:
             return None
-        _WARMUP_INFLIGHT[cache_key] = future
+        entry = _WarmupEntry(future=future, started_at=time.monotonic())
+        _WARMUP_INFLIGHT[inflight_key] = entry
 
     def _cleanup(_done: Future[DerivativeResult | None]) -> None:
         with _WARMUP_LOCK:
-            if _WARMUP_INFLIGHT.get(cache_key) is future:
-                _WARMUP_INFLIGHT.pop(cache_key, None)
+            current = _WARMUP_INFLIGHT.get(inflight_key)
+            if current is not None and current.future is future:
+                _WARMUP_INFLIGHT.pop(inflight_key, None)
 
     future.add_done_callback(_cleanup)
-    return future
+    return entry
 
 
 def _touch_and_read_cached(target_path: Path, *, content_type: str, cache_key: str) -> DerivativeResult | None:
@@ -436,6 +523,7 @@ def get_or_create_image_thumbnail(
     *,
     max_width: int = DEFAULT_THUMB_WIDTH,
     require_canonical: bool = False,
+    cache_dir: Path | None = None,
 ) -> DerivativeResult | None:
     """Return a cached WebP thumbnail for ``source_path``, or ``None`` to serve original.
 
@@ -452,12 +540,12 @@ def get_or_create_image_thumbnail(
         return None
 
     try:
-        cache_dir = _ensure_cache_dir()
+        resolved_cache_dir = _ensure_cache_dir(cache_dir)
     except OSError:
         logger.debug("media_derivatives: unable to initialize cache dir", exc_info=True)
         return None
 
-    target_path = cache_dir / f"{cache_key}.webp"
+    target_path = resolved_cache_dir / f"{cache_key}.webp"
     cached = _touch_and_read_cached(target_path, content_type="image/webp", cache_key=cache_key)
     if cached is not None:
         return cached
@@ -494,7 +582,7 @@ def get_or_create_image_thumbnail(
                     fd, raw_tmp = tempfile.mkstemp(
                         prefix=f".{cache_key}.",
                         suffix=".tmp.webp",
-                        dir=str(cache_dir),
+                        dir=str(resolved_cache_dir),
                     )
                     os.close(fd)
                     tmp_path = Path(raw_tmp)
@@ -531,7 +619,7 @@ def get_or_create_image_thumbnail(
         finally:
             _cleanup_path(tmp_path)
 
-    _evict_cache_if_needed(cache_dir, keep_path=target_path)
+    _evict_cache_if_needed(resolved_cache_dir, keep_path=target_path)
     return DerivativeResult(
         path=target_path,
         content_type="image/webp",
@@ -544,6 +632,7 @@ def get_or_create_video_preview(
     source_path: Path,
     *,
     require_canonical: bool = False,
+    cache_dir: Path | None = None,
 ) -> DerivativeResult | None:
     """Return a cached faststart H.264/AAC MP4 preview, or ``None`` to serve original.
 
@@ -566,12 +655,12 @@ def get_or_create_video_preview(
         return None
 
     try:
-        cache_dir = _ensure_cache_dir()
+        resolved_cache_dir = _ensure_cache_dir(cache_dir)
     except OSError:
         logger.debug("media_derivatives: unable to initialize cache dir", exc_info=True)
         return None
 
-    target_path = cache_dir / f"{cache_key}.mp4"
+    target_path = resolved_cache_dir / f"{cache_key}.mp4"
     cached = _touch_and_read_cached(target_path, content_type="video/mp4", cache_key=cache_key)
     if cached is not None:
         return cached
@@ -591,7 +680,7 @@ def get_or_create_video_preview(
                 fd, raw_tmp = tempfile.mkstemp(
                     prefix=f".{cache_key}.",
                     suffix=".tmp.mp4",
-                    dir=str(cache_dir),
+                    dir=str(resolved_cache_dir),
                 )
                 os.close(fd)
                 tmp_path = Path(raw_tmp)
@@ -671,7 +760,7 @@ def get_or_create_video_preview(
         finally:
             _cleanup_path(tmp_path)
 
-    _evict_cache_if_needed(cache_dir, keep_path=target_path)
+    _evict_cache_if_needed(resolved_cache_dir, keep_path=target_path)
     return DerivativeResult(
         path=target_path,
         content_type="video/mp4",
@@ -701,6 +790,32 @@ def get_cached_video_preview(
     return _touch_and_read_cached(target_path, content_type="video/mp4", cache_key=cache_key)
 
 
+def should_redirect_cold_video_preview(
+    source_path: Path,
+    *,
+    require_canonical: bool = False,
+) -> bool:
+    """Whether a cold ``/preview`` fallback should redirect to the original media URL.
+
+    Returns ``True`` when a video is eligible for background preview transcoding
+    (so ``/preview`` may switch to the transcoded MP4 once warmup finishes).
+    Redirecting the cold playback session to ``/api/media/<token>`` keeps every
+    subsequent ``Range`` request on a single stable representation.
+    """
+    source = _resolve_regular_source(source_path, require_canonical=require_canonical)
+    if source is None:
+        return False
+    _resolved, canonical, st = source
+    if st.st_size <= VIDEO_PREVIEW_MIN_SOURCE_BYTES:
+        return False
+    if not shutil.which("ffmpeg"):
+        return False
+    cache_key = _video_preview_cache_key(canonical, st)
+    if _is_negatively_cached(cache_key):
+        return False
+    return True
+
+
 def schedule_image_thumbnail_warmup(
     source_path: Path,
     *,
@@ -718,27 +833,30 @@ def schedule_image_thumbnail_warmup(
     if _is_negatively_cached(cache_key):
         return None
 
-    target_path = get_media_derivatives_cache_dir() / f"{cache_key}.webp"
+    cache_dir = get_media_derivatives_cache_dir()
+    target_path = cache_dir / f"{cache_key}.webp"
     if _touch_and_read_cached(target_path, content_type="image/webp", cache_key=cache_key) is not None:
         return None
 
     path = Path(source_path)
-    return _submit_warmup(
-        cache_key,
+    inflight_key = (str(cache_dir), cache_key, bool(require_canonical))
+    entry = _submit_warmup_entry(
+        inflight_key,
         lambda: get_or_create_image_thumbnail(
             path,
             max_width=bucket,
             require_canonical=require_canonical,
+            cache_dir=cache_dir,
         ),
     )
+    return entry.future if entry is not None else None
 
 
-def schedule_video_preview_warmup(
+def _schedule_video_preview_warmup_entry(
     source_path: Path,
     *,
     require_canonical: bool = False,
-) -> Future[DerivativeResult | None] | None:
-    """Schedule a deduplicated background faststart MP4 preview warmup for ``source_path``."""
+) -> _WarmupEntry | None:
     source = _resolve_regular_source(source_path, require_canonical=require_canonical)
     if source is None:
         return None
@@ -752,18 +870,31 @@ def schedule_video_preview_warmup(
     if _is_negatively_cached(cache_key):
         return None
 
-    target_path = get_media_derivatives_cache_dir() / f"{cache_key}.mp4"
+    cache_dir = get_media_derivatives_cache_dir()
+    target_path = cache_dir / f"{cache_key}.mp4"
     if _touch_and_read_cached(target_path, content_type="video/mp4", cache_key=cache_key) is not None:
         return None
 
     path = Path(source_path)
-    return _submit_warmup(
-        cache_key,
+    inflight_key = (str(cache_dir), cache_key, bool(require_canonical))
+    return _submit_warmup_entry(
+        inflight_key,
         lambda: get_or_create_video_preview(
             path,
             require_canonical=require_canonical,
+            cache_dir=cache_dir,
         ),
     )
+
+
+def schedule_video_preview_warmup(
+    source_path: Path,
+    *,
+    require_canonical: bool = False,
+) -> Future[DerivativeResult | None] | None:
+    """Schedule a deduplicated background faststart MP4 preview warmup for ``source_path``."""
+    entry = _schedule_video_preview_warmup_entry(source_path, require_canonical=require_canonical)
+    return entry.future if entry is not None else None
 
 
 def schedule_media_derivative_warmup(
@@ -802,24 +933,29 @@ def get_or_warm_video_preview(
     """Return a cached video preview or wait briefly for a deduplicated background warmup.
 
     Fast path hits the disk cache in <1 ms without spawning ffmpeg. On a cold miss,
-    schedules (or joins) a single background transcode and waits up to ``wait_seconds``.
-    If the transcode exceeds ``wait_seconds``, the background job keeps running to
-    populate the cache while this call returns ``None`` so the route can stream the
-    original file immediately.
+    schedules (or joins) a single background transcode and waits at most the remaining
+    portion of ``wait_seconds`` since that warmup started. If the transcode exceeds
+    the wait budget, the background job keeps running to populate the cache while this
+    call returns ``None`` immediately.
     """
     cached = get_cached_video_preview(source_path, require_canonical=require_canonical)
     if cached is not None:
         return cached
 
-    future = schedule_video_preview_warmup(source_path, require_canonical=require_canonical)
-    if future is None:
+    entry = _schedule_video_preview_warmup_entry(source_path, require_canonical=require_canonical)
+    if entry is None:
         # Handle the narrow window where another worker finished populating the cache
         # between the initial fast-path lookup and scheduling.
         return get_cached_video_preview(source_path, require_canonical=require_canonical)
 
-    timeout = max(0.0, float(wait_seconds))
+    budget = max(0.0, float(wait_seconds))
+    elapsed = max(0.0, time.monotonic() - entry.started_at)
+    remaining = max(0.0, budget - elapsed)
+    if remaining <= 0.0 and not entry.future.done():
+        return None
+
     try:
-        return future.result(timeout=timeout)
+        return entry.future.result(timeout=remaining)
     except FuturesTimeoutError:
         return None
     except UnsafeMediaSourceError:

@@ -27,6 +27,7 @@ from core.media_derivatives import (
     get_or_create_image_thumbnail,
     get_or_warm_video_preview,
     pin_and_stat_derivative,
+    should_redirect_cold_video_preview,
 )
 from vibe.ui_compat import jsonify, request
 from vibe.ui_static_compression import _StaticFileResponse, if_none_match_matches
@@ -285,6 +286,33 @@ async def media_preview_get(token: str, starlette_request: FastAPIRequest):
                 )
             except UnsafeMediaSourceError:
                 return jsonify({"error": "not_found"}), 404
+            if derivative is None:
+                try:
+                    redirect_cold = await asyncio.to_thread(
+                        should_redirect_cold_video_preview,
+                        candidate,
+                        require_canonical=True,
+                    )
+                except UnsafeMediaSourceError:
+                    return jsonify({"error": "not_found"}), 404
+                if redirect_cold:
+                    revalidated = await asyncio.to_thread(
+                        _revalidate_canonical_source,
+                        row["local_path"],
+                    )
+                    if revalidated is None:
+                        return jsonify({"error": "not_found"}), 404
+                    return FastAPIResponse(
+                        content=b"",
+                        status_code=307,
+                        headers={
+                            "Location": f"/api/media/{quote(token, safe='')}",
+                            "Cache-Control": "private, no-store",
+                            "Vary": "Cookie",
+                            "X-Content-Type-Options": "nosniff",
+                            "Referrer-Policy": "no-referrer",
+                        },
+                    )
         prepared = await asyncio.to_thread(
             _prepare_served_target,
             variant="preview",
