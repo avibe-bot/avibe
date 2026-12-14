@@ -3111,12 +3111,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     messages = []
                     verification_unknown = True
 
-                try:
-                    await self._record_restored_poll_generation(poll_info, binding)
-                except _RestoredPollUnrecorded:
-                    # Still naming its old process, the poll waits for a later restore.
-                    self._polls_awaiting_restore.add(session_id)
-                    continue
+                if binding is not None:
+                    try:
+                        await self._record_restored_poll_generation(poll_info, binding)
+                    except _RestoredPollUnrecorded:
+                        # Still naming its old process, the poll waits for a later restore.
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
 
                 baseline_message_ids = set(poll_info.baseline_message_ids)
                 start_attempt_part_id = (

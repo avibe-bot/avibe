@@ -800,7 +800,7 @@ def _opencode_protocol(
     builtin_protocol = _OPENCODE_BUILTIN_PROTOCOLS.get(provider_id)
     if builtin_protocol is not None:
         return builtin_protocol
-    npm = provider_config.get("npm") or catalog_provider.get("npm")
+    npm = provider_config.get("npm") or provider_config.get("package") or catalog_provider.get("npm")
     if npm == "@ai-sdk/anthropic":
         return "anthropic"
     if npm == "@ai-sdk/openai":
@@ -945,6 +945,24 @@ _OPENCODE_PROVIDER = ({
     }, frozenset()),
     "models": ("values", _OPENCODE_MODEL),
 }, frozenset())
+_OPENCODE_V2_MODEL = ({
+    **_OPENCODE_MODEL[0],
+    "modelID": "text",
+    "settings": "record",
+    "body": "record",
+    "variants": ("any", ("values", ({"disabled": "flag"}, frozenset())), "variant_list"),
+}, frozenset())
+_OPENCODE_V2_PROVIDER = ({
+    "name": "text", "id": "text", "package": "text", "integrationID": "text",
+    "settings": ({
+        "apiKey": "text", "baseURL": "text", "transport": "text",
+        "timeout": _OPENCODE_TIMEOUT, "headerTimeout": _OPENCODE_TIMEOUT,
+        "chunkTimeout": _OPENCODE_TIMEOUT,
+    }, frozenset()),
+    "headers": "text_map",
+    "body": "record",
+    "models": ("values", _OPENCODE_V2_MODEL),
+}, frozenset())
 
 
 def _opencode_value_well_typed(spec: object, value: object) -> bool:
@@ -962,6 +980,8 @@ def _opencode_value_well_typed(spec: object, value: object) -> bool:
         return _text_map(value)
     if spec == "record":
         return isinstance(value, dict)
+    if spec == "variant_list":
+        return isinstance(value, list) and all(isinstance(item, dict) for item in value)
     if spec == "finite":
         return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
     if spec == "positive_count":
@@ -987,13 +1007,13 @@ def _opencode_value_well_typed(spec: object, value: object) -> bool:
     )
 
 
-def _opencode_provider_well_typed(provider: object) -> bool:
-    """Whether OpenCode's config schema accepts this ``provider`` entry.
+def _opencode_provider_well_typed(provider: object, *, is_v2: bool = False) -> bool:
+    """Whether OpenCode's config schema accepts this ``provider``/``providers`` entry.
 
     OpenCode validates the whole file on start, so a malformed typed field
     fails every launch, Hub-owned or not.
     """
-    return _opencode_value_well_typed(_OPENCODE_PROVIDER, provider)
+    return _opencode_value_well_typed(_OPENCODE_V2_PROVIDER if is_v2 else _OPENCODE_PROVIDER, provider)
 
 
 def _opencode_manual_models(
@@ -1060,7 +1080,8 @@ def _opencode_items(
         if config is None:
             continue
         provider_configs = config.get("provider", {})
-        if not isinstance(provider_configs, dict):
+        v2_provider_configs = config.get("providers", {})
+        if not isinstance(provider_configs, dict) or not isinstance(v2_provider_configs, dict):
             items.append(_blocked_item(
                 "opencode", str(path), source_paths=(str(path),), config_blocker=True,
             ))
@@ -1071,6 +1092,17 @@ def _opencode_items(
             provider_configs, relevant_auth, provider_catalog, str(path), mask_credential,
             persisted=persisted, auth_path=opencode_auth_path(home),
         ))
+        if v2_provider_configs:
+            v2_auth = {
+                key: value
+                for key, value in auth_entries.items()
+                if key in v2_provider_configs and key not in seen_providers
+            }
+            seen_providers.update(v2_provider_configs)
+            items.extend(_opencode_candidates(
+                v2_provider_configs, v2_auth, provider_catalog, str(path), mask_credential,
+                persisted=persisted, auth_path=opencode_auth_path(home), is_v2=True,
+            ))
     unseen_auth = {key: value for key, value in auth_entries.items() if key not in seen_providers}
     items.extend(_opencode_candidates(
         {}, unseen_auth, provider_catalog, str(opencode_auth_path(home)), mask_credential,
@@ -1097,7 +1129,7 @@ def _opencode_items(
 def _opencode_candidates(
     provider_configs: dict, auth_entries: dict, provider_catalog: dict,
     locator: str, mask_credential: Callable[[str], str],
-    *, persisted: PersistedInventory, auth_path: Path,
+    *, persisted: PersistedInventory, auth_path: Path, is_v2: bool = False,
 ) -> list[NativeMigrationItem]:
     provider_ids = set(provider_configs) | set(auth_entries)
     items: list[NativeMigrationItem] = []
@@ -1124,24 +1156,26 @@ def _opencode_candidates(
             items.append(blocked(f"{locator}:invalid-provider"))
             continue
         provider_config = provider_configs.get(provider_id, {})
-        if not _opencode_provider_well_typed(provider_config):
+        if not _opencode_provider_well_typed(provider_config, is_v2=is_v2):
             # OpenCode validates the whole provider map before any Hub
             # override applies, so one malformed entry fails every launch.
             items.append(blocked(f"{locator}:{provider_id}", config_blocker=True))
             continue
-        options = provider_config.get("options")
+        options_key = "settings" if is_v2 else "options"
+        options = provider_config.get(options_key)
         if not isinstance(options, dict):
             options = {}
+        top_headers = provider_config.get("headers") if is_v2 else None
         key_setting = options.get("apiKey")
-        names = env_references(options)
+        names = tuple(dict.fromkeys([*env_references(options), *env_references(top_headers)]))
         auth_names = tuple(dict.fromkeys([
-            *env_references(key_setting), *env_references(options.get("headers")),
+            *env_references(key_setting), *env_references(options.get("headers")), *env_references(top_headers),
         ]))
         paths = tuple(dict.fromkeys([
             locator, *(source for name in names for source in persisted.resolve(name).paths),
             *([str(auth_path)] if provider_id in auth_entries else []),
         ]))
-        if options.get("headers"):
+        if options.get("headers") or top_headers:
             items.append(blocked(f"{locator}:{provider_id}:headers", "headers"))
             continue
         shell_values: list[tuple[str, str]] = []

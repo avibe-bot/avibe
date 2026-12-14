@@ -2025,16 +2025,23 @@ async def start_generation(
         from .v2_client import write_generation_auth_secret, write_v2_generation_plugin
 
         auth_secret = secrets.token_urlsafe(24)
-        write_generation_auth_secret(records_dir, generation_id, auth_secret)
-        v2_plugin_dir, v2_ready_dir = write_v2_generation_plugin(records_dir, generation_id)
+        await asyncio.to_thread(write_generation_auth_secret, records_dir, generation_id, auth_secret)
+        v2_plugin_dir, v2_ready_dir = await asyncio.to_thread(
+            write_v2_generation_plugin, records_dir, generation_id
+        )
     else:
-        ensure_plugin_installed()
+        await asyncio.to_thread(ensure_plugin_installed)
     caller_context_path = server_environment()["AVIBE_OPENCODE_CALLER_CONTEXT_PATH"]
     overlay_path: Optional[Path] = None
     if spec.overlay_inline_content is not None:
         overlay_path = records_dir / f"{generation_id}.overlay.json"
-        overlay_path.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(overlay_path, spec.overlay_file_content or spec.overlay_inline_content.encode())
+        overlay_bytes = spec.overlay_file_content or spec.overlay_inline_content.encode()
+
+        def _write_overlay() -> None:
+            overlay_path.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(overlay_path, overlay_bytes)
+
+        await asyncio.to_thread(_write_overlay)
     from .picker_inventory import launch_proof
 
     inherited = os.environ.copy()
@@ -2162,13 +2169,16 @@ async def start_generation(
             # Still owned here: the runtime that started it retries its stop.
             on_survivor(survivor)
         if survivor is None:
-            if overlay_path is not None:
-                _remove_quietly(overlay_path)
-            if spec.protocol == PROTOCOL_V2:
-                from .v2_client import remove_generation_auth_secret, remove_v2_generation_plugin
+            def _cleanup_failed_start() -> None:
+                if overlay_path is not None:
+                    _remove_quietly(overlay_path)
+                if spec.protocol == PROTOCOL_V2:
+                    from .v2_client import remove_generation_auth_secret, remove_v2_generation_plugin
 
-                remove_generation_auth_secret(records_dir, generation_id)
-                remove_v2_generation_plugin(records_dir, generation_id)
+                    remove_generation_auth_secret(records_dir, generation_id)
+                    remove_v2_generation_plugin(records_dir, generation_id)
+
+            await asyncio.to_thread(_cleanup_failed_start)
         raise
 
 

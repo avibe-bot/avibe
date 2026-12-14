@@ -631,38 +631,45 @@ def plan_native_cleanup(
             raw = staged.before if staged else _read_regular(path.absolute())
             if raw is None:
                 continue
-            providers = _object(raw, jsonc=True).get("provider")
-            if not isinstance(providers, dict):
-                continue
-            for vendor in vendors:
-                provider = providers.get(vendor)
-                options = provider.get("options") if isinstance(provider, dict) else None
-                if isinstance(options, dict) and (
-                    options.get("headers") or api_key_retained(path, vendor, options.get("apiKey"))
-                ):
-                    retained_auth.add(vendor)
+            parsed = _object(raw, jsonc=True)
+            for block_key, settings_key in (("provider", "options"), ("providers", "settings")):
+                providers = parsed.get(block_key)
+                if not isinstance(providers, dict):
+                    continue
+                for vendor in vendors:
+                    provider = providers.get(vendor)
+                    if not isinstance(provider, dict):
+                        continue
+                    options = provider.get(settings_key)
+                    has_top_headers = bool(block_key == "providers" and provider.get("headers"))
+                    if has_top_headers or (
+                        isinstance(options, dict)
+                        and (options.get("headers") or api_key_retained(path, vendor, options.get("apiKey")))
+                    ):
+                        retained_auth.add(vendor)
 
         def clear_providers(path: Path, payload: dict) -> None:
-            providers = payload.get("provider")
-            if providers is None:
-                return
-            if not isinstance(providers, dict):
-                raise TakeoverStateError("native configuration cannot be parsed")
-            for vendor in vendors:
-                provider = providers.get(vendor)
-                if not isinstance(provider, dict):
+            for block_key, settings_key in (("provider", "options"), ("providers", "settings")):
+                providers = payload.get(block_key)
+                if providers is None:
                     continue
-                options = provider.get("options")
-                if isinstance(options, dict):
-                    if api_key_retained(path, vendor, options.get("apiKey")):
+                if not isinstance(providers, dict):
+                    raise TakeoverStateError("native configuration cannot be parsed")
+                for vendor in vendors:
+                    provider = providers.get(vendor)
+                    if not isinstance(provider, dict):
                         continue
-                    options.pop("apiKey", None)
-                    if vendor not in retained_auth:
-                        # A retained same-vendor credential, in auth.json or in
-                        # any layer's config, keeps its endpoint.
-                        options.pop("baseURL", None)
-                    if not options:
-                        provider.pop("options", None)
+                    options = provider.get(settings_key)
+                    if isinstance(options, dict):
+                        if api_key_retained(path, vendor, options.get("apiKey")):
+                            continue
+                        options.pop("apiKey", None)
+                        if vendor not in retained_auth:
+                            # A retained same-vendor credential, in auth.json or in
+                            # any layer's config, keeps its endpoint.
+                            options.pop("baseURL", None)
+                        if not options:
+                            provider.pop(settings_key, None)
 
         for path in opencode_config_paths(home, project_roots):
             edit_json(

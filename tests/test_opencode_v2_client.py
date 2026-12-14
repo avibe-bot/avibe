@@ -2454,3 +2454,153 @@ def test_opencode_native_auth_is_protocol_scoped_across_settings_options_and_rea
 
     readiness_v1 = asyncio.run(api.get_backend_connection("opencode"))
     assert readiness_v1["auth"] == "api_key"
+
+
+def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypatch):
+    """Contract: start_generation writes V2 auth/plugin artifacts and cleans them up off the controller asyncio loop.
+
+    Regression: Synchronous write_generation_auth_secret / write_v2_generation_plugin (calling write_atomic + fsync)
+    blocked the controller event loop during V2 generation startup.
+    Gap: Existing startup tests did not assert thread identity for V2 artifact writes.
+    """
+    import threading
+
+    import modules.agents.opencode.server as oc_server
+    import modules.agents.opencode.v2_client as v2_mod
+    from modules.agents.opencode.server import OpenCodeLaunchSpec
+
+    records_dir = tmp_path / "generations"
+    monkeypatch.setattr(oc_server, "generation_records_dir", lambda: records_dir)
+
+    loop_thread_ids: list[int] = []
+    artifact_thread_ids: list[tuple[str, int]] = []
+    orig_write_secret = v2_mod.write_generation_auth_secret
+    orig_write_plugin = v2_mod.write_v2_generation_plugin
+    orig_remove_secret = v2_mod.remove_generation_auth_secret
+    orig_remove_plugin = v2_mod.remove_v2_generation_plugin
+
+    def _rec_write_secret(*args, **kwargs):
+        artifact_thread_ids.append(("write_secret", threading.get_ident()))
+        return orig_write_secret(*args, **kwargs)
+
+    def _rec_write_plugin(*args, **kwargs):
+        artifact_thread_ids.append(("write_plugin", threading.get_ident()))
+        return orig_write_plugin(*args, **kwargs)
+
+    def _rec_remove_secret(*args, **kwargs):
+        artifact_thread_ids.append(("remove_secret", threading.get_ident()))
+        return orig_remove_secret(*args, **kwargs)
+
+    def _rec_remove_plugin(*args, **kwargs):
+        artifact_thread_ids.append(("remove_plugin", threading.get_ident()))
+        return orig_remove_plugin(*args, **kwargs)
+
+    monkeypatch.setattr(v2_mod, "write_generation_auth_secret", _rec_write_secret)
+    monkeypatch.setattr(v2_mod, "write_v2_generation_plugin", _rec_write_plugin)
+    monkeypatch.setattr(v2_mod, "remove_generation_auth_secret", _rec_remove_secret)
+    monkeypatch.setattr(v2_mod, "remove_v2_generation_plugin", _rec_remove_plugin)
+
+    async def _fail_spawn(*_args, **_kwargs):
+        raise FileNotFoundError("no binary")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
+
+    spec = OpenCodeLaunchSpec(
+        digest="d" * 64,
+        binary="/nonexistent/opencode",
+        binary_version="2.0.32",
+        protocol=PROTOCOL_V2,
+    )
+
+    async def _run():
+        loop_thread_ids.append(threading.get_ident())
+        with pytest.raises(oc_server.OpenCodeGenerationStartError):
+            await oc_server.start_generation(spec)
+
+    asyncio.run(_run())
+    names = [name for name, _tid in artifact_thread_ids]
+    assert names == ["write_secret", "write_plugin", "remove_secret", "remove_plugin"]
+    assert all(tid != loop_thread_ids[0] for _name, tid in artifact_thread_ids)
+
+
+def test_opencode_migration_inventories_v2_static_provider_keys_and_headers(tmp_path, monkeypatch):
+    """Contract: Model Hub migration inventories V2 providers.<id>.settings.apiKey as importable candidates,
+    blocks V2 top-level headers explicitly, and cleans V2 settings.apiKey on takeover.
+
+    Regression: _opencode_items only scanned V1 config["provider"], silently omitting V2 providers.*.settings.apiKey.
+    Gap: Existing V2 migration tests only covered SQLite credential blockers and V1 provider.*.options.
+    """
+    from core.handlers.model_hub import migration as mh_migration
+    from core.handlers.model_hub.migration_files import plan_native_cleanup
+    from core.handlers.model_hub.migration_persisted import PersistedInventory
+
+    home = _setup_isolated_home(
+        tmp_path,
+        monkeypatch,
+        "v2_mig_home",
+        {
+            "providers": {
+                "openai": {
+                    "name": "OpenAI",
+                    "package": "@ai-sdk/openai",
+                    "settings": {
+                        "apiKey": "sk-v2-static-fixture-1234",
+                        "baseURL": "https://relay.example/v1",
+                        "transport": "http",
+                    },
+                    "models": {
+                        "gpt-5-v2": {
+                            "modelID": "gpt-5-v2",
+                            "name": "GPT-5 V2",
+                            "variants": [{"id": "high"}],
+                        }
+                    },
+                },
+                "custom-hdr": {
+                    "name": "Header Provider",
+                    "package": "@ai-sdk/openai-compatible",
+                    "settings": {"apiKey": "sk-v2-hdr-fixture-5678", "baseURL": "https://hdr.example/v1"},
+                    "headers": {"X-Custom-Auth": "secret-hdr"},
+                },
+            }
+        },
+    )
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    persisted = PersistedInventory.read(home, ())
+    items = mh_migration._opencode_items(
+        home=home,
+        mask_credential=lambda s: f"{s[:4]}...{s[-4:]}",
+        project_roots=(),
+        persisted=persisted,
+    )
+
+    importable = [i for i in items if i.proposed_action == "import" and i.vendor == "openai"]
+    assert len(importable) == 1
+    cand = importable[0]
+    assert cand.secret == "sk-v2-static-fixture-1234"
+    assert cand.base_url == "https://relay.example/v1"
+    assert cand.protocol == "openai_responses"
+    assert [m.id for m in cand.manual_models] == ["gpt-5-v2"]
+
+    blocked_hdr = [
+        i for i in items if i.proposed_action == "reauth" and i.notes_key == "settings.models.migration.blocked.headers"
+    ]
+    assert len(blocked_hdr) == 1
+
+    # Plan cleanup for the imported V2 key: removes settings.apiKey and baseURL while preserving header provider.
+    edits = {
+        edit.path: edit
+        for edit in plan_native_cleanup(
+            [cand],
+            home=home,
+            project_roots=(),
+            _include_shell=False,
+            clean_api_keys=True,
+        )
+    }
+    cfg_path = (home / ".config" / "opencode" / "opencode.json").absolute()
+    assert cfg_path in edits
+    after = json.loads(edits[cfg_path].after.decode("utf-8"))
+    assert "apiKey" not in (after["providers"]["openai"].get("settings") or {})
+    assert "baseURL" not in (after["providers"]["openai"].get("settings") or {})
+    assert after["providers"]["custom-hdr"]["settings"]["apiKey"] == "sk-v2-hdr-fixture-5678"

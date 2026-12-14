@@ -1919,3 +1919,39 @@ def test_restored_avibe_poll_context_preserves_agent_session_id_and_turn_token()
     assert (ctx.platform_specific or {}).get("turn_token") == "turn-restore-42"
     assert (req.context.platform_specific or {}).get("agent_session_id") == "ses_wb"
     assert (req.context.platform_specific or {}).get("turn_token") == "turn-restore-42"
+
+
+def test_restore_continues_and_hands_off_when_initial_binding_acquisition_fails() -> None:
+    """Contract: A transient _acquire_restored_poll_binding failure must not crash restore_active_polls
+    or abandon earlier unpublished poll handoffs; the failing poll is handed off with binding=None.
+
+    Regression: Calling _record_restored_poll_generation(poll_info, binding) unconditionally when
+    binding was None raised AttributeError and aborted the entire restoration pass.
+    Gap: Existing restore tests only simulated failures after binding acquisition succeeded.
+    """
+    p1 = _make_poll(platform="avibe", opencode_session_id="oc-1", base_session_id="thread-1")
+    p2 = _make_poll(platform="avibe", opencode_session_id="oc-2", base_session_id="thread-2")
+    polls = {"oc-1": p1, "oc-2": p2}
+    agent, *_ = _build_agent(polls)
+    orig_acquire = agent._acquire_restored_poll_binding
+    first_fail = {"oc-2": True}
+
+    async def _flaky_acquire(poll_info):
+        if first_fail.get(poll_info.opencode_session_id):
+            first_fail[poll_info.opencode_session_id] = False
+            raise RuntimeError("transient startup hiccup")
+        return await orig_acquire(poll_info)
+
+    agent._acquire_restored_poll_binding = _flaky_acquire  # type: ignore[method-assign]
+
+    async def _run() -> tuple[int, set[str]]:
+        restored = await agent.restore_active_polls()
+        active = set(agent._active_requests)
+        for task in list(agent._active_requests.values()):
+            task.cancel()
+        await asyncio.gather(*agent._active_requests.values(), return_exceptions=True)
+        return restored, active
+
+    restored_count, active_before_cancel = asyncio.run(_run())
+    assert restored_count == 2
+    assert active_before_cancel == {"thread-1", "thread-2"}
