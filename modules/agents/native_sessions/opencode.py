@@ -237,43 +237,40 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         ).fetchone()
         if last_row is None:
             return OpenCodeForkPoint(available=False)
-        last_seq, raw_last_id, raw_last_type, last_blob = last_row
-        last_message_id = str(raw_last_id or "").strip()
-        last_type = str(raw_last_type or "").strip()
-        if last_type == "user":
-            if not last_message_id:
-                return OpenCodeForkPoint(available=False)
-            user_seq, user_id = last_seq, last_message_id
-        elif last_type == "assistant":
+        last_seq, _, last_type, last_blob = last_row
+        if last_type == "assistant" and not include_completed_assistant_tail:
             last_data = parse_json_blob(last_blob)
-            time_info = last_data.get("time") or {}
-            finish_reason = last_data.get("finish")
-            if (
-                time_info.get("completed")
-                and finish_reason != "tool-calls"
-                and not include_completed_assistant_tail
-            ):
+            if (last_data.get("time") or {}).get("completed") and last_data.get("finish") != "tool-calls":
                 return OpenCodeForkPoint(available=False)
+
+        # A steer adds another user row, even after a completed assistant step.
+        # Idle ends the whole turn. Before the first idle, Avibe selects a model
+        # before sending the prompt. Older imported transcripts can lack both
+        # markers; keep their latest-user cut instead of losing prior history.
+        marker = None
+        for kind in ("idle", "model-switched"):
+            marker = conn.execute(
+                "SELECT seq FROM session_message WHERE session_id = ? AND type = ? AND seq < ? "
+                "ORDER BY seq DESC LIMIT 1",
+                (native_session_id, kind, last_seq),
+            ).fetchone()
+            if marker:
+                break
+        if marker:
             user_row = conn.execute(
-                """
-                SELECT seq, id
-                FROM session_message
-                WHERE session_id = ?
-                  AND type = 'user'
-                  AND seq < ?
-                ORDER BY seq DESC
-                LIMIT 1
-                """,
+                "SELECT seq, id FROM session_message WHERE session_id = ? AND type = 'user' "
+                "AND seq > ? AND seq <= ? ORDER BY seq LIMIT 1",
+                (native_session_id, marker[0], last_seq),
+            ).fetchone()
+        else:
+            user_row = conn.execute(
+                "SELECT seq, id FROM session_message WHERE session_id = ? AND type = 'user' "
+                "AND seq <= ? ORDER BY seq DESC LIMIT 1",
                 (native_session_id, last_seq),
             ).fetchone()
-            if user_row is None:
-                return OpenCodeForkPoint(available=False)
-            user_seq, raw_user_id = user_row
-            user_id = str(raw_user_id or "").strip()
-            if not user_id:
-                return OpenCodeForkPoint(available=False)
-        else:
+        if not user_row or not str(user_row[1] or "").strip():
             return OpenCodeForkPoint(available=False)
+        user_seq, user_id = user_row
 
         prior_row = conn.execute(
             """

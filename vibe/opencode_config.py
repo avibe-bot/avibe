@@ -1265,7 +1265,9 @@ def upsert_opencode_provider_model(
                 }
             )
             if variants:
-                model_config["variants"] = [{"id": vid} for vid in variants]
+                model_config["variants"] = [
+                    {"id": vid, "settings": settings} for vid, settings in variants.items()
+                ]
             else:
                 model_config.pop("variants", None)
         else:

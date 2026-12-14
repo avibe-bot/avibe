@@ -716,6 +716,71 @@ def test_continuity_guard_prevents_v2_to_v1_downgrade_and_stale_v1_overwrite():
     )
 
 
+@pytest.mark.parametrize("first_turn", [False, True])
+def test_running_v2_fork_excludes_entire_steered_turn(tmp_path, first_turn, monkeypatch):
+    # A completed assistant step can precede a steer in the same turn.
+    db = tmp_path / "opencode.db"
+    prior = [] if first_turn else ["user", "assistant", "idle"]
+    events = ["model-switched", *prior, "user", "assistant", "user", "assistant"]
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE session_message(session_id TEXT, seq INT, id TEXT, type TEXT, data TEXT)")
+        conn.execute("CREATE UNIQUE INDEX by_seq ON session_message(session_id, seq)")
+        conn.execute("CREATE INDEX by_kind ON session_message(session_id, type, seq)")
+        conn.executemany(
+            "INSERT INTO session_message VALUES ('src', ?, ?, ?, ?)",
+            [(i, f"msg_{i}", kind, '{"time":{"completed":1}}' if i == len(events) - 3 else "{}")
+             for i, kind in enumerate(events)],
+        )
+    provider = OpenCodeNativeSessionProvider(str(db))
+    statements = []
+    connection = provider._connect()
+    connection.set_trace_callback(statements.append)
+    monkeypatch.setattr(provider, "_connect", lambda: connection)
+    point = provider.running_fork_point_before_latest_user("src", protocol="v2")
+    connection.close()
+    with sqlite3.connect(db) as conn:
+        reads = [sql for sql in statements if "FROM session_message" in sql]
+        assert reads
+        for sql in reads:
+            plan = " ".join(row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
+            assert "SEARCH" in plan and "TEMP B-TREE" not in plan, plan
+    assert point.available
+    assert point.empty_history is first_turn
+    assert point.message_id == (None if first_turn else "msg_4")
+
+
+def test_v2_fork_creates_new_child_only_for_confirmed_empty_source(tmp_path):
+    directory = str(tmp_path.resolve())
+    created = []
+
+    async def source(request):
+        return web.json_response({"id": request.match_info["sid"], "location": {"directory": directory}})
+
+    async def fork(request):
+        detail = "Cannot fork empty session: src" if request.match_info["sid"] == "src" else "Invalid fork"
+        return web.json_response({"message": detail}, status=400)
+
+    async def create(request):
+        created.append(await request.json())
+        return web.json_response({"id": "child", "location": {"directory": directory}})
+
+    async def scenario():
+        async with _v2_client_server([
+            ("GET", "/api/session/{sid}", source),
+            ("POST", "/api/session/{sid}/fork", fork),
+            ("POST", "/api/session", create),
+        ]) as (client, _, _):
+            assert (await client.fork_session("src", directory))["id"] == "child"
+            with pytest.raises(RuntimeError, match="Cannot fork empty session"):
+                await client.fork_session("src", directory, message_id="msg_boundary")
+            with pytest.raises(RuntimeError, match="Invalid fork"):
+                await client.fork_session("other", directory)
+        assert created == [{"location": {"directory": directory}}]
+
+    asyncio.run(scenario())
+
+
 def test_offline_v2_native_provider_fork_points_and_v2_unresolved_boundary_refusal(tmp_path, monkeypatch):
     """Contract: V2 provider lists/hydrates/titles V2 DB (filtering child/archived), resolves running fork & first-turn empty_history, and V2 fork refuses unresolved boundary.
     Regression: Master V2 reader returned 0 entries; unresolved V2 trim-running fork copied full tip.
