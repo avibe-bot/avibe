@@ -14,6 +14,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
+import org.json.JSONObject
 
 internal class InstanceWebView(
     context: Context,
@@ -28,6 +29,7 @@ internal class InstanceWebView(
     private var committedOrigin: WebOrigin? = null
     private var destroyed = false
     private var rendererGone = false
+    private var pendingBack: Any? = null
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin }, openExternal)
     val bridgeInstalled: Boolean
 
@@ -84,6 +86,7 @@ internal class InstanceWebView(
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 committedOrigin = null
+                pendingBack = null
                 bridge.clearDocument()
                 if (!policy.isEmbedded(url)) fail()
             }
@@ -110,7 +113,35 @@ internal class InstanceWebView(
 
     fun load() = view.loadUrl("${origin.url}/")
 
-    fun goBack(): Boolean {
+    fun back(onExhausted: () -> Unit) {
+        if (pendingBack != null) return
+        if (committedOrigin != origin) {
+            onExhausted()
+            return
+        }
+
+        val request = Any()
+        pendingBack = request
+        // Radix dialogs and the Settings overlay already consume Escape when
+        // they dismiss. Only an unconsumed event falls through to WebView history.
+        view.evaluateJavascript(
+            """
+            (() => {
+              if (location.origin !== ${JSONObject.quote(origin.url)}) return true;
+              const target = document.activeElement || document;
+              return !target.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'Escape', code: 'Escape', bubbles: true, cancelable: true,
+              }));
+            })()
+            """.trimIndent(),
+        ) { consumed ->
+            if (destroyed || pendingBack !== request) return@evaluateJavascript
+            pendingBack = null
+            if (consumed != "true" && !goBack()) onExhausted()
+        }
+    }
+
+    private fun goBack(): Boolean {
         val history = view.copyBackForwardList()
         val index = history.currentIndex
         val previous = if (index > 0) history.getItemAtIndex(index - 1)?.url else null

@@ -83,10 +83,13 @@ class MainActivity : Activity() {
     override fun onBackPressed() = back()
 
     private fun back() {
-        when {
-            runtime?.goBack() == true -> Unit
-            activeOrigin != null -> showInstances()
-            else -> finish()
+        val current = runtime
+        if (current != null) {
+            current.back { if (runtime === current) showInstances() }
+        } else if (activeOrigin != null) {
+            showInstances()
+        } else {
+            finish()
         }
     }
 
