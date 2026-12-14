@@ -41,10 +41,10 @@ def binding_state(config: V2Config | NetworkConfigSnapshot | None) -> BindingSta
     return BindingState.UNBOUND
 
 
-def position_snapshot() -> tuple[NetworkConfigSnapshot | None, BindingState]:
+def position_snapshot(*, recover: bool = True) -> tuple[NetworkConfigSnapshot | None, BindingState]:
     """Share only immutable file inputs. Observe reset intent on every call."""
     try:
-        config = V2Config.read_network()
+        config = V2Config.read_network(recover=recover)
         return config, binding_state(config)
     except Exception:
         # An unreadable snapshot is an admission result, also for an idle

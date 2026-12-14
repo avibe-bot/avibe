@@ -938,43 +938,91 @@ def _validate_trusted_dir_chain(path: Path) -> bool:
         return False
 
 
-def _validate_private_executable_file_strict(path: Path, *, expected_sha256: str, expected_size: int) -> bool:
+def _verify_private_executable_file_strict_stat(
+    path: Path,
+    *,
+    expected_sha256: str,
+    expected_size: int,
+) -> os.stat_result | None:
     try:
         st_l = path.lstat()
     except OSError:
-        return False
+        return None
     if not stat.S_ISREG(st_l.st_mode) or path.is_symlink():
-        return False
+        return None
     if os.name != "nt":
         if st_l.st_uid != os.getuid() or stat.S_IMODE(st_l.st_mode) != 0o500:
-            return False
+            return None
     try:
         fd, pre_st = _open_readonly_regular_fd(str(path))
     except (OSError, AvaultVerificationError):
-        return False
+        return None
     try:
         if os.name == "nt":
             if not is_private(path, pre_st.st_mode, fd=fd):
-                return False
+                return None
             if bool(pre_st.st_mode & stat.S_IWRITE):
-                return False
+                return None
         else:
             my_uid = os.getuid()
             if pre_st.st_uid != my_uid or stat.S_IMODE(pre_st.st_mode) != 0o500:
-                return False
+                return None
             if not _darwin_fd_acl_is_trusted(fd, my_uid):
-                return False
+                return None
         if pre_st.st_size != expected_size:
-            return False
+            return None
         digest = _hash_open_fd_bounded(fd, expected_size)
         post_st = os.fstat(fd)
         if _stat_identity(post_st) != _stat_identity(pre_st):
-            return False
-        return digest == expected_sha256
+            return None
+        if digest != expected_sha256:
+            return None
+        # Confirm the path entry still points to the exact verified FD without symlinks.
+        end_l = path.lstat()
+        if not stat.S_ISREG(end_l.st_mode) or path.is_symlink() or _stat_identity(end_l) != _stat_identity(post_st):
+            return None
+        return post_st
     except (OSError, AvaultVerificationError):
-        return False
+        return None
     finally:
         os.close(fd)
+
+
+def _validate_private_executable_file_strict(path: Path, *, expected_sha256: str, expected_size: int) -> bool:
+    return (
+        _verify_private_executable_file_strict_stat(
+            path,
+            expected_sha256=expected_sha256,
+            expected_size=expected_size,
+        )
+        is not None
+    )
+
+
+def _verify_staged_avault_path_stat(
+    exec_path: str | Path,
+    *,
+    expected_sha256: str,
+    expected_size: int,
+    expected_binary_name: str,
+) -> os.stat_result | None:
+    bin_path = Path(exec_path)
+    gen_dir = bin_path.parent
+    if bin_path.name != expected_binary_name:
+        return None
+    if not _validate_private_dir_strict(gen_dir) or not _validate_trusted_dir_chain(gen_dir):
+        return None
+    try:
+        entries = os.listdir(gen_dir)
+    except OSError:
+        return None
+    if entries != [expected_binary_name]:
+        return None
+    return _verify_private_executable_file_strict_stat(
+        bin_path,
+        expected_sha256=expected_sha256,
+        expected_size=expected_size,
+    )
 
 
 def verify_staged_avault_path(
@@ -985,22 +1033,14 @@ def verify_staged_avault_path(
     expected_binary_name: str,
 ) -> bool:
     """Verify an already-staged generation directory, its full ancestor chain, and its sole binary file."""
-    bin_path = Path(exec_path)
-    gen_dir = bin_path.parent
-    if bin_path.name != expected_binary_name:
-        return False
-    if not _validate_private_dir_strict(gen_dir) or not _validate_trusted_dir_chain(gen_dir):
-        return False
-    try:
-        entries = os.listdir(gen_dir)
-    except OSError:
-        return False
-    if entries != [expected_binary_name]:
-        return False
-    return _validate_private_executable_file_strict(
-        bin_path,
-        expected_sha256=expected_sha256,
-        expected_size=expected_size,
+    return (
+        _verify_staged_avault_path_stat(
+            exec_path,
+            expected_sha256=expected_sha256,
+            expected_size=expected_size,
+            expected_binary_name=expected_binary_name,
+        )
+        is not None
     )
 
 
@@ -1108,6 +1148,130 @@ def _select_staging_root() -> Path:
             continue
         return candidate
     raise AvaultStagingError(last_error)
+
+
+def _owned_staging_dir_is_repairable(candidate: Path) -> bool:
+    """Return True only when ``_ensure_owned_private_staging_dir`` would repair and accept ``candidate``.
+
+    Matches the exact non-mutating preconditions of
+    :func:`_ensure_owned_private_staging_dir`: same-UID directory opened with
+    ``O_NOFOLLOW | O_DIRECTORY``, trusted Darwin ACL, trusted parent chain, and
+    a mode-only difference (``!= 0o700``). Never modifies permissions.
+    """
+    if os.name == "nt":
+        return False
+    if not _validate_trusted_dir_chain(candidate.parent):
+        return False
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(candidate, flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        my_uid = os.getuid()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != my_uid:
+            return False
+        if not _darwin_fd_acl_is_trusted(fd, my_uid, reject_inheritable_mutation=True):
+            return False
+        return stat.S_IMODE(st.st_mode) != 0o700
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def find_existing_staged_avault_identity(verified: VerifiedAvaultBinary) -> dict[str, Any] | None:
+    """Passively locate and bind the stat identity of an already-staged executable for ``verified``.
+
+    Strictly read-only: never creates directories, lock files, or staged copies,
+    and never repairs permissions. Preserves :func:`_select_staging_root` root
+    precedence (if an earlier candidate is missing-and-creatable or owned and
+    mode-repairable with a trusted ACL, stops and returns ``None`` rather than
+    falling through to a lower-precedence fallback root), canonicalizes only the
+    OS-owned anchor before verifying Avibe-owned components (matching macOS
+    ``/var`` -> ``/private/var`` resolution without following leaf symlinks),
+    and returns the ``dev/ino/size/mtime_ns`` identity directly from the
+    verified open file descriptor that was hashed.
+    """
+    candidates: list[tuple[Path, Path | None]] = []
+    try:
+        physical_home = _physical_avibe_home()
+        candidates.append((physical_home / "run" / "verified-avault", physical_home))
+    except Exception:  # noqa: BLE001
+        pass
+
+    candidates.extend(_os_staging_fallback_candidates())
+    binary_name = avault_binary_name_for_target(verified.target)
+    gen_name = f"{verified.version}-{verified.sha256[:16]}"
+
+    for candidate, anchor in candidates:
+        if anchor is not None and _has_symlink_component_below(anchor, candidate):
+            continue
+        if anchor is not None:
+            try:
+                rel = candidate.relative_to(anchor)
+                canonical_anchor = Path(os.path.realpath(os.fspath(anchor)))
+                canonical_candidate = canonical_anchor / rel
+            except (OSError, ValueError):
+                continue
+        else:
+            canonical_candidate = candidate
+
+        existing_parent = canonical_candidate.parent
+        while not existing_parent.exists() and existing_parent != existing_parent.parent:
+            existing_parent = existing_parent.parent
+        if not _validate_trusted_dir_chain(existing_parent):
+            continue
+        is_shared_tmp_leaf = os.name != "nt" and anchor == Path("/tmp")
+        try:
+            st = os.lstat(canonical_candidate)
+        except FileNotFoundError:
+            # If `_select_staging_root()` would create this earlier root, stop here
+            # so a stale fallback generation cannot falsely match.
+            if not _path_is_noexec(existing_parent) and os.access(existing_parent, os.W_OK | os.X_OK):
+                return None
+            continue
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or canonical_candidate.is_symlink():
+            continue
+        if _path_is_noexec(canonical_candidate):
+            continue
+        valid_private = (
+            _validate_private_dir_strict(canonical_candidate, reject_inheritable_mutation=True)
+            and _validate_trusted_dir_chain(canonical_candidate)
+        )
+        if not valid_private:
+            # Stop only when `_ensure_owned_private_staging_dir()` would actually
+            # repair this owned directory in place (mode-only, trusted ACL). An
+            # ACL-rejected root fails staging and falls through to the next root.
+            if not is_shared_tmp_leaf and _owned_staging_dir_is_repairable(canonical_candidate):
+                return None
+            continue
+        gen_bin = canonical_candidate / gen_name / binary_name
+        verified_st = _verify_staged_avault_path_stat(
+            gen_bin,
+            expected_sha256=verified.sha256,
+            expected_size=verified.size,
+            expected_binary_name=binary_name,
+        )
+        if verified_st is not None:
+            return {
+                "binary": str(gen_bin),
+                "dev": verified_st.st_dev,
+                "ino": verified_st.st_ino,
+                "size": verified_st.st_size,
+                "mtime_ns": verified_st.st_mtime_ns,
+            }
+        # `_select_staging_root()` would pick this valid existing root, not a later fallback.
+        return None
+    return None
 
 
 @contextmanager
