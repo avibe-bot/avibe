@@ -652,6 +652,7 @@ def _setup_auth_save_case(
         ("unknown_cli_custom_with_stale_auth", None, "demo-route", None, True, False, "sk-stale-v1", True, None),
         ("v2_static_and_active_coexist", "2.0.32", "openai", "sk-static", False, True, None, True, "sk-static"),
         ("v2_unconfigured_only_stale_auth", "2.0.32", "anthropic", None, False, False, "sk-stale-v1", False, None),
+        ("unknown_cli_unconfigured_only_stale_auth", None, "anthropic", None, False, False, "sk-stale-v1", False, None),
     ],
 )
 async def test_v2_url_only_save_preserves_credentials_and_ignores_stale_auth_json(
@@ -715,21 +716,28 @@ async def test_v2_explicit_replacement_scopes_cleanup_and_protects_shared_aliase
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize(
+    ("custom", "legacy_key"),
+    [
+        (False, "sk-v1-deepseek"),
+        (True, None),
+        (True, "sk-v1-custom"),
+    ],
+)
 async def test_v1_cli_version_preserves_url_only_repair_and_custom_provider(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, custom: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, custom: bool, legacy_key: str | None
 ) -> None:
+    pid = "custom-v1" if custom else "deepseek"
     srv = SimpleNamespace(protocol="v1", remove_provider_auth=AsyncMock(return_value=True))
     _setup_auth_save_case(
         monkeypatch,
         tmp_path,
-        cli_version="1.14.0",
+        cli_version="1.19.6",
         enabled=True,
-        v2_rows=[("cred_unused", "deepseek", 1, None, None, '{"type":"key","key":"SYNTH_UNUSED"}')],
-        legacy_auth=None if custom else {"deepseek": {"type": "api", "key": "sk-v1-deepseek"}},
+        v2_rows=[("cred_unused", pid, 1, None, None, '{"type":"key","key":"SYNTH_UNUSED"}')],
+        legacy_auth={pid: {"type": "api", "key": legacy_key}} if legacy_key else None,
         server=srv,
     )
-    pid = "custom-v1" if custom else "deepseek"
     if custom:
         opencode_config.upsert_opencode_custom_provider(pid, "Custom V1", "openai-compatible", "https://old.example/v1")
 
@@ -737,8 +745,9 @@ async def test_v1_cli_version_preserves_url_only_repair_and_custom_provider(
     assert res["ok"] is True
     cfg = opencode_config.load_first_opencode_user_config().config or {}
     assert cfg["provider"][pid]["options"]["baseURL"] == "https://api.example/v1"
-    if custom:
+    if legacy_key is None:
         srv.remove_provider_auth.assert_not_awaited()
+        assert "apiKey" not in cfg["provider"][pid]["options"]
     else:
-        srv.remove_provider_auth.assert_awaited_once_with("deepseek")
-        assert cfg["provider"][pid]["options"]["apiKey"] == "sk-v1-deepseek"
+        srv.remove_provider_auth.assert_awaited_once_with(pid)
+        assert cfg["provider"][pid]["options"]["apiKey"] == legacy_key

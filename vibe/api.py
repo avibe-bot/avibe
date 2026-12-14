@@ -18049,36 +18049,16 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     # requiring replacement.
     pid = provider_id.strip()
     cli_major = await _opencode_cli_major_version_async()
-    is_v2 = cli_major == 2
+    is_confirmed_v1 = cli_major == 1
     api_key: str | None = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
     has_existing_key = False
     existing_api_key: str | None = None
     if api_key is None:
         try:
-            if is_v2:
-                config_key_ids = await _read_opencode_config_api_key_provider_ids()
-                has_existing_key = pid in config_key_ids
-                if not has_existing_key:
-                    has_existing_key = await asyncio.to_thread(_has_active_v2_opencode_credential, pid)
-                if not has_existing_key:
-                    custom_provider_ids = await _read_opencode_custom_provider_ids()
-                    has_existing_key = pid in custom_provider_ids
-            else:
+            if is_confirmed_v1:
                 existing_api_key = await _read_opencode_config_api_key(pid)
                 if existing_api_key:
                     has_existing_key = True
-                    # If CLI version is indeterminate and an active V2 credential coexists
-                    # with static config, do not trigger native removal on a URL-only save.
-                    if cli_major is None and await asyncio.to_thread(_has_active_v2_opencode_credential, pid):
-                        existing_api_key = None
-                if not has_existing_key:
-                    config_key_ids = await _read_opencode_config_api_key_provider_ids()
-                    has_existing_key = pid in config_key_ids
-                if not has_existing_key:
-                    custom_provider_ids = await _read_opencode_custom_provider_ids()
-                    has_existing_key = pid in custom_provider_ids
-                if not has_existing_key and cli_major is None:
-                    has_existing_key = await asyncio.to_thread(_has_active_v2_opencode_credential, pid)
                 if not has_existing_key:
                     from vibe.opencode_config import read_opencode_provider_keys
 
@@ -18087,6 +18067,22 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
                     if isinstance(maybe_existing_key, str) and maybe_existing_key:
                         has_existing_key = True
                         existing_api_key = maybe_existing_key
+                if not has_existing_key:
+                    config_key_ids = await _read_opencode_config_api_key_provider_ids()
+                    has_existing_key = pid in config_key_ids
+                if not has_existing_key:
+                    custom_provider_ids = await _read_opencode_custom_provider_ids()
+                    has_existing_key = pid in custom_provider_ids
+            else:
+                # V2 or indeterminate CLI version: URL-only save is address-only and
+                # never imports legacy auth.json, rewrites a key, or removes credentials.
+                config_key_ids = await _read_opencode_config_api_key_provider_ids()
+                has_existing_key = pid in config_key_ids
+                if not has_existing_key:
+                    has_existing_key = await asyncio.to_thread(_has_active_v2_opencode_credential, pid)
+                if not has_existing_key:
+                    custom_provider_ids = await _read_opencode_custom_provider_ids()
+                    has_existing_key = pid in custom_provider_ids
         except Exception as exc:  # noqa: BLE001
             logger.debug(
                 "OpenCode auth lookup failed during base-url-only save for %s: %s",
@@ -18125,7 +18121,7 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
             pid,
             None,
             base_url,
-            config_api_key=api_key if is_v2 else (api_key or existing_api_key),
+            config_api_key=api_key or (existing_api_key if is_confirmed_v1 else None),
             cli_major=cli_major,
         )
     except Exception as exc:
