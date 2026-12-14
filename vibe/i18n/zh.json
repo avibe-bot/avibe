@@ -1101,6 +1101,7 @@
       "loginInProgress": "{backend} 已有一个登录正在进行中，请先在发起它的地方完成或取消。",
       "hubOwned": "请在模型网关中管理 {backend} 的认证。",
       "opencodeProviderTestRequiresDirect": "OpenCode 当前通过模型网关路由。请先将 OpenCode 切换为直连（Direct）模式后再测试原生服务商连接。",
+      "opencodePoliciesManualUpdate": "现有 OpenCode 的 policies 配置无效或明确限制了 tool.use，请在 opencode.json 中手动更新 policies 以允许工具调用。",
       "failed": "{backend} 登录修复失败：{detail}",
       "unknownFailure": "未知登录失败。"
     },

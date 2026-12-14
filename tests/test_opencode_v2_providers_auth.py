@@ -929,22 +929,24 @@ async def test_f3_5b_offline_url_only_delete_ignores_unrelated_v2_creds_but_keep
     monkeypatch.setattr(api, "_opencode_lease", lease)
     monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True})
 
-    # Unrelated active V2 cred must not fail deleting URL-only openai when disabled or daemon unavailable.
+    # Proven-unrelated URL-only provider in user opencode.json succeeds offline without daemon.
     res = await api.delete_opencode_provider_auth_async("openai")
     assert res["ok"] is True
+    assert lease.await_count == 0
 
-    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(side_effect=RuntimeError("daemon down")))
-    res_unavail = await api.delete_opencode_provider_auth_async("openai")
-    assert res_unavail["ok"] is True
+    # Unconfigured live/project-only alias may own an active V2 credential: must fail closed offline.
+    res_alias_offline = await api.delete_opencode_provider_auth_async("project-alias")
+    assert res_alias_offline["ok"] is False
+    assert lease.await_count == 1
 
-    # Relevant active V2 cred for openai still fails closed when OpenCode is disabled or unavailable.
+    # Relevant active V2 cred for openai still fails closed when OpenCode is disabled.
     _write_v2_credential_db(
         db_path,
         [("cred_oa", "openai", 1, None, None, '{"type":"key","key":"SYNTH_OA"}')],
     )
-    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
     res_relevant = await api.delete_opencode_provider_auth_async("openai")
     assert res_relevant["ok"] is False
+    assert lease.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -1087,6 +1089,14 @@ def test_f7_1_setup_opencode_permission_round_trips_v2_policies_and_guards_restr
     saved = opencode_config.load_first_opencode_user_config().config or {}
     if not expect_ok:
         assert updated_text == raw_jsonc
+        cfg = V2Config.load()
+        cfg.language = "zh"
+        cfg.save()
+        res_zh = api.setup_opencode_permission()
+        assert res_zh["ok"] is False
+        assert "opencode.json" in res_zh["message"]
+        assert "policies" in res_zh["message"]
+        assert any("\u4e00" <= ch <= "\u9fff" for ch in res_zh["message"])
     elif cli_version.startswith("2."):
         assert {"action": "tool.use", "resource": "*", "effect": "allow"} in saved["policies"]
         for existing in initial_doc["policies"]:

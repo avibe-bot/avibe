@@ -9446,9 +9446,13 @@ def setup_opencode_permission() -> dict:
                     else None
                 )
                 if not _opencode_policies_grant_all(candidate_policies):
+                    try:
+                        lang = getattr(load_config(), "language", None) or "en"
+                    except Exception:
+                        lang = "en"
                     return {
                         "ok": False,
-                        "message": "Existing OpenCode policies are invalid or explicitly restrict tool.use; update 'policies' in opencode.json",
+                        "message": backend_t("command.setup.opencodePoliciesManualUpdate", lang),
                         "config_path": str(probe.path),
                     }
                 updated_content = set_jsonc_top_level_string_property(
@@ -17945,11 +17949,14 @@ _BASE_URL_UNCHANGED: object = object()
 
 
 def _has_active_v2_opencode_credential(provider_id: str, *, include_any_active: bool = False) -> bool:
-    """Return True if OpenCode V2 SQLite has an active credential for ``provider_id`` or its declared integration.
+    """Return True if OpenCode V2 SQLite may hold an active credential for ``provider_id``.
 
-    When ``include_any_active`` is True (used only when deleting a provider that has no
-    local ``opencode.json`` key), any active V2 credential triggers a live lookup so a
-    runtime-only provider alias can still resolve its ``integrationID`` through OpenCode.
+    When ``include_any_active`` is True (used when deleting a provider that has no
+    local ``opencode.json`` key), an active V2 credential triggers a live lookup
+    only if ``provider_id`` is NOT explicitly declared in user ``opencode.json``
+    (so a live/project-only alias cannot be misreported as removed offline, while
+    a user-configured URL-only provider whose target integration has no active V2
+    credential is proven unrelated and does not require a daemon).
     """
     from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
     from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
@@ -17958,23 +17965,29 @@ def _has_active_v2_opencode_credential(provider_id: str, *, include_any_active: 
     if not pid:
         return False
     rows = read_v2_credential_metadata_sync()
-    if include_any_active:
-        return any(row.get("active", True) for row in rows)
+    active_ids = {
+        str(row.get("integration_id") or "").strip()
+        for row in rows
+        if row.get("active", True) and str(row.get("integration_id") or "").strip()
+    }
+    if not active_ids:
+        return False
     target_ids = {pid}
+    configured_in_user_config = False
     try:
         probe = load_first_opencode_user_config(logger_instance=logger)
         if probe is not None and isinstance(probe.config, dict):
             provider_cfg = iter_opencode_config_providers(probe.config).get(pid)
             if isinstance(provider_cfg, dict):
+                configured_in_user_config = True
                 declared = str(provider_cfg.get("integrationID") or "").strip()
                 if declared:
                     target_ids.add(declared)
     except Exception:
         logger.debug("Could not inspect opencode.json integrationID for %s", pid, exc_info=True)
-    return any(
-        row.get("active", True) and str(row.get("integration_id") or "").strip() in target_ids
-        for row in rows
-    )
+    if target_ids & active_ids:
+        return True
+    return include_any_active and not configured_in_user_config
 
 
 async def _opencode_cli_major_version_async() -> int | None:
@@ -18226,19 +18239,15 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     return result
 
 
-async def _delete_opencode_provider_auth_async(provider_id: str, *, allow_unavailable: bool = False) -> dict:
+async def _delete_opencode_provider_auth_async(provider_id: str) -> dict:
     from modules.agents.opencode.v2_client import OpenCodeSharedIntegrationError
 
     try:
         lease = await _opencode_lease("provider auth removal")
     except Exception as exc:
-        if allow_unavailable:
-            return {"ok": True, "removed": False}
         logger.warning("No OpenCode generation to remove %s auth: %s", provider_id, exc)
         return {"ok": False, "message": f"OpenCode is unavailable: {exc}"}
     if lease is None:
-        if allow_unavailable:
-            return {"ok": True, "removed": False}
         return {"ok": False, "message": "OpenCode is disabled in V2Config"}
     try:
         removed = await lease.server.remove_provider_auth(provider_id)
@@ -18317,25 +18326,13 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
         has_config_key = pid in config_api_key_provider_ids
         result: dict = {"ok": True}
         removed_auth = False
-        has_scoped_v2_creds = await asyncio.to_thread(
+        has_v2_creds = await asyncio.to_thread(
             _has_active_v2_opencode_credential,
             pid,
-            include_any_active=False,
+            include_any_active=not has_config_key,
         )
-        has_any_v2_creds = (
-            False
-            if (has_config_key or has_scoped_v2_creds)
-            else await asyncio.to_thread(
-                _has_active_v2_opencode_credential,
-                pid,
-                include_any_active=True,
-            )
-        )
-        if pid in auth_entries or has_scoped_v2_creds or has_any_v2_creds:
-            if pid in auth_entries or has_scoped_v2_creds:
-                result = await _delete_opencode_provider_auth_async(pid)
-            else:
-                result = await _delete_opencode_provider_auth_async(pid, allow_unavailable=True)
+        if pid in auth_entries or has_v2_creds:
+            result = await _delete_opencode_provider_auth_async(pid)
             if result.get("ok"):
                 removed_auth = bool(result.get("removed", True))
             elif result.get("shared_integration") and has_config_key:
