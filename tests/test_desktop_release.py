@@ -1545,11 +1545,21 @@ def test_workflow_signs_every_macos_layer_before_recording():
     # Only the default branch warms caches; tag pushes reach this build only through desktop-release.yml.
     assert triggers["push"]["branches"] == ["master"] and "tags" not in triggers["push"]
     jobs = workflow("desktop-release.yml")["jobs"]
-    caller = jobs["desktop-packages"]
-    assert caller["uses"] == "./.github/workflows/desktop-package.yml"
-    # Environment secrets resolve empty in a called job without inheritance (actions/runner#4453).
-    assert caller["secrets"] == "inherit"
-    assert caller["with"]["source_sha"] == "${{ needs.resolve-desktop-release.outputs.source_sha }}"
+    for job_name, targets_output, inner_signing in (
+        ("desktop-packages-macos", "macos_targets", False),
+        (
+            "desktop-packages-windows",
+            "windows_targets",
+            "${{ needs.resolve-desktop-release.outputs.inner_signing == 'true' }}",
+        ),
+    ):
+        caller = jobs[job_name]
+        assert caller["uses"] == "./.github/workflows/desktop-package.yml"
+        # Environment secrets resolve empty in a called job without inheritance (actions/runner#4453).
+        assert caller["secrets"] == "inherit"
+        assert caller["with"]["source_sha"] == "${{ needs.resolve-desktop-release.outputs.source_sha }}"
+        assert caller["with"]["targets"] == f"${{{{ needs.resolve-desktop-release.outputs.{targets_output} }}}}"
+        assert caller["with"]["inner_signing"] == inner_signing
     build = package["jobs"]["package"]
     steps = build["steps"]
     assert steps[0]["with"]["ref"] == "${{ inputs.source_sha || github.sha }}"
@@ -1557,8 +1567,9 @@ def test_workflow_signs_every_macos_layer_before_recording():
     assert set(matrix) == {"target"}  # No include entries can add Intel back to an RC.
     default = re.fullmatch(r"\$\{\{ fromJSON\(inputs.targets \|\| '(.*)'\) \}\}", matrix["target"])[1]
     assert json.loads(default) == list(release.TARGETS)
-    assert caller["with"]["targets"] == "${{ needs.resolve-desktop-release.outputs.targets }}"
     assert jobs["resolve-desktop-release"]["outputs"]["targets"] == "${{ steps.resolve.outputs.targets }}"
+    assert jobs["resolve-desktop-release"]["outputs"]["macos_targets"] == "${{ steps.partition.outputs.macos_targets }}"
+    assert jobs["resolve-desktop-release"]["outputs"]["windows_targets"] == "${{ steps.partition.outputs.windows_targets }}"
     assert not any("continue-on-error" in item for item in steps)
     order = [
         "Prepare package version",

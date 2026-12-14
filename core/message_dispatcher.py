@@ -4817,7 +4817,7 @@ class ConsolidatedMessageDispatcher:
             from core.message_mirror import DEFAULT_SCOPE_TYPE
             from core.workbench_media import register_agent_reply_media
             from storage import settings_service
-            from storage.db import create_sqlite_engine
+            from storage.db import sqlite_engine_scope
             from sqlalchemy import select
             from storage.models import agent_sessions
 
@@ -4825,30 +4825,30 @@ class ConsolidatedMessageDispatcher:
             if not base:
                 return None
 
-            engine = create_sqlite_engine()
-            with engine.begin() as conn:
-                scope_id = settings_service.upsert_scope(
-                    conn,
-                    platform=context.platform or "wechat",
-                    scope_type=DEFAULT_SCOPE_TYPE,
-                    native_id=context.channel_id or context.user_id or "wechat",
-                    now=datetime.now(timezone.utc).isoformat(),
-                    supports_threads=bool(context.thread_id),
-                )
-                session_id = (context.platform_specific or {}).get("agent_session_id")
-                if session_id:
-                    existing_session_id = conn.execute(
-                        select(agent_sessions.c.id).where(agent_sessions.c.id == str(session_id))
-                    ).scalar_one_or_none()
-                    session_id = existing_session_id
-                token = register_agent_reply_media(
-                    conn,
-                    scope_id=scope_id,
-                    session_id=session_id,
-                    kind="file",
-                    local_path=file_path,
-                    file_name=file_name,
-                )
+            with sqlite_engine_scope() as engine:
+                with engine.begin() as conn:
+                    scope_id = settings_service.upsert_scope(
+                        conn,
+                        platform=context.platform or "wechat",
+                        scope_type=DEFAULT_SCOPE_TYPE,
+                        native_id=context.channel_id or context.user_id or "wechat",
+                        now=datetime.now(timezone.utc).isoformat(),
+                        supports_threads=bool(context.thread_id),
+                    )
+                    session_id = (context.platform_specific or {}).get("agent_session_id")
+                    if session_id:
+                        existing_session_id = conn.execute(
+                            select(agent_sessions.c.id).where(agent_sessions.c.id == str(session_id))
+                        ).scalar_one_or_none()
+                        session_id = existing_session_id
+                    token = register_agent_reply_media(
+                        conn,
+                        scope_id=scope_id,
+                        session_id=session_id,
+                        kind="file",
+                        local_path=file_path,
+                        file_name=file_name,
+                    )
         except DatabaseReadDenied:
             raise
         except Exception:

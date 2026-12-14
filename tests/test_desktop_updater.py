@@ -191,11 +191,13 @@ def test_resolver_appends_to_the_step_output_it_shares(tmp_path, monkeypatch):
 
 def test_release_cannot_publish_before_all_targets_and_signed_verification():
     jobs = workflow('desktop-release.yml')
-    assert 'desktop-packages' in jobs['stage-desktop']['needs']
-    assert "needs.desktop-packages.result == 'success'" in jobs['stage-desktop']['if']
+    assert {'desktop-packages-macos', 'desktop-packages-windows'} <= set(jobs['stage-desktop']['needs'])
+    assert "needs.desktop-packages-macos.result == 'success'" in jobs['stage-desktop']['if']
+    assert "needs.desktop-packages-windows.result == 'success'" in jobs['stage-desktop']['if']
     assert "needs.resolve-desktop-release.outputs.enabled == 'true'" in jobs['stage-desktop']['if']
-    assert 'desktop-packages' in jobs['certum-windows-sign']['needs']
-    assert "needs.desktop-packages.result == 'success'" in jobs['certum-windows-sign']['if']
+    assert 'desktop-packages-windows' in jobs['certum-windows-sign']['needs']
+    assert 'desktop-packages-macos' not in jobs['certum-windows-sign']['needs']
+    assert "needs.desktop-packages-windows.result == 'success'" in jobs['certum-windows-sign']['if']
     steps = workflow('desktop-package.yml')['package']['steps']
     configure = next(i for i,s in enumerate(steps) if s.get('name') == 'Configure signed updater')
     disabled = steps[configure - 1]

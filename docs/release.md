@@ -251,9 +251,10 @@ remain mandatory.
   `-f notes_range=v3.2.11..v3.2.12` to exercise the 406-commit range. Leave
   `max_commits` empty. Both ends must follow the proven commit's history.
   This uses the real notes provider and full commit subjects (no optional PR
-  enrichment), fails closed like stable, and reports only commit, part, API
-  call, accounted commit, output character, and elapsed-time counts. It skips
-  the asset jobs and uploads nothing. This is **not** a build rehearsal;
+  enrichment) and fails closed like stable. On success, expand **Generated
+  release notes** below the counts in the Actions step summary to review both
+  languages. A marker flags previews shortened to fit the 1 MiB summary limit.
+  This skips the asset jobs and uploads no artifacts. It is **not** a build rehearsal;
   leave `notes_range` empty for the regular pre-tag build rehearsal above.
 
   Limits: a draft release of that name is not visible to the check; a stable

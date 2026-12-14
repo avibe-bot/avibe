@@ -341,7 +341,7 @@ function editorFixtures(
   const sid = options.botConversation ? BOT_SESSION_ID : options.running ? RUNNING_SESSION_ID : SESSION_ID;
   const title = options.botConversation ? '' : options.running ? '定价对比整理' : '竞品调研';
   const restorePointsEnabled = options.restorePointsEnabled ?? true;
-  const saveEnabled = restorePointsEnabled ? (options.saveEnabled ?? false) : false;
+  const saveEnabled = restorePointsEnabled ? (options.saveEnabled ?? true) : false;
   return settingsFixtures({
     '/api/settings/experimental/context-rewrite': { enabled: true },
     [`/api/sessions/${sid}`]: options.botConversation
@@ -565,31 +565,12 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'desktop-context-save-confirm',
-    title: '桌面 · 上下文编辑器 · 保存并生效确认弹窗（当前上线态：保存尚未开放）',
+    title: '桌面 · 上下文编辑器 · 保存并生效确认弹窗',
     width: 1440,
     height: 900,
     status: 'shipped',
     route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
     fixtures: editorFixtures(DETAIL_ASSISTANT),
-    render: settingsPage(
-      'experimental/source-filter/context/:sessionId',
-      <ContextRewritePage
-        defaultSelectedId="blk_a1"
-        defaultPlan={DEMO_PLAN}
-        defaultSaveConfirmOpen
-        defaultAutoPointPreviewName="改写前 · 今天 02:31"
-      />,
-    ),
-  },
-  {
-    name: 'desktop-context-save-confirm-enabled',
-    title: '桌面 · 上下文编辑器 · 保存并生效确认弹窗（开放写入后）',
-    width: 1440,
-    height: 900,
-    themes: ['light'],
-    status: 'shipped',
-    route: `/settings/experimental/source-filter/context/${SESSION_ID}`,
-    fixtures: editorFixtures(DETAIL_ASSISTANT, { saveEnabled: true }),
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
       <ContextRewritePage

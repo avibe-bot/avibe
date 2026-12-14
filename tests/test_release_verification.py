@@ -585,6 +585,8 @@ def _evaluate_release_ai_if(
     ref: str | None = None,
     build_result: str = "success",
     desktop_result: str = "success",
+    desktop_macos_result: str | None = None,
+    desktop_windows_result: str | None = None,
     resolve_result: str = "success",
     desktop_enabled: bool = True,
     updater_enabled: bool = False,
@@ -614,6 +616,8 @@ def _evaluate_release_ai_if(
         "needs.resolve-desktop-release.outputs.deferred_announcement": "deferred_announcement",
         "needs.release-backstop.result": "backstop_result",
         "needs.build-assets.result": "build_result",
+        "needs.desktop-packages-macos.result": "desktop_macos_result",
+        "needs.desktop-packages-windows.result": "desktop_windows_result",
         "needs.desktop-packages.result": "desktop_result",
         "needs.resolve-desktop-release.result": "resolve_result",
         "needs.resolve-desktop-release.outputs.enabled": "desktop_enabled",
@@ -638,6 +642,8 @@ def _evaluate_release_ai_if(
         "backstop_result": backstop_result,
         "build_result": build_result,
         "desktop_result": desktop_result,
+        "desktop_macos_result": desktop_result if desktop_macos_result is None else desktop_macos_result,
+        "desktop_windows_result": desktop_result if desktop_windows_result is None else desktop_windows_result,
         "resolve_result": resolve_result,
         "desktop_enabled": "true" if desktop_enabled else "false",
         "updater_enabled": "true" if updater_enabled else "false",
@@ -882,7 +888,7 @@ def test_workflow_revision_admits_tag_capability_not_tag_selected_policy(tmp_pat
 
 def test_legacy_outer_sign_does_not_depend_on_or_run_the_new_pipeline():
     legacy = _job("desktop-release.yml", "certum-windows-sign")
-    assert set(legacy["needs"]) == {"release-backstop", "resolve-desktop-release", "desktop-packages"}
+    assert set(legacy["needs"]) == {"release-backstop", "resolve-desktop-release", "desktop-packages-windows"}
     assert not _evaluate_release_ai_if(legacy["if"], tag="v3.2.11", inner_signing=True)
     steps = legacy["steps"]
     sign = _step(legacy, "Sign installer with Certum SimplySign")
@@ -894,7 +900,7 @@ def test_legacy_outer_sign_does_not_depend_on_or_run_the_new_pipeline():
 def test_windows_bundle_can_consume_but_never_mint_a_signature():
     jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
     inner, bundle = jobs["sign-inner"], jobs["bundle-windows"]
-    assert set(bundle["needs"]) == {"resolve-desktop-release", "desktop-packages", "sign-inner"}
+    assert set(bundle["needs"]) == {"resolve-desktop-release", "desktop-packages-windows", "sign-inner"}
     assert "environment" not in bundle and "secrets." not in str(bundle)
     assert set(bundle["permissions"].values()) == {"read"}
     for signer in (inner, jobs["sign-outer"], jobs["certum-windows-sign"]):
@@ -904,18 +910,18 @@ def test_windows_bundle_can_consume_but_never_mint_a_signature():
     downloads = [item["with"] for item in inner["steps"]
                  if item.get("uses", "").startswith("actions/download-artifact@")]
     assert len(downloads) == 1 and downloads[0]["skip-decompress"] is True
-    assert "needs.desktop-packages.outputs.inner_input_id" in downloads[0]["artifact-ids"]
+    assert "needs.desktop-packages-windows.outputs.inner_input_id" in downloads[0]["artifact-ids"]
     for job in (inner, bundle, jobs["sign-outer"], jobs["finalize-inner-windows"]):
         for step in job["steps"]:
             if step.get("uses", "").startswith("actions/download-artifact@"):
                 producer, output = re.fullmatch(r"\$\{\{ needs\.([\w-]+)\.outputs\.(\w+) \|\| 'missing-id' \}\}",
                                                 step["with"]["artifact-ids"]).groups()
                 assert producer in job["needs"]
-                if producer != "desktop-packages":
+                if producer != "desktop-packages-windows":
                     assert jobs[producer]["outputs"][output].endswith(".outputs.artifact-id }}")
     sign = _step(inner, "Sign exactly the two compiled payloads")
     for key in ("shell_sha256", "driver_sha256"):
-        assert sign["env"][key.upper()] == "${{ needs.desktop-packages.outputs." + key + " }}"
+        assert sign["env"][key.upper()] == "${{ needs.desktop-packages-windows.outputs." + key + " }}"
         assert bundle["env"][key.upper()] == "${{ needs.sign-inner.outputs." + key + " }}"
     final = jobs["finalize-inner-windows"]
     assert final["env"]["INSTALLER_SHA256"] == "${{ needs.sign-outer.outputs.installer_sha256 }}"
@@ -1094,12 +1100,12 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     assert dispatch["env"]["RELEASE_TAG"] == "${{ needs.resolve-tag.outputs.tag }}"
     assert dispatch["env"]["SOURCE_SHA"] == "${{ needs.resolve-tag.outputs.source_sha }}"
     assert set(stage2) == {
-        "release-backstop", "resolve-desktop-release", "desktop-packages",
+        "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",
         "sign-inner", "bundle-windows", "sign-outer", "finalize-inner-windows",
         "certum-windows-sign", "windows-updater-finalize", "stage-desktop", "announce-stable", "dispatch-mirror",
     }
     assert stage2["stage-desktop"]["needs"] == [
-        "release-backstop", "resolve-desktop-release", "desktop-packages",
+        "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",
         "certum-windows-sign", "windows-updater-finalize", "finalize-inner-windows",
     ]
     attach = next(step for step in stage2["stage-desktop"]["steps"]
@@ -1121,7 +1127,12 @@ def test_desktop_attachment_dispatches_live_mirror_last(tmp_path, dispatch_exit)
     assert announce["needs"] == ["resolve-desktop-release", "stage-desktop"]
     # The dedicated graph test exercises the announcement with skipped ancestors.
     assert not attach.get("continue-on-error", False)
-    for failed in [{"desktop_result": "failure"}, {"certum_result": "failure"}, {"cancelled": True}]:
+    for failed in [
+        {"desktop_macos_result": "failure"},
+        {"desktop_windows_result": "failure"},
+        {"certum_result": "failure"},
+        {"cancelled": True},
+    ]:
         assert not _evaluate_release_ai_if(job["if"], tag="v3.2.11", **failed)
     assert dispatch["needs"] == ["stage-desktop", "announce-stable"]
     # Even a failed announcement must dispatch the verified (still silent) asset set.

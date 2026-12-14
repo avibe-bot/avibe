@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from config.v2_config import V2Config
 from storage import project_access_service
-from storage.db import create_sqlite_engine
+from storage.db import sqlite_engine_scope
 from storage.models import project_access_policies, scope_settings, scopes
 
 logger = logging.getLogger(__name__)
@@ -44,8 +44,7 @@ def _metadata_revision(value: Any) -> int:
 def project_index_descriptors() -> list[dict[str, Any]]:
     """Return the deliberately narrow Project metadata sent to the control plane."""
 
-    engine = create_sqlite_engine()
-    try:
+    with sqlite_engine_scope() as engine:
         with engine.connect() as conn:
             rows = conn.execute(
                 select(
@@ -65,8 +64,6 @@ def project_index_descriptors() -> list[dict[str, Any]]:
                 .where(scopes.c.platform == "avibe", scopes.c.scope_type == "project")
                 .order_by(scopes.c.native_id)
             ).all()
-    finally:
-        engine.dispose()
     return [
         {
             "project_id": str(row.native_id),
@@ -183,10 +180,9 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
         if not isinstance(raw_intents, list) or len(raw_intents) > MAX_PROJECTS_PER_REQUEST:
             raise ProjectAccessSyncError("project_access_sync_invalid_intents")
 
-        engine = create_sqlite_engine()
         changed_project_ids: list[str] = []
         applied = rejected = stale = ack_errors = 0
-        try:
+        with sqlite_engine_scope() as engine:
             for intent in raw_intents:
                 with engine.begin() as conn:
                     result = project_access_service.apply_project_access_intent(conn, intent)
@@ -224,8 +220,6 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
                         result.project_id,
                         result.revision,
                     )
-        finally:
-            engine.dispose()
 
         if changed_project_ids:
             from vibe.sse_broker import broker

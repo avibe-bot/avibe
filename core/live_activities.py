@@ -16,7 +16,11 @@ from sqlalchemy import select
 
 from core.web_push import send_live_activity_update
 from storage import live_activity_service as store, web_push_service
-from storage.db import create_sqlite_engine
+from storage.db import (
+    create_sqlite_engine,
+    get_cached_sqlite_engine,
+    is_migration_lock_held_by_current_thread,
+)
 from storage.models import live_activity_trackings as tracks
 
 logger = logging.getLogger(__name__)
@@ -31,8 +35,15 @@ class LiveActivityService:
         sender: Callable[..., None] = send_live_activity_update,
         pending_question: Callable[[str], bool] | None = None,
     ) -> None:
-        self.engine = engine or create_sqlite_engine()
-        self._owns_engine = engine is None
+        if engine is not None:
+            self.engine = engine
+            self._owns_engine = False
+        elif is_migration_lock_held_by_current_thread():
+            self.engine = create_sqlite_engine()
+            self._owns_engine = True
+        else:
+            self.engine = get_cached_sqlite_engine()
+            self._owns_engine = False
         self.clock = clock
         self._started_at = int(clock())
         self.sender = sender
