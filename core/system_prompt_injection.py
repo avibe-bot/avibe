@@ -310,16 +310,13 @@ def get_enabled_agents_for_prompt(controller: Any) -> Optional[list[AgentPromptI
 def get_enabled_projects_for_prompt() -> list[dict[str, str]]:
     """Read the path-free enabled Project catalog for a Bot's prompt."""
     try:
-        from storage.db import create_sqlite_engine
+        from storage.db import sqlite_engine_scope
         from storage import projects_service
         from config import paths
 
-        engine = create_sqlite_engine(paths.get_sqlite_state_path(), read_only=True)
-        try:
+        with sqlite_engine_scope(paths.get_sqlite_state_path(), read_only=True) as engine:
             with engine.connect() as conn:
                 return projects_service.list_enabled_projects_for_prompt(conn)
-        finally:
-            engine.dispose()
     except Exception as exc:
         logger.warning("Failed to list enabled Projects for prompt injection: %s", exc)
         return []

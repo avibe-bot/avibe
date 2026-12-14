@@ -1103,10 +1103,15 @@ async def test_dispatcher_resolve_im_mentions_keeps_avibe_canonical(tmp_path):
     body = "Check #<sesw34zgzgcvp>."
     agent_only = "Use @<agent:vibey> for this."
 
+    from storage.db import dispose_cached_sqlite_engines
+
     assert await dispatcher._resolve_im_mentions(avibe_ctx, body) == body
     assert await dispatcher._resolve_im_mentions(avibe_ctx, agent_only) == agent_only
-    with patch("core.mention_resolution.create_sqlite_engine", return_value=create_sqlite_engine(db_path)):
-        out = await dispatcher._resolve_im_mentions(discord_ctx, body)
-        out_agent = await dispatcher._resolve_im_mentions(discord_ctx, agent_only)
+    try:
+        with patch("config.paths.get_sqlite_state_path", return_value=db_path):
+            out = await dispatcher._resolve_im_mentions(discord_ctx, body)
+            out_agent = await dispatcher._resolve_im_mentions(discord_ctx, agent_only)
+    finally:
+        dispose_cached_sqlite_engines(db_path)
     assert out == "Check [Auth Fix](https://demo.avibe.bot/chat/sesw34zgzgcvp)."
     assert out_agent == "Use @vibey for this."

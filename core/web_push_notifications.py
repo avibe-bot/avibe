@@ -1255,7 +1255,7 @@ def _reconcile_badge_for_owner(
     context: AuthorizationContext | None,
 ) -> float | None:
     from core.web_push import is_native_relay_subscription, send_badge_update
-    from storage.db import create_sqlite_engine
+    from storage.db import sqlite_engine_scope
 
     if user_key != "local":
         authorization = evaluate_delivery_authorization_for_context(user_key, context)
@@ -1276,8 +1276,7 @@ def _reconcile_badge_for_owner(
     )
     retry_after: float | None = None
     with _owner_delivery_lock(user_key):
-        engine = create_sqlite_engine()
-        try:
+        with sqlite_engine_scope() as engine:
             with engine.connect() as conn:
                 badge_count = _badge_count_for_user_key(
                     conn,
@@ -1371,8 +1370,6 @@ def _reconcile_badge_for_owner(
                 suppressed=suppressed_count,
                 failed=failed_count,
             )
-        finally:
-            engine.dispose()
     return retry_after
 
 
@@ -1390,15 +1387,14 @@ def _remote_access_enabled() -> bool:
 
 def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
     from core.web_push import send_web_push
-    from storage.db import create_sqlite_engine
+    from storage.db import sqlite_engine_scope
 
     delay = max(0.0, WEB_PUSH_NOTIFICATION_DELAY_SECONDS)
     if delay:
         time.sleep(delay)
 
     attempt = _new_delivery_attempt(payload)
-    engine = create_sqlite_engine()
-    try:
+    with sqlite_engine_scope() as engine:
         with engine.connect() as conn:
             session_id, owner_metadata = _web_push_owner_metadata_for_message(
                 conn,
@@ -1675,8 +1671,6 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
         else:
             disposition = WEB_PUSH_DISPOSITION_NO_SUBSCRIPTION
         _finish_delivery_attempt(attempt, disposition)
-    finally:
-        engine.dispose()
 
 
 def _mark_owners_without_delivery(attempt: dict[str, Any], delivered_owners: list[str]) -> None:

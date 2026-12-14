@@ -23,15 +23,17 @@ _T = TypeVar("_T")
 #: Pauses between the attempts of ``retry_sqlite_write``: three attempts in all.
 SQLITE_WRITE_RETRY_DELAYS = (0.05, 0.1)
 _SQLITE_BUSY = 5
-#: QueuePool sizing for file-backed SQLite engines. Active multi-Agent runtimes
-#: exceed SQLAlchemy's default pool_size=5 from concurrent worker threads, which
-#: otherwise opens, runs startup pragmas on, and closes overflow connections on
-#: every checkin. QueuePool opens connections lazily on concurrent demand.
-SQLITE_POOL_SIZE = 16
+#: QueuePool sizing for file-backed SQLite engines. Keep a small warm pool per
+#: engine (6 writable, 4 read-only) so normal concurrency stays hot without
+#: pinning dozens of 16 MiB SQLite page caches indefinitely, while overflow
+#: handles burst checkouts (up to 22 writable / 20 read-only concurrent
+#: connections) and closes surplus connections cleanly on checkin.
+SQLITE_POOL_SIZE = 6
+SQLITE_READ_ONLY_POOL_SIZE = 4
 SQLITE_MAX_OVERFLOW = 16
 #: Per-connection SQLite page cache budget (negative = KiB, so -16384 = 16 MiB).
 #: Doubles SQLite's 2000-page (~8 MiB) default to keep hot B-tree index pages
-#: resident on multi-GB databases while staying bounded across QueuePool(16, 16)
+#: resident on multi-GB databases while staying bounded across QueuePool(6/4, 16)
 #: and working on both read-only and writable connections with zero write I/O.
 SQLITE_CACHE_SIZE_PRAGMA = -16384
 
@@ -149,7 +151,7 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
         url,
         future=True,
         hide_parameters=True,
-        pool_size=SQLITE_POOL_SIZE,
+        pool_size=SQLITE_READ_ONLY_POOL_SIZE if read_only else SQLITE_POOL_SIZE,
         max_overflow=SQLITE_MAX_OVERFLOW,
         connect_args={"factory": loop_writers.CensusConnection},
     )
@@ -292,6 +294,33 @@ def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = F
         elif bound:
             _cached_bindings[key].check()
         return engine
+
+
+@contextmanager
+def sqlite_engine_scope(
+    db_path: Path | None = None,
+    *,
+    read_only: bool = False,
+) -> Iterator[Engine]:
+    """Reuse the process-local pooled engine unless this thread holds the migration lock.
+
+    Outside a migration lock, yields ``get_cached_sqlite_engine(...)`` without
+    disposing the shared pool on exit. While the calling thread holds the
+    migration lock for ``db_path``, yields a private ``create_sqlite_engine(...)``
+    and disposes it in ``finally`` so bootstrap/repair flows leave no cached
+    handles or ``RegistryBinding`` behind.
+    """
+    owns_engine = is_migration_lock_held_by_current_thread(db_path)
+    engine = (
+        create_sqlite_engine(db_path, read_only=read_only)
+        if owns_engine
+        else get_cached_sqlite_engine(db_path, read_only=read_only)
+    )
+    try:
+        yield engine
+    finally:
+        if owns_engine:
+            engine.dispose()
 
 
 @contextmanager
