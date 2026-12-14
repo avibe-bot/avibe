@@ -6,6 +6,7 @@ import sys
 import urllib.error
 import urllib.request
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 
@@ -70,8 +71,19 @@ def fake_notes(commits, *, fail_at=None):
 
 
 @pytest.fixture
-def rehearsal_repo(tmp_path, monkeypatch):
+def release_tree(tmp_path, monkeypatch):
+    # Older releases can run a newer script from a separate tooling checkout.
+    i18n = tmp_path / "ui/src/i18n"
+    i18n.mkdir(parents=True)
+    for lang, member in (("en", "Teammate"), ("zh", "队友")):
+        roles = {"owner": "A", "member": member, "editor": "B", "viewer": "C"}
+        (i18n / f"{lang}.json").write_text(json.dumps({"permissions": {"roles": roles}}), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
+    return i18n
+
+
+@pytest.fixture
+def rehearsal_repo(release_tree, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
@@ -122,6 +134,7 @@ def test_rehearsal_reads_exact_local_range_and_writes_only_metrics(
     assert re.fullmatch(r"Characters out: [1-9][0-9]*", fields[4])
     assert re.fullmatch(r"Seconds: [0-9]+\.[0-9]+", fields[5])
     assert len(fields) == 6 and len(calls) == parts + 1
+    assert "Teammate/队友" in json.loads(calls[-1].data)["messages"][0]["content"]
     assert not (tmp_path / "release.md").exists() and not (tmp_path / "commits.txt").exists()
     assert capsys.readouterr() == ("", "")
 
@@ -217,6 +230,20 @@ def test_byte_budget_splits_before_the_commit_count_limit(fake_api):
         assert len(prompt.split("\nCommit data:\n", 1)[1].encode()) <= 24_000
 
 
+@pytest.mark.parametrize(("tag", "lang", "role"), [
+    ("v3.2.13", "en", "member"), ("gh-v3.2.13rc1", "zh", "editor"),
+])
+def test_missing_role_stops_before_inference_or_fallback(release_tree, fake_api, commits, tag, lang, role):
+    path = release_tree / f"{lang}.json"
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    del catalog["permissions"]["roles"][role]
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    calls = fake_api(fake_notes(commits[:1]))
+    with pytest.raises(notes.NotesError, match=rf"{lang}\.json.*permissions\.roles\.{role}"):
+        generate(commits[:1], tag=tag)
+    assert not calls
+
+
 def test_large_summary_set_reduces_all_parts_before_final_merge(fake_api, commits):
     answers = fake_notes(commits)
     covered_parts = set()
@@ -237,6 +264,16 @@ def test_large_summary_set_reduces_all_parts_before_final_merge(fake_api, commit
     calls = fake_api(answer)
     assert generate(commits).count("**Full Changelog**:") == 2
     assert len(calls) > len(covered_parts) + 1
+
+    # Even intermediate English summaries must use the UI name, not a translation.
+    i18n = Path("ui/src/i18n")
+    en, zh = (json.loads((i18n / f"{lang}.json").read_text(encoding="utf-8"))["permissions"]["roles"]
+              for lang in ("en", "zh"))
+    for call in calls:
+        system = json.loads(call.data)["messages"][0]["content"]
+        assert "English/Chinese" in system and "never translate or invent" in system
+        for role in en:
+            assert f"{en[role]}/{zh[role]}" in system
 
 
 @pytest.mark.parametrize("stable", [True, False])
