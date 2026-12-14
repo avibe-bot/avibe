@@ -72,7 +72,7 @@ def _agent_caller(manager, env):
 
 
 def register_browser_channel_ipc(app, manager, read_body):
-    service = manager.browser_channel = BrowserChannel()
+    service = manager.browser_channel = BrowserChannel(manager.browser_receiving_turn_live)
 
     async def dispatch(request: Request, operation: str):
         try:

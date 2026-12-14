@@ -580,6 +580,7 @@ class Turn:
     delivery_id: Optional[str] = None
     terminal_is_error: bool = False
     computer_use_admission_closed: bool = False
+    finishing: bool = False
 
 
 @dataclass(frozen=True)
@@ -3496,16 +3497,10 @@ class SessionTurnManager:
             elif request.priority == "p1":
                 return DeliveryResult(request.expected_delivery_id, None, "refused", reason="session_reset_busy")
         if request.priority == "p3":
-            result = await self._admit_p3(request, backend, resolved_context)
-        elif request.priority == "p1":
-            result = await self._admit_p1(request, backend, resolved_context)
-        else:
-            result = await self._admit_p0(request, backend, resolved_context)
-        browser = getattr(self, "browser_channel", None)
-        if (browser is not None and content_present and request.source == "user" and request.author == "user"
-                and result.state in ENQUEUED_SUBMISSION_STATES):
-            await browser.queue_reply(request.session_id)
-        return result
+            return await self._admit_p3(request, backend, resolved_context)
+        if request.priority == "p1":
+            return await self._admit_p1(request, backend, resolved_context)
+        return await self._admit_p0(request, backend, resolved_context)
 
     async def _admit_p3(
         self,
@@ -4283,7 +4278,7 @@ class SessionTurnManager:
         session_id = ""
         caught_cancel = False
         browser = getattr(self, "browser_channel", None)
-        human_reply = False
+        accepted_delivery_ids: tuple[str, ...] = ()
 
         def _persist_steer_receipt() -> tuple[
             DeliveryResult | None,
@@ -4296,7 +4291,7 @@ class SessionTurnManager:
             str,
             str,
         ]:
-            nonlocal human_reply, session_id
+            nonlocal accepted_delivery_ids, session_id
             tx_should_drain = False
             tx_materialized = False
             tx_carried_late = False
@@ -4391,10 +4386,7 @@ class SessionTurnManager:
                     tx_saved = accepted_rows[0]
                     tx_materialized = True
                     if browser is not None:
-                        human_reply = any(
-                            payload.get("source") == "user" and payload.get("author") == "user"
-                            for payload in map(delivery_store.delivery_payload, attempt_rows)
-                        )
+                        accepted_delivery_ids = tuple(str(row["id"]) for row in accepted_rows)
                     target_turn = delivery_store.get_turn(conn, tx_target_turn_id)
                     # A receipt that lands after its Turn ended, with or without Runs:
                     # it may have queued a carry or cleared the queue's fence (#4010).
@@ -4587,9 +4579,12 @@ class SessionTurnManager:
             )
 
         if materialized:
-            if human_reply and terminal_target is None:
-                from core.caller_context import CallerContext
-                await browser.resume_reply(CallerContext(session_id, turn_id=target_turn_id))
+            if (browser is not None and terminal_target is None
+                    and self.browser_receiving_turn_live(session_id, target_turn_id)):
+                await self._run_browser_hook(
+                    browser.resume_reply, session_id, target_turn_id, role="steer",
+                    delivery_ids=accepted_delivery_ids,
+                )
             self._attach_accepted_agent_runs(
                 session_id=session_id,
                 turn_id=target_turn_id,
@@ -10117,6 +10112,22 @@ class SessionTurnManager:
             delivery_status=result.state if delivery_intent == "replace" else None,
         )
 
+    def browser_receiving_turn_live(self, session_id: str, turn_id: str) -> bool:
+        entry = self.in_flight.get(session_id)
+        return (
+            entry is not None and entry.logical_turn_id == turn_id
+            and not (entry.finishing or entry.task.done() or entry.task.cancelling())
+            and turn_id not in self._pending_terminals
+        )
+
+    @staticmethod
+    async def _run_browser_hook(hook, *args, **kwargs) -> None:
+        try:
+            await hook(*args, **kwargs)
+        except Exception:
+            # Browser lifecycle is ancillary to delivery. Never swallow task cancellation.
+            logger.warning("Browser turn lifecycle hook failed")
+
     async def _run(
         self,
         session_id: Optional[str],
@@ -10165,10 +10176,9 @@ class SessionTurnManager:
             browser = getattr(self, "browser_channel", None)
             browser_caller = None
             if browser is not None and session_id:
-                from core.caller_context import CallerContext, caller_context_from_platform_payload
+                from core.caller_context import CallerContext
 
-                browser_caller = caller_context_from_platform_payload(context.platform_specific, message=context)
-                browser_caller = browser_caller or CallerContext(session_id, turn_id=logical_turn_id)
+                browser_caller = CallerContext(session_id, turn_id=logical_turn_id)
             cancelled = False
             failed = False
             prewrite_refused = False
@@ -10198,9 +10208,10 @@ class SessionTurnManager:
                     if lifecycle_snapshot is not None
                     else {}
                 )
-                if (browser_caller is not None and source == SOURCE_HUMAN and delivery_id
-                        and context.platform_specific.get("delivery_source") == "user"):
-                    await browser.resume_reply(browser_caller)
+                if browser_caller is not None and durable_turn_registered and delivery_id:
+                    await self._run_browser_hook(
+                        browser.resume_reply, session_id, logical_turn_id, role="initial",
+                    )
                 dispatch = dispatch_turn_with_outcome(
                     self.controller,
                     context,
@@ -10254,6 +10265,9 @@ class SessionTurnManager:
                 logger.exception("internal async dispatch failed for session=%s", session_id)
             finally:
                 if isinstance(session_id, str):
+                    entry = self.in_flight.get(session_id)
+                    if entry is not None and entry.task is asyncio.current_task():
+                        entry.finishing = True
                     await self._join_pending_native_start(logical_turn_id)
                     await self._join_terminal_cleanup(logical_turn_id)
                     durable_terminal_result: dict[str, Any] = {}
@@ -10375,7 +10389,7 @@ class SessionTurnManager:
                     # guarded write degrades to a no-op.
                     self._settle_turn_owned_agent_runs(context, settled_by)
                     if browser_caller is not None:
-                        await browser.finish_turn(browser_caller)
+                        await self._run_browser_hook(browser.finish_turn, browser_caller)
                     await self._flush_controller_session_bind(session_id)
                     # A real start/reconciliation fence may defer resume. Stop,
                     # failure, and natural completion are all terminal and therefore
@@ -11809,6 +11823,7 @@ class SessionTurnManager:
         if logical_turn_id:
             current = self.in_flight.get(session_id)
             if current is not None and current.logical_turn_id == logical_turn_id:
+                current.finishing = True
                 current.terminal_is_error = current.terminal_is_error or is_error
             sink = None
             try:

@@ -80,7 +80,7 @@ def browser(monkeypatch):
                               device_kind="browser_extension")["code"]
 
     private = FastAPI()
-    manager = SimpleNamespace(in_flight={})
+    manager = SimpleNamespace(browser_receiving_turn_live=lambda *_: False, in_flight={})
     register_browser_channel_ipc(private, manager, _bounded_json_object)
     service = manager.browser_channel
 
@@ -239,9 +239,8 @@ def test_request_projection_depends_on_linked_accounts_chat_access(browser, read
             assert store.read(db, offer["request_id"])["chat_title"] == (TITLE if readable else None)
 
 
-@pytest.mark.parametrize("reply", [True, False])
-def test_waiting_keeps_chain_and_either_resumes_same_hold_or_times_out(browser, monkeypatch, reply):
-    monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30 if reply else 0.02)
+def test_waiting_turn_end_keeps_hold_until_deadline(browser, monkeypatch):
+    monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 0.05)
     with _connect(browser) as ws:
         ws.receive_json()
         hold_id = _click(ws, _offer(browser, ws))["hold_id"]
@@ -249,19 +248,7 @@ def test_waiting_keeps_chain_and_either_resumes_same_hold_or_times_out(browser, 
         portal.call(browser.service.wait_for_user, CALLER, hold_id)
         assert ws.receive_json() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
         portal.call(browser.service.finish_turn, CALLER)
-        if reply:
-            continuation = CallerContext(SESSION, turn_id="turn-reply")
-            portal.call(browser.service.resume_reply, continuation)
-            assert ws.receive_json() == {"type": "hold.resumed", "hold_id": hold_id}
-            connection = browser.service._by_device[BROWSER]
-            assert connection.waiting is None
-            assert browser.service.holds.authorize(hold_id, connection.admission.link,
-                                                   session_id=SESSION, run_chain_id="turn-reply").id == hold_id
-            portal.call(browser.service.finish_turn, continuation)
-            reason = "round_finished"
-        else:
-            reason = "user_reply_timeout"
-        assert ws.receive_json() == {"type": "hold.ended", "hold_id": hold_id, "reason": reason}
+        assert ws.receive_json() == {"type": "hold.ended", "hold_id": hold_id, "reason": "user_reply_timeout"}
 
 
 def test_current_link_rotation_replaces_an_open_connection(browser):

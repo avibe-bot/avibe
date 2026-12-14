@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import logging
 import secrets
 import time
 
@@ -17,11 +20,24 @@ from core.handlers import devices
 from core.handlers.model_hub.async_owner import await_owned_task
 from core.mobile_health_contract import MobileError
 from storage import browser_handover as store, device_channel_registry as registry, workbench_sessions_service as sessions
+from storage import message_deliveries as deliveries
+from storage.models import message_deliveries, session_turns
 from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
 from vibe.remote_access import accepted_link_account_context
 
 REQUEST_TTL = 5 * 60
 USER_REPLY_TTL = 30 * 60
+REPLY_RECHECK_SECONDS = 60
+# Ambiguous steers can survive recovery indefinitely and cannot be withdrawn.
+_FORWARD_DELIVERY_STATES = ("queued", "reserved", "pending_steer", "steering", "claimed", "interrupt_waiting")
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReplyWait:
+    hold_id: str
+    started_at: datetime
+    deadline: datetime
 
 
 @dataclass(frozen=True)
@@ -43,15 +59,15 @@ class Connection:
     hold: BrowserHold | None = None
     request_id: str | None = None
     member: str | None = None
-    waiting: asyncio.TimerHandle | None = None
-    wait_deadline: float | None = None
-    reply_queued: bool = False
+    wait: ReplyWait | None = None
+    wait_task: asyncio.Task[None] | None = None
     dropped: int = 0
     closed: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class BrowserChannel:
-    def __init__(self):
+    def __init__(self, receiving_turn_live: Callable[[str, str], bool]):
+        self._receiving_turn_live = receiving_turn_live
         self._lock = asyncio.Lock()
         self._tickets: dict[str, tuple[float, Admission]] = {}
         self._connections: dict[str, Connection] = {}
@@ -143,7 +159,6 @@ class BrowserChannel:
         if connection is None or connection.hold is None or connection.hold.id != event.hold_id:
             return
         connection.hold = connection.member = connection.request_id = None
-        connection.reply_queued = False
         _clear_wait(connection)
         self._send(connection, {"type": "hold.ended", "hold_id": event.hold_id, "reason": event.reason})
 
@@ -260,69 +275,94 @@ class BrowserChannel:
             if connection is None:
                 raise MobileError("hold_inactive", 409)
             self.holds.authorize(hold_id, connection.admission.link, session_id=caller.session_id, run_chain_id=chain)
-            if connection.waiting is None and not connection.reply_queued:
+            if connection.wait is None:
                 loop = asyncio.get_running_loop()
-                connection.wait_deadline = loop.time() + USER_REPLY_TTL
-                connection.waiting = loop.call_at(connection.wait_deadline, self._schedule_timeout, connection, hold_id)
+                started_at = datetime.now(timezone.utc)
+                wait = ReplyWait(hold_id, started_at, started_at + timedelta(seconds=USER_REPLY_TTL))
+                connection.wait = wait
+                connection.wait_task = loop.create_task(
+                    self._watch_reply_deadline(connection, wait, caller.session_id, loop.time() + USER_REPLY_TTL),
+                    name="browser-user-reply-deadline",
+                )
                 self._send(connection, {"type": "hold.waiting_for_user", "hold_id": hold_id})
 
-    def _schedule_timeout(self, connection: Connection, hold_id: str) -> None:
-        asyncio.create_task(self._timeout(connection, hold_id))
+    async def _watch_reply_deadline(
+        self, connection: Connection, wait: ReplyWait, session_id: str, due: float,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(max(0, due - loop.time()))
+            due = loop.time() + REPLY_RECHECK_SECONDS
+            try:
+                targets = await asyncio.to_thread(_reply_targets, connection.admission, session_id, wait)
+            except Exception:
+                logger.warning("Browser reply deadline read failed; retrying")
+                targets = {None}
+            async with self._lock:
+                if not _owns_wait(connection, wait):
+                    return
+                if not any(target is None or self._receiving_turn_live(session_id, target) for target in targets):
+                    self.holds.release(wait.hold_id, session_id=session_id, reason="user_reply_timeout")
+                    return
 
-    async def _timeout(self, connection: Connection, hold_id: str) -> None:
+    async def resume_reply(
+        self, session_id: str, turn_id: str, *, role: str, delivery_ids: tuple[str, ...] | None = None,
+    ) -> None:
         async with self._lock:
-            if connection.waiting is not None and connection.hold and connection.hold.id == hold_id:
-                self._expire_wait(connection)
-
-    def _expire_wait(self, connection: Connection) -> None:
-        hold = connection.hold
-        _clear_wait(connection)
-        self.holds.release(hold.id, session_id=hold.session_id, reason="user_reply_timeout")
-
-    async def queue_reply(self, session_id: str) -> None:
-        async with self._lock:
-            for connection in self._by_device.values():
-                hold = connection.hold
-                if hold and hold.session_id == session_id and connection.waiting is not None:
-                    if asyncio.get_running_loop().time() >= connection.wait_deadline:
-                        self._expire_wait(connection)
-                    else:
-                        _clear_wait(connection)
-                        connection.reply_queued = True
-
-    async def resume_reply(self, caller: CallerContext) -> None:
-        async with self._lock:
-            for connection in self._by_device.values():
-                hold = connection.hold
-                if not (hold and hold.session_id == caller.session_id and (connection.waiting or connection.reply_queued)):
+            waiting = [
+                (connection, wait) for connection in self._by_device.values()
+                if (wait := connection.wait) is not None
+                and connection.hold is not None and connection.hold.session_id == session_id
+            ]
+        for connection, wait in waiting:
+            if not await asyncio.to_thread(
+                _reply_targets, connection.admission, session_id, wait,
+                turn_id=turn_id, role=role, delivery_ids=delivery_ids,
+            ):
+                continue
+            async with self._lock:
+                if not _owns_wait(connection, wait) or not self._receiving_turn_live(session_id, turn_id):
                     continue
-                if connection.wait_deadline is not None and asyncio.get_running_loop().time() >= connection.wait_deadline:
-                    self._expire_wait(connection)
-                    continue
-                continuation = _chain(caller)
-                self.holds.register_continuation(hold.id, connection.admission.link, session_id=caller.session_id,
-                                                 parent_run_chain_id=connection.member, continuation_run_chain_id=continuation)
-                if continuation != connection.member:
-                    self.holds.finish_run_chain_member(hold.id, session_id=caller.session_id, run_chain_id=connection.member)
-                connection.member = continuation
-                connection.reply_queued = False
+                previous = connection.member
+                if turn_id != previous:
+                    try:
+                        self.holds.register_continuation(
+                            wait.hold_id, connection.admission.link, session_id=session_id,
+                            parent_run_chain_id=previous, continuation_run_chain_id=turn_id,
+                        )
+                        self.holds.finish_run_chain_member(wait.hold_id, session_id=session_id, run_chain_id=previous)
+                    except Exception:
+                        self.holds.release(wait.hold_id, session_id=session_id, reason="round_finished")
+                        raise
+                connection.member = turn_id
                 _clear_wait(connection)
-                self._send(connection, {"type": "hold.resumed", "hold_id": hold.id})
+                self._send(connection, {"type": "hold.resumed", "hold_id": wait.hold_id})
 
     async def finish_turn(self, caller: CallerContext) -> None:
         async with self._lock:
             chain = _chain(caller)
             key = (caller.session_id, chain)
-            if pending := self._pending.get(key):
-                cancelled = await _write(_cancel_pending, pending)
-                del self._pending[key]
-                for request_id, connection_id in cancelled:
-                    self._send_cancelled(connection_id, request_id)
             for connection in self._by_device.values():
                 hold = connection.hold
                 if (hold and hold.session_id == caller.session_id and connection.member == chain
-                        and connection.waiting is None and not connection.reply_queued):
-                    self.holds.finish_run_chain_member(hold.id, session_id=caller.session_id, run_chain_id=connection.member)
+                        and connection.wait is None):
+                    try:
+                        self.holds.finish_run_chain_member(hold.id, session_id=caller.session_id, run_chain_id=chain)
+                    except Exception:
+                        self.holds.release(hold.id, session_id=caller.session_id, reason="round_finished")
+                        raise
+            if pending := self._pending.get(key):
+                try:
+                    cancelled = await _write(_cancel_pending, pending)
+                except Exception:
+                    # A failed write must still invalidate B0's pending grants.
+                    for request_id in pending:
+                        self.holds.cancel_handover(request_id)
+                    raise
+                finally:
+                    del self._pending[key]
+                for request_id, connection_id in cancelled:
+                    self._send_cancelled(connection_id, request_id)
 
 
 async def _write(operation, *args):
@@ -338,11 +378,76 @@ def _chain(caller: CallerContext) -> str:
     return chain
 
 
+def _owns_wait(connection: Connection, wait: ReplyWait) -> bool:
+    return connection.wait is wait and connection.hold is not None and connection.hold.id == wait.hold_id
+
+
 def _clear_wait(connection: Connection) -> None:
-    if connection.waiting is not None:
-        connection.waiting.cancel()
-        connection.waiting = None
-        connection.wait_deadline = None
+    task = connection.wait_task
+    connection.wait = connection.wait_task = None
+    if task is not None and task is not asyncio.current_task():
+        task.cancel()
+
+
+def _reply_targets(
+    admission: Admission, session_id: str, wait: ReplyWait, *,
+    turn_id: str | None = None, role: str | None = None, delivery_ids: tuple[str, ...] | None = None,
+) -> set[str | None]:
+    """Return matching Turn ids, with None for a reply still in the delivery pipeline."""
+    row = message_deliveries.c
+    turn = session_turns.c
+    # Use the existing session/state/submission index to bound the clock read.
+    # Include the boundary seconds, then compare exact UTC datetimes below.
+    first_second = wait.started_at.strftime("%Y-%m-%dT%H:%M:%S")
+    after_last_second = (wait.deadline + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    live_turn = (turn.session_id == session_id) & turn.state.in_(("starting", "active"))
+    query = (select(message_deliveries)
+             .outerjoin(session_turns, turn.id == row.turn_id)
+             .where(row.session_id == session_id, row.submitted_at >= first_second,
+                    row.submitted_at < after_last_second))
+    if turn_id is None:
+        # Live acceptance is confirmation, not an outstanding delivery. Keep
+        # it in view across the gap between the commit and the resume hook.
+        query = query.where(row.state.in_((*_FORWARD_DELIVERY_STATES, "accepted")),
+                            (row.state != "accepted") | live_turn)
+    else:
+        states = ("claimed", "accepted") if role == "initial" else ("accepted",)
+        query = query.where(row.turn_id == turn_id, row.turn_role == role, row.state.in_(states), live_turn)
+    if delivery_ids is not None:
+        query = query.where(row.id.in_(delivery_ids))
+    targets: set[str | None] = set()
+    with devices._preflight_read() as db:
+        for candidate in db.execute(query).mappings():
+            if not _qualifying_reply(db, dict(candidate), admission, wait):
+                continue
+            if turn_id is not None:
+                return {turn_id}
+            if candidate["state"] != "accepted":
+                return {None}
+            targets.add(candidate["turn_id"])
+    return targets
+
+
+def _qualifying_reply(db, row, admission, wait):
+    try:
+        submitted = datetime.fromisoformat(row["submitted_at"])
+    except (ValueError, TypeError):
+        return False
+    if submitted.tzinfo is None or not wait.started_at <= submitted < wait.deadline:
+        return False
+    # A materialized batch shares one Message. Its merge identity includes
+    # platform, author, source and resource authority. Submission stays per row.
+    reply = deliveries.execution_delivery_payload(db, row)
+    if reply["platform"] != "avibe" or reply["source"] != "user" or reply["author"] != "user":
+        return False
+    if not deliveries.has_substantive_input(reply["text"], has_attachments=bool(reply["content"].get("attachments"))):
+        return False
+    subject = admission.link.account_id
+    remote = reply["metadata"].get("resource_user_context")
+    if reply["author_id"] == "local":
+        return remote is None and subject == admission.owner.subject
+    return (reply["author_id"] == f"remote:{subject}" and isinstance(remote, dict)
+            and remote.get("sub") == subject and remote.get("vibe_instance_id") == admission.owner.instance)
 
 
 def _admit_bearer(credential: str) -> Admission:

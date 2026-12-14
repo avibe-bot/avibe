@@ -965,7 +965,11 @@ def insert_delivery(
     history_event: dict[str, Any] | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
-    timestamp = now or utc_now_iso()
+    from core import device_channel_release
+
+    # Browser waits distinguish submissions on either side of a subsecond
+    # boundary. Preserve the released timestamp shape while that feature is off.
+    timestamp = now or (turn_now_iso() if device_channel_release.SHIPS_BROWSER_CONNECTION else utc_now_iso())
     serialized_snapshot = _canonical_json(snapshot)
     history = {"version": 1, "events": []}
     if history_event:
