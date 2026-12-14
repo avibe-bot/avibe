@@ -1421,3 +1421,118 @@ def test_f3_interrupted_restore_nonblocking_under_sqlite_write_contention_and_pr
             assert h_err.agent._polls_awaiting_restore == {"oc_contend"}
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("mode", ["completed", "interrupted"])
+def test_f3_readonly_remove_active_poll_runs_off_event_loop_and_lands_on_cancel(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Read-only completed and interrupted restore cleanup execute
+    sessions.remove_active_poll off the controller asyncio loop via land_step so a
+    contended SQLite DELETE cannot stall the loop and cancellation waits for the
+    started delete to land instead of detaching it.
+
+    Regression: Calling self.sessions.remove_active_poll(session_id) synchronously on
+    the controller loop stalled the loop up to busy_timeout under SQLite contention.
+    Gap: Existing restore tests used an instant in-memory remove_active_poll stub.
+    """
+    import threading
+    import time
+
+    main_thread = threading.current_thread()
+    rows_desc = (
+        [
+            {
+                "id": "msg_done_offloop",
+                "type": "assistant",
+                "finish": "stop",
+                "time": {"created": 2001, "completed": 2002},
+                "content": [{"type": "text", "text": "Done off-loop"}],
+            },
+            {
+                "id": ATTEMPT_MSG_ID,
+                "type": "user",
+                "time": {"created": 2000},
+                "text": "run task",
+                "metadata": {"avibeAttempt": ATTEMPT_ID},
+            },
+        ]
+        if mode == "completed"
+        else [
+            {
+                "id": ATTEMPT_MSG_ID,
+                "type": "user",
+                "time": {"created": 2000},
+                "text": "run task",
+                "metadata": {"avibeAttempt": ATTEMPT_ID},
+            },
+        ]
+    )
+
+    async def _run() -> None:
+        routes = [
+            ("GET", "/api/session/oc_del/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", "/api/session/oc_del/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
+            poll = _make_poll(
+                opencode_session_id="oc_del",
+                generation_id="ocg_dead_original",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id=f"turn_del_{mode}",
+            )
+            polls = {"oc_del": poll}
+            h = _build_restore_harness(polls, client, monkeypatch)
+
+            remove_threads: list[threading.Thread] = []
+            delete_started = threading.Event()
+            delete_finished = threading.Event()
+            orig_remove = h.sessions.remove_active_poll
+
+            def _slow_remove(sid: str) -> None:
+                remove_threads.append(threading.current_thread())
+                delete_started.set()
+                time.sleep(0.15)
+                orig_remove(sid)
+                delete_finished.set()
+
+            h.sessions.remove_active_poll = _slow_remove  # type: ignore[method-assign]
+
+            loop = asyncio.get_running_loop()
+            ticks = 0
+
+            async def _ticker() -> None:
+                nonlocal ticks
+                for _ in range(5):
+                    await asyncio.sleep(0.02)
+                    ticks += 1
+
+            restore_task = asyncio.create_task(h.agent.restore_active_polls())
+            tick_task = asyncio.create_task(_ticker())
+            restored, _ = await asyncio.gather(restore_task, tick_task)
+
+            assert restored == 0
+            assert len(remove_threads) == 1
+            assert remove_threads[0] is not main_thread
+            assert ticks == 5
+            assert h.removed == ["oc_del"]
+
+            # Also verify land_step waits for an in-flight delete to finish on cancellation.
+            delete_started.clear()
+            delete_finished.clear()
+            polls["oc_del_cancel"] = poll
+            cancel_task = asyncio.create_task(h.agent._remove_active_poll_off_loop("oc_del_cancel"))
+            for _ in range(50):
+                if delete_started.is_set():
+                    break
+                await asyncio.sleep(0.005)
+            assert delete_started.is_set()
+            cancel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_task
+            assert delete_finished.is_set()
+            assert "oc_del_cancel" in h.removed
+
+    asyncio.run(_run())

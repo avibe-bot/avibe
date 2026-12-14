@@ -3293,7 +3293,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
                         await self._release_binding(binding)
-                        self.sessions.remove_active_poll(session_id)
+                        await self._remove_active_poll_off_loop(session_id)
                         continue
                     if not session_still_active:
                         if await self._retire_missing_restored_poll(
@@ -3376,7 +3376,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
                     await self._release_binding(binding)
-                    self.sessions.remove_active_poll(session_id)
+                    await self._remove_active_poll_off_loop(session_id)
                     continue
 
                 if not session_still_active:
@@ -3544,7 +3544,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     self._workbench_session_id_for_poll(poll_info),
                 )
         for session_id in stale_poll_ids:
-            self.sessions.remove_active_poll(session_id)
+            await self._remove_active_poll_off_loop(session_id)
 
         if restoration_results:
             registered = await asyncio.gather(
@@ -3831,6 +3831,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 await self._release_binding(generation_binding)
                 if restoration_ready is not None and not restoration_ready.done():
                     restoration_ready.set_result(False)
+
+    async def _remove_active_poll_off_loop(self, session_id: str) -> None:
+        """Delete one active poll off the controller loop, landing the delete even on cancel."""
+
+        from core.runtime_work import land_step
+
+        step, cancelled = await land_step(
+            asyncio.to_thread(self.sessions.remove_active_poll, session_id)
+        )
+        try:
+            step.result()
+        finally:
+            if cancelled:
+                raise asyncio.CancelledError
 
     async def _reconcile_readonly_start_acceptance(
         self,
