@@ -1433,10 +1433,17 @@ final class DirectPathControllerTests: XCTestCase {
         harness.enterBackground()
         try await eventually { controller.listenerState == .closedForBackground }
         XCTAssertFalse(controller.isDirectOnlyLinked(forInstanceURL: url))
-        _ = try await harness.enterForegroundFailingItsBind(
+        let (_, held) = try await harness.enterForegroundFailingItsBind(
             binding: DirectListenerFailureCause(.waiting, code: ENETDOWN),
             ready: DirectListenerFailureCause(.socket, code: ENETDOWN)
         )
+        // Before the controller hears the failure, the foreground fail-over
+        // hold still keeps the automatic route fail-over-off, so both hosts
+        // stay held until the failure is settled and fail-over is restored.
+        XCTAssertEqual(controller.loadGate(forInstanceURL: url), .held)
+        XCTAssertEqual(controller.loadGate(forInstanceURL: automatic), .held)
+        controller.settleRecordedFault()
+        XCTAssertEqual(held.values.count, 1)
         XCTAssertEqual(controller.loadGate(forInstanceURL: url), .held)
         XCTAssertEqual(controller.loadGate(forInstanceURL: automatic), .open)
         try await eventually { controller.listenerState == .ready && harness.transport.selections.last != first }
@@ -2156,12 +2163,16 @@ final class DirectPathControllerTests: XCTestCase {
             binding: DirectListenerFailureCause(.waiting, code: ENETDOWN),
             ready: DirectListenerFailureCause(.socket, code: ENETDOWN)
         )
-        // Decided at the lifecycle: the gate is open before anyone hears,
-        // while the status request that return holds is still held.
-        XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
+        // While the failure is unheard, the foreground fail-over hold still
+        // keeps the route fail-over-off, so the gate stays held until
+        // `finishResume()` hears the failure and restores fail-over.
+        XCTAssertEqual(harness.controller.loadGate(for: runtime), .held)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         XCTAssertEqual(held.values, [])
 
         try await eventually { held.values.count == 1 }
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
         XCTAssertEqual(held.values.first??.preferred, .tunnel)
         XCTAssertEqual(held.values.first??.closure, 1)
         XCTAssertEqual(harness.controller.listenerFailures.map(\.step), [cause.step])
@@ -2211,9 +2222,12 @@ final class DirectPathControllerTests: XCTestCase {
             ready: unanswered
         )
         XCTAssertEqual(cause, unanswered)
-        XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
+        XCTAssertEqual(harness.controller.loadGate(for: runtime), .held)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
 
         try await eventually { held.values.count == 1 }
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
         XCTAssertEqual(held.values.first??.preferred, .tunnel)
         XCTAssertEqual(held.values.first??.closure, 1)
         XCTAssertEqual(harness.controller.listenerFailures.map(\.step), [.ownership])
@@ -3115,7 +3129,6 @@ private final class Harness {
     private let stores = InMemoryAccountStores()
     private let notifications = NotificationCenter()
     private let timing: DirectPathTiming
-    private let rebindOperation: DirectPathController.RebindOperation
     /// `preferred` for instance-1 each time the controller announced a change.
     private(set) var preferences: [DirectPathStatus.Preference] = []
     /// Every announcement, whatever changed.
@@ -3153,7 +3166,6 @@ private final class Harness {
         probationStore: probationStore,
         probationClock: probationTime.clock,
         controlPlaneHost: Harness.controlPlaneHost,
-        rebindOperation: rebindOperation,
         onStatusChanged: { [unowned self] in
             self.announcements += 1
             let status = self.status("instance-1")
@@ -3207,13 +3219,9 @@ private final class Harness {
         ),
         probation: [String: DirectProbationRecord] = [:],
         probationTime: DirectProbationTestClock = DirectProbationTestClock(),
-        rebindOperation: @escaping DirectPathController.RebindOperation = { listener, port, nonce, seconds in
-            await DirectPathController.bindAndCheck(listener, port: port, nonce: nonce, within: seconds)
-        },
         test: XCTestCase
     ) throws {
         self.probationTime = probationTime
-        self.rebindOperation = rebindOperation
         probationStore = DirectProbationMemoryStore(probation)
         let suiteName = "DirectPathControllerTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -4031,62 +4039,55 @@ extension DirectPathControllerTests {
     }
 }
 
-private actor RebindHold {
-    private var holding = false
-    private var entries = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
-
-    func hold() {
-        holding = true
-    }
-
-    func enter() async {
-        entries += 1
-        let ready = entryWaiters
-        entryWaiters.removeAll()
-        for waiter in ready {
-            waiter.resume()
-        }
-        guard holding else {
-            return
-        }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
-    }
-
-    func waitUntilEntered(count: Int = 1) async {
-        while entries < count {
-            await withCheckedContinuation { continuation in
-                entryWaiters.append(continuation)
+private extension Harness {
+    /// Returns to the foreground and yields on `@MainActor` only until the
+    /// bounded fail-over hold timer has registered on `probationTime`, while
+    /// the real re-bind is still in flight (`.rebinding` / `isResuming`).
+    /// Retries if a fast loopback bind settled before the timer task ran.
+    func enterForegroundWhileRebinding(
+        beforeReturn: (() throws -> Void)? = nil
+    ) async throws -> Recorder<DirectPathStatus?> {
+        let lifecycle = try listener().lifecycle
+        for _ in 1...5 {
+            try beforeReturn?()
+            enterForeground()
+            let held = requestStatus("instance-1")
+            // `foregroundFailoverHoldWake` is queued on `@MainActor` ahead of
+            // any off-actor re-bind completion; yielding lets it register on
+            // `probationTime` in microseconds while the socket is still
+            // re-binding.
+            for _ in 0..<20 where probationTime.sleeping == 0 && controller.listenerState == .rebinding {
+                switch lifecycle.phase {
+                case .binding(_, true), .verifying(_, true):
+                    _ = lifecycle.beginClose()
+                default:
+                    break
+                }
+                await Task.yield()
+            }
+            if controller.listenerState == .rebinding, held.values.isEmpty, probationTime.sleeping > 0 {
+                return held
+            }
+            enterBackground()
+            let closed = ContinuousClock.now.advanced(by: .seconds(10))
+            while controller.listenerState != .closedForBackground, ContinuousClock.now < closed {
+                try await Task.sleep(for: .milliseconds(20))
             }
         }
-    }
-
-    func release() {
-        holding = false
-        let waiting = waiters
-        waiters.removeAll()
-        for waiter in waiting {
-            waiter.resume()
-        }
+        XCTFail("The return's re-bind was never caught while in flight: \(lifecycle.phase)")
+        throw DirectTestTimeout()
     }
 }
 
 extension DirectPathControllerTests {
     // MARK: Foreground fail-over hold while re-binding
 
-    /// On a return to the foreground while the listener is re-binding,
+    /// On a return to the foreground while the real listener is re-binding,
     /// automatic hosts keep `allowFailover == false` until `finishResume()`
     /// runs after the re-bind completes (both when the background left
     /// fail-over off and when a background App request had reopened it).
     @MainActor
     func testForegroundReturnHoldsFailoverOffWhileRebindingAndRestoresItAfterRebind() async throws {
-        let hold = RebindHold()
-        addTeardownBlock {
-            await hold.release()
-        }
         let harness = try Harness(
             timing: DirectPathTiming(
                 listenerWaitSeconds: 30,
@@ -4094,19 +4095,10 @@ extension DirectPathControllerTests {
                 foregroundSeconds: 600,
                 backgroundRouteSettleSeconds: 0
             ),
-            rebindOperation: { listener, port, nonce, seconds in
-                await hold.enter()
-                return await DirectPathController.bindAndCheck(
-                    listener,
-                    port: port,
-                    nonce: nonce,
-                    within: seconds
-                )
-            },
             test: self
         )
         try await harness.signIn()
-        let baseline = try ProxyConfigurationWrites.count()
+        let initialBaseline = try ProxyConfigurationWrites.count()
         try await harness.select("instance-1")
         let dataStore = harness.websiteDataStore.dataStore
         let storeID = harness.websiteDataStore.identifier
@@ -4114,67 +4106,70 @@ extension DirectPathControllerTests {
 
         harness.enterBackground()
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        XCTAssertEqual(
+            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: initialBaseline),
+            [[true], [false]]
+        )
         try await eventually { harness.controller.listenerState == .closedForBackground }
 
-        await hold.hold()
-        harness.enterForeground()
-        await hold.waitUntilEntered(count: 1)
-        let heldStatus = harness.requestStatus("instance-1")
+        var returnBaseline = 0
+        let heldStatus = try await harness.enterForegroundWhileRebinding {
+            returnBaseline = try ProxyConfigurationWrites.count()
+        }
         XCTAssertEqual(heldStatus.values, [], "status stays held while isResuming")
         XCTAssertEqual(harness.controller.listenerState, .rebinding)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         XCTAssertFalse(harness.controller.routeOwner.allowsFailover(one, store: storeID))
         XCTAssertEqual(
-            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: baseline),
-            [[true], [false]]
+            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: returnBaseline),
+            []
         )
 
-        await hold.release()
         try await eventually { harness.controller.listenerState == .ready }
         XCTAssertEqual(heldStatus.values.count, 1)
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         XCTAssertTrue(harness.controller.routeOwner.allowsFailover(one, store: storeID))
         XCTAssertEqual(
-            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: baseline),
-            [[true], [false], [true]]
+            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: returnBaseline),
+            [[true]]
         )
 
         // When a background App request reopened fail-over during the stay,
         // the foreground return explicitly writes `allowFailover == false`
         // while re-binding and restores `true` once the re-bind completes.
-        let secondBaseline = try ProxyConfigurationWrites.count()
         harness.enterBackground()
-        harness.controller.beginAppRequest()()
-        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         try await eventually { harness.controller.listenerState == .closedForBackground }
-
-        await hold.hold()
-        harness.enterForeground()
-        await hold.waitUntilEntered(count: 2)
+        var reopenedBaseline = 0
+        let held2 = try await harness.enterForegroundWhileRebinding {
+            reopenedBaseline = try ProxyConfigurationWrites.count()
+            harness.controller.beginAppRequest()()
+            XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        }
+        XCTAssertEqual(held2.values, [])
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         XCTAssertEqual(
-            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: secondBaseline),
-            [[false], [true], [false]]
+            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: reopenedBaseline),
+            [[true], [false]]
         )
 
-        await hold.release()
         try await eventually { harness.controller.listenerState == .ready }
+        XCTAssertEqual(held2.values.count, 1)
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         XCTAssertEqual(
-            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: secondBaseline),
-            [[false], [true], [false], [true]]
+            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: reopenedBaseline),
+            [[true], [false], [true]]
         )
     }
 
-    /// When a foreground re-bind fails, `finishResume()` restores
-    /// `allowFailover == true` once the failure is heard so the page and
-    /// native device channel can still load instead of being stuck false.
+    /// When a foreground re-bind fails, `loadGate` and `nativeRoute` stay held
+    /// during the unheard-failure window while the route still carries
+    /// `allowFailover == false`; once the failure is heard, `finishResume()`
+    /// restores `allowFailover == true` and opens the gate so the page and
+    /// native device channel can load.
     @MainActor
     func testForegroundReturnRestoresFailoverWhenRebindFails() async throws {
-        let hold = RebindHold()
-        addTeardownBlock {
-            await hold.release()
-        }
         let harness = try Harness(
             timing: DirectPathTiming(
                 listenerWaitSeconds: 30,
@@ -4183,15 +4178,6 @@ extension DirectPathControllerTests {
                 retrySeconds: [600],
                 backgroundRouteSettleSeconds: 0
             ),
-            rebindOperation: { listener, _, _, _ in
-                await hold.enter()
-                let cause = DirectListenerFailureCause(.waiting, code: ENETDOWN)
-                if let generation = listener.lifecycle.beginBind() {
-                    _ = listener.lifecycle.bindFailed(generation, cause)
-                    return (cause, generation)
-                }
-                return (cause, nil)
-            },
             test: self
         )
         try await harness.signIn()
@@ -4203,15 +4189,23 @@ extension DirectPathControllerTests {
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         try await eventually { harness.controller.listenerState == .closedForBackground }
 
-        await hold.hold()
-        harness.enterForeground()
-        await hold.waitUntilEntered(count: 1)
+        let (_, held) = try await harness.enterForegroundFailingItsBind(
+            binding: DirectListenerFailureCause(.waiting, code: ENETDOWN),
+            ready: DirectListenerFailureCause(.socket, code: ENETDOWN)
+        )
+        // Unheard failure window: route still has allowFailover == false, so
+        // both WebKit loads and nativeRoute stay held until finishResume().
+        XCTAssertEqual(held.values, [])
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        XCTAssertEqual(harness.controller.loadGate(for: runtime), .held)
+        XCTAssertEqual(harness.controller.nativeRoute(forInstanceURL: runtime.instance.url), .unavailable)
 
-        await hold.release()
-        try await eventually { harness.controller.listenerState == .failed }
+        try await eventually { held.values.count == 1 }
+        XCTAssertEqual(harness.controller.listenerState, .failed)
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         XCTAssertTrue(harness.controller.routeOwner.allowsFailover(one, store: storeID))
+        XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
         if case .listener(_, let allowsFailover) = harness.controller.nativeRoute(
             forInstanceURL: runtime.instance.url
         ) {
@@ -4219,56 +4213,110 @@ extension DirectPathControllerTests {
         } else {
             XCTFail("Expected .listener route after non-foreign rebind failure")
         }
+
+        // The 1 s bounded hold timer also releases `.held` for an unheard
+        // failure (while a strict host stays `.held` and `allowFailover == false`).
+        let strictURL = try XCTUnwrap(URL(string: "https://\(two)"))
+        let timed = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                retrySeconds: [600],
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await timed.signIn()
+        timed.controller.setDirectOnly(true, forInstanceURL: strictURL)
+        try await timed.select("instance-2")
+        try await timed.select("instance-1")
+        let automaticRuntime = try XCTUnwrap(timed.lastOpened)
+        timed.enterBackground()
+        try await eventually { timed.controller.listenerState == .closedForBackground }
+
+        let (_, timedHeld) = try await timed.enterForegroundFailingItsBind(
+            binding: DirectListenerFailureCause(.waiting, code: ENETDOWN),
+            ready: DirectListenerFailureCause(.socket, code: ENETDOWN)
+        )
+        XCTAssertEqual(timedHeld.values, [])
+        XCTAssertEqual(timed.controller.loadGate(for: automaticRuntime), .held)
+        XCTAssertEqual(timed.controller.loadGate(forInstanceURL: strictURL), .held)
+        // Let the hold timer register and fire before the failure settles.
+        await Task.yield()
+        if timed.probationTime.sleeping > 0 {
+            timed.probationTime.advance(1_000)
+            await Task.yield()
+        }
+        try await eventually { timed.controller.loadGate(for: automaticRuntime) == .open }
+        XCTAssertTrue(timed.controller.routeOwner.allowsFailover(one, store: timed.websiteDataStore.identifier))
+        XCTAssertFalse(timed.controller.routeOwner.allowsFailover(two, store: timed.websiteDataStore.identifier))
+        XCTAssertEqual(timed.controller.loadGate(forInstanceURL: strictURL), .held)
     }
 
     /// The foreground fail-over hold is bounded by
     /// `DirectPathTiming.foregroundFailoverHoldSeconds` (default 1 s): a hung
-    /// re-bind restores fail-over once the bound expires, and a re-bind that
-    /// finishes first cancels the timer so no second write happens.
+    /// re-bind restores fail-over at the exact bound via the deterministic
+    /// clock, and a re-bind that finishes first cancels the hold timer so no
+    /// second write can occur.
     @MainActor
     func testForegroundFailoverHoldIsBoundedAndCancelledWhenRebindFinishesFirst() async throws {
         XCTAssertEqual(DirectPathTiming.defaultForegroundFailoverHoldSeconds, 1)
         XCTAssertEqual(DirectPathTiming.standard.foregroundFailoverHoldSeconds, 1)
 
-        // Sub-case 1: re-bind stays hung past the 50 ms injected bound.
-        let hold = RebindHold()
-        addTeardownBlock {
-            await hold.release()
-        }
+        // Sub-case 1: real re-bind in flight when the 1 s bound expires.
         let harness = try Harness(
             timing: DirectPathTiming(
                 listenerWaitSeconds: 30,
                 rebindSeconds: 10,
                 foregroundSeconds: 600,
                 backgroundRouteSettleSeconds: 0,
-                foregroundFailoverHoldSeconds: 0.05
+                foregroundFailoverHoldSeconds: 1
             ),
-            rebindOperation: { listener, port, nonce, seconds in
-                await hold.enter()
-                return await DirectPathController.bindAndCheck(
-                    listener,
-                    port: port,
-                    nonce: nonce,
-                    within: seconds
-                )
-            },
             test: self
         )
         try await harness.signIn()
         try await harness.select("instance-1")
         let dataStore = harness.websiteDataStore.dataStore
+        let lifecycle = try harness.listener().lifecycle
 
         harness.enterBackground()
         try await eventually { harness.controller.listenerState == .closedForBackground }
-        let baseline = try ProxyConfigurationWrites.count()
 
-        await hold.hold()
-        harness.enterForeground()
-        await hold.waitUntilEntered(count: 1)
-        let heldStatus = harness.requestStatus("instance-1")
+        var baseline = 0
+        let heldStatus = try await harness.enterForegroundWhileRebinding {
+            baseline = try ProxyConfigurationWrites.count()
+        }
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
 
-        try await eventually { harness.currentRoutes.map(\.allowFailover) == [true] }
+        // Keep the current attempt unconfirmed across the two virtual-clock
+        // ticks so we observe the exact 999 ms vs 1000 ms boundary while
+        // `listenerState == .rebinding`.
+        if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+        if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+        // 999 ms: still held.
+        harness.probationTime.advance(999)
+        await Task.yield()
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        XCTAssertEqual(
+            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: baseline),
+            []
+        )
+
+        if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+        if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+        // +1 ms (exact 1000 ms bound): fail-over restored while rebind is still in flight.
+        harness.probationTime.advance(1)
+        for _ in 0..<20 where harness.currentRoutes.map(\.allowFailover) != [true] {
+            if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+            if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+            await Task.yield()
+        }
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(harness.controller.listenerState, .rebinding)
         XCTAssertEqual(heldStatus.values, [], "rebind itself is still in flight")
         XCTAssertEqual(
@@ -4277,20 +4325,20 @@ extension DirectPathControllerTests {
         )
         let writesAfterTimeout = try ProxyConfigurationWrites.count()
 
-        await hold.release()
         try await eventually { harness.controller.listenerState == .ready }
         XCTAssertEqual(heldStatus.values.count, 1)
         XCTAssertEqual(try ProxyConfigurationWrites.count(), writesAfterTimeout)
 
-        // Sub-case 2: re-bind finishes before the 150 ms timer -> timer is
-        // cancelled and produces no second write.
+        // Sub-case 2: re-bind finishes before the bound -> hold timer is
+        // cancelled deterministically (`sleeping == 0`) and advancing the clock
+        // past the bound causes no second write.
         let fast = try Harness(
             timing: DirectPathTiming(
                 listenerWaitSeconds: 30,
                 rebindSeconds: 10,
                 foregroundSeconds: 600,
                 backgroundRouteSettleSeconds: 0,
-                foregroundFailoverHoldSeconds: 0.15
+                foregroundFailoverHoldSeconds: 1
             ),
             test: self
         )
@@ -4303,40 +4351,29 @@ extension DirectPathControllerTests {
         fast.enterForeground()
         try await eventually { fast.controller.listenerState == .ready }
         XCTAssertEqual(fast.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(fast.probationTime.sleeping, 0, "hold timer must be cancelled on finishResume")
         let writesAfterFinish = try ProxyConfigurationWrites.count()
         XCTAssertEqual(writesAfterFinish, fastBaseline + 1)
 
-        try await Task.sleep(for: .milliseconds(250))
+        fast.probationTime.advance(10_000)
+        await Task.yield()
         XCTAssertEqual(try ProxyConfigurationWrites.count(), writesAfterFinish)
     }
 
     /// A strict host (「仅直连和中继」) never allows fail-over at any point
     /// (during the hold, after the bounded timer, or after finish); an
     /// automatic host with no listener or nothing to re-bind settles with
-    /// fail-over allowed immediately.
+    /// fail-over allowed immediately and arms no hold timer.
     @MainActor
     func testStrictHostNeverAllowsFailoverAndAutomaticHostWithNothingToRebindAllowsImmediately() async throws {
-        let hold = RebindHold()
-        addTeardownBlock {
-            await hold.release()
-        }
         let strict = try Harness(
             timing: DirectPathTiming(
                 listenerWaitSeconds: 30,
                 rebindSeconds: 10,
                 foregroundSeconds: 600,
                 backgroundRouteSettleSeconds: 0,
-                foregroundFailoverHoldSeconds: 0.05
+                foregroundFailoverHoldSeconds: 1
             ),
-            rebindOperation: { listener, port, nonce, seconds in
-                await hold.enter()
-                return await DirectPathController.bindAndCheck(
-                    listener,
-                    port: port,
-                    nonce: nonce,
-                    within: seconds
-                )
-            },
             test: self
         )
         try await strict.signIn()
@@ -4348,12 +4385,10 @@ extension DirectPathControllerTests {
 
         strict.enterBackground()
         try await eventually { strict.controller.listenerState == .closedForBackground }
-        await hold.hold()
-        strict.enterForeground()
-        await hold.waitUntilEntered(count: 1)
-        try await Task.sleep(for: .milliseconds(120))
+        _ = try await strict.enterForegroundWhileRebinding()
+        strict.probationTime.advance(10_000)
+        try await eventually { strict.probationTime.sleeping == 0 }
         XCTAssertEqual(strict.currentRoutes.map(\.allowFailover), [false])
-        await hold.release()
         try await eventually { strict.controller.listenerState == .ready }
         XCTAssertEqual(strict.currentRoutes.map(\.allowFailover), [false])
         XCTAssertEqual(try ProxyConfigurationWrites.count(), strictWrites)
@@ -4372,6 +4407,7 @@ extension DirectPathControllerTests {
         try await noListener.signIn()
         noListener.enterBackground()
         noListener.enterForeground()
+        XCTAssertEqual(noListener.probationTime.sleeping, 0)
         XCTAssertEqual(noListener.requestStatus("instance-1").values.count, 1)
         try await noListener.select("instance-1")
         XCTAssertEqual(noListener.currentRoutes.map(\.allowFailover), [true])
@@ -4396,6 +4432,7 @@ extension DirectPathControllerTests {
         try await nothingToRebind.listener().stop()
         XCTAssertEqual(nothingToRebind.controller.listenerState, .none)
         nothingToRebind.enterForeground()
+        XCTAssertEqual(nothingToRebind.probationTime.sleeping, 0)
         XCTAssertEqual(nothingToRebind.currentRoutes.map(\.allowFailover), [true])
         XCTAssertEqual(nothingToRebind.requestStatus("instance-1").values.count, 1)
     }
@@ -4405,27 +4442,14 @@ extension DirectPathControllerTests {
     /// (`allowFailover == false`) with no stale write afterwards.
     @MainActor
     func testBackgroundDuringForegroundFailoverHoldCancelsTimerAndKeepsFailoverOff() async throws {
-        let hold = RebindHold()
-        addTeardownBlock {
-            await hold.release()
-        }
         let harness = try Harness(
             timing: DirectPathTiming(
                 listenerWaitSeconds: 30,
                 rebindSeconds: 10,
                 foregroundSeconds: 600,
                 backgroundRouteSettleSeconds: 0,
-                foregroundFailoverHoldSeconds: 0.05
+                foregroundFailoverHoldSeconds: 1
             ),
-            rebindOperation: { listener, port, nonce, seconds in
-                await hold.enter()
-                return await DirectPathController.bindAndCheck(
-                    listener,
-                    port: port,
-                    nonce: nonce,
-                    within: seconds
-                )
-            },
             test: self
         )
         try await harness.signIn()
@@ -4436,51 +4460,44 @@ extension DirectPathControllerTests {
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         try await eventually { harness.controller.listenerState == .closedForBackground }
 
-        let baseline = try ProxyConfigurationWrites.count()
-        await hold.hold()
-        harness.enterForeground()
-        await hold.waitUntilEntered(count: 1)
+        var baseline = 0
+        _ = try await harness.enterForegroundWhileRebinding {
+            baseline = try ProxyConfigurationWrites.count()
+        }
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
 
         harness.enterBackground()
+        XCTAssertEqual(harness.probationTime.sleeping, 0, "background must cancel the foreground hold timer")
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
 
-        try await Task.sleep(for: .milliseconds(150))
+        harness.probationTime.advance(10_000)
+        await Task.yield()
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         XCTAssertEqual(try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: baseline), [])
 
-        await hold.release()
-        try await Task.sleep(for: .milliseconds(100))
+        try await eventually { harness.controller.listenerState == .closedForBackground }
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         XCTAssertEqual(try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: baseline), [])
     }
 
-    /// An account rotation or runtime stop during the foreground fail-over
-    /// hold cancels the hold timer and never writes to the old store.
+    /// `accountWillChange()` during the foreground fail-over hold cancels the
+    /// timer and never writes to the old store, whereas `runtimeDidStop()` on
+    /// the same store preserves the 1 s bound so fail-over is still restored
+    /// on time if the re-bind remains in flight.
     @MainActor
     func testAccountOrSelectionChangeDuringForegroundFailoverHoldDoesNotWriteOldStore() async throws {
-        // Sub-case 1: account change (runtimeDidStop + store rotation) mid-hold.
-        let hold = RebindHold()
-        addTeardownBlock {
-            await hold.release()
-        }
+        // Sub-case 1: `accountWillChange()` called directly mid-hold cancels
+        // the timer and bumps `accountEpoch`, and store rotation leaves the
+        // old store completely untouched even past the bound and after rebind.
         let accountHarness = try Harness(
             timing: DirectPathTiming(
                 listenerWaitSeconds: 30,
                 rebindSeconds: 10,
                 foregroundSeconds: 600,
                 backgroundRouteSettleSeconds: 0,
-                foregroundFailoverHoldSeconds: 0.05
+                foregroundFailoverHoldSeconds: 1
             ),
-            rebindOperation: { listener, port, nonce, seconds in
-                await hold.enter()
-                return await DirectPathController.bindAndCheck(
-                    listener,
-                    port: port,
-                    nonce: nonce,
-                    within: seconds
-                )
-            },
             test: self
         )
         try await accountHarness.signIn()
@@ -4490,18 +4507,25 @@ extension DirectPathControllerTests {
         accountHarness.enterBackground()
         try await eventually { accountHarness.controller.listenerState == .closedForBackground }
 
-        let baseline = try ProxyConfigurationWrites.count()
-        await hold.hold()
-        accountHarness.enterForeground()
-        await hold.waitUntilEntered(count: 1)
+        var baseline = 0
+        _ = try await accountHarness.enterForegroundWhileRebinding {
+            baseline = try ProxyConfigurationWrites.count()
+        }
+        XCTAssertEqual(accountHarness.probationTime.sleeping, 1)
         XCTAssertEqual(oldStore.proxyConfigurations.map(\.allowFailover), [false])
 
-        accountHarness.controller.runtimeDidStop()
+        // Exercise `accountWillChange()` directly (not only `runtimeDidStop`)
+        // before rotating the store.
+        accountHarness.controller.accountWillChange()
+        XCTAssertEqual(accountHarness.probationTime.sleeping, 0, "accountWillChange must cancel hold timer")
+        XCTAssertEqual(try ProxyConfigurationWrites.allowFailoverWrites(for: oldStore, since: baseline), [])
+        XCTAssertEqual(oldStore.proxyConfigurations.map(\.allowFailover), [false])
+
         await accountHarness.websiteDataStore.rotate()
         XCTAssertFalse(accountHarness.websiteDataStore.dataStore === oldStore)
+        accountHarness.probationTime.advance(10_000)
+        await Task.yield()
 
-        try await Task.sleep(for: .milliseconds(150))
-        await hold.release()
         try await eventually { accountHarness.controller.listenerState == .ready }
         XCTAssertEqual(
             try ProxyConfigurationWrites.allowFailoverWrites(for: oldStore, since: baseline),
@@ -4509,57 +4533,191 @@ extension DirectPathControllerTests {
         )
         XCTAssertEqual(oldStore.proxyConfigurations.map(\.allowFailover), [false])
 
-        // Sub-case 2: selection ends (`runtimeDidStop`) mid-hold on the same
-        // store -> timer is cancelled (no stale timer write), and finishing
-        // the re-bind later restores fail-over cleanly on the current store.
-        let hold2 = RebindHold()
-        addTeardownBlock {
-            await hold2.release()
-        }
+        // Sub-case 2: `runtimeDidStop()` mid-hold on the same store does NOT
+        // drop the 1 s bound: advancing the clock to the bound restores
+        // fail-over on the current store even while the re-bind is still held.
         let selectionHarness = try Harness(
             timing: DirectPathTiming(
                 listenerWaitSeconds: 30,
                 rebindSeconds: 10,
                 foregroundSeconds: 600,
                 backgroundRouteSettleSeconds: 0,
-                foregroundFailoverHoldSeconds: 0.05
+                foregroundFailoverHoldSeconds: 1
             ),
-            rebindOperation: { listener, port, nonce, seconds in
-                await hold2.enter()
-                return await DirectPathController.bindAndCheck(
-                    listener,
-                    port: port,
-                    nonce: nonce,
-                    within: seconds
-                )
-            },
             test: self
         )
         try await selectionHarness.signIn()
         try await selectionHarness.select("instance-1")
         let sameStore = selectionHarness.websiteDataStore.dataStore
+        let selectionLifecycle = try selectionHarness.listener().lifecycle
 
         selectionHarness.enterBackground()
         try await eventually { selectionHarness.controller.listenerState == .closedForBackground }
 
-        let selectionBaseline = try ProxyConfigurationWrites.count()
-        await hold2.hold()
-        selectionHarness.enterForeground()
-        await hold2.waitUntilEntered(count: 1)
+        var selectionBaseline = 0
+        _ = try await selectionHarness.enterForegroundWhileRebinding {
+            selectionBaseline = try ProxyConfigurationWrites.count()
+        }
+        XCTAssertEqual(selectionHarness.probationTime.sleeping, 1)
         selectionHarness.controller.runtimeDidStop()
-
-        try await Task.sleep(for: .milliseconds(150))
-        XCTAssertEqual(
-            try ProxyConfigurationWrites.allowFailoverWrites(for: sameStore, since: selectionBaseline),
-            []
-        )
+        XCTAssertEqual(selectionHarness.probationTime.sleeping, 1, "bounded timer must remain armed across runtimeDidStop")
         XCTAssertEqual(sameStore.proxyConfigurations.map(\.allowFailover), [false])
 
-        await hold2.release()
-        try await eventually { selectionHarness.controller.listenerState == .ready }
+        if case .binding(_, true) = selectionLifecycle.phase { _ = selectionLifecycle.beginClose() }
+        if case .verifying(_, true) = selectionLifecycle.phase { _ = selectionLifecycle.beginClose() }
+        selectionHarness.probationTime.advance(1_000)
+        for _ in 0..<20 where sameStore.proxyConfigurations.map(\.allowFailover) != [true] {
+            if case .binding(_, true) = selectionLifecycle.phase { _ = selectionLifecycle.beginClose() }
+            if case .verifying(_, true) = selectionLifecycle.phase { _ = selectionLifecycle.beginClose() }
+            await Task.yield()
+        }
+        XCTAssertEqual(sameStore.proxyConfigurations.map(\.allowFailover), [true])
+        XCTAssertEqual(selectionHarness.probationTime.sleeping, 0)
+        XCTAssertEqual(selectionHarness.controller.listenerState, .rebinding)
         XCTAssertEqual(
             try ProxyConfigurationWrites.allowFailoverWrites(for: sameStore, since: selectionBaseline),
             [[true]]
         )
+        let writesAfterBound = try ProxyConfigurationWrites.count()
+
+        try await eventually { selectionHarness.controller.listenerState == .ready }
+        XCTAssertEqual(try ProxyConfigurationWrites.count(), writesAfterBound)
+    }
+
+    /// A quick `foreground -> background -> foreground` bounce while a re-bind
+    /// is still in flight (`rebinds.inFlight == true`) cancels the first
+    /// return's timer on background, arms a fresh bounded hold on the second
+    /// return, and restores fail-over once that re-bind completes.
+    @MainActor
+    func testRebindInFlightAcrossQuickBackgroundAndReturnKeepsFailoverHeldUntilReady() async throws {
+        let harness = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let dataStore = harness.websiteDataStore.dataStore
+        let lifecycle = try harness.listener().lifecycle
+
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let firstHeld = try await harness.enterForegroundWhileRebinding()
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+
+        // Bounce to background and straight back while the re-bind is still in
+        // flight (`rebinds.inFlight == true` branch in `applicationWillEnterForeground`).
+        let bounceBaseline = try ProxyConfigurationWrites.count()
+        harness.enterBackground()
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+
+        harness.enterForeground()
+        let secondHeld = harness.requestStatus("instance-1")
+        for _ in 0..<20 where harness.probationTime.sleeping == 0 && harness.controller.listenerState == .rebinding {
+            if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+            if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+            await Task.yield()
+        }
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+        XCTAssertEqual(harness.controller.listenerState, .rebinding)
+        XCTAssertEqual(firstHeld.values, [])
+        XCTAssertEqual(secondHeld.values, [])
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+        XCTAssertEqual(try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: bounceBaseline), [])
+
+        try await eventually { harness.controller.listenerState == .ready }
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
+        XCTAssertEqual(firstHeld.values.count, 1)
+        XCTAssertEqual(secondHeld.values.count, 1)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(
+            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: bounceBaseline),
+            [[true]]
+        )
+    }
+
+    /// If a re-bind fails and its failure generation is already heard while
+    /// the App is in the background, then the App returns while that attempt's
+    /// completion is still in flight (`rebinds.inFlight == true`),
+    /// `attemptFailed` still settles `finishResume()` and restores fail-over
+    /// instead of leaving the return stranded until the bounded timer expires.
+    @MainActor
+    func testAttemptFailedAfterBackgroundHeardFailureSettlesForegroundReturnAndRestoresFailover() async throws {
+        let harness = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                retrySeconds: [600],
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 10
+            ),
+            test: self
+        )
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let runtime = try XCTUnwrap(harness.lastOpened)
+        let lifecycle = try harness.listener().lifecycle
+
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        var settled = false
+        for _ in 1...5 {
+            harness.enterForeground()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            var rejected = false
+            watching: while ContinuousClock.now < deadline {
+                switch lifecycle.phase {
+                case .binding(let generation, true), .verifying(let generation, true):
+                    // Record the failure on the lifecycle, then immediately
+                    // enter background (which calls `settleRecordedFault()` and
+                    // hears `generation` while `isInBackground == true`) and
+                    // return while the attempt is still in flight
+                    // (`rebinds.inFlight == true`).
+                    let cause = DirectListenerFailureCause(.waiting, code: ENETDOWN)
+                    if lifecycle.reject(generation, cause) {
+                        harness.enterBackground()
+                        harness.enterForeground()
+                        rejected = true
+                        break watching
+                    }
+                    break watching
+                case .serving, .stopped:
+                    break watching
+                default:
+                    await Task.yield()
+                }
+            }
+            if rejected {
+                settled = true
+                break
+            }
+            harness.enterBackground()
+            try await eventually { harness.controller.listenerState == .closedForBackground }
+        }
+        XCTAssertTrue(settled, "Expected to reject an in-flight re-bind after hearing its failure in background")
+
+        // Still in the same main-actor turn: `isResuming` and the foreground
+        // hold are active before `rebindDidComplete` -> `attemptFailed` runs.
+        let held = harness.requestStatus("instance-1")
+        XCTAssertEqual(held.values, [])
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+
+        // Without advancing `probationTime` (hold bound is 10 s), `attemptFailed`
+        // settles `finishResume()`, cancels the hold timer, and restores fail-over.
+        try await eventually { held.values.count == 1 }
+        XCTAssertEqual(harness.controller.listenerState, .failed)
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
     }
 }
