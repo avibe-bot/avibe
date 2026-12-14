@@ -71,6 +71,7 @@ internal class InstanceWebView(
                     }
                     Destination.UNSUPPORTED_SIGN_IN -> {
                         showUnsupportedSignIn()
+                        restoreLoginForm()
                         true
                     }
                     Destination.BLOCKED -> true
@@ -124,6 +125,16 @@ internal class InstanceWebView(
     }
 
     fun load() = view.loadUrl("${origin.url}/")
+
+    private fun restoreLoginForm() {
+        val current = view.url ?: return
+        if (policy.destination(current) != Destination.AUTHENTICATION || Uri.parse(current).encodedPath != "/login") return
+        // The Web form keeps its submit controls locked after handing off to a provider.
+        // A fresh GET of the same trusted login page preserves the login continuation.
+        view.post {
+            if (!destroyed && view.url == current) view.loadUrl(current)
+        }
+    }
 
     fun back(onExhausted: () -> Unit) {
         if (pendingBack != null) return
