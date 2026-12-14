@@ -761,8 +761,6 @@ export function DevicesPageView({
   const hasReachBand = (ownerReachShown || operateReachShown) && on;
   const showStandaloneBand = !hasReachBand && Boolean(thisDeviceRoute) && unbind?.state !== 'unbinding'
     && problem !== 'restrictedFromAfar' && problem !== 'offFromAfar' && problem !== 'closedFromAfar';
-  const showStandaloneSkeleton = !hasReachBand && !thisDeviceRoute && thisDeviceRoutePending && unbind?.state !== 'unbinding'
-    && problem !== 'restrictedFromAfar' && problem !== 'offFromAfar' && problem !== 'closedFromAfar';
   const host = devices.find((each) => each.kind === 'host');
   const selfName = self && self.kind !== 'host' ? deviceName(t, self) : null;
   // Until a device besides the computer that runs Avibe is listed, the way to add one is in the list.
@@ -862,11 +860,6 @@ export function DevicesPageView({
       {showStandaloneBand && thisDeviceRoute && (
         <SettingsPanel>
           <ThisDeviceRouteBand standalone route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
-        </SettingsPanel>
-      )}
-      {showStandaloneSkeleton && (
-        <SettingsPanel>
-          <ThisDeviceRouteSkeleton standalone selfKind={selfKind} />
         </SettingsPanel>
       )}
       {problem && (

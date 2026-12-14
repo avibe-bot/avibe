@@ -66,18 +66,28 @@ describe('appDirectWhileOnTunnel', () => {
 });
 
 describe('measureLegMatchesUsing', () => {
-  const leg = (kind: 'relay' | 'ipv4' | 'ipv6' | 'tunnel', scope: 'local' | 'global' | null) => ({
-    kind, scope, relayRegion: null, ok: 5, medianMs: 7, maxMs: 12, error: null,
+  const leg = (
+    kind: 'relay' | 'ipv4' | 'ipv6' | 'tunnel',
+    scope: 'local' | 'global' | null,
+    ok = 5,
+  ) => ({
+    kind, scope, relayRegion: null, ok, medianMs: ok > 0 ? 7 : null, maxMs: ok > 0 ? 12 : null, error: ok > 0 ? null : ('timeout' as const),
   });
 
-  it('matches only when kind, family, and scope agree with the live route', () => {
+  it('matches only when kind, family, and scope agree with the live route (and relaxes scope for failed/unscoped legs)', () => {
     expect(measureLegMatchesUsing(leg('ipv4', 'local'), { kind: 'lan', family: 'ipv4', rttMs: 6 })).toBe(true);
     expect(measureLegMatchesUsing(leg('ipv6', 'global'), { kind: 'punched', family: 'ipv6', rttMs: 38 })).toBe(true);
     expect(measureLegMatchesUsing(leg('ipv4', null), { kind: 'direct', family: 'ipv4', rttMs: 12 })).toBe(true);
     expect(measureLegMatchesUsing(leg('relay', null), { kind: 'relay', rttMs: 85 })).toBe(true);
     expect(measureLegMatchesUsing(leg('tunnel', null), { kind: 'tunnel', relayUp: false })).toBe(true);
 
-    // Mismatched kind, family, or scope must fail.
+    // Failed legs (ok === 0) or legs without scope match on kind + family so 「没能测」 renders.
+    expect(measureLegMatchesUsing(leg('ipv4', null, 0), { kind: 'lan', family: 'ipv4', rttMs: 6 })).toBe(true);
+    expect(measureLegMatchesUsing(leg('ipv6', null, 0), { kind: 'punched', family: 'ipv6', rttMs: 38 })).toBe(true);
+    expect(measureLegMatchesUsing(leg('ipv4', null, 5), { kind: 'lan', family: 'ipv4', rttMs: 6 })).toBe(true);
+    expect(measureLegMatchesUsing(leg('ipv6', null, 0), { kind: 'lan', family: 'ipv4', rttMs: 6 })).toBe(false);
+
+    // Mismatched kind, family, or successful scope must fail.
     expect(measureLegMatchesUsing(leg('ipv4', 'local'), { kind: 'relay', rttMs: 85 })).toBe(false);
     expect(measureLegMatchesUsing(leg('ipv4', 'local'), { kind: 'lan', family: 'ipv6', rttMs: 6 })).toBe(false);
     expect(measureLegMatchesUsing(leg('ipv4', 'local'), { kind: 'punched', family: 'ipv4', rttMs: 38 })).toBe(false);

@@ -674,7 +674,7 @@ describe('DevicesPage · this device route & in-place speed test', () => {
     expect(screen.getByTestId('this-device-route-phone').textContent).toContain('5 ms');
   });
 
-  it('ignores mismatched measured timings when the live route changes (or when an in-flight measurement finishes after a switch)', () => {
+  it('ignores mismatched current timings when the live route changes while keeping the tunnel leg and re-measure action', () => {
     const reach: Reach = { state: 'on', host, account, tunnel: 'up', ms: 258, direct: true };
     const staleLanMeasurement: DirectMeasurement = {
       measuredAt: Date.now(),
@@ -683,7 +683,8 @@ describe('DevicesPage · this device route & in-place speed test', () => {
       tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 5, medianMs: 214, maxMs: 268, error: null },
     };
 
-    // Route switched from LAN IPv4 (7 ms measured) to Relay (85 ms live RTT): stale LAN timing must not appear.
+    // Route switched from LAN IPv4 (7 ms measured) to Relay (85 ms live RTT): stale LAN timing must
+    // not appear, but the tunnel leg and ↻ re-measure action stay intact.
     const { rerender } = render(
       <DevicesPageView
         reach={reach}
@@ -698,10 +699,12 @@ describe('DevicesPage · this device route & in-place speed test', () => {
     expect(phoneBand.textContent).toContain('85 ms');
     expect(phoneBand.textContent).not.toContain('7 ms');
     expect(phoneBand.textContent).not.toContain('中位 7 ms');
-    expect(phoneBand.textContent).not.toContain('214 ms');
-    // No misleading comparison bar without a matching current-route measurement; offers re-measure.
+    expect(phoneBand.textContent).not.toContain('没能测');
+    // Tunnel leg + timestamp + ↻ stay visible, without a misleading one-sided comparison bar.
+    expect(phoneBand.textContent).toContain('214 ms');
+    expect(phoneBand.textContent).toContain('中位 214 ms · 最慢 268 ms');
+    expect(within(phoneBand).getByRole('button', { name: '测速', hidden: true })).toBeTruthy();
     expect(phoneBand.querySelector('div.bg-field')).toBeNull();
-    expect(phoneBand.textContent).toContain('测速');
     // Self-device detail also falls back to Relay's live 85 ms, not stale 7 ms.
     expect(screen.getByRole('dialog').textContent).toContain('中继 · 85 ms');
     expect(screen.getByRole('dialog').textContent).not.toContain('7 ms');
@@ -719,6 +722,178 @@ describe('DevicesPage · this device route & in-place speed test', () => {
     expect(phoneBand.textContent).toContain('打洞直连');
     expect(phoneBand.textContent).toContain('38 ms');
     expect(phoneBand.textContent).not.toContain('7 ms');
+    expect(phoneBand.textContent).toContain('214 ms');
     expect(screen.getByRole('dialog').textContent).toContain('打洞直连 · IPv6 · 38 ms');
+  });
+
+  it('skeleton never stays permanent: falls back to plain layout once both answers settle with null route, after 3 s timeout, and never renders for reach != on', async () => {
+    // (1) Both answers settle with deviceUsing() === null (pageVia 'direct', App path null): plain layout, no skeleton.
+    setPageViaBoth('direct');
+    installNativeBridge({
+      status: { preferred: 'direct', sequence: 1, closure: 0, path: null, path_scope: null, rtt_ms: null },
+    });
+    const first = mountDevices('owner');
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('258 ms');
+      expect(document.body.textContent).toContain('直连已开启');
+      expect(screen.queryByTestId('this-device-route-skeleton-phone')).toBeNull();
+      expect(screen.queryByTestId('this-device-route-phone')).toBeNull();
+    });
+    first.unmount();
+
+    // (2) Standalone / reach != on (member without ReachCard, or reach paused): NEVER renders a lone skeleton card.
+    setPageViaBoth(null);
+    installNativeBridge({
+      status: { preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4', path_scope: 'local', rtt_ms: 6 },
+    });
+    const memberMount = mountDevices('member');
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('我的设备');
+    });
+    expect(screen.queryByTestId('this-device-route-skeleton-phone')).toBeNull();
+    expect(screen.queryByTestId('this-device-route-skeleton-desktop')).toBeNull();
+    memberMount.unmount();
+
+    vi.spyOn(devicesApi, 'status').mockResolvedValue(pairedStatus({ running: false }) as never);
+    const pausedMount = mountDevices('owner');
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('已关闭');
+    });
+    expect(screen.queryByTestId('this-device-route-skeleton-phone')).toBeNull();
+    pausedMount.unmount();
+
+    // (3) Stream never reports pageVia (stays null): skeleton holds shape for up to 3 s, then falls back to plain layout.
+    vi.spyOn(devicesApi, 'status').mockResolvedValue(pairedStatus() as never);
+    vi.useFakeTimers();
+    setPageViaBoth(null);
+    installNativeBridge({
+      status: { preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4', path_scope: 'local', rtt_ms: 6 },
+    });
+    mountDevices('owner');
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('this-device-route-skeleton-phone')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('258 ms');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(screen.queryByTestId('this-device-route-skeleton-phone')).toBeNull();
+    expect(document.body.textContent).toContain('258 ms');
+    expect(document.body.textContent).toContain('直连已开启');
+  });
+
+  it('maps null tunnel leg, null current leg, and failed unscoped current leg to 「没能测」 with empty bar track while keeping the other leg', () => {
+    const reach: Reach = { state: 'on', host, account, tunnel: 'up', ms: 258, direct: true };
+
+    // (a) result.tunnel === null: tunnel shows 「没能测」 + empty track, LAN keeps 7 ms + filled bar.
+    const { rerender } = render(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        thisDeviceRoute={{ using: { kind: 'lan', family: 'ipv4', rttMs: 6 } }}
+        thisDeviceMeasure={{
+          available: true,
+          result: {
+            measuredAt: Date.now(),
+            samples: 5,
+            current: { kind: 'ipv4', scope: 'local', relayRegion: null, ok: 5, medianMs: 7, maxMs: 12, error: null },
+            tunnel: null,
+          },
+        }}
+      />,
+    );
+    const phoneBand = screen.getByTestId('this-device-route-phone');
+    expect(phoneBand.textContent).toContain('7 ms');
+    expect(phoneBand.textContent).toContain('没能测');
+    expect(phoneBand.textContent).toContain('没有完成：连接失败');
+    const tracksA = phoneBand.querySelectorAll('div.bg-field');
+    expect(tracksA).toHaveLength(2);
+    expect(tracksA[0]?.querySelector('span')?.getAttribute('style')).toContain('width: 100%');
+    expect(tracksA[1]?.querySelector('span')).toBeNull();
+
+    // (b) result.current === null on live LAN route: LAN shows 「没能测」 + empty track, tunnel keeps 214 ms + filled bar + ↻.
+    rerender(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        thisDeviceRoute={{ using: { kind: 'lan', family: 'ipv4', rttMs: 6 } }}
+        thisDeviceMeasure={{
+          available: true,
+          result: {
+            measuredAt: Date.now(),
+            samples: 5,
+            current: null,
+            tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 5, medianMs: 214, maxMs: 268, error: null },
+          },
+        }}
+      />,
+    );
+    expect(phoneBand.textContent).toContain('没能测');
+    expect(phoneBand.textContent).toContain('214 ms');
+    expect(within(phoneBand).getByRole('button', { name: '测速', hidden: true })).toBeTruthy();
+    const tracksB = phoneBand.querySelectorAll('div.bg-field');
+    expect(tracksB).toHaveLength(2);
+    expect(tracksB[0]?.querySelector('span')).toBeNull();
+    expect(tracksB[1]?.querySelector('span')?.getAttribute('style')).toContain('width: 100%');
+
+    // (c) Failed current leg with scope: null still matches LAN IPv4 -> shows 「没能测」 + 「没有完成：超时」, tunnel keeps 214 ms + filled bar.
+    rerender(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        thisDeviceRoute={{ using: { kind: 'lan', family: 'ipv4', rttMs: 6 } }}
+        thisDeviceMeasure={{
+          available: true,
+          result: {
+            measuredAt: Date.now(),
+            samples: 5,
+            current: { kind: 'ipv4', scope: null, relayRegion: null, ok: 0, medianMs: null, maxMs: null, error: 'timeout' },
+            tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 5, medianMs: 214, maxMs: 268, error: null },
+          },
+        }}
+      />,
+    );
+    expect(phoneBand.textContent).toContain('没能测');
+    expect(phoneBand.textContent).toContain('没有完成：超时');
+    expect(phoneBand.textContent).toContain('214 ms');
+    const tracksC = phoneBand.querySelectorAll('div.bg-field');
+    expect(tracksC).toHaveLength(2);
+    expect(tracksC[0]?.querySelector('span')).toBeNull();
+    expect(tracksC[1]?.querySelector('span')?.getAttribute('style')).toContain('width: 100%');
+  });
+
+  it('omits the app-direct-page-tunnel note when the App has not yet reported an rttMs', () => {
+    const reach: Reach = { state: 'on', host, account, tunnel: 'up', ms: 258, direct: true };
+    const { rerender } = render(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        thisDeviceRoute={{
+          using: { kind: 'tunnel', relayUp: false },
+          appDirect: { kind: 'lan', family: 'ipv4', rttMs: null },
+        }}
+        thisDeviceMeasure={{ available: true }}
+      />,
+    );
+    const phoneBand = screen.getByTestId('this-device-route-phone');
+    expect(phoneBand.textContent).toContain('Cloudflare 隧道');
+    expect(phoneBand.textContent).not.toContain('App 已连上');
+
+    rerender(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        thisDeviceRoute={{
+          using: { kind: 'tunnel', relayUp: true },
+          appDirect: { kind: 'relay', rttMs: null },
+        }}
+        thisDeviceMeasure={{ available: true }}
+      />,
+    );
+    expect(phoneBand.textContent).not.toContain('App 已连上');
   });
 });

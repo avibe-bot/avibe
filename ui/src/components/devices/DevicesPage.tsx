@@ -19,7 +19,7 @@ import { openLinkInNewContext } from '@/lib/pwaNavigation';
 import { appDirectWhileOnTunnel, deviceUsing } from '@/lib/remoteAccessDirect';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { copyTextToClipboard } from '@/lib/utils';
-import { useNativeDirectPath } from '../remoteAccess/useNativeDirectPath';
+import { useNativeDirectPathState } from '../remoteAccess/useNativeDirectPath';
 import { DevicesApiError, LostAnswer, devicesApi as api } from './api';
 import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
@@ -304,7 +304,7 @@ export function DevicesPage() {
   }, [loadingOlder, nextCursor]);
 
   const pageVia = useSyncExternalStore(subscribePageVia, readPageVia, () => null);
-  const nativePath = useNativeDirectPath(pageVia);
+  const { snapshot: nativePath, settled: nativePathSettled } = useNativeDirectPathState(pageVia);
   const hasNativeDirect = nativeDirectAvailable();
   const hasNativePathReported = nativeDirectPathReported();
   const canMeasure = nativeDirectMeasureAvailable();
@@ -746,7 +746,26 @@ export function DevicesPage() {
     [activity, devices, measurement.result, now, snapshot.unlinkedHealth],
   );
 
-  const thisDeviceRoutePending = hasNativePathReported && !closed && !thisDeviceRoute;
+  // Reserve the route band skeleton inside ReachCard only while reach is on and at least one of
+  // the two inputs (native path read, pageVia) has not answered yet, bounded to 3 s so a route
+  // that stays unknown or null always falls back to the plain layout instead of sticking forever.
+  const awaitingRouteAnswers = hasNativePathReported
+    && !closed
+    && reach.state === 'on'
+    && !thisDeviceRoute
+    && !(nativePathSettled && pageVia !== null);
+  const [routePendingExpired, setRoutePendingExpired] = useState(false);
+  useEffect(() => {
+    if (!awaitingRouteAnswers) return undefined;
+    const timer = window.setTimeout(() => {
+      setRoutePendingExpired(true);
+    }, 3_000);
+    return () => {
+      window.clearTimeout(timer);
+      setRoutePendingExpired(false);
+    };
+  }, [awaitingRouteAnswers]);
+  const thisDeviceRoutePending = awaitingRouteAnswers && !routePendingExpired;
 
   return (
     <MemoDevicesPageView

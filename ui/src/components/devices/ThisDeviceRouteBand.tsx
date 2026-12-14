@@ -49,8 +49,8 @@ const bandTint = (kind: PathKind) => (
   kind === 'tunnel' ? 'bg-cyan-soft/25' : kind === 'relay' ? 'bg-violet-soft/25' : 'bg-mint-soft/35'
 );
 
-function parseLeg(leg: MeasureLeg | null | undefined, samples: number): LegDisplay | null {
-  if (!leg) return null;
+function parseLeg(leg: MeasureLeg | null | undefined, samples: number): LegDisplay {
+  if (!leg) return { kind: 'error', reason: 'failed' };
   if (leg.ok > 0 && leg.medianMs !== null && leg.maxMs !== null) {
     return {
       kind: 'ok',
@@ -115,7 +115,7 @@ function PhoneRow({ kind, family, figure, failed, timing, subline, scale, reserv
   const showSubline = Boolean(subline) || Boolean(reserveSubline);
   return (
     <div className="flex flex-col gap-1.5">
-      <div className="flex items-center gap-2.5">
+      <div className="flex min-h-[26px] items-center gap-2.5">
         <span aria-hidden className={clsx('size-2.5 shrink-0 rounded-full', tone.dot, inUse && tone.glow, !inUse && 'opacity-60')} />
         <span className={clsx('truncate text-[15px] font-semibold', inUse ? tone.ink : 'text-foreground/80')}>{t(ROUTE_NAME[kind])}</span>
         {family && <span className="shrink-0 text-[12px] text-muted">{t(family === 'ipv4' ? 'remoteAccess.direct.familyIpv4' : 'remoteAccess.direct.familyIpv6')}</span>}
@@ -205,13 +205,15 @@ export function ThisDeviceRouteSkeleton({
         </div>
         {[0, 1].map((row) => (
           <div key={row} aria-hidden className="flex flex-col gap-1.5">
-            <div className="flex items-center gap-2.5">
+            <div className="flex min-h-[26px] items-center gap-2.5">
               <span className="size-2.5 shrink-0 rounded-full bg-field" />
               <span className="h-4 w-28 rounded bg-field" />
               <span className="ml-auto h-5 w-12 rounded bg-field" />
             </div>
             <div className="ml-5 h-1.5 rounded-full bg-field" />
-            <span className="ml-5 block min-h-[17px] w-32 rounded bg-field/80" />
+            <span className="ml-5 flex h-[17px] items-center">
+              <span className="h-3 w-32 rounded bg-field/80" />
+            </span>
           </div>
         ))}
       </section>
@@ -224,9 +226,13 @@ export function ThisDeviceRouteSkeleton({
         {[0, 1].map((row) => (
           <div key={row} aria-hidden className={clsx('flex items-center gap-3.5 px-5 py-3', row > 0 && 'border-t border-border/60')}>
             <IconTile>{row === 0 ? <SelfIcon size={18} /> : <Cloud size={18} />}</IconTile>
-            <div className="flex w-[260px] shrink-0 flex-col gap-1">
-              <span className="h-4 w-32 rounded bg-field" />
-              <span className="ml-4 block min-h-[17px] w-40 rounded bg-field/80" />
+            <div className="flex w-[260px] shrink-0 flex-col gap-0.5">
+              <span className="flex h-[21px] items-center">
+                <span className="h-3.5 w-32 rounded bg-field" />
+              </span>
+              <span className="ml-4 flex h-[17px] items-center">
+                <span className="h-3 w-40 rounded bg-field/80" />
+              </span>
             </div>
             <span className="min-w-0 flex-1">
               <span className="block h-1.5 w-full rounded-full bg-field" />
@@ -265,15 +271,19 @@ export function ThisDeviceRouteBand({
 
   const canMeasure = Boolean(measure?.available);
   const running = Boolean(measure?.running);
-  const rawResult = measure?.result;
-  // A measurement belongs to the route that was active when it ran: after a handover (e.g. LAN →
-  // Relay or IPv4 → IPv6) drop the stale result as a whole so neither leg shows numbers or a bar
-  // from the previous route.
-  const result = rawResult && (onTunnel || measureLegMatchesUsing(rawResult.current, using))
-    ? rawResult
+  const result = measure?.result ?? null;
+  // When a measurement exists, keep its tunnel leg and ↻ timestamp even if the live route has
+  // since switched: a mismatched non-null `current` leg is ignored for the active route row (so
+  // stale LAN timings never appear under Relay/IPv6), while `current: null` on a live direct/relay
+  // route or a `null` tunnel leg maps to a failed leg (「没能测」).
+  const routeDisplay: LegDisplay | null = !onTunnel && result
+    ? (result.current === null
+      ? { kind: 'error', reason: 'failed' }
+      : measureLegMatchesUsing(result.current, using)
+        ? parseLeg(result.current, result.samples)
+        : null)
     : null;
-  const routeDisplay = !onTunnel && result ? parseLeg(result.current, result.samples) : null;
-  const tunnelDisplay = result ? parseLeg(result.tunnel, result.samples) : null;
+  const tunnelDisplay: LegDisplay | null = result ? parseLeg(result.tunnel, result.samples) : null;
   const routeTiming = routeDisplay?.kind === 'ok' ? routeDisplay.timing : undefined;
   const tunnelTiming = tunnelDisplay?.kind === 'ok' ? tunnelDisplay.timing : undefined;
   const routeFailed = routeDisplay?.kind === 'error';
@@ -283,9 +293,12 @@ export function ThisDeviceRouteBand({
 
   const showTunnelComparison = !onTunnel && (canMeasure || tunnelDisplay !== null);
   const reservingMeasureShape = canMeasure && running && !result;
-  // One shared scale across both routes when both measured; if one route failed, the other keeps
-  // its bar on its own scale while the failed route shows 「没能测」 and an empty bar track.
-  const scale = showTunnelComparison && (routeTiming || tunnelTiming)
+  // One shared scale across both routes when both belong to the current route's measurement; if
+  // one leg failed, the other keeps its bar on its own scale while the failed leg shows 「没能测」
+  // and an empty bar track. When only `current` mismatched after a handover (`routeDisplay === null`),
+  // omit the comparison bars until re-measured while keeping the tunnel figure and ↻ action.
+  const hasMatchedPair = routeDisplay !== null && tunnelDisplay !== null;
+  const scale = showTunnelComparison && hasMatchedPair && (routeTiming || tunnelTiming)
     ? Math.max(1, routeTiming?.median ?? 0, tunnelTiming?.median ?? 0)
     : undefined;
 
