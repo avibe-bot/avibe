@@ -44,6 +44,10 @@ const MIXED_OR_NATIVE_APPROVED_KIT_FRAMES = new Map([
     'Standard frames are shipped; only the two future protected-sandbox handoff frames remain approved in kit/vault-mnemonic/create.tsx.',
   ],
   [
+    'vault/standard-upgrade',
+    'Avibe-owned frames are shipped; only the two cross-repo sandbox.avibe.bot Passkey card frames render kit/VaultStandardUpgradeSandboxCard.tsx.',
+  ],
+  [
     'vault/totp',
     'Standard and Avibe-owned frames are shipped; only the future protected-sandbox reveal frame remains approved in kit/vault-totp.tsx.',
   ],

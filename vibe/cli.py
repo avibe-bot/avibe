@@ -1189,11 +1189,26 @@ def _normalize_vault_grant_id(raw_grant_id, *, help_command: str) -> str | None:
     return grant_id
 
 
-def _grant_unavailable_error(grant_id: str, *, purpose: str, help_command: str) -> TaskCliError:
+def _grant_unavailable_error(
+    grant_id: str,
+    *,
+    purpose: str,
+    help_command: str,
+    reason: str | None = None,
+) -> TaskCliError:
+    if reason == "protection_upgraded":
+        message = (
+            f"grant '{grant_id}' is no longer valid because this secret was moved to Protected; "
+            f"request access again without --grant-id"
+        )
+        details = {"grant_id": grant_id, "reason": "protection_upgraded"}
+    else:
+        message = f"grant '{grant_id}' is not active or does not cover this {purpose} request"
+        details = {"grant_id": grant_id}
     return TaskCliError(
-        f"grant '{grant_id}' is not active or does not cover this {purpose} request",
+        message,
         code="grant_unavailable",
-        details={"grant_id": grant_id},
+        details=details,
         help_command=help_command,
     )
 
@@ -7853,7 +7868,19 @@ def _resolve_vault_run_delivery(
                         reserve_one_shot=True,
                     )
                     if grant is None:
-                        raise _grant_unavailable_error(grant_id, purpose="run", help_command=help_command)
+                        reason = vault_service.grant_unavailable_reason(
+                            conn,
+                            grant_id,
+                            secret_names=required_grant_names,
+                            session_id=session_id,
+                            purpose="run",
+                        )
+                        raise _grant_unavailable_error(
+                            grant_id,
+                            purpose="run",
+                            help_command=help_command,
+                            reason=reason,
+                        )
                     if grant.get("one_shot") is True:
                         one_shot_grants.append(grant)
                     for standard_name in selector_standard_approval_names:
@@ -7956,7 +7983,12 @@ def _resolve_vault_run_delivery(
                     )
                     resolved_by_name[vault_name] = resolved
                 if resolved["status"] == "grant_unavailable":
-                    raise _grant_unavailable_error(grant_id or "", purpose="run", help_command=help_command)
+                    raise _grant_unavailable_error(
+                        grant_id or "",
+                        purpose="run",
+                        help_command=help_command,
+                        reason=resolved.get("reason"),
+                    )
                 if resolved["status"] == "approval_required":
                     req = resolved.get("request") or {}
                     if isinstance(req, dict):
@@ -8040,6 +8072,7 @@ def _resolve_single_vault_delivery(
             grant_id or "",
             purpose=purpose,
             help_command=help_command or f"vibe vault {purpose} --help",
+            reason=resolved.get("reason"),
         )
     if resolved["status"] == "approval_required":
         req = resolved.get("request") or {}
@@ -8111,7 +8144,19 @@ def _resolve_vault_inject_delivery(
                     for env_name, record in mapping.items()
                 ], audit_identities
             if grant_id is not None:
-                raise _grant_unavailable_error(grant_id, purpose="inject", help_command=help_command)
+                reason = vault_service.grant_unavailable_reason(
+                    conn,
+                    grant_id,
+                    secret_names=secret_names,
+                    session_id=session_id,
+                    purpose="inject",
+                )
+                raise _grant_unavailable_error(
+                    grant_id,
+                    purpose="inject",
+                    help_command=help_command,
+                    reason=reason,
+                )
             if (
                 _needs_protected_selector_set(secret_names, source_selector)
                 and not _always_ask_names(metas, secret_names)

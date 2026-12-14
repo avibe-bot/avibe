@@ -6495,8 +6495,16 @@ def vault_vmk_get():
 def vault_authz_webauthn_options_post():
     from vibe import api
 
+    context, session_binding = _vault_owner_session_binding()
+    if session_binding is None:
+        return _vault_owner_only_response()
     try:
-        return jsonify(api.create_vault_authz_webauthn_options(origin=_vault_sandbox_webauthn_origin()))
+        return jsonify(
+            api.create_vault_authz_webauthn_options(
+                origin=_vault_sandbox_webauthn_origin(),
+                user_context=context,
+            )
+        )
     except ValueError as exc:
         return _vault_error_response(exc)
 
@@ -6505,8 +6513,17 @@ def vault_authz_webauthn_options_post():
 def vault_authz_webauthn_register_post():
     from vibe import api
 
+    context, session_binding = _vault_owner_session_binding()
+    if session_binding is None:
+        return _vault_owner_only_response()
     try:
-        return jsonify(api.register_vault_authz_webauthn_factor(request.json or {}, origin=_vault_sandbox_webauthn_origin()))
+        return jsonify(
+            api.register_vault_authz_webauthn_factor(
+                request.json or {},
+                origin=_vault_sandbox_webauthn_origin(),
+                user_context=context,
+            )
+        )
     except ValueError as exc:
         return _vault_error_response(exc)
 
@@ -6516,10 +6533,13 @@ async def vault_setup_post(starlette_request: FastAPIRequest):
     async def handler():
         from vibe import api
 
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
         try:
             return jsonify(await asyncio.to_thread(
                 api.complete_vault_setup, request.json,
-                origin=_vault_sandbox_webauthn_origin(), user_context=getattr(g, "authorization_context", None),
+                origin=_vault_sandbox_webauthn_origin(), user_context=context,
             ))
         except ValueError as exc:
             return _vault_error_response(exc)
@@ -6605,6 +6625,161 @@ async def vault_standard_reveal_post(name: str, starlette_request: FastAPIReques
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+def _vault_owner_session_binding() -> tuple[Any, str | None]:
+    """Resolve authenticated Owner context and session binding for Owner-only Vault writes.
+
+    Admits:
+    - Authenticated remote Owner sessions (bound to sub + browser_session_id + claims_issued_at),
+    - Direct local loopback or trusted Docker loopback connections, and
+    - Explicitly declared trusted proxy / public-origin local requests configured by the operator.
+
+    Rejects unbound LAN setup-host peers and unsigned synthetic Owner contexts fail-closed.
+    """
+    context = getattr(g, "authorization_context", None)
+    if context is None or not getattr(context, "is_instance_owner", False):
+        return context, None
+    remote_identity = getattr(g, "remote_session_identity", None)
+    if isinstance(remote_identity, dict) and remote_identity.get("sub"):
+        raw = (
+            f"remote:{remote_identity.get('sub')}:"
+            f"{remote_identity.get('browser_session_id') or ''}:"
+            f"{getattr(context, 'claims_issued_at', None) or ''}"
+        )
+        return context, hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    if _is_direct_loopback_connection() or _is_trusted_docker_loopback_request():
+        return context, "local:owner"
+    config = _load_remote_access_config()
+    if _trusted_public_origin_local_request(config):
+        proxy_origin = declared_proxy.forwarded_origin(request.headers) or _effective_normalized_host()
+        raw = f"trusted-proxy:{proxy_origin}"
+        return context, hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return context, None
+
+
+def _vault_owner_only_response():
+    from core.services import settings as settings_service
+
+    resp = jsonify(
+        {
+            "ok": False,
+            "code": "vault_secret_access_denied",
+            "message": t("vault.standard_upgrade.owner_only", settings_service.load_config_or_default().language),
+        }
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, 403
+
+
+def _vault_no_store_error(exc: ValueError):
+    resp, status = _vault_error_response(exc)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, status
+
+
+@app.post("/api/vault/secrets/{name}/upgrade-protection/challenge", include_in_schema=False)
+async def vault_standard_upgrade_challenge_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.create_vault_standard_upgrade_challenge,
+                    name,
+                    request.json,
+                    origin=_vault_sandbox_webauthn_origin(),
+                    user_context=context,
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_no_store_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/upgrade-protection/rebox", include_in_schema=False)
+async def vault_standard_upgrade_rebox_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.rebox_vault_standard_upgrade,
+                    name,
+                    request.json,
+                    origin=_vault_sandbox_webauthn_origin(),
+                    user_context=context,
+                    owner_session_binding=session_binding,
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_no_store_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/upgrade-protection/commit", include_in_schema=False)
+async def vault_standard_upgrade_commit_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.commit_vault_standard_upgrade,
+                    name,
+                    request.json,
+                    origin=_vault_sandbox_webauthn_origin(),
+                    user_context=context,
+                    owner_session_binding=session_binding,
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_no_store_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/upgrade-protection/cleanup", include_in_schema=False)
+async def vault_standard_upgrade_cleanup_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.cleanup_vault_standard_upgrade_wal,
+                    name,
+                    user_context=context,
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_no_store_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/vault/signing-addresses", methods=["POST"])
 def vault_signing_addresses_post():
     from vibe import api
@@ -6619,10 +6794,15 @@ def vault_signing_addresses_post():
 def vault_secrets_post():
     from vibe import api
 
+    payload = request.json or {}
+    if isinstance(payload, dict) and payload.get("establishing_vmk"):
+        _, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
     try:
         return jsonify(
             api.create_vault_secret(
-                request.json or {},
+                payload,
                 origin=_vault_sandbox_webauthn_origin(),
                 user_context=getattr(g, "authorization_context", None),
             )

@@ -59,7 +59,7 @@ def test_packaged_pin_policy_uses_actual_cohort_without_capability_injection():
     # the real challenge/assertion/storage path, not only a registry projection.
     support = release.current_support()
     assert support is not None
-    assert support.pin_id == "e7308ec7f5805c2128c92994407b8171dd43bd5e952aba908e92103f4c0ca2e0"
+    assert support.pin_id == "63f02275e46caaaa82b5ffc971e52594e75b1248851e19f029d71a7db6e2cd52"
     create_target(protection="protected")
     credential, factor_id = enroll()
     context = issue()

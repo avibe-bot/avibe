@@ -2,6 +2,7 @@ import { apiFetch } from '../../apiFetch';
 import type { BlindBox } from '../../vaultCrypto';
 import type { PolicyDowngradeContext } from '../../vaultPolicyWire';
 import type { StandardRevealContext } from '../../vaultStandardRevealWire';
+import type { StandardUpgradeContext, StandardUpgradeSealedItem } from '../../vaultStandardUpgradeWire';
 import { ApiError, type ApiTransport } from '../transport';
 import type {
   AvaultAuthorizationStatus,
@@ -211,6 +212,77 @@ export function createVaultApi(transport: ApiTransport) {
       postJson(
         `/api/vault/secrets/${encodeURIComponent(name)}/standard-reveal`,
         payload,
+        { handleError: false },
+      ),
+    createVaultStandardUpgradeChallenge: (
+      name: string,
+      payload: { recipient_public_key: string },
+    ): Promise<{
+      ok: boolean;
+      context?: StandardUpgradeContext;
+      wrap_meta?: string;
+      code?: string;
+      message?: string;
+    }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/upgrade-protection/challenge`,
+        payload,
+        { handleError: false },
+      ),
+    reboxVaultStandardUpgrade: (
+      name: string,
+      payload: {
+        context: StandardUpgradeContext;
+        recipient_public_key: string;
+        authorization: VaultWebAuthnAuthz;
+      },
+    ): Promise<{
+      ok: boolean;
+      request_id?: string;
+      secret?: string;
+      default_field?: string;
+      wrap_meta?: string;
+      commit_token?: string;
+      items?: Array<{ field: string; name: string; blind_box: BlindBox }>;
+      code?: string;
+      message?: string;
+    }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/upgrade-protection/rebox`,
+        payload,
+        { handleError: false },
+      ),
+    commitVaultStandardUpgrade: (
+      name: string,
+      payload: {
+        commit_token: string;
+        recipient_public_key_sha256: string;
+        envelopes: StandardUpgradeSealedItem[];
+      },
+    ): Promise<{
+      ok: boolean;
+      secret?: VaultSecret;
+      verified_standard_removed?: boolean;
+      code?: string;
+      message?: string;
+    }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/upgrade-protection/commit`,
+        payload,
+        { handleError: false },
+      ),
+    cleanupVaultStandardUpgradeWal: (
+      name: string,
+    ): Promise<{
+      ok: boolean;
+      wal_checkpoint_completed?: boolean;
+      verified_standard_removed?: boolean;
+      code?: string;
+      message?: string;
+    }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/upgrade-protection/cleanup`,
+        {},
         { handleError: false },
       ),
     prepareVaultBitcoinAddressTypes: (

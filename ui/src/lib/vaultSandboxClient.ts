@@ -68,6 +68,21 @@ import {
   type StandardRevealContext,
   type StandardRevealResult,
 } from './vaultStandardRevealWire';
+import {
+  parseStandardUpgradeAuthorizeResult,
+  parseStandardUpgradeCompleteResult,
+  parseStandardUpgradeSessionBegin,
+  STANDARD_UPGRADE_AUTHORIZE_OP,
+  STANDARD_UPGRADE_BEGIN_OP,
+  STANDARD_UPGRADE_CANCEL_OP,
+  STANDARD_UPGRADE_COMPLETE_OP,
+  STANDARD_UPGRADE_OPS,
+  type StandardUpgradeAuthorizeResult,
+  type StandardUpgradeBlindBoxItem,
+  type StandardUpgradeCompleteResult,
+  type StandardUpgradeContext,
+  type StandardUpgradeSessionBegin,
+} from './vaultStandardUpgradeWire';
 import { parseProtectedHdSealResult, type ProtectedHdSealResult } from './vaultProtectedHd';
 
 const CHANNEL = 'avibe.vault.crypto';
@@ -88,7 +103,11 @@ const SURFACE_REFRESH_INTERVAL_MS = 10_000;
 
 // Ops a newer pinned build may add. Each is checked against the build's capabilities when used,
 // never added to REQUIRED_OPS: an older pin that lacks one must keep unlock/sign/reveal working.
-type OptionalSandboxOp = typeof POLICY_DOWNGRADE_OP | typeof STANDARD_REVEAL_OP | typeof PROTECTED_HD_OP;
+type OptionalSandboxOp =
+  | typeof POLICY_DOWNGRADE_OP
+  | typeof STANDARD_REVEAL_OP
+  | typeof PROTECTED_HD_OP
+  | (typeof STANDARD_UPGRADE_OPS)[number];
 /** Protected seed-phrase wallets (contract rev0.7): offered only when the pinned build lists it. */
 export const PROTECTED_HD_OP = 'sealHdWallet' as const;
 // The pinned sandbox's own ceremony deadline (35 minutes, so a person can write the words down
@@ -99,7 +118,7 @@ type ParentOnlySandboxOp = 'set-appearance';
 // The operations that may open a sandbox window or ask for the passkey; how each ends tells whether
 // a desktop shell that runs them itself still can (`recordVaultPasskeyOutcome`).
 const PASSKEY_OPS: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp>([
-  'setup', 'unlock', 'seal', 'reveal', 'sign', 'approveRelease', POLICY_DOWNGRADE_OP, STANDARD_REVEAL_OP, PROTECTED_HD_OP,
+  'setup', 'unlock', 'seal', 'reveal', 'sign', 'approveRelease', POLICY_DOWNGRADE_OP, STANDARD_REVEAL_OP, STANDARD_UPGRADE_AUTHORIZE_OP, PROTECTED_HD_OP,
 ]);
 // Cancels that an in-app failure produces too, so they count toward the same in-a-row rule as a
 // passkey cancel: the protected seed-phrase window turns every WebAuthn refusal into its own cancel,
@@ -127,6 +146,7 @@ const ENDS_WITH_ITS_WINDOW: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp
   'approveRelease',
   POLICY_DOWNGRADE_OP,
   STANDARD_REVEAL_OP,
+  STANDARD_UPGRADE_AUTHORIZE_OP,
 ]);
 // The sandbox window closes itself after a confirmed step, just before its answer reaches this page.
 const WINDOW_CLOSED_GRACE_MS = 3_000;
@@ -1135,6 +1155,97 @@ export class VaultSandboxClient {
     const parsed = parseStandardRevealResult(result, payload.context);
     if (!parsed) throw new VaultSandboxError('standard_reveal_result_invalid', 'Sandbox returned an unexpected reveal authorization');
     return parsed;
+  }
+
+  async supportsStandardUpgrade(): Promise<boolean> {
+    for (const op of STANDARD_UPGRADE_OPS) {
+      if (!(await this.supports(op))) return false;
+    }
+    return true;
+  }
+
+  async beginStandardUpgrade(): Promise<StandardUpgradeSessionBegin> {
+    if (!(await this.supportsStandardUpgrade())) {
+      throw new VaultSandboxError(
+        'standard_upgrade_unavailable',
+        'This sandbox build cannot move Standard secrets to Protected',
+      );
+    }
+    const result = await this.request<unknown>(STANDARD_UPGRADE_BEGIN_OP, {});
+    const parsed = parseStandardUpgradeSessionBegin(result);
+    if (!parsed) {
+      throw new VaultSandboxError('standard_upgrade_result_invalid', 'Sandbox returned an invalid upgrade session');
+    }
+    return parsed;
+  }
+
+  async authorizeStandardUpgrade(
+    payload: { upgradeSessionId: string; context: StandardUpgradeContext; wrapMeta: string },
+    authorizationWindow?: string,
+  ): Promise<StandardUpgradeAuthorizeResult> {
+    if (!(await this.supportsStandardUpgrade())) {
+      throw new VaultSandboxError(
+        'standard_upgrade_unavailable',
+        'This sandbox build cannot move Standard secrets to Protected',
+      );
+    }
+    const result = await this.request<unknown>(
+      STANDARD_UPGRADE_AUTHORIZE_OP,
+      {
+        upgradeSessionId: payload.upgradeSessionId,
+        context: payload.context,
+        wrapMeta: payload.wrapMeta,
+      },
+      {
+        timeoutMs: INTERACTIVE_TIMEOUT_MS,
+        interactive: true,
+        authorizationWindow,
+      },
+    );
+    const parsed = parseStandardUpgradeAuthorizeResult(result, payload.context);
+    if (!parsed) {
+      throw new VaultSandboxError(
+        'standard_upgrade_result_invalid',
+        'Sandbox returned an unexpected upgrade authorization',
+      );
+    }
+    return parsed;
+  }
+
+  async completeStandardUpgrade(payload: {
+    upgradeSessionId: string;
+    requestId: string;
+    wrapMeta: string;
+    items: StandardUpgradeBlindBoxItem[];
+  }): Promise<StandardUpgradeCompleteResult> {
+    if (!(await this.supportsStandardUpgrade())) {
+      throw new VaultSandboxError(
+        'standard_upgrade_unavailable',
+        'This sandbox build cannot move Standard secrets to Protected',
+      );
+    }
+    const result = await this.request<unknown>(STANDARD_UPGRADE_COMPLETE_OP, {
+      upgradeSessionId: payload.upgradeSessionId,
+      requestId: payload.requestId,
+      wrapMeta: payload.wrapMeta,
+      items: payload.items,
+    });
+    const parsed = parseStandardUpgradeCompleteResult(result, payload.items.length);
+    if (!parsed) {
+      throw new VaultSandboxError(
+        'standard_upgrade_result_invalid',
+        'Sandbox returned unexpected Protected envelopes',
+      );
+    }
+    return parsed;
+  }
+
+  async cancelStandardUpgrade(upgradeSessionId?: string): Promise<void> {
+    if (!(await this.supports(STANDARD_UPGRADE_CANCEL_OP))) return;
+    await this.request<unknown>(
+      STANDARD_UPGRADE_CANCEL_OP,
+      upgradeSessionId ? { upgradeSessionId } : {},
+    );
   }
 
   /**

@@ -512,6 +512,18 @@ _MEMBER_HTTP_NAMESPACES = (
     "/api/terminal",
     "/api/system-schedule",
 )
+# Instance Owner (Passkey holder) only routes carved out of /api/vault:
+# first Passkey setup, WebAuthn factor registration, and Standard->Protected
+# conversion must never be callable by Members (even with secret ACL rights).
+_OWNER_ONLY_VAULT_HTTP_RULES = tuple(
+    (method, re.compile(pattern))
+    for method, pattern in (
+        ("POST", r"^/api/vault/setup$"),
+        ("POST", r"^/api/vault/authz/factors/webauthn/options$"),
+        ("POST", r"^/api/vault/authz/factors/webauthn$"),
+        ("POST", r"^/api/vault/secrets/[^/]+/upgrade-protection/(?:challenge|rebox|commit|cleanup)$"),
+    )
+)
 _VIEWER_HTTP_NAMESPACES = (
     "/api/web-push",
 )
@@ -791,6 +803,8 @@ def http_authorization_policy(
         for rule_method, pattern in _VIEWER_HTTP_MUTATION_RULES
     ):
         return HttpAuthorizationPolicy("viewer")
+    if _http_rule_matches(normalized_method, path, _OWNER_ONLY_VAULT_HTTP_RULES):
+        return HttpAuthorizationPolicy("owner")
     if normalized_method in {"GET", "HEAD", "OPTIONS"} and path == "/api/vault/agent/status":
         # Host process facts (resident avault PID, verified digest, socket match):
         # local or signed-in Owner only, never remote Member or Viewer callers.

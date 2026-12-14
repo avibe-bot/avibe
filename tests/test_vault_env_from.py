@@ -118,24 +118,24 @@ def test_field_cap_is_128_for_standard_and_32_for_protected(vault_engine):
                 default_field="f0",
                 fields=[{"name": f"f{i}", "sealed": _sealed(str(i))} for i in range(1, 129)],
             )
-        # Protected stays bounded at 32 until vault-sandbox promotes REVEAL_MAX_FIELDS=128.
+        # Protected secrets share the 128-field cap matching vault-sandbox REVEAL_MAX_FIELDS=128.
         meta_prot = vs.create_secret(
             conn,
             name="PROT_ENV",
             sealed=_sealed("p"),
             protection="protected",
             default_field="f0",
-            fields=[{"name": f"f{i}", "sealed": _sealed(str(i))} for i in range(1, 32)],
+            fields=[{"name": f"f{i}", "sealed": _sealed(str(i))} for i in range(1, 128)],
         )
-        assert len(meta_prot["fields"]) == 32
-        with pytest.raises(vs.TooManyFieldsError, match="32"):
+        assert len(meta_prot["fields"]) == 128
+        with pytest.raises(vs.TooManyFieldsError, match="128"):
             vs.create_secret(
                 conn,
                 name="TOO_BIG_PROT",
                 sealed=_sealed("p"),
                 protection="protected",
                 default_field="f0",
-                fields=[{"name": f"f{i}", "sealed": _sealed(str(i))} for i in range(1, 33)],
+                fields=[{"name": f"f{i}", "sealed": _sealed(str(i))} for i in range(1, 129)],
             )
 
 

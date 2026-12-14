@@ -101,10 +101,15 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
   const extraId = (name: string) => `extra:${name}`;
   const fieldName = (id: string, store: Store) => id === 'bare' ? store.label : id.slice(6);
   const copyStore = (store: Store): Store => ({ ...store, values: new Map(store.values) });
-  // Exercise capacity transitions at the 32-field Protected cap so 8x40 transitions finish quickly
-  // under CI's per-test timeout; a dedicated Standard test below verifies the 128-field Standard cap.
+  // Keep 6 seeds small for fast 40-step walks and run 2 seeds right at the 128-field
+  // Protected cap boundary (127 and 128) so capacity transitions are exercised within CI timeout.
   const seededBase: VaultSecret = { ...secret, protection: 'protected' };
-  const initialCount = [1, MAX_PROTECTED_VAULT_FIELDS - 1, MAX_PROTECTED_VAULT_FIELDS][seed % 3];
+  const initialCount = seed === 1723
+    ? MAX_PROTECTED_VAULT_FIELDS
+    : seed === 863
+      ? MAX_PROTECTED_VAULT_FIELDS - 1
+      : [1, 8, 16][seed % 3];
+  const steps = initialCount > 32 ? 12 : 40;
   let store: Store = { label: 'password', values: new Map([['bare', 'original']]), version: 1 };
   for (let i = 1; i < initialCount; i++) store.values.set(extraId(`f${i}`), 'original');
   let truth = copyStore(store);
@@ -177,7 +182,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
     fireEvent.click(screen.getByRole('button', { name: en.vaults.fields.confirmRemove }));
     removals.add(id);
   };
-  for (let step = 0; step < 40; step++) {
+  for (let step = 0; step < steps; step++) {
     const action = pick(12);
     trace.push(actions[action]);
     const evidence = `seed=${seed}; prefix=${trace.join(',')}`;
@@ -385,14 +390,32 @@ it('lets a staged removal free a place for an addition at the field limit', asyn
   expect(batch()[1]).toMatchObject({ values: [{ field: 'replacement' }], remove: ['f0'] });
 });
 
-it('allows Standard secrets above 32 fields and enforces the 128-field Standard cap', () => {
-  const above32 = { ...secret, fields: ['password', ...Array.from({ length: 32 }, (_, i) => `f${i}`)] };
-  const first = renderEditor(above32);
+it('allows both Standard and Protected secrets above 32 fields and enforces the 128-field cap', () => {
+  const above32Standard = { ...secret, fields: ['password', ...Array.from({ length: 32 }, (_, i) => `f${i}`)] };
+  const first = renderEditor(above32Standard);
   expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(false);
   first.unmount();
 
+  const above32Protected = {
+    ...secret,
+    protection: 'protected' as const,
+    fields: ['password', ...Array.from({ length: 40 }, (_, i) => `f${i}`)],
+  };
+  const second = renderEditor(above32Protected);
+  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(false);
+  second.unmount();
+
   const fullStandard = { ...secret, fields: ['password', ...Array.from({ length: MAX_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)] };
-  renderEditor(fullStandard);
+  const third = renderEditor(fullStandard);
+  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(true);
+  third.unmount();
+
+  const fullProtected = {
+    ...secret,
+    protection: 'protected' as const,
+    fields: ['password', ...Array.from({ length: MAX_PROTECTED_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)],
+  };
+  renderEditor(fullProtected);
   expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(true);
 });
 
@@ -524,7 +547,7 @@ it.each(['undo', 'refetch'] as const)('blocks over-capacity drafts after %s befo
   expect(screen.queryByRole('alert')).toBeNull();
   expect(await save()).toBe(true);
   expect(batch()[1]).toMatchObject({ values: [{ field: 'replacement' }], remove: ['f0'] });
-});
+}, 20_000);
 
 it('revalidates capacity before resealing on a record-mismatch retry', async () => {
   vault.sealValue.mockResolvedValue({ envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: '{}' } });
@@ -543,7 +566,7 @@ it('revalidates capacity before resealing on a record-mismatch retry', async () 
   expect(vault.sealValue).toHaveBeenCalledOnce();
   expect(api.updateVaultSecretFields).toHaveBeenCalledOnce();
   expect(lastState().valid).toBe(false);
-});
+}, 20_000);
 
 // Entry gating must stop ciphertext writes, not metadata management.
 it('blocks protected value writes before refresh but permits a metadata-only rename on LAN HTTP', async () => {

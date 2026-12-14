@@ -78,12 +78,14 @@ const CANCELLED = new Set([
 const NOT_WHERE_IT_RUNS = new Set([
   'sandbox_integrity_failed', 'sandbox_unreachable', 'sandbox_offline', 'sandbox_build_mismatch', 'sandbox_capability_mismatch', 'build_hash_mismatch',
   'passkey_not_configured', 'passkey_multiple_not_supported', 'parent_value_seal_disabled',
-  'policy_downgrade_unavailable', 'protected_hd_unavailable', 'sandbox_curve_unsupported',
+  'policy_downgrade_unavailable', 'protected_hd_unavailable', 'standard_upgrade_unavailable', 'sandbox_curve_unsupported',
+  'sandbox_not_visible',
   'sandbox_browser_required', 'sandbox_entry_unavailable', 'sandbox_browser_unavailable',
 ]);
 const notWhereItRuns = (code: string): boolean =>
   NOT_WHERE_IT_RUNS.has(code) || code.startsWith('invalid_') || code.startsWith('context_')
-  || code.startsWith('policy_context_') || code.endsWith('_invalid');
+  || code.startsWith('policy_context_') || code.startsWith('standard_upgrade_context_')
+  || code.startsWith('upgrade_') || code.endsWith('_invalid');
 
 /**
  * The vault sandbox client reports how each passkey-bearing step ended (`null` for success). In a
@@ -139,11 +141,13 @@ export type VaultBrowserStep =
   /** Replace fields of an existing protected secret. */
   | { kind: 'edit'; secretName: string }
   /** Show a protected secret's value. */
-  | { kind: 'reveal'; secretName: string; field?: string };
+  | { kind: 'reveal'; secretName: string; field?: string }
+  /** Open the one-way Standard -> Protected confirmation dialog (waits for explicit click). */
+  | { kind: 'upgrade'; secretName: string };
 
 // `request_id` is also the deep link Avibe sends to IM (`vault_request_url`). `from` and `session`
 // mark a step the desktop app handed off, and the conversation it was handed off from.
-const STEP_PARAMS = ['request_id', 'protection', 'add', 'import', 'name', 'edit', 'reveal', 'field', 'from', 'session'];
+const STEP_PARAMS = ['request_id', 'protection', 'add', 'import', 'name', 'edit', 'reveal', 'upgrade', 'field', 'from', 'session'];
 
 // What the desktop shell's `avibe://session/<id>` link accepts (`runtime-host/src/deep_link.rs`).
 const DEEP_LINK_ID = /^[A-Za-z0-9._-]{1,128}$/;
@@ -169,7 +173,9 @@ export function openVaultsInBrowser(step: VaultBrowserStep): void {
           ? { import: 'protected' }
           : step.kind === 'edit'
           ? { edit: step.secretName }
-          : { reveal: step.secretName, ...(step.field ? { field: step.field } : {}) };
+          : step.kind === 'upgrade'
+            ? { upgrade: step.secretName }
+            : { reveal: step.secretName, ...(step.field ? { field: step.field } : {}) };
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   url.searchParams.set('from', 'desktop');
   const session = currentChatSession();
@@ -198,6 +204,8 @@ export function readVaultBrowserStep(params: URLSearchParams): VaultBrowserStep 
   if (params.get('import') === 'protected') return { kind: 'import' };
   const editName = params.get('edit')?.trim();
   if (editName) return { kind: 'edit', secretName: editName };
+  const upgradeName = params.get('upgrade')?.trim();
+  if (upgradeName) return { kind: 'upgrade', secretName: upgradeName };
   const secretName = params.get('reveal')?.trim();
   const field = params.get('field')?.trim();
   return secretName ? { kind: 'reveal', secretName, ...(field ? { field } : {}) } : null;
