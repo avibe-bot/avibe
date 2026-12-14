@@ -2052,6 +2052,7 @@ vault_standard_upgrade_staged = Table(
     Column("expires_at", String, nullable=False),
     Column("created_at", String, nullable=False),
     Index("ix_vault_standard_upgrade_staged_secret", "secret_name", "expires_at"),
+    Index("ix_vault_standard_upgrade_staged_expiry", "expires_at"),
 )
 
 # Reader-first storage for immutable audit ACL snapshots. Writers still inline

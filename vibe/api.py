@@ -4389,31 +4389,36 @@ def create_vault_standard_upgrade_challenge(
 
     context = _vault_webauthn_context(origin)
     engine = _vault_engine()
-    # Pre-check avault >= 0.1.19 BEFORE issuing a Passkey #1 challenge when a local
-    # avault helper is installed and older than the signing-key rebox floor.
+    # Establish signing-key eligibility FIRST (so external/MPC or already-Protected keys
+    # never get masked by avault_upgrade_required), then verify avault >= 0.1.19 BEFORE
+    # issuing a Passkey #1 challenge (including the missing/unverified helper case).
+    is_eligible_keypair_upgrade = False
     try:
         with engine.connect() as conn:
             vault_service.require_instance_owner_access(user_context=user_context)
             existing = vault_service._require_row(conn, name)
-            is_keypair_upgrade = str(existing.get("kind") or "") == "keypair" and str(existing.get("protection") or "") == "standard"
+            if str(existing.get("kind") or "") == "keypair" and str(existing.get("protection") or "") == "standard":
+                vault_service._require_standard_upgrade_key_target(conn, existing)
+                is_eligible_keypair_upgrade = True
+    except vault_service.StandardUpgradeError as exc:
+        raise _vault_standard_upgrade_api_error(exc) from exc
     except vault_service.SecretNotFoundError:
-        is_keypair_upgrade = False
+        is_eligible_keypair_upgrade = False
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
-    if is_keypair_upgrade:
-        installed_path = _resolve_avault_cli_path()
-        if installed_path:
-            installed_ver = _probe_avault_version(installed_path)
-            if not _version_at_least(installed_ver, AVAULT_KEY_UPGRADE_MIN_VERSION):
-                try:
-                    _require_avault_key_upgrade_surface("Standard-to-Protected signing key conversion")
-                except AvaultError as exc:
-                    raise VaultApiError(
-                        str(exc),
-                        code="avault_upgrade_required",
-                        status=409,
-                        minimum_version=getattr(exc, "minimum_version", None) or AVAULT_KEY_UPGRADE_MIN_VERSION,
-                    ) from exc
+    if is_eligible_keypair_upgrade:
+        try:
+            _require_avault_key_upgrade_surface("Standard-to-Protected signing key conversion")
+        except AvaultError as exc:
+            min_ver = getattr(exc, "minimum_version", None)
+            if min_ver or "requires avault >=" in str(exc):
+                raise VaultApiError(
+                    str(exc),
+                    code="avault_upgrade_required",
+                    status=409,
+                    minimum_version=min_ver or AVAULT_KEY_UPGRADE_MIN_VERSION,
+                ) from exc
+            raise VaultApiError(str(exc), code="avault_unavailable", status=503) from exc
 
     try:
         with engine.begin() as conn:

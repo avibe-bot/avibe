@@ -8416,10 +8416,10 @@ def test_standard_to_protected_signing_key_two_passkey_conversion_and_cancel_clo
             policy={"always_ask": False},
         )
 
-    # Stub only the external avault CLI boundary (returns deterministic blind box representing the 32B seed).
+    # Model a verified avault 0.1.19 helper explicitly and stub only the external avault CLI boundary.
     sandbox_pubkey = base64.b64encode(bytes(range(1, 33))).decode("ascii")
     sandbox_pubkey_sha = hashlib.sha256(base64.b64decode(sandbox_pubkey)).hexdigest()
-    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.19", "path": "/fake/avault"})
     monkeypatch.setattr(
         api,
         "avault_rebox_key",
@@ -8552,6 +8552,25 @@ def test_standard_to_protected_signing_key_two_passkey_conversion_and_cancel_clo
         assert row_after_cancel["protection"] == "standard"
         assert row_after_cancel["ciphertext"] == std_ct
         assert conn.execute(select(vault_standard_upgrade_staged)).all() == []
+        # Confirm the Standard signing key remains directly usable for Standard signing after cancel!
+        env_after_cancel = vault_service.get_signing_envelope(conn, "SOL_SCENARIO_945")
+        assert env_after_cancel.ciphertext == std_ct
+
+    # Non-owner / synthetic unauthenticated callers MUST be rejected 403 on all 5 conversion routes.
+    with monkeypatch.context() as mp:
+        mp.setattr(ui_server, "_is_direct_loopback_connection", lambda: False)
+        mp.setattr(ui_server, "_is_trusted_docker_loopback_request", lambda: False)
+        mp.setattr(ui_server, "_trusted_public_origin_local_request", lambda _cfg: False)
+        for route, body in (
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/challenge", {"recipient_public_key": sandbox_pubkey}),
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/rebox", {}),
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/stage", {}),
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/cancel", {"verify_challenge_id": vctx1["verifyChallengeId"]}),
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/commit", {}),
+        ):
+            denied = client.post(route, base_url=base_url, headers=headers, json=body)
+            assert denied.status_code == 403, f"expected 403 on {route}, got {denied.status_code}"
+            assert denied.headers.get("cache-control") == "no-store"
 
     # 2. Fresh Phase 1 -> Stage -> Fresh-instance Phase 2 decrypt & sign -> Atomic Commit!
     r_ch2 = client.post(

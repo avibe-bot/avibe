@@ -65,9 +65,12 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261213_0115',  # Covering index on messages for unread_counts() scope aggregation; no required schema.
     '20261214_0116',  # Optional device link-kind metadata; released iPhone and ordinary openers do not use it.
     '20261214_0117',  # Browser handovers belong to the optional browser connection.
-    '20261215_0118',  # Short-lived staged conversion rows; ordinary openers never touch this table.
 })
-OPENER_REQUIRES_REFUSAL = frozenset({'20261209_0109', '20261209_0110'})  # New tables in metadata require service update before opening.
+OPENER_REQUIRES_REFUSAL = frozenset({
+    '20261209_0109',
+    '20261209_0110',
+    '20261215_0118',  # Model-metadata table required by head admission, delete, and sweep paths.
+})  # New tables in metadata require service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
 

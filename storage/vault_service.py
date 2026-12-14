@@ -4815,6 +4815,7 @@ def purge_expired_standard_upgrade_staged(
     conn: Connection,
     *,
     verify_challenge_id: str | None = None,
+    verify_challenge_ids: list[str] | None = None,
     now_iso: str | None = None,
 ) -> int:
     """Purge expired staged conversion rows under PRAGMA secure_delete = ON."""
@@ -4827,6 +4828,10 @@ def purge_expired_standard_upgrade_staged(
         )
         if verify_challenge_id is not None:
             stmt = stmt.where(vault_standard_upgrade_staged.c.verify_challenge_id == verify_challenge_id)
+        if verify_challenge_ids is not None:
+            if not verify_challenge_ids:
+                return 0
+            stmt = stmt.where(vault_standard_upgrade_staged.c.verify_challenge_id.in_(verify_challenge_ids))
         res = conn.execute(stmt)
         return int(res.rowcount or 0)
     finally:
@@ -8007,13 +8012,22 @@ def _delete_secret_row(
         conn.execute(vault_secrets.delete().where(vault_secrets.c.id == row["id"]))
         if _is_temporary(row):
             conn.execute(vault_temporary_lifetimes.delete().where(vault_temporary_lifetimes.c.secret_id == row["id"]))
-        # Remove any orphaned staged Standard->Protected candidate for this parent.
-        conn.execute(
-            vault_standard_upgrade_staged.delete().where(
-                (vault_standard_upgrade_staged.c.secret_id == row["id"])
-                | (vault_standard_upgrade_staged.c.secret_name == row["name"])
-            )
+        # Remove any orphaned staged Standard->Protected candidate under secure_delete=ON.
+        staged_match = (
+            (vault_standard_upgrade_staged.c.secret_id == row["id"])
+            | (vault_standard_upgrade_staged.c.secret_name == row["name"])
         )
+        has_staged = conn.execute(select(vault_standard_upgrade_staged.c.verify_challenge_id).where(staged_match).limit(1)).first() is not None
+        if has_staged:
+            if secure_delete is None:
+                staged_sd = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
+                conn.exec_driver_sql("PRAGMA secure_delete=ON")
+                try:
+                    conn.execute(vault_standard_upgrade_staged.delete().where(staged_match))
+                finally:
+                    conn.exec_driver_sql(f"PRAGMA secure_delete={int(staged_sd)}")
+            else:
+                conn.execute(vault_standard_upgrade_staged.delete().where(staged_match))
     finally:
         if secure_delete is not None:
             conn.exec_driver_sql(f"PRAGMA secure_delete={int(secure_delete)}")
@@ -8084,15 +8098,25 @@ def expire_temporary_secret(conn: Connection, secret_id: str) -> None:
 
 def sweep_temporary_secrets(engine: Any, *, limit: int = 32) -> int:
     side = vault_temporary_lifetimes.c
+    staged = vault_standard_upgrade_staged.c
+    now_dt = _parse_iso_datetime(_now())
+    staged_cutoff = now_dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     with engine.connect() as conn:
         ids = conn.execute(select(side.secret_id).where(
-            side.expires_at <= _parse_iso_datetime(_now()).isoformat(timespec="microseconds"),
+            side.expires_at <= now_dt.isoformat(timespec="microseconds"),
         ).order_by(side.expires_at).limit(limit)).scalars().all()
+        due_staged_ids = conn.execute(
+            select(staged.verify_challenge_id)
+            .where(staged.expires_at <= staged_cutoff)
+            .order_by(staged.expires_at)
+            .limit(limit)
+        ).scalars().all()
     for secret_id in ids:
         with engine.begin() as conn:
             expire_temporary_secret(conn, secret_id)
-    with engine.begin() as conn:
-        purge_expired_standard_upgrade_staged(conn)
+    if due_staged_ids:
+        with engine.begin() as conn:
+            purge_expired_standard_upgrade_staged(conn, verify_challenge_ids=list(due_staged_ids), now_iso=staged_cutoff)
     return len(ids)
 
 

@@ -1883,10 +1883,12 @@ scenarios:
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_standard_to_protected_signing_key_two_passkey_conversion_and_cancel_closed_loop
     reason: >-
       Exercises the real FastAPI /api/vault/secrets/{name}/upgrade-protection/{challenge,rebox,stage,cancel,commit}
-      routes against real SQLite with Owner session binding, real WebAuthn Passkey assertions, real AES-GCM sealing
-      of a 48-byte Protected keypair envelope, cancellation before Step 2 leaving the Standard key untouched and
-      usable, followed by a fresh Step 1 -> Step 2 independent decryption & proof-signature handoff committing
-      verbatim Protected bytes, tightening always_ask=True, and rejecting Member callers on every route.
+      routes against real SQLite with Owner session binding, fixture WebAuthn assertions, a synthetic 48-byte
+      AES-GCM round-trip, explicit non-owner 403 rejection across all five routes, cancellation before Step 2
+      preserving Standard row integrity and signing-envelope usability, and atomic Step 2 commit verifying real
+      Ed25519 proof signatures, writing verbatim staged bytes, and tightening always_ask=True. Real browser
+      sandbox fresh-instance isolation, PRF unlock, and production AAD verification live in the separate
+      staged/live vault-sandbox E2E proofs.
     supporting_tests:
       - tests/test_vault_standard_upgrade_signing_keys.py
       - ui/src/lib/vaultStandardUpgrade.test.ts

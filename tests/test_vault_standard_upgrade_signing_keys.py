@@ -45,9 +45,9 @@ G = vault_signatures.G
 
 
 @pytest.fixture(autouse=True)
-def _stub_host_avault_path(monkeypatch):
-    """Isolate unit tests from whatever avault version happens to be installed on the developer host."""
-    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
+def _stub_host_avault_0_1_19(monkeypatch):
+    """Model a verified avault 0.1.19 helper explicitly unless a test overrides avault_status."""
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.19", "path": "/fake/avault"})
 
 
 def _compressed_pubkey(priv_int: int) -> str:
@@ -699,20 +699,51 @@ def test_b6_server_fault_cases_and_avault_0_1_19_gate_and_owner_only_routes(tmp_
             public_meta={"signing_public_key": {"curve": "ed25519", "chain": "solana", "public_key": ed_pk}},
         )
 
-    # avault < 0.1.19 fails closed right at /challenge BEFORE wasting a Passkey #1 tap (and also at /rebox)
-    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/fake/avault-0.1.18")
-    monkeypatch.setattr(api, "_probe_avault_version", lambda _p: "0.1.18")
+    # avault < 0.1.19 and missing helper both fail closed right at /challenge BEFORE issuing a challenge,
+    # while external/MPC keys fail with signer_unsupported (never masked by avault_upgrade_required).
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="EXT_B6_KEY",
+            kind="keypair",
+            signer_kind="external",
+            protection="standard",
+            sealed=_std_sealed("EXT_B6"),
+            public_meta={"signing_public_key": {"curve": "ed25519", "chain": "solana", "public_key": ed_pk}},
+        )
     monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18", "path": "/fake/avault-0.1.18"})
+    with pytest.raises(api.VaultApiError) as ext_err:
+        api.create_vault_standard_upgrade_challenge(
+            "EXT_B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-b6"
+        )
+    assert ext_err.value.code == "vault_standard_upgrade_signer_unsupported"
+    assert ext_err.value.status == 400
+
     with pytest.raises(api.VaultApiError) as pre_old:
         api.create_vault_standard_upgrade_challenge(
             "B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-b6"
         )
     assert pre_old.value.code == "avault_upgrade_required"
-    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
-    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18"})
+    assert pre_old.value.status == 409
+
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": False, "version": None, "path": None})
+    with pytest.raises(api.VaultApiError) as missing_err:
+        api.create_vault_standard_upgrade_challenge(
+            "B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-b6"
+        )
+    assert missing_err.value.code == "avault_unavailable"
+    assert missing_err.value.status == 503
+
+    # Verify zero challenges were issued for those failed preflight checks!
+    with api._vault_engine().connect() as conn:
+        assert conn.execute(select(vault_operation_challenges).where(vault_operation_challenges.c.secret_name == "B6_KEY")).all() == []
+
+    # Also verify /rebox enforces the 0.1.19 floor if avault downgrades after challenge issuance.
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.19", "path": "/fake/avault"})
     ch0 = api.create_vault_standard_upgrade_challenge(
         "B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-b6"
     )
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18", "path": "/fake/avault-0.1.18"})
     with pytest.raises(api.VaultApiError) as old_avault:
         api.rebox_vault_standard_upgrade(
             "B6_KEY",
@@ -727,6 +758,7 @@ def test_b6_server_fault_cases_and_avault_0_1_19_gate_and_owner_only_routes(tmp_
     assert old_avault.value.code == "avault_upgrade_required"
     assert old_avault.value.minimum_version == "0.1.19"
 
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.19", "path": "/fake/avault"})
     monkeypatch.setattr(api, "avault_rebox_key", _fake_rebox_key)
     ch = api.create_vault_standard_upgrade_challenge(
         "B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-b6"
@@ -825,7 +857,6 @@ def test_b5_intervening_sign_after_challenge_and_metadata_edit_without_updated_a
     from storage import read_only_query
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
     monkeypatch.setattr(api, "avault_rebox_key", _fake_rebox_key)
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
 
@@ -964,7 +995,6 @@ def test_expired_stage_durable_delete_parent_delete_sweep_and_avault_fallback(tm
     import subprocess
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
     monkeypatch.setattr(api, "avault_rebox_key", _fake_rebox_key)
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
 
@@ -1116,3 +1146,60 @@ def test_expired_stage_durable_delete_parent_delete_sweep_and_avault_fallback(tm
             expected_public_key=ed_pk,
         )
     assert getattr(fb_err.value, "minimum_version", None) == api.AVAULT_KEY_UPGRADE_MIN_VERSION
+
+
+def test_idle_sweep_avoids_writer_lock_and_respects_batch_limit(tmp_path, monkeypatch):
+    """GPT R2 P2-2: empty sweep_temporary_secrets takes no SQLite write lock; due staged sweep respects limit."""
+    import sqlite3
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+    engine = api._vault_engine()
+    db_path = engine.url.database
+    assert db_path
+
+    # 1. Hold a SQLite writer lock on a second connection and run idle sweep -> MUST NOT block or raise SQLITE_BUSY!
+    locker = sqlite3.connect(db_path, timeout=0.05)
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        assert vault_service.sweep_temporary_secrets(engine, limit=2) == 0
+        locker.rollback()
+    finally:
+        locker.close()
+
+    # 2. Seed 3 expired staged rows and confirm limit=2 deletes only 2 in the first pass, then 1 in the second!
+    with engine.begin() as conn:
+        for i in range(3):
+            conn.execute(
+                vault_standard_upgrade_staged.insert().values(
+                    verify_challenge_id=f"vfy_lim_{i}",
+                    commit_id=f"vuc_lim_{i}",
+                    secret_id=f"vlt_lim_{i}",
+                    secret_name=f"LIM_KEY_{i}",
+                    mode="keypair-ed25519",
+                    secret_updated_at="2026-12-15T00:00:00Z",
+                    secret_use_count=0,
+                    secret_last_used_at=None,
+                    ciphertext=base64.b64encode(b"C" * 48).decode("ascii"),
+                    nonce=base64.b64encode(b"N" * 12).decode("ascii"),
+                    wrap_meta="{}",
+                    staged_envelope_sha256="a" * 64,
+                    proof_nonce="b" * 64,
+                    slots_json='["local:ed25519"]',
+                    expected_public_json='"00"',
+                    enabled_account_count=None,
+                    owner_session_binding="sess-lim",
+                    rp_id=RP_ID,
+                    origin=ORIGIN,
+                    factor_id=None,
+                    expires_at=f"2020-01-01T00:00:0{i}.000Z",
+                    created_at="2020-01-01T00:00:00Z",
+                )
+            )
+    vault_service.sweep_temporary_secrets(engine, limit=2)
+    with engine.connect() as conn:
+        remaining = conn.execute(select(vault_standard_upgrade_staged.c.verify_challenge_id)).scalars().all()
+    assert remaining == ["vfy_lim_2"]
+    vault_service.sweep_temporary_secrets(engine, limit=2)
+    with engine.connect() as conn:
+        assert conn.execute(select(vault_standard_upgrade_staged)).all() == []

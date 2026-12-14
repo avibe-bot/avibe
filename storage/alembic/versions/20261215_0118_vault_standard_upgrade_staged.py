@@ -45,6 +45,13 @@ def upgrade() -> None:
         unique=False,
         if_not_exists=True,
     )
+    op.create_index(
+        "ix_vault_standard_upgrade_staged_expiry",
+        "vault_standard_upgrade_staged",
+        ["expires_at"],
+        unique=False,
+        if_not_exists=True,
+    )
 
 
 def downgrade() -> None:
