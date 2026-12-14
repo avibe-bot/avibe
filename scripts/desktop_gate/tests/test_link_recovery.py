@@ -105,6 +105,19 @@ esac""",
                 self.assertIn("AVIBE_GATE_NET_LIFT_CMD", result.stdout)
                 self.assertNotIn("echo-hostile", result.stdout + result.stderr)
 
+    def test_symlinked_default_log_does_not_prove_guest_ownership(self) -> None:
+        self.ui.symlink_to(self.root / "other.log")
+        result = self.check("inet 10.1.2.3 netmask 0xffffff00")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("custom block commands required", result.stdout)
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_lone_lift_cannot_override_builtin_cleanup(self) -> None:
+        result = self.check("inet 10.1.2.3 netmask 0xffffff00", AVIBE_GATE_NET_LIFT_CMD="true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing_block_cmd", result.stdout)
+        self.assertFalse((self.root / "calls").exists())
+
     def test_custom_commands_still_require_break_then_recovery(self) -> None:
         block_cmd = 'echo "$BREAK" >> "$UI"'
         lift_cmd = 'echo "$RETURN" >> "$UI"'
