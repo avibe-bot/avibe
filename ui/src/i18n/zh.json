@@ -7153,7 +7153,11 @@
     "agentActivity": {
       "rewrite": {
         "exact": "已改写 · 查看对照",
-        "approximate": "可能是这次调用的改写 · 查看对照"
+        "approximate": "可能是这次调用的改写 · 查看对照",
+        "blockedExact": "已拦下 · 查看日志",
+        "blockedApproximate": "可能是这次调用被拦下 · 查看日志",
+        "passedExact": "改写失败，已放行原文 · 查看日志",
+        "passedApproximate": "可能是这次调用改写失败，已放行原文 · 查看日志"
       },
       "hosted": {
         "keylessKeenable": "Keenable（免费）",

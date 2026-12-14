@@ -181,6 +181,8 @@ export interface ChatFixture {
   turnState?: SessionRuntimeState;
   /** `config.ui` the bootstrap carries: the execution-process panel and its tool rows are switched here. */
   ui?: Record<string, unknown>;
+  /** Extra top-level config fields merged into bootstrap `config` (e.g. `model_hub`). */
+  config?: Record<string, unknown>;
   /** The execution-process groups, with their rows: the summary read lists them, and each group's rows
    *  load when it opens (`GET .../activity?group_id=`). Drawn when `ui.show_agent_activity` is on. */
   activity?: TurnActivityGroupWire[];
@@ -232,7 +234,7 @@ export function chatFixtures(chat: ChatFixture = {}): WorkbenchFixtures {
         capabilities: { can_chat: true },
         agents: chat.agents ?? demoAgents,
         default_agent_name: 'vibey',
-        config: { ...settingsConfig, ui: { ...settingsConfig.ui, ...chat.ui } },
+        config: { ...settingsConfig, ...chat.config, ui: { ...settingsConfig.ui, ...chat.ui } },
         messages: ofSession(chat.messages),
         next_after_id: null,
         next_before_id: null,

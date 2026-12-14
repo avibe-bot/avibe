@@ -1,4 +1,5 @@
-// Gated Session tool-row rewrite link for Information cocoon simple mode.
+// Gated Session tool-row rewrite link for Information cocoon simple mode
+// (ui/design: chat/tool-rewrite-marks/desktop, chat/tool-rewrite-marks/phone).
 // HARD RULE: when the feature is off, in scripts mode, incomplete, out of scope,
 // or viewed by a non-owner, ZERO HTTP requests are issued from the chat page.
 // Lookups run lazily only for rendered tool rows inside an expanded activity
@@ -7,7 +8,8 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowUpRight, Sparkles } from 'lucide-react';
+import { ArrowUpRight, ShieldAlert, Sparkles, TriangleAlert } from 'lucide-react';
+import clsx from 'clsx';
 
 import { useApi } from '@/context/ApiContext';
 import {
@@ -16,14 +18,25 @@ import {
   normalizeSimpleRewriteTool,
   onSourceFilterStatusChanged,
   sourceFilterLogApi,
+  type RewriteLogOutcome,
   type SourceFilterSimpleTool,
   type SourceFilterStatus,
 } from '../settings/experimental/sourceFilterApi';
 
+export type RewriteLinkOutcome = 'rewritten' | 'blocked' | 'passed';
+
 export type RewriteMatchView = {
   entryId: string;
   match: 'exact' | 'approximate';
+  outcome: RewriteLinkOutcome;
 };
+
+function mapLogOutcome(outcome: RewriteLogOutcome | undefined): RewriteLinkOutcome | null {
+  if (outcome === 'rewritten') return 'rewritten';
+  if (outcome === 'failed_blocked') return 'blocked';
+  if (outcome === 'failed_passed') return 'passed';
+  return null;
+}
 
 type LookupParams = {
   tool: SourceFilterSimpleTool;
@@ -76,12 +89,13 @@ function createRewriteStore(sessionId: string): RewriteStore {
         .then((result): RewriteMatchView | null => {
           const entry = result.entry;
           const match = result.match;
+          const mappedOutcome = mapLogOutcome(entry?.outcome);
           const view: RewriteMatchView | null = (
             entry
-            && entry.outcome === 'rewritten'
+            && mappedOutcome !== null
             && (match === 'exact' || match === 'approximate')
           )
-            ? { entryId: entry.id, match }
+            ? { entryId: entry.id, match, outcome: mappedOutcome }
             : null;
           if (!signal.aborted) settled.set(key, view);
           return view;
@@ -207,22 +221,48 @@ export const ToolRewriteLink: React.FC<{
 
   if (!matchView) return null;
 
-  const label = matchView.match === 'approximate'
-    ? t('chat.agentActivity.rewrite.approximate')
-    : t('chat.agentActivity.rewrite.exact');
+  let label: string;
+  if (matchView.outcome === 'blocked') {
+    label = matchView.match === 'approximate'
+      ? t('chat.agentActivity.rewrite.blockedApproximate')
+      : t('chat.agentActivity.rewrite.blockedExact');
+  } else if (matchView.outcome === 'passed') {
+    label = matchView.match === 'approximate'
+      ? t('chat.agentActivity.rewrite.passedApproximate')
+      : t('chat.agentActivity.rewrite.passedExact');
+  } else {
+    label = matchView.match === 'approximate'
+      ? t('chat.agentActivity.rewrite.approximate')
+      : t('chat.agentActivity.rewrite.exact');
+  }
+
+  const isWarning = matchView.outcome !== 'rewritten';
+  const Icon = matchView.outcome === 'blocked'
+    ? ShieldAlert
+    : matchView.outcome === 'passed'
+      ? TriangleAlert
+      : Sparkles;
 
   return (
     <div
       className="mx-1.5 mb-1 mt-0.5 flex items-center"
       data-tool-rewrite-match={matchView.match}
+      data-tool-rewrite-outcome={matchView.outcome}
     >
       <Link
         to={`/settings/experimental/source-filter/log/${encodeURIComponent(matchView.entryId)}`}
-        className="inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-mint-ink transition hover:bg-mint-soft hover:underline"
+        className={clsx(
+          'inline-flex min-h-7 max-w-full items-start gap-1 rounded-md px-1.5 py-1.5 text-xs leading-4 font-medium transition hover:underline',
+          isWarning
+            ? 'text-gold-ink hover:bg-gold-soft'
+            : 'text-mint-ink hover:bg-mint-soft',
+        )}
       >
-        <Sparkles className="size-3 shrink-0" aria-hidden="true" />
-        <span>{label}</span>
-        <ArrowUpRight className="size-3 shrink-0" aria-hidden="true" />
+        <Icon className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 [text-wrap:balance]">
+          {label}
+          <ArrowUpRight className="ml-1 inline-block size-3 shrink-0 align-text-bottom" aria-hidden="true" />
+        </span>
       </Link>
     </div>
   );
