@@ -3232,12 +3232,23 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         await self._release_binding(binding)
                         self._polls_awaiting_restore.add(session_id)
                         continue
-                    if last_completed_is_terminal:
-                        logger.info(
-                            "Settling offline-completed OpenCode session %s read-only via replacement generation %s",
-                            session_id,
-                            server.generation_id,
-                        )
+                    session_lock = self._session_manager.get_session_lock(poll_info.base_session_id)
+                    async with session_lock:
+                        existing_task = self._active_requests.get(poll_info.base_session_id)
+                        if existing_task is not None and not existing_task.done():
+                            await self._release_binding(binding)
+                            continue
+                        if not last_completed_is_terminal and not session_still_active:
+                            if await self._retire_missing_restored_poll(
+                                poll_info,
+                                binding=binding,
+                                server=server,
+                                start_attempt_id=start_attempt_id,
+                                logical_turn_id=logical_turn_id,
+                                clear_run_marker=False,
+                            ):
+                                await self._remove_active_poll_off_loop(session_id)
+                            continue
                         try:
                             start_reconciled = await self._reconcile_readonly_start_acceptance(
                                 poll_info,
@@ -3245,139 +3256,125 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 start_attempt_id=start_attempt_id,
                                 start_attempt_found=start_attempt_found,
                             )
+                            steers_reconciled = (
+                                await self._reconcile_readonly_steer_attempts(
+                                    poll_info,
+                                    server=server,
+                                    messages=messages,
+                                    logical_turn_id=logical_turn_id,
+                                )
+                                if start_reconciled
+                                else False
+                            )
                         except Exception:
                             logger.exception(
-                                "Failed to verify durable Turn=%s start acceptance before offline delivery; preserving poll",
+                                "Failed to reconcile durable start/steer receipts for Turn=%s before read-only settlement; preserving poll",
                                 logical_turn_id,
                             )
                             await self._release_binding(binding)
                             self._polls_awaiting_restore.add(session_id)
                             continue
-                        if not start_reconciled:
+                        if not start_reconciled or not steers_reconciled:
                             await self._release_binding(binding)
                             self._polls_awaiting_restore.add(session_id)
                             continue
+                        if last_completed_is_terminal:
+                            logger.info(
+                                "Settling offline-completed OpenCode session %s read-only via replacement generation %s",
+                                session_id,
+                                server.generation_id,
+                            )
+                            try:
+                                await self._poll_loop.settle_restored_readonly_completed(
+                                    poll_info,
+                                    server,
+                                    messages,
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "Failed to deliver offline-completed OpenCode session %s; preserving poll for retry",
+                                    session_id,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
+                            if logical_turn_id:
+                                try:
+                                    settled_status = await self._read_durable_turn_status(logical_turn_id)
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to confirm durable Turn=%s terminal settlement; preserving poll",
+                                        logical_turn_id,
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
+                                if settled_status is not None and settled_status[0] in {"starting", "active"}:
+                                    logger.warning(
+                                        "Preserving OpenCode poll %s because durable Turn=%s remained %s after offline settlement",
+                                        session_id,
+                                        logical_turn_id,
+                                        settled_status[0],
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
+                            await self._release_binding(binding)
+                            await self._remove_active_poll_off_loop(session_id)
+                            continue
+                        logger.warning(
+                            "Settling interrupted OpenCode session %s read-only: original generation %s is gone and replacement %s is idle",
+                            session_id,
+                            poll_generation_id,
+                            server.generation_id,
+                        )
+                        display_model_dict = processing_snapshot.get(_MODEL_HUB_DISPLAY_MODEL_KEY)
+                        if not isinstance(display_model_dict, dict):
+                            display_model_dict = poll_info.model_dict
+                        interrupted_message = self._idle_reconciliation_message(
+                            display_model_dict,
+                            poll_info.reasoning_effort,
+                        )
                         try:
-                            await self._poll_loop.settle_restored_readonly_completed(
+                            await self._poll_loop.settle_restored_readonly_interrupted(
                                 poll_info,
                                 server,
                                 messages,
+                                error_text="NativeSessionEndedBeforeResult - original OpenCode process exited before completion",
+                                display_text=interrupted_message,
                             )
                         except Exception:
                             logger.exception(
-                                "Failed to deliver offline-completed OpenCode session %s; preserving poll for retry",
+                                "Failed to settle interrupted OpenCode session %s; preserving poll for retry",
                                 session_id,
                             )
                             await self._release_binding(binding)
                             self._polls_awaiting_restore.add(session_id)
                             continue
                         if logical_turn_id:
-                            try:
-                                settled_status = await self._read_durable_turn_status(logical_turn_id)
-                            except Exception:
-                                logger.exception(
-                                    "Failed to confirm durable Turn=%s terminal settlement; preserving poll",
-                                    logical_turn_id,
-                                )
-                                await self._release_binding(binding)
-                                self._polls_awaiting_restore.add(session_id)
-                                continue
-                            if settled_status is not None and settled_status[0] in {"starting", "active"}:
-                                logger.warning(
-                                    "Preserving OpenCode poll %s because durable Turn=%s remained %s after offline settlement",
-                                    session_id,
-                                    logical_turn_id,
-                                    settled_status[0],
-                                )
-                                await self._release_binding(binding)
-                                self._polls_awaiting_restore.add(session_id)
-                                continue
+                            fail_turn_async = getattr(
+                                self.controller.session_turns,
+                                "fail_restored_backend_turn_async",
+                                None,
+                            )
+                            if callable(fail_turn_async):
+                                try:
+                                    await fail_turn_async(
+                                        logical_turn_id,
+                                        backend="opencode",
+                                        reason="original_generation_lost",
+                                    )
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to terminalize interrupted OpenCode Turn=%s after read-only settlement; preserving poll",
+                                        logical_turn_id,
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
                         await self._release_binding(binding)
                         await self._remove_active_poll_off_loop(session_id)
                         continue
-                    if not session_still_active:
-                        if await self._retire_missing_restored_poll(
-                            poll_info,
-                            binding=binding,
-                            server=server,
-                            start_attempt_id=start_attempt_id,
-                            logical_turn_id=logical_turn_id,
-                            clear_run_marker=False,
-                        ):
-                            stale_poll_ids.append(session_id)
-                        continue
-                    logger.warning(
-                        "Settling interrupted OpenCode session %s read-only: original generation %s is gone and replacement %s is idle",
-                        session_id,
-                        poll_generation_id,
-                        server.generation_id,
-                    )
-                    try:
-                        start_reconciled = await self._reconcile_readonly_start_acceptance(
-                            poll_info,
-                            logical_turn_id=logical_turn_id,
-                            start_attempt_id=start_attempt_id,
-                            start_attempt_found=start_attempt_found,
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Failed to verify durable Turn=%s start acceptance before interrupted settlement; preserving poll",
-                            logical_turn_id,
-                        )
-                        await self._release_binding(binding)
-                        self._polls_awaiting_restore.add(session_id)
-                        continue
-                    if not start_reconciled:
-                        await self._release_binding(binding)
-                        self._polls_awaiting_restore.add(session_id)
-                        continue
-                    display_model_dict = processing_snapshot.get(_MODEL_HUB_DISPLAY_MODEL_KEY)
-                    if not isinstance(display_model_dict, dict):
-                        display_model_dict = poll_info.model_dict
-                    interrupted_message = self._idle_reconciliation_message(
-                        display_model_dict,
-                        poll_info.reasoning_effort,
-                    )
-                    try:
-                        await self._poll_loop.settle_restored_readonly_interrupted(
-                            poll_info,
-                            server,
-                            messages,
-                            error_text="NativeSessionEndedBeforeResult - original OpenCode process exited before completion",
-                            display_text=interrupted_message,
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Failed to settle interrupted OpenCode session %s; preserving poll for retry",
-                            session_id,
-                        )
-                        await self._release_binding(binding)
-                        self._polls_awaiting_restore.add(session_id)
-                        continue
-                    if logical_turn_id:
-                        fail_turn_async = getattr(
-                            self.controller.session_turns,
-                            "fail_restored_backend_turn_async",
-                            None,
-                        )
-                        if callable(fail_turn_async):
-                            try:
-                                await fail_turn_async(
-                                    logical_turn_id,
-                                    backend="opencode",
-                                    reason="original_generation_lost",
-                                )
-                            except Exception:
-                                logger.exception(
-                                    "Failed to terminalize interrupted OpenCode Turn=%s after read-only settlement; preserving poll",
-                                    logical_turn_id,
-                                )
-                                await self._release_binding(binding)
-                                self._polls_awaiting_restore.add(session_id)
-                                continue
-                    await self._release_binding(binding)
-                    await self._remove_active_poll_off_loop(session_id)
-                    continue
 
                 if not session_still_active:
                     if await self._retire_missing_restored_poll(
@@ -3845,6 +3842,81 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         finally:
             if cancelled:
                 raise asyncio.CancelledError
+
+    async def _reconcile_readonly_steer_attempts(
+        self,
+        poll_info,
+        *,
+        server: OpenCodeGeneration,
+        messages: list[Dict[str, Any]],
+        logical_turn_id: str,
+    ) -> bool:
+        """Reconcile unresolved steer receipts for a read-only restored Turn from native evidence."""
+
+        if not logical_turn_id:
+            return True
+        reconcile_steers = getattr(
+            self.controller.session_turns,
+            "reconcile_restored_steer_attempts_async",
+            None,
+        )
+        if not callable(reconcile_steers):
+            return True
+
+        async def _resolve_attempt(attempt_id: str) -> SteerResult:
+            native_part_id = native_part_id_for_attempt(attempt_id)
+            find_pending = getattr(server, "find_pending_attempt", None)
+            if callable(find_pending):
+                try:
+                    pending_id = await find_pending(
+                        poll_info.opencode_session_id,
+                        poll_info.working_path,
+                        attempt_id,
+                    )
+                except Exception:
+                    pending_id = None
+                if pending_id:
+                    return steer_result(
+                        SteerOutcome.ACCEPTED,
+                        reason="native_attempt_inbox_found",
+                        backend=self.name,
+                        native_message_id=str(pending_id),
+                        native_part_id=native_part_id,
+                    )
+            for message in messages:
+                info = message.get("info") if isinstance(message, dict) else None
+                parts = message.get("parts") if isinstance(message, dict) else None
+                if (
+                    isinstance(info, dict)
+                    and info.get("role") == "user"
+                    and isinstance(parts, list)
+                    and any(
+                        isinstance(part, dict)
+                        and str(part.get("id") or "") == native_part_id
+                        for part in parts
+                    )
+                ):
+                    return steer_result(
+                        SteerOutcome.ACCEPTED,
+                        reason="native_attempt_part_found",
+                        backend=self.name,
+                        native_message_id=str(info.get("id") or ""),
+                        native_part_id=native_part_id,
+                    )
+            return steer_result(
+                SteerOutcome.UNKNOWN,
+                reason="untrusted_attempt_evidence",
+                backend=self.name,
+            )
+
+        workbench_session_id = self._workbench_session_id_for_poll(poll_info)
+        return bool(
+            await reconcile_steers(
+                workbench_session_id,
+                target_turn_id=logical_turn_id,
+                resolve_attempt=_resolve_attempt,
+            )
+        )
 
     async def _reconcile_readonly_start_acceptance(
         self,
