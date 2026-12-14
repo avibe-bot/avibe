@@ -64,3 +64,16 @@ The bridge checks reuse the shared `tests/fixtures/native_bridge_v1.json`
 vectors used by the Node tests. The regular debug app loads the Web UI served
 by the configured instance.
 When finished, remove the four mappings with `reverse --remove tcp:<port>`.
+
+### Isolated GitHub broker acceptance
+
+`GitHubHandoff` and `FixtureGitHubSignIn` belong to the fixture source set.
+The HTTPS acceptance build wires them into an exported copy with
+`tests/wire-github-fixture.py`, after applying the loopback TLS configuration.
+Build only `assembleFixture` from that copy. Use the existing sign-in form and
+broker routes with an isolated issuer and an independent simulated browser
+cookie store. The callback is delivered by the simulator inside the app.
+
+The ordinary app build keeps its email and password fallback. Android App Links
+association and actual browser dispatch require separate device evidence. For
+local route and lifecycle tests, run `./gradlew --offline :app:testFixtureUnitTest`.
