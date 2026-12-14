@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -207,6 +209,7 @@ def test_nothing_in_the_environment_chooses_the_manifest(monkeypatch, fresh, tmp
     assert checked == [] and codec.verified_library() is None
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS code signatures; elsewhere sha256 is the check")
 def test_the_shipped_pin_never_accepts_a_macos_library_without_its_team(fresh, monkeypatch):
     from types import SimpleNamespace
 
@@ -329,3 +332,56 @@ def test_opus_binding_round_trip():
         decoder.decode(b"\xff\xff\xff", 960)
     with pytest.raises(opus.OpusError):
         encoder.encode(b"\0" * 10, 960)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS code signatures")
+def test_a_spawned_device_process_gets_the_test_manifest_and_no_other_library_is_accepted(tmp_path, monkeypatch):
+    """The startup module a test gives its child accepts one file: the library the test installed.
+
+    It is what lets a real device process resolve the codec the test installed, since the shipped
+    pin cannot vouch for it. It must not become a way around the signature check: any other library
+    is still held to the real requirement, and a process that was not given the file is untouched.
+    """
+    from tests.fixtures.voice_codec import _child_startup, install_test_codec
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    (tmp_path / "manifest").mkdir()
+    installed = install_test_codec(tmp_path / "manifest", monkeypatch)
+    child = tmp_path / "child"
+    child.mkdir()
+    _child_startup(child, codec.manager().manifest_path, installed)
+    probe = textwrap.dedent("""
+        import pathlib, sys
+        import core.voice_codec_runtime as codec
+        resolved = codec.verified_library()
+        other = pathlib.Path(sys.argv[1]) / "other.dylib"
+        other.write_bytes(b"not the installed library")
+        print("resolved\t", resolved)
+        print("manifest\t", codec.manager().manifest_path)
+        print("wrong-team\t", codec.satisfies_team(pathlib.Path(resolved or other), "not a team"))
+        print("other\t", codec.satisfies_team(other, "68B2SQ6YK3"))
+        if resolved:
+            library = pathlib.Path(resolved)
+            original = library.read_bytes()
+            library.write_bytes(b"not the installed library")
+            print("tampered\t", codec.satisfies_team(library, "68B2SQ6YK3"))
+            library.write_bytes(original)
+    """)
+    root = str(ROOT)
+    for label, path in (("with the test module", [str(child), root]), ("without it", [root])):
+        environment = {**os.environ, "AVIBE_HOME": str(home), "PYTHONPATH": os.pathsep.join(path)}
+        result = subprocess.run([sys.executable, "-c", probe, str(tmp_path)], capture_output=True,
+                                text=True, env=environment, check=False)
+        lines = {key: value.strip() for key, value in
+                 (line.split("\t", 1) for line in result.stdout.strip().splitlines())}
+        assert result.returncode == 0, result.stderr
+        if label == "with the test module":
+            assert lines["resolved"] == str(installed)
+            assert lines["manifest"] == str(codec.manager().manifest_path)
+            assert lines["tampered"] == "False"
+        else:
+            assert lines["resolved"] == "None"  # The shipped pin does not name this library.
+            assert lines["manifest"] == "None"
+        assert lines["wrong-team"] == "False"
+        assert lines["other"] == "False"  # Never a way around the signature check.
