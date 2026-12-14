@@ -14636,11 +14636,21 @@ async def get_backend_connection(name: str) -> dict:
                 return result
             # Read the same persisted launch sources as the provider catalog.
             # Readiness must not start an OpenCode daemon just to inspect auth.
+            from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
             from vibe.opencode_config import read_opencode_provider_auth_entries
 
             key_ids = await _read_opencode_config_api_key_provider_ids()
             entries = await asyncio.to_thread(read_opencode_provider_auth_entries, logger_instance=logger)
+            v2_creds = await asyncio.to_thread(read_v2_credential_metadata_sync)
             modes = {pid: entry.get("type") for pid, entry in entries.items() if isinstance(entry, dict)}
+            for row in v2_creds:
+                iid = str(row.get("integration_id") or "").strip()
+                if not iid or not row.get("active"):
+                    continue
+                connector = str(row.get("connector_id") or "").strip().lower()
+                method = str(row.get("method_id") or "").strip().lower()
+                v2_mode = "api" if connector in {"key", "api"} or method in {"key", "api"} else "oauth"
+                modes.setdefault(iid, v2_mode)
             modes.update({pid: "api" for pid in key_ids})
             effective = next((mode for mode in modes.values() if mode in {"api", "oauth"}), None)
             result["auth"] = {"api": "api_key", "oauth": "subscription"}.get(effective, "none")
