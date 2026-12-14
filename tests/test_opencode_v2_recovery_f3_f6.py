@@ -2382,19 +2382,21 @@ def test_f1_accepted_inbox_steer_deleted_then_retry_still_blocks_false_completed
             "payload": {"metadata": {"avibeAttempt": steer_attempt_id}},
         }
     ]
-    message_calls = 0
+    fail_next_message_read = False
 
     async def _message_handler(_req: web.Request) -> web.Response:
-        nonlocal message_calls
-        message_calls += 1
+        nonlocal fail_next_message_read
         # Fail the post-DELETE verification read on pass 1 so pass 2 retries with empty inbox.
-        if message_calls == 2:
+        if fail_next_message_read:
+            fail_next_message_read = False
             return web.Response(status=500, text="transient history read failure")
         return web.json_response({"data": rows_desc, "cursor": {}})
 
     async def _delete_inbox(request: web.Request) -> web.Response:
+        nonlocal fail_next_message_read
         iid = request.match_info["inbox_id"]
         inbox_state[:] = [item for item in inbox_state if item.get("id") != iid]
+        fail_next_message_read = True
         return web.Response(status=204)
 
     async def _run() -> None:
@@ -2547,6 +2549,115 @@ def test_f1_consume_during_cancel_defers_stale_snapshot_and_reclassifies_on_retr
             # Pass 2 re-reads fresh history where the consumed steer has no reply -> interrupted.
             assert await h.agent.restore_active_polls() == 0
             assert h.removed == ["oc_rc_1"]
+            assert h.results_emitted == []
+            assert len(h.failures_emitted) == 1
+
+    asyncio.run(_run())
+
+
+def test_f1_consume_before_inbox_read_marks_accepted_and_defers_without_replay(
+    managers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: When an unresolved steer is consumed from V2 /inbox into /message
+    after the initial /message snapshot but before the first /inbox read, restore
+    must read /message AFTER /inbox before declaring NOT_ACTIVE, record ACCEPTED
+    (never requeue/replay), and defer stale pre-steer completion so pass 2 reclassifies
+    from fresh history.
+
+    Regression: Seeing an empty /inbox against a stale pre-inbox /message snapshot
+    returned NOT_ACTIVE, requeuing an already-consumed steer and completing the Turn
+    with the stale pre-steer assistant reply.
+    Gap: Existing consume-during-cancel test only exercised consumption after /inbox
+    returned a pending item.
+    """
+    from storage import message_deliveries as delivery_store
+
+    session_turns, _other, engine, _engine_b, _starts = managers
+    session_id = "ses_fsm"
+    turn_id = "turn_race_before_inbox_1"
+    steer_attempt_id = "atm_" + ("55667788" * 4)
+    steer_msg_id = "msg_" + ("55667788" * 4)
+
+    _seed_durable_turn_with_steer(
+        session_turns,
+        engine,
+        session_id=session_id,
+        turn_id=turn_id,
+        oc_sid="oc_rbi_1",
+        init_delivery_id="del_init_rbi_1",
+        steer_delivery_id="del_steer_rbi_1",
+        steer_attempt_id=steer_attempt_id,
+        steer_text="consumed before inbox read",
+    )
+
+    rows_desc: list[dict[str, Any]] = [
+        {
+            "id": "msg_asst_pre_steer",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 2001, "completed": 2002},
+            "parts": [{"id": "prt_a1", "type": "text", "text": "PRE_STEER_REPLY"}],
+        },
+        {
+            "id": ATTEMPT_MSG_ID,
+            "type": "user",
+            "time": {"created": 2000},
+            "text": "initial task",
+            "metadata": {"avibeAttempt": ATTEMPT_ID},
+        },
+    ]
+    consumed_injected = False
+
+    async def _inbox_handler(_req: web.Request) -> web.Response:
+        nonlocal consumed_injected
+        # Simulate consumption completing after initial /message snapshot and before /inbox read.
+        if not consumed_injected:
+            consumed_injected = True
+            rows_desc.insert(
+                0,
+                {
+                    "id": steer_msg_id,
+                    "type": "user",
+                    "time": {"created": 2005},
+                    "text": "consumed before inbox read",
+                    "metadata": {"avibeAttempt": steer_attempt_id},
+                },
+            )
+        return web.json_response({"data": []})
+
+    async def _run() -> None:
+        routes = [
+            ("GET", "/api/session/oc_rbi_1/message", lambda _r: web.json_response({"data": list(rows_desc), "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", "/api/session/oc_rbi_1/inbox", _inbox_handler),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
+            poll = _make_poll(
+                opencode_session_id="oc_rbi_1",
+                base_session_id=session_id,
+                generation_id="ocg_dead_original",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id=turn_id,
+            )
+            h = _build_restore_harness({"oc_rbi_1": poll}, client, monkeypatch)
+            h.agent.controller.session_turns = session_turns
+            session_turns.controller._session_id_from_context = (
+                lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
+            )
+
+            # Pass 1 discovers consumption via post-inbox /message refresh -> ACCEPTED, deferred, no replay.
+            assert await h.agent.restore_active_polls() == 0
+            assert h.results_emitted == []
+            assert h.removed == []
+            assert "oc_rbi_1" in h.agent._polls_awaiting_restore
+            with engine.connect() as conn:
+                mid_steer = delivery_store.get_delivery(conn, "del_steer_rbi_1")
+            assert mid_steer is not None and mid_steer["state"] == "accepted"
+
+            # Pass 2 reclassifies from fresh history where consumed steer has no reply -> interrupted.
+            assert await h.agent.restore_active_polls() == 0
+            assert h.removed == ["oc_rbi_1"]
             assert h.results_emitted == []
             assert len(h.failures_emitted) == 1
 

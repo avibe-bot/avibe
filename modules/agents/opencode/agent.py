@@ -3951,7 +3951,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         inbox_items: list[dict[str, Any]] | None = None
         current_messages = messages
         has_unanswered_inbox_steer = False
-        consumed_during_cancel = False
+        fresh_consumption_observed = False
+        baseline_stop_ids = set(poll_info.baseline_message_ids) or None
 
         def _find_in_messages(
             candidate_messages: list[Dict[str, Any]],
@@ -3974,8 +3975,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     return str(info.get("id") or "")
             return None
 
-        async def _ensure_inbox_items() -> list[dict[str, Any]] | None:
-            nonlocal inbox_loaded, inbox_items
+        async def _ensure_inbox_and_fresh_messages() -> list[dict[str, Any]] | None:
+            """Read /inbox then /message once so negative evidence cannot miss consumption."""
+            nonlocal inbox_loaded, inbox_items, current_messages
             if inbox_loaded:
                 return inbox_items
             inbox_loaded = True
@@ -3983,17 +3985,26 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 inbox_items = None
                 return None
             try:
-                inbox_items = await list_inbox(
+                refreshed_inbox = await list_inbox(
                     poll_info.opencode_session_id,
                     poll_info.working_path,
                 )
+                refreshed_messages = await list_session_messages(
+                    server,
+                    poll_info.opencode_session_id,
+                    poll_info.working_path,
+                    stop_at_ids=baseline_stop_ids,
+                )
             except Exception as err:
                 logger.warning(
-                    "Failed to read V2 pending inbox for %s during read-only reconciliation: %s",
+                    "Failed to read V2 pending inbox/history for %s during read-only reconciliation: %s",
                     poll_info.opencode_session_id,
                     err,
                 )
                 inbox_items = None
+                return None
+            inbox_items = refreshed_inbox
+            current_messages = refreshed_messages
             return inbox_items
 
         async def _cancel_and_verify_inbox_steer(
@@ -4014,7 +4025,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     poll_info.opencode_session_id,
                     poll_info.working_path,
                 )
-                baseline_stop_ids = set(poll_info.baseline_message_ids) or None
                 refreshed_messages = await list_session_messages(
                     server,
                     poll_info.opencode_session_id,
@@ -4040,9 +4050,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             return "cancelled", None
 
         async def _resolve_attempt(attempt_id: str) -> SteerResult:
-            nonlocal has_unanswered_inbox_steer, consumed_during_cancel
+            nonlocal has_unanswered_inbox_steer, fresh_consumption_observed
             native_part_id = native_part_id_for_attempt(attempt_id)
-            consumed_msg_id = _find_in_messages(current_messages, attempt_id)
+            consumed_msg_id = _find_in_messages(messages, attempt_id)
             if consumed_msg_id is not None:
                 return steer_result(
                     SteerOutcome.ACCEPTED,
@@ -4076,12 +4086,22 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     backend=self.name,
                 )
 
-            items = await _ensure_inbox_items()
+            items = await _ensure_inbox_and_fresh_messages()
             if items is None:
                 return steer_result(
                     SteerOutcome.UNKNOWN,
                     reason="untrusted_attempt_evidence",
                     backend=self.name,
+                )
+            consumed_after = _find_in_messages(current_messages, attempt_id)
+            if consumed_after is not None:
+                fresh_consumption_observed = True
+                return steer_result(
+                    SteerOutcome.ACCEPTED,
+                    reason="native_attempt_part_found",
+                    backend=self.name,
+                    native_message_id=consumed_after,
+                    native_part_id=native_part_id,
                 )
             pending_id = match_pending_inbox_item_id(items, attempt_id)
             if pending_id is None:
@@ -4092,7 +4112,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
             outcome, detail = await _cancel_and_verify_inbox_steer(attempt_id, pending_id)
             if outcome == "consumed":
-                consumed_during_cancel = True
+                fresh_consumption_observed = True
                 return steer_result(
                     SteerOutcome.ACCEPTED,
                     reason="native_attempt_part_found",
@@ -4123,26 +4143,31 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     resolve_attempt=_resolve_attempt,
                 )
             )
-            if not unresolved_ok or consumed_during_cancel:
+            if not unresolved_ok or fresh_consumption_observed:
                 return False, has_unanswered_inbox_steer
 
         if is_v2_dead_idle and callable(accepted_ids_fn):
             accepted_ids = await accepted_ids_fn(logical_turn_id)
             unconsumed_accepted = [
-                aid for aid in accepted_ids if _find_in_messages(current_messages, aid) is None
+                aid for aid in accepted_ids if _find_in_messages(messages, aid) is None
             ]
             if unconsumed_accepted:
-                items = await _ensure_inbox_items()
+                items = await _ensure_inbox_and_fresh_messages()
                 if items is None:
                     return False, has_unanswered_inbox_steer
-                has_unanswered_inbox_steer = True
                 for accepted_aid in unconsumed_accepted:
+                    if _find_in_messages(current_messages, accepted_aid) is not None:
+                        fresh_consumption_observed = True
+                        continue
+                    has_unanswered_inbox_steer = True
                     pending_id = match_pending_inbox_item_id(inbox_items or [], accepted_aid)
                     if not pending_id:
                         continue
                     outcome, _ = await _cancel_and_verify_inbox_steer(accepted_aid, pending_id)
                     if outcome != "cancelled":
                         return False, True
+                if fresh_consumption_observed:
+                    return False, has_unanswered_inbox_steer
 
         return True, has_unanswered_inbox_steer
 
