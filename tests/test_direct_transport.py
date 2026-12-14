@@ -107,7 +107,7 @@ SIDECAR = textwrap.dedent(
         wait_for_stop()
     elif mode == "ready_addresses":
         ready()
-        time.sleep(0.1)
+        read_admission_notice()  # Refresh only after the first address has been offered.
         send({"type": "addresses", "addresses": ["192.168.1.21:51235"]})
         wait_for_stop()
     elif mode == "admission":
@@ -296,10 +296,14 @@ async def test_ready_addresses_and_restart_publish_each_generation(sidecar):
     try:
         await supervisor.start()
         await _wait_until(lambda: supervisor.diagnostics.endpoint_id == ENDPOINT_ONE)
-        first_revision = rendezvous._revision
-        await _wait_until(lambda: rendezvous._revision > first_revision)
+        caller = dict(instance_id="instance", hostname=HOSTNAME, subject="owner", client_endpoint_id=PEER)
+        first = rendezvous.offer(**caller)
+        assert first["endpoint"]["addresses"] == [{"kind": "lan", "address": "192.168.1.20:51234"}]
+        await _wait_until(lambda: any(ep and "192.168.1.21:51235" in ep.addresses for ep, _ in rendezvous.published))
         assert supervisor.diagnostics.endpoint_id == ENDPOINT_ONE
-        assert rendezvous._candidates[0]["address"] == "192.168.1.21:51235"
+        refreshed = rendezvous.offer(**caller)
+        assert refreshed["endpoint"]["addresses"] == [{"kind": "lan", "address": "192.168.1.21:51235"}]
+        assert refreshed["generation"] != first["generation"]
         assert json.loads(events.read_text(encoding="utf-8").splitlines()[0])["start"]["type"] == "start"
         first_token = _events(events)[0]["start"]["token"]
     finally:
