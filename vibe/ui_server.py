@@ -6402,11 +6402,16 @@ def vault_vmk_get():
 def vault_authz_webauthn_options_post():
     from vibe import api
 
+    context, session_binding = _vault_owner_session_binding()
+    if session_binding is None:
+        resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp, 403
     try:
         return jsonify(
             api.create_vault_authz_webauthn_options(
                 origin=_vault_sandbox_webauthn_origin(),
-                user_context=getattr(g, "authorization_context", None),
+                user_context=context,
             )
         )
     except ValueError as exc:
@@ -6417,12 +6422,17 @@ def vault_authz_webauthn_options_post():
 def vault_authz_webauthn_register_post():
     from vibe import api
 
+    context, session_binding = _vault_owner_session_binding()
+    if session_binding is None:
+        resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp, 403
     try:
         return jsonify(
             api.register_vault_authz_webauthn_factor(
                 request.json or {},
                 origin=_vault_sandbox_webauthn_origin(),
-                user_context=getattr(g, "authorization_context", None),
+                user_context=context,
             )
         )
     except ValueError as exc:
@@ -6434,10 +6444,15 @@ async def vault_setup_post(starlette_request: FastAPIRequest):
     async def handler():
         from vibe import api
 
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
+            resp.headers["Cache-Control"] = "no-store"
+            return resp, 403
         try:
             return jsonify(await asyncio.to_thread(
                 api.complete_vault_setup, request.json,
-                origin=_vault_sandbox_webauthn_origin(), user_context=getattr(g, "authorization_context", None),
+                origin=_vault_sandbox_webauthn_origin(), user_context=context,
             ))
         except ValueError as exc:
             return _vault_error_response(exc)
@@ -6652,10 +6667,17 @@ def vault_signing_addresses_post():
 def vault_secrets_post():
     from vibe import api
 
+    payload = request.json or {}
+    if isinstance(payload, dict) and payload.get("establishing_vmk"):
+        _, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
+            resp.headers["Cache-Control"] = "no-store"
+            return resp, 403
     try:
         return jsonify(
             api.create_vault_secret(
-                request.json or {},
+                payload,
                 origin=_vault_sandbox_webauthn_origin(),
                 user_context=getattr(g, "authorization_context", None),
             )

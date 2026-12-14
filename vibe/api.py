@@ -4450,19 +4450,21 @@ def rebox_vault_standard_upgrade(
     }
 
 
-def _truncate_vault_wal_best_effort(engine) -> None:
-    """Best-effort WAL truncate after Standard->Protected commit so overwritten Standard pages flush from WAL."""
-    from sqlalchemy import text
+def _truncate_vault_wal(engine, *, attempts: int = 3, delay_seconds: float = 0.025) -> bool:
+    """Checkpoint and truncate the SQLite WAL, returning True only when truncation completed with busy==0."""
+    import time
 
-    try:
-        with engine.connect() as conn:
-            conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
-    except Exception:
+    for attempt in range(max(1, attempts)):
         try:
             with engine.connect() as conn:
-                conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+                row = conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row is not None and len(row) >= 3 and int(row[0]) == 0 and int(row[1]) == int(row[2]):
+                return True
         except Exception:
-            pass
+            return False
+        if attempt + 1 < attempts:
+            time.sleep(delay_seconds)
+    return False
 
 
 def commit_vault_standard_upgrade(
@@ -4499,13 +4501,18 @@ def commit_vault_standard_upgrade(
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
 
-    _truncate_vault_wal_best_effort(engine)
+    wal_checkpoint_completed = _truncate_vault_wal(engine)
+    verified_row_removed = bool(result.get("verified_standard_row_removed"))
+    verified_standard_removed = verified_row_removed and wal_checkpoint_completed
     release_scopes = result.pop("release_scopes", None) or []
     if release_scopes:
         release_vault_agent_scopes(release_scopes, reason="protection-upgraded")
     _publish_vaults_updated(scope="secret", secret_name=str(result["secret"]["name"]))
     return {
         **result,
+        "verified_standard_row_removed": verified_row_removed,
+        "wal_checkpoint_completed": wal_checkpoint_completed,
+        "verified_standard_removed": verified_standard_removed,
         "secret": vault_public_capabilities(result["secret"]),
     }
 

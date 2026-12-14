@@ -310,7 +310,7 @@ const SecretRow: React.FC<{
           </PopoverTrigger>
           <PopoverContent align="end" className={cn(revealBlocked ? 'w-80 max-w-[calc(100vw-2rem)]' : upgradeRefusedReason ? 'w-64 max-w-[calc(100vw-2rem)]' : 'w-52', 'max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-1')} role="menu">
             {revealBlocked && <VaultEntryNotice issue={entryIssue} />}
-            {revealInBrowser ? (
+            {(canReveal || canRevealStandard) && revealInBrowser ? (
               <button
                 type="button"
                 role="menuitem"
@@ -1015,7 +1015,13 @@ export const VaultsPage: React.FC = () => {
       secret.kind !== 'keypair' &&
       !isTemporaryVaultSecret(secret)
     ) {
-      setStandardUpgrade({ secret, busy: false, needsSetup: false, error: null, desktopHandoff: true });
+      setStandardUpgrade({
+        secret,
+        busy: false,
+        needsSetup: false,
+        error: null,
+        desktopHandoff: desktopHandoff?.step.kind === 'upgrade',
+      });
     }
     setPinnedSecretName(secret.name);
     setSearchParams((prev) => {
@@ -1175,11 +1181,11 @@ export const VaultsPage: React.FC = () => {
       setStandardUpgrade({
         secret,
         busy: false,
-        needsSetup: vaultRef.current.status === 'needs-setup',
+        needsSetup: false,
         error: null,
       });
     },
-    [vaultRef],
+    [],
   );
   if (!isInstanceOwner && standardUpgrade !== null) {
     setStandardUpgrade(null);
@@ -1192,19 +1198,27 @@ export const VaultsPage: React.FC = () => {
       setStandardUpgrade(null);
       return;
     }
-    if (active.needsSetup || vaultRef.current.status === 'needs-setup') {
+    if (active.needsSetup) {
       setStandardUpgrade((prev) => (prev ? { ...prev, busy: true, needsSetup: true, error: null } : prev));
       try {
         await vaultRef.current.setupPasskey();
         setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, needsSetup: false, error: null } : prev));
         showToast(t('vaults.standardReveal.setupDone'), 'success');
       } catch (err: unknown) {
+        const alreadyInitialized =
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code?: unknown }).code === 'vault_already_initialized';
         setStandardUpgrade((prev) =>
           prev
             ? {
                 ...prev,
                 busy: false,
-                error: vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed')),
+                needsSetup: alreadyInitialized ? false : prev.needsSetup,
+                error: alreadyInitialized
+                  ? null
+                  : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed')),
               }
             : prev,
         );

@@ -7654,8 +7654,8 @@
         "popupBlocked": "Allow popups for this site so Passkey verification can open.",
         "reboxUnavailable": "Update Avibe to move Standard secrets to Protected.",
         "sandboxUnavailable": "Update Avibe to move Standard secrets to Protected.",
-        "expired": "Verification timed out. Try again.",
-        "changed": "This secret changed before the move completed. Reload and try again.",
+        "expired": "Verification timed out. The secret is still Standard and usable; try again.",
+        "changed": "This secret changed before the move completed. It is still Standard and usable; reload and try again.",
         "selfVerifyFailed": "Verification of the new Protected copy failed. The secret is still Standard and usable.",
         "failed": "Couldn't move this secret to Protected. It is still Standard and usable."
       }

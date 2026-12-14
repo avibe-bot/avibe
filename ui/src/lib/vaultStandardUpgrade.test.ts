@@ -75,8 +75,8 @@ describe('upgradeStandardSecret orchestrator', () => {
         wrap_meta: WRAP_META,
         commit_token: 'vuc_tok.secret',
         items: [
-          { field: 'password', name: 'ACME_PROD', blind_box: { scheme: 'hpke-x25519-sha256-aes256gcm-v1', enc: 'AA==', ciphertext: 'BB==' } },
-          { field: 'totp', name: 'ACME_PROD.totp', blind_box: { scheme: 'hpke-x25519-sha256-aes256gcm-v1', enc: 'AA==', ciphertext: 'CC==' } },
+          { field: 'password', name: 'ACME_PROD', blind_box: { scheme: 'hpke-x25519-hkdfsha256-aes256gcm-v1', enc: 'AA==', ct: 'BB==' } },
+          { field: 'totp', name: 'ACME_PROD.totp', blind_box: { scheme: 'hpke-x25519-hkdfsha256-aes256gcm-v1', enc: 'AA==', ct: 'CC==' } },
         ],
       }),
       commitVaultStandardUpgrade: vi.fn().mockResolvedValue({

@@ -54,7 +54,7 @@ def _std_sealed(label: str) -> Sealed:
 def _protected_envelope_dict(cred: WebAuthnTestCredential, record_name: str, label: str) -> dict[str, str]:
     raw_meta = cred.wrap_meta()
     base = dict(raw_meta) if isinstance(raw_meta, dict) else json.loads(raw_meta)
-    base["scheme"] = "aes-256-gcm"
+    base["scheme"] = "machine-aesgcm-v1"
     base["wrapped_dek"] = base64.b64encode(bytes([7]) * 48).decode("ascii")
     base["dek_nonce"] = base64.b64encode(bytes([8]) * 12).decode("ascii")
     base["record_meta"] = {"v": 1, "kind": "static", "name": record_name}
@@ -113,9 +113,9 @@ def _fake_rebox(*, request_id: str, recipient_public_key: str, items: list[dict]
         {
             "name": item["name"],
             "blind_box": {
-                "scheme": "hpke-x25519-sha256-aes256gcm-v1",
+                "scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1",
                 "enc": base64.b64encode(bytes([3]) * 32).decode("ascii"),
-                "ciphertext": base64.b64encode(f"reboxed:{item['name']}".encode("utf-8")).decode("ascii"),
+                "ct": base64.b64encode(f"reboxed:{item['name']}".encode("utf-8")).decode("ascii"),
             },
         }
         for item in items
@@ -298,12 +298,12 @@ def test_standard_upgrade_end_to_end_static_and_totp_preserves_metadata_policy_a
         req_row = conn.execute(select(vault_requests).where(vault_requests.c.id == pending_req["id"])).mappings().one()
         assert req_row["status"] == "expired"
 
-        # Audit row recorded verified_standard_removed=True and zero secret values.
+        # Audit row recorded verified_standard_row_removed=True and zero secret values.
         audit_row = conn.execute(
             select(vault_audit).where(vault_audit.c.event == "protection-upgraded", vault_audit.c.secret_name == "ACME_PROD")
         ).mappings().one()
         delivery = json.loads(audit_row["delivery"])
-        assert delivery["verified_standard_removed"] is True
+        assert delivery["verified_standard_row_removed"] is True
         assert delivery["from"] == "standard"
         assert delivery["to"] == "protected"
         assert delivery["field_count"] == 3
@@ -321,6 +321,20 @@ def test_standard_upgrade_end_to_end_static_and_totp_preserves_metadata_policy_a
         assert res_bound["status"] == "grant_unavailable"
         assert res_bound["reason"] == "protection_upgraded"
         assert len(conn.execute(select(vault_requests)).all()) == before_req_count
+
+        # Sessionless caller and mismatched-scope caller MUST NOT receive protection_upgraded oracle!
+        assert (
+            vault_service.grant_unavailable_reason(
+                conn, grant_id, secret_names={"ACME_PROD"}, session_id=None, purpose="run"
+            )
+            is None
+        )
+        assert (
+            vault_service.grant_unavailable_reason(
+                conn, grant_id, secret_names={"ACME_PROD", "OTHER_SECRET"}, session_id="ses_agent_1", purpose="run"
+            )
+            is None
+        )
         cli_err = cli._grant_unavailable_error(
             grant_id, purpose="run", help_command="vibe vault run --help", reason=res_bound["reason"]
         )
@@ -350,9 +364,11 @@ def test_standard_upgrade_end_to_end_static_and_totp_preserves_metadata_policy_a
         )
         assert new_grant["one_shot"] is True
 
-    # Requirement #5: active SQLite .db and .db-wal files contain ZERO old Standard ciphertext bytes!
+    # Requirement #5: active SQLite .db and .db-wal files contain ZERO old Standard ciphertext bytes
+    # verified BEFORE disposing the engine (proving checkpoint ran live, not masked by last-close cleanup)!
+    assert committed["verified_standard_row_removed"] is True
+    assert committed["wal_checkpoint_completed"] is True
     db_path = Path(str(api._vault_engine().url.database))
-    api._vault_engine().dispose()
     db_files = [p for p in (db_path, Path(f"{db_path}-wal")) if p.exists()]
     assert db_files
     for db_file in db_files:
@@ -557,26 +573,37 @@ def test_crash_during_commit_rolls_back_atomically_leaving_standard_and_grants_i
         owner_session_binding="local:owner",
     )
 
-    def _boom(_reloaded):
-        raise RuntimeError("simulated crash right before commit")
+    # Inject crash via SQLite trigger on vault_audit insert (no production test hook!).
+    from sqlalchemy import text
 
-    with pytest.raises(RuntimeError, match="simulated crash"):
-        with api._vault_engine().begin() as conn:
-            vault_service.commit_standard_upgrade(
-                conn,
-                "CRASH_TEST",
-                {
-                    "commit_token": reboxed["commit_token"],
-                    "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA256,
-                    "envelopes": [
-                        {"field": "value", "name": "CRASH_TEST", "envelope": _protected_envelope_dict(cred, "CRASH_TEST", "c")}
-                    ],
-                },
-                rp_id=RP,
-                origin=ORIGIN,
-                owner_session_binding="local:owner",
-                _before_commit_hook=_boom,
+    with api._vault_engine().begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TRIGGER trg_test_abort_upgrade BEFORE INSERT ON vault_audit "
+                "WHEN NEW.event = 'protection-upgraded' "
+                "BEGIN SELECT RAISE(ABORT, 'simulated crash right before commit'); END;"
             )
+        )
+    try:
+        with pytest.raises(Exception, match="simulated crash"):
+            with api._vault_engine().begin() as conn:
+                vault_service.commit_standard_upgrade(
+                    conn,
+                    "CRASH_TEST",
+                    {
+                        "commit_token": reboxed["commit_token"],
+                        "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA256,
+                        "envelopes": [
+                            {"field": "value", "name": "CRASH_TEST", "envelope": _protected_envelope_dict(cred, "CRASH_TEST", "c")}
+                        ],
+                    },
+                    rp_id=RP,
+                    origin=ORIGIN,
+                    owner_session_binding="local:owner",
+                )
+    finally:
+        with api._vault_engine().begin() as conn:
+            conn.execute(text("DROP TRIGGER IF EXISTS trg_test_abort_upgrade"))
 
     # Everything rolled back: secret is STILL Standard, grant STILL active, pending request STILL pending!
     with api._vault_engine().begin() as conn:
@@ -853,17 +880,21 @@ def test_http_routes_enforce_no_store_owner_only_and_reject_unsigned_remote_owne
     )
     assert forwarded_res.status_code in (401, 403, 503)
 
-    # Synthetic Owner (non-loopback, no remote_session_identity) is rejected 403 with Cache-Control: no-store.
+    # Synthetic Owner (non-loopback, no remote_session_identity) is rejected 403 on ALL root writes!
     monkeypatch.setattr(ui_server, "_is_direct_loopback_connection", lambda: False)
     monkeypatch.setattr(ui_server, "_is_trusted_docker_loopback_request", lambda: False)
-    synthetic_res = client.post(
-        "/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/challenge",
-        base_url=base_url,
-        json={"recipient_public_key": SANDBOX_PUBKEY},
-        headers=headers,
-    )
-    assert synthetic_res.status_code == 403
-    assert synthetic_res.headers.get("cache-control") == "no-store"
+    for path, body in (
+        ("/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/challenge", {"recipient_public_key": SANDBOX_PUBKEY}),
+        ("/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/rebox", {}),
+        ("/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/commit", {}),
+        ("/api/vault/setup", {"wrap_meta": json.dumps(cred.wrap_meta()), "authz_factor_registration": {}}),
+        ("/api/vault/authz/factors/webauthn/options", {}),
+        ("/api/vault/authz/factors/webauthn", {}),
+        ("/api/vault/secrets", {"name": "SYNTH_EST", "protection": "protected", "establishing_vmk": True}),
+    ):
+        synthetic_res = client.post(path, base_url=base_url, json=body, headers=headers)
+        assert synthetic_res.status_code == 403, f"expected 403 for synthetic Owner on {path}, got {synthetic_res.status_code}"
+        assert synthetic_res.headers.get("cache-control") == "no-store"
     monkeypatch.undo()
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
@@ -911,6 +942,76 @@ def test_http_routes_enforce_no_store_owner_only_and_reject_unsigned_remote_owne
     assert cm_res.headers.get("cache-control") == "no-store"
     assert cm_res.get_json()["secret"]["protection"] == "protected"
     assert cm_res.get_json()["verified_standard_removed"] is True
+
+
+def test_rejects_incomplete_protected_envelopes_retained_ciphertext_and_reports_pinned_wal(tmp_path, monkeypatch):
+    import sqlite3
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    cred, factor_id = _setup_durable_passkey()
+    std_env = _std_sealed("RETAINED_CT_TEST")
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(conn, name="STRICT_ENV", kind="static", protection="standard", sealed=std_env)
+
+    ch = api.create_vault_standard_upgrade_challenge("STRICT_ENV", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    reboxed = api.rebox_vault_standard_upgrade(
+        "STRICT_ENV",
+        _upgrade_assertion_payload(ch["context"], cred, factor_id),
+        origin=ORIGIN,
+        owner_session_binding="local:owner",
+    )
+
+    good = _protected_envelope_dict(cred, "STRICT_ENV", "good")
+    # 1. Root-only wrap_meta missing scheme/wrapped_dek/dek_nonce/record_meta -> rejected 400.
+    root_only = {**good, "wrap_meta": json.dumps(cred.wrap_meta())}
+    # 2. Bad wrapped_dek length -> rejected 400.
+    bad_dek_wrap = json.loads(good["wrap_meta"])
+    bad_dek_wrap["wrapped_dek"] = base64.b64encode(b"short").decode("ascii")
+    bad_dek = {**good, "wrap_meta": json.dumps(bad_dek_wrap)}
+    # 3. Exact old Standard ciphertext with a brand-new nonce -> rejected 400.
+    reused_ct = {**good, "ciphertext": std_env.ciphertext}
+
+    for bad_env in (root_only, bad_dek, reused_ct):
+        with pytest.raises(api.VaultApiError) as err:
+            api.commit_vault_standard_upgrade(
+                "STRICT_ENV",
+                {
+                    "commit_token": reboxed["commit_token"],
+                    "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA256,
+                    "envelopes": [{"field": "value", "name": "STRICT_ENV", "envelope": bad_env}],
+                },
+                origin=ORIGIN,
+                owner_session_binding="local:owner",
+            )
+        assert err.value.code == "vault_standard_upgrade_envelope_invalid"
+
+    # 4. Commit while a second SQLite reader pins the WAL -> reports wal_checkpoint_completed=False
+    #    and verified_standard_removed=False honestly (while verified_standard_row_removed=True).
+    db_path = Path(str(api._vault_engine().url.database))
+    pin_conn = sqlite3.connect(str(db_path))
+    try:
+        pin_conn.execute("BEGIN DEFERRED")
+        pin_conn.execute("SELECT count(*) FROM vault_secrets").fetchone()
+        committed = api.commit_vault_standard_upgrade(
+            "STRICT_ENV",
+            {
+                "commit_token": reboxed["commit_token"],
+                "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA256,
+                "envelopes": [{"field": "value", "name": "STRICT_ENV", "envelope": good}],
+            },
+            origin=ORIGIN,
+            owner_session_binding="local:owner",
+        )
+        assert committed["ok"] is True
+        assert committed["verified_standard_row_removed"] is True
+        assert committed["wal_checkpoint_completed"] is False
+        assert committed["verified_standard_removed"] is False
+    finally:
+        pin_conn.rollback()
+        pin_conn.close()
 
 
 def test_standard_upgrade_backend_i18n_keys_resolve_in_en_and_zh():

@@ -4702,14 +4702,29 @@ def _require_standard_upgrade_root_and_factors(
     *,
     rp_id: str,
 ) -> tuple[str, list[dict[str, str]]]:
-    """Require an initialized shared Passkey Vault root and at least one active Passkey factor."""
-    wrap_meta = latest_protected_vmk_wrap_meta(conn)
-    if not wrap_meta:
+    """Require a durable shared Passkey Vault setup root and at least one active Passkey factor.
+
+    Never falls back to mutable legacy record metadata so a Member-created Protected record
+    cannot dictate the conversion root.
+    """
+    try:
+        setup = _read_vault_setup(conn)
+    except SigningPolicyError as exc:
+        short = exc.code.removeprefix("vault_policy_")
+        raise StandardUpgradeError(short, str(exc), status=exc.status) from exc
+    if setup is None:
+        if _has_any_webauthn_factor(conn):
+            raise StandardUpgradeError(
+                "factor_unavailable",
+                "The existing authorization factor has no durable shared Vault setup root",
+                status=409,
+            )
         raise StandardUpgradeError(
             "setup_required",
             "Set up your Vault Passkey before moving secrets to Protected",
             status=409,
         )
+    wrap_meta = str(setup["wrap_meta"])
     try:
         vault_protected_hd.root_meta(wrap_meta)
     except ValueError as exc:
@@ -4961,15 +4976,36 @@ def verify_standard_upgrade_authorization(
         }
 
 
+def _decode_canonical_b64(value: Any, *, exact_len: int | None = None, min_len: int | None = None) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope field must be a non-empty base64 string", status=400)
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope field is not valid base64", status=400) from exc
+    if base64.b64encode(raw).decode("ascii") != value:
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope field is not canonical base64", status=400)
+    if exact_len is not None and len(raw) != exact_len:
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope field length is invalid", status=400)
+    if min_len is not None and len(raw) < min_len:
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope field length is invalid", status=400)
+    return raw
+
+
 def _validate_protected_upgrade_envelope(
     conn: Connection,
     *,
     current_root_wrap_meta: str,
     record_name: str,
     raw_envelope: Any,
-    old_fingerprints: set[tuple[str, str]],
+    old_ciphertexts: set[bytes],
 ) -> Sealed:
-    """Validate one Protected replacement envelope against the active VMK root and AES-GCM bounds."""
+    """Validate one Protected replacement envelope against the active VMK root and AES-GCM record schema.
+
+    Requires the complete Protected record wrapper (`scheme == "machine-aesgcm-v1"`, 12-byte
+    `dek_nonce`, 48-byte `wrapped_dek`, and `record_meta` bound to `(v=1, kind="static", name=record_name)`),
+    rejects incomplete root-only metadata, and rejects any reused Standard ciphertext independently of nonce.
+    """
     if not isinstance(raw_envelope, dict) or set(raw_envelope) != {"ciphertext", "nonce", "wrap_meta"}:
         raise StandardUpgradeError("envelope_invalid", "Protected envelope must contain ciphertext, nonce, and wrap_meta", status=400)
     ciphertext = raw_envelope.get("ciphertext")
@@ -4977,14 +5013,9 @@ def _validate_protected_upgrade_envelope(
     wrap_meta = raw_envelope.get("wrap_meta")
     if not all(isinstance(v, str) and v for v in (ciphertext, nonce, wrap_meta)):
         raise StandardUpgradeError("envelope_invalid", "Protected envelope fields must be non-empty strings", status=400)
-    try:
-        ct_bytes = base64.b64decode(ciphertext, validate=True)
-        nonce_bytes = base64.b64decode(nonce, validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise StandardUpgradeError("envelope_invalid", "Protected envelope ciphertext or nonce is not valid base64", status=400) from exc
-    if len(nonce_bytes) != 12 or len(ct_bytes) < 16:
-        raise StandardUpgradeError("envelope_invalid", "Protected envelope nonce or ciphertext length is invalid", status=400)
-    if (ciphertext, nonce) in old_fingerprints:
+    ct_bytes = _decode_canonical_b64(ciphertext, min_len=16)
+    _decode_canonical_b64(nonce, exact_len=12)
+    if ct_bytes in old_ciphertexts:
         raise StandardUpgradeError("envelope_invalid", "Replacement envelope matches previous Standard ciphertext", status=400)
     sealed = Sealed(ciphertext=ciphertext, nonce=nonce, wrap_meta=wrap_meta)
     if not _envelope_allows_record_kind(sealed, "static"):
@@ -4995,9 +5026,19 @@ def _validate_protected_upgrade_envelope(
         raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta is not valid JSON", status=400) from exc
     if not isinstance(parsed_wrap, dict):
         raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta must be a JSON object", status=400)
+    if parsed_wrap.get("scheme") != "machine-aesgcm-v1":
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta scheme is missing or unsupported", status=400)
+    _decode_canonical_b64(parsed_wrap.get("dek_nonce"), exact_len=12)
+    _decode_canonical_b64(parsed_wrap.get("wrapped_dek"), exact_len=48)
     record_meta = parsed_wrap.get("record_meta")
-    if isinstance(record_meta, dict) and record_meta.get("name") is not None and record_meta.get("name") != record_name:
-        raise StandardUpgradeError("envelope_invalid", "Protected envelope record name does not match target field", status=400)
+    if (
+        not isinstance(record_meta, dict)
+        or type(record_meta.get("v")) is not int
+        or record_meta.get("v") != 1
+        or record_meta.get("kind") != "static"
+        or record_meta.get("name") != record_name
+    ):
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope record_meta must bind static record name", status=400)
     try:
         if not vault_protected_hd.same_root(current_root_wrap_meta, wrap_meta):
             raise StandardUpgradeError("root_mismatch", "Protected envelope does not match the active Vault root", status=409)
@@ -5018,7 +5059,6 @@ def commit_standard_upgrade(
     user_context: Any = None,
     owner_session_binding: str | None = None,
     cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
-    _before_commit_hook: Any = None,
 ) -> dict[str, Any]:
     """Atomically replace Standard envelopes in place with verified Protected envelopes.
 
@@ -5029,8 +5069,8 @@ def commit_standard_upgrade(
     - Single-row in-place UPDATE preserves id, name, tags, public_meta (incl. TOTP field_types),
       and policy verbatim (incl. always_ask — never weakened).
     - All active grants and pending requests referencing this secret are expired in the same transaction.
-    - Pre-commit verification confirms 0 Standard rows, 0 residual Standard ciphertext fingerprints,
-      0 active grants, and 0 pending requests before recording ``verified_standard_removed: True``.
+    - Pre-commit verification confirms 0 Standard rows, 0 residual decoded Standard ciphertexts,
+      0 active grants, and 0 pending requests before recording ``verified_standard_row_removed: True``.
     """
     owner_ctx = require_instance_owner_access(user_context=user_context)
     if not isinstance(payload, dict) or set(payload) != {"commit_token", "recipient_public_key_sha256", "envelopes"}:
@@ -5100,9 +5140,13 @@ def commit_standard_upgrade(
         if int(consumed.rowcount or 0) != 1:
             raise StandardUpgradeError("commit_used", "This conversion commit token was already used")
 
-        old_fingerprints = {
-            (str(entry["envelope"].ciphertext), str(entry["envelope"].nonce)) for entry in old_entries
-        }
+        old_ciphertexts: set[bytes] = set()
+        for entry in old_entries:
+            raw_old_ct = str(entry["envelope"].ciphertext or "")
+            try:
+                old_ciphertexts.add(base64.b64decode(raw_old_ct, validate=True))
+            except (ValueError, binascii.Error):
+                old_ciphertexts.add(raw_old_ct.encode("utf-8"))
         default_field = _default_field_name(row)
         expected_by_field = {str(entry["field"]): str(entry["name"]) for entry in old_entries}
         old_extra_created_at: dict[str, str] = {}
@@ -5129,7 +5173,7 @@ def commit_standard_upgrade(
                 current_root_wrap_meta=current_root_wrap_meta,
                 record_name=str(record_name),
                 raw_envelope=item.get("envelope"),
-                old_fingerprints=old_fingerprints,
+                old_ciphertexts=old_ciphertexts,
             )
 
         default_sealed = sealed_by_field[default_field]
@@ -5204,11 +5248,12 @@ def commit_standard_upgrade(
         for entry in reloaded_entries:
             env = entry["envelope"]
             expected = sealed_by_field[str(entry["field"])]
+            reloaded_ct_bytes = _decode_canonical_b64(env.ciphertext, min_len=16)
             if (
                 env.ciphertext != expected.ciphertext
                 or env.nonce != expected.nonce
                 or env.wrap_meta != expected.wrap_meta
-                or (env.ciphertext, env.nonce) in old_fingerprints
+                or reloaded_ct_bytes in old_ciphertexts
             ):
                 raise StandardUpgradeError("verification_failed", "Pre-commit verification failed: residual Standard envelope", status=500)
         if active_grant_rows_for_secret(conn, str(row["name"])):
@@ -5226,9 +5271,6 @@ def commit_standard_upgrade(
         if remaining_pending:
             raise StandardUpgradeError("verification_failed", "Pre-commit verification failed: pending request still present", status=500)
 
-        if callable(_before_commit_hook):
-            _before_commit_hook(reloaded)
-
         audit(
             conn,
             "protection-upgraded",
@@ -5237,7 +5279,7 @@ def commit_standard_upgrade(
                 "from": "standard",
                 "to": "protected",
                 "field_count": len(sorted_fields),
-                "verified_standard_removed": True,
+                "verified_standard_row_removed": True,
                 "grants_expired": expired_grants,
                 "requests_expired": expired_requests,
                 "factor_id": commit_row["factor_id"],
@@ -5248,7 +5290,7 @@ def commit_standard_upgrade(
         return {
             "ok": True,
             "secret": _meta_payload(reloaded),
-            "verified_standard_removed": True,
+            "verified_standard_row_removed": True,
             "grants_expired": expired_grants,
             "requests_expired": expired_requests,
             "release_scopes": release_scopes,
@@ -9653,32 +9695,54 @@ def grant_unavailable_reason(
     secret_names: list[str] | set[str],
     session_id: str | None = None,
     purpose: str | None = None,
+    record_names: list[str] | set[str] | None = None,
 ) -> str | None:
-    """Return ``protection_upgraded`` only when this caller's grant expired due to Standard->Protected conversion."""
+    """Return ``protection_upgraded`` only when this caller's grant expired due to Standard->Protected conversion.
+
+    Mirrors ``find_active_grant_for_secrets`` session, subset, and TOTP record-scope predicates
+    so sessionless or partial-scope callers never receive a cross-scope oracle.
+    """
     if not grant_id:
         return None
     requested = {str(name) for name in secret_names if str(name)}
     if not requested:
         return None
-    query = select(vault_grants).where(vault_grants.c.id == grant_id)
-    if session_id is not None:
-        query = query.where(or_(vault_grants.c.session_id.is_(None), vault_grants.c.session_id == session_id))
+    session_filter = (
+        vault_grants.c.session_id.is_(None)
+        if session_id is None
+        else or_(vault_grants.c.session_id.is_(None), vault_grants.c.session_id == session_id)
+    )
+    query = select(vault_grants).where(vault_grants.c.id == grant_id, session_filter)
     if purpose is not None:
         query = query.where(vault_grants.c.purpose == purpose)
     row = conn.execute(query).mappings().first()
     if row is None:
         return None
     members = _loads(row.get("member_snapshot")) or []
-    covered = requested.intersection({str(name) for name in members if isinstance(name, str) and name})
-    if not covered:
+    member_set = {str(name) for name in members if isinstance(name, str) and name}
+    if not requested.issubset(member_set):
         return None
-    protected_hit = conn.execute(
-        select(vault_secrets.c.name).where(
-            vault_secrets.c.name.in_(sorted(covered)),
-            vault_secrets.c.protection == "protected",
-        )
-    ).first()
-    if protected_hit is None:
+    secret_rows = {
+        str(r["name"]): dict(r)
+        for r in conn.execute(
+            select(vault_secrets).where(vault_secrets.c.name.in_(sorted(requested)))
+        ).mappings()
+    }
+    if set(secret_rows) != requested:
+        return None
+    if purpose == "totp" and record_names:
+        requested_records = {str(name) for name in record_names if str(name)}
+        grant_selector = _loads(row.get("source_selector"))
+        covered_records = {
+            rec
+            for srow in secret_rows.values()
+            for rec in scoped_protected_record_names(
+                srow, purpose="totp", source_selector=grant_selector
+            )
+        }
+        if not requested_records.issubset(covered_records):
+            return None
+    if not any(srow.get("protection") == "protected" for srow in secret_rows.values()):
         return None
     upgraded_audit = conn.execute(
         select(vault_audit.c.id)
@@ -9758,6 +9822,7 @@ def resolve_secret_access(
             secret_names={secret_name},
             session_id=effective_session_id,
             purpose=purpose,
+            record_names={record_name} if purpose == "totp" else None,
         )
         result = {"status": "grant_unavailable", "secret": _meta_payload(row), "grant_id": grant_id, "request": None}
         if reason is not None:

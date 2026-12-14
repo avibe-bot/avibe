@@ -79,11 +79,13 @@ const NOT_WHERE_IT_RUNS = new Set([
   'sandbox_integrity_failed', 'sandbox_unreachable', 'sandbox_offline', 'sandbox_build_mismatch', 'sandbox_capability_mismatch', 'build_hash_mismatch',
   'passkey_not_configured', 'passkey_multiple_not_supported', 'parent_value_seal_disabled',
   'policy_downgrade_unavailable', 'protected_hd_unavailable', 'standard_upgrade_unavailable', 'sandbox_curve_unsupported',
+  'authorization_window_timeout', 'sandbox_not_visible',
   'sandbox_browser_required', 'sandbox_entry_unavailable', 'sandbox_browser_unavailable',
 ]);
 const notWhereItRuns = (code: string): boolean =>
   NOT_WHERE_IT_RUNS.has(code) || code.startsWith('invalid_') || code.startsWith('context_')
-  || code.startsWith('policy_context_') || code.endsWith('_invalid');
+  || code.startsWith('policy_context_') || code.startsWith('standard_upgrade_context_')
+  || code.startsWith('upgrade_') || code.endsWith('_invalid');
 
 /**
  * The vault sandbox client reports how each passkey-bearing step ended (`null` for success). In a
