@@ -3238,6 +3238,47 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             session_id,
                             server.generation_id,
                         )
+                        if logical_turn_id:
+                            schedule_start = getattr(
+                                self.controller.session_turns,
+                                "schedule_native_start",
+                                None,
+                            )
+                            if callable(schedule_start) and (
+                                start_attempt_found or not start_attempt_id
+                            ):
+                                restored_context = restored_context_from_poll_info(poll_info)
+                                start_task = schedule_start(
+                                    restored_context,
+                                    backend=self.name,
+                                    runtime_key=f"{poll_info.base_session_id}:{poll_info.working_path}",
+                                    runtime_turn_id=poll_info.opencode_session_id,
+                                )
+                                if start_task is not None:
+                                    await start_task
+                            try:
+                                durable_status = await self._read_durable_turn_status(logical_turn_id)
+                            except Exception:
+                                logger.exception(
+                                    "Failed to verify durable Turn=%s start acceptance before offline delivery; preserving poll",
+                                    logical_turn_id,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
+                            if (
+                                durable_status is not None
+                                and durable_status[0] == "starting"
+                                and durable_status[1] != "accepted"
+                            ):
+                                logger.warning(
+                                    "Deferring offline-completed OpenCode session %s because durable Turn=%s start acceptance is unproven",
+                                    session_id,
+                                    logical_turn_id,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
                         try:
                             await self._poll_loop.settle_restored_readonly_completed(
                                 poll_info,
@@ -3252,6 +3293,27 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             await self._release_binding(binding)
                             self._polls_awaiting_restore.add(session_id)
                             continue
+                        if logical_turn_id:
+                            try:
+                                settled_status = await self._read_durable_turn_status(logical_turn_id)
+                            except Exception:
+                                logger.exception(
+                                    "Failed to confirm durable Turn=%s terminal settlement; preserving poll",
+                                    logical_turn_id,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
+                            if settled_status is not None and settled_status[0] in {"starting", "active"}:
+                                logger.warning(
+                                    "Preserving OpenCode poll %s because durable Turn=%s remained %s after offline settlement",
+                                    session_id,
+                                    logical_turn_id,
+                                    settled_status[0],
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
                         await self._release_binding(binding)
                         self.sessions.remove_active_poll(session_id)
                         continue
@@ -3765,6 +3827,33 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 await self._release_binding(generation_binding)
                 if restoration_ready is not None and not restoration_ready.done():
                     restoration_ready.set_result(False)
+
+    async def _read_durable_turn_status(
+        self,
+        logical_turn_id: str,
+    ) -> tuple[str, str | None] | None:
+        """Read ``(state, start_receipt_outcome)`` for a durable Turn off-loop, or ``None``."""
+
+        if not logical_turn_id:
+            return None
+        session_turns = getattr(self.controller, "session_turns", None)
+        schema_available = getattr(session_turns, "_durable_schema_available", None)
+        sqlite_engine = getattr(session_turns, "_sqlite_engine", None)
+        if not (callable(schema_available) and callable(sqlite_engine)):
+            return None
+        if not schema_available():
+            return None
+
+        def _query() -> tuple[str, str | None] | None:
+            from storage import message_deliveries as delivery_store
+
+            with sqlite_engine().connect() as conn:
+                turn = delivery_store.get_turn(conn, logical_turn_id)
+            if turn is None:
+                return None
+            return str(turn.get("state") or ""), turn.get("start_receipt_outcome")
+
+        return await asyncio.to_thread(_query)
 
     async def _retire_missing_restored_poll(
         self,

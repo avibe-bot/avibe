@@ -1084,3 +1084,119 @@ def test_f3_interrupted_failure_id_scopes_to_turn_or_attempt(
             assert len({fid_1, fid_2, fid_3}) == 3
 
     asyncio.run(_run())
+
+
+def test_f3_offline_completed_reconciles_unaccepted_start_before_retiring_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: When the controller crashed before persisting start acceptance on a
+    durable Turn and the original OpenCode generation completed the reply offline,
+    read-only restoration reconciles start acceptance (without assigning execution
+    ownership to the replacement) before delivering the reply, and preserves the poll
+    if start acceptance or durable terminal settlement cannot be confirmed.
+
+    Regression: Retiring the poll before confirming durable start acceptance and
+    terminal settlement caused _terminalize_durable_turn to reject with
+    start_acceptance_unproven and strand the durable Turn.
+    Gap: Existing offline-completed tests used a stub session_turns without durable
+    start-acceptance or terminal-settlement checks.
+    """
+    rows_desc = [
+        {
+            "id": "msg_done",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 2001, "completed": 2002},
+            "content": [{"type": "text", "text": "Offline answer"}],
+        },
+        {
+            "id": ATTEMPT_MSG_ID,
+            "type": "user",
+            "time": {"created": 2000},
+            "text": "run task",
+            "metadata": {"avibeAttempt": ATTEMPT_ID},
+        },
+    ]
+
+    async def _run() -> None:
+        routes = [
+            ("GET", "/api/session/oc_unacc/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", "/api/session/oc_unacc/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
+            # Case 1: schedule_native_start succeeds and durable Turn transitions starting -> active -> completed.
+            durable_state = {"state": "starting", "start_receipt_outcome": None}
+            start_calls: list[dict[str, Any]] = []
+
+            poll = _make_poll(
+                opencode_session_id="oc_unacc",
+                generation_id="ocg_dead_original",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id="turn_unacc_1",
+            )
+            h = _build_restore_harness({"oc_unacc": poll}, client, monkeypatch)
+
+            def _schedule_start(ctx, *, backend, runtime_key, runtime_turn_id):
+                start_calls.append(
+                    {"ctx": ctx, "backend": backend, "runtime_key": runtime_key, "runtime_turn_id": runtime_turn_id}
+                )
+                durable_state["state"] = "active"
+                durable_state["start_receipt_outcome"] = "accepted"
+                return None
+
+            async def _read_status(_turn_id: str):
+                return (durable_state["state"], durable_state["start_receipt_outcome"])
+
+            async def _emit_and_terminalize(_ctx, txt, **kw):
+                assert durable_state["start_receipt_outcome"] == "accepted"
+                h.results_emitted.append((txt, kw))
+                durable_state["state"] = "completed"
+
+            h.agent.controller.session_turns.schedule_native_start = _schedule_start
+            h.agent._read_durable_turn_status = _read_status  # type: ignore[method-assign]
+            h.agent.emit_result_message = _emit_and_terminalize  # type: ignore[method-assign]
+
+            assert await h.agent.restore_active_polls() == 0
+            assert len(start_calls) == 1
+            assert start_calls[0]["backend"] == "opencode"
+            assert start_calls[0]["runtime_turn_id"] == "oc_unacc"
+            assert [txt for txt, _ in h.results_emitted] == ["Offline answer"]
+            assert h.removed == ["oc_unacc"]
+            assert poll.processing_indicator["opencode_generation_id"] == "ocg_dead_original"
+            assert h.marked_active == []
+            assert h.agent._steering_states == {}
+
+            # Case 2: start acceptance stays unproven -> defers without delivering or deleting poll.
+            poll2 = _make_poll(
+                opencode_session_id="oc_unacc",
+                generation_id="ocg_dead_original",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id="turn_unacc_2",
+            )
+            h2 = _build_restore_harness({"oc_unacc": poll2}, client, monkeypatch)
+            h2.agent.controller.session_turns.schedule_native_start = lambda *_a, **_k: None
+            h2.agent._read_durable_turn_status = AsyncMock(return_value=("starting", None))  # type: ignore[method-assign]
+
+            assert await h2.agent.restore_active_polls() == 0
+            assert h2.results_emitted == []
+            assert h2.removed == []
+            assert h2.agent._polls_awaiting_restore == {"oc_unacc"}
+
+            # Case 3: durable Turn remains active after delivery -> poll is preserved instead of deleted.
+            poll3 = _make_poll(
+                opencode_session_id="oc_unacc",
+                generation_id="ocg_dead_original",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id="turn_unacc_3",
+            )
+            h3 = _build_restore_harness({"oc_unacc": poll3}, client, monkeypatch)
+            h3.agent.controller.session_turns.schedule_native_start = lambda *_a, **_k: None
+            h3.agent._read_durable_turn_status = AsyncMock(return_value=("active", "accepted"))  # type: ignore[method-assign]
+
+            assert await h3.agent.restore_active_polls() == 0
+            assert [txt for txt, _ in h3.results_emitted] == ["Offline answer"]
+            assert h3.removed == []
+            assert h3.agent._polls_awaiting_restore == {"oc_unacc"}
+
+    asyncio.run(_run())
