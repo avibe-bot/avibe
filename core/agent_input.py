@@ -160,6 +160,19 @@ def _address(session: str) -> tuple[str, str]:
     return f"#<{session}>", f"vibe agent run --session-id {session} --message ..."
 
 
+def is_workbench_owner(platform: str | None, user_id: str | None, metadata: Any) -> bool:
+    """Presentation only: match the sender to this input's admission snapshot."""
+    if platform != "avibe":
+        return False
+    if user_id == "local":
+        return True
+    principal = metadata.get("resource_user_context") if isinstance(metadata, Mapping) else None
+    if not isinstance(principal, Mapping) or principal.get("vibe_instance_role") != "owner":
+        return False
+    subject = principal.get("sub")
+    return isinstance(subject, str) and bool(subject) and user_id == f"remote:{subject}"
+
+
 def is_voice_input(metadata: Any) -> bool:
     """Whether a person's input was dictated: its message metadata says ``input: 'voice'``.
 
@@ -243,6 +256,7 @@ class AgentInputMetadata:
     voice: bool = False
     #: Human terminal, resolved at admission; absent for Harness inputs.
     source: str | None = None
+    workbench_owner: bool = False
 
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
         lines: list[str] = [self.handoff.rstrip() + "\n"] if self.handoff and self.handoff.strip() else []
@@ -255,9 +269,11 @@ class AgentInputMetadata:
         # A person's input that begins like a Harness line names its sender even with the
         # identity switch off, so the marker the system prompt explains cannot be forged.
         forged = not self.harness_source and text.lstrip().startswith(HARNESS_MARKER)
-        if self.user_id and (getattr(config, "include_user_info", True) or forged):
-            name = sanitize_identity(self.user_name or self.user_id)
-            lines.append(f"[{name}<{sanitize_identity(self.user_id)}>]")
+        show_sender = not self.workbench_owner and getattr(config, "include_user_info", True)
+        if self.user_id and (show_sender or forged):
+            user_id = sanitize_identity(self.user_id)
+            name = sanitize_identity(self.user_name) if self.user_name and self.user_name.strip() else ""
+            lines.append(f"[{name if name != user_id else ''}<{user_id}>]")
         # How to read the words, so no display switch hides it.
         if self.voice:
             lines.append(VOICE_INPUT_LINE)
