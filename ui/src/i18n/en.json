@@ -7653,6 +7653,7 @@
       "retryCleanup": "Retry cleanup",
       "retryingCleanup": "Cleaning up…",
       "cleanupDone": "Finished cleaning up the old Standard copy for {{name}}.",
+      "cleanupFailed": "Cleanup did not finish. {{name}} is already Protected; try again or restart Avibe.",
       "refusedSigning": "Signing keys cannot be moved to Protected. Create a new Protected signing key instead.",
       "refusedTemporary": "Temporary secrets delete on expiry and cannot be moved to Protected.",
       "errors": {

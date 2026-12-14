@@ -1318,7 +1318,7 @@ export const VaultsPage: React.FC = () => {
               ...prev,
               busy: false,
               cleanupIncomplete: true,
-              error: vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed')),
+              error: vaultErrorMessage(t, err, t('vaults.standardUpgrade.cleanupFailed', { name: active.secret.name })),
             }
           : prev,
       );

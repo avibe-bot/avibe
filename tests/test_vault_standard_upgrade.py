@@ -1107,6 +1107,54 @@ def test_rejects_unreconciled_legacy_record_setup_preserved_after_member_create_
         assert err.value.code == "vault_standard_upgrade_factor_unavailable"
 
 
+def test_standard_upgrade_rebox_passkey_assertion_replay_returns_authz_used(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+    cred, factor_id = _setup_durable_passkey()
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn, name="REPLAY_TARGET", kind="static", protection="standard", sealed=_std_sealed("REPLAY_TARGET")
+        )
+    ch = api.create_vault_standard_upgrade_challenge(
+        "REPLAY_TARGET", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN
+    )
+    payload = _upgrade_assertion_payload(ch["context"], cred, factor_id)
+    first = api.rebox_vault_standard_upgrade(
+        "REPLAY_TARGET",
+        payload,
+        origin=ORIGIN,
+        owner_session_binding="local:owner",
+    )
+    assert first["ok"] is True
+
+    with pytest.raises(api.VaultApiError) as err:
+        api.rebox_vault_standard_upgrade(
+            "REPLAY_TARGET",
+            payload,
+            origin=ORIGIN,
+            owner_session_binding="local:owner",
+        )
+    assert err.value.code == "vault_standard_upgrade_authz_used"
+
+
+def test_standard_upgrade_wal_cleanup_rejects_unconverted_and_missing_targets(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn, name="STILL_STANDARD", kind="static", protection="standard", sealed=_std_sealed("STILL_STANDARD")
+        )
+    with pytest.raises(api.VaultApiError) as missing_err:
+        api.cleanup_vault_standard_upgrade_wal("DOES_NOT_EXIST")
+    assert missing_err.value.status == 404
+    assert missing_err.value.code == "secret_not_found"
+
+    with pytest.raises(api.VaultApiError) as std_err:
+        api.cleanup_vault_standard_upgrade_wal("STILL_STANDARD")
+    assert std_err.value.status == 409
+    assert std_err.value.code == "vault_standard_upgrade_not_protected"
+
+
 def test_standard_upgrade_backend_i18n_keys_resolve_in_en_and_zh():
     from vibe.i18n import t
 

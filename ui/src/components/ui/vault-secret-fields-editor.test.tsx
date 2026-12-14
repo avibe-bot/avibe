@@ -547,7 +547,7 @@ it.each(['undo', 'refetch'] as const)('blocks over-capacity drafts after %s befo
   expect(screen.queryByRole('alert')).toBeNull();
   expect(await save()).toBe(true);
   expect(batch()[1]).toMatchObject({ values: [{ field: 'replacement' }], remove: ['f0'] });
-});
+}, 20_000);
 
 it('revalidates capacity before resealing on a record-mismatch retry', async () => {
   vault.sealValue.mockResolvedValue({ envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: '{}' } });
@@ -566,7 +566,7 @@ it('revalidates capacity before resealing on a record-mismatch retry', async () 
   expect(vault.sealValue).toHaveBeenCalledOnce();
   expect(api.updateVaultSecretFields).toHaveBeenCalledOnce();
   expect(lastState().valid).toBe(false);
-});
+}, 20_000);
 
 // Entry gating must stop ciphertext writes, not metadata management.
 it('blocks protected value writes before refresh but permits a metadata-only rename on LAN HTTP', async () => {

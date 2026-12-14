@@ -4552,18 +4552,48 @@ def cleanup_vault_standard_upgrade_wal(
     user_context: Any = None,
 ) -> dict:
     """Retry SQLite WAL checkpoint truncation after a Standard->Protected conversion."""
+    from sqlalchemy import text
+
     from storage import vault_service
 
     try:
         vault_service.require_instance_owner_access(user_context=user_context)
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
-    _ = name
-    completed = _truncate_vault_wal(_vault_engine())
+    engine = _vault_engine()
+    try:
+        with engine.connect() as conn:
+            meta = vault_service.get_secret_meta(conn, name, user_context=user_context)
+            if meta is None:
+                raise VaultApiError("secret not found", code="secret_not_found", status=404)
+            if str(meta.get("protection") or "") != "protected":
+                raise VaultApiError(
+                    "secret is not protected",
+                    code="vault_standard_upgrade_not_protected",
+                    status=409,
+                )
+            remaining_standard = int(
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM vault_secrets WHERE name = :name AND protection != 'protected'"
+                    ),
+                    {"name": str(meta["name"])},
+                ).scalar()
+                or 0
+            )
+    except vault_service.SecretNotFoundError as exc:
+        raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
+    except vault_service.InvalidRequestError as exc:
+        raise VaultApiError(str(exc), code="invalid_request", status=400) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+
+    completed = _truncate_vault_wal(engine)
+    verified_removed = completed and remaining_standard == 0
     return {
         "ok": True,
         "wal_checkpoint_completed": completed,
-        "verified_standard_removed": completed,
+        "verified_standard_removed": verified_removed,
     }
 
 
