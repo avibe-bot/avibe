@@ -682,3 +682,48 @@ def test_migrated_runtime_callers_reuse_cached_engine_without_leaking_or_disposi
         assert sqlite_db._cached_engines == {}
         asyncio.run(locked_live.close())
     assert sqlite_db._cached_engines == {}
+
+
+def test_chat_discovery_engine_scope_reuses_symlinked_cached_engine_under_ships_v1(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """chat_discovery passes the unresolved path to sqlite_engine_scope so SHIPS_V1 symlink layouts share 1 RW pool."""
+    from core import chat_discovery, device_channel_release
+    from storage.importer import ensure_sqlite_state
+
+    state_dir = tmp_path / "state"
+    device_home = tmp_path / "device_home"
+    state_dir.mkdir()
+    device_home.mkdir()
+    real_db = device_home / "vibe.sqlite"
+    run_migrations(real_db)
+    link_db = state_dir / "vibe.sqlite"
+    link_db.symlink_to(real_db)
+
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    monkeypatch.setattr("config.paths.get_state_dir", lambda: state_dir)
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: link_db)
+    ensure_sqlite_state(db_path=link_db, state_dir=state_dir)
+    sqlite_db.dispose_cached_sqlite_engines()
+
+    try:
+        rw_engine = sqlite_db.get_cached_sqlite_engine()
+        expected_key = (link_db.expanduser().absolute(), False, True, False)
+        assert list(sqlite_db._cached_engines.keys()) == [expected_key]
+        assert sqlite_db._cached_bindings[expected_key].original == link_db.expanduser().absolute()
+
+        # Both default (db_path=None) and explicit symlink path must hit the single bound RW engine.
+        chat_discovery.set_state_meta("symlink.test", {"ok": True})
+        assert chat_discovery.get_state_meta("symlink.test") == {"ok": True}
+        assert chat_discovery.get_state_meta("symlink.test", db_path=link_db) == {"ok": True}
+        assert chat_discovery.list_chats("telegram") == []
+
+        assert list(sqlite_db._cached_engines.keys()) == [expected_key]
+        assert sqlite_db._cached_engines[expected_key] is rw_engine
+        assert sqlite_db._cached_bindings[expected_key].original == link_db.expanduser().absolute()
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines(link_db)
+
+    assert sqlite_db._cached_engines == {}
+    assert sqlite_db._cached_bindings == {}

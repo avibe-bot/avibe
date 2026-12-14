@@ -186,7 +186,8 @@ def _engine(db_path: Path | None = None):
 
 @contextmanager
 def _engine_scope(db_path: Path | None = None) -> Iterator[Engine]:
-    with sqlite_engine_scope(_ensure_sqlite(db_path)) as engine:
+    _ensure_sqlite(db_path)
+    with sqlite_engine_scope(db_path) as engine:
         yield engine
 
 
