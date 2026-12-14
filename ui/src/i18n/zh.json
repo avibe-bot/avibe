@@ -5759,7 +5759,7 @@
     "includeTimeInfo": "携带时间信息",
     "includeTimeInfoHint": "在发给 Agent 的消息前添加当前本地时间（精确到秒，包含 UTC 时区偏移）",
     "includeUserInfo": "携带用户信息",
-    "includeUserInfoHint": "在发给 Agent 的消息前添加 [用户名<用户ID>]",
+    "includeUserInfoHint": "在发给 Agent 的消息前标明发送者，格式为 [用户名<用户ID>]。你本人在这台 Avibe 的网页或 App 中发送的消息不加标注。",
     "replyEnhancements": "快捷回复按钮",
     "replyEnhancementsHint": "允许 Agent 在结果消息末尾添加可点击的快捷回复按钮",
     "agentProgressStyle": "进度显示（Slack/Discord/飞书）",

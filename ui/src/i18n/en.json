@@ -5759,7 +5759,7 @@
     "includeTimeInfo": "Include Current Time",
     "includeTimeInfoHint": "Prepend the current local time, including seconds and UTC offset, to messages sent to agents",
     "includeUserInfo": "Include User Info",
-    "includeUserInfoHint": "Prepend [username<user_id>] to messages sent to agents",
+    "includeUserInfoHint": "Label each message with its sender, as [username<user_id>]. Messages you send yourself from this Avibe's Web or app are not labeled.",
     "replyEnhancements": "Quick-reply Buttons",
     "replyEnhancementsHint": "Allow agents to add clickable quick-reply buttons at the end of result messages",
     "agentProgressStyle": "Progress display (Slack/Discord/Lark)",
