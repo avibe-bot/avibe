@@ -73,7 +73,7 @@ const page = (name: string, title: string, status: Status, size: Size, more: Par
   ...more,
 });
 
-const list = (name: string, title: string, size: Size, status: Status = installed()): FrameSpec => ({
+const list = (name: string, title: string, size: Size, status: Status = installed({ paired: true, binding })): FrameSpec => ({
   ...page(name, title, status, size),
   route: EXPERIMENTAL_PATH,
 });

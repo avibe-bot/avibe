@@ -27,12 +27,11 @@ const DIGITS = 6;
 
 type Installed = Extract<VoiceboxStatus, { installed: true }>;
 
-/** The row on the Experimental list, with the voice hardware switch. Owners only (the caller
- *  decides). Off stops the connection point and hides the page; the plugin and pairings stay. */
+/** The Owner-only row on the Experimental list. A pairing is the list-level "On" state; opening
+ *  the row only navigates to the page and never changes the connection point or feature state. */
 export function VoiceboxExperimentRow() {
   const { t } = useTranslation();
   const [status, setStatus] = useState<VoiceboxStatus | null>(null);
-  const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let live = true;
@@ -40,46 +39,32 @@ export function VoiceboxExperimentRow() {
     return () => { live = false; };
   }, []);
   const unsupported = status?.plugin.state === 'unsupported';
-  const enabled = Boolean(status?.enabled) && !unsupported;
-  const toggle = () => {
-    if (!status || saving) return;
-    setSaving(true);
-    setFailed(false);
-    voiceboxApi.setEnabled(!status.enabled)
-      .then(setStatus, () => setFailed(true))
-      .finally(() => setSaving(false));
-  };
+  const paired = status?.installed === true && status.paired;
   return (
-    <div data-experiment="voicebox" className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5">
+    <Link
+      to={VOICEBOX_PATH}
+      data-experiment="voicebox"
+      aria-busy={status === null && !failed}
+      className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 hover:bg-surface-wash md:px-5"
+    >
       <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
         <Cpu aria-hidden className="size-4 text-mint-ink" />
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-1">
-        <span className="flex flex-wrap items-center gap-2 text-[14px] font-semibold text-foreground">
-          {t('settings.experimental.voicebox.title')}
-          {enabled && <Badge variant="success" className="font-mono">{t('settings.experimental.voicebox.switch.on')}</Badge>}
+        <span className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.voicebox.title')}</span>
+          {paired && <Badge variant="success" className="font-mono">{t('settings.experimental.voicebox.paired.on')}</Badge>}
         </span>
         <span className="text-[12px] leading-relaxed text-muted">
-          {unsupported ? t('settings.experimental.voicebox.switch.unsupported') : t('settings.experimental.voicebox.summary')}
+          {unsupported ? t('settings.experimental.voicebox.row.unsupported') : t('settings.experimental.voicebox.summary')}
         </span>
-        {failed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.voicebox.switch.failed')}</span>}
+        {status === null && !failed && (
+          <span role="status" className="text-[12px] text-muted">{t('settings.experimental.voicebox.row.loading')}</span>
+        )}
+        {failed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.voicebox.row.loadFailed')}</span>}
       </span>
-      <ToggleSwitch
-        enabled={enabled}
-        disabled={status === null || saving || unsupported}
-        onClick={toggle}
-        label={t('settings.experimental.voicebox.switch.label')}
-      />
-      {enabled && (
-        <Link
-          to={VOICEBOX_PATH}
-          aria-label={t('settings.experimental.voicebox.switch.open')}
-          className="grid size-8 place-items-center rounded-md text-muted hover:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <ChevronRight aria-hidden className="size-4" />
-        </Link>
-      )}
-    </div>
+      <ChevronRight aria-hidden className="size-4 shrink-0 text-muted" />
+    </Link>
   );
 }
 

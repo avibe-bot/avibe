@@ -4066,7 +4066,7 @@
       },
       "voicebox": {
         "title": "语音硬件设备",
-        "summary": "用支持语音对话的硬件设备和AI伙伴聊天",
+        "summary": "用支持语音对话的硬件设备和 AI 伙伴聊天。",
         "subtitle": "把一台支持语音对话的硬件设备配对到这台电脑，用它和 AI 伙伴说话。",
         "pair": {
           "title": "配对设备",
@@ -4168,13 +4168,14 @@
           "listenerStillRunning": "连接点没能停下，所以什么都没改。请重试；如果一直这样，重启 Avibe。"
         },
         "switch": {
-          "on": "已开启",
           "label": "开启语音硬件",
-          "open": "打开语音硬件设置",
-          "unsupported": "需要在 macOS 或 Linux 电脑上运行 Avibe。这台电脑是 Windows。",
-          "failed": "没能切换，请重试。",
           "title": "开启语音硬件",
           "description": "开启后，在这一页装好语音硬件插件，再把设备配对到这台电脑。不用打开终端。"
+        },
+        "row": {
+          "loading": "正在读取状态…",
+          "loadFailed": "状态读取失败，打开语音硬件设置后可重试。",
+          "unsupported": "需要在 macOS 或 Linux 电脑上运行 Avibe。这台电脑是 Windows。"
         },
         "model": {
           "label": "硬件型号"

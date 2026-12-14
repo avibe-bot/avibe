@@ -4168,13 +4168,14 @@
           "listenerStillRunning": "The connection point did not stop, so nothing was changed. Try again; if it keeps happening, restart Avibe."
         },
         "switch": {
-          "on": "On",
           "label": "Turn on voice hardware",
-          "open": "Open voice hardware",
-          "unsupported": "Needs Avibe running on macOS or Linux. This computer runs Windows.",
-          "failed": "Couldn't switch it. Try again.",
           "title": "Turn on voice hardware",
           "description": "Once on, install the voice hardware plugin on this page, then pair your device with this computer. No terminal needed."
+        },
+        "row": {
+          "loading": "Loading status…",
+          "loadFailed": "Couldn’t load status. Open voice hardware settings to try again.",
+          "unsupported": "Needs Avibe running on macOS or Linux. This computer runs Windows."
         },
         "model": {
           "label": "Hardware model"
