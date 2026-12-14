@@ -32,6 +32,19 @@ from vibe.opencode_config import (
 )
 
 from .caller_context import PLUGIN_SOURCE, server_environment
+from .v2_client import (
+    PROTOCOL_V1,
+    PROTOCOL_V2,
+    SUPPORTED_PROTOCOLS,
+    V2_PLUGIN_SOURCE,
+    OpenCodeUnsupportedProtocolError,
+    OpenCodeV2HubUnsupportedError,
+    OpenCodeV2ServerClient,
+    protocol_for_version,
+    read_generation_auth_secret,
+    v2_credential_metadata_digest,
+    v2_generation_ready_dir,
+)
 from vibe.desktop_runtime import desktop_caller_provenance
 
 from .server import (
@@ -43,6 +56,7 @@ from .server import (
     StopOutcome,
     adopt_recorded_generations,
     apply_resource_governance,
+    generation_records_dir,
     own_generation,
     start_generation,
     stop_generation,
@@ -205,6 +219,12 @@ def _binary_version(inputs: OpenCodeLaunchInputs) -> Optional[str]:
 def compute_launch_spec(inputs: OpenCodeLaunchInputs, overlay: Any | None) -> OpenCodeLaunchSpec:
     """The launch spec of one launch: a pure function of its inputs and overlay."""
 
+    binary_version = _binary_version(inputs)
+    protocol = protocol_for_version(binary_version, allow_unknown_as_v1=True)
+    if protocol == PROTOCOL_V2 and overlay is not None:
+        raise OpenCodeV2HubUnsupportedError(
+            "Model Hub routing is currently unavailable for OpenCode 2.x; disable Model Hub routing or use OpenCode 1.x."
+        )
     overlay_hash: Optional[str] = None
     provider_ids: tuple[str, ...] = ()
     file_content: Optional[bytes] = None
@@ -222,29 +242,33 @@ def compute_launch_spec(inputs: OpenCodeLaunchInputs, overlay: Any | None) -> Op
         if not isinstance(content, (bytes, str)):
             raise RuntimeError("Model Hub OpenCode overlay content is unavailable")
         file_content = content.encode() if isinstance(content, str) else content
-        inline_content = managed_opencode_runtime_config_content(content, opencode_version=_binary_version(inputs))
+        inline_content = managed_opencode_runtime_config_content(content, opencode_version=binary_version)
         overlay_hash = str(overlay.content_hash)
         if hashlib.sha256(file_content).hexdigest() != overlay_hash:
             raise RuntimeError("Model Hub OpenCode overlay content hash changed")
-    digest = _digest(
-        {
-            "schema": _LAUNCH_SPEC_SCHEMA,
-            "binary": inputs.binary_identity,
-            "model_hub_overlay": overlay_hash,
-            "model_hub_overlay_provider_ids": list(provider_ids),
-            # Constants of this Avibe build.
-            "policy": _MANAGED_RUNTIME_POLICY_REVISION,
-            "plugin": hashlib.sha256(PLUGIN_SOURCE.encode()).hexdigest(),
-            "caller_context_path": inputs.caller_context_path,
-            "user_config": inputs.user_config,
-            "credentials": inputs.credentials,
-            "renew_epoch": inputs.renew_epoch,
-        }
-    )
+    plugin_source = V2_PLUGIN_SOURCE if protocol == PROTOCOL_V2 else PLUGIN_SOURCE
+    spec_payload: dict[str, Any] = {
+        "schema": _LAUNCH_SPEC_SCHEMA,
+        "protocol": protocol,
+        "binary": inputs.binary_identity,
+        "model_hub_overlay": overlay_hash,
+        "model_hub_overlay_provider_ids": list(provider_ids),
+        # Constants of this Avibe build.
+        "policy": _MANAGED_RUNTIME_POLICY_REVISION,
+        "plugin": hashlib.sha256(plugin_source.encode()).hexdigest(),
+        "caller_context_path": inputs.caller_context_path,
+        "user_config": inputs.user_config,
+        "credentials": inputs.credentials,
+        "renew_epoch": inputs.renew_epoch,
+    }
+    if protocol == PROTOCOL_V2:
+        spec_payload["v2_credentials"] = v2_credential_metadata_digest()
+    digest = _digest(spec_payload)
     return OpenCodeLaunchSpec(
         digest=digest,
         binary=inputs.executable,
-        binary_version=_binary_version(inputs),
+        binary_version=binary_version,
+        protocol=protocol,
         overlay_hash=overlay_hash,
         overlay_provider_ids=provider_ids,
         overlay_file_content=file_content,
@@ -740,21 +764,54 @@ async def lease_opencode_server(
             str(body.get("detail") or ""),
         )
     lease_id = str(body["lease_id"])
+    generation_id = body.get("generation_id") if isinstance(body.get("generation_id"), str) else None
+    raw_protocol = body.get("protocol")
+    protocol = raw_protocol if isinstance(raw_protocol, str) and raw_protocol in SUPPORTED_PROTOCOLS else PROTOCOL_V1
+    auth_secret: Optional[str] = None
+    plugin_ready_dir: Optional[Path] = None
+    if protocol == PROTOCOL_V2:
+        records_dir = generation_records_dir()
+        auth_secret = (
+            read_generation_auth_secret(records_dir, generation_id)
+            if generation_id
+            else None
+        )
+        if not auth_secret:
+            try:
+                await internal_client.release_opencode_generation_lease(lease_id)
+            except Exception:
+                logger.debug("Could not release unreadable OpenCode V2 lease %s", lease_id, exc_info=True)
+            raise OpenCodeRuntimeUnavailableError(
+                "opencode_auth_unavailable",
+                "OpenCode 2.x generation authentication secret is unavailable",
+            )
+        plugin_ready_dir = v2_generation_ready_dir(records_dir, generation_id)
     request_timeout = body.get("request_timeout_seconds")
-    server = OpenCodeServerClient(
-        str(body["base_url"]),
-        # Bounded, so every request it starts ends before its lease does.
-        request_timeout_seconds=(
-            request_timeout
-            if isinstance(request_timeout, int)
-            and not isinstance(request_timeout, bool)
-            and 0 < request_timeout <= LEASED_REQUEST_TIMEOUT_SECONDS
-            else LEASED_REQUEST_TIMEOUT_SECONDS
-        ),
-        model_hub_provider_ids=tuple(
-            item for item in body.get("model_hub_provider_ids") or () if isinstance(item, str) and item
-        ),
+    bounded_timeout = (
+        request_timeout
+        if isinstance(request_timeout, int)
+        and not isinstance(request_timeout, bool)
+        and 0 < request_timeout <= LEASED_REQUEST_TIMEOUT_SECONDS
+        else LEASED_REQUEST_TIMEOUT_SECONDS
     )
+    provider_ids = tuple(
+        item for item in body.get("model_hub_provider_ids") or () if isinstance(item, str) and item
+    )
+    if protocol == PROTOCOL_V2:
+        server: OpenCodeServerClient = OpenCodeV2ServerClient(
+            str(body["base_url"]),
+            request_timeout_seconds=bounded_timeout,
+            model_hub_provider_ids=provider_ids,
+            auth_secret=auth_secret,
+            generation_id=generation_id,
+            plugin_ready_dir=plugin_ready_dir,
+        )
+    else:
+        server = OpenCodeServerClient(
+            str(body["base_url"]),
+            request_timeout_seconds=bounded_timeout,
+            model_hub_provider_ids=provider_ids,
+        )
     server.lease_expires_at = requested_at + lease_seconds
 
     async def _release_remote() -> None:

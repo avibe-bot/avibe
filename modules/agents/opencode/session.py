@@ -20,6 +20,14 @@ from modules.agents.base import AgentRequest, BaseAgent
 from vibe.message_identity import is_input_turn
 
 from .server import OpenCodeServerClient
+from .v2_client import (
+    PROTOCOL_V1,
+    PROTOCOL_V2,
+    OpenCodeForkBoundaryUnavailableError,
+    OpenCodeHistoryContinuityError,
+)
+
+OPENCODE_CONTINUITY_MARKER = "opencode_continuity"
 
 
 class OpenCodeResumeUnavailableError(RuntimeError):
@@ -243,23 +251,48 @@ class OpenCodeSessionManager:
                 )
                 return True, None
             if getattr(source_state, "has_messages_after_anchor", False) and not anchor_is_running_input:
-                point = self._current_running_fork_point(source_session_id)
+                point = await asyncio.to_thread(
+                    self._current_running_fork_point,
+                    source_session_id,
+                    protocol=getattr(server, "protocol", None),
+                )
                 if point.available:
-                    return True, point.message_id
+                    return (False, None) if point.empty_history else (True, point.message_id)
             return True, message_id
-        point = self._current_running_fork_point(source_session_id)
+        point = await asyncio.to_thread(
+            self._current_running_fork_point,
+            source_session_id,
+            protocol=getattr(server, "protocol", None),
+        )
         if point.available:
-            return True, point.message_id
+            return (False, None) if point.empty_history else (True, point.message_id)
+        if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
+            source_state = fork_source_state(fork)
+            if source_state.anchor_is_terminal_agent_output or (
+                source_state.has_terminal_agent_output_after_anchor
+                and not is_input_turn(
+                    getattr(source_state, "anchor_author", None),
+                    getattr(source_state, "anchor_type", None),
+                )
+            ):
+                return True, None
+            raise OpenCodeForkBoundaryUnavailableError(source_session_id)
         logger.warning(
             "OpenCode running fork for %s has no persisted fork point; preserving source history",
             source_session_id,
         )
         return True, None
 
-    def _current_running_fork_point(self, source_session_id: str):
+    def _current_running_fork_point(
+        self,
+        source_session_id: str,
+        *,
+        protocol: Optional[str] = None,
+    ):
         return OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(
             source_session_id,
             include_completed_assistant_tail=False,
+            protocol=protocol,
         )
 
     def ensure_agent_session_id(self, request: AgentRequest, session_anchor: str) -> Optional[str]:
@@ -481,6 +514,9 @@ class OpenCodeSessionManager:
             fork = pending_native_fork(request.context, self._agent_name)
             try:
                 if fork:
+                    wait_mig = getattr(server, "wait_for_migration", None)
+                    if callable(wait_mig):
+                        await wait_mig()
                     fork_source = str(fork.get("source_native_session_id") or "").strip()
                     should_fork, message_id = await self._resolve_running_fork_point(
                         server,
@@ -514,11 +550,16 @@ class OpenCodeSessionManager:
                         )
                     else:
                         logger.info(f"Created OpenCode session {session_id} for {request.base_session_id}")
+            except (OpenCodeForkBoundaryUnavailableError, OpenCodeHistoryContinuityError):
+                raise
             except Exception as e:
                 logger.error(f"Failed to create OpenCode session: {e}", exc_info=True)
                 return None
             return session_id
 
+        wait_mig = getattr(server, "wait_for_migration", None)
+        if callable(wait_mig):
+            await wait_mig()
         # raise_on_error=True so a transport/connection failure propagates as a
         # transient server error (handled by the normal error path) rather than
         # being mislabeled as expiry — only a genuine "not found" (None) is
@@ -533,3 +574,94 @@ class OpenCodeSessionManager:
         # decision: no silent fallbacks). A fresh session is only created when
         # there was NO prior mapping (handled above).
         raise OpenCodeResumeUnavailableError(session_id)
+
+
+def read_continuity_checkpoint(
+    sessions: Any,
+    agent_session_id: Optional[str],
+    native_session_id: str,
+    *,
+    backend: str = "opencode",
+) -> Optional[Dict[str, Any]]:
+    if not agent_session_id or not native_session_id:
+        return None
+    getter = getattr(sessions, "get_agent_session_runtime_marker", None)
+    if not callable(getter):
+        return None
+    marker = getter(agent_session_id, backend, native_session_id, OPENCODE_CONTINUITY_MARKER)
+    if not isinstance(marker, dict):
+        return None
+    if str(marker.get("native_session_id") or "") != native_session_id:
+        return None
+    return marker
+
+
+def write_continuity_checkpoint(
+    sessions: Any,
+    agent_session_id: Optional[str],
+    native_session_id: str,
+    *,
+    protocol: str,
+    last_completed_message_id: str,
+    backend: str = "opencode",
+) -> None:
+    if not agent_session_id or not native_session_id or not last_completed_message_id:
+        return
+    setter = getattr(sessions, "set_agent_session_runtime_marker", None)
+    if not callable(setter):
+        return
+    existing = read_continuity_checkpoint(sessions, agent_session_id, native_session_id, backend=backend)
+    if isinstance(existing, dict):
+        # Never allow a late V1 settlement to downgrade a newer V2 checkpoint.
+        if existing.get("protocol") == PROTOCOL_V2 and protocol == PROTOCOL_V1:
+            return
+        turn_seq = int(existing.get("turn_seq") or 0) + 1
+    else:
+        turn_seq = 1
+    setter(
+        agent_session_id,
+        backend,
+        native_session_id,
+        OPENCODE_CONTINUITY_MARKER,
+        {
+            "native_session_id": native_session_id,
+            "protocol": protocol,
+            "last_completed_message_id": last_completed_message_id,
+            "turn_seq": turn_seq,
+        },
+    )
+
+
+def verify_session_continuity(
+    sessions: Any,
+    agent_session_id: Optional[str],
+    native_session_id: str,
+    server: Any,
+    messages: list[Dict[str, Any]],
+    *,
+    backend: str = "opencode",
+) -> None:
+    checkpoint = read_continuity_checkpoint(sessions, agent_session_id, native_session_id, backend=backend)
+    if not checkpoint:
+        return
+    expected_id = str(checkpoint.get("last_completed_message_id") or "").strip()
+    if not expected_id:
+        return
+    present_ids = {
+        str((msg.get("info") or {}).get("id") or "")
+        for msg in messages
+        if isinstance(msg, dict)
+    }
+    if expected_id in present_ids:
+        return
+    saved_protocol = str(checkpoint.get("protocol") or PROTOCOL_V1)
+    current_protocol = getattr(server, "protocol", PROTOCOL_V1)
+    if saved_protocol == PROTOCOL_V2 and current_protocol == PROTOCOL_V1:
+        raise OpenCodeHistoryContinuityError(
+            "downgrade",
+            f"Session {native_session_id} has OpenCode 2.x history ({expected_id}) not visible in OpenCode 1.x.",
+        )
+    raise OpenCodeHistoryContinuityError(
+        "missing_history",
+        f"Expected saved message {expected_id} is missing from OpenCode session {native_session_id}.",
+    )

@@ -21,7 +21,7 @@ from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
 from .message_processor import is_empty_terminal_opencode_message
-from .server import OpenCodeGeneration
+from .server import OpenCodeGeneration, list_session_messages
 
 logger = logging.getLogger(__name__)
 
@@ -515,9 +515,11 @@ class OpenCodePollLoop:
         while True:
             poll_iter += 1
             try:
-                messages = await server.list_messages(
-                    session_id=session_id,
-                    directory=request.working_path,
+                messages = await list_session_messages(
+                    server,
+                    session_id,
+                    request.working_path,
+                    stop_at_ids=baseline_message_ids or None,
                 )
                 poll_failures = 0
                 if poll_iter % 5 == 0:
@@ -688,6 +690,13 @@ class OpenCodePollLoop:
                             last_message,
                             emitted_assistant_messages,
                         )
+                        record_checkpoint = getattr(self._agent, "_record_continuity_checkpoint", None)
+                        if callable(record_checkpoint):
+                            agent_session_id = (
+                                self._agent._session_manager.get_agent_session_id(request.base_session_id)
+                                or str((request.context.platform_specific or {}).get("agent_session_id") or "")
+                            )
+                            record_checkpoint(agent_session_id or None, session_id, server, last_id)
                         if not final_text and not msg_error:
                             logger.warning(
                                 "Last message %s has no text parts (finish=%s); "
@@ -747,9 +756,11 @@ class OpenCodePollLoop:
             while True:
                 poll_iter += 1
                 try:
-                    messages = await server.list_messages(
-                        session_id=session_id,
-                        directory=poll_info.working_path,
+                    messages = await list_session_messages(
+                        server,
+                        session_id,
+                        poll_info.working_path,
+                        stop_at_ids=baseline_message_ids or None,
                     )
                     poll_failures = 0
                     if poll_iter % 5 == 0:
@@ -844,15 +855,16 @@ class OpenCodePollLoop:
                             "write",
                             "edit",
                             "bash",
+                            "shell",
                             "glob",
                             "grep",
                         ):
                             tool_summary = f"`{tool_name}`"
-                            if tool_name == "bash":
+                            if tool_name in ("bash", "shell"):
                                 cmd = tool_input.get("command", "")
                                 if cmd:
                                     cmd_preview = cmd[:50] + "..." if len(cmd) > 50 else cmd
-                                    tool_summary = f"`bash`: `{cmd_preview}`"
+                                    tool_summary = f"`{tool_name}`: `{cmd_preview}`"
                             elif tool_name in ("read", "write", "edit"):
                                 path = tool_input.get("file_path") or tool_input.get("path", "")
                                 if path:
@@ -930,6 +942,25 @@ class OpenCodePollLoop:
                                     last_message,
                                     emitted_assistant_messages,
                                 )
+                                record_checkpoint = getattr(self._agent, "_record_continuity_checkpoint", None)
+                                if callable(record_checkpoint):
+                                    indicator = (
+                                        poll_info.processing_indicator
+                                        if isinstance(poll_info.processing_indicator, dict)
+                                        else {}
+                                    )
+                                    steering_snap = indicator.get("opencode_native_steering")
+                                    restored_agent_sid = (
+                                        str(steering_snap.get("target_session_id") or "")
+                                        if isinstance(steering_snap, dict)
+                                        else ""
+                                    )
+                                    record_checkpoint(
+                                        restored_agent_sid or None,
+                                        session_id,
+                                        server,
+                                        str(last_info.get("id") or ""),
+                                    )
                                 if not final_text and not msg_error:
                                     logger.warning(
                                         "Restored poll: last message %s has no text parts (finish=%s); "

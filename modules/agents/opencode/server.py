@@ -33,6 +33,10 @@ from core.handlers.model_hub.identifiers import OPENCODE_PROVIDER_BY_NATIVE_PROT
 from core.mcp_hub.native import opencode_disabled_mcp
 from core.process_isolation import isolated_subprocess_kwargs
 from modules.agents.opencode.caller_context import ensure_plugin_installed, server_environment
+
+PROTOCOL_V1 = "v1"
+PROTOCOL_V2 = "v2"
+SUPPORTED_PROTOCOLS = frozenset({PROTOCOL_V1, PROTOCOL_V2})
 from vibe import runtime
 from vibe.desktop_runtime import DESKTOP_OPENCODE_ROLE, DESKTOP_ROLE_ENV, desktop_caller_provenance
 from vibe.opencode_config import (
@@ -87,7 +91,7 @@ _ADOPTION_PROBE_INTERVAL_SECONDS = 2.0
 _DURABLE_ATTEMPT_ID_RE = re.compile(r"^atm_([0-9a-f]{32})$")
 # Bump whenever the process-level Avibe policy applied at launch changes. It is
 # a launch spec input, so the next turn starts a generation under the new policy.
-_MANAGED_RUNTIME_POLICY_REVISION = "disable-native-skill-v3-native-mcp"
+_MANAGED_RUNTIME_POLICY_REVISION = "disable-native-skill-v4-http-v2"
 
 
 def _percent_encode_path(path: str) -> str:
@@ -236,6 +240,29 @@ def native_part_id_for_attempt(attempt_id: str) -> str:
     return f"prt_{match.group(1)}"
 
 
+def native_message_id_for_attempt(attempt_id: str) -> str:
+    """Map one durable attempt into OpenCode's message namespace."""
+
+    value = str(attempt_id or "").strip()
+    match = _DURABLE_ATTEMPT_ID_RE.fullmatch(value)
+    if match is None:
+        raise ValueError("OpenCode prompt attempt identity is not canonical")
+    return f"msg_{match.group(1)}"
+
+
+async def list_session_messages(
+    server: Any,
+    session_id: str,
+    directory: str,
+    *,
+    stop_at_ids: Optional[set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read session messages, bounding V2 newest-first pagination to *stop_at_ids* when available."""
+    if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
+        return await server.list_messages(session_id, directory, stop_at_ids=stop_at_ids)
+    return await server.list_messages(session_id, directory)
+
+
 class OpenCodePromptRejectedError(RuntimeError):
     """Definitive HTTP rejection from OpenCode's async prompt endpoint."""
 
@@ -341,6 +368,8 @@ def _choose_port(host: str) -> int:
 
 class OpenCodeServerClient:
     """The HTTP API of one ``opencode serve`` process at ``base_url``."""
+
+    protocol: str = PROTOCOL_V1
 
     def __init__(
         self,
@@ -1580,6 +1609,7 @@ class OpenCodeLaunchSpec:
     digest: str
     binary: str
     binary_version: Optional[str] = None
+    protocol: str = PROTOCOL_V1
     overlay_hash: Optional[str] = None
     overlay_provider_ids: tuple[str, ...] = ()
     # The Hub overlay as Model Hub wrote it, and as OpenCode receives it inline.
@@ -1587,21 +1617,10 @@ class OpenCodeLaunchSpec:
     overlay_inline_content: Optional[str] = field(default=None, repr=False)
 
 
-class OpenCodeGeneration(OpenCodeServerClient):
-    """One ``opencode serve`` process, a runtime generation of the OpenCode instance.
+class _OpenCodeGenerationLifecycle:
+    """Process-lifecycle bookkeeping shared by V1 and V2 generations (no client inheritance)."""
 
-    Its record lets a controller adopt it after a crash, so a failed write
-    never leaves the record protecting less than the process runs. A run
-    marker or a lease is persisted before its work starts. A turn clears its
-    run marker together with its durable poll: when the record cannot be
-    written, both stay and a later restore retries. Any other change that only
-    releases protection takes effect at once; when its write fails, the record
-    stays stale until a sweep's ``flush_record`` writes it, and a crash before
-    then only keeps the process until the stale lease expires or adoption drops
-    a marker no durable poll backs.
-    """
-
-    def __init__(
+    def _init_generation_lifecycle(
         self,
         *,
         generation_id: str,
@@ -1616,19 +1635,12 @@ class OpenCodeGeneration(OpenCodeServerClient):
         binary_version: Optional[str] = None,
         caller_context_path: Optional[str] = None,
         model_hub_overlay_hash: Optional[str] = None,
-        model_hub_provider_ids: tuple[str, ...] = (),
         active_run_sessions: Iterable[str] = (),
         leases: Optional[Mapping[str, float]] = None,
         started_at: float | None = None,
         desktop_runtime_id: Any = None,
         process: Optional[Process] = None,
-        request_timeout_seconds: int = 60,
     ) -> None:
-        super().__init__(
-            f"http://{host}:{port}",
-            request_timeout_seconds=request_timeout_seconds,
-            model_hub_provider_ids=model_hub_provider_ids,
-        )
         self.generation_id = generation_id
         self.pid = pid
         self.port = port
@@ -1680,6 +1692,7 @@ class OpenCodeGeneration(OpenCodeServerClient):
 
     def has_served_directory(self, directory: str) -> bool:
         return directory in self._picker_ready_directories
+
     @property
     def record_path(self) -> Path:
         return generation_records_dir() / f"{self.generation_id}.json"
@@ -1703,6 +1716,7 @@ class OpenCodeGeneration(OpenCodeServerClient):
             "port": self.port,
             "started_at": self.started_at,
             "spec_digest": self.spec_digest,
+            "protocol": self.protocol,
             "binary": {"path": self.binary, "version": self.binary_version},
             "caller_context_path": self.caller_context_path,
             "model_hub_overlay_hash": self.model_hub_overlay_hash,
@@ -1826,16 +1840,82 @@ class OpenCodeGeneration(OpenCodeServerClient):
         """This process's pid once it has exited, never a pid reused since."""
         return None if self.process_alive() else self.pid
 
+
+class OpenCodeGeneration(_OpenCodeGenerationLifecycle, OpenCodeServerClient):
+    """One V1 ``opencode serve`` process, a runtime generation of the OpenCode instance."""
+
+    def __init__(
+        self,
+        *,
+        generation_id: str,
+        pid: int,
+        port: int,
+        spec_digest: str,
+        process_created_at: float | None,
+        process_start_token: str | None = None,
+        released_identity: bool = False,
+        host: str = DEFAULT_OPENCODE_HOST,
+        binary: str = "",
+        binary_version: Optional[str] = None,
+        caller_context_path: Optional[str] = None,
+        model_hub_overlay_hash: Optional[str] = None,
+        model_hub_provider_ids: tuple[str, ...] = (),
+        active_run_sessions: Iterable[str] = (),
+        leases: Optional[Mapping[str, float]] = None,
+        started_at: float | None = None,
+        desktop_runtime_id: Any = None,
+        process: Optional[Process] = None,
+        request_timeout_seconds: int = 60,
+    ) -> None:
+        OpenCodeServerClient.__init__(
+            self,
+            f"http://{host}:{port}",
+            request_timeout_seconds=request_timeout_seconds,
+            model_hub_provider_ids=model_hub_provider_ids,
+        )
+        self._init_generation_lifecycle(
+            generation_id=generation_id,
+            pid=pid,
+            port=port,
+            spec_digest=spec_digest,
+            process_created_at=process_created_at,
+            process_start_token=process_start_token,
+            released_identity=released_identity,
+            host=host,
+            binary=binary,
+            binary_version=binary_version,
+            caller_context_path=caller_context_path,
+            model_hub_overlay_hash=model_hub_overlay_hash,
+            active_run_sessions=active_run_sessions,
+            leases=leases,
+            started_at=started_at,
+            desktop_runtime_id=desktop_runtime_id,
+            process=process,
+        )
+
     async def is_healthy(self) -> bool:
         try:
             session = await self._get_http_session()
-            async with session.get(f"{self.base_url}/global/health", timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                if resp.status == 200:
+            async with session.get(
+                f"{self.base_url}/global/health",
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                if resp.status == 200 and "json" in str(resp.headers.get("Content-Type") or "").lower():
                     data = await resp.json()
-                    return bool(data.get("healthy", False))
+                    return bool(isinstance(data, dict) and data.get("healthy", False))
         except Exception as e:
             logger.debug(f"Health check failed: {e}")
         return False
+
+
+def _cleanup_generation_artifacts(generation_id: str) -> None:
+    from .v2_client import remove_generation_auth_secret, remove_v2_generation_plugin
+
+    records_dir = generation_records_dir()
+    _remove_quietly(records_dir / f"{generation_id}.overlay.json")
+    remove_generation_auth_secret(records_dir, generation_id)
+    remove_v2_generation_plugin(records_dir, generation_id)
 
 
 def _remove_quietly(path: Path) -> None:
@@ -1852,7 +1932,14 @@ def apply_resource_governance(resource_governor: Any | None, pid: int | None) ->
 
 
 async def _launch_environment(
-    spec: OpenCodeLaunchSpec, overlay_path: Optional[Path], inherited: dict[str, str],
+    spec: OpenCodeLaunchSpec,
+    overlay_path: Optional[Path],
+    inherited: dict[str, str],
+    *,
+    generation_id: Optional[str] = None,
+    auth_secret: Optional[str] = None,
+    v2_plugin_dir: Optional[Path] = None,
+    v2_ready_dir: Optional[Path] = None,
 ) -> dict[str, str]:
     env = inherited.copy()
     env[DESKTOP_ROLE_ENV] = DESKTOP_OPENCODE_ROLE
@@ -1861,19 +1948,22 @@ async def _launch_environment(
     env.update(server_environment())
     hub = spec.overlay_inline_content is not None
     env["AVIBE_OPENCODE_MODEL_HUB"] = "1" if hub else "0"
+    if spec.protocol == PROTOCOL_V2:
+        if generation_id:
+            env["AVIBE_OPENCODE_GENERATION_ID"] = generation_id
+        if auth_secret:
+            env["OPENCODE_PASSWORD"] = auth_secret
+            env["OPENCODE_SERVER_PASSWORD"] = auth_secret
+        if v2_ready_dir is not None:
+            env["AVIBE_OPENCODE_PLUGIN_READY_DIR"] = str(v2_ready_dir)
     if hub:
         env["OPENCODE_CONFIG"] = str(overlay_path)
-        # Inline config is OpenCode's runtime-override tier, loaded after
-        # project config. Reasserting the exact overlay here prevents a
-        # checked-in opencode.json from replacing Hub provider transport.
         env["OPENCODE_CONFIG_CONTENT"] = spec.overlay_inline_content
-    # Request-level ``tools.skill=false`` prevents native Skill calls. The
-    # runtime override adds defense in depth, while the Avibe runtime plugin
-    # removes OpenCode's independently assembled native Catalog.
     env["OPENCODE_CONFIG_CONTENT"] = _managed_runtime_config_content(
         env.get("OPENCODE_CONFIG_CONTENT"),
         await asyncio.to_thread(opencode_disabled_mcp),
         spec.binary_version,
+        v2_plugin_dir=str(v2_plugin_dir) if (spec.protocol == PROTOCOL_V2 and v2_plugin_dir is not None) else None,
     )
     return env
 
@@ -1883,10 +1973,13 @@ async def _wait_until_ready(generation: OpenCodeGeneration, process: Process) ->
     while time.monotonic() < deadline:
         if process.returncode is not None:
             return "exited"
-        # A healthy answer alone may come from another process that won the
-        # port; only this process listening on it proves the generation.
-        if await generation.is_healthy() and _pid_listens_on(process.pid, generation.port):
-            return "ready"
+        # Verify listener ownership before sending any authenticated probe so a
+        # foreign process that won the port never receives generation credentials.
+        if _pid_listens_on(process.pid, generation.port):
+            if await generation.is_healthy() and _pid_listens_on(process.pid, generation.port):
+                return "ready"
+            if getattr(generation, "_protocol_conflict_version", None) is not None:
+                return "protocol_conflict"
         await asyncio.sleep(0.25)
     return "exited" if process.returncode is not None else "timeout"
 
@@ -1921,19 +2014,36 @@ async def start_generation(
     """
 
     generation_id = f"ocg_{secrets.token_hex(8)}"
-    ensure_plugin_installed()
+    records_dir = generation_records_dir()
+    auth_secret: Optional[str] = None
+    v2_plugin_dir: Optional[Path] = None
+    v2_ready_dir: Optional[Path] = None
+    if spec.protocol == PROTOCOL_V2:
+        from .v2_client import write_generation_auth_secret, write_v2_generation_plugin
+
+        auth_secret = secrets.token_urlsafe(24)
+        write_generation_auth_secret(records_dir, generation_id, auth_secret)
+        v2_plugin_dir, v2_ready_dir = write_v2_generation_plugin(records_dir, generation_id)
+    else:
+        ensure_plugin_installed()
     caller_context_path = server_environment()["AVIBE_OPENCODE_CALLER_CONTEXT_PATH"]
     overlay_path: Optional[Path] = None
     if spec.overlay_inline_content is not None:
-        # Model Hub rewrites its own overlay file for every new overlay while
-        # older generations still run, so each generation keeps its own copy.
-        overlay_path = generation_records_dir() / f"{generation_id}.overlay.json"
+        overlay_path = records_dir / f"{generation_id}.overlay.json"
         overlay_path.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(overlay_path, spec.overlay_file_content or spec.overlay_inline_content.encode())
     from .picker_inventory import launch_proof
 
     inherited = os.environ.copy()
-    env = await _launch_environment(spec, overlay_path, inherited)
+    env = await _launch_environment(
+        spec,
+        overlay_path,
+        inherited,
+        generation_id=generation_id,
+        auth_secret=auth_secret,
+        v2_plugin_dir=v2_plugin_dir,
+        v2_ready_dir=v2_ready_dir,
+    )
     exited_pid: int | None = None
     exit_code: int | None = None
     # A process that survives its stop keeps its record and overlay; its
@@ -1970,22 +2080,32 @@ async def start_generation(
                 released=False,
             )
             _CHILDREN_HERE[generation_id] = process
-            generation = OpenCodeGeneration(
-                generation_id=generation_id,
-                pid=process.pid,
-                port=port,
-                spec_digest=spec.digest,
-                process_created_at=created_at,
-                process_start_token=start_token,
-                binary=spec.binary,
-                binary_version=spec.binary_version,
-                caller_context_path=caller_context_path,
-                model_hub_overlay_hash=spec.overlay_hash,
-                model_hub_provider_ids=spec.overlay_provider_ids,
-                desktop_runtime_id=_this_desktop_runtime_id(),
-                process=process,
-                request_timeout_seconds=request_timeout_seconds,
-            )
+            gen_kwargs: Dict[str, Any] = {
+                "generation_id": generation_id,
+                "pid": process.pid,
+                "port": port,
+                "spec_digest": spec.digest,
+                "process_created_at": created_at,
+                "process_start_token": start_token,
+                "binary": spec.binary,
+                "binary_version": spec.binary_version,
+                "caller_context_path": caller_context_path,
+                "model_hub_overlay_hash": spec.overlay_hash,
+                "model_hub_provider_ids": spec.overlay_provider_ids,
+                "desktop_runtime_id": _this_desktop_runtime_id(),
+                "process": process,
+                "request_timeout_seconds": request_timeout_seconds,
+            }
+            if spec.protocol == PROTOCOL_V2:
+                from .v2_client import OpenCodeV2Generation
+
+                generation = OpenCodeV2Generation(
+                    **gen_kwargs,
+                    auth_secret=auth_secret,
+                    plugin_ready_dir=v2_ready_dir,
+                )
+            else:
+                generation = OpenCodeGeneration(**gen_kwargs)
             try:
                 # Written before readiness, so a controller that dies during
                 # the start leaves a record its successor cleans up.
@@ -2009,6 +2129,18 @@ async def start_generation(
                 _disown_ended_start(generation)
                 exited_pid, exit_code = process.pid, process.returncode
                 continue
+            if outcome == "protocol_conflict":
+                from .v2_client import OpenCodeUnsupportedProtocolError
+
+                conflict_ver = getattr(generation, "_protocol_conflict_version", None)
+                if await _terminate_started_process(process, "protocol conflict"):
+                    _disown_ended_start(generation)
+                else:
+                    survivor = generation
+                raise OpenCodeUnsupportedProtocolError(
+                    conflict_ver or spec.binary_version or "unknown",
+                    f"OpenCode server reported incompatible version {conflict_ver!r} for protocol {spec.protocol}",
+                )
             # A late-starting process must not become a healthy server that
             # nothing records.
             if await _terminate_started_process(process, "startup timeout"):
@@ -2026,8 +2158,14 @@ async def start_generation(
         if survivor is not None and on_survivor is not None:
             # Still owned here: the runtime that started it retries its stop.
             on_survivor(survivor)
-        if overlay_path is not None and survivor is None:
-            _remove_quietly(overlay_path)
+        if survivor is None:
+            if overlay_path is not None:
+                _remove_quietly(overlay_path)
+            if spec.protocol == PROTOCOL_V2:
+                from .v2_client import remove_generation_auth_secret, remove_v2_generation_plugin
+
+                remove_generation_auth_secret(records_dir, generation_id)
+                remove_v2_generation_plugin(records_dir, generation_id)
         raise
 
 
@@ -2075,7 +2213,7 @@ async def stop_generation(generation: OpenCodeGeneration) -> None:
     generation._record_removed = True
     _disown(generation.generation_id)
     _remove_quietly(generation.record_path)
-    _remove_quietly(generation.overlay_path)
+    _cleanup_generation_artifacts(generation.generation_id)
     if generation._supersedes is not None:
         _remove_quietly(generation._supersedes)
 
@@ -2249,39 +2387,61 @@ def _generation_from_record(
     overlay_hash = info.get("model_hub_overlay_hash")
     host = info.get("host")
     binary_path = binary.get("path")
-    return OpenCodeGeneration(
-        generation_id=generation_id,
-        pid=pid,
-        port=int(info["port"]),
-        host=host if isinstance(host, str) and host else DEFAULT_OPENCODE_HOST,
-        spec_digest=spec_digest,
-        process_created_at=identity.created_at,
-        process_start_token=identity.start_token,
-        released_identity=identity.released,
-        binary=binary_path if isinstance(binary_path, str) else "",
-        binary_version=binary.get("version") if isinstance(binary.get("version"), str) else None,
-        caller_context_path=caller_context_path if isinstance(caller_context_path, str) else None,
-        model_hub_overlay_hash=overlay_hash if isinstance(overlay_hash, str) else None,
-        model_hub_provider_ids=_string_tuple(info.get("model_hub_overlay_provider_ids")),
-        active_run_sessions=_string_tuple(info.get("active_run_sessions")),
-        leases={
+    binary_version = binary.get("version") if isinstance(binary.get("version"), str) else None
+    raw_protocol = info.get("protocol")
+    if isinstance(raw_protocol, str) and raw_protocol in SUPPORTED_PROTOCOLS:
+        protocol = raw_protocol
+    else:
+        from .v2_client import OpenCodeUnsupportedProtocolError, protocol_for_version
+
+        try:
+            protocol = protocol_for_version(binary_version, allow_unknown_as_v1=True)
+        except OpenCodeUnsupportedProtocolError:
+            protocol = PROTOCOL_V1
+    gen_kwargs: Dict[str, Any] = {
+        "generation_id": generation_id,
+        "pid": pid,
+        "port": int(info["port"]),
+        "host": host if isinstance(host, str) and host else DEFAULT_OPENCODE_HOST,
+        "spec_digest": spec_digest,
+        "process_created_at": identity.created_at,
+        "process_start_token": identity.start_token,
+        "released_identity": identity.released,
+        "binary": binary_path if isinstance(binary_path, str) else "",
+        "binary_version": binary_version,
+        "caller_context_path": caller_context_path if isinstance(caller_context_path, str) else None,
+        "model_hub_overlay_hash": overlay_hash if isinstance(overlay_hash, str) else None,
+        "model_hub_provider_ids": _string_tuple(info.get("model_hub_overlay_provider_ids")),
+        "active_run_sessions": _string_tuple(info.get("active_run_sessions")),
+        "leases": {
             str(key): expires_at
             for key, value in leases.items()
             if (expires_at := _record_number(value)) is not None
         },
-        # The process's age: a record without a start time, such as the
-        # legacy one, started when its process did, never at its adoption.
-        started_at=(
+        "started_at": (
             started_at
             if started_at is not None
             else identity.created_at
             if identity.created_at is not None
             else runtime.process_create_time(pid)
         ),
-        # Rewritten without a malformed id, so every later read judges it alike.
-        desktop_runtime_id=_record_runtime_id(info),
-        request_timeout_seconds=request_timeout_seconds,
-    )
+        "desktop_runtime_id": _record_runtime_id(info),
+        "request_timeout_seconds": request_timeout_seconds,
+    }
+    if protocol == PROTOCOL_V2:
+        from .v2_client import (
+            OpenCodeV2Generation,
+            read_generation_auth_secret,
+            v2_generation_ready_dir,
+        )
+
+        records_dir = generation_records_dir()
+        return OpenCodeV2Generation(
+            **gen_kwargs,
+            auth_secret=read_generation_auth_secret(records_dir, generation_id),
+            plugin_ready_dir=v2_generation_ready_dir(records_dir, generation_id),
+        )
+    return OpenCodeGeneration(**gen_kwargs)
 
 
 def _this_desktop_runtime_id() -> Optional[str]:
@@ -2372,7 +2532,9 @@ def _every_recorded_process() -> list[tuple[Path, Dict[str, Any]]]:
 
 async def _serves_after_restart(generation: OpenCodeGeneration) -> bool:
     for attempt in range(_ADOPTION_PROBES):
-        if await generation.is_healthy() and _pid_listens_on(generation.pid, generation.port):
+        # Verify listener ownership before sending any authenticated probe so a
+        # foreign process that took the port never receives generation credentials.
+        if _pid_listens_on(generation.pid, generation.port) and await generation.is_healthy():
             return True
         if attempt + 1 < _ADOPTION_PROBES:
             await asyncio.sleep(_ADOPTION_PROBE_INTERVAL_SECONDS)
@@ -2397,9 +2559,7 @@ async def adopt_recorded_generations(*, request_timeout_seconds: int = 60) -> li
             # converted record is written.
             continue
         if not _record_proves_process(info):
-            _remove_quietly(path)
-            if not is_legacy and isinstance(info.get("generation_id"), str):
-                _remove_quietly(generation_records_dir() / f"{info['generation_id']}.overlay.json")
+            forget_record(path)
             continue
         if is_legacy and _names_one_of(int(info["pid"]), adopted_processes):
             # This pass adopted it from its converted record; a crash or a
@@ -2421,6 +2581,15 @@ async def adopt_recorded_generations(*, request_timeout_seconds: int = 60) -> li
             ),
             request_timeout_seconds=request_timeout_seconds,
         )
+        if generation.protocol == PROTOCOL_V2 and not generation.has_auth:
+            logger.warning(
+                "Refusing to adopt OpenCode V2 generation %s pid=%s without its auth secret",
+                generation.generation_id,
+                generation.pid,
+            )
+            await generation.close_http_session()
+            await asyncio.to_thread(stop_recorded_server_sync, path, info)
+            continue
         if not await _serves_after_restart(generation):
             logger.info("Stopping recorded OpenCode server pid=%s that no longer serves", generation.pid)
             await generation.close_http_session()
@@ -2465,15 +2634,11 @@ def own_generation(generation: OpenCodeGeneration) -> None:
 
 
 def forget_record(path: Path) -> None:
-    """Remove a generation record and the overlay copy beside it.
-
-    The overlay carries the Model Hub gateway credential, so it never outlives
-    its record.
-    """
+    """Remove a generation record and any per-generation artifacts beside it."""
 
     _remove_quietly(path)
     if path.name.endswith(".json") and path.parent == generation_records_dir():
-        _remove_quietly(path.with_name(path.name.removesuffix(".json") + ".overlay.json"))
+        _cleanup_generation_artifacts(path.name.removesuffix(".json"))
 
 
 def forget_dead_records(runtime_ids: Optional[frozenset[str]] = None) -> None:
@@ -2586,5 +2751,5 @@ def _stop_unrecorded_process_sync(generation_id: str, identity: _ProcessIdentity
             logger.warning("OpenCode generation %s pid=%s survived its stop", generation_id, pid)
             return
     _disown(generation_id)
-    _remove_quietly(generation_records_dir() / f"{generation_id}.overlay.json")
+    _cleanup_generation_artifacts(generation_id)
 

@@ -16821,6 +16821,16 @@ async def _get_opencode_providers_async() -> dict:
         elif entry_type:
             active_auth_type_index[pid_key] = entry_type
     auth_file_provider_set: set = set(auth_entries.keys())
+    v2_connections = providers_raw.get("connections") if isinstance(providers_raw, dict) else None
+    if isinstance(v2_connections, dict):
+        for pid_key, conn_info in v2_connections.items():
+            if not isinstance(pid_key, str) or not isinstance(conn_info, dict) or not conn_info.get("connected"):
+                continue
+            auth_file_provider_set.add(pid_key)
+            if pid_key not in active_auth_type_index:
+                conn_auth_type = conn_info.get("auth_type")
+                if isinstance(conn_auth_type, str) and conn_auth_type:
+                    active_auth_type_index[pid_key] = conn_auth_type
     config_api_key_provider_set: set = set(config_api_key_mask_index.keys())
     configured_provider_set = (
         auth_file_provider_set
@@ -17372,6 +17382,12 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
 _BASE_URL_UNCHANGED: object = object()
 
 
+def _has_v2_opencode_credential_for(provider_id: str) -> bool:
+    from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
+
+    return any(row.get("integration_id") == provider_id for row in read_v2_credential_metadata_sync())
+
+
 async def _save_opencode_provider_auth_async(
     provider_id: str,
     api_key: str | None,
@@ -17420,7 +17436,8 @@ async def _save_opencode_provider_auth_async(
                 read_opencode_provider_auth_entries,
                 logger_instance=logger,
             )
-            if provider_id in auth_entries:
+            has_v2_cred = await asyncio.to_thread(_has_v2_opencode_credential_for, provider_id)
+            if provider_id in auth_entries or has_v2_cred:
                 auth_cleanup = await _delete_opencode_provider_auth_async(provider_id)
                 if not auth_cleanup.get("ok"):
                     return {
@@ -17685,7 +17702,8 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
         config_api_key_provider_ids = await _read_opencode_config_api_key_provider_ids()
         result = {"ok": True}
         removed_auth = False
-        if pid in auth_entries:
+        has_v2_cred = await asyncio.to_thread(_has_v2_opencode_credential_for, pid)
+        if pid in auth_entries or has_v2_cred:
             result = await _delete_opencode_provider_auth_async(pid)
             removed_auth = bool(result.get("ok"))
         if pid in config_api_key_provider_ids:

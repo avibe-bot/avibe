@@ -83,6 +83,8 @@ def managed_opencode_runtime_config_content(
     raw: str | bytes | None,
     disabled_mcp: Dict[str, Any] | None = None,
     opencode_version: str | None = None,
+    *,
+    v2_plugin_dir: str | Path | None = None,
 ) -> str:
     """Apply Avibe-owned OpenCode runtime policy without mutating user config."""
 
@@ -103,24 +105,33 @@ def managed_opencode_runtime_config_content(
             "OpenCode runtime config override must be a JSON object"
         )
 
-    tools = payload.get("tools")
-    managed_tools = dict(tools) if isinstance(tools, dict) else {}
-    managed_tools["skill"] = False
-    payload["tools"] = managed_tools
+    major = (
+        opencode_version.lstrip("v").split(".", 1)[0]
+        if isinstance(opencode_version, str) and opencode_version.strip()
+        else ""
+    )
+    is_v1 = major == "1"
+    is_v2 = major == "2"
 
-    permission = payload.get("permission")
-    if permission is None:
-        managed_permission: dict[str, Any] = {}
-    elif isinstance(permission, str):
-        managed_permission = {"*": permission}
-    elif isinstance(permission, dict):
-        managed_permission = dict(permission)
-    else:
-        raise OpenCodeRuntimeConfigInvalidError(
-            "OpenCode runtime permission override must be a string or object"
-        )
-    managed_permission["skill"] = "deny"
-    payload["permission"] = managed_permission
+    if not is_v2:
+        tools = payload.get("tools")
+        managed_tools = dict(tools) if isinstance(tools, dict) else {}
+        managed_tools["skill"] = False
+        payload["tools"] = managed_tools
+
+        permission = payload.get("permission")
+        if permission is None:
+            managed_permission: dict[str, Any] = {}
+        elif isinstance(permission, str):
+            managed_permission = {"*": permission}
+        elif isinstance(permission, dict):
+            managed_permission = dict(permission)
+        else:
+            raise OpenCodeRuntimeConfigInvalidError(
+                "OpenCode runtime permission override must be a string or object"
+            )
+        managed_permission["skill"] = "deny"
+        payload["permission"] = managed_permission
 
     managed_mcp = payload.get("mcp")
     managed_mcp = dict(managed_mcp) if isinstance(managed_mcp, dict) else {}
@@ -128,9 +139,8 @@ def managed_opencode_runtime_config_content(
     # reintroduced from a stale user or runtime configuration.
     managed_mcp.pop("avibe_computer", None)
     # V2 supports a policy that covers project-native servers whose names are
-    # unknown to Avibe. Unknown versions are treated as V2; V1 keeps the
-    # existing per-name behavior and cannot suppress project-level MCP.
-    is_v1 = isinstance(opencode_version, str) and opencode_version.lstrip("v").split(".", 1)[0] == "1"
+    # unknown to Avibe. Unknown versions keep the V2 integration policy; V1 keeps
+    # the existing per-name behavior and cannot suppress project-level MCP.
     if is_v1:
         for name, entry in (disabled_mcp or {}).items():
             current = managed_mcp.get(name)
@@ -141,13 +151,26 @@ def managed_opencode_runtime_config_content(
     else:
         existing_policies = payload.get("policies")
         policies = list(existing_policies) if isinstance(existing_policies, list) else []
-        for policy in (
-            {"action": "integration.use", "resource": "mcp:*", "effect": "deny"},
-            {"action": "mcp.use", "resource": "*", "effect": "deny"},
-        ):
+        required_policies: tuple[dict[str, str], ...] = (
+            (
+                {"action": "integration.use", "resource": "mcp:*", "effect": "deny"},
+                {"action": "tool.use", "resource": "question", "effect": "deny"},
+                {"action": "tool.use", "resource": "skill", "effect": "deny"},
+            )
+            if is_v2
+            else ({"action": "integration.use", "resource": "mcp:*", "effect": "deny"},)
+        )
+        for policy in required_policies:
             if policy not in policies:
                 policies.append(policy)
         payload["policies"] = policies
+    if is_v2 and v2_plugin_dir is not None:
+        plugin_entry = {"package": str(v2_plugin_dir)}
+        existing_plugins = payload.get("plugins")
+        plugins = list(existing_plugins) if isinstance(existing_plugins, list) else []
+        if plugin_entry not in plugins:
+            plugins.append(plugin_entry)
+        payload["plugins"] = plugins
     if managed_mcp:
         payload["mcp"] = managed_mcp
     else:
