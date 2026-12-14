@@ -35,12 +35,16 @@ The bundled Git cannot run `remote`. Fixing just that probe would activate a
 one-root rewrite on machines where it had never succeeded. The independent
 no-rewrite fix landed in #5478. Retention is a separate policy:
 
-- Record main before maintenance. Only after a successful post-turn snapshot,
-  queue maintenance on a separate ordered worker (one repository at a time).
-  A later event supersedes queued maintenance. During an active pack only that
-  page's jobs wait, in arrival order, with their original dispatch futures.
-  Other Sessions' links and snapshots continue on the foreground worker. A new
-  turn on the same page may therefore wait to start, not miss a checkpoint.
+- Record main before maintenance. A successful post-turn snapshot schedules
+  maintenance after ten quiet minutes on that page. Deadlines use monotonic
+  time on a single separate worker; activity cancels queued or active work,
+  not the foreground links or snapshots. Retry after the next completed turn.
+- Interrupt expensive reads and both packs, never a ref transaction. Reap the
+  isolated Git group and remove only its identified temporary pack files before
+  admitting deferred work in order. Before publication keep both original refs;
+  after publication retry outstanding cleanup even below the normal thresholds.
+  Check idle scheduling, repeated interruption, shutdown, foreground latency,
+  preserved history, unrelated files and eventual cleanup in isolated tests.
 - Skip maintenance when space cannot be measured or free bytes are below the
   gitdir size plus the larger of 25% and 64 MiB. Retry at a later post-turn
   checkpoint. Pack loose versions losslessly before deciding what to keep.

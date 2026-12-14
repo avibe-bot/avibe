@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -429,6 +430,99 @@ def test_low_space_defers_pack_and_retries_without_losing_a_checkpoint(resolved_
     assert _platform_git(repo, "show", "HEAD:page.txt").stdout == "5"
 
 
+def test_maintenance_quiet_period_wakes_on_new_turn_and_stop(resolved_git, monkeypatch):
+    sid = "ses_not_idle"
+    _workspace(sid)
+    calls = []
+    monkeypatch.setattr(ShowGitRepository, "maintain", lambda repo: calls.append(repo.session_id))
+    monkeypatch.setattr(show_git, "load_turn_checkpoint_context", lambda *a, **kw: TurnCheckpointContext())
+    bus = InboxEventBus()
+    service = ShowGitCheckpointService(resolved_git)
+    service.start(bus)
+    try:
+        assert show_git.MAINTENANCE_QUIET_SECONDS == 600
+        bus.publish("turn.end", {"session_id": sid})
+        assert service._worker.drain(5)
+        assert sid in service._scheduled
+        bus.publish("turn.start", {"session_id": sid})
+        assert service._maintenance.drain(2)  # Must wake before the ten-minute deadline.
+        bus.publish("turn.end", {"session_id": sid})
+        assert service._worker.drain(5)
+        assert sid in service._scheduled
+    finally:
+        started = time.monotonic()
+        service.stop()
+    assert time.monotonic() - started < 3
+    assert not calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="bundled Git process groups")
+@pytest.mark.parametrize("after_publish", [False, True])
+@pytest.mark.asyncio
+async def test_maintenance_yields_to_its_page_then_retries_when_quiet(resolved_git, monkeypatch, tmp_path, after_publish):
+    sid = "ses_packing"
+    target = _workspace(sid) / "page.txt"
+    repo = _repo(sid, resolved_git)
+    for index in range(6):
+        target.write_text(str(index))
+        repo.checkpoint(POST_TURN)
+    old = _platform_git(repo, "rev-parse", "HEAD").stdout
+    monkeypatch.setattr(show_git, "MAX_COMMITS" if after_publish else "MAX_GITDIR_BYTES", 5)
+    monkeypatch.setattr(show_git, "MAINTENANCE_QUIET_SECONDS", 0.1)
+    monkeypatch.setattr(show_git, "load_turn_checkpoint_context", lambda *a, **kw: TurnCheckpointContext())
+    # Hold just the first pack in a real child of the Git process. A directory
+    # diff must not misidentify another writer's temporary file as ours.
+    pack = repo.gitdir / "objects/pack"
+    owned = pack / "tmp_pack_123abc"
+    foreign = pack / "tmp_pack_456def"
+    child = tmp_path / "pack.py"
+    child.write_text("import sys, time\nf = open(sys.argv[1], 'xb')\nf.write(b'partial')\nf.flush()\ntime.sleep(8)\n")
+    popen = subprocess.Popen
+    attempts = []
+
+    def hold_first_pack(command, *args, **kwargs):
+        if "gc" in command:
+            attempts.append(command[-1])
+            if len(attempts) == 1:
+                command = [sys.executable, "-c", "import subprocess, sys; subprocess.run(sys.argv[1:], check=True)",
+                           sys.executable, str(child), str(owned)]
+        return popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", hold_first_pack)
+    bus = InboxEventBus()
+    service = ShowGitCheckpointService(resolved_git)
+    service.start(bus)
+    try:
+        bus.publish("turn.end", {"session_id": sid})
+        assert await asyncio.to_thread(service._worker.drain, 5)
+        assert not attempts
+
+        async def wait_for_pack():
+            while not owned.exists():
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_for_pack(), 5)
+        foreign.write_bytes(b"unrelated")
+        bus.publish("turn.start", {"session_id": sid})
+        assert await asyncio.wait_for(service.wait_for_turn_start(sid), 3)
+        assert not owned.exists() and foreign.read_bytes() == b"unrelated"
+        foreign.unlink()
+        head = _platform_git(repo, "rev-parse", "HEAD").stdout
+        assert (head != old) == after_publish
+        assert _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout == head
+        assert _commit_count(repo) == (5 if after_publish else 6)
+        bus.publish("turn.end", {"session_id": sid})
+        assert await asyncio.to_thread(service._worker.drain, 5)
+        assert await asyncio.to_thread(service._maintenance.drain, 5)
+        expected = ["--prune=now"] * 2 if after_publish else ["--no-prune", "--no-prune", "--prune=now"]
+        assert attempts == expected
+        assert _commit_count(repo) == 5
+        assert target.read_text() == "5"
+        assert _platform_git(repo, "cat-file", "-e", old.strip(), check=False).returncode != 0
+    finally:
+        service.stop()
+
+
 @pytest.mark.asyncio
 async def test_maintenance_holds_only_its_own_page_and_preserves_turn_order(resolved_git, monkeypatch):
     slow, other = "ses_packing", "ses_unrelated"
@@ -438,15 +532,15 @@ async def test_maintenance_holds_only_its_own_page_and_preserves_turn_order(reso
     entered, release = threading.Event(), threading.Event()
     calls = []
     links = []
-    original = ShowGitRepository.maintain
 
     def held(repo):
         calls.append(repo.session_id)
         if repo.session_id == slow:
             entered.set()
-            assert release.wait(10)
-        original(repo)
+            assert repo.interrupted.wait(5)
+            assert release.wait(10)  # Simulate Git releasing its locks before PRE.
 
+    monkeypatch.setattr(show_git, "MAINTENANCE_QUIET_SECONDS", 0)
     monkeypatch.setattr(ShowGitRepository, "maintain", held)
     monkeypatch.setattr(show_git, "load_turn_checkpoint_context", lambda *a, **kw: TurnCheckpointContext())
     service = ShowGitCheckpointService(resolved_git)
