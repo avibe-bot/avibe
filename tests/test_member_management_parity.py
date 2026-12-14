@@ -226,6 +226,14 @@ _RETAINED_OWNER_ROUTES = {
     ("GET", "/api/instance-address"),
     ("POST", "/api/instance-address/preview"),
     ("POST", "/api/instance-address/change"),
+    # Passkey root setup, WebAuthn factor registration, and Standard->Protected
+    # conversion stay Owner-only (Passkey holder only).
+    ("POST", "/api/vault/setup"),
+    ("POST", "/api/vault/authz/factors/webauthn/options"),
+    ("POST", "/api/vault/authz/factors/webauthn"),
+    ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
+    ("POST", "/api/vault/secrets/{name}/upgrade-protection/rebox"),
+    ("POST", "/api/vault/secrets/{name}/upgrade-protection/commit"),
 }
 
 
@@ -347,7 +355,8 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only restore-point settings methods and 5 Session point methods.
     # + 2 Owner-only context editor settings methods and 3 detached Session reads.
     # + 2 Viewer media derivative reads (GET /api/media/{token}/thumb and /preview; handler enforces per-token media ACL).
-    assert len(endpoints) == 463
+    # + 3 Owner-only Standard->Protected Vault conversion routes (challenge, rebox, commit).
+    assert len(endpoints) == 466
     assert ("GET", "/api/media/{token}/thumb") in endpoints
     assert http_authorization_policy("GET", "/api/media/tok/thumb").minimum_role == "viewer"
     assert ("GET", "/api/media/{token}/preview") in endpoints
@@ -437,7 +446,6 @@ def test_complete_registered_api_management_inventory():
         ("POST", "/api/vault/secrets/{name}/accounts"),
         ("POST", "/api/vault/secrets/{name}/bitcoin-address-types"),
         ("PATCH", "/api/vault/secrets/{name}/accounts/{account}"),
-        ("POST", "/api/vault/setup"),
         ("POST", "/api/vault/secrets/{name}/signing-policy"),
         ("POST", "/api/vault/secrets/{name}/signing-policy/challenge"),
         ("POST", "/api/vault/secrets/{name}/standard-reveal"),
@@ -445,6 +453,18 @@ def test_complete_registered_api_management_inventory():
     ):
         assert (method, path) in endpoints
         assert http_authorization_policy(method, path).minimum_role == "member"
+    # First Passkey setup, WebAuthn factor registration, and Standard->Protected
+    # conversion stay Owner-only (Passkey holder only; never callable by Members).
+    for method, path in (
+        ("POST", "/api/vault/setup"),
+        ("POST", "/api/vault/authz/factors/webauthn/options"),
+        ("POST", "/api/vault/authz/factors/webauthn"),
+        ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
+        ("POST", "/api/vault/secrets/{name}/upgrade-protection/rebox"),
+        ("POST", "/api/vault/secrets/{name}/upgrade-protection/commit"),
+    ):
+        assert (method, path) in endpoints
+        assert http_authorization_policy(method, path).minimum_role == "owner"
     assert http_authorization_policy("POST", "/api/desktop-mini/session").minimum_role == "member"
     assert http_authorization_policy("GET", "/api/desktop/capabilities").minimum_role == "member"
     assert http_authorization_policy("GET", "/api/desktop/computer-use/status").minimum_role == "member"
@@ -463,6 +483,10 @@ def test_complete_registered_api_management_inventory():
     )
     # Main's initializer stays owner-only; the read-only Bot roster supplies its Session ID.
     baseline_read_roles.pop("GET /api/sessions/main")
+    # Passkey root setup and WebAuthn factor registration are tightened to Owner-only.
+    baseline_read_roles.pop("POST /api/vault/setup", None)
+    baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn", None)
+    baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn/options", None)
     baseline_read_roles.update({
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",

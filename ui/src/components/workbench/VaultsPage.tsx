@@ -48,6 +48,7 @@ import { VaultSecretDialog } from '../ui/vault-secret-dialog';
 import { VaultSettingsDialog } from '../ui/vault-settings-dialog';
 import { VaultTotpRevealDialog } from '../ui/vault-totp-reveal-dialog';
 import { VaultStandardRevealDialog, VaultStandardRevealSetupDialog } from '../ui/vault-standard-reveal-dialog';
+import { VaultStandardUpgradeDialog } from '../ui/vault-standard-upgrade-dialog';
 import { useProtectedVault, useVaultSandboxWarm } from '../../lib/useProtectedVault';
 import {
   revealStandardSecret,
@@ -55,11 +56,16 @@ import {
   type StandardRevealFailure,
 } from '../../lib/vaultStandardReveal';
 import {
+  upgradeStandardSecret,
+  type StandardUpgradeFailure,
+} from '../../lib/vaultStandardUpgrade';
+import {
   openVaultsInBrowser,
   readDesktopVaultHandoff,
   readVaultBrowserStep,
   isVaultPasskeyFallback,
   useVaultPasskeyHandoff,
+  vaultPasskeyNeedsBrowser,
   withoutVaultBrowserStep,
 } from '../../lib/vaultBrowserHandoff';
 import { isReviewableVaultRequest } from '../../lib/vaultPendingRequests';
@@ -122,8 +128,11 @@ const SecretRow: React.FC<{
   onRevealStandard: (secret: VaultSecret) => void;
   /** Opens the Standard-tier live 2FA code viewer for a TOTP field. */
   onViewTotp: (secret: VaultSecret, field: string) => void;
+  /** Opens the Standard -> Protected conversion confirmation dialog (Owner only). */
+  onUpgradeStandard: (secret: VaultSecret) => void;
   totpStandardSupported: boolean;
   totpProtectedSupported: boolean;
+  isInstanceOwner: boolean;
   canManage: boolean;
   canUse: boolean;
   /** Opens a seed-phrase wallet's accounts. */
@@ -134,7 +143,7 @@ const SecretRow: React.FC<{
   revealPreparing: boolean;
   /** Bumps when an in-app passkey step falls back to the browser hand-off so entryIssue recomputes. */
   passkeyHandoff: unknown;
-}> = memo(function SecretRow({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onRevealStandard, onViewTotp, totpStandardSupported, totpProtectedSupported, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange, revealPreparing, passkeyHandoff: _passkeyHandoff }) {
+}> = memo(function SecretRow({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onRevealStandard, onViewTotp, onUpgradeStandard, totpStandardSupported, totpProtectedSupported, isInstanceOwner, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange, revealPreparing, passkeyHandoff: _passkeyHandoff }) {
   const { t } = useTranslation();
   const setMenuOpen = useCallback((open: boolean) => onMenuOpenChange(s.name, open), [onMenuOpenChange, s.name]);
   const isKeypair = s.kind === 'keypair';
@@ -156,13 +165,22 @@ const SecretRow: React.FC<{
   const totpFields = isKeypair || isTemporary ? [] : vaultTotpFields(s);
   const nonTotpFields = isKeypair || isTemporary ? [] : fields.filter((field) => !isVaultTotpField(s, field));
   const canRevealStandard = canManage && !isProtected && !isKeypair && !isTemporary && nonTotpFields.length > 0;
+  const showUpgradeEntry = isInstanceOwner && !isProtected;
+  const upgradeRefusedReason = !showUpgradeEntry
+    ? null
+    : isTemporary
+      ? t('vaults.standardUpgrade.refusedTemporary')
+      : isKeypair
+        ? t('vaults.standardUpgrade.refusedSigning')
+        : null;
+  const canUpgradeStandard = showUpgradeEntry && upgradeRefusedReason === null;
   const totpSupported = isProtected ? totpProtectedSupported : totpStandardSupported;
   const canViewStandardTotp = canUse && !isProtected && totpStandardSupported && totpFields.length > 0;
-  // The sandbox reveal needs its authorization window; a desktop app that cannot host it sends it to the browser.
-  const entryIssue = (canReveal || canRevealStandard) ? vaultEntryIssue() : null;
+  // The sandbox reveal/upgrade needs its authorization window; a desktop app that cannot host it sends it to the browser.
+  const entryIssue = (canReveal || canRevealStandard || canUpgradeStandard) ? vaultEntryIssue() : null;
   const revealInBrowser = entryIssue === 'desktop';
   const revealBlocked = !!entryIssue && !revealInBrowser;
-  const hasMenu = canManage || canReveal || canRevealStandard || canViewStandardTotp;
+  const hasMenu = canManage || canReveal || canRevealStandard || canViewStandardTotp || showUpgradeEntry;
   return (
     <li className="flex flex-wrap items-center gap-x-3.5 gap-y-2 rounded-xl border border-edge bg-surface px-4 py-3 md:flex-nowrap shadow-elevation-0">
       <div
@@ -290,7 +308,7 @@ const SecretRow: React.FC<{
               <MoreHorizontal className="size-4" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent align="end" className={cn(revealBlocked ? 'w-80 max-w-[calc(100vw-2rem)]' : 'w-52', 'max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-1')} role="menu">
+          <PopoverContent align="end" className={cn(revealBlocked ? 'w-80 max-w-[calc(100vw-2rem)]' : upgradeRefusedReason ? 'w-64 max-w-[calc(100vw-2rem)]' : 'w-52', 'max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-1')} role="menu">
             {revealBlocked && <VaultEntryNotice issue={entryIssue} />}
             {revealInBrowser ? (
               <button
@@ -350,7 +368,34 @@ const SecretRow: React.FC<{
                 {t('vaults.totp.menuView')}
               </button>
             ) : null}
-            {canManage && (canReveal || canRevealStandard || canViewStandardTotp) ? <div className="my-1 h-px bg-border" /> : null}
+            {canUpgradeStandard ? (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={revealBlocked}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onUpgradeStandard(s);
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+              >
+                {revealInBrowser ? <ExternalLink className="size-4 text-muted" /> : <ShieldCheck className="size-4 text-gold-ink" />}
+                {revealInBrowser ? t('vaults.standardUpgrade.menuActionInBrowser') : t('vaults.standardUpgrade.menuAction')}
+              </button>
+            ) : upgradeRefusedReason ? (
+              <div className="px-2.5 py-1.5">
+                <div
+                  role="menuitem"
+                  aria-disabled="true"
+                  className="flex items-center gap-2 text-sm text-muted opacity-60"
+                >
+                  <ShieldCheck className="size-4 shrink-0" />
+                  {t('vaults.standardUpgrade.menuAction')}
+                </div>
+                <p className="mt-1 pl-6 text-[11px] leading-snug text-muted">{upgradeRefusedReason}</p>
+              </div>
+            ) : null}
+            {canManage && (canReveal || canRevealStandard || canViewStandardTotp || showUpgradeEntry) ? <div className="my-1 h-px bg-border" /> : null}
             {canManage ? <>
             {canEdit ? (
               <button
@@ -609,6 +654,7 @@ export const VaultsPage: React.FC = () => {
   // fails and the desktop app moves to the browser hand-off.
   const passkeyHandoff = useVaultPasskeyHandoff();
   const { capabilities } = useInstanceAuthorization();
+  const isInstanceOwner = capabilities.is_instance_owner === true;
   const canManageVaultSecrets = capabilities.can_manage_instance;
   const canUseVaultSecrets = capabilities.can_use_vault_secrets;
   const canReadVaultState = canUseVaultSecrets;
@@ -949,18 +995,27 @@ export const VaultsPage: React.FC = () => {
   }, [visibleSecrets]);
 
   // Explicit row handoffs win over a hiding view. Clear only the view filters,
-  // preserve sort/unrelated params, and consume reveal/edit atomically. An Editor's
-  // edit handoff reveals the row, not the manager-only edit dialog.
+  // preserve sort/unrelated params, and consume reveal/edit/upgrade atomically.
+  // An upgrade handoff opens the confirmation dialog and waits for explicit click.
   useEffect(() => {
-    if (!canUseVaultSecrets || (step?.kind !== 'reveal' && step?.kind !== 'edit')) return;
+    if (!canUseVaultSecrets || (step?.kind !== 'reveal' && step?.kind !== 'edit' && step?.kind !== 'upgrade')) return;
     const secret = secretsByName.get(step.secretName);
     if (!secret) return;
     const hidden = !visibleSecretNames.has(secret.name);
     if (step.kind === 'reveal') {
       // A link naming one field (older handoffs) opens the same menu: the window shows every field.
       if (!isTemporaryVaultSecret(secret)) setMenuSecret(secret.name);
-    } else if (canManageVaultSecrets && !isTemporaryVaultSecret(secret)) {
-      setEditTarget(secret);
+    } else if (step.kind === 'edit') {
+      if (canManageVaultSecrets && !isTemporaryVaultSecret(secret)) {
+        setEditTarget(secret);
+      }
+    } else if (
+      isInstanceOwner &&
+      secret.protection !== 'protected' &&
+      secret.kind !== 'keypair' &&
+      !isTemporaryVaultSecret(secret)
+    ) {
+      setStandardUpgrade({ secret, busy: false, needsSetup: false, error: null, desktopHandoff: true });
     }
     setPinnedSecretName(secret.name);
     setSearchParams((prev) => {
@@ -968,7 +1023,7 @@ export const VaultsPage: React.FC = () => {
       if (hidden) for (const key of ['q', 'tag', 'skill', 'filter']) next.delete(key);
       return next;
     }, { replace: true });
-  }, [canManageVaultSecrets, canUseVaultSecrets, step, secretsByName, visibleSecretNames, setSearchParams]);
+  }, [canManageVaultSecrets, canUseVaultSecrets, isInstanceOwner, step, secretsByName, visibleSecretNames, setSearchParams]);
 
   const activeSkillsRef = useLatestRef(activeSkills);
   const activeTagsRef = useLatestRef(activeTags);
@@ -1088,7 +1143,16 @@ export const VaultsPage: React.FC = () => {
   const revealContext = usePreparedRequest(menuRevealKey, requestRevealContext, revealContextsIssued, PREPARED_REVEAL);
   const revealContextRef = useLatestRef(revealContext);
   const vaultRef = useLatestRef(vault);
-  const revealSandboxReady = useVaultSandboxWarm(menuRevealKey !== null || menuStandardRevealName !== null);
+  const [standardUpgrade, setStandardUpgrade] = useState<{
+    secret: VaultSecret;
+    busy: boolean;
+    needsSetup: boolean;
+    error: string | null;
+    desktopHandoff?: boolean;
+  } | null>(null);
+  const revealSandboxReady = useVaultSandboxWarm(
+    menuRevealKey !== null || menuStandardRevealName !== null || standardUpgrade !== null,
+  );
   // Show and Copy wait for both, so their click never waits on either.
   const revealPreparing = !revealSandboxReady || revealContext.pending;
   const [standardReveal, setStandardReveal] = useState<{
@@ -1102,6 +1166,99 @@ export const VaultsPage: React.FC = () => {
     busy: boolean;
     error: string | null;
   } | null>(null);
+  const onUpgradeStandard = useCallback(
+    (secret: VaultSecret) => {
+      if (vaultPasskeyNeedsBrowser()) {
+        openVaultsInBrowser({ kind: 'upgrade', secretName: secret.name });
+        return;
+      }
+      setStandardUpgrade({
+        secret,
+        busy: false,
+        needsSetup: vaultRef.current.status === 'needs-setup',
+        error: null,
+      });
+    },
+    [vaultRef],
+  );
+  if (!isInstanceOwner && standardUpgrade !== null) {
+    setStandardUpgrade(null);
+  }
+  const confirmUpgradeStandard = useCallback(async () => {
+    const active = standardUpgrade;
+    if (!active || active.busy) return;
+    if (vaultPasskeyNeedsBrowser()) {
+      openVaultsInBrowser({ kind: 'upgrade', secretName: active.secret.name });
+      setStandardUpgrade(null);
+      return;
+    }
+    if (active.needsSetup || vaultRef.current.status === 'needs-setup') {
+      setStandardUpgrade((prev) => (prev ? { ...prev, busy: true, needsSetup: true, error: null } : prev));
+      try {
+        await vaultRef.current.setupPasskey();
+        setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, needsSetup: false, error: null } : prev));
+        showToast(t('vaults.standardReveal.setupDone'), 'success');
+      } catch (err: unknown) {
+        setStandardUpgrade((prev) =>
+          prev
+            ? {
+                ...prev,
+                busy: false,
+                error: vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed')),
+              }
+            : prev,
+        );
+      }
+      return;
+    }
+
+    let authorizationWindow: VaultAuthorizationWindow | null = null;
+    setStandardUpgrade((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
+    try {
+      authorizationWindow = openVaultAuthorizationWindow();
+      const outcome = await upgradeStandardSecret(
+        api,
+        getVaultSandboxClient,
+        active.secret.name,
+        authorizationWindow?.id,
+      );
+      if (outcome.ok) {
+        if (active.desktopHandoff) setDesktopHandoffDone(true);
+        setStandardUpgrade(null);
+        setPinnedSecretName(outcome.secret.name);
+        showToast(t('vaults.standardUpgrade.done', { name: outcome.secret.name }), 'success');
+        refresh();
+        return;
+      }
+      if (outcome.reason === 'cancelled') {
+        setStandardUpgrade((prev) => (prev ? { ...prev, busy: false } : prev));
+        return;
+      }
+      if (outcome.reason === 'setup_required') {
+        setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, needsSetup: true, error: null } : prev));
+        return;
+      }
+      const messageByReason: Partial<Record<StandardUpgradeFailure, string>> = {
+        popup_blocked: t('vaults.standardUpgrade.errors.popupBlocked'),
+        browser_fallback: t('vaults.reveal.browserFallback'),
+        rebox_unavailable: t('vaults.standardUpgrade.errors.reboxUnavailable'),
+        sandbox_unavailable: t('vaults.standardUpgrade.errors.sandboxUnavailable'),
+        expired: t('vaults.standardUpgrade.errors.expired'),
+        changed: t('vaults.standardUpgrade.errors.changed'),
+        self_verify_failed: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
+      };
+      const errorText =
+        messageByReason[outcome.reason] ?? outcome.message ?? t('vaults.standardUpgrade.errors.failed');
+      setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, error: errorText } : prev));
+    } catch (err: unknown) {
+      const errorText = isVaultPasskeyFallback(err)
+        ? t('vaults.reveal.browserFallback')
+        : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed'));
+      setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, error: errorText } : prev));
+    } finally {
+      authorizationWindow?.close();
+    }
+  }, [api, refresh, showToast, standardUpgrade, t, vaultRef]);
   if (!canManageVaultSecrets && (standardReveal !== null || standardRevealSetup !== null)) {
     if (standardReveal !== null) setStandardReveal(null);
     if (standardRevealSetup !== null) setStandardRevealSetup(null);
@@ -1413,8 +1570,10 @@ export const VaultsPage: React.FC = () => {
                 onReveal={revealSecret}
                 onRevealStandard={revealStandard}
                 onViewTotp={onViewTotp}
+                onUpgradeStandard={onUpgradeStandard}
                 totpStandardSupported={Boolean(vaultCapabilities.totp_standard)}
                 totpProtectedSupported={Boolean(vaultCapabilities.totp_protected)}
+                isInstanceOwner={isInstanceOwner}
                 canManage={canManageVaultSecrets}
                 canUse={canUseVaultSecrets}
                 onOpenWallet={onOpenWallet}
@@ -1476,6 +1635,21 @@ export const VaultsPage: React.FC = () => {
           description={standardReveal.description}
           defaultField={standardReveal.defaultField}
           items={standardReveal.items}
+        />
+      ) : null}
+      {isInstanceOwner && standardUpgrade ? (
+        <VaultStandardUpgradeDialog
+          open
+          secretName={standardUpgrade.secret.name}
+          description={standardUpgrade.secret.description}
+          fieldCount={vaultFieldNames(standardUpgrade.secret).length}
+          hasTotp={vaultTotpFields(standardUpgrade.secret).length > 0}
+          tags={standardUpgrade.secret.tags ?? []}
+          needsSetup={standardUpgrade.needsSetup}
+          busy={standardUpgrade.busy}
+          error={standardUpgrade.error}
+          onConfirm={() => { void confirmUpgradeStandard(); }}
+          onClose={() => { if (!standardUpgrade.busy) setStandardUpgrade(null); }}
         />
       ) : null}
       {canManageVaultSecrets && standardRevealSetup ? (

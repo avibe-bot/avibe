@@ -4347,7 +4347,7 @@
     "cache_ttl_unsupported": "此路由不支持该缓存时长。请使用内置估计或符合供应商能力的值。",
     "field_exists": "此字段名已存在，请使用其他名称。",
     "field_not_found": "此字段已不存在。请刷新密钥并选择当前字段。",
-    "too_many_fields": "每个密钥最多可包含 32 个字段（含默认字段）。",
+    "too_many_fields": "每个密钥最多可包含 128 个字段（含默认字段）。",
     "fields_corrupt": "此密钥保存的字段数据已损坏。默认值仍可使用；为保留现有数据，字段修改已禁用。",
     "fields_not_supported": "签名密钥不支持命名字段或默认字段改名。",
     "record_mismatch": "保存期间字段记录发生变化，请刷新密钥后重试。",
@@ -7632,6 +7632,32 @@
         "sandboxUnavailable": "请更新 Avibe 后再查看或复制标准档的值。",
         "expired": "验证已超时，请重试。",
         "failed": "暂时无法查看这个值，请重试。"
+      }
+    },
+    "standardUpgrade": {
+      "menuAction": "改为保护档",
+      "menuActionInBrowser": "在浏览器中改为保护档",
+      "title": "改为保护档",
+      "subtitleOne": "标准档 → 保护档",
+      "subtitleMany": "{{count}} 个字段 · 标准档 → 保护档",
+      "includesTotp": "含 2FA 种子",
+      "irreversibleNote": "改为保护档后，只有你的通行密钥能打开它，这一步不能撤回；通行密钥丢了就找不回来。",
+      "backupNote": "它在标准档期间 Agent 读得到，已有备份里的那份也不受通行密钥保护。要彻底，请同时更换密钥值。",
+      "setupHint": "将先在此设备设置通行密钥，再改为保护档。",
+      "confirm": "改为保护档",
+      "working": "正在改为保护档…",
+      "cancel": "取消",
+      "done": "{{name}} 已改为保护档",
+      "refusedSigning": "签名密钥不支持改为保护档，请新建保护档密钥。",
+      "refusedTemporary": "临时密钥到期自动删除，不支持改为保护档。",
+      "errors": {
+        "popupBlocked": "请允许此站点打开弹窗以完成通行密钥验证。",
+        "reboxUnavailable": "请更新 Avibe 后再将标准档改为保护档。",
+        "sandboxUnavailable": "请更新 Avibe 后再将标准档改为保护档。",
+        "expired": "验证已超时，请重试。",
+        "changed": "操作期间此密钥已变化，请刷新后重试。",
+        "selfVerifyFailed": "新保护档副本校验未通过，密钥仍为标准档且可正常使用。",
+        "failed": "暂时无法改为保护档，密钥仍为标准档且可正常使用。"
       }
     },
     "saved": "已更新 {{name}}",

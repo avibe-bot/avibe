@@ -4151,20 +4151,24 @@ def _vault_webauthn_context(origin: str | None):
         raise VaultApiError(str(exc), code="webauthn_origin_unsupported", status=409) from exc
 
 
-def create_vault_authz_webauthn_options(*, origin: str | None = None) -> dict:
+def create_vault_authz_webauthn_options(*, origin: str | None = None, user_context: Any = None) -> dict:
     from storage import vault_service
 
     context = _vault_webauthn_context(origin)
     engine = _vault_engine()
-    with engine.begin() as conn:
-        return vault_service.create_webauthn_registration_options(
-            conn,
-            rp_id=context.rp_id,
-            origin=context.origin,
-        )
+    try:
+        with engine.begin() as conn:
+            return vault_service.create_webauthn_registration_options(
+                conn,
+                rp_id=context.rp_id,
+                origin=context.origin,
+                user_context=user_context,
+            )
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
 
 
-def register_vault_authz_webauthn_factor(payload: dict, *, origin: str | None = None) -> dict:
+def register_vault_authz_webauthn_factor(payload: dict, *, origin: str | None = None, user_context: Any = None) -> dict:
     from storage import vault_service
 
     context = _vault_webauthn_context(origin)
@@ -4176,6 +4180,7 @@ def register_vault_authz_webauthn_factor(payload: dict, *, origin: str | None = 
                 payload,
                 rp_id=context.rp_id,
                 origin=context.origin,
+                user_context=user_context,
             )
     except vault_service.InvalidProtectedAuthzError as exc:
         raise VaultApiError(str(exc), code="invalid_protected_authz", status=409) from exc
@@ -4183,6 +4188,8 @@ def register_vault_authz_webauthn_factor(payload: dict, *, origin: str | None = 
         raise VaultApiError(str(exc), code="protected_auth_required", status=409) from exc
     except vault_service.ProtectedAuthzSetupRequiredError as exc:
         raise VaultApiError(str(exc), code="protected_authz_setup_required", status=409) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
     return result
 
 
@@ -4329,6 +4336,177 @@ def complete_vault_standard_reveal(
         "secret": verified["secret"],
         "default_field": verified["default_field"],
         "items": items,
+    }
+
+
+def _vault_standard_upgrade_api_error(exc) -> VaultApiError:
+    return VaultApiError(
+        str(exc),
+        code=exc.code,
+        status=exc.status,
+        message_key=f"vault.standard_upgrade.{exc.code.removeprefix('vault_standard_upgrade_')}",
+    )
+
+
+def create_vault_standard_upgrade_challenge(
+    name: str, payload: dict, *, origin: str | None = None, user_context: Any = None
+) -> dict:
+    from storage import vault_service
+
+    context = _vault_webauthn_context(origin)
+    try:
+        with _vault_engine().begin() as conn:
+            return vault_service.create_standard_upgrade_challenge(
+                conn,
+                name,
+                payload,
+                rp_id=context.rp_id,
+                origin=context.origin,
+                user_context=user_context,
+            )
+    except vault_service.StandardUpgradeError as exc:
+        raise _vault_standard_upgrade_api_error(exc) from exc
+    except (vault_service.InvalidRequestError, vault_service.FieldNotFoundError) as exc:
+        raise VaultApiError(str(exc), code="invalid_request", status=400) from exc
+    except vault_service.SecretNotFoundError as exc:
+        raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+
+
+def rebox_vault_standard_upgrade(
+    name: str,
+    payload: dict,
+    *,
+    origin: str | None = None,
+    user_context: Any = None,
+    owner_session_binding: str | None = None,
+) -> dict:
+    """Verify Owner Passkey assertion, issue single-use bound commit_token, and rebox Standard values to sandbox key.
+
+    Never logs request/response bodies and never mutates the secret row until /commit succeeds.
+    """
+    from storage import vault_service
+
+    context = _vault_webauthn_context(origin)
+    try:
+        with _vault_engine().begin() as conn:
+            verified = vault_service.verify_standard_upgrade_authorization(
+                conn,
+                name,
+                payload,
+                rp_id=context.rp_id,
+                origin=context.origin,
+                user_context=user_context,
+                owner_session_binding=owner_session_binding,
+            )
+    except vault_service.StandardUpgradeError as exc:
+        raise _vault_standard_upgrade_api_error(exc) from exc
+    except (vault_service.InvalidRequestError, vault_service.FieldNotFoundError) as exc:
+        raise VaultApiError(str(exc), code="invalid_request", status=400) from exc
+    except vault_service.SecretNotFoundError as exc:
+        raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+
+    entries = verified["entries"]
+    try:
+        reboxed = avault_rebox(
+            request_id=verified["request_id"],
+            recipient_public_key=verified["recipient_public_key"],
+            items=[
+                {"name": str(entry["name"]), "envelope": _envelope_payload(entry["envelope"])}
+                for entry in entries
+            ],
+        )
+    except AvaultAuthorizationRequiredError as exc:
+        raise VaultApiError(str(exc), code="avault_authorization_required", status=409) from exc
+    except AvaultError as exc:
+        if getattr(exc, "minimum_version", None) or "requires avault >=" in str(exc):
+            raise VaultApiError(
+                str(exc),
+                code="avault_upgrade_required",
+                status=409,
+                minimum_version=getattr(exc, "minimum_version", None),
+            ) from exc
+        raise VaultApiError(str(exc), code="avault_rebox_failed", status=503) from exc
+
+    items = [
+        {
+            "field": str(entry["field"]),
+            "name": str(entry["name"]),
+            "blind_box": reboxed_item["blind_box"],
+        }
+        for entry, reboxed_item in zip(entries, reboxed, strict=True)
+    ]
+    return {
+        "ok": True,
+        "request_id": verified["request_id"],
+        "secret": verified["secret"],
+        "default_field": verified["default_field"],
+        "wrap_meta": verified["wrap_meta"],
+        "commit_token": verified["commit_token"],
+        "items": items,
+    }
+
+
+def _truncate_vault_wal_best_effort(engine) -> None:
+    """Best-effort WAL truncate after Standard->Protected commit so overwritten Standard pages flush from WAL."""
+    from sqlalchemy import text
+
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception:
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+        except Exception:
+            pass
+
+
+def commit_vault_standard_upgrade(
+    name: str,
+    payload: dict,
+    *,
+    origin: str | None = None,
+    user_context: Any = None,
+    owner_session_binding: str | None = None,
+) -> dict:
+    """Atomically swap Standard envelopes for verified Protected envelopes, expire grants/requests, and flush WAL."""
+    from storage import vault_service
+
+    context = _vault_webauthn_context(origin)
+    _reject_plaintext_value_fields(payload)
+    engine = _vault_engine()
+    try:
+        with engine.begin() as conn:
+            result = vault_service.commit_standard_upgrade(
+                conn,
+                name,
+                payload,
+                rp_id=context.rp_id,
+                origin=context.origin,
+                user_context=user_context,
+                owner_session_binding=owner_session_binding,
+            )
+    except vault_service.StandardUpgradeError as exc:
+        raise _vault_standard_upgrade_api_error(exc) from exc
+    except (vault_service.InvalidRequestError, vault_service.FieldNotFoundError) as exc:
+        raise VaultApiError(str(exc), code="invalid_request", status=400) from exc
+    except vault_service.SecretNotFoundError as exc:
+        raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+
+    _truncate_vault_wal_best_effort(engine)
+    release_scopes = result.pop("release_scopes", None) or []
+    if release_scopes:
+        release_vault_agent_scopes(release_scopes, reason="protection-upgraded")
+    _publish_vaults_updated(scope="secret", secret_name=str(result["secret"]["name"]))
+    return {
+        **result,
+        "secret": vault_public_capabilities(result["secret"]),
     }
 
 

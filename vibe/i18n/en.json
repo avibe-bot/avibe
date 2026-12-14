@@ -517,6 +517,28 @@
       "legacy_registration_missing": "This passkey cannot be verified by the server. Register a passkey in Vault settings to continue.",
       "factor_unavailable": "The saved passkey is unavailable. Check Vault settings and try again."
     },
+    "standard_upgrade": {
+      "already_protected": "This secret is already Protected.",
+      "tier_unsupported": "Only Standard secrets can be moved to Protected.",
+      "kind_unsupported": "Signing keys cannot be moved to Protected.",
+      "temporary_unsupported": "Temporary secrets cannot be moved to Protected.",
+      "too_many_fields": "This secret has more than 128 fields and cannot be moved to Protected.",
+      "context_unsupported": "This secret cannot be moved to Protected in the current authorization context.",
+      "authz_invalid": "Passkey verification could not be verified. The secret is still Standard.",
+      "authz_expired": "Verification timed out. The secret is still Standard; try again.",
+      "authz_used": "This verification was already used. Start again.",
+      "commit_invalid": "Could not verify the conversion session. The secret is still Standard.",
+      "commit_expired": "Conversion timed out before saving. The secret is still Standard; try again.",
+      "commit_used": "This conversion token was already used.",
+      "fields_mismatch": "The sealed fields did not match the secret. The secret is still Standard.",
+      "envelope_invalid": "The sealed Protected envelope could not be validated. The secret is still Standard.",
+      "root_mismatch": "The sealed Protected envelope does not match this Vault's passkey root. The secret is still Standard.",
+      "verification_failed": "Could not verify removal of the Standard copy. No changes were saved.",
+      "state_changed": "The secret changed during conversion. Refresh and try again.",
+      "setup_required": "Set up your Vault passkey before moving secrets to Protected.",
+      "legacy_registration_missing": "This passkey cannot be verified by the server. Register a passkey in Vault settings to continue.",
+      "factor_unavailable": "The saved passkey is unavailable. Check Vault settings and try again."
+    },
     "hd": {
       "addressCheckFailed": "The wallet was not saved because account #0 does not match the browser-derived addresses. Do not send funds; keep your backup and resolve the mismatch before retrying.",
       "invalidWallet": "This operation requires a standard-tier HD wallet with valid account metadata. To sign, select evm, bitcoin or solana and an enabled account (0–19); the signing scheme must match the chain. Create or import the wallet in Vault without sending words or seed bytes to the server.",
