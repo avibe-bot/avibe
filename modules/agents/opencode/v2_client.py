@@ -228,8 +228,14 @@ def read_v2_credential_metadata_sync(db_path: Path | None = None) -> list[dict[s
             select_cols = ["id", "integration_id", "active"] + [
                 c for c in ("connector_id", "method_id") if c in cols
             ]
+            select_exprs = list(select_cols)
+            if "value" in cols:
+                select_cols.append("auth_type")
+                select_exprs.append(
+                    "CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.type'), '') ELSE '' END"
+                )
             rows = conn.execute(
-                f"SELECT {', '.join(select_cols)} FROM credential ORDER BY id ASC LIMIT 512"
+                f"SELECT {', '.join(select_exprs)} FROM credential ORDER BY id ASC LIMIT 512"
             ).fetchall()
             return [
                 {
@@ -238,6 +244,7 @@ def read_v2_credential_metadata_sync(db_path: Path | None = None) -> list[dict[s
                     "active": bool(item.get("active")),
                     "connector_id": str(item.get("connector_id") or ""),
                     "method_id": str(item.get("method_id") or ""),
+                    "auth_type": str(item.get("auth_type") or "").strip().lower(),
                 }
                 for raw in rows
                 for item in (dict(zip(select_cols, raw)),)
@@ -912,21 +919,32 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             )
         return agents
 
-    async def _fetch_provider_catalog(self, directory: Optional[str]) -> Dict[str, Any]:
-        prov_resp = await self._request_json("GET", "/api/provider", directory=directory)
+    async def _fetch_provider_catalog(
+        self,
+        directory: Optional[str],
+        *,
+        include_integrations: bool = False,
+    ) -> Dict[str, Any]:
+        # Fetch /api/model before /api/provider: on a cold OpenCode 2.x server,
+        # /api/provider can return [] until /api/model initializes the directory.
         model_resp = await self._request_json("GET", "/api/model", directory=directory)
+        prov_resp = await self._request_json("GET", "/api/provider", directory=directory)
         int_resp = await self._request_json("GET", "/api/integration", directory=directory)
         providers_raw = prov_resp.get("data") if isinstance(prov_resp, dict) else []
         models_raw = model_resp.get("data") if isinstance(model_resp, dict) else []
         integrations_raw = int_resp.get("data") if isinstance(int_resp, dict) else []
 
         connections_by_integration: Dict[str, Dict[str, Any]] = {}
+        integrations_by_id: Dict[str, Dict[str, Any]] = {}
         for item in integrations_raw if isinstance(integrations_raw, list) else []:
             if not isinstance(item, dict):
                 continue
             iid = str(item.get("id") or "").strip()
+            if not iid:
+                continue
+            integrations_by_id[iid] = item
             conns = item.get("connections") if isinstance(item.get("connections"), list) else []
-            if not iid or not conns:
+            if not conns:
                 continue
             auth_type = "env"
             for conn in conns:
@@ -949,7 +967,16 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if not pid:
                 continue
             integration_id = str(item.get("integrationID") or pid).strip()
-            is_connected = integration_id in connections_by_integration or item.get("activation") == "enabled"
+            settings = item.get("settings") if isinstance(item.get("settings"), dict) else {}
+            is_public_unauthenticated = (
+                pid == "opencode"
+                and integration_id not in connections_by_integration
+                and settings.get("apiKey") == "public"
+            )
+            is_connected = (
+                integration_id in connections_by_integration
+                or (item.get("activation") == "enabled" and not is_public_unauthenticated)
+            )
             by_id[pid] = {
                 "id": pid,
                 "name": str(item.get("name") or pid),
@@ -976,6 +1003,21 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 "limit": dict(model["limit"]) if isinstance(model.get("limit"), dict) else {},
                 "capabilities": dict(model["capabilities"]) if isinstance(model.get("capabilities"), dict) else {},
             }
+
+        if include_integrations:
+            for iid, item in integrations_by_id.items():
+                if iid in by_id:
+                    continue
+                is_connected = iid in connections_by_integration
+                by_id[iid] = {
+                    "id": iid,
+                    "name": str(item.get("name") or iid),
+                    "models": {},
+                    "connected": is_connected,
+                    "integrationID": iid,
+                }
+                if is_connected and iid not in connected:
+                    connected.append(iid)
 
         return {
             "providers": list(by_id.values()),
@@ -1071,23 +1113,43 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
 
     async def get_providers(self) -> Dict[str, Any]:
         try:
-            catalog = await self._fetch_provider_catalog(None)
-            return {
-                "all": catalog["providers"],
-                "connected": catalog["connected"],
-                "default": catalog["default"],
-                "connections": catalog["connections"],
+            catalog = await self._fetch_provider_catalog(None, include_integrations=True)
+            runtime_ids = self._active_model_hub_provider_ids()
+            connections = {
+                pid: info
+                for pid, info in catalog["connections"].items()
+                if pid not in runtime_ids
             }
+            return _public_opencode_catalog(
+                {
+                    "all": catalog["providers"],
+                    "connected": catalog["connected"],
+                    "default": catalog["default"],
+                    "connections": connections,
+                },
+                runtime_provider_ids=runtime_ids,
+            )
         except Exception as e:
             logger.warning("Failed to get OpenCode V2 providers: %s", e)
             return {}
 
     async def _list_v2_provider_integrations(self) -> tuple[Dict[str, str], Dict[str, List[str]]]:
         """Return ``(provider_id -> integration_id, integration_id -> [provider_ids])``."""
+        runtime_ids = set(self._active_model_hub_provider_ids())
         resp = await self._request_json("GET", "/api/provider")
         items = resp.get("data") if isinstance(resp, dict) else resp
         provider_to_integration: Dict[str, str] = {}
         integration_to_providers: Dict[str, List[str]] = {}
+
+        def _register(pid: str, iid: str) -> None:
+            if not pid or pid in runtime_ids:
+                return
+            resolved_iid = iid or pid
+            provider_to_integration.setdefault(pid, resolved_iid)
+            providers = integration_to_providers.setdefault(resolved_iid, [])
+            if pid not in providers:
+                providers.append(pid)
+
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
@@ -1095,10 +1157,38 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if not pid:
                 continue
             iid = str(item.get("integrationID") or pid).strip() or pid
-            provider_to_integration[pid] = iid
-            providers = integration_to_providers.setdefault(iid, [])
-            if pid not in providers:
-                providers.append(pid)
+            _register(pid, iid)
+
+        # In Hub mode, provider.transform removes native providers from /api/provider.
+        # Supplement with /api/config provider integrationID declarations and
+        # /api/integration canonical IDs so alias-to-integration ownership stays intact.
+        try:
+            from vibe.opencode_config import iter_opencode_config_providers
+
+            cfg_resp = await self._request_json("GET", "/api/config")
+            merged_cfg = self._merge_config_response(cfg_resp)
+            for pid, pcfg in iter_opencode_config_providers(merged_cfg).items():
+                if not isinstance(pcfg, dict):
+                    continue
+                declared_iid = str(pcfg.get("integrationID") or "").strip()
+                if declared_iid:
+                    _register(pid, declared_iid)
+        except Exception:
+            logger.debug("Could not supplement V2 provider integrations from /api/config", exc_info=True)
+
+        if runtime_ids:
+            try:
+                int_resp = await self._request_json("GET", "/api/integration")
+                int_items = int_resp.get("data") if isinstance(int_resp, dict) else int_resp
+                for item in int_items if isinstance(int_items, list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    iid = str(item.get("id") or "").strip()
+                    if iid:
+                        _register(iid, iid)
+            except Exception:
+                logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
+
         return provider_to_integration, integration_to_providers
 
     async def _resolve_integration_id(self, provider_id: str) -> tuple[str, List[str]]:
@@ -1115,12 +1205,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         siblings = list(integration_to_providers.get(iid) or [pid])
         return iid, siblings
 
-    async def get_provider_auth(self) -> Dict[str, Any]:
-        try:
-            resp = await self._request_json("GET", "/api/integration")
-        except Exception as e:
-            logger.warning("Failed to get OpenCode V2 provider/auth: %s", e)
-            return {}
+    async def _fetch_provider_auth_methods(self, *, include_form_keys: bool = False) -> Dict[str, List[Dict[str, Any]]]:
+        resp = await self._request_json("GET", "/api/integration")
         try:
             _, integration_to_providers = await self._list_v2_provider_integrations()
         except Exception:
@@ -1137,18 +1223,30 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             for m in item.get("methods") if isinstance(item.get("methods"), list) else []:
                 if not isinstance(m, dict):
                     continue
-                methods.append(
-                    {
-                        "type": str(m.get("type") or "api"),
-                        "label": str(m.get("label") or m.get("id") or ""),
-                        "methodID": str(m.get("id") or ""),
-                    }
-                )
+                entry: Dict[str, Any] = {
+                    "type": str(m.get("type") or "api"),
+                    "label": str(m.get("label") or m.get("id") or ""),
+                    "methodID": str(m.get("id") or ""),
+                }
+                if include_form_keys and isinstance(m.get("form"), list):
+                    entry["_form_keys"] = [
+                        str(field.get("key") or "").strip()
+                        for field in m["form"]
+                        if isinstance(field, dict) and str(field.get("key") or "").strip()
+                    ]
+                methods.append(entry)
             if methods:
                 methods_by_provider[iid] = methods
                 for pid in integration_to_providers.get(iid, ()):
                     methods_by_provider.setdefault(pid, methods)
         return methods_by_provider
+
+    async def get_provider_auth(self) -> Dict[str, Any]:
+        try:
+            return await self._fetch_provider_auth_methods(include_form_keys=False)
+        except Exception as e:
+            logger.warning("Failed to get OpenCode V2 provider/auth: %s", e)
+            return {}
 
     async def set_api_key_auth(self, provider_id: str, api_key: str) -> None:
         integration_id, _ = await self._resolve_integration_id(provider_id)
@@ -1187,18 +1285,37 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         method: int = 0,
         prompt_answers: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        _ = prompt_answers
         integration_id, _ = await self._resolve_integration_id(provider_id)
-        auth_map = await self.get_provider_auth()
+        try:
+            auth_map = await self._fetch_provider_auth_methods(include_form_keys=True)
+        except Exception:
+            auth_map = await self.get_provider_auth()
         methods = auth_map.get(provider_id) or auth_map.get(integration_id) or []
         if method < 0 or method >= len(methods):
             raise RuntimeError(f"OpenCode V2 OAuth method index {method} not found for {provider_id}")
-        method_id = str(methods[method].get("methodID") or "").strip()
+        selected = methods[method]
+        method_id = str(selected.get("methodID") or "").strip()
+        body: Dict[str, Any] = {}
+        if method_id:
+            body["methodID"] = method_id
+        if isinstance(prompt_answers, dict) and prompt_answers:
+            declared_keys = selected.get("_form_keys")
+            if isinstance(declared_keys, list) and declared_keys:
+                allowed = set(declared_keys)
+                answer = {
+                    str(k): v
+                    for k, v in prompt_answers.items()
+                    if str(k) in allowed and v is not None
+                }
+            else:
+                answer = {str(k): v for k, v in prompt_answers.items() if v is not None}
+            if answer:
+                body["answer"] = answer
         encoded = _url_quote(integration_id, safe="")
         resp = await self._request_json(
             "POST",
             f"/api/integration/{encoded}/connect/oauth",
-            json_body={"methodID": method_id} if method_id else {},
+            json_body=body,
         )
         data = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else {}
         return {

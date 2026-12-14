@@ -21,7 +21,7 @@ _VERSION = r"\d+\.\d+\.\d+(?:\.\d+)?(?:-[\w.-]+)?(?:\+[\w.-]+)?"
 _VERSION_PATTERNS = {
     "claude": rf"(?:({_VERSION})\s+\(Claude Code\)|(?:Claude Code|claude)\s+({_VERSION}))",
     "codex": rf"(?:codex-cli|codex)\s+({_VERSION})(?:\s+\(build [^\r\n]+\))?",
-    "opencode": rf"(?:opencode\s+)?({_VERSION}|dev|local)",
+    "opencode": rf"(?:opencode\s+v?({_VERSION})|({_VERSION})|(?:opencode\s+)?(dev|local))",
     "antigravity": rf"({_VERSION})",
 }
 
