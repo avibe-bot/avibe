@@ -3254,6 +3254,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 restored_binding_path = (
                     _caller_context_path_for_server(server) if server is not None else None
                 )
+                restored_generation_id = (
+                    getattr(server, "generation_id", None) if server is not None else None
+                )
                 restored_caller_env = validated_caller_env_snapshot(
                     processing_snapshot.get(_CALLER_CONTEXT_ENV_SNAPSHOT_KEY)
                 )
@@ -3304,37 +3307,41 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     builtin_catalog_root=restored_catalog_root,
                 )
                 restored_bound = False
-                for attempt in range(3):
-                    try:
-                        restored_bound = await asyncio.to_thread(
-                            bind_caller_context_session,
+                restored_bind_attempted = False
+                if server is not None:
+                    restored_bind_attempted = True
+                    for attempt in range(3):
+                        try:
+                            restored_bound = await asyncio.to_thread(
+                                bind_caller_context_session,
+                                poll_info.opencode_session_id,
+                                None,
+                                base_env=os.environ,
+                                working_dir=poll_info.working_path,
+                                extra_env={
+                                    **restored_caller_env,
+                                    **restored_managed_skills_env,
+                                },
+                                binding_token=restored_binding_token,
+                                generation_id=restored_generation_id,
+                                **_binding_path_kwargs(restored_binding_path),
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Failed to restore OpenCode caller context for session=%s (attempt %s/3)",
+                                poll_info.opencode_session_id,
+                                attempt + 1,
+                                exc_info=True,
+                            )
+                        if restored_bound:
+                            break
+                        if attempt < 2:
+                            await asyncio.sleep(0)
+                    if not restored_bound:
+                        logger.error(
+                            "Restoring OpenCode poll without caller context for session=%s",
                             poll_info.opencode_session_id,
-                            None,
-                            base_env=os.environ,
-                            working_dir=poll_info.working_path,
-                            extra_env={
-                                **restored_caller_env,
-                                **restored_managed_skills_env,
-                            },
-                            binding_token=restored_binding_token,
-                            **_binding_path_kwargs(restored_binding_path),
                         )
-                    except Exception:
-                        logger.warning(
-                            "Failed to restore OpenCode caller context for session=%s (attempt %s/3)",
-                            poll_info.opencode_session_id,
-                            attempt + 1,
-                            exc_info=True,
-                        )
-                    if restored_bound:
-                        break
-                    if attempt < 2:
-                        await asyncio.sleep(0)
-                if not restored_bound:
-                    logger.error(
-                        "Restoring OpenCode poll without caller context for session=%s",
-                        poll_info.opencode_session_id,
-                    )
 
                 restoration_ready = asyncio.get_running_loop().create_future()
                 restoration_published = asyncio.Event()
@@ -3355,6 +3362,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             **restored_managed_skills_env,
                         },
                         caller_context_binding_initially_bound=restored_bound,
+                        caller_context_binding_attempted=restored_bind_attempted,
+                        caller_context_binding_generation_id=restored_generation_id,
                     )
                 )
             except BaseException:
@@ -3422,27 +3431,18 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         caller_context_binding_path: str | None = None,
         caller_context_binding_extra_env: dict[str, str] | None = None,
         caller_context_binding_initially_bound: bool = False,
+        caller_context_binding_attempted: bool = True,
+        caller_context_binding_generation_id: str | None = None,
     ) -> None:
         current_task = asyncio.current_task()
         steer_state = None
         server = None
         restoration_registered = False
         terminal_poll_cleanup = False
-        caller_context_binding_renewal = (
-            asyncio.create_task(
-                self._maintain_caller_context_binding(
-                    poll_info.opencode_session_id,
-                    caller_context_binding_token,
-                    caller_context_binding_path,
-                    payload=None,
-                    working_directory=poll_info.working_path,
-                    extra_env=caller_context_binding_extra_env or {},
-                    initially_bound=caller_context_binding_initially_bound,
-                )
-            )
-            if caller_context_binding_token
-            else None
-        )
+        active_binding_path = caller_context_binding_path
+        active_binding_generation_id = caller_context_binding_generation_id
+        active_binding_initially_bound = caller_context_binding_initially_bound
+        caller_context_binding_renewal: asyncio.Task[None] | None = None
         try:
             poll_platform = restored_platform_from_poll_info(poll_info)
             registration_attempts = 2 if poll_platform in _RESTORED_IM_PLATFORMS else 1
@@ -3470,6 +3470,64 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         exc_info=True,
                     )
                     await asyncio.sleep(_RESTORED_IM_REGISTRATION_RETRY_DELAY_SECONDS)
+            if caller_context_binding_token and server is not None:
+                resolved_generation_id = getattr(server, "generation_id", None)
+                resolved_binding_path = _caller_context_path_for_server(server)
+                if (
+                    not caller_context_binding_attempted
+                    or resolved_generation_id != active_binding_generation_id
+                    or resolved_binding_path != active_binding_path
+                ):
+                    if active_binding_initially_bound and active_binding_path != resolved_binding_path:
+                        try:
+                            await asyncio.to_thread(
+                                unbind_caller_context_session,
+                                poll_info.opencode_session_id,
+                                binding_token=caller_context_binding_token,
+                                **_binding_path_kwargs(active_binding_path),
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Failed to clear superseded restored OpenCode caller context for session=%s",
+                                poll_info.opencode_session_id,
+                                exc_info=True,
+                            )
+                    active_binding_path = resolved_binding_path
+                    active_binding_generation_id = resolved_generation_id
+                    try:
+                        active_binding_initially_bound = bool(
+                            await asyncio.to_thread(
+                                bind_caller_context_session,
+                                poll_info.opencode_session_id,
+                                None,
+                                base_env=os.environ,
+                                working_dir=poll_info.working_path,
+                                extra_env=caller_context_binding_extra_env or {},
+                                binding_token=caller_context_binding_token,
+                                generation_id=active_binding_generation_id,
+                                **_binding_path_kwargs(active_binding_path),
+                            )
+                        )
+                    except Exception:
+                        active_binding_initially_bound = False
+                        logger.warning(
+                            "Failed to bind restored OpenCode caller context for session=%s generation=%s",
+                            poll_info.opencode_session_id,
+                            active_binding_generation_id,
+                            exc_info=True,
+                        )
+                caller_context_binding_renewal = asyncio.create_task(
+                    self._maintain_caller_context_binding(
+                        poll_info.opencode_session_id,
+                        caller_context_binding_token,
+                        active_binding_path,
+                        payload=None,
+                        working_directory=poll_info.working_path,
+                        extra_env=caller_context_binding_extra_env or {},
+                        initially_bound=active_binding_initially_bound,
+                        generation_id=active_binding_generation_id,
+                    )
+                )
             steering_snapshot = (
                 poll_info.processing_indicator.get(_STEERING_SNAPSHOT_KEY)
                 if isinstance(poll_info.processing_indicator, dict)
@@ -3647,7 +3705,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             unbind_caller_context_session,
                             poll_info.opencode_session_id,
                             binding_token=caller_context_binding_token,
-                            **_binding_path_kwargs(caller_context_binding_path),
+                            **_binding_path_kwargs(active_binding_path),
                         )
                     except Exception:
                         logger.warning(

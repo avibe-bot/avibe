@@ -8188,6 +8188,7 @@ async def opencode_options_async(
         )
         from modules.agents.opencode.client_manager import lease_opencode_server
         from modules.agents.opencode.utils import opencode_model_picker_value
+        from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
 
         v2_config = V2Config.load()
         if model_hub_models is None:
@@ -8286,6 +8287,11 @@ async def opencode_options_async(
             timeout=timeout_seconds,
         )
         server = lease.server
+        if isinstance(server, OpenCodeV2ServerClient):
+            await asyncio.wait_for(
+                server.ensure_plugin_ready(expanded_cwd),
+                timeout=timeout_seconds,
+            )
         agents = await asyncio.wait_for(server.get_available_agents(expanded_cwd), timeout=timeout_seconds)
         model_request = (
             server.get_available_models(expanded_cwd)
@@ -8361,8 +8367,11 @@ async def opencode_options_async(
         return {"ok": True, "data": await _opencode_menu_data(data, apply_removals)}
     except Exception as exc:
         logger.warning("OpenCode options fetch failed: %s", exc, exc_info=True)
+        from modules.agents.opencode.v2_client import OpenCodePluginNotReadyError
+
         if (
-            model_hub_mode != "hub"
+            not isinstance(exc, OpenCodePluginNotReadyError)
+            and model_hub_mode != "hub"
             and cache_data
             and cache_projection_matches
             and cache_mode_matches

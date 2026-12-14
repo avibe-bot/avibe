@@ -1064,11 +1064,6 @@ const parents = {{
 }};
 const ctx = {{
   location: {{ directory: {json.dumps(str(tmp_path))} }},
-  client: {{
-    session: {{
-      get: async ({{ id }}) => ({{ data: {{ parentID: parents[id] || "" }} }}),
-    }},
-  }},
   tool: {{
     transform: async () => {{}},
   }},
@@ -1077,6 +1072,7 @@ const ctx = {{
   }},
   session: {{
     hook: async () => {{}},
+    get: async ({{ sessionID }}) => ({{ id: sessionID, parentID: parents[sessionID] || "" }}),
   }},
   shell: {{
     hook: async (name, fn) => {{ shellHooks[name] = fn; }},
@@ -1085,8 +1081,12 @@ const ctx = {{
 await plugin.setup(ctx);
 async function probe(sessionID) {{
   const event = {{ sessionID, env: {{ OPENCODE_SERVER_PASSWORD: "secret-should-scrub" }} }};
-  await shellHooks["create.before"](event);
-  return event.env;
+  try {{
+    await shellHooks["create.before"](event);
+    return {{ blocked: false, env: event.env }};
+  }} catch (err) {{
+    return {{ blocked: true, error: String(err && err.message || err), env: event.env }};
+  }}
 }}
 console.log(JSON.stringify({{
   direct_expired: await probe("ses_direct_expired"),
@@ -1106,9 +1106,11 @@ console.log(JSON.stringify({{
     proc = subprocess.run([node, str(harness)], capture_output=True, text=True, env=env, timeout=15)
     assert proc.returncode == 0, proc.stderr
     res = json.loads(proc.stdout.strip())
-    assert res["direct_expired"] == {}
-    assert res["child_of_expired"] == {}
-    assert res["child_of_active"] == {"AVIBE_SESSION_ID": "ses_parent_active"}
+    assert res["direct_expired"]["blocked"] is True
+    assert res["direct_expired"]["env"] == {}
+    assert res["child_of_expired"]["blocked"] is True
+    assert res["child_of_expired"]["env"] == {}
+    assert res["child_of_active"] == {"blocked": False, "env": {"AVIBE_SESSION_ID": "ses_parent_active"}}
 
 
 def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
