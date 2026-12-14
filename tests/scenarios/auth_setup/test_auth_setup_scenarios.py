@@ -8230,3 +8230,144 @@ def test_browser_instance_admission_to_live_connection(browser_channel_origin):
     with pytest.raises(WebSocketDisconnect) as replay, _connect(browser, protocols=protocols):
         pytest.fail("the instance accepted a second use of the channel ticket")
     assert replay.value.code == 1008
+
+
+def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_path, monkeypatch):
+    """Scenario: AUTH-SETUP-944. Forward declared OAuth prompt answers in V2 shape and scope V2 credential cleanup."""
+    import sqlite3
+    from aiohttp import web
+    from core.agent_auth_service import AgentAuthService
+    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+    from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
+    from vibe import api, opencode_config
+
+    isolated = tmp_path / "isolated_v2_auth_944"
+    (isolated / "home" / ".config" / "opencode").mkdir(parents=True, exist_ok=True)
+    (isolated / "avibe").mkdir(parents=True, exist_ok=True)
+    (isolated / "data" / "opencode").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(isolated / "home"))
+    monkeypatch.setenv("AVIBE_HOME", str(isolated / "avibe"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(isolated / "home" / ".config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(isolated / "data"))
+    monkeypatch.setattr("pathlib.Path.home", lambda: isolated / "home")
+    db_path = isolated / "data" / "opencode" / "opencode.db"
+    monkeypatch.setattr(OpenCodeNativeSessionProvider, "default_db_path", classmethod(lambda cls, p=db_path: p))
+
+    cfg = V2Config.default()
+    cfg.agents.opencode.enabled = True
+    cfg.model_hub.agents["opencode"].mode = "direct"
+    cfg.save()
+
+    async def scenario():
+        oauth_requests: list[tuple[str, dict]] = []
+
+        async def handle_providers(_req):
+            return web.json_response({"data": []})
+
+        async def handle_config(_req):
+            return web.json_response([])
+
+        async def handle_integrations(_req):
+            return web.json_response(
+                {
+                    "data": [
+                        {
+                            "id": "github-copilot",
+                            "name": "GitHub Copilot",
+                            "methods": [
+                                {"type": "env", "names": ["GITHUB_TOKEN"]},
+                                {
+                                    "id": "device",
+                                    "type": "oauth",
+                                    "label": "Login with GitHub Copilot",
+                                    "form": [{"key": "deploymentType", "required": True, "type": "string"}],
+                                },
+                            ],
+                            "connections": [],
+                        }
+                    ]
+                }
+            )
+
+        async def handle_oauth_start(req):
+            body = await req.json()
+            oauth_requests.append((req.match_info["iid"], body))
+            if (body.get("answer") or {}).get("deploymentType") != "github.com":
+                return web.json_response({"error": {"message": "Missing required form field: deploymentType"}}, status=400)
+            return web.json_response(
+                {
+                    "data": {
+                        "attemptID": "att_gh_1",
+                        "url": "https://github.com/login/device",
+                        "instructions": "Enter code: ABCD-1234",
+                        "mode": "auto",
+                    }
+                }
+            )
+
+        async def handle_oauth_status(_req):
+            await asyncio.sleep(5)
+            return web.json_response({"data": {"status": "pending"}})
+
+        async def handle_oauth_cancel(_req):
+            return web.Response(status=204)
+
+        app = web.Application()
+        app.router.add_get("/api/provider", handle_providers)
+        app.router.add_get("/api/config", handle_config)
+        app.router.add_get("/api/integration", handle_integrations)
+        app.router.add_post("/api/integration/{iid}/connect/oauth", handle_oauth_start)
+        app.router.add_get("/api/integration/{iid}/connect/oauth/{aid}", handle_oauth_status)
+        app.router.add_delete("/api/integration/{iid}/connect/oauth/{aid}", handle_oauth_cancel)
+        runner_web = web.AppRunner(app)
+        await runner_web.setup()
+        site = web.TCPSite(runner_web, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        v2_client = OpenCodeV2ServerClient(
+            base_url=f"http://127.0.0.1:{port}",
+            auth_secret="synth-v2-secret",
+            generation_id="ocg_944",
+        )
+        monkeypatch.setattr(
+            api,
+            "_opencode_lease",
+            AsyncMock(return_value=SimpleNamespace(server=v2_client, release=AsyncMock())),
+        )
+        auth = AgentAuthService(SimpleNamespace(config=cfg))
+        monkeypatch.setattr(auth, "_lease_opencode_server", lease_returning(v2_client))
+        try:
+            flow = await auth.start_web_setup("opencode", provider_id="github-copilot", force_reset=False)
+            assert flow.url == "https://github.com/login/device"
+            assert oauth_requests == [
+                ("github-copilot", {"methodID": "device", "answer": {"deploymentType": "github.com"}})
+            ]
+            await auth.cancel_web_flow(flow.flow_id)
+
+            # Seed an unrelated active github-copilot V2 credential and verify disabled OpenCode
+            # still allows saving and deleting openai static key + baseURL.
+            with sqlite3.connect(db_path) as con:
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS credential("
+                    "id TEXT PRIMARY KEY, integration_id TEXT, active INTEGER, "
+                    "connector_id TEXT, method_id TEXT, value TEXT)"
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO credential VALUES "
+                    "('cred_gh_944', 'github-copilot', 1, 'github-copilot', 'device', '{\"type\":\"oauth\"}')"
+                )
+            monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
+            monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True})
+            save_res = await api.save_opencode_provider_auth_async(
+                "openai", {"api_key": "sk-synth-944", "base_url": "https://relay.example/v1"}
+            )
+            assert save_res["ok"] is True
+            saved_cfg = opencode_config.load_first_opencode_user_config().config
+            assert saved_cfg["provider"]["openai"]["options"]["apiKey"] == "sk-synth-944"
+            assert saved_cfg["provider"]["openai"]["options"]["baseURL"] == "https://relay.example/v1"
+        finally:
+            await v2_client.close_http_session()
+            await runner_web.cleanup()
+
+    asyncio.run(scenario())

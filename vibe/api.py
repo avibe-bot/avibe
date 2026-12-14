@@ -14786,9 +14786,21 @@ async def get_backend_connection(name: str) -> dict:
                     iid = str(row.get("integration_id") or "").strip()
                     if not iid or not row.get("active"):
                         continue
+                    auth_type = str(row.get("auth_type") or "").strip().lower()
                     connector = str(row.get("connector_id") or "").strip().lower()
                     method = str(row.get("method_id") or "").strip().lower()
-                    v2_mode = "api" if connector in {"key", "api"} or method in {"key", "api"} else "oauth"
+                    if auth_type in {"key", "api"}:
+                        v2_mode = "api"
+                    elif auth_type == "oauth":
+                        v2_mode = "oauth"
+                    elif connector in {"key", "api"} or method in {"key", "api"}:
+                        v2_mode = "api"
+                    elif connector or method:
+                        v2_mode = "oauth"
+                    else:
+                        # Real OpenCode 2.0.32 /connect/key rows store empty
+                        # connector_id and method_id; OAuth rows populate them.
+                        v2_mode = "api"
                     modes.setdefault(iid, v2_mode)
             else:
                 entries = await asyncio.to_thread(read_opencode_provider_auth_entries, logger_instance=logger)
@@ -17411,9 +17423,10 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
             read_opencode_provider_auth_entries,
             logger_instance=logger,
         )
-        if pid in auth_entries:
+        has_v2_creds = await asyncio.to_thread(_has_active_v2_opencode_credential, pid)
+        if pid in auth_entries or has_v2_creds:
             auth_result = await _delete_opencode_provider_auth_async(pid)
-            if not auth_result.get("ok"):
+            if not auth_result.get("ok") and not auth_result.get("shared_integration"):
                 return {
                     "ok": False,
                     "provider_id": pid,
@@ -17598,10 +17611,37 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
 _BASE_URL_UNCHANGED: object = object()
 
 
-def _has_any_v2_opencode_credentials() -> bool:
-    from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
+def _has_active_v2_opencode_credential(provider_id: str, *, include_any_active: bool = False) -> bool:
+    """Return True if OpenCode V2 SQLite has an active credential for ``provider_id`` or its declared integration.
 
-    return bool(read_v2_credential_metadata_sync())
+    When ``include_any_active`` is True (used only when deleting a provider that has no
+    local ``opencode.json`` key), any active V2 credential triggers a live lookup so a
+    runtime-only provider alias can still resolve its ``integrationID`` through OpenCode.
+    """
+    from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
+    from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
+
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return False
+    rows = read_v2_credential_metadata_sync()
+    if include_any_active:
+        return any(row.get("active", True) for row in rows)
+    target_ids = {pid}
+    try:
+        probe = load_first_opencode_user_config(logger_instance=logger)
+        if probe is not None and isinstance(probe.config, dict):
+            provider_cfg = iter_opencode_config_providers(probe.config).get(pid)
+            if isinstance(provider_cfg, dict):
+                declared = str(provider_cfg.get("integrationID") or "").strip()
+                if declared:
+                    target_ids.add(declared)
+    except Exception:
+        logger.debug("Could not inspect opencode.json integrationID for %s", pid, exc_info=True)
+    return any(
+        row.get("active", True) and str(row.get("integration_id") or "").strip() in target_ids
+        for row in rows
+    )
 
 
 async def _save_opencode_provider_auth_async(
@@ -17612,11 +17652,14 @@ async def _save_opencode_provider_auth_async(
     config_api_key: str | None = None,
 ) -> dict:
     from vibe.opencode_config import (
-        remove_opencode_provider_base_url,
+        _UNSET as _OPENCODE_FIELD_UNSET,
         read_opencode_provider_auth_entries,
-        upsert_opencode_provider_api_key,
-        upsert_opencode_provider_base_url,
+        upsert_opencode_provider_auth_settings,
     )
+
+    if base_url is not _BASE_URL_UNCHANGED and base_url is not None:
+        if not isinstance(base_url, str) or not base_url.strip().lower().startswith(("http://", "https://")):
+            return {"ok": False, "message": "base_url must start with http:// or https://"}
 
     # Treat API keys entered through avibe's Settings UI as OpenCode
     # config provider options, not OpenCode daemon auth entries. The
@@ -17625,41 +17668,22 @@ async def _save_opencode_provider_auth_async(
     # providers consistently use at invocation time.
     config_key = config_api_key or api_key
     if config_key:
-        try:
-            await asyncio.to_thread(
-                upsert_opencode_provider_api_key,
-                provider_id,
-                config_key,
-                logger_instance=logger,
-            )
-        except Exception as exc:
-            logger.warning(
-                "OpenCode provider apiKey mirror persist failed for %s: %s",
-                provider_id,
-                exc,
-                exc_info=True,
-            )
-            return {
-                "ok": False,
-                "message": (
-                    "Provider credential persistence failed: "
-                    f"{exc}"
-                ),
-            }
-
+        # Clean up any conflicting native auth entry for this exact provider
+        # BEFORE mutating opencode.json so a failed cleanup never leaves a
+        # partial key-only write behind.
         try:
             auth_entries = await asyncio.to_thread(
                 read_opencode_provider_auth_entries,
                 logger_instance=logger,
             )
-            has_v2_creds = await asyncio.to_thread(_has_any_v2_opencode_credentials)
+            has_v2_creds = await asyncio.to_thread(_has_active_v2_opencode_credential, provider_id)
             if provider_id in auth_entries or has_v2_creds:
                 auth_cleanup = await _delete_opencode_provider_auth_async(provider_id)
                 if not auth_cleanup.get("ok") and not auth_cleanup.get("shared_integration"):
                     return {
                         "ok": False,
                         "message": auth_cleanup.get("message")
-                        or "API key saved, but stale OpenCode auth cleanup failed",
+                        or "Stale OpenCode auth cleanup failed",
                     }
         except Exception as exc:
             logger.warning(
@@ -17671,41 +17695,32 @@ async def _save_opencode_provider_auth_async(
             return {
                 "ok": False,
                 "message": (
-                    "API key saved, but stale OpenCode auth cleanup failed: "
+                    "Stale OpenCode auth cleanup failed: "
                     f"{exc}"
                 ),
             }
 
-    # ``baseURL`` is different: OpenCode's auth endpoint has no field for
-    # it, so this write is the *only* place it gets persisted. A silent
-    # failure would surface as "save success, value lost on reload" — the
-    # exact UX bug Codex flagged. Surface those errors to the caller so
-    # the UI can show a useful message.
-    if base_url is _BASE_URL_UNCHANGED:
-        return {"ok": True}
-
+    # Apply apiKey and baseURL together on one in-memory document and write
+    # once atomically so a failure never leaves a partial key-only update.
     try:
-        if base_url:
-            await asyncio.to_thread(
-                upsert_opencode_provider_base_url,
-                provider_id,
-                base_url,
-                logger_instance=logger,
-            )
-        else:
-            await asyncio.to_thread(
-                remove_opencode_provider_base_url,
-                provider_id,
-                logger_instance=logger,
-            )
+        await asyncio.to_thread(
+            upsert_opencode_provider_auth_settings,
+            provider_id,
+            api_key=config_key if config_key else _OPENCODE_FIELD_UNSET,
+            base_url=_OPENCODE_FIELD_UNSET if base_url is _BASE_URL_UNCHANGED else base_url,
+            logger_instance=logger,
+        )
     except Exception as exc:
         logger.warning(
-            "OpenCode base_url persist failed for %s: %s", provider_id, exc, exc_info=True
+            "OpenCode provider settings persist failed for %s: %s",
+            provider_id,
+            exc,
+            exc_info=True,
         )
         return {
             "ok": False,
             "message": (
-                "API key saved, but base URL persistence failed: "
+                "Provider settings persistence failed: "
                 f"{exc}"
             ),
         }
@@ -17923,7 +17938,11 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
         has_config_key = pid in config_api_key_provider_ids
         result: dict = {"ok": True}
         removed_auth = False
-        has_v2_creds = await asyncio.to_thread(_has_any_v2_opencode_credentials)
+        has_v2_creds = await asyncio.to_thread(
+            _has_active_v2_opencode_credential,
+            pid,
+            include_any_active=not has_config_key,
+        )
         if pid in auth_entries or has_v2_creds:
             result = await _delete_opencode_provider_auth_async(pid)
             if result.get("ok"):
@@ -17933,6 +17952,11 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
                 result = {"ok": True}
             elif result.get("shared_integration"):
                 return {"ok": False, "message": result.get("message") or "Shared OpenCode integration cannot be revoked from an alias"}
+            else:
+                return {
+                    "ok": False,
+                    "message": result.get("message") or "OpenCode auth removal failed",
+                }
         if has_config_key:
             await asyncio.to_thread(
                 remove_opencode_provider_api_key,

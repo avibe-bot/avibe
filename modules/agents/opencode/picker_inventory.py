@@ -40,9 +40,24 @@ _GRANTS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "opencode": "OPENCODE_API_KEY",
+    "opencode-go": "OPENCODE_API_KEY",
 }
 _FILTERS = ("enabled_providers", "disabled_providers")
 _MODEL_CONFIG = ("provider", *_FILTERS)
+_ALLOWED_ADAPTERS = (
+    "@ai-sdk/openai-compatible",
+    "@ai-sdk/openai",
+    "@ai-sdk/anthropic",
+    "@openrouter/ai-sdk-provider",
+    "@opencode/ai/providers/openai-compatible",
+    "@opencode/ai/providers/openai",
+    "@opencode/ai/providers/anthropic",
+    "@opencode/ai/providers/openrouter",
+)
+_OPENAI_COMPATIBLE_ADAPTERS = (
+    "@ai-sdk/openai-compatible",
+    "@opencode/ai/providers/openai-compatible",
+)
 _MAX_FILE = 2 * 1024 * 1024
 
 
@@ -92,7 +107,7 @@ def _profile(env: Mapping[str, str]):
     if any(k.startswith("OPENCODE_") and k != "OPENCODE_API_KEY" and v for k, v in env.items()):
         raise ValueError("alternate OpenCode profile")
     home, conf, auth = _roots(env)
-    if read_v2_credential_metadata_sync(db_path=auth.parent / "opencode.db"):
+    if any(row.get("active") for row in read_v2_credential_metadata_sync(db_path=auth.parent / "opencode.db")):
         raise ValueError("no stable native credential")
     credentials, revision = _credentials(auth)
     # Include endpoint, organization, project, etc. from the same provider
@@ -132,16 +147,50 @@ def launch_proof(binary: str, inherited: Mapping[str, str]) -> str | None:
         return None
 
 
-def _layer(doc: dict) -> dict:
-    if any(doc.get(k) for k in ("plugin", "plugins", "enterprise", "extends")):
-        raise ValueError("dynamic provider config")
-    result = {k: doc[k] for k in _MODEL_CONFIG if k in doc}
+def _canonical_provider_entry(entry: object) -> dict:
+    if not isinstance(entry, dict):
+        raise ValueError("invalid provider config")
+    if "options" in entry and "settings" in entry:
+        raise ValueError("ambiguous provider config")
+    if "npm" in entry and "package" in entry:
+        raise ValueError("ambiguous provider config")
+    out: dict = {}
+    for key, value in entry.items():
+        if key == "settings":
+            out["options"] = value
+        elif key == "package":
+            out["npm"] = value
+        else:
+            out[key] = value
+    return out
+
+
+def _canonical_model_config(doc: dict, *, allow_v2_providers: bool = True) -> dict:
+    has_v1 = "provider" in doc
+    has_v2 = "providers" in doc
+    if has_v1 and has_v2:
+        raise ValueError("ambiguous native provider layers")
+    if has_v2 and not allow_v2_providers:
+        raise ValueError("unproven effective OpenCode config")
+    result = {k: doc[k] for k in _FILTERS if k in doc}
     for key in _FILTERS:
         if key in result and not (isinstance(result[key], list) and all(_literal(x) for x in result[key])):
             raise ValueError("invalid provider filter")
-    if not isinstance(result.get("provider", {}), dict):
-        raise ValueError("invalid providers")
+    raw_providers = doc["provider"] if has_v1 else (doc["providers"] if has_v2 else None)
+    if raw_providers is not None:
+        if not isinstance(raw_providers, dict):
+            raise ValueError("invalid providers")
+        result["provider"] = {
+            pid: _canonical_provider_entry(entry)
+            for pid, entry in raw_providers.items()
+        }
     return result
+
+
+def _layer(doc: dict) -> dict:
+    if any(doc.get(k) for k in ("plugin", "plugins", "enterprise", "extends")):
+        raise ValueError("dynamic provider config")
+    return _canonical_model_config(doc, allow_v2_providers=True)
 
 
 def _config(cwd: Path, env):
@@ -207,18 +256,13 @@ def _scope(cwd: str) -> _Scope:
             raise ValueError("unsupported credential or transport options")
         if "env" in settings and (pid not in _GRANTS or settings["env"] != [_GRANTS[pid]]):
             raise ValueError("unproven provider environment")
-        if "npm" in settings and settings["npm"] not in (
-            "@ai-sdk/openai-compatible",
-            "@ai-sdk/openai",
-            "@ai-sdk/anthropic",
-            "@openrouter/ai-sdk-provider",
-        ):
+        if "npm" in settings and settings["npm"] not in _ALLOWED_ADAPTERS:
             raise ValueError("unsupported provider adapter")
         if _literal(options.get("apiKey")):
             _grant(grants, pid, options["apiKey"])
     for pid in grants.keys() - _GRANTS.keys():
         custom = providers.get(pid, {})
-        if custom.get("npm") != "@ai-sdk/openai-compatible" or not _literal(custom.get("options", {}).get("baseURL")):
+        if custom.get("npm") not in _OPENAI_COMPATIBLE_ADAPTERS or not _literal(custom.get("options", {}).get("baseURL")):
             raise ValueError("unsupported provider credential source")
     grants = {
         pid: cred
@@ -274,7 +318,8 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
         plugin_path = _roots(os.environ)[1] / "plugins" / PLUGIN_FILENAME
         plugins = actual.get("plugin", [])
         permission = actual.get("permission")
-        if getattr(server, "protocol", "v1") == PROTOCOL_V2:
+        is_v2 = getattr(server, "protocol", "v1") == PROTOCOL_V2
+        if is_v2:
             expected_v2_plugin = str(v2_generation_plugin_dir(generation_records_dir(), server.generation_id))
             v2_plugins = actual.get("plugins", [])
             policies = actual.get("policies", [])
@@ -294,7 +339,6 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
                 or not valid_v2_plugins
                 or bool(plugins)
                 or actual.get("enterprise")
-                or actual.get("providers")
             ):
                 raise ValueError("unproven effective OpenCode config")
         else:
@@ -307,9 +351,10 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
                 or any(p not in (str(plugin_path), plugin_path.as_uri()) for p in plugins)
                 or actual.get("enterprise")
                 or actual.get("plugins")
+                or actual.get("providers")
             ):
                 raise ValueError("unproven effective OpenCode config")
-        if _digest({k: actual[k] for k in _MODEL_CONFIG if k in actual}) != scope.config_digest:
+        if _digest(_canonical_model_config(actual, allow_v2_providers=is_v2)) != scope.config_digest:
             raise ValueError("different effective provider config")
         providers = await server.direct_picker_providers(scope.cwd)
         result = []
@@ -318,9 +363,10 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
             if pid not in scope.providers:
                 raise ValueError("unproven connected provider")
             options = provider.get("options", {})
-            if not isinstance(options, dict):
+            settings = provider.get("settings", {})
+            if not isinstance(options, dict) or not isinstance(settings, dict):
                 raise ValueError("invalid provider options")
-            for live in (provider.get("key"), options.get("apiKey")):
+            for live in (provider.get("key"), options.get("apiKey"), settings.get("apiKey")):
                 if live is not None and (not _literal(live) or _digest(live) != scope.providers[pid]):
                     raise ValueError("different effective provider credential")
             env_names = provider.get("env", [])
