@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -1324,6 +1325,9 @@ async def test_opencode_definitive_start_rejection_reconciles_before_poll_cleanu
     primary = _primary_request(backend="opencode")
     primary.context.platform_specific["delivery_start_attempt_id"] = ATTEMPT_ID
     events: list[str] = []
+    # Ordering alone misses synchronous SQLite writes that stall other sessions.
+    loop_thread = threading.get_ident()
+    poll_threads = []
 
     class _Server:
         async def ensure_running(self):
@@ -1376,19 +1380,16 @@ async def test_opencode_definitive_start_rejection_reconciles_before_poll_cleanu
 
     class _Sessions:
         def add_active_poll(self, **kwargs):
+            poll_threads.append(threading.get_ident())
             events.append("persist_poll")
 
         def remove_active_poll(self, session_id):
+            poll_threads.append(threading.get_ident())
             events.append("remove_poll")
 
-    def reconcile_start_attempt_not_written(turn_id, attempt_id, *, backend):
-        events.append(f"reconcile:{turn_id}:{attempt_id}:{backend}")
-        if reconciliation_fails:
-            raise RuntimeError("storage unavailable")
-        return True
-
-    def settle_start_attempt_invalid_input(turn_id, attempt_id, *, backend):
-        events.append(f"invalid:{turn_id}:{attempt_id}:{backend}")
+    async def reconcile_start_attempt_not_written(turn_id, attempt_id, *, backend, invalid_input):
+        action = "invalid" if invalid_input else "reconcile"
+        events.append(f"{action}:{turn_id}:{attempt_id}:{backend}")
         if reconciliation_fails:
             raise RuntimeError("storage unavailable")
         return True
@@ -1411,7 +1412,6 @@ async def test_opencode_definitive_start_rejection_reconciles_before_poll_cleanu
         get_opencode_overrides=lambda context: (None, None, None),
         session_turns=SimpleNamespace(
             reconcile_start_attempt_not_written=reconcile_start_attempt_not_written,
-            settle_start_attempt_invalid_input=settle_start_attempt_invalid_input,
         ),
     )
     agent = object.__new__(OpenCodeAgent)
@@ -1455,6 +1455,7 @@ async def test_opencode_definitive_start_rejection_reconciles_before_poll_cleanu
     ]
     assert "abort" not in events
     assert ("remove_poll" in events) is not reconciliation_fails
+    assert loop_thread not in poll_threads
     backend_failure.assert_awaited_once()
 
 

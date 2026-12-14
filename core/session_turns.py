@@ -7124,66 +7124,60 @@ class SessionTurnManager:
             self._pending_terminals.pop(turn_id, None)
         return result
 
-    def reconcile_start_attempt_not_written(
+    async def reconcile_start_attempt_not_written(
         self,
         turn_id: str,
         attempt_id: str,
         *,
         backend: str,
+        invalid_input: bool = False,
     ) -> bool:
-        """Consume exact adapter proof that a persisted start never reached native."""
-
+        """Settle exact non-delivery proof without waiting for a SQLite writer on the loop."""
         if not turn_id or not attempt_id:
             return False
-        result = self._terminalize_durable_turn(
-            turn_id,
-            "not_written",
-            settled_by="adapter_start_absent",
-            evidence_kind="native_start_attempt_absent",
+
+        def read_start() -> tuple[str, set[str]] | None:
+            if not self._durable_schema_available():
+                return None
+            with self._sqlite_engine().connect() as conn:
+                turn = delivery_store.get_turn(conn, turn_id)
+                if not turn or turn["state"] == "terminal" or turn.get("start_attempt_id") != attempt_id:
+                    return None
+                delivery_ids = set()
+                if invalid_input:
+                    delivery_ids = {
+                        str(row["id"]) for row in delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                    }
+                    if not delivery_ids:
+                        return None
+                return str(turn["session_id"]), delivery_ids
+
+        start = await self._run_off_loop(read_start)
+        if start is None:
+            return False
+        session_id, delivery_ids = start
+        # The terminal writer rechecks the attempt under the write lock. Never
+        # replace a result already being committed on behalf of this Turn.
+        pending = _PendingDurableTerminal(
+            session_id=session_id,
+            turn_id=turn_id,
+            outcome="not_written",
+            settled_by="adapter_start_invalid_input" if invalid_input else "adapter_start_absent",
+            evidence_kind="native_start_invalid_input" if invalid_input else "native_start_attempt_absent",
             evidence={"backend": backend, "attempt_id": attempt_id},
             expected_start_attempt_id=attempt_id,
+            retire_unwritten_delivery_ids=delivery_ids or None,
+            is_delivered_outcome=False,
         )
-        return bool(result.get("changed"))
-
-    def settle_start_attempt_invalid_input(
-        self,
-        turn_id: str,
-        attempt_id: str,
-        *,
-        backend: str,
-    ) -> bool:
-        """Retire a start batch rejected permanently before any native write."""
-
-        if not turn_id or not attempt_id:
+        owner = self._pending_terminals.setdefault(turn_id, pending)
+        result = await self._join_terminal_cleanup(turn_id)
+        if self._pending_terminals.get(turn_id) is owner:
+            raise RuntimeError(f"durable terminal completion is unresolved: {turn_id}")
+        if owner is not pending or not result.get("changed"):
             return False
-        with self._sqlite_engine().connect() as conn:
-            turn = delivery_store.get_turn(conn, turn_id)
-            if turn is None or turn.get("start_attempt_id") != attempt_id:
-                return False
-            session_id = str(turn["session_id"])
-            delivery_ids = {
-                str(row["id"])
-                for row in delivery_store.initial_deliveries_for_turn(conn, turn_id)
-            }
-        if not delivery_ids:
-            return False
-        result = self._terminalize_durable_turn(
-            turn_id,
-            "not_written",
-            settled_by="adapter_start_invalid_input",
-            evidence_kind="native_start_invalid_input",
-            evidence={"backend": backend, "attempt_id": attempt_id},
-            expected_start_attempt_id=attempt_id,
-            retire_unwritten_delivery_ids=delivery_ids,
-        )
-        if result.get("changed"):
+        if invalid_input:
             self._publish_queue_update(session_id)
-            if not result.get("defer_queue_resume"):
-                asyncio.create_task(
-                    self._resume_after_native_terminal(session_id, turn_id),
-                    name=f"durable-terminal-resume:{session_id}",
-                )
-        return bool(result.get("changed"))
+        return True
 
     def _settle_durable_prewrite_failure(
         self,

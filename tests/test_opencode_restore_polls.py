@@ -101,6 +101,10 @@ def _build_agent(active_polls: dict[str, ActivePollInfo], *, language: str = "en
     class _SessionManager:
         def __init__(self):
             self.request_sessions = {}
+            self.locks = {}
+
+        def get_session_lock(self, session_id):
+            return self.locks.setdefault(session_id, asyncio.Lock())
 
         def set_request_session(self, *args):
             request_sessions.append(args)
@@ -770,18 +774,35 @@ def test_restore_reconciles_definitive_missing_start_attempt() -> None:
             "logical_turn_id": "logical-missing",
         },
     }
-    agent, _, removed, _ = _build_agent({"oc-1": poll})
+    polls = {"oc-1": poll}
+    agent, _, removed, _ = _build_agent(polls)
+    successor = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc-1")
+    starts = []
+
+    async def admit_successor():
+        async with agent._session_manager.get_session_lock("ses_wb"):
+            polls["oc-1"] = successor
+
     agent._test_server.messages = []
     agent._test_server.status = {"type": "idle"}
     reconciled: list[tuple[str, str, str]] = []
 
-    def _reconcile(turn_id: str, attempt_id: str, *, backend: str) -> bool:
+    async def _reconcile(turn_id: str, attempt_id: str, *, backend: str) -> bool:
         reconciled.append((turn_id, attempt_id, backend))
+        # The same native session is reused. Deferred deletion after an async
+        # settlement must not erase the poll persisted by the next request.
+        starts.append(asyncio.create_task(admit_successor()))
+        await asyncio.sleep(0)
         return True
 
     agent.controller.session_turns.reconcile_start_attempt_not_written = _reconcile
 
-    assert asyncio.run(agent.restore_active_polls()) == 0
+    async def restore():
+        assert await agent.restore_active_polls() == 0
+        await asyncio.gather(*starts)
+
+    asyncio.run(restore())
+    assert polls.get("oc-1") is successor
     assert reconciled == [("logical-missing", ATTEMPT_ID, "opencode")]
     assert removed == ["oc-1"]
     assert agent._test_inactive_runs == ["oc-1"]

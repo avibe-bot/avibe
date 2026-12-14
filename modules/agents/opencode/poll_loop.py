@@ -10,6 +10,7 @@ import time
 from typing import Any, Dict, Optional
 
 from core.backend_failure import emit_backend_failure
+from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.handlers.model_hub.retry import RECOVERY_EXHAUSTED_CODE
 from core.message_context import build_context_session_key
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
@@ -553,10 +554,10 @@ class OpenCodePollLoop:
                 )
                 continue
             emitted_message_ids.add(message_id)
-            self._persist_emitted_assistant_messages(session_id, emitted_message_ids)
+            await self._persist_emitted_assistant_messages(session_id, emitted_message_ids)
         return final_text
 
-    def _persist_emitted_assistant_messages(
+    async def _persist_emitted_assistant_messages(
         self, session_id: str, emitted_message_ids: set[str]
     ) -> None:
         """Record delivered assistant messages so a restored poll skips them."""
@@ -565,8 +566,8 @@ class OpenCodePollLoop:
             getattr(self._agent, "sessions", None), "update_active_poll_state", None
         )
         if callable(update_active_poll):
-            update_active_poll(
-                session_id, emitted_assistant_messages=sorted(emitted_message_ids)
+            await run_owned_in_thread(
+                update_active_poll, session_id, emitted_assistant_messages=sorted(emitted_message_ids)
             )
 
     async def run_prompt_poll(
@@ -708,7 +709,7 @@ class OpenCodePollLoop:
                     if text:
                         await emit_output(self._agent.controller, request.context, Narration(text))
                     emitted_assistant_messages.add(message_id)
-                    self._persist_emitted_assistant_messages(
+                    await self._persist_emitted_assistant_messages(
                         session_id, emitted_assistant_messages
                     )
 
@@ -941,8 +942,10 @@ class OpenCodePollLoop:
                         seen_tool_calls.add(call_key)
 
                         poll_info.seen_tool_calls = list(seen_tool_calls)
-                        self._agent.sessions.update_active_poll_state(
-                            session_id, seen_tool_calls=poll_info.seen_tool_calls
+                        await run_owned_in_thread(
+                            self._agent.sessions.update_active_poll_state,
+                            session_id,
+                            seen_tool_calls=poll_info.seen_tool_calls
                         )
 
                         if tool_name in (
@@ -977,7 +980,7 @@ class OpenCodePollLoop:
                             await emit_output(self._agent.controller, context, Narration(text))
                         emitted_assistant_messages.add(message_id)
                         poll_info.emitted_assistant_messages = sorted(emitted_assistant_messages)
-                        self._persist_emitted_assistant_messages(
+                        await self._persist_emitted_assistant_messages(
                             session_id, emitted_assistant_messages
                         )
 
