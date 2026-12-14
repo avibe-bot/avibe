@@ -2022,19 +2022,19 @@ final class DirectPathAppTests: XCTestCase {
                 }
                 return receipt
             }
-            do {
-                try await steps.wait("confirmation cleared",
-                    for: app.$systemScheduleConfirmation.map { $0 == nil }, or: cancelEnded)
-            } catch {
-                steps.note("terminated=\(page.webContentProcessTerminated) "
-                    + "trusted=\(page.hasTrustedScheduleSource(origin: origin))")
-                throw error
+            let pageState: @MainActor @Sendable () -> String = { [weak page] in
+                guard let page else { return "page released" }
+                return "terminated=\(page.webContentProcessTerminated) "
+                    + "trusted=\(page.hasTrustedScheduleSource(origin: origin))"
             }
-            XCTAssertNil(app.systemScheduleConfirmation, route)
+            try await steps.wait("confirmation cleared",
+                for: app.$systemScheduleConfirmation.map { $0 == nil }, or: cancelEnded,
+                diagnostic: pageState)
+            XCTAssertNil(app.systemScheduleConfirmation, "\(steps.summary) \(pageState())")
             platform.releasePermission()
-            try await steps.wait("create receipt", for: createEnded)
+            try await steps.wait("create receipt", for: createEnded, budget: WebKitReadiness.launchedTransportOperation)
             let createReceipt = await create.value
-            try await steps.wait("cancel receipt", for: cancelEnded)
+            try await steps.wait("cancel receipt", for: cancelEnded, budget: WebKitReadiness.launchedTransportOperation)
             let cancelReceipt = try await cancel.value
             XCTAssertEqual(createReceipt["requestId"] as? String, "create-A")
             XCTAssertEqual(cancelReceipt["requestId"] as? String, "cancel-A")
@@ -2807,7 +2807,8 @@ final class DirectPathAppTests: XCTestCase {
             )
         }
         try await steps.wait("confirmation published",
-            for: app.$systemScheduleConfirmation.map { $0 != nil }, or: requestEnded)
+            for: app.$systemScheduleConfirmation.map { $0 != nil }, or: requestEnded,
+            budget: WebKitReadiness.launchedTransportOperation)
         if requestEnded.value {
             _ = try await request.value // Propagate a lost process to onceMoreIfItsPageProcessEnded.
             return XCTFail("The JS request returned before provisional revocation")
@@ -2823,7 +2824,7 @@ final class DirectPathAppTests: XCTestCase {
             app.confirmSystemSchedule(id: revokedConfirmation.id)
             return
         }
-        try await steps.wait("revocation receipt", for: requestEnded)
+        try await steps.wait("revocation receipt", for: requestEnded, budget: WebKitReadiness.launchedTransportOperation)
         let receipt = try jsonObject(try await request.value)
         XCTAssertEqual(receipt["state"] as? String, "stale_context")
 
@@ -10299,13 +10300,21 @@ private struct ScheduleSteps {
     private let started = ContinuousClock.now
     private let history = Recorder<String>()
 
+    nonisolated var summary: String {
+        "\(route): observed: \(history.values.joined(separator: "; "))"
+    }
+
     private struct Timeout: Error, CustomStringConvertible {
-        let route: String
+        let steps: ScheduleSteps
         let stage: String
-        let history: Recorder<String>
+        let diagnostic: (@MainActor @Sendable () -> String)?
 
         var description: String {
-            "\(route): waiting for \(stage); observed: \(history.values.joined(separator: "; "))"
+            let message = "Waiting for \(stage); \(steps.summary)"
+            // withinLaunch formats the failure on the main queue. XCTest may
+            // later describe the thrown error elsewhere; don't read WebKit there.
+            guard let diagnostic, Thread.isMainThread else { return message }
+            return message + " " + MainActor.assumeIsolated { diagnostic() }
         }
     }
 
@@ -10319,6 +10328,8 @@ private struct ScheduleSteps {
         _ stage: String,
         for event: some Publisher<Bool, Never>,
         or ended: CurrentValueSubject<Bool, Never>? = nil,
+        budget: Duration = .seconds(30),
+        diagnostic: (@MainActor @Sendable () -> String)? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws {
@@ -10326,7 +10337,7 @@ private struct ScheduleSteps {
         var terminal: AnyCancellable?
         defer { observation?.cancel(); terminal?.cancel() }
         let reached: Bool = try await WebKitReadiness.withinLaunch(
-            budget: .seconds(30), onTimeout: Timeout(route: route, stage: stage, history: history),
+            budget: budget, onTimeout: Timeout(steps: self, stage: stage, diagnostic: diagnostic),
             file: file, line: line
         ) { answer in
             observation = event.first(where: { $0 }).sink { _ in
