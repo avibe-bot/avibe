@@ -370,10 +370,9 @@ fn same_on_link_prefix_classifies_global_address_as_lan_and_excludes_tunnels_dow
     let mut p2p = iface("en0", "2408:8207:1980:abcd::10", 64);
     p2p.point_to_point = true;
     assert_eq!(
-        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
-            addr,
-            &[p2p.clone()]
-        )),
+        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| {
+            is_on_link(addr, std::slice::from_ref(&p2p))
+        }),
         Some(Punched(Ipv6))
     );
 
@@ -395,10 +394,9 @@ fn same_on_link_prefix_classifies_global_address_as_lan_and_excludes_tunnels_dow
     let mut lo = iface("lo0", "2408:8207:1980:abcd::10", 64);
     lo.loopback = true;
     assert_eq!(
-        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
-            addr,
-            &[lo.clone()]
-        )),
+        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| {
+            is_on_link(addr, std::slice::from_ref(&lo))
+        }),
         Some(Punched(Ipv6))
     );
 
@@ -409,10 +407,9 @@ fn same_on_link_prefix_classifies_global_address_as_lan_and_excludes_tunnels_dow
     not_running.running = false;
     for down in [not_up, not_running] {
         assert_eq!(
-            wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
-                addr,
-                &[down.clone()]
-            )),
+            wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| {
+                is_on_link(addr, std::slice::from_ref(&down))
+            }),
             Some(Punched(Ipv6))
         );
     }
@@ -504,6 +501,73 @@ fn same_on_link_prefix_classifies_global_address_as_lan_and_excludes_tunnels_dow
 }
 
 #[test]
+fn on_link_closure_is_never_called_for_lan_relay_or_refused_paths() {
+    use std::cell::Cell;
+
+    let peer = SecretKey::from_bytes(&[2; 32]).public();
+    let wrong = SecretKey::from_bytes(&[3; 32]).public();
+    let ip = |a: &str| TransportAddr::Ip(a.parse().unwrap());
+    let home = "https://aps1-1.relay.n0.iroh.link./";
+    let wide = parse(
+        json!([{"kind":"ipv6","address":"[2408:8207:1980:abcd::20]:4433"}]),
+        json!({"policy":"public-trial-v1","url":home}),
+    )
+    .unwrap();
+    let only_lan = parse(json!([{"kind":"lan","address":"10.1.1.2:123"}]), Value::Null).unwrap();
+    let mut loopback_offer = parse(json!([{"kind":"lan","address":"10.1.1.2:123"}]), Value::Null).unwrap();
+    loopback_offer.candidates.push("127.0.0.1:4433".parse().unwrap());
+
+    let calls = Cell::new(0usize);
+    let count_true = |_: std::net::IpAddr| {
+        calls.set(calls.get() + 1);
+        true
+    };
+
+    // Private IPv4, ULA, CGNAT, listed loopback, Relay, and refused paths never invoke on_link.
+    assert_eq!(
+        wide.selected(peer, &ip("192.168.1.5:4433"), count_true),
+        Some(Lan(Ipv4))
+    );
+    assert_eq!(wide.selected(peer, &ip("[fdab::1]:4433"), count_true), Some(Lan(Ipv6)));
+    assert_eq!(wide.selected(peer, &ip("100.64.0.1:4433"), count_true), Some(Lan(Ipv4)));
+    assert_eq!(
+        loopback_offer.selected(peer, &ip("127.0.0.1:4433"), count_true),
+        Some(Lan(Ipv4))
+    );
+    assert_eq!(
+        wide.selected(peer, &TransportAddr::Relay(home.parse().unwrap()), count_true),
+        Some(Relay)
+    );
+    assert_eq!(wide.selected(peer, &ip("[fe80::1]:4433"), count_true), None);
+    assert_eq!(wide.selected(peer, &ip("169.254.1.2:4433"), count_true), None);
+    assert_eq!(
+        wide.selected(wrong, &ip("[2408:8207:1980:abcd::20]:4433"), count_true),
+        None
+    );
+    assert_eq!(
+        only_lan.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), count_true),
+        None
+    );
+    assert_eq!(
+        wide.judge(peer, vec![(true, ip("[fdab::1]:4433"))], count_true),
+        Verdict::Accepted(Lan(Ipv6))
+    );
+    assert_eq!(calls.get(), 0);
+
+    // Only permitted global unicast IPv6 / public IPv4 paths consult on_link.
+    assert_eq!(
+        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), count_true),
+        Some(Lan(Ipv6))
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        wide.selected(peer, &ip("93.184.216.20:4433"), count_true),
+        Some(Lan(Ipv4))
+    );
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
 fn netdev_interface_mapping_preserves_windows_friendly_tunnel_names_and_tunnel_types() {
     use netdev::{
         interface::{flags, types::InterfaceType},
@@ -511,20 +575,14 @@ fn netdev_interface_mapping_preserves_windows_friendly_tunnel_names_and_tunnel_t
         Interface,
     };
 
-    let up_flags = (flags::IFF_UP as u32) | {
-        #[cfg(unix)]
-        {
-            flags::IFF_RUNNING as u32
-        }
-        #[cfg(not(unix))]
-        {
-            0
-        }
-    };
+    #[cfg(unix)]
+    let up_flags = (flags::IFF_UP | flags::IFF_RUNNING) as u32;
+    #[cfg(not(unix))]
+    let up_flags = flags::IFF_UP;
     let net: Ipv6Net = "2408:8207:1980:abcd::10/64".parse().unwrap();
     let remote: std::net::IpAddr = "2408:8207:1980:abcd::20".parse().unwrap();
 
-    // Up non-tunnel Ethernet interface matches on-link.
+    // Up non-tunnel Wi-Fi / Ethernet interface matches on-link.
     let mut lan = Interface::dummy();
     lan.name = "{11111111-2222-3333-4444-555555555555}".into();
     lan.friendly_name = Some("Wi-Fi".into());
@@ -535,26 +593,39 @@ fn netdev_interface_mapping_preserves_windows_friendly_tunnel_names_and_tunnel_t
     push_netdev_interface(lan, &mut mapped);
     assert!(is_on_link(remote, &mapped));
 
-    // Windows GUID adapter with a tunnel friendly name (e.g. `wg0`) is excluded.
-    let mut friendly_tunnel = Interface::dummy();
-    friendly_tunnel.name = "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".into();
-    friendly_tunnel.friendly_name = Some("wg0".into());
-    friendly_tunnel.if_type = InterfaceType::Ethernet;
-    friendly_tunnel.flags = up_flags;
-    friendly_tunnel.ipv6 = vec![net];
+    // On Windows a GUID adapter with a tunnel friendly name (e.g. `wg0`) is excluded;
+    // on Unix/macOS `friendly_name` is a user-defined display name (e.g. `WG Home` / `Tap Office`)
+    // and must not exclude a physical LAN interface.
+    let mut friendly_named = Interface::dummy();
+    friendly_named.name = if cfg!(windows) {
+        "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".into()
+    } else {
+        "en0".into()
+    };
+    friendly_named.friendly_name = Some(if cfg!(windows) { "wg0".into() } else { "WG Home".into() });
+    friendly_named.if_type = InterfaceType::Ethernet;
+    friendly_named.flags = up_flags;
+    friendly_named.ipv6 = vec![net];
     let mut mapped = Vec::new();
-    push_netdev_interface(friendly_tunnel, &mut mapped);
-    assert!(!is_on_link(remote, &mapped));
+    push_netdev_interface(friendly_named, &mut mapped);
+    assert_eq!(is_on_link(remote, &mapped), !cfg!(windows));
 
-    // Tunnel / PPP interface types are excluded even without IFF_POINTOPOINT or tunnel name.
-    for if_type in [InterfaceType::Tunnel, InterfaceType::Ppp] {
+    // Tunnel, PPP, and ProprietaryVirtual (Windows Wintun/Tailscale/WireGuard/WARP) interface
+    // types are excluded even without IFF_POINTOPOINT or a matching tunnel name prefix.
+    for (if_type, friendly) in [
+        (InterfaceType::Tunnel, "Tunnel"),
+        (InterfaceType::Ppp, "PPP"),
+        (InterfaceType::ProprietaryVirtual, "Tailscale"),
+        (InterfaceType::ProprietaryVirtual, "WireGuard"),
+    ] {
         let mut typed_tunnel = Interface::dummy();
         typed_tunnel.name = "en9".into();
+        typed_tunnel.friendly_name = Some(friendly.into());
         typed_tunnel.if_type = if_type;
         typed_tunnel.flags = up_flags;
         typed_tunnel.ipv6 = vec![net];
         let mut mapped = Vec::new();
         push_netdev_interface(typed_tunnel, &mut mapped);
-        assert!(!is_on_link(remote, &mapped));
+        assert!(!is_on_link(remote, &mapped), "{if_type:?} ({friendly})");
     }
 }

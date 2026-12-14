@@ -208,16 +208,26 @@ pub(super) fn push_netdev_interface(iface: netdev::Interface, out: &mut Vec<Loca
     let up = iface.is_up();
     let running = iface.is_running();
     let loopback = iface.is_loopback();
-    let point_to_point =
-        iface.is_point_to_point() || matches!(iface.if_type, InterfaceType::Ppp | InterfaceType::Tunnel);
-    // On Unix `name` is the kernel name (`en0`, `utun0`, `bridge0`).
-    // On Windows `name` is an adapter GUID while `friendly_name` holds the
-    // human name (`Wi-Fi`, `wg0`). Preserve any tunnel-matching name so
-    // `is_on_link` excludes it uniformly.
+    // Exclude PPP/Tunnel adapters and Windows Wintun/VPN adapters (`ProprietaryVirtual`,
+    // if_type 53: WireGuard, Tailscale, WARP, OpenVPN Wintun). Physical NICs are Ethernet
+    // or Wireless80211 and Hyper-V/WSL switches are Ethernet; Unix/Apple never emit
+    // `ProprietaryVirtual`.
+    let point_to_point = iface.is_point_to_point()
+        || matches!(
+            iface.if_type,
+            InterfaceType::Ppp | InterfaceType::Tunnel | InterfaceType::ProprietaryVirtual
+        );
+    // On Unix `name` is the kernel name (`en0`, `utun0`, `bridge0`) while `friendly_name`
+    // is a user-defined display name (e.g. a macOS service name) and must not exclude a
+    // LAN interface. On Windows `name` is a GUID and `friendly_name` holds the connection
+    // name (`Wi-Fi`, `wg0`). Gate the `friendly_name` check on Windows to match the sidecar.
     let name = if is_tunnel_name(&iface.name) {
         iface.name
-    } else if let Some(friendly) = iface.friendly_name.filter(|n| is_tunnel_name(n)) {
-        friendly
+    } else if cfg!(windows) {
+        match iface.friendly_name {
+            Some(friendly) if is_tunnel_name(&friendly) => friendly,
+            _ => iface.name,
+        }
     } else {
         iface.name
     };
