@@ -133,7 +133,11 @@ def fake_save_env(monkeypatch, tmp_path):
     async def _fake_get_server():
         return server
 
+    async def _fake_detect_cli(_binary: str, _backend: str | None = None) -> dict:
+        return {"found": True, "status": "ok", "version": "1.14.0", "path": "opencode"}
+
     monkeypatch.setattr(api, "_opencode_lease", ui_lease(_fake_get_server))
+    monkeypatch.setattr(api, "detect_cli_async", _fake_detect_cli)
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setattr(api, "restart_backend", lambda backend: {"ok": True})
     monkeypatch.setattr(api, "_OPENCODE_OPTIONS_CACHE", {})
