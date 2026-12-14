@@ -746,11 +746,14 @@ export function DevicesPage() {
     [activity, devices, measurement.result, now, snapshot.unlinkedHealth],
   );
 
+  const thisDeviceRoutePending = hasNativePathReported && !closed && !thisDeviceRoute;
+
   return (
     <MemoDevicesPageView
       timeDisplayKey={timeDisplayKey}
       reach={reach}
       thisDeviceRoute={thisDeviceRoute}
+      thisDeviceRoutePending={thisDeviceRoutePending}
       thisDeviceMeasure={thisDeviceMeasure}
       devices={devices}
       list={listRead === 'known' ? undefined : listRead}

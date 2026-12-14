@@ -117,8 +117,14 @@ function installNativeBridge(opts: {
 }
 
 function setPageViaBoth(via: 'direct' | 'other' | null) {
+  if (via === null) {
+    // Clearing `stream` while `request` is not `'other'` guarantees `pageVia() === null`.
+    noteRequestVia(beginRequestVia(), 'direct');
+    setLiveStreamVia(null);
+    return;
+  }
   setLiveStreamVia(via);
-  if (via !== null) noteRequestVia(beginRequestVia(), via);
+  noteRequestVia(beginRequestVia(), via);
 }
 
 function mountDevices(who: 'owner' | 'operate' | 'member' = 'owner') {
@@ -145,7 +151,7 @@ describe('DevicesPage · this device route & in-place speed test', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('zh');
     delete (window as { avibeNative?: unknown }).avibeNative;
-    setLiveStreamVia(null);
+    setPageViaBoth(null);
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook, iphone]));
     vi.spyOn(devicesApi, 'status').mockResolvedValue(pairedStatus() as never);
     vi.spyOn(devicesApi, 'activity').mockResolvedValue({ items: [], nextCursor: null });
@@ -158,7 +164,7 @@ describe('DevicesPage · this device route & in-place speed test', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     delete (window as { avibeNative?: unknown }).avibeNative;
-    setLiveStreamVia(null);
+    setPageViaBoth(null);
   });
 
   it('lan state: shows LAN direct + tunnel comparison on one scale, removes tunnel ms from line 1, and reconciles this-device row', async () => {
@@ -265,10 +271,10 @@ describe('DevicesPage · this device route & in-place speed test', () => {
   });
 
   it.each([
-    ['lan', { path: 'ipv4' as const, path_scope: 'local' as const, rtt_ms: 6 }, 'App 已连上局域网直连 · 6 ms；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。'],
-    ['punched', { path: 'ipv6' as const, path_scope: 'global' as const, rtt_ms: 38 }, 'App 已连上打洞直连 · 38 ms；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。'],
-    ['relay', { path: 'relay' as const, path_scope: null, rtt_ms: 85 }, 'App 已连上中继 · 85 ms；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。'],
-  ])('app-direct-page-tunnel (%s): marks tunnel in use and shows the live App direct note', async (_label, payload, expectedNote) => {
+    ['lan', { path: 'ipv4' as const, path_scope: 'local' as const, rtt_ms: 6 }, 'App 已连上局域网直连 · 6 ms；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。', true],
+    ['punched', { path: 'ipv6' as const, path_scope: 'global' as const, rtt_ms: 38 }, 'App 已连上打洞直连 · 38 ms；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。', true],
+    ['relay', { path: 'relay' as const, path_scope: null, rtt_ms: 85 }, 'App 已连上中继 · 85 ms；这个页面还走 Cloudflare 隧道。', false],
+  ])('app-direct-page-tunnel (%s): marks tunnel in use and shows the live App path note', async (_label, payload, expectedNote, hasReopenTail) => {
     setPageViaBoth('other');
     installNativeBridge({
       status: { preferred: 'direct', sequence: 2, closure: 0, ...payload },
@@ -289,12 +295,22 @@ describe('DevicesPage · this device route & in-place speed test', () => {
       expect(phoneBand.textContent).toContain('使用中');
       expect(phoneBand.textContent).toContain(expectedNote);
     });
+    if (!hasReopenTail) {
+      expect(phoneBand.textContent).not.toContain('重开 App');
+      expect(phoneBand.textContent).not.toContain('回到直连');
+    }
   });
 
-  it('app-direct-page-tunnel renders faithful English copy when language is en', async () => {
+  it('app-direct-page-tunnel renders faithful English copy for direct and relay (no reopen tail on relay)', async () => {
     await i18n.changeLanguage('en');
     const reach: Reach = { state: 'on', host, account, tunnel: 'up', ms: 258, direct: true };
-    render(
+    const measure: DirectMeasurement = {
+      measuredAt: Date.now(),
+      samples: 5,
+      current: null,
+      tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 5, medianMs: 214, maxMs: 268, error: null },
+    };
+    const { rerender } = render(
       <DevicesPageView
         reach={reach}
         devices={[macbook, iphone]}
@@ -302,21 +318,85 @@ describe('DevicesPage · this device route & in-place speed test', () => {
           using: { kind: 'tunnel', relayUp: false },
           appDirect: { kind: 'lan', family: 'ipv4', rttMs: 6 },
         }}
-        thisDeviceMeasure={{
-          available: true,
-          result: {
-            measuredAt: Date.now(),
-            samples: 5,
-            current: null,
-            tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 5, medianMs: 214, maxMs: 268, error: null },
-          } satisfies DirectMeasurement,
-        }}
+        thisDeviceMeasure={{ available: true, result: measure }}
       />,
     );
     const phoneBand = screen.getByTestId('this-device-route-phone');
     expect(phoneBand.textContent).toContain(
-      'The App is already on Direct (local network) · 6 ms; this page is still using the Cloudflare tunnel. Reopen the App to return to direct.',
+      'The App is connected over Direct (local network) (6 ms); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.',
     );
+
+    rerender(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        thisDeviceRoute={{
+          using: { kind: 'tunnel', relayUp: true },
+          appDirect: { kind: 'relay', rttMs: 85 },
+        }}
+        thisDeviceMeasure={{ available: true, result: measure }}
+      />,
+    );
+    expect(phoneBand.textContent).toContain(
+      'The App is connected over the relay (85 ms); this page is still on the Cloudflare tunnel.',
+    );
+    expect(phoneBand.textContent).not.toContain('Reopen');
+    expect(phoneBand.textContent).not.toContain('direct');
+  });
+
+  it('no pop-in: reserves skeleton shape while native shell path/pageVia is pending or during handover, never flashing browser 258 ms', async () => {
+    // Native shell direct >= 3, but pageVia is still null (handshake not arrived yet).
+    setPageViaBoth(null);
+    installNativeBridge({
+      status: { preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4', path_scope: 'local', rtt_ms: 6 },
+    });
+
+    mountDevices('owner');
+
+    const skeleton = await screen.findByTestId('this-device-route-skeleton-phone');
+    expect(skeleton.getAttribute('aria-busy')).toBe('true');
+    expect(screen.getByTestId('this-device-route-skeleton-desktop').getAttribute('aria-busy')).toBe('true');
+    // No spinner in skeleton, and browser 258 ms / 直连已开启 never flash on line 1.
+    expect(skeleton.querySelector('.motion-safe\\:animate-spin')).toBeNull();
+    expect(document.body.textContent).not.toContain('258 ms');
+    expect(document.body.textContent).not.toContain('直连已开启');
+
+    // Once pageVia arrives, skeleton swaps cleanly to the real route band.
+    act(() => {
+      setPageViaBoth('direct');
+    });
+    expect(await screen.findByTestId('this-device-route-phone')).toBeTruthy();
+    expect(screen.queryByTestId('this-device-route-skeleton-phone')).toBeNull();
+
+    // During a handover (pageVia drops back to null), the skeleton holds height without flashing browser copy.
+    act(() => {
+      setPageViaBoth(null);
+    });
+    expect(await screen.findByTestId('this-device-route-skeleton-phone')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('258 ms');
+    expect(document.body.textContent).not.toContain('直连已开启');
+  });
+
+  it('unavailable-measure state (directMeasure: 0): omits empty Cloudflare tunnel comparison row and measure button', async () => {
+    setPageViaBoth('direct');
+    const { measureSpy } = installNativeBridge({
+      status: { preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4', path_scope: 'local', rtt_ms: 6 },
+      directMeasure: 0,
+    });
+
+    mountDevices('owner');
+
+    const phoneBand = await screen.findByTestId('this-device-route-phone');
+    const desktopBand = screen.getByTestId('this-device-route-desktop');
+    await waitFor(() => {
+      expect(phoneBand.textContent).toContain('局域网直连');
+      expect(phoneBand.textContent).toContain('6 ms');
+    });
+    expect(phoneBand.textContent).not.toContain('Cloudflare 隧道');
+    expect(desktopBand.textContent).not.toContain('Cloudflare 隧道');
+    expect(within(phoneBand).queryByRole('button', { name: '测速' })).toBeNull();
+    expect(within(desktopBand).queryByRole('button', { name: '测速' })).toBeNull();
+    expect(measureSpy).not.toHaveBeenCalled();
   });
 
   it('plain browser: keeps today’s card byte-for-byte with 258 ms and directOn, no route band, no measurement', async () => {
@@ -390,7 +470,7 @@ describe('DevicesPage · this device route & in-place speed test', () => {
     });
   });
 
-  it('measurement failure: shows unreadable notice and allows manual retry', async () => {
+  it('measurement failure: shows polite status notice (not assertive alert) and allows manual retry', async () => {
     setPageViaBoth('direct');
     let attempt = 0;
     const { measureSpy } = installNativeBridge({
@@ -412,21 +492,100 @@ describe('DevicesPage · this device route & in-place speed test', () => {
 
     const phoneBand = await screen.findByTestId('this-device-route-phone');
     await waitFor(() => {
-      expect(within(phoneBand).getByRole('alert').textContent).toContain('这次测速没有结果，可以再测一次。');
+      expect(within(phoneBand).getByRole('status').textContent).toContain('这次测速没有结果，可以再测一次。');
     });
+    expect(within(phoneBand).queryByRole('alert')).toBeNull();
     expect(measureSpy).toHaveBeenCalledTimes(1);
 
     fireEvent.click(within(phoneBand).getByRole('button', { name: '测速' }));
     await waitFor(() => {
       expect(phoneBand.textContent).toContain('8 ms');
       expect(phoneBand.textContent).toContain('205 ms');
-      expect(within(phoneBand).queryByRole('alert')).toBeNull();
+      expect(within(phoneBand).queryByRole('status')).toBeNull();
     });
     expect(measureSpy).toHaveBeenCalledTimes(2);
   });
 
-  it('unmount during measurement: ignores late resolution cleanly', async () => {
+  it('one-route-failed & partial samples (3 of 5) & busy error: failed leg shows 没能测 + empty bar track while good leg keeps its own bar', async () => {
+    const reach: Reach = { state: 'on', host, account, tunnel: 'up', ms: 258, direct: true };
+    const { rerender } = render(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        thisDeviceRoute={{ using: { kind: 'lan', family: 'ipv4', rttMs: 6 } }}
+        thisDeviceMeasure={{
+          available: true,
+          result: {
+            measuredAt: Date.now(),
+            samples: 5,
+            current: { kind: 'ipv4', scope: 'local', relayRegion: null, ok: 3, medianMs: 9, maxMs: 18, error: null },
+            tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 0, medianMs: null, maxMs: null, error: 'timeout' },
+          },
+        }}
+      />,
+    );
+    const phoneBand = screen.getByTestId('this-device-route-phone');
+    expect(phoneBand.textContent).toContain('9 ms');
+    expect(phoneBand.textContent).toContain('中位 9 ms · 最慢 18 ms（5 次中 3 次完成）');
+    expect(phoneBand.textContent).toContain('没能测');
+    expect(phoneBand.textContent).toContain('没有完成：超时');
+    // Two bar tracks: good leg filled on its own scale (100%), failed leg has an empty track.
+    const tracks = phoneBand.querySelectorAll('.bg-field');
+    expect(tracks).toHaveLength(2);
+    expect(tracks[0].querySelector('span')?.getAttribute('style')).toContain('width: 100%');
+    expect(tracks[1].querySelector('span')).toBeNull();
+
+    // Reverse: direct leg failed, tunnel leg OK; busy error notice.
+    rerender(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        thisDeviceRoute={{ using: { kind: 'lan', family: 'ipv4', rttMs: 6 } }}
+        thisDeviceMeasure={{
+          available: true,
+          error: 'busy',
+          result: {
+            measuredAt: Date.now(),
+            samples: 5,
+            current: { kind: 'ipv4', scope: 'local', relayRegion: null, ok: 0, medianMs: null, maxMs: null, error: 'failed' },
+            tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 5, medianMs: 210, maxMs: 260, error: null },
+          },
+        }}
+      />,
+    );
+    expect(phoneBand.textContent).toContain('没能测');
+    expect(phoneBand.textContent).toContain('没有完成：连接失败');
+    expect(phoneBand.textContent).toContain('210 ms');
+    expect(within(phoneBand).getByRole('status').textContent).toContain('另一次测速还在进行，请稍后再试。');
+    const tracksAfter = phoneBand.querySelectorAll('.bg-field');
+    expect(tracksAfter).toHaveLength(2);
+    expect(tracksAfter[0].querySelector('span')).toBeNull();
+    expect(tracksAfter[1].querySelector('span')?.getAttribute('style')).toContain('width: 100%');
+
+    // English copy for Couldn't measure.
+    await i18n.changeLanguage('en');
+    rerender(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        thisDeviceRoute={{ using: { kind: 'lan', family: 'ipv4', rttMs: 6 } }}
+        thisDeviceMeasure={{
+          available: true,
+          result: {
+            measuredAt: Date.now(),
+            samples: 5,
+            current: { kind: 'ipv4', scope: 'local', relayRegion: null, ok: 5, medianMs: 7, maxMs: 12, error: null },
+            tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 0, medianMs: null, maxMs: null, error: 'timeout' },
+          },
+        }}
+      />,
+    );
+    expect(phoneBand.textContent).toContain("Couldn't measure");
+  });
+
+  it('unmount during measurement: ignores late resolution cleanly with zero console errors', async () => {
     setPageViaBoth('direct');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     let resolveMeasure!: (value: RawMeasureAnswer) => void;
     const { measureSpy } = installNativeBridge({
       status: { preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4', path_scope: 'local', rtt_ms: 6 },
@@ -447,8 +606,10 @@ describe('DevicesPage · this device route & in-place speed test', () => {
         current: { kind: 'ipv4', scope: 'local', relayRegion: null, ok: 5, medianMs: 7, maxMs: 12, error: null },
         tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 5, medianMs: 214, maxMs: 268, error: null },
       });
+      await Promise.resolve();
     });
     expect(measureSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 
   it('no polling and one measurement in flight: fake timers prove exactly one auto-measurement per mount and ↻ guards re-entry', async () => {
@@ -511,5 +672,53 @@ describe('DevicesPage · this device route & in-place speed test', () => {
       await Promise.resolve();
     });
     expect(screen.getByTestId('this-device-route-phone').textContent).toContain('5 ms');
+  });
+
+  it('ignores mismatched measured timings when the live route changes (or when an in-flight measurement finishes after a switch)', () => {
+    const reach: Reach = { state: 'on', host, account, tunnel: 'up', ms: 258, direct: true };
+    const staleLanMeasurement: DirectMeasurement = {
+      measuredAt: Date.now(),
+      samples: 5,
+      current: { kind: 'ipv4', scope: 'local', relayRegion: null, ok: 5, medianMs: 7, maxMs: 12, error: null },
+      tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 5, medianMs: 214, maxMs: 268, error: null },
+    };
+
+    // Route switched from LAN IPv4 (7 ms measured) to Relay (85 ms live RTT): stale LAN timing must not appear.
+    const { rerender } = render(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        detail="iphone"
+        thisDeviceRoute={{ using: { kind: 'relay', rttMs: 85 } }}
+        thisDeviceMeasure={{ available: true, result: staleLanMeasurement }}
+      />,
+    );
+    const phoneBand = screen.getByTestId('this-device-route-phone');
+    expect(phoneBand.textContent).toContain('中继');
+    expect(phoneBand.textContent).toContain('85 ms');
+    expect(phoneBand.textContent).not.toContain('7 ms');
+    expect(phoneBand.textContent).not.toContain('中位 7 ms');
+    expect(phoneBand.textContent).not.toContain('214 ms');
+    // No misleading comparison bar without a matching current-route measurement; offers re-measure.
+    expect(phoneBand.querySelector('div.bg-field')).toBeNull();
+    expect(phoneBand.textContent).toContain('测速');
+    // Self-device detail also falls back to Relay's live 85 ms, not stale 7 ms.
+    expect(screen.getByRole('dialog').textContent).toContain('中继 · 85 ms');
+    expect(screen.getByRole('dialog').textContent).not.toContain('7 ms');
+
+    // Same when switching to Punched IPv6 (38 ms live RTT): stale LAN IPv4 measurement is rejected.
+    rerender(
+      <DevicesPageView
+        reach={reach}
+        devices={[macbook, iphone]}
+        detail="iphone"
+        thisDeviceRoute={{ using: { kind: 'punched', family: 'ipv6', rttMs: 38 } }}
+        thisDeviceMeasure={{ available: true, result: staleLanMeasurement }}
+      />,
+    );
+    expect(phoneBand.textContent).toContain('打洞直连');
+    expect(phoneBand.textContent).toContain('38 ms');
+    expect(phoneBand.textContent).not.toContain('7 ms');
+    expect(screen.getByRole('dialog').textContent).toContain('打洞直连 · IPv6 · 38 ms');
   });
 });

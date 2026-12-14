@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import i18n from '../i18n';
-import { appDirectWhileOnTunnel, deviceUsingText, directCertificateDate, type DeviceUsing } from './remoteAccessDirect';
+import { appDirectWhileOnTunnel, deviceUsingText, directCertificateDate, measureLegMatchesUsing, type DeviceUsing } from './remoteAccessDirect';
 
 // ui/design: settings/devices-connection/app*
 describe('deviceUsingText', () => {
@@ -62,6 +62,27 @@ describe('appDirectWhileOnTunnel', () => {
       'other',
       false,
     )).toBeNull();
+  });
+});
+
+describe('measureLegMatchesUsing', () => {
+  const leg = (kind: 'relay' | 'ipv4' | 'ipv6' | 'tunnel', scope: 'local' | 'global' | null) => ({
+    kind, scope, relayRegion: null, ok: 5, medianMs: 7, maxMs: 12, error: null,
+  });
+
+  it('matches only when kind, family, and scope agree with the live route', () => {
+    expect(measureLegMatchesUsing(leg('ipv4', 'local'), { kind: 'lan', family: 'ipv4', rttMs: 6 })).toBe(true);
+    expect(measureLegMatchesUsing(leg('ipv6', 'global'), { kind: 'punched', family: 'ipv6', rttMs: 38 })).toBe(true);
+    expect(measureLegMatchesUsing(leg('ipv4', null), { kind: 'direct', family: 'ipv4', rttMs: 12 })).toBe(true);
+    expect(measureLegMatchesUsing(leg('relay', null), { kind: 'relay', rttMs: 85 })).toBe(true);
+    expect(measureLegMatchesUsing(leg('tunnel', null), { kind: 'tunnel', relayUp: false })).toBe(true);
+
+    // Mismatched kind, family, or scope must fail.
+    expect(measureLegMatchesUsing(leg('ipv4', 'local'), { kind: 'relay', rttMs: 85 })).toBe(false);
+    expect(measureLegMatchesUsing(leg('ipv4', 'local'), { kind: 'lan', family: 'ipv6', rttMs: 6 })).toBe(false);
+    expect(measureLegMatchesUsing(leg('ipv4', 'local'), { kind: 'punched', family: 'ipv4', rttMs: 38 })).toBe(false);
+    expect(measureLegMatchesUsing(leg('ipv4', 'local'), { kind: 'direct', family: 'ipv4', rttMs: 12 })).toBe(false);
+    expect(measureLegMatchesUsing(null, { kind: 'lan', family: 'ipv4', rttMs: 6 })).toBe(false);
   });
 });
 

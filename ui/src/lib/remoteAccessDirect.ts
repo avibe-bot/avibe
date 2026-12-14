@@ -3,6 +3,7 @@ import type { TFunction } from 'i18next';
 import type { TranslationKey } from '../i18n/types';
 import type { LiveStreamVia } from './liveStreamVia';
 import type { NativeDirectPathKind, NativeDirectPathSnapshot } from './native';
+import type { MeasureLeg } from './nativeDirectMeasure';
 
 /** What this device's page is using, in the four agreed names. */
 export type DeviceUsing =
@@ -58,6 +59,24 @@ export function appDirectWhileOnTunnel(
 ): DeviceDirectPath | null {
   if (!appReportsPath || !snapshot || pageVia !== 'other' || snapshot.preferred !== 'direct') return null;
   return snapshotDirectPath(snapshot);
+}
+
+/**
+ * Whether a measured `direct.measure` leg matches the route currently shown in `using`
+ * (kind, IP family, and local/global scope). Prevents a measurement taken on an earlier
+ * path (e.g. LAN IPv4) from being displayed under a newer live route (e.g. Relay or IPv6).
+ */
+export function measureLegMatchesUsing(
+  leg: MeasureLeg | null | undefined,
+  using: DeviceUsing,
+): boolean {
+  if (!leg) return false;
+  if (using.kind === 'tunnel') return leg.kind === 'tunnel';
+  if (using.kind === 'relay') return leg.kind === 'relay';
+  if (leg.kind !== using.family) return false;
+  if (using.kind === 'lan') return leg.scope === 'local';
+  if (using.kind === 'punched') return leg.scope === 'global';
+  return leg.scope === null;
 }
 
 const usingNameKeys = {

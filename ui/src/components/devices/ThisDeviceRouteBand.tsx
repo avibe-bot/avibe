@@ -10,6 +10,7 @@ import { useTranslation } from 'react-i18next';
 
 import type { TranslationKey } from '@/i18n/types';
 import type { MeasureLeg } from '@/lib/nativeDirectMeasure';
+import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { joinParts, timeParts } from './format';
@@ -79,28 +80,39 @@ function legSublineText(t: TFunction, display: LegDisplay | null): string | null
     : value;
 }
 
-function appDirectNoteText(t: TFunction, appDirect: DeviceDirectPath): string {
-  const base = t(ROUTE_NAME[appDirect.kind]);
-  const path = appDirect.rttMs !== null
-    ? t('remoteAccess.direct.withDetail', { path: base, detail: t('remoteAccess.direct.legMs', { ms: appDirect.rttMs }) })
-    : base;
-  return t('devices.reach.appDirectPageTunnel', { path });
+function appDirectNoteText(t: TFunction, appDirect: DeviceDirectPath): string | null {
+  // Both agreed templates carry `{{ms}}`; wait until the App reports a live round trip so we
+  // never render dangling punctuation or empty parentheses.
+  if (appDirect.rttMs === null) return null;
+  const ms = t('remoteAccess.direct.legMs', { ms: appDirect.rttMs });
+  if (appDirect.kind === 'relay') {
+    return t('devices.reach.appRelayPageTunnel', { ms });
+  }
+  return t('devices.reach.appDirectPageTunnel', { path: t(ROUTE_NAME[appDirect.kind]), ms });
 }
 
-function PhoneRow({ kind, family, figure, timing, subline, scale, inUse, action }: {
+function PhoneRow({ kind, family, figure, failed, timing, subline, scale, reserveBar, reserveSubline, inUse, action }: {
   kind: PathKind;
   family?: 'ipv4' | 'ipv6';
   /** The big number at the right: the measured median, or the App's live round trip. */
   figure?: number;
+  /** This route's speed test leg failed: show 「没能测」 where the figure is and keep an empty bar track. */
+  failed?: boolean;
   timing?: LegTiming;
   subline?: string | null;
-  /** The slower median, for the bar's length; no bar without a comparison. */
+  /** The slower median (or this leg's own median when the other failed), for the bar's length. */
   scale?: number;
+  /** Keep the bar track height reserved while measuring or when this leg failed. */
+  reserveBar?: boolean;
+  /** Keep one subline height reserved while the initial measurement runs. */
+  reserveSubline?: boolean;
   inUse?: boolean;
   action?: ReactNode;
 }) {
   const { t } = useTranslation();
   const tone = TONE[kind];
+  const showBar = (scale !== undefined && Boolean(timing)) || Boolean(reserveBar);
+  const showSubline = Boolean(subline) || Boolean(reserveSubline);
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center gap-2.5">
@@ -109,20 +121,29 @@ function PhoneRow({ kind, family, figure, timing, subline, scale, inUse, action 
         {family && <span className="shrink-0 text-[12px] text-muted">{t(family === 'ipv4' ? 'remoteAccess.direct.familyIpv4' : 'remoteAccess.direct.familyIpv6')}</span>}
         {inUse && <Badge variant="success" className="shrink-0 px-1.5 py-0 text-2xs">{t('devices.connection.inUse')}</Badge>}
         <span className="ml-auto shrink-0">
-          {action ?? (figure !== undefined && (
+          {action ?? (failed ? (
+            <span className="text-[13px] font-medium text-muted">{t('devices.reach.notMeasured')}</span>
+          ) : figure !== undefined && (
             <span className={clsx('text-[17px] font-bold tabular-nums', inUse ? 'text-foreground' : 'text-foreground/75')}>
               {t('remoteAccess.direct.legMs', { ms: figure })}
             </span>
           ))}
         </span>
       </div>
-      {scale !== undefined && timing && (
-        <div className="ml-5 h-1.5 overflow-hidden rounded-full bg-field">
-          <span className={clsx('block h-full rounded-full', tone.bar, inUse && tone.glow)} style={{ width: `${Math.max(3, (timing.median / scale) * 100)}%` }} />
+      {showBar && (
+        <div aria-hidden className="ml-5 h-1.5 overflow-hidden rounded-full bg-field">
+          {scale !== undefined && timing && (
+            <span className={clsx('block h-full rounded-full', tone.bar, inUse && tone.glow)} style={{ width: `${Math.max(3, (timing.median / scale) * 100)}%` }} />
+          )}
         </div>
       )}
-      {subline && (
-        <span className="ml-5 text-[11.5px] tabular-nums text-muted">{subline}</span>
+      {showSubline && (
+        <span
+          aria-hidden={!subline || undefined}
+          className="ml-5 block min-h-[17px] text-[11.5px] leading-[17px] tabular-nums text-muted"
+        >
+          {subline}
+        </span>
       )}
     </div>
   );
@@ -141,8 +162,9 @@ function DesktopRouteName({ kind, family, inUse }: { kind: PathKind; family?: 'i
   );
 }
 
-function DesktopFigure({ ms, inUse }: { ms?: number; inUse?: boolean }) {
+function DesktopFigure({ ms, failed, inUse }: { ms?: number; failed?: boolean; inUse?: boolean }) {
   const { t } = useTranslation();
+  if (failed) return <span className="text-[12.5px] font-medium text-muted">{t('devices.reach.notMeasured')}</span>;
   if (ms === undefined) return null;
   return <span className={clsx('text-[16px] font-bold tabular-nums', inUse ? 'text-foreground' : 'text-foreground/75')}>{t('remoteAccess.direct.legMs', { ms })}</span>;
 }
@@ -151,9 +173,72 @@ function DesktopBar({ kind, timing, scale, inUse }: { kind: PathKind; timing?: L
   if (!timing || scale === undefined) return null;
   const tone = TONE[kind];
   return (
-    <span className="block h-1.5 w-full overflow-hidden rounded-full bg-field">
+    <span aria-hidden className="block h-1.5 w-full overflow-hidden rounded-full bg-field">
       <span className={clsx('block h-full rounded-full', tone.bar, inUse && tone.glow)} style={{ width: `${Math.max(2, (timing.median / scale) * 100)}%` }} />
     </span>
+  );
+}
+
+/**
+ * Reserves the exact band shape inside a native shell (`direct` >= 3) while `pageVia` or
+ * `direct.status()` has not arrived yet (or briefly drops to null during a hand-over), so the
+ * page never flashes the plain-browser layout or shifts down when the route arrives. No spinner.
+ */
+export function ThisDeviceRouteSkeleton({
+  selfKind = 'desktop',
+  standalone = false,
+}: {
+  selfKind?: 'desktop' | 'phone';
+  standalone?: boolean;
+}) {
+  const { t } = useTranslation();
+  const SelfIcon = selfKind === 'phone' ? Smartphone : Monitor;
+  return (
+    <>
+      <section
+        data-testid="this-device-route-skeleton-phone"
+        aria-busy="true"
+        className={clsx('flex flex-col gap-3 bg-field/40 px-5 py-3.5 md:hidden', !standalone && 'border-t border-border')}
+      >
+        <div className="flex min-h-7 items-center justify-between gap-3">
+          <span className="text-[12px] font-semibold tracking-wide text-foreground/70">{t('devices.list.thisDevice')}</span>
+        </div>
+        {[0, 1].map((row) => (
+          <div key={row} aria-hidden className="flex flex-col gap-1.5">
+            <div className="flex items-center gap-2.5">
+              <span className="size-2.5 shrink-0 rounded-full bg-field" />
+              <span className="h-4 w-28 rounded bg-field" />
+              <span className="ml-auto h-5 w-12 rounded bg-field" />
+            </div>
+            <div className="ml-5 h-1.5 rounded-full bg-field" />
+            <span className="ml-5 block min-h-[17px] w-32 rounded bg-field/80" />
+          </div>
+        ))}
+      </section>
+
+      <div
+        data-testid="this-device-route-skeleton-desktop"
+        aria-busy="true"
+        className={clsx('hidden bg-field/40 md:block', !standalone && 'border-t border-border')}
+      >
+        {[0, 1].map((row) => (
+          <div key={row} aria-hidden className={clsx('flex items-center gap-3.5 px-5 py-3', row > 0 && 'border-t border-border/60')}>
+            <IconTile>{row === 0 ? <SelfIcon size={18} /> : <Cloud size={18} />}</IconTile>
+            <div className="flex w-[260px] shrink-0 flex-col gap-1">
+              <span className="h-4 w-32 rounded bg-field" />
+              <span className="ml-4 block min-h-[17px] w-40 rounded bg-field/80" />
+            </div>
+            <span className="min-w-0 flex-1">
+              <span className="block h-1.5 w-full rounded-full bg-field" />
+            </span>
+            <span className="w-[72px] shrink-0 text-right">
+              <span className="ml-auto block h-5 w-12 rounded bg-field" />
+            </span>
+            <span className="flex w-7 shrink-0 justify-end" />
+          </div>
+        ))}
+      </div>
+    </>
   );
 }
 
@@ -180,16 +265,28 @@ export function ThisDeviceRouteBand({
 
   const canMeasure = Boolean(measure?.available);
   const running = Boolean(measure?.running);
-  const result = measure?.result;
+  const rawResult = measure?.result;
+  // A measurement belongs to the route that was active when it ran: after a handover (e.g. LAN →
+  // Relay or IPv4 → IPv6) drop the stale result as a whole so neither leg shows numbers or a bar
+  // from the previous route.
+  const result = rawResult && (onTunnel || measureLegMatchesUsing(rawResult.current, using))
+    ? rawResult
+    : null;
   const routeDisplay = !onTunnel && result ? parseLeg(result.current, result.samples) : null;
   const tunnelDisplay = result ? parseLeg(result.tunnel, result.samples) : null;
   const routeTiming = routeDisplay?.kind === 'ok' ? routeDisplay.timing : undefined;
   const tunnelTiming = tunnelDisplay?.kind === 'ok' ? tunnelDisplay.timing : undefined;
+  const routeFailed = routeDisplay?.kind === 'error';
+  const tunnelFailed = tunnelDisplay?.kind === 'error';
   const routeSubline = legSublineText(t, routeDisplay);
   const tunnelSubline = legSublineText(t, tunnelDisplay);
 
-  const scale = !onTunnel && routeTiming && tunnelTiming
-    ? Math.max(1, routeTiming.median, tunnelTiming.median)
+  const showTunnelComparison = !onTunnel && (canMeasure || tunnelDisplay !== null);
+  const reservingMeasureShape = canMeasure && running && !result;
+  // One shared scale across both routes when both measured; if one route failed, the other keeps
+  // its bar on its own scale while the failed route shows 「没能测」 and an empty bar track.
+  const scale = showTunnelComparison && (routeTiming || tunnelTiming)
+    ? Math.max(1, routeTiming?.median ?? 0, tunnelTiming?.median ?? 0)
     : undefined;
 
   const atParts = result ? timeParts(new Date(result.measuredAt).toISOString(), i18n.language) : null;
@@ -201,8 +298,8 @@ export function ThisDeviceRouteBand({
     : null;
 
   const runningInline = (
-    <span className="inline-flex items-center gap-1.5 text-[12px] text-muted">
-      <LoaderCircle className="size-3.5 motion-safe:animate-spin" />
+    <span role="status" aria-live="polite" className="inline-flex items-center gap-1.5 text-[12px] text-muted">
+      <LoaderCircle aria-hidden className="size-3.5 motion-safe:animate-spin" />
       {t('devices.connection.measure.running')}
     </span>
   );
@@ -217,11 +314,13 @@ export function ThisDeviceRouteBand({
 
   const SelfIcon = selfKind === 'phone' ? Smartphone : Monitor;
   const desktopLines = onTunnel
-    ? [{ kind: 'tunnel' as const, inUse: true, ms: tunnelTiming?.median, timing: tunnelTiming, subline: tunnelSubline }]
-    : [
-      { kind, family, inUse: true, ms: routeTiming?.median ?? liveMs, timing: routeTiming, subline: routeSubline },
-      { kind: 'tunnel' as const, inUse: false, ms: tunnelTiming?.median, timing: tunnelTiming, subline: tunnelSubline },
-    ];
+    ? [{ kind: 'tunnel' as const, inUse: true, ms: tunnelTiming?.median, failed: tunnelFailed, timing: tunnelTiming, subline: tunnelSubline }]
+    : showTunnelComparison
+      ? [
+        { kind, family, inUse: true, ms: routeFailed ? undefined : (routeTiming?.median ?? liveMs), failed: routeFailed, timing: routeTiming, subline: routeSubline },
+        { kind: 'tunnel' as const, inUse: false, ms: tunnelTiming?.median, failed: tunnelFailed, timing: tunnelTiming, subline: tunnelSubline },
+      ]
+      : [{ kind, family, inUse: true, ms: routeFailed ? undefined : (routeTiming?.median ?? liveMs), failed: routeFailed, timing: routeTiming, subline: routeSubline }];
 
   return (
     <>
@@ -230,7 +329,7 @@ export function ThisDeviceRouteBand({
         data-testid="this-device-route-phone"
         className={clsx('flex flex-col gap-3 px-5 py-3.5 md:hidden', !standalone && 'border-t border-border', bandTint(kind))}
       >
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex min-h-7 items-center justify-between gap-3">
           <span className="text-[12px] font-semibold tracking-wide text-foreground/70">{t('devices.list.thisDevice')}</span>
           {result && (
             <span className="flex items-center gap-1 text-[11.5px] text-muted">
@@ -260,8 +359,10 @@ export function ThisDeviceRouteBand({
             kind="tunnel"
             inUse
             figure={tunnelTiming?.median}
+            failed={tunnelFailed}
             timing={tunnelTiming}
             subline={tunnelSubline}
+            reserveSubline={reservingMeasureShape}
             action={phoneAction}
           />
         ) : (
@@ -270,23 +371,31 @@ export function ThisDeviceRouteBand({
               kind={kind}
               family={family}
               inUse
-              figure={routeTiming?.median ?? liveMs}
+              figure={routeFailed ? undefined : (routeTiming?.median ?? liveMs)}
+              failed={routeFailed}
               timing={routeTiming}
               subline={routeSubline}
               scale={scale}
+              reserveBar={showTunnelComparison && (reservingMeasureShape || routeFailed)}
+              reserveSubline={reservingMeasureShape}
             />
-            <PhoneRow
-              kind="tunnel"
-              figure={tunnelTiming?.median}
-              timing={tunnelTiming}
-              subline={tunnelSubline}
-              scale={scale}
-              action={phoneAction}
-            />
+            {showTunnelComparison && (
+              <PhoneRow
+                kind="tunnel"
+                figure={tunnelTiming?.median}
+                failed={tunnelFailed}
+                timing={tunnelTiming}
+                subline={tunnelSubline}
+                scale={scale}
+                reserveBar={reservingMeasureShape || tunnelFailed}
+                reserveSubline={reservingMeasureShape}
+                action={phoneAction}
+              />
+            )}
           </>
         )}
         {note && <p className="text-[12px] leading-relaxed text-gold-ink">{note}</p>}
-        {errorText && <p role="alert" className="text-[12px] leading-relaxed text-gold-ink">{errorText}</p>}
+        {errorText && <p role="status" aria-live="polite" className="text-[12px] leading-relaxed text-gold-ink">{errorText}</p>}
       </section>
 
       {/* Desktop (variant C): each route is a row on the 我的设备 grid. */}
@@ -296,6 +405,8 @@ export function ThisDeviceRouteBand({
       >
         {desktopLines.map((line, idx) => {
           const isLast = idx === desktopLines.length - 1;
+          const desktopSubline = joinParts(t, [line.inUse ? t('devices.list.thisDevice') : null, line.subline]);
+          const showDesktopSubline = Boolean(desktopSubline) || reservingMeasureShape;
           return (
             <div key={line.kind} className={clsx('flex items-center gap-3.5 px-5 py-3', idx > 0 && 'border-t border-border/60')}>
               {line.inUse
@@ -303,26 +414,35 @@ export function ThisDeviceRouteBand({
                 : <IconTile><Cloud size={18} /></IconTile>}
               <div className="flex w-[260px] shrink-0 flex-col gap-0.5">
                 <DesktopRouteName kind={line.kind} family={'family' in line ? line.family : undefined} inUse={line.inUse} />
-                {(line.inUse || line.subline) && (
-                  <span className="pl-4 text-[11.5px] tabular-nums text-muted">
-                    {joinParts(t, [line.inUse ? t('devices.list.thisDevice') : null, line.subline])}
+                {showDesktopSubline && (
+                  <span
+                    aria-hidden={!desktopSubline || undefined}
+                    className="min-h-[17px] pl-4 text-[11.5px] leading-[17px] tabular-nums text-muted"
+                  >
+                    {desktopSubline}
                   </span>
                 )}
               </div>
               <span className="min-w-0 flex-1">
-                {scale !== undefined && <DesktopBar kind={line.kind} timing={line.timing} scale={scale} inUse={line.inUse} />}
+                {scale !== undefined && line.timing
+                  ? <DesktopBar kind={line.kind} timing={line.timing} scale={scale} inUse={line.inUse} />
+                  : showTunnelComparison && (reservingMeasureShape || line.failed)
+                    ? <span aria-hidden className="block h-1.5 w-full overflow-hidden rounded-full bg-field" />
+                    : null}
               </span>
               {isLast && running && !result ? (
-                <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] text-muted">
-                  <LoaderCircle className="size-3.5 motion-safe:animate-spin" />
+                <span role="status" aria-live="polite" className="inline-flex shrink-0 items-center gap-1.5 text-[12px] text-muted">
+                  <LoaderCircle aria-hidden className="size-3.5 motion-safe:animate-spin" />
                   {t('devices.connection.measure.running')}
                 </span>
               ) : (
                 <>
-                  <span className="w-[72px] shrink-0 text-right"><DesktopFigure ms={line.ms} inUse={line.inUse} /></span>
+                  <span className="w-[72px] shrink-0 text-right"><DesktopFigure ms={line.ms} failed={line.failed} inUse={line.inUse} /></span>
                   <span className="flex w-7 shrink-0 justify-end">
                     {isLast && running && (
-                      <LoaderCircle className="size-3.5 text-muted motion-safe:animate-spin" aria-label={t('devices.connection.measure.running')} />
+                      <span role="status" aria-live="polite" aria-label={t('devices.connection.measure.running')} className="inline-flex items-center justify-center">
+                        <LoaderCircle aria-hidden className="size-3.5 text-muted motion-safe:animate-spin" />
+                      </span>
                     )}
                     {isLast && !running && canMeasure && (
                       <Button
@@ -344,7 +464,7 @@ export function ThisDeviceRouteBand({
           );
         })}
         {note && <div className="pb-3 pl-[70px] pr-5"><p className="text-[12px] leading-relaxed text-gold-ink">{note}</p></div>}
-        {errorText && <div className="pb-3 pl-[70px] pr-5"><p role="alert" className="text-[12px] leading-relaxed text-gold-ink">{errorText}</p></div>}
+        {errorText && <div className="pb-3 pl-[70px] pr-5"><p role="status" aria-live="polite" className="text-[12px] leading-relaxed text-gold-ink">{errorText}</p></div>}
       </div>
     </>
   );

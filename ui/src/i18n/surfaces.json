@@ -691,6 +691,8 @@
     "devices.reach.connecting",
     "devices.reach.connected",
     "devices.reach.appDirectPageTunnel",
+    "devices.reach.appRelayPageTunnel",
+    "devices.reach.notMeasured",
     "devices.claim.suffix",
     "devices.claim.cancelOther",
     "devices.list.mine",

@@ -97,6 +97,20 @@ const STATES: State[] = [
     thisDeviceMeasure: measured(null),
   },
   {
+    name: 'failed',
+    title: '一条线路没能测：失败线路显示「没能测」与空条，另一条保留数字和自己的进度条',
+    thisDeviceRoute: { using: { kind: 'lan', family: 'ipv4', rttMs: 6 } },
+    thisDeviceMeasure: {
+      available: true,
+      result: {
+        measuredAt: DESIGN_NOW - 2 * 60_000,
+        samples: 5,
+        current: { kind: 'ipv4', scope: 'local', relayRegion: null, ok: 5, medianMs: 7, maxMs: 12, error: null },
+        tunnel: { kind: 'tunnel', scope: null, relayRegion: null, ok: 0, medianMs: null, maxMs: null, error: 'timeout' },
+      } satisfies DirectMeasurement,
+    },
+  },
+  {
     name: 'browser',
     title: '普通浏览器（没有 App）：没有本设备线路，卡片保持现在的样子',
   },
@@ -132,7 +146,7 @@ const page = (state: State, self: 'iphone' | 'mini'): (() => ReactNode) => {
 
 const phone = { ...IPHONE_17_PRO, height: 1040 };
 const BUILT_COMPARE_STATES = new Set(['lan', 'tunnel', 'app-direct-page-tunnel', 'browser']);
-const DESKTOP_STATES = ['lan', 'tunnel', 'app-direct-page-tunnel'];
+const DESKTOP_STATES = ['lan', 'lan-unmeasured', 'tunnel', 'app-direct-page-tunnel'];
 
 const designFrames: FrameSpec[] = frames([
   ...STATES.map((state): FrameSpec => ({

@@ -9400,7 +9400,9 @@
       "optimizing": "Connected; optimizing the route",
       "connecting": "Connecting…",
       "connected": "Connected",
-      "appDirectPageTunnel": "The App is already on {{path}}; this page is still using the Cloudflare tunnel. Reopen the App to return to direct."
+      "appDirectPageTunnel": "The App is connected over {{path}} ({{ms}}); this page is still on the Cloudflare tunnel. Reopen the App to return to direct.",
+      "appRelayPageTunnel": "The App is connected over the relay ({{ms}}); this page is still on the Cloudflare tunnel.",
+      "notMeasured": "Couldn't measure"
     },
     "claim": {
       "account": "Account",
