@@ -3951,6 +3951,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         inbox_items: list[dict[str, Any]] | None = None
         current_messages = messages
         has_unanswered_inbox_steer = False
+        consumed_during_cancel = False
 
         def _find_in_messages(
             candidate_messages: list[Dict[str, Any]],
@@ -4039,7 +4040,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             return "cancelled", None
 
         async def _resolve_attempt(attempt_id: str) -> SteerResult:
-            nonlocal has_unanswered_inbox_steer
+            nonlocal has_unanswered_inbox_steer, consumed_during_cancel
             native_part_id = native_part_id_for_attempt(attempt_id)
             consumed_msg_id = _find_in_messages(current_messages, attempt_id)
             if consumed_msg_id is not None:
@@ -4091,6 +4092,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
             outcome, detail = await _cancel_and_verify_inbox_steer(attempt_id, pending_id)
             if outcome == "consumed":
+                consumed_during_cancel = True
                 return steer_result(
                     SteerOutcome.ACCEPTED,
                     reason="native_attempt_part_found",
@@ -4121,7 +4123,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     resolve_attempt=_resolve_attempt,
                 )
             )
-            if not unresolved_ok:
+            if not unresolved_ok or consumed_during_cancel:
                 return False, has_unanswered_inbox_steer
 
         if is_v2_dead_idle and callable(accepted_ids_fn):
@@ -4133,11 +4135,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 items = await _ensure_inbox_items()
                 if items is None:
                     return False, has_unanswered_inbox_steer
+                has_unanswered_inbox_steer = True
                 for accepted_aid in unconsumed_accepted:
                     pending_id = match_pending_inbox_item_id(inbox_items or [], accepted_aid)
                     if not pending_id:
                         continue
-                    has_unanswered_inbox_steer = True
                     outcome, _ = await _cancel_and_verify_inbox_steer(accepted_aid, pending_id)
                     if outcome != "cancelled":
                         return False, True
