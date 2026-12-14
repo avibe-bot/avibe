@@ -1329,6 +1329,306 @@ final class DirectIrohTransportTests: XCTestCase {
         XCTAssertNil(DirectSelectedPath(isRelay: false, isIp: false, remoteAddress: "custom", rttMs: 5))
     }
 
+    private func prefixMask(bits: Int, length: Int) -> [UInt8] {
+        var mask = [UInt8](repeating: 0, count: length)
+        var remaining = bits
+        for index in 0..<length {
+            if remaining >= 8 {
+                mask[index] = 0xFF
+                remaining -= 8
+            } else if remaining > 0 {
+                mask[index] = UInt8(0xFF) &<< (8 - remaining)
+                remaining = 0
+            } else {
+                break
+            }
+        }
+        return mask
+    }
+
+    /// A global IPv6 (or IPv4) peer on the same on-link prefix as an up,
+    /// running, non-loopback, non-tunnel, non-point-to-point local interface
+    /// is classed `local` so the page shows 局域网直连 and `DirectPathUse`
+    /// records `lan`. A peer on another global prefix stays `global`/`punched`.
+    func testGlobalIPv6OnSameOnLinkPrefixIsLocalAndFeedsPathUseAndStatusScope() throws {
+        let localV6Prefix: [UInt8] = [0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0x00, 0x02]
+        let en0V6 = DirectLocalInterface(
+            name: "en0",
+            family: .ipv6,
+            address: ipv6(localV6Prefix, 1),
+            netmask: prefixMask(bits: 64, length: 16)
+        )
+        let bridgeV6 = DirectLocalInterface(
+            name: "bridge0",
+            family: .ipv6,
+            address: ipv6([0x20, 0x01, 0x0D, 0xB8, 0x00, 0x03], 1),
+            netmask: prefixMask(bits: 48, length: 16)
+        )
+        let en0V4Public = DirectLocalInterface(
+            name: "en0",
+            family: .ipv4,
+            address: [203, 0, 113, 2],
+            netmask: prefixMask(bits: 24, length: 4)
+        )
+        let en1V4Public16 = DirectLocalInterface(
+            name: "en1",
+            family: .ipv4,
+            address: [198, 51, 100, 2],
+            netmask: prefixMask(bits: 16, length: 4)
+        )
+
+        // Same /64 on en0 -> local, DirectPathUse == .lan, path_scope == "local".
+        let samePrefix = try XCTUnwrap(
+            DirectSelectedPath(
+                isRelay: false,
+                isIp: true,
+                remoteAddress: "[2001:db8:1:2::5]:4433",
+                rttMs: 4,
+                localInterfaces: { [en0V6] }
+            )
+        )
+        XCTAssertEqual(samePrefix, DirectSelectedPath(kind: .ipv6, local: true, rttMs: 4))
+        XCTAssertEqual(DirectPathUse.Path(kind: samePrefix.kind, local: samePrefix.local), .lan)
+        let localStatus = DirectPathStatus(preferred: .direct, sequence: 1, closure: 0, path: samePrefix.kind, selected: samePrefix)
+        XCTAssertEqual(localStatus.jsonObject["path_scope"] as? String, "local")
+
+        // Zone-qualified remote on the same /64 -> local.
+        XCTAssertTrue(
+            DirectSelectedPath.isLocalNetwork(
+                socketAddress: "[2001:db8:1:2::9%en0]:4433",
+                localInterfaces: { [en0V6] }
+            )
+        )
+
+        // Bridge member with /48 (minimum allowed IPv6 prefix length) -> local.
+        XCTAssertTrue(
+            DirectSelectedPath.isLocalNetwork(
+                socketAddress: "[2001:db8:3:99::5]:4433",
+                localInterfaces: { [bridgeV6] }
+            )
+        )
+
+        // Another global prefix -> global, DirectPathUse == .punched, path_scope == "global".
+        let otherPrefix = try XCTUnwrap(
+            DirectSelectedPath(
+                isRelay: false,
+                isIp: true,
+                remoteAddress: "[2001:db8:1:3::5]:4433",
+                rttMs: 32,
+                localInterfaces: { [en0V6] }
+            )
+        )
+        XCTAssertEqual(otherPrefix, DirectSelectedPath(kind: .ipv6, local: false, rttMs: 32))
+        XCTAssertEqual(DirectPathUse.Path(kind: otherPrefix.kind, local: otherPrefix.local), .punched)
+        let globalStatus = DirectPathStatus(preferred: .direct, sequence: 1, closure: 0, path: otherPrefix.kind, selected: otherPrefix)
+        XCTAssertEqual(globalStatus.jsonObject["path_scope"] as? String, "global")
+
+        // Relay stays relay (local == nil).
+        let relay = try XCTUnwrap(
+            DirectSelectedPath(
+                isRelay: true,
+                isIp: false,
+                remoteAddress: "https://relay.example/",
+                rttMs: 120,
+                localInterfaces: {
+                    XCTFail("relay classification should not walk local interfaces")
+                    return [en0V6]
+                }
+            )
+        )
+        XCTAssertEqual(relay, DirectSelectedPath(kind: .relay, local: nil, rttMs: 120))
+        XCTAssertEqual(DirectPathUse.Path(kind: relay.kind, local: relay.local), .relay)
+
+        // Link-local, ULA, private IPv4, CGNAT stay local without needing interfaces.
+        for inherentlyLocal in [
+            "[fe80::1]:4433", "[fd7a:115c:a1e0::1]:4433", "[fc00::1]:4433",
+            "192.168.1.20:52000", "10.0.0.7:4433", "172.16.1.2:4433",
+            "169.254.3.4:4433", "100.64.0.1:4433", "[::ffff:192.168.1.2]:4433",
+        ] {
+            var walked = false
+            XCTAssertTrue(
+                DirectSelectedPath.isLocalNetwork(
+                    socketAddress: inherentlyLocal,
+                    localInterfaces: {
+                        walked = true
+                        return []
+                    }
+                ),
+                inherentlyLocal
+            )
+            XCTAssertFalse(walked, "inherently local address should not walk interfaces: \(inherentlyLocal)")
+        }
+
+        // Public IPv4 without matching local global IPv4 prefix stays global.
+        XCTAssertFalse(
+            DirectSelectedPath.isLocalNetwork(
+                socketAddress: "203.0.113.5:4433",
+                localInterfaces: { [en0V6] }
+            )
+        )
+        // Public IPv4 on the same /24 or /16 global prefix (including IPv4-mapped) becomes local.
+        XCTAssertTrue(
+            DirectSelectedPath.isLocalNetwork(
+                socketAddress: "203.0.113.5:4433",
+                localInterfaces: { [en0V4Public] }
+            )
+        )
+        XCTAssertTrue(
+            DirectSelectedPath.isLocalNetwork(
+                socketAddress: "[::ffff:203.0.113.5]:4433",
+                localInterfaces: { [en0V4Public] }
+            )
+        )
+        XCTAssertTrue(
+            DirectSelectedPath.isLocalNetwork(
+                socketAddress: "198.51.200.9:4433",
+                localInterfaces: { [en1V4Public16] }
+            )
+        )
+        XCTAssertFalse(
+            DirectSelectedPath.isLocalNetwork(
+                socketAddress: "198.52.0.1:4433",
+                localInterfaces: { [en1V4Public16] }
+            )
+        )
+    }
+
+    /// Tunnel/VPN/relay interface names, point-to-point flags, down or
+    /// non-running interfaces, loopback, short or non-contiguous netmasks, and
+    /// non-global local addresses never turn a global peer into `local`.
+    func testOnLinkPrefixIgnoresTunnelPointToPointDownLoopbackShortMaskAndNonGlobalLocal() {
+        let localV6 = ipv6([0x20, 0x01, 0x0D, 0xB8, 0x00, 0x01, 0x00, 0x02], 1)
+        let mask64 = prefixMask(bits: 64, length: 16)
+        let remoteV6 = "[2001:db8:1:2::5]:4433"
+
+        // Every excluded tunnel/VPN/relay interface prefix stays global even with matching /64.
+        for tunnelName in [
+            "utun0", "UTUN3", "ipsec0", "ppp0", "tun0", "tap0",
+            "wg0", "gif0", "stf0", "awdl0", "llw0",
+        ] {
+            let iface = DirectLocalInterface(
+                name: tunnelName,
+                family: .ipv6,
+                address: localV6,
+                netmask: mask64
+            )
+            XCTAssertFalse(
+                DirectSelectedPath.isLocalNetwork(socketAddress: remoteV6, localInterfaces: { [iface] }),
+                "excluded interface \(tunnelName) must stay global"
+            )
+        }
+
+        // Point-to-point interface (even on en0) stays global.
+        let p2p = DirectLocalInterface(
+            name: "en0",
+            family: .ipv6,
+            address: localV6,
+            netmask: mask64,
+            isPointToPoint: true
+        )
+        XCTAssertFalse(DirectSelectedPath.isLocalNetwork(socketAddress: remoteV6, localInterfaces: { [p2p] }))
+
+        // Down or not-running interfaces stay global.
+        let downNotUp = DirectLocalInterface(
+            name: "en0",
+            family: .ipv6,
+            address: localV6,
+            netmask: mask64,
+            isUp: false,
+            isRunning: true
+        )
+        let upNotRunning = DirectLocalInterface(
+            name: "en0",
+            family: .ipv6,
+            address: localV6,
+            netmask: mask64,
+            isUp: true,
+            isRunning: false
+        )
+        XCTAssertFalse(
+            DirectSelectedPath.isLocalNetwork(
+                socketAddress: remoteV6,
+                localInterfaces: { [downNotUp, upNotRunning] }
+            )
+        )
+
+        // Loopback interface stays global.
+        let loopback = DirectLocalInterface(
+            name: "lo0",
+            family: .ipv6,
+            address: localV6,
+            netmask: mask64,
+            isLoopback: true
+        )
+        XCTAssertFalse(DirectSelectedPath.isLocalNetwork(socketAddress: remoteV6, localInterfaces: { [loopback] }))
+
+        // Netmask shorter than minimum (/47, /32, /0 for IPv6; /15, /0 for IPv4),
+        // non-contiguous netmask, or empty netmask stays global.
+        for shortBits in [0, 32, 47] {
+            let shortV6 = DirectLocalInterface(
+                name: "en0",
+                family: .ipv6,
+                address: localV6,
+                netmask: prefixMask(bits: shortBits, length: 16)
+            )
+            XCTAssertFalse(
+                DirectSelectedPath.isLocalNetwork(socketAddress: remoteV6, localInterfaces: { [shortV6] }),
+                "IPv6 /\(shortBits) must stay global"
+            )
+        }
+        let nonContiguousV6 = DirectLocalInterface(
+            name: "en0",
+            family: .ipv6,
+            address: localV6,
+            netmask: [0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0]
+        )
+        let emptyMaskV6 = DirectLocalInterface(
+            name: "en0",
+            family: .ipv6,
+            address: localV6,
+            netmask: []
+        )
+        XCTAssertFalse(
+            DirectSelectedPath.isLocalNetwork(
+                socketAddress: remoteV6,
+                localInterfaces: { [nonContiguousV6, emptyMaskV6] }
+            )
+        )
+        for shortV4Bits in [0, 8, 15] {
+            let shortV4 = DirectLocalInterface(
+                name: "en0",
+                family: .ipv4,
+                address: [203, 0, 113, 2],
+                netmask: prefixMask(bits: shortV4Bits, length: 4)
+            )
+            XCTAssertFalse(
+                DirectSelectedPath.isLocalNetwork(socketAddress: "203.0.113.5:4433", localInterfaces: { [shortV4] }),
+                "IPv4 /\(shortV4Bits) must stay global"
+            )
+        }
+
+        // Non-global local addresses (link-local, ULA, private IPv4) or non-global remotes
+        // (::1, fec0::1, ff02::1) never match via the on-link rule.
+        let nonGlobalLocals = [
+            DirectLocalInterface(name: "en0", family: .ipv6, address: ipv6([0xFE, 0xC0], 1), netmask: mask64),
+            DirectLocalInterface(name: "en0", family: .ipv6, address: ipv6([], 1), netmask: prefixMask(bits: 128, length: 16)),
+            DirectLocalInterface(name: "en0", family: .ipv4, address: [127, 0, 0, 1], netmask: prefixMask(bits: 24, length: 4)),
+        ]
+        for nonGlobalRemote in ["[fec0::5]:4433", "[::1]:4433", "[ff02::1]:4433", "127.0.0.2:4433"] {
+            XCTAssertFalse(
+                DirectSelectedPath.isLocalNetwork(socketAddress: nonGlobalRemote, localInterfaces: { nonGlobalLocals }),
+                nonGlobalRemote
+            )
+        }
+
+        // System walk sanity check: returns at least the loopback interface with a non-empty netmask.
+        let systemInterfaces = DirectLocalInterface.system()
+        XCTAssertTrue(
+            systemInterfaces.contains { $0.isUp && $0.isLoopback && !$0.netmask.isEmpty },
+            "system interface walk should read loopback flags and netmask"
+        )
+    }
+
     func testAChangeOfTheConnectionsPathIsReportedOnceAndOnlyWhileThePathIsLive() async throws {
         let harness = Harness()
         let endpoint = harness.engine.prepare()

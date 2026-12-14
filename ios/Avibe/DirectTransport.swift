@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // The seam between the direct transport (iroh, the rendezvous, probing) and
@@ -231,14 +232,167 @@ enum DirectPathKind: String, Equatable, Sendable {
     }
 }
 
+/// One address entry of a local network interface, read from `getifaddrs` to
+/// decide whether a selected direct path's far end shares an on-link prefix
+/// with this device. Addresses are never kept, logged, or sent anywhere.
+struct DirectLocalInterface: Equatable, Sendable {
+    enum Family: UInt8, Equatable, Sendable {
+        case ipv4 = 4
+        case ipv6 = 6
+    }
+
+    let name: String
+    let family: Family
+    let address: [UInt8]
+    let netmask: [UInt8]
+    let isUp: Bool
+    let isRunning: Bool
+    let isLoopback: Bool
+    let isPointToPoint: Bool
+
+    init(
+        name: String,
+        family: Family,
+        address: [UInt8],
+        netmask: [UInt8],
+        isUp: Bool = true,
+        isRunning: Bool = true,
+        isLoopback: Bool = false,
+        isPointToPoint: Bool = false
+    ) {
+        self.name = name
+        self.family = family
+        self.address = address
+        self.netmask = netmask
+        self.isUp = isUp
+        self.isRunning = isRunning
+        self.isLoopback = isLoopback
+        self.isPointToPoint = isPointToPoint
+    }
+
+    /// Tunnel, VPN, relay, and peer-to-peer system interfaces whose prefixes
+    /// never establish LAN locality. Bridge members are allowed.
+    static func isExcludedOnLinkInterface(_ name: String) -> Bool {
+        let lowered = name.lowercased()
+        return [
+            "utun", "ipsec", "ppp", "tun", "tap",
+            "wg", "gif", "stf", "awdl", "llw",
+        ].contains { lowered.hasPrefix($0) }
+    }
+
+    /// Every IPv4 and IPv6 interface address reported by `getifaddrs`, with
+    /// its netmask and flags. Empty if the system does not answer.
+    static func system() -> [DirectLocalInterface] {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0, let first else {
+            return []
+        }
+        defer {
+            freeifaddrs(first)
+        }
+        let ipv4Offset = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr) ?? 4
+        let ipv6Offset = MemoryLayout<sockaddr_in6>.offset(of: \.sin6_addr) ?? 8
+        var found: [DirectLocalInterface] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            cursor = entry.pointee.ifa_next
+            guard
+                let rawName = entry.pointee.ifa_name,
+                let address = entry.pointee.ifa_addr
+            else {
+                continue
+            }
+            let flags = entry.pointee.ifa_flags
+            let isUp = (flags & UInt32(IFF_UP)) != 0
+            let isRunning = (flags & UInt32(IFF_RUNNING)) != 0
+            let isLoopback = (flags & UInt32(IFF_LOOPBACK)) != 0
+            let isPointToPoint = (flags & UInt32(IFF_POINTOPOINT)) != 0
+            let name = String(cString: rawName)
+            let family = Int32(address.pointee.sa_family)
+            switch family {
+            case AF_INET:
+                guard Int(address.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else {
+                    continue
+                }
+                let bytes = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { pointer in
+                    var raw = pointer.pointee.sin_addr
+                    return withUnsafeBytes(of: &raw) { Array($0) }
+                }
+                let netmask = readNetmask(entry.pointee.ifa_netmask, family: AF_INET, offset: ipv4Offset, width: 4)
+                found.append(DirectLocalInterface(
+                    name: name,
+                    family: .ipv4,
+                    address: bytes,
+                    netmask: netmask,
+                    isUp: isUp,
+                    isRunning: isRunning,
+                    isLoopback: isLoopback,
+                    isPointToPoint: isPointToPoint
+                ))
+            case AF_INET6:
+                guard Int(address.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size else {
+                    continue
+                }
+                let bytes = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { pointer in
+                    var raw = pointer.pointee.sin6_addr
+                    return withUnsafeBytes(of: &raw) { Array($0) }
+                }
+                let netmask = readNetmask(entry.pointee.ifa_netmask, family: AF_INET6, offset: ipv6Offset, width: 16)
+                found.append(DirectLocalInterface(
+                    name: name,
+                    family: .ipv6,
+                    address: bytes,
+                    netmask: netmask,
+                    isUp: isUp,
+                    isRunning: isRunning,
+                    isLoopback: isLoopback,
+                    isPointToPoint: isPointToPoint
+                ))
+            default:
+                break
+            }
+        }
+        return found
+    }
+
+    /// Reads the netmask bytes bounded by `sa_len` (BSD/Darwin truncates
+    /// trailing zero bytes in `ifa_netmask` sockaddrs) and zero-pads to
+    /// `width`. Returns empty when missing or of another family.
+    private static func readNetmask(
+        _ pointer: UnsafeMutablePointer<sockaddr>?,
+        family: Int32,
+        offset: Int,
+        width: Int
+    ) -> [UInt8] {
+        guard let pointer else {
+            return []
+        }
+        let maskFamily = Int32(pointer.pointee.sa_family)
+        guard maskFamily == 0 || maskFamily == family else {
+            return []
+        }
+        let length = Int(pointer.pointee.sa_len)
+        var bytes = [UInt8](repeating: 0, count: width)
+        if length > offset {
+            let available = min(width, length - offset)
+            let raw = UnsafeRawPointer(pointer).advanced(by: offset)
+            for index in 0..<available {
+                bytes[index] = raw.load(fromByteOffset: index, as: UInt8.self)
+            }
+        }
+        return bytes
+    }
+}
+
 /// The path the App's direct connection has selected, for display: its
 /// kind, whether the far end is on a local network, and its round-trip time.
 /// A class and a number, never an address.
 struct DirectSelectedPath: Equatable, Sendable {
     let kind: DirectPathKind
     /// For a path to an IPv4 or IPv6 address: whether that address is
-    /// private, unique-local, or link-local (`true`), or anything else
-    /// (`false`). Nil through the relay.
+    /// private, unique-local, link-local, or on the same on-link prefix as a
+    /// local interface (`true`), or anything else (`false`). Nil through the
+    /// relay.
     let local: Bool?
     /// The path's round-trip time in milliseconds; nil until measured.
     let rttMs: Int?
@@ -250,7 +404,13 @@ struct DirectSelectedPath: Equatable, Sendable {
 
     /// From one of the connection's paths, as the binding reports it. Nil
     /// for a path that is neither the relay nor a numeric address.
-    init?(isRelay: Bool, isIp: Bool, remoteAddress: String, rttMs: UInt64) {
+    init?(
+        isRelay: Bool,
+        isIp: Bool,
+        remoteAddress: String,
+        rttMs: UInt64,
+        localInterfaces: () -> [DirectLocalInterface] = DirectLocalInterface.system
+    ) {
         if isRelay {
             kind = .relay
             local = nil
@@ -259,7 +419,7 @@ struct DirectSelectedPath: Equatable, Sendable {
             relayRegion = Self.relayRegion(ofRelayURL: remoteAddress)
         } else if isIp, let family = DirectPathKind.family(ofSocketAddress: remoteAddress) {
             kind = family
-            local = Self.isLocalNetwork(socketAddress: remoteAddress)
+            local = Self.isLocalNetwork(socketAddress: remoteAddress, localInterfaces: localInterfaces)
             relayRegion = nil
         } else {
             return nil
@@ -330,28 +490,55 @@ struct DirectSelectedPath: Equatable, Sendable {
     /// is on a local network: IPv4 10/8, 172.16/12, 192.168/16, 169.254/16,
     /// and 100.64/10 (shared address space: Tailscale, or a carrier's NAT);
     /// IPv6 fc00::/7 (unique local), fe80::/10 (link-local), or an
-    /// IPv4-mapped address of a local IPv4 one.
-    static func isLocalNetwork(socketAddress address: String) -> Bool {
+    /// IPv4-mapped address of a local IPv4 one; or a global unicast address
+    /// that shares an on-link prefix (`>= /48` for IPv6, `>= /16` for IPv4)
+    /// with an up, running, non-loopback, non-tunnel, non-point-to-point
+    /// interface on this device.
+    static func isLocalNetwork(
+        socketAddress address: String,
+        localInterfaces: () -> [DirectLocalInterface] = DirectLocalInterface.system
+    ) -> Bool {
         if address.hasPrefix("[") {
-            let inner = address.dropFirst().prefix { $0 != "]" }
-            let host = inner.prefix { $0 != "%" }.lowercased()
-            if host.hasPrefix("::ffff:") {
-                return isLocalIPv4(String(host.dropFirst("::ffff:".count)))
-            }
-            guard
-                let first = host.split(separator: ":", omittingEmptySubsequences: false).first,
-                !first.isEmpty,
-                let hextet = UInt16(first, radix: 16)
-            else {
+            guard let close = address.firstIndex(of: "]") else {
                 return false
             }
-            return hextet & 0xFE00 == 0xFC00 || hextet & 0xFFC0 == 0xFE80
+            let inner = address[address.index(after: address.startIndex)..<close]
+            let host = String(inner.prefix { $0 != "%" })
+            guard let bytes = parseIPv6(host) else {
+                return false
+            }
+            if isIPv4MappedIPv6(bytes) {
+                return isLocalIPv4(Array(bytes[12..<16]), localInterfaces: localInterfaces)
+            }
+            if bytes[0] & 0xFE == 0xFC || (bytes[0] == 0xFE && bytes[1] & 0xC0 == 0x80) {
+                return true
+            }
+            guard isGlobalUnicastIPv6(bytes) else {
+                return false
+            }
+            return matchesOnLinkPrefix(remote: bytes, family: .ipv6, localInterfaces: localInterfaces())
         }
-        return isLocalIPv4(address.split(separator: ":").first.map(String.init) ?? "")
+        let host = address.split(separator: ":").first.map(String.init) ?? ""
+        guard let octets = parseIPv4(host) else {
+            return false
+        }
+        return isLocalIPv4(octets, localInterfaces: localInterfaces)
     }
 
-    private static func isLocalIPv4(_ host: String) -> Bool {
-        let octets = host.split(separator: ".").compactMap { UInt8($0) }
+    private static func isLocalIPv4(
+        _ octets: [UInt8],
+        localInterfaces: () -> [DirectLocalInterface]
+    ) -> Bool {
+        if isInherentlyLocalIPv4(octets) {
+            return true
+        }
+        guard isGlobalUnicastIPv4(octets) else {
+            return false
+        }
+        return matchesOnLinkPrefix(remote: octets, family: .ipv4, localInterfaces: localInterfaces())
+    }
+
+    private static func isInherentlyLocalIPv4(_ octets: [UInt8]) -> Bool {
         guard octets.count == 4 else {
             return false
         }
@@ -365,6 +552,134 @@ struct DirectSelectedPath: Equatable, Sendable {
         default:
             return false
         }
+    }
+
+    private static func isGlobalUnicastIPv4(_ octets: [UInt8]) -> Bool {
+        guard octets.count == 4, !isInherentlyLocalIPv4(octets) else {
+            return false
+        }
+        return octets[0] != 0 && octets[0] != 127 && octets[0] < 224
+    }
+
+    private static func isGlobalUnicastIPv6(_ bytes: [UInt8]) -> Bool {
+        bytes.count == 16 && (bytes[0] & 0xE0) == 0x20
+    }
+
+    private static func isIPv4MappedIPv6(_ bytes: [UInt8]) -> Bool {
+        bytes.count == 16
+            && bytes[0..<10].allSatisfy { $0 == 0 }
+            && bytes[10] == 0xFF
+            && bytes[11] == 0xFF
+    }
+
+    private static func parseIPv4(_ host: String) -> [UInt8]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else {
+            return nil
+        }
+        var octets: [UInt8] = []
+        octets.reserveCapacity(4)
+        for part in parts {
+            guard
+                !part.isEmpty,
+                part.utf8.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }),
+                let value = UInt8(part)
+            else {
+                return nil
+            }
+            octets.append(value)
+        }
+        return octets
+    }
+
+    private static func parseIPv6(_ host: String) -> [UInt8]? {
+        guard
+            !host.isEmpty,
+            host.utf8.allSatisfy({ byte in
+                (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+                    || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains(byte)
+                    || (UInt8(ascii: "A")...UInt8(ascii: "F")).contains(byte)
+                    || byte == UInt8(ascii: ":")
+                    || byte == UInt8(ascii: ".")
+            })
+        else {
+            return nil
+        }
+        var raw = in6_addr()
+        guard inet_pton(AF_INET6, host, &raw) == 1 else {
+            return nil
+        }
+        return withUnsafeBytes(of: raw) { Array($0) }
+    }
+
+    private static func matchesOnLinkPrefix(
+        remote: [UInt8],
+        family: DirectLocalInterface.Family,
+        localInterfaces: [DirectLocalInterface]
+    ) -> Bool {
+        let width = family == .ipv6 ? 16 : 4
+        let minPrefixLength = family == .ipv6 ? 48 : 16
+        guard remote.count == width else {
+            return false
+        }
+        for iface in localInterfaces {
+            guard
+                iface.family == family,
+                iface.isUp,
+                iface.isRunning,
+                !iface.isLoopback,
+                !iface.isPointToPoint,
+                !DirectLocalInterface.isExcludedOnLinkInterface(iface.name),
+                iface.address.count == width,
+                iface.netmask.count == width,
+                family == .ipv6 ? isGlobalUnicastIPv6(iface.address) : isGlobalUnicastIPv4(iface.address),
+                let prefixLength = contiguousPrefixLength(of: iface.netmask),
+                prefixLength >= minPrefixLength
+            else {
+                continue
+            }
+            var matches = true
+            for index in 0..<width {
+                if (remote[index] & iface.netmask[index]) != (iface.address[index] & iface.netmask[index]) {
+                    matches = false
+                    break
+                }
+            }
+            if matches {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Number of leading 1 bits in a contiguous network mask, or `nil` if the
+    /// mask is empty or non-contiguous.
+    private static func contiguousPrefixLength(of mask: [UInt8]) -> Int? {
+        guard !mask.isEmpty else {
+            return nil
+        }
+        var prefix = 0
+        var seenZero = false
+        for byte in mask {
+            if seenZero {
+                if byte != 0 {
+                    return nil
+                }
+                continue
+            }
+            if byte == 0xFF {
+                prefix += 8
+                continue
+            }
+            let leadingOnes = (~byte).leadingZeroBitCount
+            let expected: UInt8 = leadingOnes == 0 ? 0 : (UInt8(0xFF) &<< (8 - leadingOnes))
+            guard byte == expected else {
+                return nil
+            }
+            prefix += leadingOnes
+            seenZero = true
+        }
+        return prefix
     }
 }
 

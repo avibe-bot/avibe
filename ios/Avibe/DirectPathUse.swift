@@ -111,9 +111,10 @@ final class DirectPathUse: @unchecked Sendable {
         case punched
         case relay
 
-        /// An address path is `lan` when its address is private,
-        /// unique-local or link-local, and `punched` otherwise. One whose
-        /// class the App has not learnt yet is sent as `punched`.
+        /// An address path is `lan` when its address is local (private,
+        /// unique-local, link-local, or on the same on-link prefix as a local
+        /// interface), and `punched` otherwise. One whose class the App has
+        /// not learnt yet is sent as `punched`.
         init(kind: DirectPathKind?, local: Bool?) {
             switch kind {
             case nil: self = .none
