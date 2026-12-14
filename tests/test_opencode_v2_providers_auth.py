@@ -1075,15 +1075,18 @@ def test_f7_1_setup_opencode_permission_round_trips_v2_policies_and_guards_restr
     _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
     cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(json.dumps(initial_doc), encoding="utf-8")
+    raw_jsonc = "// keep user comment\n" + json.dumps(initial_doc, indent=2) + "\n"
+    cfg_path.write_text(raw_jsonc, encoding="utf-8")
     cli_payload = {"found": True, "status": "ok", "version": cli_version, "path": "opencode"}
     monkeypatch.setattr(api, "detect_cli", lambda *_a, **_kw: cli_payload)
 
     res = api.setup_opencode_permission()
     assert res["ok"] is expect_ok
-    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    updated_text = cfg_path.read_text(encoding="utf-8")
+    assert "// keep user comment" in updated_text
+    saved = opencode_config.load_first_opencode_user_config().config or {}
     if not expect_ok:
-        assert saved == initial_doc
+        assert updated_text == raw_jsonc
     elif cli_version.startswith("2."):
         assert {"action": "tool.use", "resource": "*", "effect": "allow"} in saved["policies"]
         for existing in initial_doc["policies"]:

@@ -136,7 +136,7 @@ def test_opencode_permission_does_not_gate_another_backend_or_launch_daemon(conn
     from vibe import opencode_config
     monkeypatch.setattr(api, "_read_opencode_config_api_key_provider_ids", AsyncMock(return_value={"provider"}))
     monkeypatch.setattr(opencode_config, "read_opencode_provider_auth_entries", lambda **_: {})
-    monkeypatch.setattr(api, "opencode_permission_status", lambda: {"ok": True, "permission_allowed": False})
+    monkeypatch.setattr(api, "opencode_permission_status", lambda **_kw: {"ok": True, "permission_allowed": False})
     daemon = AsyncMock(side_effect=AssertionError("readiness must not lease an OpenCode server"))
     monkeypatch.setattr(api, "_opencode_lease", daemon)
     state = asyncio.run(api.get_backend_connection("opencode"))
@@ -193,7 +193,7 @@ def test_install_job_applies_persisted_path_before_admitting_connection(monkeypa
     monkeypatch.setattr(api, "get_codex_auth", lambda: {"ok": True, "active_auth_mode": "api_key"})
     monkeypatch.setattr(api, "_read_opencode_config_api_key_provider_ids", AsyncMock(return_value={"fixture"}))
     monkeypatch.setattr(opencode_config, "read_opencode_provider_auth_entries", lambda **_: {})
-    monkeypatch.setattr(api, "opencode_permission_status", lambda: {"ok": True, "permission_allowed": True})
+    monkeypatch.setattr(api, "opencode_permission_status", lambda **_kw: {"ok": True, "permission_allowed": True})
     monkeypatch.setattr(runtime, "service_process_running", lambda: application != "stopped")
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **_: 123 if application != "stopped" else None)
     monkeypatch.setattr(api, "_backend_apply_receipts", {})
@@ -414,7 +414,7 @@ def hub_connection(connection, monkeypatch):
     monkeypatch.setattr(api, "get_claude_auth", connection.native_read)
     monkeypatch.setattr(api, "get_codex_auth", connection.native_read)
     monkeypatch.setattr(api, "_read_opencode_config_api_key_provider_ids", AsyncMock(side_effect=native_read))
-    monkeypatch.setattr(api, "opencode_permission_status", lambda: {"ok": True, "permission_allowed": True})
+    monkeypatch.setattr(api, "opencode_permission_status", lambda **_kw: {"ok": True, "permission_allowed": True})
     return connection
 
 
@@ -783,7 +783,7 @@ def test_hub_supply_keeps_existing_application_install_and_permission_gates(hub_
     elif gate == "draining":
         hub_connection.probe.return_value["body"]["state"] = "draining"
     else:
-        monkeypatch.setattr(api, "opencode_permission_status", lambda: {"ok": True, "permission_allowed": False})
+        monkeypatch.setattr(api, "opencode_permission_status", lambda **_kw: {"ok": True, "permission_allowed": False})
     state = asyncio.run(api.get_backend_connection("opencode"))
     assert state["supply_mode"] == "hub"
     assert not state["ready"] and not state["entry_eligible"]

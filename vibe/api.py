@@ -9329,13 +9329,6 @@ def _opencode_policies_grant_all(policies: Any) -> bool:
     return has_full_tool_allow
 
 
-import contextvars
-
-_OPENCODE_PERMISSION_V2_OVERRIDE: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
-    "_OPENCODE_PERMISSION_V2_OVERRIDE", default=None
-)
-
-
 def _is_opencode_v2_cli_sync() -> bool:
     from modules.agents.opencode.v2_client import PROTOCOL_V2, protocol_for_version
 
@@ -9404,8 +9397,7 @@ def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict
             "message": f"Existing OpenCode config could not be parsed: {error_message}",
         }
     config_path = probe.path if probe.path is not None else (config_paths[0] if config_paths else None)
-    v2_override = _OPENCODE_PERMISSION_V2_OVERRIDE.get() if allow_v2_policies is None else allow_v2_policies
-    use_v2_policies = _is_opencode_v2_cli_sync() if v2_override is None else v2_override
+    use_v2_policies = _is_opencode_v2_cli_sync() if allow_v2_policies is None else allow_v2_policies
     return {
         "ok": True,
         "permission_allowed": opencode_permission_allowed(probe, allow_v2_policies=use_v2_policies),
@@ -9442,54 +9434,36 @@ def setup_opencode_permission() -> dict:
             }
 
         try:
+            original_content = probe.content
+            if original_content is None:
+                original_content = probe.path.read_text(encoding="utf-8")
+
             if is_v2_cli and probe.config.get("policies") is not None:
                 raw_policies = probe.config.get("policies")
-                if not isinstance(raw_policies, list):
+                candidate_policies = (
+                    [*raw_policies, {"action": "tool.use", "resource": "*", "effect": "allow"}]
+                    if isinstance(raw_policies, list)
+                    else None
+                )
+                if not _opencode_policies_grant_all(candidate_policies):
                     return {
                         "ok": False,
-                        "message": "Existing OpenCode policies must be a list; update 'policies' in opencode.json",
+                        "message": "Existing OpenCode policies are invalid or explicitly restrict tool.use; update 'policies' in opencode.json",
                         "config_path": str(probe.path),
                     }
-                for rule in raw_policies:
-                    if not isinstance(rule, dict):
-                        return {
-                            "ok": False,
-                            "message": "Existing OpenCode policies contain a malformed rule; update 'policies' in opencode.json",
-                            "config_path": str(probe.path),
-                        }
-                    action = rule.get("action")
-                    resource = rule.get("resource")
-                    effect = rule.get("effect")
-                    if not (isinstance(action, str) and isinstance(resource, str) and isinstance(effect, str)):
-                        return {
-                            "ok": False,
-                            "message": "Existing OpenCode policies contain a malformed rule; update 'policies' in opencode.json",
-                            "config_path": str(probe.path),
-                        }
-                    if action.strip() == "tool.use" and effect.strip() in {"ask", "deny"}:
-                        return {
-                            "ok": False,
-                            "message": "Existing OpenCode policies explicitly restrict tool.use; update 'policies' in opencode.json to allow tool calls",
-                            "config_path": str(probe.path),
-                        }
-                updated_config = copy.deepcopy(probe.config)
-                updated_policies = list(raw_policies)
-                updated_policies.append({"action": "tool.use", "resource": "*", "effect": "allow"})
-                updated_config["policies"] = updated_policies
-                if updated_config.get("permission") is not None and not _opencode_permission_grants_all(
-                    updated_config.get("permission")
+                updated_content = set_jsonc_top_level_string_property(
+                    original_content, "policies", candidate_policies  # type: ignore[arg-type]
+                )
+                if probe.config.get("permission") is not None and not _opencode_permission_grants_all(
+                    probe.config.get("permission")
                 ):
-                    updated_config["permission"] = "allow"
-                probe.path.write_text(json.dumps(updated_config, indent=2) + "\n", encoding="utf-8")
+                    updated_content = set_jsonc_top_level_string_property(updated_content, "permission", "allow")
+                probe.path.write_text(updated_content, encoding="utf-8")
                 return {
                     "ok": True,
                     "message": "Permission set to 'allow'",
                     "config_path": str(probe.path),
                 }
-
-            original_content = probe.content
-            if original_content is None:
-                original_content = probe.path.read_text(encoding="utf-8")
 
             updated_content = set_jsonc_top_level_string_property(original_content, "permission", "allow")
             probe.path.write_text(updated_content, encoding="utf-8")
@@ -15190,11 +15164,7 @@ async def get_backend_connection(name: str) -> dict:
 
             cli_version = cli_health.get("version") if isinstance(cli_health, dict) else None
             is_v2_cli = protocol_for_version(cli_version, allow_unknown_as_v1=True) == PROTOCOL_V2
-            token = _OPENCODE_PERMISSION_V2_OVERRIDE.set(is_v2_cli)
-            try:
-                permission = await asyncio.to_thread(opencode_permission_status)
-            finally:
-                _OPENCODE_PERMISSION_V2_OVERRIDE.reset(token)
+            permission = await asyncio.to_thread(opencode_permission_status, allow_v2_policies=is_v2_cli)
             result["permission_required"] = bool(permission.get("ok")) and not permission.get("permission_allowed", False)
     except NativeMigrationBlockedError:
         return result
