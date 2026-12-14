@@ -917,6 +917,8 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
 
 def test_installed_post_cut_revisions_are_classified(tmp_path):
     path = contract._probe('parent-upgrade-path', tmp_path)
+    assert '20261214_0116' in path['pending_application']
+    assert '20261214_0116' in contract.OPENER_NEEDS_NOTHING
     contract._requires_held_refusal(path['pending_application'])
 
 
