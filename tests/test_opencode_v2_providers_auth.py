@@ -1,0 +1,542 @@
+"""Focused unit and contract tests for OpenCode 2.x providers, auth, readiness, and picker proof (F5, F7, F8, F9, F10)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from aiohttp import web
+
+from config.v2_config import V2Config
+from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+from modules.agents.opencode import picker_inventory
+from modules.agents.opencode.server import generation_records_dir
+from modules.agents.opencode.v2_client import (
+    PROTOCOL_V2,
+    OpenCodeSharedIntegrationError,
+    OpenCodeV2ServerClient,
+    read_v2_credential_metadata_sync,
+    v2_generation_plugin_dir,
+)
+from vibe import api, internal_client, opencode_config
+from vibe.cli_health import cli_version
+
+
+def _write_v2_credential_db(db_path: Path, rows: list[tuple[str, str, int, str | None, str | None, str]]) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as con:
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT,
+                active INTEGER,
+                connector_id TEXT,
+                method_id TEXT,
+                value TEXT
+            )
+            """
+        )
+        con.executemany(
+            "INSERT OR REPLACE INTO credential VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+
+def _setup_direct_opencode_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, enabled: bool = False) -> Path:
+    home = tmp_path / "home"
+    avibe_home = tmp_path / "avibe"
+    xdg_data = tmp_path / "data"
+    xdg_config = home / ".config"
+    for d in (home, avibe_home, xdg_data, xdg_config):
+        d.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("AVIBE_HOME", str(avibe_home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_config))
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    db_path = xdg_data / "opencode" / "opencode.db"
+    monkeypatch.setattr(OpenCodeNativeSessionProvider, "default_db_path", classmethod(lambda cls, p=db_path: p))
+
+    cfg = V2Config.default()
+    cfg.agents.opencode.enabled = enabled
+    cfg.model_hub.agents["opencode"].mode = "direct"
+    cfg.save()
+    return db_path
+
+
+# ---------------------------------------------------------------------------
+# F10: Scoped V2 credential cleanup & atomic provider auth settings writes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_f10_unrelated_and_inactive_v2_credentials_do_not_block_offline_save_or_delete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=False)
+    _write_v2_credential_db(
+        db_path,
+        [
+            ("cred_gh", "github-copilot", 1, "github-copilot", "device", '{"type":"oauth"}'),
+            ("cred_oa_old", "openai", 0, None, None, '{"type":"key","key":"SYNTH_OLD"}'),
+        ],
+    )
+    lease = AsyncMock(return_value=None)
+    monkeypatch.setattr(api, "_opencode_lease", lease)
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True})
+
+    save_res = await api._save_opencode_provider_auth_async(
+        "openai", None, "https://relay.example/v1", config_api_key="sk-synth-openai"
+    )
+    assert save_res == {"ok": True}
+    assert lease.await_count == 0
+    cfg = opencode_config.load_first_opencode_user_config().config
+    assert cfg["provider"]["openai"]["options"]["apiKey"] == "sk-synth-openai"
+    assert cfg["provider"]["openai"]["options"]["baseURL"] == "https://relay.example/v1"
+
+    # Omitted base_url keeps existing baseURL; explicit None clears it.
+    res_keep = await api._save_opencode_provider_auth_async(
+        "openai", None, api._BASE_URL_UNCHANGED, config_api_key="sk-synth-openai-2"
+    )
+    assert res_keep == {"ok": True}
+    cfg = opencode_config.load_first_opencode_user_config().config
+    assert cfg["provider"]["openai"]["options"]["apiKey"] == "sk-synth-openai-2"
+    assert cfg["provider"]["openai"]["options"]["baseURL"] == "https://relay.example/v1"
+
+    res_clear = await api._save_opencode_provider_auth_async("openai", None, None)
+    assert res_clear == {"ok": True}
+    cfg = opencode_config.load_first_opencode_user_config().config
+    assert cfg["provider"]["openai"]["options"]["apiKey"] == "sk-synth-openai-2"
+    assert "baseURL" not in cfg["provider"]["openai"]["options"]
+
+    del_res = await api.delete_opencode_provider_auth_async("openai")
+    assert del_res["ok"] is True
+    assert lease.await_count == 0
+    cfg_after = opencode_config.load_first_opencode_user_config().config
+    assert "openai" not in (cfg_after.get("provider") or {})
+
+
+@pytest.mark.asyncio
+async def test_f10_failed_cleanup_and_write_error_preserve_existing_config_and_unrelated_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=False)
+    opencode_config.upsert_opencode_provider_auth_settings(
+        "anthropic", api_key="sk-keep-anth", base_url="https://anth.example/v1"
+    )
+    opencode_config.upsert_opencode_provider_auth_settings(
+        "openai", api_key="sk-prev-openai", base_url="https://prev.example/v1"
+    )
+    _write_v2_credential_db(
+        db_path,
+        [("cred_oa_active", "openai", 1, None, None, '{"type":"key","key":"SYNTH_NATIVE"}')],
+    )
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True})
+
+    # Active target V2 credential + disabled backend: save fails BEFORE mutating opencode.json.
+    save_fail = await api._save_opencode_provider_auth_async(
+        "openai", None, "https://new.example/v1", config_api_key="sk-new-openai"
+    )
+    assert save_fail["ok"] is False
+    cfg = opencode_config.load_first_opencode_user_config().config
+    assert cfg["provider"]["openai"]["options"] == {
+        "apiKey": "sk-prev-openai",
+        "baseURL": "https://prev.example/v1",
+    }
+    assert cfg["provider"]["anthropic"]["options"] == {
+        "apiKey": "sk-keep-anth",
+        "baseURL": "https://anth.example/v1",
+    }
+
+    # Invalid base_url never triggers destructive native cleanup.
+    delete_spy = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(api, "_delete_opencode_provider_auth_async", delete_spy)
+    bad_url = await api._save_opencode_provider_auth_async(
+        "openai", None, "ftp://bad.example", config_api_key="sk-new-openai"
+    )
+    assert bad_url["ok"] is False
+    assert delete_spy.await_count == 0
+
+    # Active target V2 credential + failed cleanup on delete must NOT delete static key.
+    monkeypatch.setattr(
+        api,
+        "_delete_opencode_provider_auth_async",
+        AsyncMock(return_value={"ok": False, "message": "OpenCode is disabled in V2Config"}),
+    )
+    del_fail = await api.delete_opencode_provider_auth_async("openai")
+    assert del_fail["ok"] is False
+    cfg = opencode_config.load_first_opencode_user_config().config
+    assert cfg["provider"]["openai"]["options"]["apiKey"] == "sk-prev-openai"
+
+    # Injected atomic write failure leaves previous openai + unrelated anthropic intact.
+    db_path.unlink()
+    monkeypatch.setattr(
+        opencode_config,
+        "_write_opencode_config",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("injected disk full")),
+    )
+    write_fail = await api._save_opencode_provider_auth_async(
+        "openai", None, "https://broken.example/v1", config_api_key="sk-should-not-persist"
+    )
+    assert write_fail["ok"] is False and "injected disk full" in write_fail["message"]
+    cfg = opencode_config.load_first_opencode_user_config().config
+    assert cfg["provider"]["openai"]["options"] == {
+        "apiKey": "sk-prev-openai",
+        "baseURL": "https://prev.example/v1",
+    }
+    assert cfg["provider"]["anthropic"]["options"] == {
+        "apiKey": "sk-keep-anth",
+        "baseURL": "https://anth.example/v1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_f10_shared_alias_still_checks_target_integration_and_preserves_protection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps({"providers": {"openai-alias": {"integrationID": "openai", "settings": {"apiKey": "sk-alias"}}}}),
+        encoding="utf-8",
+    )
+    _write_v2_credential_db(
+        db_path,
+        [("cred_oa", "openai", 1, None, None, '{"type":"key","key":"SYNTH_SHARED"}')],
+    )
+    cleanup = AsyncMock(return_value={"ok": False, "shared_integration": True, "message": "shared"})
+    monkeypatch.setattr(api, "_delete_opencode_provider_auth_async", cleanup)
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True})
+
+    res = await api.delete_opencode_provider_auth_async("openai-alias")
+    assert res["ok"] is True
+    assert cleanup.await_count == 1
+    cfg = opencode_config.load_first_opencode_user_config().config
+    assert "apiKey" not in cfg.get("providers", {}).get("openai-alias", {}).get("settings", {})
+
+
+# ---------------------------------------------------------------------------
+# F5: OpenCode v2.0.32 CLI version parsing & V2 credential auth classification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        ("opencode v2.0.32\n", "2.0.32"),
+        ("v22.18.0\n", None),
+        ("1.19.6\n", "1.19.6"),
+        ("opencode 1.19.6\n", "1.19.6"),
+        ("INFO refreshing catalog\nopencode v2.0.32\n", "2.0.32"),
+        ("opencode dev\n", "dev"),
+        ("local\n", "local"),
+        ("opencode vdev\n", None),
+        ("Error: boom 2.0.32\n", None),
+    ],
+)
+def test_f5_cli_version_recognizes_v2_and_preserves_v1(stdout: str, expected: str | None) -> None:
+    assert cli_version("opencode", stdout, "") == expected
+
+
+@pytest.mark.asyncio
+async def test_f5_get_backend_connection_distinguishes_v2_api_key_vs_oauth(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    monkeypatch.setattr(
+        api,
+        "detect_cli_async",
+        AsyncMock(return_value={"found": True, "status": "ok", "version": "2.0.32", "path": "opencode"}),
+    )
+    monkeypatch.setattr(
+        internal_client,
+        "backend_application",
+        AsyncMock(return_value={"status_code": 200, "body": {"ok": True, "state": "applied"}}),
+    )
+
+    # Real 2.0.32 /connect/key row: NULL connector_id/method_id + {"type":"key",...}
+    _write_v2_credential_db(
+        db_path,
+        [("cred_key", "openai", 1, None, None, '{"type":"key","key":"NEVER_LEAK_ME"}')],
+    )
+    meta = read_v2_credential_metadata_sync(db_path=db_path)
+    assert meta[0]["auth_type"] == "key"
+    assert "NEVER_LEAK_ME" not in json.dumps(meta)
+
+    res_key = await api.get_backend_connection("opencode")
+    assert res_key["cli_status"] == "ok"
+    assert res_key["auth"] == "api_key"
+
+    # Real 2.0.32 OAuth row: method_id + {"type":"oauth",...}
+    db_path.unlink()
+    _write_v2_credential_db(
+        db_path,
+        [("cred_oauth", "github-copilot", 1, "github-copilot", "device", '{"type":"oauth","access":"NEVER_LEAK"}')],
+    )
+    res_oauth = await api.get_backend_connection("opencode")
+    assert res_oauth["auth"] == "subscription"
+
+
+# ---------------------------------------------------------------------------
+# F7, F8 (v2_client), F9: Catalog, Hub filtering, alias resolution, OAuth answer
+# ---------------------------------------------------------------------------
+
+
+async def _start_mock_v2_server(handlers: dict) -> tuple[web.AppRunner, str]:
+    app = web.Application()
+    for method, path, fn in handlers["routes"]:
+        app.router.add_route(method, path, fn)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    return runner, f"http://127.0.0.1:{port}"
+
+
+@pytest.mark.asyncio
+async def test_f7_f8_f9_v2_client_catalog_hub_isolation_alias_and_oauth_answer() -> None:
+    call_order: list[str] = []
+    oauth_bodies: list[dict] = []
+    hub_mode = {"on": False}
+
+    async def handle_models(_req):
+        call_order.append("/api/model")
+        return web.json_response({"data": []})
+
+    async def handle_providers(_req):
+        call_order.append("/api/provider")
+        if hub_mode["on"]:
+            return web.json_response(
+                {
+                    "data": [
+                        {
+                            "id": "avibe-openai-responses",
+                            "name": "Avibe Hub",
+                            "integrationID": "avibe-openai-responses",
+                            "activation": "enabled",
+                        }
+                    ]
+                }
+            )
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "opencode",
+                        "name": "OpenCode",
+                        "integrationID": "opencode",
+                        "activation": "enabled",
+                        "settings": {"apiKey": "public", "baseURL": "https://opencode.ai/inference/openai/v1"},
+                    }
+                ]
+            }
+        )
+
+    async def handle_integrations(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "openai",
+                        "name": "OpenAI",
+                        "methods": [{"type": "key"}],
+                        "connections": [{"type": "credential", "id": "cred_1", "method": "key"}]
+                        if hub_mode["on"]
+                        else [],
+                    },
+                    {"id": "anthropic", "name": "Anthropic", "methods": [{"type": "key"}], "connections": []},
+                    {
+                        "id": "github-copilot",
+                        "name": "GitHub Copilot",
+                        "methods": [
+                            {"type": "env", "names": ["GITHUB_TOKEN"]},
+                            {
+                                "id": "device",
+                                "type": "oauth",
+                                "label": "Login with GitHub Copilot",
+                                "form": [{"key": "deploymentType", "required": True, "type": "string"}],
+                            },
+                        ],
+                        "connections": [],
+                    },
+                ]
+            }
+        )
+
+    async def handle_config(_req):
+        return web.json_response(
+            [
+                {
+                    "type": "document",
+                    "info": {
+                        "providers": {
+                            "openai-alias": {"integrationID": "openai", "settings": {"apiKey": "sk-alias"}}
+                        }
+                    },
+                }
+            ]
+        )
+
+    async def handle_credentials(_req):
+        return web.json_response({"data": [{"id": "cred_1", "integrationID": "openai"}]})
+
+    async def handle_oauth(req):
+        body = await req.json()
+        oauth_bodies.append(body)
+        return web.json_response(
+            {"data": {"attemptID": "att_1", "url": "https://github.com/login/device", "mode": "auto"}}
+        )
+
+    runner, base_url = await _start_mock_v2_server(
+        {
+            "routes": [
+                ("GET", "/api/model", handle_models),
+                ("GET", "/api/provider", handle_providers),
+                ("GET", "/api/integration", handle_integrations),
+                ("GET", "/api/config", handle_config),
+                ("GET", "/api/credential", handle_credentials),
+                ("POST", "/api/integration/{iid}/connect/oauth", handle_oauth),
+            ]
+        }
+    )
+    client = OpenCodeV2ServerClient(base_url=base_url, auth_secret="synth-secret", generation_id="ocg_test")
+    try:
+        # F7 + F8: Fresh Direct install surfaces all integrations, warms /api/model first,
+        # and does not mark unauthenticated public 'opencode' as connected.
+        gp = await client.get_providers()
+        assert call_order[:2] == ["/api/model", "/api/provider"]
+        ids = {p["id"] for p in gp["all"]}
+        assert {"opencode", "openai", "anthropic", "github-copilot"}.issubset(ids)
+        assert "opencode" not in gp["connected"]
+
+        # F7 Hub mode: hides avibe-*, retains native integrations + live connections,
+        # and preserves alias integrationID resolution for shared credential protection.
+        hub_mode["on"] = True
+        client._active_model_hub_provider_ids = lambda: ("avibe-openai-responses",)
+        gp_hub = await client.get_providers()
+        hub_ids = {p["id"] for p in gp_hub["all"]}
+        assert "avibe-openai-responses" not in hub_ids
+        assert "avibe-openai-responses" not in gp_hub["connected"]
+        assert "openai" in hub_ids and "openai" in gp_hub["connected"]
+
+        iid, siblings = await client._resolve_integration_id("openai-alias")
+        assert iid == "openai"
+        assert set(siblings) == {"openai", "openai-alias"}
+        with pytest.raises(OpenCodeSharedIntegrationError):
+            await client.remove_provider_auth("openai-alias")
+
+        # F9: Forward declared prompt_answers under V2 "answer" key, filtering undeclared keys.
+        oauth_res = await client.start_provider_oauth(
+            "github-copilot",
+            method=1,
+            prompt_answers={"deploymentType": "github.com", "undeclaredExtra": "ignored"},
+        )
+        assert oauth_res["attemptID"] == "att_1"
+        assert oauth_bodies[-1] == {"methodID": "device", "answer": {"deploymentType": "github.com"}}
+    finally:
+        await client.close_http_session()
+        await runner.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# F8: Direct picker proof for V1 & V2 config namespaces without relaxing checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disk_config", "server_config"),
+    [
+        (
+            {"provider": {"openai": {"options": {"apiKey": "sk-v1-key"}}}},
+            {"providers": {"openai": {"settings": {"apiKey": "sk-v1-key"}}}},
+        ),
+        (
+            {"providers": {"openai": {"settings": {"apiKey": "sk-v2-key"}}}},
+            {"providers": {"openai": {"settings": {"apiKey": "sk-v2-key"}}}},
+        ),
+    ],
+)
+async def test_f8_picker_inventory_accepts_v1_and_v2_config_namespaces_on_v2_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, disk_config: dict, server_config: dict
+) -> None:
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cwd = (tmp_path / "proj").resolve()
+    cwd.mkdir()
+    fake_bin = tmp_path / "opencode"
+    fake_bin.write_text("#!/bin/sh\necho opencode v2.0.32\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(disk_config), encoding="utf-8")
+
+    gen_id = "ocg_picker_v2"
+    expected_plugin = str(v2_generation_plugin_dir(generation_records_dir(), gen_id))
+    proof = picker_inventory.launch_proof(str(fake_bin), dict(os.environ))
+    assert proof is not None
+
+    class _FakeV2Server:
+        protocol = PROTOCOL_V2
+        generation_id = gen_id
+        picker_launch_proof = proof
+
+        def has_served_directory(self, directory: str) -> bool:
+            return directory == str(cwd)
+
+        async def direct_picker_get(self, endpoint: str, directory: str) -> dict:
+            if endpoint == "/path":
+                return {"directory": directory}
+            if endpoint == "/config":
+                return {
+                    **server_config,
+                    "plugins": [{"package": expected_plugin}],
+                    "policies": [{"action": "tool.use", "resource": "skill", "effect": "deny"}],
+                }
+            raise AssertionError(endpoint)
+
+        async def direct_picker_providers(self, _directory: str) -> list[dict]:
+            return [
+                {
+                    "id": "openai",
+                    "models": {"gpt-5": {"id": "gpt-5", "providerID": "openai", "name": "GPT-5"}},
+                }
+            ]
+
+    @asynccontextmanager
+    async def borrow():
+        yield _FakeV2Server()
+
+    controller = SimpleNamespace(agent_service=SimpleNamespace(agents={"opencode": SimpleNamespace(borrow_picker_server=borrow)}))
+    models = await picker_inventory.discover(controller, str(fake_bin), str(cwd))
+    assert [m.id for m in models] == ["openai/gpt-5"]
+
+
+def test_f8_picker_inventory_still_rejects_ambiguous_mixed_namespaces(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cwd = (tmp_path / "proj").resolve()
+    cwd.mkdir()
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "provider": {"openai": {"options": {"apiKey": "sk-1"}}},
+                "providers": {"anthropic": {"settings": {"apiKey": "sk-2"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="ambiguous native provider layers"):
+        picker_inventory._scope(str(cwd))
