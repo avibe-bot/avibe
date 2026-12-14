@@ -17,7 +17,7 @@ from config import paths
 from core.agent_core.harness.context import compaction_payload, memo_item
 from core.agent_core.harness.projection import context_view
 from core.agent_core.messages import ImageBlock, ThinkingBlock, ToolCallBlock, ToolResultMessage, UserMessage, text
-from core.handlers import context_rewrite as api
+from core.handlers import context_rewrite as api, restore_points as points_api
 from core.handlers.model_hub.pricing import PRICE_OVERRIDE_FILENAME
 from modules.agents.vibey.context_edit import conversation, plan
 from storage import context_rewrite as store, restore_points
@@ -49,7 +49,7 @@ async def request(host, sid, action="list", **payload):
 
 
 @pytest.mark.parametrize("role", ["member", "owner"])
-def test_owner_only_web_and_ipc_default_off_no_save(preview_host, session, engine, tmp_path, monkeypatch, role):
+def test_owner_only_web_and_ipc_default_off(preview_host, session, engine, tmp_path, monkeypatch, role):
     client, options = _client(tmp_path, role)
     base = f"/api/sessions/{session}/context-rewrite/"
     routes = [base + action for action in ("list", "detail", "preview-edit", "save")]
@@ -83,6 +83,7 @@ def test_owner_only_web_and_ipc_default_off_no_save(preview_host, session, engin
 
     monkeypatch.setattr(internal_client, "context_rewrite", send)
     assert asyncio.run(send({}))["code"] == "not_owner"
+    monkeypatch.setattr(points_api, "RESTORE_POINT_RETURN_ENABLED", True)
     response = client.post(routes[0], json={"limit": 1}, **options)
     assert response.status_code == 200, response.get_json()
     assert "no-store" in response.headers["Cache-Control"]
@@ -91,7 +92,18 @@ def test_owner_only_web_and_ipc_default_off_no_save(preview_host, session, engin
     assert client.post(routes[1], json={"id": item["id"]}, **options).get_json()["text"].startswith(item["preview"])
     body = {"changes": [{"op": "delete", "id": item["id"]}]}
     assert client.post(routes[2], json=body, **options).get_json()["code"] == "locked_block"
-    assert client.post(routes[3], json=body, **options).get_json()["code"] == "feature_off"
+    assert response.get_json()["save_enabled"] is False
+    assert client.post(routes[3], json=body, **options).get_json()["code"] == "invalid_payload"
+    build = AsyncMock(side_effect=AssertionError("save without restore points must not assemble a prompt"))
+    monkeypatch.setattr(preview_host.harness.agent, "list_system_blocks", build)
+    proposal = {"base_head": response.get_json()["base_head"],
+                "changes": [{"op": "insert", "before": None, "role": "user", "text": "new"}]}
+    refused = client.post(routes[3], json=proposal, **options)
+    assert refused.status_code == 409 and refused.get_json()["code"] == "needs_restore_points"
+    build.assert_not_called()
+    with monkeypatch.context() as dormant:
+        dormant.setattr(api, "CONTEXT_EDIT_ENABLED", False)
+        assert client.post(routes[3], json=body, **options).get_json()["code"] == "feature_off"
     assert client.put(SETTING, json={"enabled": False}, **options).get_json() == {"enabled": False}
     assert asyncio.run(request(preview_host, session))["code"] == "feature_off"
 

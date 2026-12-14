@@ -1,10 +1,9 @@
-"""End-to-end dormant editor save, synthetic SQLite and detached providers only."""
+"""End-to-end editor save, synthetic SQLite and detached providers only."""
 from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
 import json
-from pathlib import Path
 import threading
 from unittest.mock import AsyncMock
 
@@ -29,13 +28,13 @@ from tests.test_vibey_agent import _owner_settled, engine, session  # noqa: F401
 
 @pytest.fixture
 async def ready(editor, engine, session, transcript, monkeypatch):
+    monkeypatch.setattr(points_api, 'RESTORE_POINT_RETURN_ENABLED', True)
     await commit_input(editor)
     _owner_settled(engine, editor.request)
     turns = SessionTurnManager(editor.controller)
     turns._engine = engine
     turns._resume_post_terminal = AsyncMock()
     editor.controller.session_turns = turns
-    monkeypatch.setattr(api, 'CONTEXT_EDIT_ENABLED', True)
     return editor
 
 
@@ -52,22 +51,35 @@ async def save(host, sid, *changes, base=None):
     return await request(host, sid, 'save', base_head=base, changes=list(changes))
 
 
-async def back(host, sid, point, monkeypatch):
-    monkeypatch.setattr(points_api, 'RESTORE_POINT_RETURN_ENABLED', True)
+async def back(host, sid, point):
     return await points_api.handle(host.controller.session_turns, {
         'session_id': sid, 'action': 'return', 'payload': {'point_id': point, 'save_present': True},
         'language': 'en', 'caller': {'kind': 'local'},
     })
 
 
-async def test_dormant_owner_only_and_busy(editor, session, engine, transcript, monkeypatch):
-    if 'FLOOR_TAG: TBD' in (Path(__file__).parents[1] / 'docs/plans/vibey-context-rewrite.md').read_text():
-        assert api.CONTEXT_EDIT_ENABLED is False
+@pytest.mark.parametrize('edit, returning, allowed', [
+    (False, False, False), (False, True, False), (True, False, False), (True, True, True),
+])
+async def test_save_requires_both_release_gates(ready, session, engine, monkeypatch, edit, returning, allowed):
+    assert api.CONTEXT_EDIT_ENABLED is True
+    monkeypatch.setattr(api, 'CONTEXT_EDIT_ENABLED', edit)
+    monkeypatch.setattr(points_api, 'RESTORE_POINT_RETURN_ENABLED', returning)
     monkeypatch.setenv('CONTEXT_EDIT_ENABLED', 'true')
-    turns = editor.controller.session_turns
-    assert (await api.handle(turns, {'action': 'save'}))['code'] == 'not_owner'
-    assert (await save(editor, session, insert('a')))['code'] == 'feature_off'
-    monkeypatch.setattr(api, 'CONTEXT_EDIT_ENABLED', True)
+    assert (await api.handle(ready.controller.session_turns, {'action': 'save'}))['code'] == 'not_owner'
+    page = await request(ready, session)
+    assert page['restore_points_enabled'] is True and page['save_enabled'] is allowed
+    result = await save(ready, session, insert('a'), base=page['base_head'])
+    if allowed:
+        assert result['ok'] and (await back(ready, session, result['saved_point_id']))['ok']
+    else:
+        assert result == {'ok': False, 'code': 'feature_off'}
+        with engine.connect() as conn:
+            assert not restore_points.points(conn, session)
+
+
+async def test_enabled_payload_and_busy(editor, session, engine, transcript, monkeypatch):
+    monkeypatch.setattr(points_api, 'RESTORE_POINT_RETURN_ENABLED', True)
     assert (await request(editor, session, 'save'))['code'] == 'invalid_payload'
     assert (await save(editor, session, insert('a')))['code'] == 'busy'
     await commit_input(editor)
@@ -78,7 +90,7 @@ async def test_dormant_owner_only_and_busy(editor, session, engine, transcript, 
         assert not restore_points.points(conn, session)
 
 
-async def test_order_mask_and_round_trip(ready, engine, session, transcript, monkeypatch):
+async def test_order_mask_and_round_trip(ready, engine, session, transcript):
     first = (await _view(transcript, session)).units[0].lead.row_id
     answer = await transcript.append_response(session, assistant('answer retired'), final=True)
     other = await _turn(engine, transcript, session, 'middle')
@@ -118,11 +130,11 @@ async def test_order_mask_and_round_trip(ready, engine, session, transcript, mon
     recall = sql(engine, 'SELECT id, content_text FROM messages ORDER BY context_seq')
     assert [row['content_text'] for row in recall] == expected
     assert not {first, answer.row_id, other.row_id}.intersection(row['id'] for row in recall)
-    restored = await back(ready, session, result['saved_point_id'], monkeypatch)
+    restored = await back(ready, session, result['saved_point_id'])
     assert restored['ok'] and _capture(engine, session).id == before.id
     with engine.connect() as conn:
         assert 'context_edited' not in sessions.get_session(conn, session)
-    assert (await back(ready, session, restored['saved_point_id'], monkeypatch))['ok']
+    assert (await back(ready, session, restored['saved_point_id']))['ok']
     assert _capture(engine, session).id == current.id
 
 
@@ -141,7 +153,7 @@ async def test_system_target_refuses_entire_save_before_publication(ready, sessi
         assert not restore_points.points(conn, session)
 
 
-async def test_return_ignores_retired_field_after_verifying_format_one_body(ready, session, engine, monkeypatch):
+async def test_return_ignores_retired_field_after_verifying_format_one_body(ready, session, engine):
     # rc8 never enabled the writer. Even an unexpected field must not be
     # interpreted, activated, copied into another version or bypass the hash.
     before = _capture(engine, session)
@@ -154,7 +166,7 @@ async def test_return_ignores_retired_field_after_verifying_format_one_body(read
     assert 'overrides' not in context_versions.decode(extra.id, extra.body)[0]
     pid = _save(engine, session, version=extra)
     assert (await save(ready, session, insert('next')))['ok']
-    assert (await back(ready, session, pid, monkeypatch))['ok']
+    assert (await back(ready, session, pid))['ok']
     assert _capture(engine, session).body == before.body
     with engine.connect() as conn:
         assert all('overrides' not in json.loads(body) for body, in conn.exec_driver_sql(
@@ -166,7 +178,7 @@ async def test_return_ignores_retired_field_after_verifying_format_one_body(read
     ('openai', 'openai_responses', '{"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}', b'opaque'),
     ('google', 'google', 'b3BhcXVl', b'b3BhcXVl'),
 ])
-async def test_signed_wire(ready, engine, session, transcript, provider, protocol, signature, proof, monkeypatch):
+async def test_signed_wire(ready, engine, session, transcript, provider, protocol, signature, proof):
     origin = Origin(provider, protocol, 'fixture')
     endpoint = ModelEndpoint(protocol, 'http://model.invalid', origin.model, '', provider=provider)
 
@@ -206,7 +218,7 @@ async def test_signed_wire(ready, engine, session, transcript, provider, protoco
     actual = await wire(view.messages)
     assert actual == await wire(expected) and proof in actual and b'retired' not in actual
     assert 'retired' not in _capture(engine, session).body.decode()
-    assert (await back(ready, session, saved['saved_point_id'], monkeypatch))['ok']
+    assert (await back(ready, session, saved['saved_point_id']))['ok']
     assert await wire((await _view(transcript, session)).messages) == original
 
 
@@ -244,7 +256,7 @@ async def test_compaction_dependencies_and_fork(ready, engine, session, transcri
     assert 'retired memo' not in str((await _view(transcript, session)).messages)
 
 
-async def test_drop_memo_dependencies_and_replay_refusal(ready, engine, session, transcript, monkeypatch):
+async def test_drop_memo_dependencies_and_replay_refusal(ready, engine, session, transcript):
     from core.agent_core.harness.context import CarriedSkill, compaction_payload, memo_item, skill_candidates
 
     await _turn(engine, transcript, session, 'tail')
@@ -272,7 +284,7 @@ async def test_drop_memo_dependencies_and_replay_refusal(ready, engine, session,
     await _turn(engine, transcript, session, 'next')
     await _condense(transcript, session, 'after')
     assert b'obsolete' not in _capture(engine, session).body
-    assert (await back(ready, session, saved['saved_point_id'], monkeypatch))['ok']
+    assert (await back(ready, session, saved['saved_point_id']))['ok']
     assert (await _view(transcript, session)).opaque_refused == {('route', 'signature')}
 
 
@@ -397,6 +409,8 @@ async def test_stale_busy_gates_and_atomicity(ready, engine, session, transcript
         assert (await save(ready, session, insert('x'), base=base))['code'] == 'busy'
     with engine.begin() as conn:
         restore_points.set_enabled(conn, False)
+    page = await request(ready, session)
+    assert page['restore_points_enabled'] is False and page['save_enabled'] is False
     assert (await save(ready, session, insert('x'), base=base))['code'] == 'needs_restore_points'
     with engine.begin() as conn:
         restore_points.set_enabled(conn, True)
@@ -455,7 +469,7 @@ async def test_cancellation_holds_writer_until_commit(ready, engine, session, mo
         assert conn.exec_driver_sql("SELECT count(*) FROM messages WHERE content_text='once'").scalar() == 1
 
 
-async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, session, transcript, monkeypatch):
+async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, session, transcript):
     from storage import agent_activity_service as activity, agent_events_service
     from tests.test_tool_activity_projection import _mark, _trace
     from tests.test_vibey_agent import _turn as turn_id
@@ -497,7 +511,7 @@ async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, ses
         assert activity.get_turn_group(conn, session_id=session, group_id=original[0][0]['id']) is None
     for table in ('messages', 'session_turn_replies', 'session_turns', 'tool_calls', 'turns', 'agent_events'):
         assert 'removed' not in str(sql(engine, f'SELECT * FROM {table}'))
-    assert (await back(ready, session, saved['saved_point_id'], monkeypatch))['ok']
+    assert (await back(ready, session, saved['saved_point_id']))['ok']
     assert groups() == original
     # A rewrite moves the checkpoint to a synthetic interval. Earlier
     # condensed work and both its linked and Turn-only aliases still belong.
@@ -514,5 +528,5 @@ async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, ses
     doc, entries = restore_rc8.decode(version.id, version.body)
     assert doc['rewrite']['removed'] == [tail.row_id] and lead.row_id in doc['activity']
     assert doc['activity_events'] and context_view(entries).messages == (await _view(transcript, session)).messages
-    assert (await back(ready, session, edited['saved_point_id'], monkeypatch))['ok']
+    assert (await back(ready, session, edited['saved_point_id']))['ok']
     assert groups() == original

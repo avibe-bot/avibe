@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import logging
 
+from core.handlers import restore_points as points_api
 from core.handlers.request_preview import require_preview_owner
 from core.handlers.restore_points import _estimate, _fenced
 from modules.agents.vibey.context_edit import Block, conversation, plan
 from modules.agents.vibey.context_save import base_head, save
-from storage import context_rewrite as store
+from storage import context_rewrite as store, restore_points
 from storage.context_versions import PointError
 from vibe.authorization import InstanceAuthorizationError
 
@@ -15,7 +16,12 @@ logger = logging.getLogger(__name__)
 
 # Release gate. No instance override. Requires the provider matrix and
 # FLOOR_TAG in docs/plans/vibey-context-rewrite.md before activation.
-CONTEXT_EDIT_ENABLED = False
+CONTEXT_EDIT_ENABLED = True
+
+
+def _save_released() -> bool:
+    # The automatic before-edit point must be usable, even after a Return rollback.
+    return CONTEXT_EDIT_ENABLED and points_api.RESTORE_POINT_RETURN_ENABLED
 
 
 def _page(blocks, payload):
@@ -49,7 +55,7 @@ def _read(engine, sid, expected, system, action, payload):
     if "base_head" in payload and payload["base_head"] != base:
         raise PointError("stale_head")
     result = {"base_head": base, "version_id": version_id, "restore_points_enabled": points,
-              "save_enabled": CONTEXT_EDIT_ENABLED and points}
+              "save_enabled": _save_released() and points}
     history = conversation(view)
     if action == "preview-edit":
         proposal = plan(system, history, payload.get("changes"))
@@ -76,7 +82,7 @@ async def handle(manager, data: dict) -> dict:
     try:
         require_preview_owner(data.get("caller"))
         action, sid, payload = data.get("action"), data.get("session_id"), data.get("payload")
-        if action == "save" and not CONTEXT_EDIT_ENABLED:
+        if action == "save" and not _save_released():
             raise PointError("feature_off")
         fields = {"list": {"query", "offset", "limit"}, "detail": {"id"}, "preview-edit": {"changes"},
                   "save": {"changes"}}
@@ -92,7 +98,10 @@ async def handle(manager, data: dict) -> dict:
         def start():
             with engine.connect() as conn:
                 conn.exec_driver_sql("BEGIN")
-                return store.head(conn, sid)
+                head = store.head(conn, sid)
+                if action == "save" and not restore_points.enabled(conn):
+                    raise PointError("needs_restore_points")
+                return head
 
         expected = await manager._run_off_loop(start)
         adapter = manager.controller.agent_service.agents.get("vibey")

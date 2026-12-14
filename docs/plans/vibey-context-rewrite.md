@@ -92,7 +92,7 @@ never consume a queue, run hooks, resolve credentials, publish a capsule,
 export an artifact or call a provider. An open tool batch returns `busy`.
 
 All three return `ok`, `base_head`, `version_id` (active base, null if none)
-and `restore_points_enabled`, plus `save_enabled` (both gates open). Send `base_head` back on later reads to detect
+and `restore_points_enabled`, plus `save_enabled` (the shared Save predicate: both release constants and restore points). Send `base_head` back on later reads to detect
 movement across pages, detail and preview. It binds the Session, physical
 head, carry and display revisions, active base, selected prefix and route.
 The controller checks the head across detached assembly. A stale read fails
@@ -141,15 +141,19 @@ as text loses the secondary representation of the old result.
 `tests/test_context_rewrite.py` exercises Owner and IPC gates, active-base
 membership, privacy, order, cost, locked system rows and races.
 
-## Fenced save (dormant)
+## Fenced save
 
-FLOOR_TAG: TBD
+FLOOR_TAG: gh-v3.2.13rc8
 
 `POST .../context-rewrite/save` requires exactly `{base_head, changes}`.
-Owner checks precede the internal
-`CONTEXT_EDIT_ENABLED = False` gate (`feature_off`, no instance override).
+Owner checks precede one shared Save predicate that
+requires both internal release constants, `CONTEXT_EDIT_ENABLED` and the
+return gate `RESTORE_POINT_RETURN_ENABLED` (`feature_off` while either is
+`False`; no instance override). It applies at read and at admission, so
+reverting Return also blocks Save.
 The editor setting and [restore points](vibey-restore-points.md) must both
-be on (`needs_restore_points` if the latter is off). Revalidate the proposal
+be on; `needs_restore_points` (if the latter is off) is returned before
+prompt assembly and the fence, and the transaction rechecks it. Revalidate the proposal
 against the detached capture, not a client preview. The same admission fence,
 non-waiting adapter lock, cancellation shield, queue hand-off and cache
 invalidation as return apply. Running Turns, recovery and open calls are
@@ -185,13 +189,11 @@ wire replay, restore, interruptions, budget rollback, forks, condensation,
 chat, guarded recall and Activity. It does **not** establish that a provider
 will answer after an edit.
 
-## Release gate: Save stays off
+## Release gate: Save activation (held)
 
-The release lead replaces `TBD` above with the exact tag **only after** the
-first release containing the complete reader has been published (an RC counts).
-Use the published tag verbatim (`gh-v3.x.yrcN` or `v3.x.y`). **Release lead:
-if `FLOOR_TAG` is `TBD` or the published tag does not exist, refuse to cut
-any candidate with `CONTEXT_EDIT_ENABLED = True`.**
+`FLOOR_TAG` is the published `gh-v3.2.13rc8` (the first release with the
+complete reader). **Release lead: do not merge or cut anything with
+`CONTEXT_EDIT_ENABLED = True` until the merge requirements below are met.**
 
 Verify the published wheel reads the edited base, memo, display and
 recall masks, and protects active and fork roots during maintenance. A merged
@@ -201,29 +203,33 @@ home with an edit, never roll back below the later of the two. An older binary
 can expose hidden rows or collect a version still in use.
 Turning the setting off does not undo a save or make that downgrade safe.
 
-**Before opening the flip PR or cutting a candidate containing it**, require
-all of the following: the published tag, the floor proof, 15 real-provider
-answers on the dormant wheel with `--simulate-flip`, and **both the designer's
-and the owner's approval of the editor frames**. Record evidence here first.
-The simulation enables Save for the test; it does not simulate provider calls.
+**Before merging the flip PR**, require all of the following: the floor proof,
+the dormant real-provider answers recorded below (`--simulate-flip`), **both
+the designer's and the owner's approval of the editor frames**, and Product's
+and the release lead's clearance. Record evidence here first. The simulation
+patches only `CONTEXT_EDIT_ENABLED`; a build with the shared predicate also
+needs Return on to simulate Edit. Earlier historical probes are unaffected.
+It does not simulate provider calls. Merging does
+not ship it: the flip and enabled-matrix proofs are required before shipping,
+not before cutting a candidate.
 
-For a **later release**, a separate one-line PR changes only
-`CONTEXT_EDIT_ENABLED` in `core/handlers/context_rewrite.py` from `False` to
-`True`. No instance override; no change to the return gate or compatibility
-epoch. **Before shipping**, require the flip proof and a second set of 15
-answers on the enabled candidate **without** `--simulate-flip`. Stop the
+Merge #5415 (Return enabled) first. The flip sets `CONTEXT_EDIT_ENABLED = True`
+in `core/handlers/context_rewrite.py` and requires Return as described above.
+The compatibility epoch is unchanged. **Before shipping the enabled candidate**, require the flip proof and the enabled
+matrix (Claude and GPT) on that candidate **without** `--simulate-flip`. Stop the
 release if any proof is missing or the candidate fails.
 
-- **Floor proof — pending.** In a disposable guest, use the dormant candidate
+- **Floor proof — pending:** rc8 must open and read a database written with an
+  edit by the candidate. In a disposable guest, use the dormant candidate
   with the test-only simulation below. Open an edited fixture in the published
-  floor wheel. Compare ordered displayed and model messages, edited markers,
+  `gh-v3.2.13rc8` wheel. Compare ordered displayed and model messages, edited markers,
   saved point, active version and prepared bytes against the pre-rollback cut.
   Check the old text stays out of chat, search and guarded recall. Complete a
   Turn and tick maintenance: the active base and prior point must still resolve
   to the same body hashes, even with Save off. Include a separate fixture with
   a memo; the provider matrix covers conversation only.
-- **Flip proof — pending.** Upgrade a fresh floor home to the enabled candidate,
-  save once without simulation, use the launcher to roll back to the floor,
+- **Flip proof — pending:** upgrade a fresh `gh-v3.2.13rc8` home to the enabled candidate,
+  save once without simulation, use the launcher to roll back to rc8,
   repeat the floor checks, then re-upgrade and verify the resulting history.
   Rerun the matrix without simulation. Record versions, commits, wheel SHA-256s,
   ordered message IDs, boundary ID and sequence, point and version IDs, and
@@ -241,7 +247,9 @@ Match the probe checkout to the wheel **before** creating the guest:
 
 - **Published `3.2.13rc8` wheel:** use the script and fixtures at
   `f8732333e3e17869c3664b96b82260963219cd36` (pre-retirement). Its Save
-  request contains the extra boolean required by that wheel.
+  request contains the extra boolean required by that wheel. The filtered
+  rerun (`--case`) used that script plus a reviewed backport of the
+  containment check in step 5.
 - **rc9 and later:** use this script from the matching candidate checkout.
   It sends only the conversation changes and base head. It refuses rc8.
 
@@ -278,7 +286,7 @@ Match the probe checkout to the wheel **before** creating the guest:
 3. Confirm the approved HTTPS endpoint, protocol and model for each route
    with the release lead. Use direct protocol bases, including any API version
    prefix but not the operation suffix: Claude → Messages (`/messages`), GPT →
-   Responses (`/responses`), Gemini → Google (`/models/MODEL:streamGenerateContent`).
+   Responses (`/responses`). Gemini (Google) is not part of this gate.
    Select reasoning-capable models. Pass `--reasoning-effort` with a supported
    `low` (default), `medium` or `high` value and record it. No aliases routing
    to a different family, fallbacks or mock endpoints.
@@ -291,8 +299,8 @@ Match the probe checkout to the wheel **before** creating the guest:
    (`credential`, before any POST) blocks the run; it must be 12–4096 printable
    ASCII characters without spaces and absent from the command line.
 4. Run once per route, in order, checking the exit code and all five rows
-   **before starting another route**. Replace `ROUTE` with `claude`, `gpt`,
-   then `gemini`; use each route's own `MODEL` and `HTTPS_BASE`. `SHA` is the
+   **before starting another route**. Replace `ROUTE` with `claude`,
+   then `gpt`; use each route's own `MODEL` and `HTTPS_BASE`. `SHA` is the
    40-character checkout commit; `VERSION` is the installed distribution version.
    This is the guest command inside the lead's delivery procedure; the exact
    credentialed command stays private. Use distinct output files per route
@@ -310,10 +318,12 @@ Match the probe checkout to the wheel **before** creating the guest:
    route and simulation flag first, then a `route`, `case`, `status: ANSWER`
    and `wire_sha256` per success. On failure look for `status: STOP`, `stage`
    and, if known, `case`. Early refusals have no fixture. The probe suppresses
-   diagnostics on stderr; treat unexpected output as a failure.
+   diagnostics on stderr; treat unexpected output as a failure. With `--case`,
+   the final line is not JSON: `filtered cases=<list>`. That run is not a full
+   matrix.
 
    Each invocation creates a private fixture under `/tmp` and five independent
-   Sessions. `--simulate-flip` first verifies the shipped refusal, then patches
+   Sessions. `--simulate-flip` (dormant only) first verifies the shipped refusal, then patches
    only the in-process Save handler for the single save in each case. Omit it
    for the enabled candidate. Neither the wheel nor a service is changed.
    The probe lists, inspects, previews and saves, checks the automatic point,
@@ -328,6 +338,8 @@ Match the probe checkout to the wheel **before** creating the guest:
    lead from provider or relay logs that all seven POSTs reached the agreed
    model. Record the confirmation per route; argument labels are not evidence.
    Each `ANSWER` requires one completed edited POST with `stop_reason == "stop"`.
+   This **containment** rule is what counts. An earlier probe required the bare
+   nonce to match the whole answer (**strict**).
    The visible answer must contain the random code (nonce), omit the pre-edit
    marker and be at most 512 characters including whitespace. Thinking does
    not count. Prose around the code is fine: the fresh code appears exactly
@@ -350,7 +362,7 @@ Match the probe checkout to the wheel **before** creating the guest:
    is accepted, check the hold, release it and delete only this disposable
    worktree using the runner. Confirm deletion with `reconcile`.
 
-### Outcome record — not run
+### Outcome record
 
 Copy this header into the **private** release record for each route and mode.
 Keep full wire digests and the evidence files there. Never paste requests,
@@ -362,12 +374,19 @@ answers, private paths or provider logs into this plan.
 
 In the public table record only `ANSWER` with the first 12 hex digits of the
 edited wire SHA-256, `STOP` with its stage, or `not run`. Dormant uses
-`--simulate-flip`; enabled omits it. Both require real providers.
+`--simulate-flip`; enabled omits it. Both require real providers. Gemini is
+**not shown**: the relay has no Google-native route. Gemini is excluded from this
+gate; the first edited context in a Gemini Session is its first real run.
 
-| Saved change | Dormant Claude | Dormant GPT | Dormant Gemini | Enabled Claude | Enabled GPT | Enabled Gemini |
-| --- | --- | --- | --- | --- | --- | --- |
-| Delete a middle unit | pending | pending | pending | pending | pending | pending |
-| Edit assistant text; drop reasoning | pending | pending | pending | pending | pending | pending |
-| Insert the first user message | pending | pending | pending | pending | pending | pending |
-| Insert adjacent assistant messages | pending | pending | pending | pending | pending | pending |
-| Edit the result of a tool pair | pending | pending | pending | pending | pending | pending |
+Dormant results below are mixed, not one clean sweep. GPT: all five cases
+strict. Claude: delete-middle passed strict; the strict probe then stopped at
+edit-assistant. The four remaining cases (including edit-assistant) later
+passed containment in a separately approved filtered rerun.
+
+| Saved change | Dormant Claude | Dormant GPT | Enabled Claude | Enabled GPT |
+| --- | --- | --- | --- | --- |
+| Delete a middle unit | ANSWER `28c930d661a0` | ANSWER `c3a306ed964a` | pending | pending |
+| Edit assistant text; drop reasoning | STOP at answer, then ANSWER `3770c8612be8` | ANSWER `05020a059e60` | pending | pending |
+| Insert the first user message | ANSWER `ae56911b7688` | ANSWER `48644a4fabcc` | pending | pending |
+| Insert adjacent assistant messages | ANSWER `2351800bb8f7` | ANSWER `3a1867f03e91` | pending | pending |
+| Edit the result of a tool pair | ANSWER `b7b7cf816a4a` | ANSWER `dfa40fb0a2f6` | pending | pending |

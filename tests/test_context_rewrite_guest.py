@@ -1,4 +1,4 @@
-"""The dormant Save tests don't cover the standalone proof's admission, egress or verdict."""
+"""Standalone Save proof admission, egress and verdict for both release states."""
 from __future__ import annotations
 
 import ast
@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from core.handlers import context_rewrite as api
+from core.handlers import context_rewrite as api, restore_points as points_api
 from scripts import context_rewrite_guest as proof
 from tests.agent_core.ai.test_hosted_pause_turn import _response, _text, _thinking
 from tests.test_vibey_agent import engine  # noqa: F401
@@ -22,7 +22,7 @@ from tests.test_vibey_agent import engine  # noqa: F401
 COMMIT = 'a' * 40
 KEY = 'synthetic-key-12345'
 ARGS = ['--owner', 'qa', '--commit', COMMIT, '--base-url', 'https://example.invalid/test',
-        '--model', 'test', '--version', '1', '--simulate-flip']
+        '--model', 'test', '--version', '1']
 
 
 @pytest.mark.parametrize('flags,extra,fail', [
@@ -150,6 +150,12 @@ def test_live_guest_and_clean_runner_identity_are_both_required(tmp_path, monkey
         proof.guard(args)
 
 
+@pytest.fixture(autouse=True)
+def return_enabled(monkeypatch):
+    # Exercise the combined release even before the independent Return flip lands.
+    monkeypatch.setattr(points_api, 'RESTORE_POINT_RETURN_ENABLED', True)
+
+
 def stream(route, code):
     if route == 'claude':
         frames = _text(code) if code else [
@@ -180,11 +186,15 @@ def stream(route, code):
     return 'data: ' + json.dumps(event) + '\n\n'
 
 
+@pytest.mark.parametrize('simulate', [False, True])
 @pytest.mark.parametrize('route', ['claude', 'gpt', 'gemini'])
-async def test_actual_adapter_post_and_answer_for_each_saved_case(engine, tmp_path, monkeypatch, route):
+async def test_actual_adapter_post_and_answer_for_each_saved_case(engine, tmp_path, monkeypatch, route, simulate):
     # Fake only HTTP: a preview instead of a POST, wrong wire, lost tool signature,
     # damaged point, or missing answer must not qualify as a completed matrix.
-    args = proof.options(['--route', route, *ARGS, '--reasoning-effort', 'high'])
+    if simulate:
+        monkeypatch.setattr(api, 'CONTEXT_EDIT_ENABLED', False)
+    extra = ['--simulate-flip'] if simulate else []
+    args = proof.options(['--route', route, *ARGS, *extra, '--reasoning-effort', 'high'])
     args.model = {'claude': 'claude-opus-4-6', 'gpt': 'gpt-5', 'gemini': 'gemini-3-pro'}[route]
     posts, results, errors = [], [], []
 
@@ -206,7 +216,7 @@ async def test_actual_adapter_post_and_answer_for_each_saved_case(engine, tmp_pa
     assert not errors and len(posts) == 7
     assert [row['case'] for row in results] == ['delete-middle', 'edit-assistant', 'insert-first', 'adjacent', 'edit-result']
     assert all(row['status'] == 'ANSWER' and row['route'] == route for row in results)
-    assert KEY not in json.dumps(results) and api.CONTEXT_EDIT_ENABLED is False
+    assert KEY not in json.dumps(results) and api.CONTEXT_EDIT_ENABLED is (not simulate)
     assert b'fixture-private' not in posts[2].content and b'retired-4173' not in posts[0].content
     signature = {'claude': b'signed-by-opus', 'gpt': b'encrypted-proof', 'gemini': b'dGVzdA=='}[route]
     effort = {'claude': b'"thinking"', 'gpt': b'reasoning.encrypted_content', 'gemini': b'thinkingConfig'}[route]
@@ -266,7 +276,7 @@ async def test_first_failure_stops_before_next_case(engine, tmp_path, monkeypatc
     if failure in ('empty', 'wrong'):
         fields.update(stop_reason='stop', answer_len=0 if failure == 'empty' else 9, nonce_in_answer=False)
     assert proof.failure_fields(caught.value) == fields
-    assert not results and api.CONTEXT_EDIT_ENABLED is False
+    assert not results and api.CONTEXT_EDIT_ENABLED is True
     assert stages[-1] == {'damage': 'integrity', 'unsigned': 'seed', 'truncated': 'seed'}.get(failure, 'answer')
     assert len(posts) == (0 if failure in ('damage', 'private') else 1)
 
