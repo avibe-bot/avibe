@@ -84,6 +84,7 @@ from vibe.codex_config import (
     MANAGED_PROVIDER_ID,
     codex_credential_identity,
 )
+from vibe.codex_launch_environment import codex_interpreter_path_fallback
 from vibe.codex_launch_failure import CodexLaunchError
 from vibe.desktop_backends import desktop_backend_subprocess_environment
 from modules.agents.catalog import display_name_for_backend
@@ -3234,7 +3235,11 @@ class CodexAgent(BaseAgent):
             binary,
             base_env,
         )
-        return managed if managed is not None else base_env
+        env = dict(managed if managed is not None else base_env)
+        fallback_path = codex_interpreter_path_fallback(binary, env)
+        if fallback_path is not None:
+            env["PATH"] = fallback_path
+        return env
 
     async def _start_thread(
         self,

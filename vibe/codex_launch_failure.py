@@ -19,16 +19,22 @@ from core.watch_worker import decode_watch_worker_spawn_errno
 CLI_NOT_FOUND = "cli_not_found"
 INSTALL_INCOMPLETE = "install_incomplete"
 PERMISSION_DENIED = "permission_denied"
+NODE_NOT_FOUND = "node_not_found"
+BUN_NOT_FOUND = "bun_not_found"
 
 _COPY_KEYS = {
     CLI_NOT_FOUND: "error.codexCliNotFound",
     INSTALL_INCOMPLETE: "error.codexCliInstallIncomplete",
     PERMISSION_DENIED: "error.codexCliPermissionDenied",
+    NODE_NOT_FOUND: "error.codexCliNodeNotFound",
+    BUN_NOT_FOUND: "error.codexCliBunNotFound",
 }
 _DIAGNOSTICS = {
     CLI_NOT_FOUND: "Codex CLI executable was not found",
     INSTALL_INCOMPLETE: "Codex CLI installation is incomplete",
     PERMISSION_DENIED: "Codex CLI is not permitted to run",
+    NODE_NOT_FOUND: "Codex CLI requires Node.js, but node was not found on PATH",
+    BUN_NOT_FOUND: "Codex CLI requires Bun, but bun was not found on PATH",
 }
 
 # The npm launcher's own report that its platform package, or in newer
@@ -40,6 +46,11 @@ _MISSING_PLATFORM_PACKAGE = re.compile(
 # missing, or any launcher one that is not executable.
 _NATIVE_SPAWN_FAILURE = re.compile(
     r"^Error: spawn .+ (?P<code>ENOENT|EACCES)$", re.MULTILINE
+)
+_ENV_SHEBANG_FAILURE = re.compile(
+    r"^(?:\S*/)?env: [\"'‘’]?(?P<interpreter>node|bun)[\"'‘’]?: "
+    r"(?:No such file or directory|not found)$",
+    re.MULTILINE,
 )
 
 
@@ -82,6 +93,13 @@ def launch_failure_from_stderr(stderr: str) -> str | None:
     if spawn_errno is not None:
         return launch_failure_from_errno(spawn_errno)
     text = stderr.replace("\r\n", "\n")
+    env_failure = _ENV_SHEBANG_FAILURE.search(text)
+    if env_failure is not None:
+        return (
+            NODE_NOT_FOUND
+            if env_failure.group("interpreter") == "node"
+            else BUN_NOT_FOUND
+        )
     if _MISSING_PLATFORM_PACKAGE.search(text):
         return INSTALL_INCOMPLETE
     spawn = _NATIVE_SPAWN_FAILURE.search(text)

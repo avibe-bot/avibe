@@ -774,6 +774,8 @@
     "codexCliInstallIncomplete": "Codex 安装不完整，缺少 Codex CLI 的部分文件，因此无法启动。仅重试无法解决。请重新安装 Codex，然后重试这条输入。",
     "codexCliPermissionDenied": "系统不允许运行 Codex CLI，因此 Codex 无法启动。仅重试无法解决。请让 Codex CLI 可以执行，或重新安装 Codex，然后重试这条输入。",
     "codexCliNotFound": "找不到 Codex CLI，因此 Codex 无法启动。请在设置的“后端”页面安装 Codex 或设置其 CLI 路径，然后重试这条输入。",
+    "codexCliNodeNotFound": "Codex 启动器需要 Node.js，但 Runtime 的 PATH 中找不到 node，因此 Codex 无法启动。请安装 Node.js 或让 PATH 可以找到它，然后重试这条输入。",
+    "codexCliBunNotFound": "Codex 启动器需要 Bun，但 Runtime 的 PATH 中找不到 bun，因此 Codex 无法启动。请安装 Bun 或让 PATH 可以找到它，然后重试这条输入。",
     "agentRuntimeRetired": "{agent} 已关闭或 Avibe 正在停止，这条消息没有开始执行。请在 {agent} 启用后重新发送。",
     "antigravityAuthRequired": "Antigravity 需要登录：{detail}",
     "antigravityVerificationRequired": "Antigravity 账号还需要在 Google 完成一次验证。请在终端运行一次 `agy`，按提示完成后再重试。\n\n{detail}",
