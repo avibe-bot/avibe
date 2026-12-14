@@ -40,6 +40,7 @@ _GRANTS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "opencode": "OPENCODE_API_KEY",
+    "opencode-go": "OPENCODE_API_KEY",
 }
 _FILTERS = ("enabled_providers", "disabled_providers")
 _MODEL_CONFIG = ("provider", *_FILTERS)

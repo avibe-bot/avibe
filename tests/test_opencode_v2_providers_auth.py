@@ -540,3 +540,67 @@ def test_f8_picker_inventory_still_rejects_ambiguous_mixed_namespaces(
     )
     with pytest.raises(ValueError, match="ambiguous native provider layers"):
         picker_inventory._scope(str(cwd))
+
+
+def test_f10_atomic_config_write_preserves_old_file_on_failure_and_keeps_symlink_and_0600(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import config.atomic_io as atomic_io
+
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=False)
+    real_target = tmp_path / "dotfiles" / "opencode.json"
+    real_target.parent.mkdir(parents=True, exist_ok=True)
+    initial_doc = {"provider": {"anthropic": {"options": {"apiKey": "sk-keep"}}}}
+    real_target.write_text(json.dumps(initial_doc, indent=2) + "\n", encoding="utf-8")
+
+    link_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    link_path.symlink_to(real_target)
+
+    # Atomic write through symlink updates real target, preserves symlink, and enforces 0600.
+    opencode_config.upsert_opencode_provider_auth_settings(
+        "openai", api_key="sk-new", base_url="https://relay.example/v1"
+    )
+    assert link_path.is_symlink()
+    assert link_path.resolve() == real_target.resolve()
+    assert (real_target.stat().st_mode & 0o777) == 0o600
+    saved = json.loads(real_target.read_text(encoding="utf-8"))
+    assert saved["provider"]["openai"]["options"] == {
+        "apiKey": "sk-new",
+        "baseURL": "https://relay.example/v1",
+    }
+    assert saved["provider"]["anthropic"]["options"]["apiKey"] == "sk-keep"
+
+    # A failure at replace_snapshot leaves the previous file intact with no temp files left behind.
+    monkeypatch.setattr(
+        atomic_io,
+        "replace_snapshot",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("simulated atomic replace failure")),
+    )
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        opencode_config.upsert_opencode_provider_auth_settings(
+            "openai", api_key="sk-truncated", base_url="https://broken.example/v1"
+        )
+    after_fail = json.loads(real_target.read_text(encoding="utf-8"))
+    assert after_fail == saved
+    assert list(real_target.parent.glob("*.tmp")) == []
+
+
+def test_f8_picker_inventory_attributes_opencode_go_only_when_opencode_api_key_is_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cwd = (tmp_path / "proj").resolve()
+    cwd.mkdir()
+
+    # Without OPENCODE_API_KEY: only openai is in scope, opencode-go is NOT granted.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    scope_without = picker_inventory._scope(str(cwd))
+    assert set(scope_without.providers) == {"openai"}
+
+    # With OPENCODE_API_KEY: both opencode and opencode-go are attributed to OPENCODE_API_KEY.
+    monkeypatch.setenv("OPENCODE_API_KEY", "sk-opencode-shared")
+    scope_with = picker_inventory._scope(str(cwd))
+    assert set(scope_with.providers) == {"openai", "opencode", "opencode-go"}
+    assert scope_with.providers["opencode"] == scope_with.providers["opencode-go"]
