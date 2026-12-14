@@ -27,6 +27,8 @@ Never run these scripts on a live desktop. Run them **inside the isolated macOS 
    - If the guest SSH session does not have macOS Accessibility permission (or `AVIBE_GATE_QUIT_MODE=manual`), the scripts fail cleanly with `accessibility_unavailable` instead of inventing a `kill`/`pkill` workaround; in that case the Quit ("Keep Runtime") dialog step stays with the Agent.
 6. **Private-network block/lift hook (for check 5):** either `AVIBE_GATE_NET_BLOCK_CMD` and `AVIBE_GATE_NET_LIFT_CMD` (pointing to the guest's `pfctl` anchor helper), or `AVIBE_GATE_USE_PFCTL=1` with passwordless `sudo -n pfctl` permission for the configured anchor (`AVIBE_GATE_PF_ANCHOR`).
 
+Check 5 assumes the default `~/.avibe/logs/vibe_ui.log` belongs to the guest's own instance. It records the selected family and scope, not the peer IP. Because `scope=local` can include a public peer on the same network, the built-in block also requires `ifconfig -a` to show at least one non-loopback prefix in that family and all such prefixes to fall wholly within the blocked ranges. For a different or copied log, mixed or public prefixes, or uncertain coverage, set both `AVIBE_GATE_NET_BLOCK_CMD` and `AVIBE_GATE_NET_LIFT_CMD` to block and restore the actual path.
+
 ## Environment Variables
 
 No hostnames, IPs, account names, passwords, tunnel IDs, or team IDs live in the repository. Pass guest-specific paths and hooks through environment variables:

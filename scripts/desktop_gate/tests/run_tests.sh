@@ -26,7 +26,7 @@ if command -v shellcheck >/dev/null 2>&1; then
   fi
 fi
 
-if ! "${PYTHON_BIN}" -m py_compile "${GATE_DIR}/gate_parse.py" "${TEST_DIR}/test_gate_parse.py"; then
+if ! "${PYTHON_BIN}" -m py_compile "${GATE_DIR}/gate_parse.py" "${TEST_DIR}"/test_*.py; then
   status=1
 fi
 

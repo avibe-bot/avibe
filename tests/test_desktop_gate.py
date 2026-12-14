@@ -17,3 +17,4 @@ from test_gate_parse import (  # noqa: E402, F401
     TestStderrParser,
     TestVibeUiLogAndDirectStatus,
 )
+from test_link_recovery import TestLinkRecovery  # noqa: E402, F401
