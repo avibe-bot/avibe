@@ -27,6 +27,7 @@ internal class InstanceWebView(
 ) {
     val view = WebView(context)
     private var committedOrigin: WebOrigin? = null
+    private var visitedAuthentication = false
     private var destroyed = false
     private var rendererGone = false
     private var pendingBack: Any? = null
@@ -59,7 +60,11 @@ internal class InstanceWebView(
                 val url = request.url.toString()
                 if (!request.isForMainFrame) return !isFrameUrl(request.url)
                 return when (policy.destination(url)) {
-                    Destination.INSTANCE, Destination.AUTHENTICATION -> false
+                    Destination.INSTANCE -> false
+                    Destination.AUTHENTICATION -> {
+                        visitedAuthentication = true
+                        false
+                    }
                     Destination.EXTERNAL -> {
                         if (request.hasGesture() && committedOrigin != null) openExternal(url)
                         true
@@ -88,12 +93,19 @@ internal class InstanceWebView(
                 committedOrigin = null
                 pendingBack = null
                 bridge.clearDocument()
+                if (policy.destination(url) == Destination.AUTHENTICATION) visitedAuthentication = true
                 if (!policy.isEmbedded(url)) fail()
             }
 
             override fun onPageCommitVisible(view: WebView, url: String) {
                 if (policy.isEmbedded(url)) {
                     committedOrigin = WebOrigin.fromUrl(url)
+                    if (committedOrigin == origin && visitedAuthentication) {
+                        visitedAuthentication = false
+                        // The instance callback wrote to WebView's cookie store.
+                        // Persist it before the user can leave and kill the app.
+                        CookieManager.getInstance().flush()
+                    }
                 } else {
                     fail()
                 }
@@ -158,6 +170,7 @@ internal class InstanceWebView(
     fun background() {
         if (committedOrigin == origin) bridge.emit("app.background")
         view.onPause()
+        CookieManager.getInstance().flush()
     }
 
     fun close() {
