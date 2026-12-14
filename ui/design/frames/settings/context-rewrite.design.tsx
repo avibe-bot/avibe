@@ -671,7 +671,7 @@ const designFrames: FrameSpec[] = frames([
     themes: ['light'],
     status: 'shipped',
     route: `/settings/experimental/source-filter/context/${BOT_SESSION_ID}`,
-    fixtures: editorFixtures(DETAIL_ASSISTANT, { botConversation: true }),
+    fixtures: editorFixtures(DETAIL_ASSISTANT, { botConversation: true, restorePointsEnabled: true, saveEnabled: true }),
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
       <ContextRewritePage defaultSelectedId="blk_a1" />,
@@ -729,7 +729,7 @@ const designFrames: FrameSpec[] = frames([
     themes: ['light'],
     status: 'shipped',
     route: `/settings/experimental/source-filter/context/${BOT_SESSION_ID}`,
-    fixtures: editorFixtures(DETAIL_ASSISTANT, { botConversation: true }),
+    fixtures: editorFixtures(DETAIL_ASSISTANT, { botConversation: true, restorePointsEnabled: true, saveEnabled: true }),
     render: settingsPage(
       'experimental/source-filter/context/:sessionId',
       <ContextRewritePage />,
