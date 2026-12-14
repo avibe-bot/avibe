@@ -300,6 +300,7 @@ async def seed(case, client, endpoint, effort, code):
         expected = [original[0], *original[2:]]
         edit = ('delete', 1, None)
     elif case == 'edit-assistant':
+        question = user('What is the last "Code:" value in the conversation? Reply with only the code')
         # Keep a real signed reply alongside the one whose reasoning Save must drop.
         task = user('Compute 137 times 83 plus 29 times 41. Reply with just the integer, no separators.')
         kept, _ = await send(client, endpoint, effort, [task], ())

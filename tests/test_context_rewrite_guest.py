@@ -212,6 +212,13 @@ async def test_actual_adapter_post_and_answer_for_each_saved_case(engine, tmp_pa
     effort = {'claude': b'"thinking"', 'gpt': b'reasoning.encrypted_content', 'gemini': b'thinkingConfig'}[route]
     assert all(effort in p.content for p in posts)
     assert all(signature in p.content for p in (posts[2], posts[-1]))
+    old = json.dumps('What is the last code in the conversation? Reply with only the code, no punctuation.').encode()
+    labeled = json.dumps('What is the last "Code:" value in the conversation? Reply with only the code').encode()
+    assert [i for i, p in enumerate(posts) if labeled in p.content] == [2]
+    assert [i for i, p in enumerate(posts) if old in p.content] == [0, 3, 4]
+    # The tool case has no trailing question; the instruction precedes the call.
+    tool = b'Call fixture_lookup once with no arguments. After its result, reply with only the code, no punctuation.'
+    assert all(tool in p.content for p in posts[5:])
 
 
 @pytest.mark.parametrize('failure,expected', [
