@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -680,6 +681,57 @@ def _cmd_parse_stderr(args: argparse.Namespace) -> int:
     return 0
 
 
+# Keep in sync with the fixed destination rules in gate_block_private_paths.
+_PF_RANGES = {
+    "ipv4": tuple(
+        ipaddress.IPv4Network(cidr)
+        for cidr in ("10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")
+    ),
+    "ipv6": (ipaddress.IPv6Network("fc00::/7"), ipaddress.IPv6Network("fe80::/10")),
+}
+
+
+def pf_covers_guest_prefixes(text: str, family: str) -> bool:
+    """A local peer can be on any guest prefix. Never guess which one from the log."""
+    tag = "inet" if family == "ipv4" else "inet6"
+    found = False
+    for line in text.splitlines():
+        fields = line.split()
+        if not fields or fields[0] != tag:
+            continue
+        if len(fields) < 4:
+            return False
+        _, address, kind, mask = fields[:4]
+        try:
+            if family == "ipv4":
+                if kind != "netmask" or not re.fullmatch(r"0x[0-9a-fA-F]{8}", mask):
+                    return False
+                netmask = ipaddress.IPv4Address(int(mask, 16))
+                prefix = ipaddress.IPv4Network((address, str(netmask)), strict=False)
+                if prefix.netmask != netmask:  # Reject host masks accepted by ipaddress.
+                    return False
+            else:
+                if kind != "prefixlen" or not re.fullmatch(r"[0-9]{1,3}", mask):
+                    return False
+                # macOS appends an interface zone to link-local addresses.
+                address, zone, interface = address.partition("%")
+                if zone and not re.fullmatch(r"[a-zA-Z0-9_.-]+", interface):
+                    return False
+                prefix = ipaddress.IPv6Network((address, int(mask)), strict=False)
+        except ValueError:
+            return False
+        if prefix.is_loopback:
+            continue
+        if not any(prefix.subnet_of(rule) for rule in _PF_RANGES[family]):
+            return False
+        found = True
+    return found
+
+
+def _cmd_check_pf_prefixes(args: argparse.Namespace) -> int:
+    return 0 if pf_covers_guest_prefixes(sys.stdin.read(), args.family) else 1
+
+
 def _cmd_parse_vibe_ui_log(args: argparse.Namespace) -> int:
     path = Path(args.path)
     if not path.exists():
@@ -698,7 +750,10 @@ def _cmd_parse_vibe_ui_log(args: argparse.Namespace) -> int:
         client_filter=args.client,
         require_disruption=args.require_disruption,
     )
-    if args.field:
+    if args.field == "latest_path":
+        # Return both from one snapshot even if the log is growing.
+        print(result["latest_selected"] or "null", result["latest_scope"] or "null")
+    elif args.field:
         val = result.get(args.field)
         if val is None:
             print("null")
@@ -821,6 +876,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_err.add_argument("path")
     p_err.add_argument("--field", default=None)
     p_err.set_defaults(func=_cmd_parse_stderr)
+
+    p_pf = sub.add_parser("check-pf-prefixes", help="Check macOS ifconfig -a input against the built-in block")
+    p_pf.add_argument("family", choices=tuple(_PF_RANGES))
+    p_pf.set_defaults(func=_cmd_check_pf_prefixes)
 
     p_ui = sub.add_parser("parse-ui-log", help="Parse vibe_ui.log direct lines")
     p_ui.add_argument("path")

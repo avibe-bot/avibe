@@ -72,6 +72,24 @@ if [ -n "${AVIBE_GATE_NET_BLOCK_CMD}" ] && [ -z "${AVIBE_GATE_NET_LIFT_CMD}" ]; 
   exit 1
 fi
 
+if [ -z "${AVIBE_GATE_NET_BLOCK_CMD}" ] && [ -n "${AVIBE_GATE_NET_LIFT_CMD}" ]; then
+  gate_emit_result "link_recovery_block_config" "false" "\"missing_block_cmd\"" "\"AVIBE_GATE_NET_BLOCK_CMD\"" "set AVIBE_GATE_NET_BLOCK_CMD and AVIBE_GATE_NET_LIFT_CMD together"
+  gate_print_summary "check_link_recovery"
+  exit 1
+fi
+
+# The guest instance logs the family and scope, never the IP. A public peer
+# sharing one of its prefixes can also have scope=local.
+builtin_block_covers_path() (
+  set -o pipefail
+  [ "${initial_scope}" = "local" ] || return 1
+  [ "${AVIBE_GATE_INSTANCE_UI_LOG}" = "${HOME}/.avibe/logs/vibe_ui.log" ] || return 1
+  if [ -L "${HOME}/.avibe" ] || [ -L "${HOME}/.avibe/logs" ] || [ -L "${AVIBE_GATE_INSTANCE_UI_LOG}" ]; then
+    return 1
+  fi
+  ifconfig -a 2>/dev/null | "${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" check-pf-prefixes "${initial_selected}"
+)
+
 stderr_line_count() {
   if [ -n "${DESKTOP_STDERR}" ] && [ -f "${DESKTOP_STDERR}" ]; then
     wc -l < "${DESKTOP_STDERR}" | tr -d ' '
@@ -92,10 +110,11 @@ while [ "${round}" -le "${ROUNDS}" ]; do
     if [ "${total_lines}" -gt 200 ]; then
       from_line=$((total_lines - 200))
     fi
-    sel="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${from_line}" --client desktop --field latest_selected)"
+    path_info="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${from_line}" --client desktop --field latest_path)"
+    read -r sel scope <<< "${path_info}"
     if [ "${sel}" = "ipv4" ] || [ "${sel}" = "ipv6" ]; then
       initial_selected="${sel}"
-      initial_scope="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${from_line}" --client desktop --field latest_scope)"
+      initial_scope="${scope}"
       break
     fi
     if ! gate_float_le "$(gate_now_epoch)" "${pre_deadline}"; then
@@ -114,13 +133,13 @@ while [ "${round}" -le "${ROUNDS}" ]; do
     break
   fi
 
-  if [ "${AVIBE_GATE_USE_PFCTL}" = "1" ] && [ -z "${AVIBE_GATE_NET_BLOCK_CMD}" ] && [ "${initial_scope}" != "local" ]; then
+  if [ -z "${AVIBE_GATE_NET_BLOCK_CMD}" ] && ! builtin_block_covers_path; then
     gate_emit_result \
       "link_recovery_r${round}_initial_scope" \
       "false" \
       "{\"selected\":\"${initial_selected}\",\"scope\":\"${initial_scope}\"}" \
-      "{\"selected\":\"ipv4|ipv6\",\"scope\":\"local\"}" \
-      "built-in pfctl private-network rules only block scope=local paths; global paths require a custom AVIBE_GATE_NET_BLOCK_CMD"
+      "{\"selected\":\"ipv4|ipv6\",\"scope\":\"local\",\"private_prefixes_only\":true}" \
+      "custom block commands required: set AVIBE_GATE_NET_BLOCK_CMD and AVIBE_GATE_NET_LIFT_CMD; built-in rules require the guest's default log, local scope and only covered prefixes for the selected family"
     break
   fi
 
