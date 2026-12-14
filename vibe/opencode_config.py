@@ -1313,6 +1313,76 @@ def remove_opencode_provider_model(
     return _write_opencode_config(config, probe.path)
 
 
+_UNSET: object = object()
+
+
+def upsert_opencode_provider_auth_settings(
+    provider_id: str,
+    *,
+    api_key: Any = _UNSET,
+    base_url: Any = _UNSET,
+    home: Path | None = None,
+    logger_instance: Optional[logging.Logger] = None,
+) -> Optional[Path]:
+    """Atomically apply ``apiKey`` and/or ``baseURL`` changes in one config write.
+
+    Each parameter uses ``_UNSET`` to mean unchanged, ``None`` to remove, and a
+    string to upsert. Updating both fields on one in-memory document prevents
+    partial key-only writes when a write fails.
+    """
+    if api_key is _UNSET and base_url is _UNSET:
+        return None
+    active_logger = logger_instance or logger
+    needs_create = (isinstance(api_key, str) and bool(api_key)) or (
+        isinstance(base_url, str) and bool(base_url)
+    )
+    if needs_create:
+        config, target_path = _load_or_create_user_config(home=home, logger_instance=active_logger)
+        targets = _provider_write_targets(config, provider_id)
+    else:
+        probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
+        if probe.path is None or probe.config is None:
+            return None
+        config = probe.config
+        target_path = probe.path
+        targets = _existing_provider_targets(config, provider_id)
+        if not targets:
+            return target_path
+
+    for _block_key, settings_key, provider_config in targets:
+        if api_key is not _UNSET:
+            if api_key:
+                options = provider_config.setdefault(settings_key, {})
+                if not isinstance(options, dict):
+                    raise ValueError(f"OpenCode provider '{provider_id}' {settings_key} are not an object")
+                options["apiKey"] = api_key
+                _ensure_custom_provider_meta(provider_id, provider_config)
+            else:
+                for key_name in ("options", "settings"):
+                    options = provider_config.get(key_name)
+                    if isinstance(options, dict):
+                        options.pop("apiKey", None)
+                        if not options:
+                            provider_config.pop(key_name, None)
+        if base_url is not _UNSET:
+            if base_url:
+                options = provider_config.setdefault(settings_key, {})
+                if not isinstance(options, dict):
+                    raise ValueError(f"OpenCode provider '{provider_id}' {settings_key} are not an object")
+                options["baseURL"] = base_url
+                _ensure_custom_provider_meta(provider_id, provider_config)
+            else:
+                for key_name in ("options", "settings"):
+                    options = provider_config.get(key_name)
+                    if isinstance(options, dict):
+                        options.pop("baseURL", None)
+                        if not options:
+                            provider_config.pop(key_name, None)
+
+    _prune_empty_provider_config(config, provider_id)
+    return _write_opencode_config(config, target_path)
+
+
 def upsert_opencode_provider_api_key(
     provider_id: str,
     api_key: str,

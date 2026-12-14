@@ -933,7 +933,7 @@ def test_base_url_persist_failure_surfaces_to_caller(monkeypatch, tmp_path) -> N
     def _explode(*args, **kwargs):
         raise RuntimeError("disk full")
 
-    monkeypatch.setattr(opencode_config, "upsert_opencode_provider_base_url", _explode)
+    monkeypatch.setattr(opencode_config, "_write_opencode_config", _explode)
 
     result = _save(
         "openai",
