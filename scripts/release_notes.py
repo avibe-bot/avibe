@@ -508,13 +508,34 @@ def rehearsal_commits(base, tip, candidate):
     return commits
 
 
+def actions_rehearsal_summary(counts, body, budget):
+    # Only the body is non-ASCII. Prefix every line, including after a bare CR,
+    # and keep model-provided Markdown and HTML inside a longer code fence.
+    text = ("| " + "\n| ".join(body.splitlines())).encode("utf-8")
+    width = max(3, 1 + max(map(len, re.findall(rb"`+", text)), default=0))
+    start = counts + "\n<details>\n<summary>Generated release notes</summary>\n\n"
+    end = "\n\n</details>\n"
+    room = budget - len(start) - len(end) - 2  # Newlines inside the fences.
+    if len(text) + 2 * width > room:
+        marker = "\n**Preview truncated at the 1 MiB step summary limit.**\n"
+        end += marker
+        room -= len(marker)
+        if room < 6:
+            return counts + marker if len(counts + marker) <= budget else marker[:max(0, budget)]
+        # Even a single huge backtick run must fit alongside two longer fences.
+        width = min(width, room // 3 + 1)
+        text = text[:room - 2 * width].removesuffix(b"\n|").removesuffix(b"\n")
+    fence = "`" * width
+    return f"{start}{fence}\n{text.decode('utf-8', errors='ignore')}\n{fence}{end}"
+
+
 def rehearse(env):
     started = monotonic()
     summary_path = Path(env.get("GITHUB_STEP_SUMMARY") or os.devnull)
     output = Path(env["NOTES_REHEARSAL_OUT"]) if env.get("NOTES_REHEARSAL_OUT") else None
+    tag_run = env.get("TAG") or env.get("GITHUB_REF_TYPE") == "tag" or env.get("GITHUB_REF", "").startswith("refs/tags/")
     if output:
-        if (env.get("GITHUB_ACTIONS") or env.get("TAG") or env.get("GITHUB_REF_TYPE") == "tag"
-                or env.get("GITHUB_REF", "").startswith("refs/tags/")):
+        if env.get("GITHUB_ACTIONS") or tag_run:
             raise NotesError("NOTES_REHEARSAL_OUT is only for local, non-tag rehearsals")
         if os.path.lexists(output) or not output.parent.is_dir() or output.resolve() == summary_path.resolve():
             raise NotesError("NOTES_REHEARSAL_OUT must be a new file separate from the step summary")
@@ -535,10 +556,14 @@ def rehearse(env):
     except NotesError as exc:
         write_failure_summary(env, "Release notes rehearsal failed", exc)
         raise
-    with summary_path.open("a", encoding="utf-8") as summary:
-        summary.write(f"Commits: {len(commits)}\nParts: {result.parts}\nAPI calls: {result.calls}\n"
-                      f"Accounted commits: {result.accounted}\nCharacters out: {len(result.body)}\n"
-                      f"Seconds: {monotonic() - started:.2f}\n")
+    counts = (f"Commits: {len(commits)}\nParts: {result.parts}\nAPI calls: {result.calls}\n"
+              f"Accounted commits: {result.accounted}\nCharacters out: {len(result.body)}\n"
+              f"Seconds: {monotonic() - started:.2f}\n")
+    with summary_path.open("a", encoding="utf-8", newline="\n") as summary:
+        if env.get("GITHUB_ACTIONS") == "true" and not tag_run:
+            summary.write(actions_rehearsal_summary(counts, result.body, 1_048_576 - summary.tell()))
+        else:
+            summary.write(counts)
     if output:
         try:
             # Never overwrite an existing file, including the step summary.
