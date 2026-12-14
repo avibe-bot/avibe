@@ -4479,14 +4479,33 @@ def rebox_vault_standard_upgrade(
     }
 
 
-def _truncate_vault_wal(engine, *, attempts: int = 3, delay_seconds: float = 0.025) -> bool:
-    """Checkpoint and truncate the SQLite WAL, returning True only when truncation completed with busy==0."""
+def _truncate_vault_wal(
+    engine,
+    *,
+    attempts: int = 3,
+    delay_seconds: float = 0.025,
+    busy_timeout_ms: int = 200,
+) -> bool:
+    """Checkpoint and truncate the SQLite WAL, returning True only when truncation completed with busy==0.
+
+    SQLite holds the WAL write lock for up to ``busy_timeout`` while waiting for
+    readers during ``wal_checkpoint(TRUNCATE)``. Temporarily capping ``busy_timeout``
+    on the pooled connection bounds writer wait well below the 5000 ms pool timeout
+    used by unrelated ``vibe.sqlite`` callers.
+    """
     import time
 
+    capped_timeout = max(0, int(busy_timeout_ms))
     for attempt in range(max(1, attempts)):
         try:
             with engine.connect() as conn:
-                row = conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                prev_row = conn.exec_driver_sql("PRAGMA busy_timeout").fetchone()
+                prev_timeout = int(prev_row[0]) if prev_row is not None else 5000
+                conn.exec_driver_sql(f"PRAGMA busy_timeout = {capped_timeout}")
+                try:
+                    row = conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                finally:
+                    conn.exec_driver_sql(f"PRAGMA busy_timeout = {prev_timeout}")
             if row is not None and len(row) >= 3 and int(row[0]) == 0 and int(row[1]) == int(row[2]):
                 return True
         except Exception:
