@@ -122,13 +122,17 @@ def rehearsal_args(monkeypatch, repo, notes_range):
     return git, candidate
 
 
-@pytest.mark.parametrize(("notes_range", "tip", "count", "parts"), [
-    ("v3.2.12..master", "HEAD", 1, 1), ("v3.2.11..v3.2.12", "v3.2.12", 406, 13),
+@pytest.mark.parametrize(("notes_range", "tip", "count", "parts", "tag_run"), [
+    ("v3.2.12..master", "HEAD", 1, 1, False), ("v3.2.12..master", "HEAD", 1, 1, True),
+    ("v3.2.11..v3.2.12", "v3.2.12", 406, 13, False),
 ])
 def test_rehearsal_reads_exact_local_range_and_keeps_summary_metrics_only(
-    tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys, notes_range, tip, count, parts,
+    tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys, notes_range, tip, count, parts, tag_run,
 ):
     git, _ = rehearsal_args(monkeypatch, rehearsal_repo, notes_range)
+    if tag_run:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
     output = tmp_path / "preview.md"
     if tip != "HEAD":  # Rehearsing a range ending at a tag is not a tag run.
         monkeypatch.setenv("NOTES_REHEARSAL_OUT", str(output))
@@ -151,6 +155,46 @@ def test_rehearsal_reads_exact_local_range_and_keeps_summary_metrics_only(
         assert not output.exists()
     assert not (tmp_path / "release.md").exists() and not (tmp_path / "commits.txt").exists()
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("padding", ["", "改\n" * 190_000, "`" * 400_000], ids=["normal", "utf8", "long-fence"])
+def test_actions_rehearsal_fences_notes_after_counts_and_bounds_summary(
+    monkeypatch, fake_api, rehearsal_repo, capsys, padding,
+):
+    rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.12..master")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    summary = Path("summary.md")
+    summary.write_text("Earlier step text\n", encoding="utf-8")
+    body = "English\n::warning::x\n```\n</details>\r::set-output name=x::y\n---\n中文\n" + padding
+    responses = iter([chat(json.dumps({"summary": "One change"})), chat(body)])
+    fake_api(lambda _: (200, json.dumps(next(responses), ensure_ascii=False).encode()))
+    assert notes.main() == 0
+    assert capsys.readouterr() == ("", "")
+    assert summary.stat().st_size <= 1_048_576
+    text = summary.read_text(encoding="utf-8")
+    counts, preview = text.split("\n<details>", 1)
+    assert counts.startswith("Earlier step text\nCommits: 1\n") and "Seconds: " in counts
+    opening, content, closing = preview.split("\n\n", 2)
+    assert "<summary>" in opening and closing.startswith("</details>")
+    fence, *lines, end = content.splitlines()
+    assert fence == end and set(fence) == {"`"} and len(fence) > max(map(len, re.findall(r"`+", "\n".join(lines))))
+    assert all(line.startswith("| ") for line in lines)
+    assert [line[2:] for line in lines[:5]] == ["English", "::warning::x", "```", "</details>", "::set-output name=x::y"]
+    assert "| 中文" in lines
+    assert ("truncated" in closing) == bool(padding)
+    if not padding:
+        assert content.count("**Full Changelog**") == 2
+
+
+def test_nearly_full_summary_never_cuts_a_line_prefix_or_fence():
+    for budget in range(256):
+        text = notes.actions_rehearsal_summary("Counts\n", "中文\n" + "`" * 200, budget)
+        assert len(text.encode()) <= budget
+        if "<details>" in text:
+            _, block, closing = text.split("<details>", 1)[1].split("\n\n", 2)
+            fence, *lines, end = block.splitlines()
+            assert len(fence) >= 3 and fence == end and "truncated" in closing
+            assert lines and all(line.startswith("| ") for line in lines)
 
 
 @pytest.mark.parametrize(("name", "value"), [
@@ -220,8 +264,9 @@ def test_rehearsal_rejects_invalid_range_before_any_provider_call(
 def test_406_commits_are_all_sent_and_accounted_for_before_bilingual_merge(fake_api, commits, tmp_path):
     calls = fake_api(fake_notes(commits))
     preview = tmp_path / "preview.md"
-    result = generate(commits, NOTES_REHEARSAL_OUT=str(preview))
-    assert not preview.exists()
+    summary = tmp_path / "summary.md"
+    result = generate(commits, NOTES_REHEARSAL_OUT=str(preview), GITHUB_ACTIONS="true", GITHUB_STEP_SUMMARY=str(summary))
+    assert not preview.exists() and not summary.exists()
     assert len(calls) > 2
     url = "https://github.com/avibe-bot/avibe/compare/v3.2.12...v3.2.13"
     assert result == (
@@ -407,6 +452,7 @@ def test_rehearsal_two_bad_answers_expose_only_closed_part_facts(
     tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys,
 ):
     rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.11..v3.2.12")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
     subject = "SUBJECT_SENTINEL\n::error::不要打印"
     hostile = "RESPONSE_SENTINEL\n::error::不要打印"
     commits = [(f"{i:040x}", subject) for i in range(1, 407)]
