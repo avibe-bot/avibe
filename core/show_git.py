@@ -675,8 +675,11 @@ class ShowGitRepository:
                 check=False,
                 capture_output=True,
                 text=True,
+                # Git names are bytes. A multibyte locale can make config's regexp
+                # silently miss a remote, and its key need not decode as UTF-8.
+                errors="surrogateescape",
                 input=input_text,
-                env=_git_environment(),
+                env={**_git_environment(), "LC_ALL": "C"},
                 timeout=timeout,
             )
         except (OSError, subprocess.SubprocessError) as exc:

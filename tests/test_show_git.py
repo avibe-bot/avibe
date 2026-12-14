@@ -456,6 +456,22 @@ def test_remote_freezes_history_rewrite_but_allows_gc(resolved_git, monkeypatch,
     assert _platform_git(repo, "config", "--get", remote_key).stdout.strip() == value
 
 
+def test_non_utf8_remote_preserves_ancestry_and_tags(resolved_git, monkeypatch):
+    # Git accepts byte names. A locale-sensitive regexp can silently miss this remote.
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
+    workspace = _workspace()
+    repo = _repo("ses_show_git", resolved_git)
+    repo.checkpoint(PRE_TURN)
+    _platform_git(repo, "tag", "before")
+    with (repo.gitdir / "config").open("ab") as config:
+        config.write(b'[remote "caf\xe9"]\nurl = backup\n')
+    (workspace / "page.txt").write_text("new content")
+    assert repo.checkpoint(POST_TURN)
+    assert _commit_count(repo) == 2
+    assert _platform_git(repo, "rev-parse", "before").stdout == _platform_git(repo, "rev-parse", "HEAD^").stdout
+
+
 @pytest.mark.parametrize(("failure", "commits"), [("config", 2), ("gc", 1)])
 def test_prune_failure_still_anchors_committed_main(resolved_git, monkeypatch, failure, commits):
     monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
