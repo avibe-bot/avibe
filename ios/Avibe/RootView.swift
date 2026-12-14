@@ -934,12 +934,24 @@ struct CachedRuntimeOpenProgress: View {
             if attempt.isTakingLong, dismissedAttempt != attempt.id {
                 RuntimeOpenSlowBanner(
                     showsLastContent: true,
+                    isDatabaseMigrating: attempt.isDatabaseMigrating,
                     dismiss: { dismissedAttempt = attempt.id }
                 )
                 .transition(.opacity)
             }
         }
         .animation(.easeOut(duration: 0.2), value: attempt.isTakingLong)
+        .animation(.easeOut(duration: 0.2), value: attempt.isDatabaseMigrating)
+        .onChange(of: attempt.isDatabaseMigrating) { _, migrating in
+            if migrating {
+                // Re-surface the row if the user dismissed the plain slow-open
+                // notice before the instance reported a database migration.
+                dismissedAttempt = nil
+                AccessibilityNotification.Announcement(
+                    String(localized: "runtime.open.migrating")
+                ).post()
+            }
+        }
     }
 }
 
@@ -1088,17 +1100,27 @@ struct RuntimeOpenProgress: View {
             if attempt.offersCancel {
                 RuntimeOpenSlowBanner(
                     showsLastContent: false,
+                    isDatabaseMigrating: attempt.isDatabaseMigrating,
                     cancel: cancel
                 )
                 .transition(.opacity)
             }
         }
         .animation(.easeOut(duration: 0.2), value: attempt.offersCancel)
+        .animation(.easeOut(duration: 0.2), value: attempt.isDatabaseMigrating)
         .onChange(of: attempt.offersCancel) { _, offers in
             // Cancel is the way out now: say so.
             if offers {
+                let text = attempt.isDatabaseMigrating
+                    ? String(localized: "runtime.open.migrating")
+                    : String(localized: "runtime.open.slow")
+                AccessibilityNotification.Announcement(text).post()
+            }
+        }
+        .onChange(of: attempt.isDatabaseMigrating) { _, migrating in
+            if migrating, attempt.offersCancel {
                 AccessibilityNotification.Announcement(
-                    String(localized: "runtime.open.slow")
+                    String(localized: "runtime.open.migrating")
                 ).post()
             }
         }
@@ -1108,38 +1130,42 @@ struct RuntimeOpenProgress: View {
 /// An open that has run past the long-wait mark says so in one row above
 /// the page's tab bar or composer. Over the last page's content it only
 /// says that content is shown; with nothing to show it offers Cancel, back
-/// to the instances.
+/// to the instances. While the instance reports `database_migrating`, it
+/// shows the shared database-update sentence in full without truncation,
+/// keeping the Cancel or dismiss control.
 struct RuntimeOpenSlowBanner: View {
     let showsLastContent: Bool
+    var isDatabaseMigrating: Bool = false
     var cancel: (() -> Void)?
     var dismiss: (() -> Void)?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    private var messageKey: LocalizedStringKey {
+        if isDatabaseMigrating {
+            return "runtime.open.migrating"
+        }
+        return showsLastContent
+            ? "runtime.open.slow.last_content"
+            : "runtime.open.slow"
+    }
+
     var body: some View {
         // No spinner: the progress line at the top already shows the open is
         // under way, and the instance's name is on the page.
-        HStack(alignment: .center, spacing: 10) {
-            Text(
-                showsLastContent
-                    ? "runtime.open.slow.last_content"
-                    : "runtime.open.slow"
-            )
-            .font(.subheadline.weight(.semibold))
-            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if let cancel {
-                Button("common.cancel", action: cancel)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(AvibeStyle.accent)
-            }
-            if let dismiss {
-                Button(action: dismiss) {
-                    Image(systemName: "xmark")
+        Group {
+            if isDatabaseMigrating, dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    message
+                    HStack(spacing: 10) {
+                        Spacer(minLength: 0)
+                        trailingControls
+                    }
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .accessibilityLabel(Text("runtime.open.timeout.dismiss"))
+            } else {
+                HStack(alignment: .center, spacing: 10) {
+                    message
+                    trailingControls
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -1154,6 +1180,37 @@ struct RuntimeOpenSlowBanner: View {
         .frame(maxHeight: .infinity, alignment: .bottom)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("runtime-open-slow")
+    }
+
+    @ViewBuilder private var message: some View {
+        if isDatabaseMigrating {
+            Text(messageKey)
+                .font(.subheadline.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Text(messageKey)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private var trailingControls: some View {
+        if let cancel {
+            Button("common.cancel", action: cancel)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(AvibeStyle.accent)
+        }
+        if let dismiss {
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel(Text("runtime.open.timeout.dismiss"))
+        }
     }
 }
 
