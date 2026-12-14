@@ -76,20 +76,15 @@ export function VaultStandardUpgradeDialog({
           </div>
           <div className="min-w-0 flex-1">
             <DialogTitle className="truncate font-mono text-base font-semibold">{secretName}</DialogTitle>
-            <DialogDescription className="truncate text-xs text-muted">
+            <DialogDescription className="text-xs text-muted">
               {subtitle}
             </DialogDescription>
           </div>
         </DialogHeader>
 
         <div className="space-y-3">
-          {(hasTotp || tags.length > 0 || isKeypair) ? (
+          {(hasTotp || tags.length > 0) ? (
             <div className="flex flex-wrap items-center gap-1.5">
-              {isKeypair && !cleanupIncomplete ? (
-                <Badge variant={isStep2 ? 'info' : 'outline'} className="text-2xs">
-                  {isStep2 ? t('vaults.standardUpgrade.step2Badge') : t('vaults.standardUpgrade.step1Badge')}
-                </Badge>
-              ) : null}
               {hasTotp ? (
                 <Badge variant="info" className="gap-1">
                   <Clock className="size-3" />
@@ -104,17 +99,32 @@ export function VaultStandardUpgradeDialog({
             </div>
           ) : null}
 
+          {isKeypair && !cleanupIncomplete ? (
+            <p className="text-xs font-medium text-muted">
+              {isStep2 ? t('vaults.standardUpgrade.step2Badge') : t('vaults.standardUpgrade.step1Badge')}
+            </p>
+          ) : null}
+
           {cleanupIncomplete ? (
             <div role="alert" className="rounded-xl border border-gold/35 bg-gold-soft/60 p-3.5 text-xs leading-relaxed text-foreground">
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
-                <p>{t(isKeypair ? 'vaults.standardUpgrade.cleanupIncompleteKey' : 'vaults.standardUpgrade.cleanupIncomplete', { name: secretName })}</p>
+                <p>
+                  {t(
+                    isKeypair
+                      ? isWallet
+                        ? 'vaults.standardUpgrade.cleanupIncompleteWallet'
+                        : 'vaults.standardUpgrade.cleanupIncompleteKey'
+                      : 'vaults.standardUpgrade.cleanupIncomplete',
+                    { name: secretName },
+                  )}
+                </p>
               </div>
             </div>
           ) : isStep2 ? (
-            <div className="rounded-xl border border-gold/35 bg-gold-soft/60 p-3.5 text-xs leading-relaxed text-foreground">
+            <div className="rounded-xl border border-mint/35 bg-mint-soft/50 p-3.5 text-xs leading-relaxed text-foreground">
               <div className="flex items-start gap-2.5">
-                <ShieldCheck className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+                <ShieldCheck className="mt-0.5 size-4 shrink-0 text-mint-ink" />
                 <div className="space-y-2">
                   <p className="font-medium">{t('vaults.standardUpgrade.step2Prompt')}</p>
                   <p className="text-muted">{t('vaults.standardUpgrade.step2StillStandard')}</p>
@@ -126,8 +136,24 @@ export function VaultStandardUpgradeDialog({
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
                 <div className="space-y-2">
-                  <p>{t(isKeypair ? 'vaults.standardUpgrade.walletIrreversibleNote' : 'vaults.standardUpgrade.irreversibleNote')}</p>
-                  <p>{t(isKeypair ? 'vaults.standardUpgrade.walletBackupNote' : 'vaults.standardUpgrade.backupNote')}</p>
+                  <p>
+                    {t(
+                      isKeypair
+                        ? isWallet
+                          ? 'vaults.standardUpgrade.walletIrreversibleNote'
+                          : 'vaults.standardUpgrade.keyIrreversibleNote'
+                        : 'vaults.standardUpgrade.irreversibleNote',
+                    )}
+                  </p>
+                  <p>
+                    {t(
+                      isKeypair
+                        ? isWallet
+                          ? 'vaults.standardUpgrade.walletBackupNote'
+                          : 'vaults.standardUpgrade.keyBackupNote'
+                        : 'vaults.standardUpgrade.backupNote',
+                    )}
+                  </p>
                 </div>
               </div>
             </div>

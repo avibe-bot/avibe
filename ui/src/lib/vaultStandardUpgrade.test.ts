@@ -304,4 +304,67 @@ describe('upgradeStandardSecret orchestrator', () => {
     await cancelStandardKeyUpgrade(api, 'SOL_WALLET', 'vfy_key_1');
     expect(api.cancelVaultStandardUpgrade).toHaveBeenCalledWith('SOL_WALLET', { verify_challenge_id: 'vfy_key_1' });
   });
+
+  it('returns commit_uncertain on lost-response Step 2 commit and maps standard_upgrade_verify_failed cleanly', async () => {
+    const sandbox2: StandardKeyUpgradeSandbox = {
+      beginStandardUpgrade: vi.fn(),
+      authorizeStandardUpgrade: vi.fn(),
+      completeStandardUpgrade: vi.fn(),
+      cancelStandardUpgrade: vi.fn(),
+      beginStandardUpgradeKey: vi.fn(),
+      authorizeStandardUpgradeKey: vi.fn(),
+      completeStandardUpgradeKey: vi.fn(),
+      verifyStandardUpgradeKey: vi.fn().mockResolvedValue({
+        verifyChallengeId: 'vfy_key_2',
+        actualEnvelopeSha256: 'a'.repeat(64),
+        signatures: { 'local:ed25519': { signature: 'b'.repeat(128) } },
+      }),
+      cancelStandardUpgradeKey: vi.fn(),
+    };
+    const api: StandardUpgradeApi = {
+      createVaultStandardUpgradeChallenge: vi.fn(),
+      reboxVaultStandardUpgrade: vi.fn(),
+      commitVaultStandardUpgrade: vi.fn().mockRejectedValue(new TypeError('Failed to fetch')),
+    };
+    const staged = {
+      secretName: 'SOL_WALLET',
+      verifyContext: {
+        v: 1 as const,
+        purpose: 'vault-standard-upgrade-key-verify' as const,
+        verifyChallengeId: 'vfy_key_2',
+        secretId: 'vlt_sol',
+        name: 'SOL_WALLET',
+        mode: 'keypair-ed25519' as const,
+        proofNonce: 'd'.repeat(64),
+        stagedEnvelopeSha256: 'a'.repeat(64),
+        expiresAt: '2026-12-15T12:05:00.000Z',
+        rpId: 'sandbox.avibe.bot',
+        origin: 'https://sandbox.avibe.bot',
+        slots: ['local:ed25519'],
+        expectedPublicKey: 'c'.repeat(64),
+      },
+      stagedEnvelope: { ciphertext: 'Q1Q=', nonce: 'Tk9OQ0U=', wrap_meta: '{"v":1}' },
+    };
+    const outcome = await verifyAndCommitStandardKeyUpgrade(
+      api,
+      vi.fn().mockResolvedValue(sandbox2),
+      vi.fn(),
+      staged,
+      'win_step2',
+    );
+    expect(outcome).toEqual({ ok: false, reason: 'commit_uncertain' });
+
+    const sandboxVerifyErr: StandardKeyUpgradeSandbox = {
+      ...sandbox2,
+      verifyStandardUpgradeKey: vi.fn().mockRejectedValue({ code: 'standard_upgrade_verify_failed' }),
+    };
+    const verifyErrOutcome = await verifyAndCommitStandardKeyUpgrade(
+      api,
+      vi.fn().mockResolvedValue(sandboxVerifyErr),
+      vi.fn(),
+      staged,
+      'win_step2',
+    );
+    expect(verifyErrOutcome).toEqual({ ok: false, reason: 'self_verify_failed' });
+  });
 });

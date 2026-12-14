@@ -1275,6 +1275,8 @@ export const VaultsPage: React.FC = () => {
         expired: t('vaults.standardUpgrade.errors.expired'),
         changed: t('vaults.standardUpgrade.errors.changed'),
         self_verify_failed: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
+        root_mismatch: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
+        commit_uncertain: t('vaults.standardUpgrade.errors.commitUncertain'),
       };
       if (active.secret.kind === 'keypair' && !active.staged) {
         const stageOutcome = await stageStandardKeyUpgrade(
@@ -1355,15 +1357,40 @@ export const VaultsPage: React.FC = () => {
         return;
       }
       if (outcome.reason === 'setup_required') {
-        setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, needsSetup: true, error: null } : prev));
+        if (active.staged) {
+          void cancelStandardKeyUpgrade(api, active.staged.secretName, active.staged.verifyContext.verifyChallengeId);
+        }
+        setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, staged: null, needsSetup: true, error: null } : prev));
+        return;
+      }
+      if (outcome.reason === 'commit_uncertain') {
+        void refresh();
+        setStandardUpgrade((prev) =>
+          prev
+            ? {
+                ...prev,
+                busy: false,
+                staged: null,
+                error: t('vaults.standardUpgrade.errors.commitUncertain'),
+              }
+            : prev,
+        );
         return;
       }
       const errorText =
         messageByReason[outcome.reason] ?? outcome.message ?? t('vaults.standardUpgrade.errors.failed');
-      // If Phase 2 expired or state changed, drop stale staged state so Step 1 can cleanly restart.
-      const dropStaged = outcome.reason === 'expired' || outcome.reason === 'changed';
+      // If Phase 2 expired, changed, or hit an unrecoverable server state, drop stale staged state cleanly.
+      const dropStaged =
+        outcome.reason === 'expired'
+        || outcome.reason === 'changed'
+        || outcome.reason === 'root_mismatch'
+        || outcome.reason === 'commit_invalid'
+        || outcome.reason === 'already_protected';
       if (dropStaged && active.staged) {
         void cancelStandardKeyUpgrade(api, active.staged.secretName, active.staged.verifyContext.verifyChallengeId);
+      }
+      if (outcome.reason === 'already_protected' || outcome.reason === 'changed') {
+        void refresh();
       }
       setStandardUpgrade((prev) =>
         prev ? { ...prev, busy: false, staged: dropStaged ? null : prev.staged, error: errorText } : prev,

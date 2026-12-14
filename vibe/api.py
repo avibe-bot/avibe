@@ -4320,39 +4320,6 @@ def complete_vault_standard_reveal(
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
 
-    if verified.get("upgrade_kind") == "keypair":
-        try:
-            reboxed_key = avault_rebox_key(
-                request_id=verified["request_id"],
-                recipient_public_key=verified["recipient_public_key"],
-                mode=str(verified["mode"]),
-                name=str(verified["secret"]),
-                envelope=_envelope_payload(verified["envelope"]),
-                expected_public_key=verified.get("expected_public_key"),
-                expected_account0=verified.get("expected_account0"),
-            )
-        except AvaultAuthorizationRequiredError as exc:
-            raise VaultApiError(str(exc), code="avault_authorization_required", status=409) from exc
-        except AvaultError as exc:
-            if getattr(exc, "minimum_version", None) or "requires avault >=" in str(exc):
-                raise VaultApiError(
-                    str(exc),
-                    code="avault_upgrade_required",
-                    status=409,
-                    minimum_version=getattr(exc, "minimum_version", None),
-                ) from exc
-            raise VaultApiError(str(exc), code="avault_rebox_failed", status=503) from exc
-        return {
-            "ok": True,
-            "upgrade_kind": "keypair",
-            "mode": str(verified["mode"]),
-            "request_id": verified["request_id"],
-            "secret": verified["secret"],
-            "wrap_meta": verified["wrap_meta"],
-            "commit_token": verified["commit_token"],
-            "blind_box": reboxed_key["blind_box"],
-        }
-
     entries = verified["entries"]
     try:
         reboxed = avault_rebox(
@@ -4411,13 +4378,45 @@ def _vault_standard_upgrade_api_error(exc) -> VaultApiError:
 
 
 def create_vault_standard_upgrade_challenge(
-    name: str, payload: dict, *, origin: str | None = None, user_context: Any = None
+    name: str,
+    payload: dict,
+    *,
+    origin: str | None = None,
+    user_context: Any = None,
+    owner_session_binding: str | None = None,
 ) -> dict:
     from storage import vault_service
 
     context = _vault_webauthn_context(origin)
+    engine = _vault_engine()
+    # Pre-check avault >= 0.1.19 BEFORE issuing a Passkey #1 challenge when a local
+    # avault helper is installed and older than the signing-key rebox floor.
     try:
-        with _vault_engine().begin() as conn:
+        with engine.connect() as conn:
+            vault_service.require_instance_owner_access(user_context=user_context)
+            existing = vault_service._require_row(conn, name)
+            is_keypair_upgrade = str(existing.get("kind") or "") == "keypair" and str(existing.get("protection") or "") == "standard"
+    except vault_service.SecretNotFoundError:
+        is_keypair_upgrade = False
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    if is_keypair_upgrade:
+        installed_path = _resolve_avault_cli_path()
+        if installed_path:
+            installed_ver = _probe_avault_version(installed_path)
+            if not _version_at_least(installed_ver, AVAULT_KEY_UPGRADE_MIN_VERSION):
+                try:
+                    _require_avault_key_upgrade_surface("Standard-to-Protected signing key conversion")
+                except AvaultError as exc:
+                    raise VaultApiError(
+                        str(exc),
+                        code="avault_upgrade_required",
+                        status=409,
+                        minimum_version=getattr(exc, "minimum_version", None) or AVAULT_KEY_UPGRADE_MIN_VERSION,
+                    ) from exc
+
+    try:
+        with engine.begin() as conn:
             return vault_service.create_standard_upgrade_challenge(
                 conn,
                 name,
@@ -4425,6 +4424,7 @@ def create_vault_standard_upgrade_challenge(
                 rp_id=context.rp_id,
                 origin=context.origin,
                 user_context=user_context,
+                owner_session_binding=owner_session_binding,
             )
     except vault_service.StandardUpgradeError as exc:
         raise _vault_standard_upgrade_api_error(exc) from exc
@@ -4714,6 +4714,13 @@ def commit_vault_standard_upgrade(
                     owner_session_binding=owner_session_binding,
                 )
     except vault_service.StandardUpgradeError as exc:
+        if is_key_commit and exc.code == "vault_standard_upgrade_commit_expired":
+            # Durably erase expired staged ciphertext outside the rolled-back commit transaction.
+            try:
+                with engine.begin() as cleanup_conn:
+                    vault_service.purge_expired_standard_upgrade_staged(cleanup_conn)
+            except Exception:
+                pass
         raise _vault_standard_upgrade_api_error(exc) from exc
     except (vault_service.InvalidRequestError, vault_service.FieldNotFoundError) as exc:
         raise VaultApiError(str(exc), code="invalid_request", status=400) from exc
@@ -13771,7 +13778,14 @@ def avault_rebox_key(
         req["expected_account0"] = expected_account0
     else:
         req["expected_public_key"] = expected_public_key
-    proc = _run_avault(["rebox-key"], stdin=json.dumps(req).encode("utf-8"), timeout=_AVAULT_TIMEOUT_SECONDS)
+    proc = _run_avault(
+        ["rebox-key"],
+        stdin=json.dumps(req).encode("utf-8"),
+        timeout=_AVAULT_TIMEOUT_SECONDS,
+        min_version=AVAULT_KEY_UPGRADE_MIN_VERSION,
+        feature="Standard-to-Protected signing key conversion",
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_KEY_UPGRADE_MIN_VERSION),
+    )
     if proc.returncode == 77:
         raise AvaultAuthorizationRequiredError(
             _avault_detail(proc) or "Vault helper needs macOS Keychain authorization"
@@ -13779,10 +13793,11 @@ def avault_rebox_key(
     if proc.returncode != 0:
         detail = _avault_detail(proc) or "avault rebox-key failed"
         if "unrecognized subcommand 'rebox-key'" in detail.lower() or "unknown subcommand" in detail.lower():
-            raise AvaultError(
-                "installed avault binary does not support signing-key conversion yet; update avault to continue",
-                minimum_version=AVAULT_KEY_UPGRADE_MIN_VERSION,
+            err = AvaultError(
+                "installed avault binary does not support signing-key conversion yet; update avault to continue"
             )
+            err.minimum_version = AVAULT_KEY_UPGRADE_MIN_VERSION
+            raise err
         raise AvaultError(detail)
     try:
         parsed = json.loads(proc.stdout)

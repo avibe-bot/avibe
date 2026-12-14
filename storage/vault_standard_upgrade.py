@@ -457,9 +457,10 @@ def key_commit_binding_hash(
     owner_session_binding: str,
     rp_id: str,
     origin: str,
+    secret_state_hash: str | None = None,
 ) -> str:
     """Compute canonical SHA-256 hex digest binding a signing-key commit token to 3-field CAS & identity."""
-    payload = {
+    payload: dict[str, Any] = {
         "v": 1,
         "token": commit_token,
         "secret_id": secret_id,
@@ -473,5 +474,7 @@ def key_commit_binding_hash(
         "rp_id": rp_id,
         "origin": origin,
     }
+    if secret_state_hash is not None:
+        payload["secret_state_hash"] = secret_state_hash
     encoded = vault_policy.canonical_json(payload).encode("utf-8")
     return hashlib.sha256(KEY_COMMIT_BINDING_DOMAIN + encoded).hexdigest()

@@ -44,6 +44,12 @@ N = vault_signatures.N
 G = vault_signatures.G
 
 
+@pytest.fixture(autouse=True)
+def _stub_host_avault_path(monkeypatch):
+    """Isolate unit tests from whatever avault version happens to be installed on the developer host."""
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
+
+
 def _compressed_pubkey(priv_int: int) -> str:
     pt = vault_signatures.multiply(priv_int, G)
     assert pt is not None
@@ -272,7 +278,9 @@ def test_local_secp256k1_two_phase_upgrade_verifies_ecdsa_and_server_derived_tap
         )
 
     # Phase 1: challenge -> rebox -> stage
-    ch = api.create_vault_standard_upgrade_challenge("ETH_LOCAL", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    ch = api.create_vault_standard_upgrade_challenge(
+        "ETH_LOCAL", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-owner-1"
+    )
     assert ch["upgrade_kind"] == "keypair" and ch["mode"] == "keypair-secp256k1"
     rebox = api.rebox_vault_standard_upgrade(
         "ETH_LOCAL",
@@ -401,7 +409,9 @@ def test_local_ed25519_two_phase_upgrade_and_cancel_deletes_staged_ciphertext(tm
         )
 
     # Attempt 1: stage then cancel -> staged row deleted immediately, key stays Standard
-    ch1 = api.create_vault_standard_upgrade_challenge("SOL_LOCAL", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    ch1 = api.create_vault_standard_upgrade_challenge(
+        "SOL_LOCAL", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-ed"
+    )
     rb1 = api.rebox_vault_standard_upgrade(
         "SOL_LOCAL",
         {
@@ -430,7 +440,9 @@ def test_local_ed25519_two_phase_upgrade_and_cancel_deletes_staged_ciphertext(tm
         assert conn.execute(select(vault_secrets.c.protection).where(vault_secrets.c.name == "SOL_LOCAL")).scalar_one() == "standard"
 
     # Attempt 2: complete through Phase 2
-    ch2 = api.create_vault_standard_upgrade_challenge("SOL_LOCAL", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    ch2 = api.create_vault_standard_upgrade_challenge(
+        "SOL_LOCAL", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-ed"
+    )
     rb2 = api.rebox_vault_standard_upgrade(
         "SOL_LOCAL",
         {
@@ -511,7 +523,9 @@ def test_hd_wallet_two_phase_upgrade_112b_seed_only_preserves_accounts_and_tight
             .values(public_meta=json.dumps(pmeta))
         )
 
-    ch = api.create_vault_standard_upgrade_challenge("HD_WALLET", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    ch = api.create_vault_standard_upgrade_challenge(
+        "HD_WALLET", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-hd"
+    )
     assert ch["mode"] == "hd-seed"
     assert ch["context"]["target"]["enabledAccountCount"] == 3
     rb = api.rebox_vault_standard_upgrade(
@@ -538,7 +552,9 @@ def test_hd_wallet_two_phase_upgrade_112b_seed_only_preserves_accounts_and_tight
     assert bad_len_err.value.code == "vault_standard_upgrade_envelope_invalid"
 
     # Re-issue Phase 1 for valid 112B seed-only envelope
-    ch2 = api.create_vault_standard_upgrade_challenge("HD_WALLET", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    ch2 = api.create_vault_standard_upgrade_challenge(
+        "HD_WALLET", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-hd"
+    )
     rb2 = api.rebox_vault_standard_upgrade(
         "HD_WALLET",
         {
@@ -619,7 +635,9 @@ def test_b5_concurrency_standard_sign_and_edit_abort_stage_and_commit_zero_tocto
         )
 
     # Case 1: Concurrent Standard sign bumps use_count & last_used_at between stage and commit -> state_changed!
-    ch = api.create_vault_standard_upgrade_challenge("B5_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    ch = api.create_vault_standard_upgrade_challenge(
+        "B5_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-b5"
+    )
     rb = api.rebox_vault_standard_upgrade(
         "B5_KEY",
         {
@@ -681,9 +699,20 @@ def test_b6_server_fault_cases_and_avault_0_1_19_gate_and_owner_only_routes(tmp_
             public_meta={"signing_public_key": {"curve": "ed25519", "chain": "solana", "public_key": ed_pk}},
         )
 
-    # avault < 0.1.19 fails closed with avault_upgrade_required before touching secret
+    # avault < 0.1.19 fails closed right at /challenge BEFORE wasting a Passkey #1 tap (and also at /rebox)
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: "/fake/avault-0.1.18")
+    monkeypatch.setattr(api, "_probe_avault_version", lambda _p: "0.1.18")
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18", "path": "/fake/avault-0.1.18"})
+    with pytest.raises(api.VaultApiError) as pre_old:
+        api.create_vault_standard_upgrade_challenge(
+            "B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-b6"
+        )
+    assert pre_old.value.code == "avault_upgrade_required"
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
     monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18"})
-    ch0 = api.create_vault_standard_upgrade_challenge("B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    ch0 = api.create_vault_standard_upgrade_challenge(
+        "B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-b6"
+    )
     with pytest.raises(api.VaultApiError) as old_avault:
         api.rebox_vault_standard_upgrade(
             "B6_KEY",
@@ -699,7 +728,9 @@ def test_b6_server_fault_cases_and_avault_0_1_19_gate_and_owner_only_routes(tmp_
     assert old_avault.value.minimum_version == "0.1.19"
 
     monkeypatch.setattr(api, "avault_rebox_key", _fake_rebox_key)
-    ch = api.create_vault_standard_upgrade_challenge("B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    ch = api.create_vault_standard_upgrade_challenge(
+        "B6_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-b6"
+    )
     rb = api.rebox_vault_standard_upgrade(
         "B6_KEY",
         {
@@ -787,3 +818,301 @@ def test_b6_server_fault_cases_and_avault_0_1_19_gate_and_owner_only_routes(tmp_
     # Owner-only HTTP authorization rule covers stage and cancel
     assert authorization.required_instance_role("POST", "/api/vault/secrets/B6_KEY/upgrade-protection/stage") == "owner"
     assert authorization.required_instance_role("POST", "/api/vault/secrets/B6_KEY/upgrade-protection/cancel") == "owner"
+
+
+def test_b5_intervening_sign_after_challenge_and_metadata_edit_without_updated_at_stop_conversion(tmp_path, monkeypatch):
+    """GPT R1 P1 & P2: sign between challenge->rebox and update_secret_metadata between stage->commit both fail closed."""
+    from storage import read_only_query
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
+    monkeypatch.setattr(api, "avault_rebox_key", _fake_rebox_key)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    cred, factor_id = _setup_durable_passkey()
+    ed_seed = bytes(range(120, 152))
+    ed_pk = _ed25519_pubkey_hex(ed_seed)
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="CONCUR_KEY",
+            kind="keypair",
+            signer_kind="local",
+            protection="standard",
+            sealed=_std_sealed("CONCUR_STD"),
+            public_meta={"signing_public_key": {"curve": "ed25519", "chain": "solana", "public_key": ed_pk}},
+        )
+
+    # 1. Challenge -> intervening Standard sign (record_signing_use: bumps use_count/last_used_at, NOT updated_at) -> rebox MUST reject!
+    ch1 = api.create_vault_standard_upgrade_challenge(
+        "CONCUR_KEY",
+        {"recipient_public_key": SANDBOX_PUBKEY},
+        origin=ORIGIN,
+        owner_session_binding="sess-b5",
+    )
+    with api._vault_engine().begin() as conn:
+        vault_service.record_signing_use(conn, "CONCUR_KEY")
+    with pytest.raises(api.VaultApiError) as sign_err:
+        api.rebox_vault_standard_upgrade(
+            "CONCUR_KEY",
+            {
+                "context": ch1["context"],
+                "recipient_public_key": SANDBOX_PUBKEY,
+                "authorization": _authorize_phase1(cred, factor_id, ch1),
+            },
+            origin=ORIGIN,
+            owner_session_binding="sess-b5",
+        )
+    assert sign_err.value.code == "vault_standard_upgrade_state_changed"
+
+    # 2. Challenge bound to sess-a -> rebox from sess-b MUST reject with authz_invalid (403)!
+    ch2 = api.create_vault_standard_upgrade_challenge(
+        "CONCUR_KEY",
+        {"recipient_public_key": SANDBOX_PUBKEY},
+        origin=ORIGIN,
+        owner_session_binding="sess-a",
+    )
+    with pytest.raises(api.VaultApiError) as sess_err:
+        api.rebox_vault_standard_upgrade(
+            "CONCUR_KEY",
+            {
+                "context": ch2["context"],
+                "recipient_public_key": SANDBOX_PUBKEY,
+                "authorization": _authorize_phase1(cred, factor_id, ch2),
+            },
+            origin=ORIGIN,
+            owner_session_binding="sess-b",
+        )
+    assert sess_err.value.code == "vault_standard_upgrade_authz_invalid"
+    assert sess_err.value.status == 403
+
+    # 3. Stage -> verify local ciphertext length != 48 (47B & 49B) is rejected at stage!
+    reboxed = api.rebox_vault_standard_upgrade(
+        "CONCUR_KEY",
+        {
+            "context": ch2["context"],
+            "recipient_public_key": SANDBOX_PUBKEY,
+            "authorization": _authorize_phase1(cred, factor_id, ch2),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-a",
+    )
+    for bad_len in (47, 49):
+        bad_env = _protected_key_envelope(
+            cred,
+            record_meta={"kind": "keypair", "public_key": ed_pk, "curve": "ed25519"},
+            ct_len=bad_len,
+            tag=bad_len,
+        )
+        with pytest.raises(api.VaultApiError) as len_err:
+            api.stage_vault_standard_upgrade(
+                "CONCUR_KEY",
+                {
+                    "commit_token": reboxed["commit_token"],
+                    "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA,
+                    "envelope": bad_env,
+                },
+                origin=ORIGIN,
+                owner_session_binding="sess-a",
+            )
+        assert len_err.value.code == "vault_standard_upgrade_envelope_invalid"
+
+    # Stage validly, then call update_secret_metadata (does NOT bump updated_at!) -> commit MUST reject!
+    staged_env = _protected_key_envelope(
+        cred,
+        record_meta={"kind": "keypair", "public_key": ed_pk, "curve": "ed25519"},
+        ct_len=48,
+        tag=55,
+    )
+    st = api.stage_vault_standard_upgrade(
+        "CONCUR_KEY",
+        {
+            "commit_token": reboxed["commit_token"],
+            "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA,
+            "envelope": staged_env,
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-a",
+    )
+    assert "vault_standard_upgrade_staged" in read_only_query._DENIED_TABLES
+
+    with api._vault_engine().begin() as conn:
+        vault_service.update_secret_metadata(conn, "CONCUR_KEY", description="edited", tags=["edited"])
+
+    vctx = st["verify_context"]
+    with pytest.raises(api.VaultApiError) as meta_err:
+        api.commit_vault_standard_upgrade(
+            "CONCUR_KEY",
+            {
+                "verify_challenge_id": vctx["verifyChallengeId"],
+                "actual_envelope_sha256": vctx["stagedEnvelopeSha256"],
+                "signatures": _sign_all_slots(vctx, local_ed_seed=ed_seed),
+            },
+            origin=ORIGIN,
+            owner_session_binding="sess-a",
+        )
+    assert meta_err.value.code == "vault_standard_upgrade_state_changed"
+
+    # Malformed cancel payload MUST reject with 400 (no silent broad cancel).
+    with pytest.raises(api.VaultApiError) as cancel_err:
+        api.cancel_vault_standard_upgrade("CONCUR_KEY", {}, owner_session_binding="sess-a")
+    assert cancel_err.value.status == 400
+
+
+def test_expired_stage_durable_delete_parent_delete_sweep_and_avault_fallback(tmp_path, monkeypatch):
+    """GPT R1 P2: expired commit durably deletes staged row; delete_secret & sweep clean staged; avault fallback has no TypeError."""
+    import subprocess
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
+    monkeypatch.setattr(api, "avault_rebox_key", _fake_rebox_key)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    cred, factor_id = _setup_durable_passkey()
+    ed_seed = bytes(range(160, 192))
+    ed_pk = _ed25519_pubkey_hex(ed_seed)
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="EXP_KEY",
+            kind="keypair",
+            signer_kind="local",
+            protection="standard",
+            sealed=_std_sealed("EXP_STD"),
+            public_meta={"signing_public_key": {"curve": "ed25519", "chain": "solana", "public_key": ed_pk}},
+        )
+
+    ch = api.create_vault_standard_upgrade_challenge(
+        "EXP_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-exp"
+    )
+    reboxed = api.rebox_vault_standard_upgrade(
+        "EXP_KEY",
+        {
+            "context": ch["context"],
+            "recipient_public_key": SANDBOX_PUBKEY,
+            "authorization": _authorize_phase1(cred, factor_id, ch),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-exp",
+    )
+    st = api.stage_vault_standard_upgrade(
+        "EXP_KEY",
+        {
+            "commit_token": reboxed["commit_token"],
+            "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA,
+            "envelope": _protected_key_envelope(
+                cred, record_meta={"kind": "keypair", "public_key": ed_pk, "curve": "ed25519"}, ct_len=48, tag=66
+            ),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-exp",
+    )
+    vctx = st["verify_context"]
+    with api._vault_engine().begin() as conn:
+        conn.execute(
+            vault_standard_upgrade_staged.update()
+            .where(vault_standard_upgrade_staged.c.verify_challenge_id == vctx["verifyChallengeId"])
+            .values(expires_at="2020-01-01T00:00:00.000Z")
+        )
+    with pytest.raises(api.VaultApiError) as exp_err:
+        api.commit_vault_standard_upgrade(
+            "EXP_KEY",
+            {
+                "verify_challenge_id": vctx["verifyChallengeId"],
+                "actual_envelope_sha256": vctx["stagedEnvelopeSha256"],
+                "signatures": _sign_all_slots(vctx, local_ed_seed=ed_seed),
+            },
+            origin=ORIGIN,
+            owner_session_binding="sess-exp",
+        )
+    assert exp_err.value.code == "vault_standard_upgrade_commit_expired"
+    with api._vault_engine().connect() as conn:
+        assert conn.execute(select(vault_standard_upgrade_staged)).all() == []
+
+    # Stage again, expire it, and verify sweep_temporary_secrets purges expired staged rows!
+    ch2 = api.create_vault_standard_upgrade_challenge(
+        "EXP_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-exp"
+    )
+    reboxed2 = api.rebox_vault_standard_upgrade(
+        "EXP_KEY",
+        {
+            "context": ch2["context"],
+            "recipient_public_key": SANDBOX_PUBKEY,
+            "authorization": _authorize_phase1(cred, factor_id, ch2),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-exp",
+    )
+    st2 = api.stage_vault_standard_upgrade(
+        "EXP_KEY",
+        {
+            "commit_token": reboxed2["commit_token"],
+            "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA,
+            "envelope": _protected_key_envelope(
+                cred, record_meta={"kind": "keypair", "public_key": ed_pk, "curve": "ed25519"}, ct_len=48, tag=67
+            ),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-exp",
+    )
+    with api._vault_engine().begin() as conn:
+        conn.execute(
+            vault_standard_upgrade_staged.update()
+            .where(vault_standard_upgrade_staged.c.verify_challenge_id == st2["verify_context"]["verifyChallengeId"])
+            .values(expires_at="2020-01-01T00:00:00.000Z")
+        )
+    vault_service.sweep_temporary_secrets(api._vault_engine())
+    with api._vault_engine().connect() as conn:
+        assert conn.execute(select(vault_standard_upgrade_staged)).all() == []
+
+    # Stage again (non-expired) and verify delete_secret removes orphaned staged rows!
+    ch3 = api.create_vault_standard_upgrade_challenge(
+        "EXP_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-exp"
+    )
+    reboxed3 = api.rebox_vault_standard_upgrade(
+        "EXP_KEY",
+        {
+            "context": ch3["context"],
+            "recipient_public_key": SANDBOX_PUBKEY,
+            "authorization": _authorize_phase1(cred, factor_id, ch3),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-exp",
+    )
+    api.stage_vault_standard_upgrade(
+        "EXP_KEY",
+        {
+            "commit_token": reboxed3["commit_token"],
+            "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA,
+            "envelope": _protected_key_envelope(
+                cred, record_meta={"kind": "keypair", "public_key": ed_pk, "curve": "ed25519"}, ct_len=48, tag=68
+            ),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-exp",
+    )
+    with api._vault_engine().begin() as conn:
+        vault_service.delete_secret(conn, "EXP_KEY")
+    with api._vault_engine().connect() as conn:
+        assert conn.execute(select(vault_standard_upgrade_staged)).all() == []
+
+    # Verify avault_rebox_key unsupported-subcommand fallback raises typed AvaultError (never TypeError)!
+    monkeypatch.undo()
+    monkeypatch.setattr(api, "_require_avault_key_upgrade_surface", lambda _f: None)
+    monkeypatch.setattr(
+        api,
+        "_run_avault",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            ["avault", "rebox-key"], 2, stdout=b"", stderr=b"error: unrecognized subcommand 'rebox-key'"
+        ),
+    )
+    with pytest.raises(api.AvaultError) as fb_err:
+        api.avault_rebox_key(
+            request_id="req1",
+            recipient_public_key=SANDBOX_PUBKEY,
+            mode="keypair-ed25519",
+            name="EXP_KEY",
+            envelope={"ciphertext": "AA==", "nonce": "AA==", "wrap_meta": "{}"},
+            expected_public_key=ed_pk,
+        )
+    assert getattr(fb_err.value, "minimum_version", None) == api.AVAULT_KEY_UPGRADE_MIN_VERSION

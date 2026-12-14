@@ -618,6 +618,7 @@ def test_crash_during_commit_rolls_back_atomically_leaving_standard_and_grants_i
 
 def test_refuses_signing_keys_temporary_secrets_protected_and_uninitialized_vault(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "_resolve_avault_cli_path", lambda: None)
 
     # Uninitialized vault -> setup_required
     with api._vault_engine().begin() as conn:

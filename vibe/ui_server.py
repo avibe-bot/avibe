@@ -6692,6 +6692,7 @@ async def vault_standard_upgrade_challenge_post(name: str, starlette_request: Fa
                     request.json,
                     origin=_vault_sandbox_webauthn_origin(),
                     user_context=context,
+                    owner_session_binding=session_binding,
                 )
             )
             resp.headers["Cache-Control"] = "no-store"
@@ -6769,7 +6770,7 @@ async def vault_standard_upgrade_cancel_post(name: str, starlette_request: FastA
                 await asyncio.to_thread(
                     api.cancel_vault_standard_upgrade,
                     name,
-                    request.json if isinstance(request.json, dict) else {},
+                    request.json,
                     user_context=context,
                     owner_session_binding=session_binding,
                 )

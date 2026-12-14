@@ -10,8 +10,6 @@
 //   7. Refused case for MPC/external signing key (`refused-mpc-*`)
 //   8. Updated truthful Standard-custody copy surfaces requested by Product (`copy-onboarding-vault-*`,
 //      `copy-hd-import-standard-desktop`, `copy-totp-standard-desktop`, `copy-always-ask-help-desktop`)
-import { TipOfTheDay } from '@/components/home/TipOfTheDay';
-import { useTips } from '@/components/home/homeCopy';
 import { VaultHdWalletDialog } from '@/components/ui/vault-hd-wallet-detail';
 import { VaultSecretDialog } from '@/components/ui/vault-secret-dialog';
 import { VaultStandardUpgradeDialog } from '@/components/ui/vault-standard-upgrade-dialog';
@@ -19,6 +17,7 @@ import { VaultsPage } from '@/components/workbench/VaultsPage';
 import type { VaultRequest } from '@/context/ApiContext';
 
 import { frames } from '../../frame';
+import { VaultOnboardingTipCard } from '../../kit/VaultOnboardingTipCard';
 import { VaultStandardUpgradeSandboxCard } from '../../kit/VaultStandardUpgradeSandboxCard';
 import { IMPORTED_ADDRESSES } from '../../kit/vault-mnemonic/data';
 import { consolePage, phoneShell } from '../workbench/fixtures';
@@ -158,17 +157,6 @@ const walletAfterDialog = (
     onChanged={noop}
   />
 );
-
-function VaultOnboardingTipCard() {
-  const tips = useTips({ name: '奶酪包', petShortcut: null });
-  return (
-    <div className="flex min-h-full items-center justify-center bg-canvas p-5">
-      <div className="w-full max-w-2xl">
-        <TipOfTheDay tips={[tips.vault]} start={0} onTry={noop} onHide={noop} />
-      </div>
-    </div>
-  );
-}
 
 const walletAccount0Addresses = {
   eth: IMPORTED_ADDRESSES[0].eth,

@@ -1874,4 +1874,21 @@ scenarios:
     layer: scenario
     backend: opencode
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth
+  - id: AUTH-SETUP-945
+    name: Two-Passkey Standard-to-Protected signing-key conversion closes the HTTP challenge/rebox/stage/cancel/commit loop and preserves Standard usability on cancel
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_standard_to_protected_signing_key_two_passkey_conversion_and_cancel_closed_loop
+    reason: >-
+      Exercises the real FastAPI /api/vault/secrets/{name}/upgrade-protection/{challenge,rebox,stage,cancel,commit}
+      routes against real SQLite with Owner session binding, real WebAuthn Passkey assertions, real AES-GCM sealing
+      of a 48-byte Protected keypair envelope, cancellation before Step 2 leaving the Standard key untouched and
+      usable, followed by a fresh Step 1 -> Step 2 independent decryption & proof-signature handoff committing
+      verbatim Protected bytes, tightening always_ask=True, and rejecting Member callers on every route.
+    supporting_tests:
+      - tests/test_vault_standard_upgrade_signing_keys.py
+      - ui/src/lib/vaultStandardUpgrade.test.ts
+      - ui/src/components/ui/vault-standard-upgrade-dialog.test.tsx
 next_priority: []

@@ -84,6 +84,9 @@ export type StandardUpgradeFailure =
   | 'already_protected'
   | 'owner_only'
   | 'self_verify_failed'
+  | 'root_mismatch'
+  | 'commit_invalid'
+  | 'commit_uncertain'
   | 'failed';
 
 export type StandardUpgradeOutcome =
@@ -98,10 +101,11 @@ const SERVER_REASONS: Record<string, StandardUpgradeFailure> = {
   vault_standard_upgrade_authz_expired: 'expired',
   vault_standard_upgrade_commit_expired: 'expired',
   vault_standard_upgrade_authz_used: 'failed',
-  vault_standard_upgrade_commit_used: 'failed',
+  vault_standard_upgrade_commit_used: 'commit_invalid',
+  vault_standard_upgrade_commit_invalid: 'commit_invalid',
   vault_standard_upgrade_state_changed: 'changed',
   vault_standard_upgrade_verification_failed: 'self_verify_failed',
-  vault_standard_upgrade_root_mismatch: 'self_verify_failed',
+  vault_standard_upgrade_root_mismatch: 'root_mismatch',
   vault_secret_access_denied: 'owner_only',
   avault_upgrade_required: 'rebox_unavailable',
   avault_authorization_required: 'keychain_auth_required',
@@ -119,7 +123,8 @@ const SANDBOX_REASONS: Record<string, StandardUpgradeFailure> = {
   standard_upgrade_context_clock_skew: 'clock_skew',
   sandbox_not_visible: 'not_visible',
   upgrade_self_verify_failed: 'self_verify_failed',
-  upgrade_root_mismatch: 'self_verify_failed',
+  standard_upgrade_verify_failed: 'self_verify_failed',
+  upgrade_root_mismatch: 'root_mismatch',
 };
 
 const errorCode = (error: unknown): string | undefined =>
@@ -654,6 +659,9 @@ export async function verifyAndCommitStandardKeyUpgrade(
       verified_standard_removed: undefined,
     }));
   if (!committed.ok || !committed.secret) {
+    if (!committed.code) {
+      return { ok: false, reason: 'commit_uncertain' };
+    }
     return serverFailureOutcome(committed.code, committed.message);
   }
   return {

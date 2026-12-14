@@ -4771,12 +4771,70 @@ def _require_standard_upgrade_root_and_factors(
     return wrap_meta, matching_factors
 
 
-def _purge_expired_standard_upgrade_staged(conn: Connection, *, now_iso: str | None = None) -> int:
+def _standard_upgrade_key_state_hash(row: dict[str, Any]) -> str:
+    """Canonical SHA-256 over mutable Standard signing-key state (catches signs and metadata/policy edits without updated_at bumps)."""
+    snapshot = {
+        "v": 1,
+        "id": str(row["id"]),
+        "name": str(row["name"]),
+        "protection": str(row.get("protection") or ""),
+        "kind": str(row.get("kind") or ""),
+        "signer_kind": row.get("signer_kind"),
+        "updated_at": str(row["updated_at"]),
+        "use_count": int(row.get("use_count") or 0),
+        "last_used_at": row.get("last_used_at"),
+        "description": row.get("description"),
+        "tags": row.get("tags"),
+        "policy": row.get("policy"),
+        "public_meta": row.get("public_meta"),
+        "ciphertext": row.get("ciphertext"),
+        "nonce": row.get("nonce"),
+        "wrap_meta": row.get("wrap_meta"),
+    }
+    return hashlib.sha256(vault_policy.canonical_json(snapshot).encode("utf-8")).hexdigest()
+
+
+def _standard_upgrade_key_challenge_stamp(row: dict[str, Any], session_binding: str) -> str:
+    return f"k1:{row['updated_at']}|{_standard_upgrade_key_state_hash(row)}|{session_binding}"
+
+
+def _standard_upgrade_key_stage_stamp(row: dict[str, Any]) -> str:
+    return f"k1:{row['updated_at']}|{_standard_upgrade_key_state_hash(row)}"
+
+
+def _parse_standard_upgrade_key_challenge_stamp(raw: Any) -> tuple[str, str, str] | None:
+    if not isinstance(raw, str) or not raw.startswith("k1:"):
+        return None
+    parts = raw[3:].split("|")
+    if len(parts) != 3 or not all(parts):
+        return None
+    return parts[0], parts[1], parts[2]
+
+
+def purge_expired_standard_upgrade_staged(
+    conn: Connection,
+    *,
+    verify_challenge_id: str | None = None,
+    now_iso: str | None = None,
+) -> int:
+    """Purge expired staged conversion rows under PRAGMA secure_delete = ON."""
     cutoff = now_iso or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    res = conn.execute(
-        vault_standard_upgrade_staged.delete().where(vault_standard_upgrade_staged.c.expires_at <= cutoff)
-    )
-    return int(res.rowcount or 0)
+    secure_delete = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
+    conn.exec_driver_sql("PRAGMA secure_delete=ON")
+    try:
+        stmt = vault_standard_upgrade_staged.delete().where(
+            vault_standard_upgrade_staged.c.expires_at <= cutoff
+        )
+        if verify_challenge_id is not None:
+            stmt = stmt.where(vault_standard_upgrade_staged.c.verify_challenge_id == verify_challenge_id)
+        res = conn.execute(stmt)
+        return int(res.rowcount or 0)
+    finally:
+        conn.exec_driver_sql(f"PRAGMA secure_delete={int(secure_delete)}")
+
+
+def _purge_expired_standard_upgrade_staged(conn: Connection, *, now_iso: str | None = None) -> int:
+    return purge_expired_standard_upgrade_staged(conn, now_iso=now_iso)
 
 
 def _require_standard_upgrade_key_target(
@@ -4903,9 +4961,10 @@ def create_standard_upgrade_challenge(
     rp_id: str,
     origin: str,
     user_context: Any = None,
+    owner_session_binding: str | None = None,
 ) -> dict[str, Any]:
     """Issue a single-use Owner Passkey authorization context for Standard-to-Protected conversion."""
-    require_instance_owner_access(user_context=user_context)
+    owner_ctx = require_instance_owner_access(user_context=user_context)
     if not isinstance(payload, dict) or set(payload) != {"recipient_public_key"}:
         raise InvalidRequestError("standard upgrade challenge requires recipient_public_key only")
     try:
@@ -4940,13 +4999,14 @@ def create_standard_upgrade_challenge(
             digest = vault_webauthn.challenge_hash(vault_standard_upgrade.key_challenge_bytes(context))
         except vault_standard_upgrade.StandardUpgradeContextError as exc:
             raise StandardUpgradeError("context_unsupported", str(exc)) from exc
+        session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
         conn.execute(
             vault_operation_challenges.insert().values(
                 id=context["challengeId"],
                 operation=vault_standard_upgrade.KEY_OPERATION,
                 secret_name=str(row["name"]),
                 secret_id=row["id"],
-                secret_updated_at=row["updated_at"],
+                secret_updated_at=_standard_upgrade_key_challenge_stamp(row, session_binding),
                 challenge_hash=digest,
                 rp_id=rp_id,
                 origin=origin,
@@ -5068,12 +5128,21 @@ def _verify_standard_upgrade_key_authorization(
             raise StandardUpgradeError(
                 "authz_invalid", "Conversion context does not match the issued authorization", status=403
             )
-        if (
-            challenge["secret_name"] != row["name"]
-            or challenge["secret_id"] != row["id"]
-            or challenge["secret_updated_at"] != row["updated_at"]
-        ):
+        if challenge["secret_name"] != row["name"] or challenge["secret_id"] != row["id"]:
             raise StandardUpgradeError("state_changed", "Signing key changed before conversion completed")
+        parsed_stamp = _parse_standard_upgrade_key_challenge_stamp(challenge["secret_updated_at"])
+        live_state_hash = _standard_upgrade_key_state_hash(row)
+        if parsed_stamp is None:
+            if challenge["secret_updated_at"] != row["updated_at"]:
+                raise StandardUpgradeError("state_changed", "Signing key changed before conversion completed")
+        else:
+            issued_updated_at, issued_state_hash, issued_session_binding = parsed_stamp
+            if not hmac.compare_digest(issued_session_binding, session_binding):
+                raise StandardUpgradeError(
+                    "authz_invalid", "Conversion challenge does not match this session", status=403
+                )
+            if issued_updated_at != str(row["updated_at"]) or not hmac.compare_digest(issued_state_hash, live_state_hash):
+                raise StandardUpgradeError("state_changed", "Signing key changed or was used before conversion completed")
 
         descriptor = next((f for f in context["factors"] if f["factorId"] == authorization["factor_id"]), None)
         factor = conn.execute(
@@ -5136,6 +5205,7 @@ def _verify_standard_upgrade_key_authorization(
             owner_session_binding=session_binding,
             rp_id=rp_id,
             origin=origin,
+            secret_state_hash=live_state_hash,
         )
         conn.execute(
             vault_operation_challenges.insert().values(
@@ -5143,7 +5213,7 @@ def _verify_standard_upgrade_key_authorization(
                 operation=vault_standard_upgrade.KEY_COMMIT_OPERATION,
                 secret_name=str(row["name"]),
                 secret_id=row["id"],
-                secret_updated_at=row["updated_at"],
+                secret_updated_at=_standard_upgrade_key_stage_stamp(row),
                 challenge_hash=commit_hash,
                 rp_id=rp_id,
                 origin=origin,
@@ -5743,6 +5813,8 @@ def _validate_protected_upgrade_key_envelope(
     mode = key_info["mode"]
     raw_rm = parsed_wrap.get("record_meta")
     if mode == "keypair-secp256k1":
+        if len(ct_bytes) != 48:
+            raise StandardUpgradeError("envelope_invalid", "Protected secp256k1 envelope ciphertext must be exactly 48 bytes", status=400)
         expected_pk = str(key_info["expected_public_key"])
         if (
             not isinstance(raw_rm, dict)
@@ -5754,6 +5826,8 @@ def _validate_protected_upgrade_key_envelope(
         canonical_rm: dict[str, Any] = {"kind": "keypair", "public_key": expected_pk}
         expected_public: Any = expected_pk
     elif mode == "keypair-ed25519":
+        if len(ct_bytes) != 48:
+            raise StandardUpgradeError("envelope_invalid", "Protected ed25519 envelope ciphertext must be exactly 48 bytes", status=400)
         expected_pk = str(key_info["expected_public_key"])
         if (
             not isinstance(raw_rm, dict)
@@ -5867,14 +5941,16 @@ def stage_standard_upgrade_key(
         expires_at = _parse_iso_datetime(commit_row["expires_at"])
         if expires_at is None or expires_at <= datetime.now(timezone.utc):
             raise StandardUpgradeError("commit_expired", "This conversion commit token expired")
+        live_state_hash = _standard_upgrade_key_state_hash(row)
+        live_stage_stamp = _standard_upgrade_key_stage_stamp(row)
         if (
             commit_row["rp_id"] != rp_id
             or commit_row["origin"] != origin
             or commit_row["secret_name"] != row["name"]
             or commit_row["secret_id"] != row["id"]
-            or commit_row["secret_updated_at"] != row["updated_at"]
+            or commit_row["secret_updated_at"] != live_stage_stamp
         ):
-            raise StandardUpgradeError("state_changed", "Signing key changed before conversion staged")
+            raise StandardUpgradeError("state_changed", "Signing key changed or was used before conversion staged")
 
         expected_commit_hash = vault_standard_upgrade.key_commit_binding_hash(
             commit_token=str(payload["commit_token"]),
@@ -5888,6 +5964,7 @@ def stage_standard_upgrade_key(
             owner_session_binding=session_binding,
             rp_id=rp_id,
             origin=origin,
+            secret_state_hash=live_state_hash,
         )
         if not hmac.compare_digest(str(commit_row["challenge_hash"]), expected_commit_hash):
             raise StandardUpgradeError(
@@ -5950,7 +6027,7 @@ def stage_standard_upgrade_key(
                 secret_id=row["id"],
                 secret_name=str(row["name"]),
                 mode=key_info["mode"],
-                secret_updated_at=str(row["updated_at"]),
+                secret_updated_at=live_stage_stamp,
                 secret_use_count=int(row["use_count"] or 0),
                 secret_last_used_at=row.get("last_used_at"),
                 ciphertext=staged_sealed.ciphertext,
@@ -6011,15 +6088,14 @@ def cancel_standard_upgrade_key(
 ) -> dict[str, Any]:
     """Immediately delete pending staged ciphertext when the owner closes Step 2 without finishing."""
     owner_ctx = require_instance_owner_access(user_context=user_context)
-    body = payload if isinstance(payload, dict) else {}
-    if set(body) - {"verify_challenge_id"}:
-        raise InvalidRequestError("standard upgrade cancel accepts only optional verify_challenge_id")
-    verify_id = body.get("verify_challenge_id")
-    if verify_id is not None:
-        try:
-            verify_id = vault_standard_upgrade.parse_verify_challenge_id(verify_id)
-        except vault_standard_upgrade.StandardUpgradeContextError as exc:
-            raise InvalidRequestError(str(exc)) from exc
+    if not isinstance(payload, dict):
+        raise InvalidRequestError("standard upgrade cancel payload must be a JSON object")
+    if set(payload) != {"verify_challenge_id"}:
+        raise InvalidRequestError("standard upgrade cancel requires verify_challenge_id only")
+    try:
+        verify_id = vault_standard_upgrade.parse_verify_challenge_id(payload.get("verify_challenge_id"))
+    except vault_standard_upgrade.StandardUpgradeContextError as exc:
+        raise InvalidRequestError(str(exc)) from exc
     session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
     conn.execute(text("PRAGMA secure_delete = ON"))
     with conn.begin_nested():
@@ -6027,9 +6103,8 @@ def cancel_standard_upgrade_key(
         stmt = vault_standard_upgrade_staged.delete().where(
             vault_standard_upgrade_staged.c.secret_name == name,
             vault_standard_upgrade_staged.c.owner_session_binding == session_binding,
+            vault_standard_upgrade_staged.c.verify_challenge_id == verify_id,
         )
-        if verify_id is not None:
-            stmt = stmt.where(vault_standard_upgrade_staged.c.verify_challenge_id == verify_id)
         res = conn.execute(stmt)
     return {"ok": True, "cancelled": int(res.rowcount or 0)}
 
@@ -6213,10 +6288,11 @@ def commit_standard_upgrade_key(
         # Guardrail #4: Read live Standard row & OLD public keys inside the SAME write transaction.
         row = _require_row(conn, name)
         key_info = _require_standard_upgrade_key_target(conn, row)
+        live_stage_stamp = _standard_upgrade_key_stage_stamp(row)
         if (
             row["id"] != staged["secret_id"]
             or key_info["mode"] != staged["mode"]
-            or str(row["updated_at"]) != str(staged["secret_updated_at"])
+            or live_stage_stamp != str(staged["secret_updated_at"])
             or int(row["use_count"] or 0) != int(staged["secret_use_count"])
             or row.get("last_used_at") != staged.get("secret_last_used_at")
         ):
@@ -6234,10 +6310,11 @@ def commit_standard_upgrade_key(
 
         slots = json.loads(str(staged["slots_json"]))
         expected_public = json.loads(str(staged["expected_public_json"]))
-        if set(raw_signatures) != set(slots):
+        mode = str(staged["mode"])
+        expected_slots = vault_standard_upgrade.expected_verify_slots(mode, key_info.get("enabled_account_count"))
+        if slots != expected_slots or set(raw_signatures) != set(slots):
             raise StandardUpgradeError("verification_failed", "Proof signatures do not match required verification slots", status=400)
 
-        mode = str(staged["mode"])
         old_local_pk_hex: str | None = None
         old_hd_accounts: list[dict[str, Any]] | None = None
         verified_hd_table: list[dict[str, Any]] | None = None
@@ -6250,9 +6327,11 @@ def commit_standard_upgrade_key(
             verified_hd_table = expected_public
             if not isinstance(verified_hd_table, list) or len(verified_hd_table) != vault_hd.ACCOUNT_LIMIT:
                 raise StandardUpgradeError("verification_failed", "Staged HD public table is invalid", status=400)
+            live_profile = vault_hd.BITCOIN_PROFILE if key_info["has_bitcoin_profile"] else None
+            fields_to_compare = vault_hd.public_fields(live_profile)
             for idx, (old_row, v1_row) in enumerate(zip(old_hd_accounts, verified_hd_table, strict=True)):
-                for field in ("evm", "bitcoin", "solana"):
-                    if old_row[field] != v1_row[field]:
+                for field in fields_to_compare:
+                    if old_row.get(field) != v1_row.get(field):
                         raise StandardUpgradeError("state_changed", f"Stored HD account {idx} changed before commit")
 
         # Verify EVERY B1/B2 proof signature against the OLD public keys BEFORE destroying Standard copy!
@@ -7928,6 +8007,13 @@ def _delete_secret_row(
         conn.execute(vault_secrets.delete().where(vault_secrets.c.id == row["id"]))
         if _is_temporary(row):
             conn.execute(vault_temporary_lifetimes.delete().where(vault_temporary_lifetimes.c.secret_id == row["id"]))
+        # Remove any orphaned staged Standard->Protected candidate for this parent.
+        conn.execute(
+            vault_standard_upgrade_staged.delete().where(
+                (vault_standard_upgrade_staged.c.secret_id == row["id"])
+                | (vault_standard_upgrade_staged.c.secret_name == row["name"])
+            )
+        )
     finally:
         if secure_delete is not None:
             conn.exec_driver_sql(f"PRAGMA secure_delete={int(secure_delete)}")
@@ -8005,6 +8091,8 @@ def sweep_temporary_secrets(engine: Any, *, limit: int = 32) -> int:
     for secret_id in ids:
         with engine.begin() as conn:
             expire_temporary_secret(conn, secret_id)
+    with engine.begin() as conn:
+        purge_expired_standard_upgrade_staged(conn)
     return len(ids)
 
 
