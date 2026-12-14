@@ -395,6 +395,10 @@ struct DirectPathTiming: Sendable {
     /// (it has just opened) is not cut; what is still busy after it is
     /// closed anyway.
     let cutoverQuietSeconds: TimeInterval
+    /// The default bound on holding WebKit's fail-over off while a return
+    /// to the foreground re-binds the listener's port.
+    static let defaultForegroundFailoverHoldSeconds: TimeInterval = 1
+
     /// At the background, how long the App waits between writing its routes
     /// without fail-over and cutting the connections they carry, so that
     /// WebKit's network process has the route before it sees the cut
@@ -402,6 +406,10 @@ struct DirectPathTiming: Sendable {
     /// milliseconds were enough and the wait did not need the main thread
     /// (branch `experiment/webkit-rc6-gate`); no device has shown it.
     let backgroundRouteSettleSeconds: TimeInterval
+    /// On a return to the foreground, how long WebKit's fail-over may stay
+    /// off while the listener's port is re-bound. Past this bound, fail-over
+    /// is allowed anyway so a hung bind cannot leave the page unable to load.
+    let foregroundFailoverHoldSeconds: TimeInterval
 
     init(
         listenerWaitSeconds: TimeInterval,
@@ -410,10 +418,12 @@ struct DirectPathTiming: Sendable {
         strictOpenSeconds: TimeInterval = 10,
         retrySeconds: [TimeInterval] = [0.25, 0.5, 1, 2, 5],
         cutoverQuietSeconds: TimeInterval = 5,
-        backgroundRouteSettleSeconds: TimeInterval = 0.05
+        backgroundRouteSettleSeconds: TimeInterval = 0.05,
+        foregroundFailoverHoldSeconds: TimeInterval = DirectPathTiming.defaultForegroundFailoverHoldSeconds
     ) {
         self.cutoverQuietSeconds = cutoverQuietSeconds
         self.backgroundRouteSettleSeconds = backgroundRouteSettleSeconds
+        self.foregroundFailoverHoldSeconds = foregroundFailoverHoldSeconds
         self.strictOpenSeconds = strictOpenSeconds
         self.listenerWaitSeconds = listenerWaitSeconds
         self.rebindSeconds = rebindSeconds
@@ -570,9 +580,17 @@ final class DirectPathController {
     private let websiteDataStore: AccountWebsiteDataStore
     private let transport: DirectTransporting
     private let isCurrentRuntime: (MobileRuntimeContext) -> Bool
+    typealias RebindOperation = @Sendable (
+        DirectConnectListener,
+        UInt16,
+        String,
+        TimeInterval
+    ) async -> (failure: DirectListenerFailureCause?, generation: Int?)
+
     private let publicBackend: DirectPublicBackend
     private let limits: DirectConnectLimits
     private let timing: DirectPathTiming
+    private let rebindOperation: RebindOperation
     private let notificationCenter: NotificationCenter
     /// The account of which leg carried the pages' connections, sent to the
     /// instance with the rendezvous request.
@@ -926,6 +944,9 @@ final class DirectPathController {
         probationStore: DirectProbationStoring,
         probationClock: DirectProbationClock = .system,
         controlPlaneHost: String? = MobileControlPlaneConfiguration().baseURL.host,
+        rebindOperation: @escaping RebindOperation = { listener, port, nonce, seconds in
+            await DirectPathController.bindAndCheck(listener, port: port, nonce: nonce, within: seconds)
+        },
         onStatusChanged: @escaping () -> Void,
         onAvailabilityChanged: @escaping () -> Void = {},
         isLoadingDocument: @escaping (MobileRuntimeContext) -> Bool,
@@ -945,6 +966,7 @@ final class DirectPathController {
         self.publicBackend = publicBackend
         self.limits = limits
         self.timing = timing
+        self.rebindOperation = rebindOperation
         self.notificationCenter = notificationCenter
         // The App can be launched into the background.
         self.isInBackground = UIApplication.shared.applicationState == .background
@@ -1377,7 +1399,9 @@ final class DirectPathController {
         guard routeOwner.routes(authority.host, store: store), let port = listenerPort else {
             return .normal
         }
-        return .listener(port: port, allowsFailover: routeOwner.allowsFailover(authority.host, store: store))
+        let allowsFailover = routeOwner.allowsFailover(authority.host, store: store)
+            || (!requestedStrict.contains(authority.host) && !isInBackground && listener?.lifecycle.failure != nil)
+        return .listener(port: port, allowsFailover: allowsFailover)
     }
 
     /// The gate of a host routed to `listener`, from its lifecycle and from
@@ -1461,11 +1485,80 @@ final class DirectPathController {
     /// an end that arrives after the account changed counts for nothing.
     private var appRequestsUnderWay = 0
     private var appRequestEpoch = 0
+    /// While `true`, a return to the foreground is still re-binding the
+    /// listener's port and automatic hosts keep `allowFailover == false` so
+    /// WebKit cannot fail over onto a sticky non-listener connection during
+    /// the closed-port window. Cleared when the return settles
+    /// (`finishResume`), when the bounded hold timer expires, or when the
+    /// App leaves the foreground or changes selection/account.
+    private var foregroundFailoverHeld = false
+    /// Generation counter for the active foreground failover hold timer so a
+    /// stale wake-up that races cancellation is a no-op.
+    private var foregroundFailoverHoldGeneration: UInt64 = 0
+    /// One-shot timer bounding `foregroundFailoverHeld` independently of the
+    /// longer foreground watchdog so a hung bind cannot leave the page unable
+    /// to load.
+    private var foregroundFailoverHoldWake: Task<Void, Never>?
 
     /// Whether `host`'s route allows fail-over now. 「仅直连和中继」 is
-    /// unchanged: none.
+    /// unchanged: none. In the background the background rule decides; in the
+    /// foreground fail-over stays off while a return's re-bind hold is active.
     private func routeAllowsFailover(_ host: String) -> Bool {
-        !requestedStrict.contains(host) && (!isInBackground || appRequestedInBackground)
+        guard !requestedStrict.contains(host) else {
+            return false
+        }
+        if isInBackground {
+            return appRequestedInBackground
+        }
+        return !foregroundFailoverHeld
+    }
+
+    /// Holds fail-over off while a foreground return re-binds the listener,
+    /// bounded by `timing.foregroundFailoverHoldSeconds`.
+    private func beginForegroundFailoverHold() {
+        clearForegroundFailoverHold()
+        guard timing.foregroundFailoverHoldSeconds > 0 else {
+            writeFailoverPolicy()
+            return
+        }
+        foregroundFailoverHeld = true
+        writeFailoverPolicy()
+        let holdID = foregroundFailoverHoldGeneration
+        let store = websiteDataStore.identifier
+        let epoch = accountEpoch
+        let seconds = timing.foregroundFailoverHoldSeconds
+        foregroundFailoverHoldWake = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(seconds), clock: .continuous)
+            } catch {
+                return
+            }
+            self?.foregroundFailoverHoldDidExpire(holdID, store: store, accountEpoch: epoch)
+        }
+    }
+
+    /// Ends any active foreground fail-over hold and cancels its timer without
+    /// writing routes; callers write the policy when appropriate for the
+    /// current store and lifecycle state.
+    private func clearForegroundFailoverHold() {
+        foregroundFailoverHeld = false
+        foregroundFailoverHoldGeneration &+= 1
+        foregroundFailoverHoldWake?.cancel()
+        foregroundFailoverHoldWake = nil
+    }
+
+    private func foregroundFailoverHoldDidExpire(_ holdID: UInt64, store: UUID, accountEpoch epoch: Int) {
+        guard
+            foregroundFailoverHoldGeneration == holdID,
+            foregroundFailoverHeld,
+            !isInBackground,
+            websiteDataStore.identifier == store,
+            accountEpoch == epoch
+        else {
+            return
+        }
+        clearForegroundFailoverHold()
+        writeFailoverPolicy()
     }
 
     /// Writes the current store's routes as `routeAllowsFailover` says, for
@@ -1688,6 +1781,7 @@ final class DirectPathController {
         // The App's requests of the old account are no longer counted.
         appRequestsUnderWay = 0
         appRequestEpoch += 1
+        clearForegroundFailoverHold()
         // Nothing counted for this account is sent after it.
         pathUse.removeAll()
         abandonLateRoute()
@@ -1736,6 +1830,7 @@ final class DirectPathController {
     /// same instance is selected again on the return, and what was recorded
     /// before is what a diagnosis after the return needs.
     private func deselect(stoppingTransport: Bool = true, keepingDiagnostics: Bool = false) {
+        clearForegroundFailoverHold()
         if let host = target?.authority.host { armed.remove(host) }
         lossWake?.cancel()
         lossWake = nil
@@ -2867,6 +2962,7 @@ final class DirectPathController {
             abandonLateRoute()
             firstBindStarted = nil
             disarmWatchdog()
+            clearForegroundFailoverHold()
             endRecovery()
             self.listener = nil
             listenerPort = nil
@@ -3267,6 +3363,7 @@ final class DirectPathController {
             return
         }
         isInBackground = true
+        clearForegroundFailoverHold()
         closeFailoverForTheBackground()
         firstRouteWake?.cancel()
         firstRouteWake = nil
@@ -3338,10 +3435,7 @@ final class DirectPathController {
             return
         }
         isInBackground = false
-        // Fail-over is back at once, whatever becomes of the listener: a
-        // return whose port cannot be bound again still loads.
         appRequestedInBackground = false
-        writeFailoverPolicy()
         probation.foreground()
         if let wait = firstRouteWait {
             firstRouteWait = FirstRouteWait(runtime: wait.runtime, store: wait.store)
@@ -3355,17 +3449,20 @@ final class DirectPathController {
         armWatchdog()
         if rebinds.inFlight {
             // A return before the previous return's attempt finished: that
-            // attempt settles this resume too. Held answers stay held and
-            // pending closures stay pending until the listener is ready, or
-            // the attempt has failed.
+            // attempt settles this resume too. Held answers stay held,
+            // fail-over stays off within its bound, and pending closures stay
+            // pending until the listener is ready or the attempt has failed.
             isResuming = true
+            beginForegroundFailoverHold()
             beginRecovery()
             onAvailabilityChanged()
             return
         }
         // Closed for the background, or failed before it: either way the
         // return binds the same port again, and this stay's first attempt
-        // is held like any return's.
+        // is held like any return's. Fail-over stays off while the port is
+        // closed (bounded by `foregroundFailoverHoldSeconds`) and returns once
+        // the re-bind finishes or fails (`finishResume`).
         guard
             let listener,
             let listenerPort,
@@ -3376,6 +3473,7 @@ final class DirectPathController {
             return
         }
         isResuming = true
+        beginForegroundFailoverHold()
         beginRecovery()
         startRebind(listener, port: listenerPort)
         if recovery != nil {
@@ -3401,12 +3499,13 @@ final class DirectPathController {
         let attempt = rebinds.begin()
         let rebindSeconds = timing.rebindSeconds
         let nonce = listener.ownershipNonce
+        let rebind = rebindOperation
         Task { [weak self] in
-            let ended = await Self.bindAndCheck(
+            let ended = await rebind(
                 listener,
-                port: listenerPort,
-                nonce: nonce,
-                within: rebindSeconds
+                listenerPort,
+                nonce,
+                rebindSeconds
             )
             await MainActor.run {
                 self?.rebindDidComplete(
@@ -3575,6 +3674,9 @@ final class DirectPathController {
         }
         completionAwaitingCloses = nil
         hearFailure(of: listener, "the port could not be re-bound and checked")
+        if isResuming, !isInBackground {
+            finishResume()
+        }
         scheduleRetryIfFailed()
     }
 
@@ -3607,6 +3709,8 @@ final class DirectPathController {
     /// state once more, and selects again.
     private func finishResume() {
         isResuming = false
+        clearForegroundFailoverHold()
+        writeFailoverPolicy()
         publishPendingClosures()
         let held = heldReplies
         heldReplies.removeAll()

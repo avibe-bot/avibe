@@ -6927,7 +6927,8 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(failover(), [true])
 
         enterForeground()
-        XCTAssertEqual(failover(), [true])
+        XCTAssertEqual(failover(), [false])
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) { failover() == [true] }
         enterBackground()
         XCTAssertEqual(failover(), [false])
         // A request that does not know its store is the current store's.
