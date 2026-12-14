@@ -933,7 +933,7 @@ class AntigravityAgent(AcpRuntimeBase):
 
         if isinstance(update, AcpMessageChunkUpdate):
             step = update.raw.get("messageId")
-            turn.reply_message_id = step.strip() if isinstance(step, str) and step.strip() else None
+            turn.reply_message_id = step.strip() if isinstance(step, str) else None
         turn.prompt_accepted = True
         session.last_activity = time.monotonic()
 
@@ -1196,6 +1196,17 @@ class AntigravityAgent(AcpRuntimeBase):
             ):
                 session.current_effort = observed_effort
 
+    async def _prompt_blocks(
+        self, client: AcpClient, request: AgentRequest, input_metadata: AgentInputMetadata | None,
+    ) -> list[dict[str, Any]]:
+        # Older agy advertised embeddedContext before it accepted video and PDF alongside audio.
+        return await asyncio.to_thread(
+            self._build_prompt_blocks_sync, request, input_metadata,
+            supports_images=client.supports_images,
+            supports_audio=client.supports_audio,
+            supports_media_resources=client.supports_audio and client.supports_embedded_context,
+        )
+
     async def handle_message(self, request: AgentRequest) -> None:
         if self._shutting_down or getattr(self.antigravity_config, "enabled", True) is False:
             await self._refuse_disabled_turn(request)
@@ -1300,14 +1311,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 input_metadata = replace(input_metadata, handoff=handoff_text)
                 delivering_fork_handoff = True
 
-        prompt_blocks = await asyncio.to_thread(
-            self._build_prompt_blocks_sync,
-            request,
-            input_metadata,
-            supports_images=session.client.supports_images,
-            supports_audio=session.client.supports_audio,
-            supports_media_resources=session.client.supports_audio and session.client.supports_embedded_context,
-        )
+        prompt_blocks = await self._prompt_blocks(session.client, request, input_metadata)
 
         now = time.monotonic()
         turn = _ActiveTurn(
@@ -1661,15 +1665,9 @@ class AntigravityAgent(AcpRuntimeBase):
         if not request.attempt_id:
             return steer_result(SteerOutcome.REFUSED, reason="missing_attempt_identity", backend=self.name)
         session, turn = live
-        # Use exactly the normal input renderer, including file references and image blocks.
         steered_request = replace(turn.request, message=request.text, user_message=request.text, files=list(request.files))
         try:
-            blocks = await asyncio.to_thread(
-                self._build_prompt_blocks_sync, steered_request, request.input_metadata,
-                supports_images=session.client.supports_images,
-                supports_audio=session.client.supports_audio,
-                supports_media_resources=session.client.supports_audio and session.client.supports_embedded_context,
-            )
+            blocks = await self._prompt_blocks(session.client, steered_request, request.input_metadata)
         except Exception:
             return steer_result(SteerOutcome.REFUSED, reason="unsupported_content", backend=self.name)
         async with turn.steer_lock:

@@ -1753,24 +1753,19 @@ class AgentAuthService:
             auth_mode=auth_method,
             cli_path=binary,
         )
-        native_login = False
-        if auth_method == "oauth-personal":
-            health = await probe_cli("antigravity", binary, env=env)
-            native_login = agy_version_at_least(health.version, "1.5.28")
-        if native_login:
-            # The standalone login subcommand does not accept ACP's --disable-telemetry.
+        health = await probe_cli("antigravity", binary, env=env) if auth_method == "oauth-personal" else None
+        if health and agy_version_at_least(health.version, "1.5.28"):
             cmd = [binary, "login", "--no-browser"]
         else:
             cmd = antigravity_acp_command(binary, login=True)
 
             def isolate_opener() -> None:
-                # Keep ownership even if the caller cancels during directory creation.
-                shim_dir = create_antigravity_login_opener_shims()
-                owner_flow.antigravity_opener_shim_dir = shim_dir
-                if shim_dir is not None:
-                    env["PATH"] = shim_dir + os.pathsep + env.get("PATH", os.defpath)
+                # Register cleanup in the worker even if the caller cancels during creation.
+                owner_flow.antigravity_opener_shim_dir = create_antigravity_login_opener_shims()
 
             await _native_auth_thread(isolate_opener)
+            if shim_dir := owner_flow.antigravity_opener_shim_dir:
+                env["PATH"] = shim_dir + os.pathsep + env.get("PATH", os.defpath)
         restore = on_irreversible_start() if on_irreversible_start is not None else None
         try:
             process = await asyncio.create_subprocess_exec(
