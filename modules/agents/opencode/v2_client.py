@@ -297,14 +297,20 @@ def _normalize_v2_parts(content: Any) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         part = dict(item)
-        if part.get("type") == "tool" and isinstance(part.get("state"), dict):
-            state = dict(part["state"])
-            status = state.get("status")
-            if status in ("complete", "done"):
-                state["status"] = "completed"
-            elif status == "failed":
-                state["status"] = "error"
-            part["state"] = state
+        if part.get("type") == "tool":
+            existing_tool = part.get("tool")
+            if not (isinstance(existing_tool, str) and existing_tool.strip()):
+                tool_name = part.get("name")
+                if isinstance(tool_name, str) and tool_name.strip():
+                    part["tool"] = tool_name.strip()
+            if isinstance(part.get("state"), dict):
+                state = dict(part["state"])
+                status = state.get("status")
+                if status in ("complete", "done"):
+                    state["status"] = "completed"
+                elif status == "failed":
+                    state["status"] = "error"
+                part["state"] = state
         parts.append(part)
     return parts
 

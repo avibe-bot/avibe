@@ -1114,3 +1114,136 @@ class OpenCodePollLoop:
                 failure_id=session_id,
             )
             return True
+
+    async def settle_restored_readonly_completed(
+        self,
+        poll_info,
+        server: OpenCodeGeneration,
+        messages: list[Dict[str, Any]],
+    ) -> bool:
+        """Deliver an offline-completed turn once from read-only snapshot evidence."""
+
+        session_id = poll_info.opencode_session_id
+        restored_request = self._build_restored_ack_request(poll_info)
+        context = restored_request.context
+        processing_snapshot = (
+            poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
+        )
+        bind_persisted_launch(context, processing_snapshot.get("model_hub_launch"))
+
+        baseline_message_ids = set(poll_info.baseline_message_ids)
+        emitted_assistant_messages = set(poll_info.emitted_assistant_messages)
+        started_at = time.monotonic()
+
+        await self._observe_native_continuity_evidence(
+            agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
+            native_session_id=session_id,
+            server=server,
+            messages=messages,
+            baseline_message_ids=baseline_message_ids,
+            last_recorded_id=None,
+        )
+
+        last_message = _settlement_assistant_message(
+            messages,
+            baseline_message_ids,
+            native_live=False,
+        )
+        last_info = _message_info(last_message) if last_message else {}
+        msg_error = last_info.get("error")
+        if msg_error:
+            error_text = _opencode_error_text(msg_error)
+            hub_recovery_ended = _is_model_hub_recovery_exhausted(context, msg_error)
+            await self._record_model_hub_failure(context, error_text)
+            message = (
+                self._t("modelHub.recovery.ended")
+                if hub_recovery_ended
+                else self._t("error.opencodeBackendError", error=error_text)
+            )
+            await emit_backend_failure(
+                self._agent.controller,
+                context,
+                "opencode",
+                error_text,
+                display_text=message,
+                request=restored_request,
+                failure_id=str(last_info.get("id") or session_id),
+            )
+            await self.remove_restored_ack(poll_info)
+            return True
+
+        final_text = await self._settle_final_text(
+            context,
+            session_id,
+            messages,
+            baseline_message_ids,
+            last_message,
+            emitted_assistant_messages,
+        )
+        if not final_text and last_info.get("id"):
+            final_text = self._fallback_extract_text(
+                messages,
+                baseline_message_ids,
+                last_message_id=last_info.get("id"),
+                emitted_message_ids=emitted_assistant_messages,
+            )
+
+        if final_text:
+            await self._agent.emit_result_message(
+                context,
+                final_text,
+                subtype="success",
+                started_at=started_at,
+                parse_mode="markdown",
+            )
+        else:
+            await self._agent.emit_result_message(
+                context,
+                "(No response from OpenCode)",
+                subtype="warning",
+                started_at=started_at,
+            )
+
+        await self.remove_restored_ack(poll_info)
+        return True
+
+    async def settle_restored_readonly_interrupted(
+        self,
+        poll_info,
+        server: OpenCodeGeneration,
+        messages: list[Dict[str, Any]],
+        *,
+        error_text: str,
+        display_text: str,
+    ) -> bool:
+        """Settle an interrupted turn from read-only snapshot evidence without replaying."""
+
+        session_id = poll_info.opencode_session_id
+        restored_request = self._build_restored_ack_request(poll_info)
+        context = restored_request.context
+        processing_snapshot = (
+            poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
+        )
+        bind_persisted_launch(context, processing_snapshot.get("model_hub_launch"))
+
+        baseline_message_ids = set(poll_info.baseline_message_ids)
+        await self._observe_native_continuity_evidence(
+            agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
+            native_session_id=session_id,
+            server=server,
+            messages=messages,
+            baseline_message_ids=baseline_message_ids,
+            last_recorded_id=None,
+        )
+
+        await emit_backend_failure(
+            self._agent.controller,
+            context,
+            "opencode",
+            error_text,
+            display_text=display_text,
+            request=restored_request,
+            failure_id=f"lost-generation:{session_id}",
+        )
+        await self.remove_restored_ack(poll_info)
+        return True
