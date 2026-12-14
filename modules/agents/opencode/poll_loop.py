@@ -1236,6 +1236,21 @@ class OpenCodePollLoop:
             last_recorded_id=None,
         )
 
+        steering_snapshot = processing_snapshot.get("opencode_native_steering")
+        logical_turn_id = (
+            str(steering_snapshot.get("logical_turn_id") or "").strip()
+            if isinstance(steering_snapshot, dict)
+            else ""
+        )
+        start_attempt_id = str(processing_snapshot.get("delivery_start_attempt_id") or "").strip()
+        lost_generation_id = str(processing_snapshot.get("opencode_generation_id") or "").strip()
+        scope_id = logical_turn_id or start_attempt_id or lost_generation_id
+        failure_id = (
+            f"lost-generation:{session_id}:{scope_id}"
+            if scope_id
+            else f"lost-generation:{session_id}"
+        )
+
         await emit_backend_failure(
             self._agent.controller,
             context,
@@ -1243,7 +1258,7 @@ class OpenCodePollLoop:
             error_text,
             display_text=display_text,
             request=restored_request,
-            failure_id=f"lost-generation:{session_id}",
+            failure_id=failure_id,
         )
         await self.remove_restored_ack(poll_info)
         return True

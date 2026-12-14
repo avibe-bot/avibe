@@ -3149,11 +3149,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     info = message.get("info", {})
                     if info.get("role") != "assistant":
                         continue
+                    if info.get("id") in baseline_message_ids:
+                        continue
                     time_info = info.get("time") or {}
                     if not time_info.get("completed"):
                         has_in_progress = True
-                        continue
-                    if info.get("id") in baseline_message_ids:
                         continue
                     last_completed_assistant_index = index
                     last_assistant_finish = info.get("finish")

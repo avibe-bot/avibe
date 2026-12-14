@@ -961,3 +961,126 @@ def test_f6_v2_tool_name_flows_through_live_restored_poll_and_question_guard(
             ) is True
 
     asyncio.run(_run())
+
+
+def test_f3_baseline_unfinished_assistant_does_not_block_offline_completed_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: An unfinished baseline assistant from an earlier interrupted turn
+    must not set has_in_progress and block read-only delivery of a completed current
+    turn on an idle replacement generation.
+
+    Regression: Checking time.completed before baseline_message_ids membership let a
+    historical incomplete baseline assistant misclassify a completed reply as interrupted.
+    Gap: Existing offline-completed test had only completed baseline messages.
+    """
+    rows_desc = [
+        {
+            "id": "msg_curr_done",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 2001, "completed": 2002},
+            "content": [{"type": "text", "text": "Current completed reply"}],
+        },
+        {
+            "id": ATTEMPT_MSG_ID,
+            "type": "user",
+            "time": {"created": 2000},
+            "text": "new prompt",
+            "metadata": {"avibeAttempt": ATTEMPT_ID},
+        },
+        {
+            "id": "msg_prev_unfinished",
+            "type": "assistant",
+            "time": {"created": 1000},
+            "content": [{"type": "text", "text": "abandoned partial"}],
+        },
+    ]
+
+    async def _run() -> None:
+        routes = [
+            ("GET", "/api/session/oc_base_partial/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", "/api/session/oc_base_partial/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
+            poll = _make_poll(
+                opencode_session_id="oc_base_partial",
+                baseline_message_ids=["msg_prev_unfinished"],
+                generation_id="ocg_dead_original",
+                attempt_id=ATTEMPT_ID,
+            )
+            h = _build_restore_harness({"oc_base_partial": poll}, client, monkeypatch)
+
+            assert await h.agent.restore_active_polls() == 0
+            assert [txt for txt, _ in h.results_emitted] == ["Current completed reply"]
+            assert h.failures_emitted == []
+            assert h.removed == ["oc_base_partial"]
+
+    asyncio.run(_run())
+
+
+def test_f3_interrupted_failure_id_scopes_to_turn_or_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Separate interrupted turns on the same native OpenCode session emit
+    distinct failure_ids scoped to logical_turn_id (or delivery_start_attempt_id),
+    while retries of the same interrupted turn keep the same failure_id.
+
+    Regression: Using lost-generation:{session_id} caused MessageOutput idempotency
+    to suppress a second interruption notice on the same native session.
+    Gap: Existing interruption tests only checked failure count, not per-turn failure_id.
+    """
+    rows_desc = [
+        {
+            "id": ATTEMPT_MSG_ID,
+            "type": "user",
+            "time": {"created": 2000},
+            "text": "run task",
+            "metadata": {"avibeAttempt": ATTEMPT_ID},
+        },
+    ]
+
+    async def _run() -> None:
+        routes = [
+            ("GET", "/api/session/oc_shared/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", "/api/session/oc_shared/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
+            poll_t1 = _make_poll(
+                opencode_session_id="oc_shared",
+                generation_id="ocg_dead_1",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id="turn_interrupted_1",
+            )
+            h1 = _build_restore_harness({"oc_shared": poll_t1}, client, monkeypatch)
+            await h1.agent.restore_active_polls()
+            fid_1 = h1.failures_emitted[0][1]["failure_id"]
+
+            poll_t2 = _make_poll(
+                opencode_session_id="oc_shared",
+                generation_id="ocg_dead_2",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id="turn_interrupted_2",
+            )
+            h2 = _build_restore_harness({"oc_shared": poll_t2}, client, monkeypatch)
+            await h2.agent.restore_active_polls()
+            fid_2 = h2.failures_emitted[0][1]["failure_id"]
+
+            poll_attempt_only = _make_poll(
+                opencode_session_id="oc_shared",
+                generation_id="ocg_dead_3",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id=None,
+            )
+            h3 = _build_restore_harness({"oc_shared": poll_attempt_only}, client, monkeypatch)
+            await h3.agent.restore_active_polls()
+            fid_3 = h3.failures_emitted[0][1]["failure_id"]
+
+            assert fid_1 == "lost-generation:oc_shared:turn_interrupted_1"
+            assert fid_2 == "lost-generation:oc_shared:turn_interrupted_2"
+            assert fid_3 == f"lost-generation:oc_shared:{ATTEMPT_ID}"
+            assert len({fid_1, fid_2, fid_3}) == 3
+
+    asyncio.run(_run())
