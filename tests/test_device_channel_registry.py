@@ -3,9 +3,11 @@ import base64
 from contextlib import contextmanager
 import hashlib
 import secrets
+import sqlite3
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as r
@@ -156,6 +158,35 @@ def test_reenrollment_does_not_apply_a_revoked_browser_kind_to_an_iphone(engine)
             db, rotated, 106, expected_kind='iphone_app',
         )['device_kind'] == 'iphone_app'
         assert db.scalar(select(link_kinds.c.link_epoch)) == browser_link['link_epoch']
+
+
+def test_released_registry_without_kind_metadata_keeps_iphone_behavior(engine):
+    iphone, code = issue(engine)
+    redeem(engine, code, iphone)
+    with write(engine) as db:
+        db.exec_driver_sql('DROP TABLE device_channel_link_kinds')
+        row = r.known_device(db, iphone, 102, expected_kind='iphone_app')
+        assert row['device_kind'] == 'iphone_app'
+
+
+def test_link_kind_does_not_hide_other_database_failures():
+    class BrokenConnection:
+        def scalar(self, _statement):
+            raise OperationalError(
+                'SELECT device_channel_link_kinds.device_kind',
+                {},
+                sqlite3.OperationalError('database is locked'),
+            )
+
+    row = {
+        'link_state': 'usable',
+        'binding': 'binding',
+        'subject': 'subject',
+        'device_id': 'device',
+        'epoch': '0123456789abcdef0123456789abcdef',
+    }
+    with pytest.raises(OperationalError, match='database is locked'):
+        r._link_kind(BrokenConnection(), row)
 
 
 def test_backward_clock_does_not_make_issued_link_replaceable(engine):

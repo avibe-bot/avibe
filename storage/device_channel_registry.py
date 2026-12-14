@@ -229,12 +229,22 @@ def _admission_kind(device_kind):
 def _link_kind(conn, row):
     if row['link_state'] != 'usable':
         return None
-    return conn.scalar(select(link_kinds.c.device_kind).where(
-        link_kinds.c.binding == row['binding'],
-        link_kinds.c.subject == row['subject'],
-        link_kinds.c.device_id == row['device_id'],
-        link_kinds.c.link_epoch == row['epoch'],
-    )) or 'iphone_app'
+    try:
+        device_kind = conn.scalar(select(link_kinds.c.device_kind).where(
+            link_kinds.c.binding == row['binding'],
+            link_kinds.c.subject == row['subject'],
+            link_kinds.c.device_id == row['device_id'],
+            link_kinds.c.link_epoch == row['epoch'],
+        ))
+    except DBAPIError as exc:
+        if (
+            not isinstance(exc.orig, sqlite3.OperationalError)
+            or str(exc.orig) != 'no such table: device_channel_link_kinds'
+        ):
+            raise
+        # Released v1 registries predate kind metadata and contain only iPhone links.
+        device_kind = None
+    return device_kind or 'iphone_app'
 
 
 def known_code(conn, raw, now, kind='link'):
