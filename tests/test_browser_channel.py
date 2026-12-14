@@ -27,7 +27,7 @@ from storage.importer import ensure_sqlite_state
 from storage.models import agent_sessions, remote_device_sessions
 from tests.device_channel_fixture import accept_instance_account
 from vibe import internal_client, remote_access, ui_server
-from vibe.ui_browser_channel_routes import SOCKET_PATH, TICKET_PATH
+from vibe.ui_browser_channel_routes import SOCKET_PATH, TICKET_PATH, register_browser_channel_routes
 from vibe.ui_device_channel_routes import MANIFEST_PATH, REDEEM_PATH
 
 BROWSER = "browser"
@@ -40,6 +40,10 @@ TITLE = "Private 中文"
 @pytest.fixture
 def browser(monkeypatch):
     monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_CONNECTION", True)
+    # Production registers this route only when the release is enabled at boot.
+    router = ui_server.app.router
+    monkeypatch.setattr(router, "routes", router.routes.copy())
+    register_browser_channel_routes(ui_server.app)
     ensure_sqlite_state()
     config = V2Config.default()
     config.save()
@@ -258,3 +262,52 @@ def test_waiting_keeps_chain_and_either_resumes_same_hold_or_times_out(browser, 
         else:
             reason = "user_reply_timeout"
         assert ws.receive_json() == {"type": "hold.ended", "hold_id": hold_id, "reason": reason}
+
+
+def test_current_link_rotation_replaces_an_open_connection(browser):
+    with _connect(browser) as previous:
+        previous.receive_json()
+        hold_id = _click(previous, _offer(browser, previous))["hold_id"]
+        token = secrets.token_urlsafe(32)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(token.encode()).digest()).decode().rstrip("=")
+        with devices._live_transaction() as (db, owner, now, _):
+            code = registry.issue(db, owner, OWNER.subject, "browser-sid", now, challenge=challenge,
+                                  rotate=True, device_kind="browser_extension")["code"]
+        rotated = browser.client.post(REDEEM_PATH, headers=_headers(browser), json={
+            "code": code, "device_kind": "browser_extension", "credential_digest": challenge,
+        })
+        assert rotated.status_code == 200, rotated.text
+        assert rotated.json()["link_epoch"] == browser.epoch
+        browser.raw = token
+        with _connect(browser) as replacement:
+            assert replacement.receive_json() == {"type": "ready", "device_id": BROWSER}
+            with pytest.raises(WebSocketDisconnect) as closed:
+                previous.receive_json()
+            assert closed.value.code == 1001
+            assert browser.service.holds._ended[hold_id].reason == "device_disconnected"
+            assert _click(replacement, _offer(browser, replacement))["code"] == "accepted"
+
+
+def test_authenticated_use_refreshes_an_eligible_link(browser):
+    start = int(time.time())
+    with registry.settings_writer() as db:
+        db.execute(registry.links.update().where(registry.links.c.device_id == BROWSER)
+                   .values(last_seen=start - registry.IDLE + 30))
+    protocols = _protocols(browser)
+    with browser.engine.connect() as db:
+        row = registry.known_device(db, browser.raw, start, expected_kind="browser_extension")
+        assert row["last_seen"] >= start
+    with _connect(browser, protocols=protocols) as ws:
+        ws.receive_json()
+        offer = _offer(browser, ws)
+        with registry.settings_writer() as db:
+            db.execute(registry.links.update().where(registry.links.c.device_id == BROWSER)
+                       .values(last_seen=start - registry.IDLE + 30))
+        assert _click(ws, offer)["code"] == "accepted"
+        with browser.engine.connect() as db:
+            assert db.scalar(registry.links.select().with_only_columns(registry.links.c.last_seen)) >= start
+    with registry.settings_writer() as db:
+        db.execute(registry.links.update().where(registry.links.c.device_id == BROWSER)
+                   .values(last_seen=start - registry.IDLE - 1))
+    refused = browser.client.post(TICKET_PATH, headers=_headers(browser))
+    assert refused.status_code == 403 and refused.json()["code"] == "link_revoked"

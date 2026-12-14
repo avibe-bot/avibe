@@ -8428,6 +8428,25 @@ def test_send_now_steers_attachment_head_into_the_active_turn(
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
+def test_send_now_resumes_browser_wait_for_the_accepted_user_delivery(managers) -> None:
+    from core.caller_context import CallerContext
+
+    manager, *_ = managers
+    turn_id, _ = asyncio.run(_activate(manager, text="active turn"))
+    manager.browser_channel = SimpleNamespace(queue_reply=AsyncMock(), resume_reply=AsyncMock())
+    queued = asyncio.run(manager.deliver(
+        DeliveryRequest(session_id="ses_fsm", priority="p3", content="Finished signing in"), context=_context(),
+    ))
+    manager.browser_channel.queue_reply.assert_awaited_once_with("ses_fsm")
+    manager.browser_channel.resume_reply.assert_not_awaited()
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+    promoted = asyncio.run(manager.deliver(
+        DeliveryRequest(session_id="ses_fsm", priority="p1", expected_delivery_id=queued.delivery_id), context=_context(),
+    ))
+    assert promoted.admission == "steered"
+    manager.browser_channel.resume_reply.assert_awaited_once_with(CallerContext("ses_fsm", turn_id=turn_id))
+
+
 def test_content_p1_with_attachment_steers_the_active_turn(
     managers,
     tmp_path: Path,

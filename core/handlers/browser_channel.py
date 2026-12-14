@@ -46,6 +46,7 @@ class Connection:
     waiting: asyncio.TimerHandle | None = None
     wait_deadline: float | None = None
     reply_queued: bool = False
+    dropped: int = 0
     closed: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -80,8 +81,13 @@ class BrowserChannel:
                 raise MobileError("invalid_ticket", 401)
             admission = entry[1]
             await asyncio.to_thread(_require_connection, admission)
-            if admission.link.device_id in self._by_device:
-                raise MobileError("browser_already_online", 409)
+            previous = self._by_device.get(admission.link.device_id)
+            if previous is not None:
+                if not previous.closed.is_set() and previous.admission == admission:
+                    raise MobileError("browser_already_online", 409)
+                # The new admission is current. Any other snapshot for this
+                # device was superseded, including rotations within one epoch.
+                await self._detach_locked(previous)
             if not self._initialized:
                 await asyncio.to_thread(_discard_interrupted_requests)
                 self._initialized = True
@@ -93,16 +99,23 @@ class BrowserChannel:
 
     async def detach(self, connection: Connection) -> None:
         async with self._lock:
-            if self._connections.pop(connection.id, None) is None:
-                return
-            link = connection.admission.link
-            self._by_device.pop(link.device_id, None)
-            connection.closed.set()
-            if connection.hold is not None:
-                self.holds.end_device(connection.hold.id, device_id=link.device_id, link_epoch=link.link_epoch,
-                                      reason="device_disconnected")
-            _clear_wait(connection)
-            await asyncio.to_thread(_remove_connection_requests, connection.id)
+            await self._detach_locked(connection)
+
+    async def _detach_locked(self, connection: Connection) -> None:
+        if self._connections.pop(connection.id, None) is None:
+            return
+        link = connection.admission.link
+        self._by_device.pop(link.device_id, None)
+        connection.closed.set()
+        if connection.hold is not None:
+            self.holds.end_device(connection.hold.id, device_id=link.device_id, link_epoch=link.link_epoch,
+                                  reason="device_disconnected")
+        _clear_wait(connection)
+        await _write(_remove_connection_requests, connection.id)
+
+    @staticmethod
+    def dropped_count(connection: Connection) -> int:
+        return connection.dropped
 
     def _send(self, connection: Connection, frame: dict) -> None:
         if connection.closed.is_set():
@@ -110,6 +123,7 @@ class BrowserChannel:
         try:
             connection.frames.put_nowait(frame)
         except asyncio.QueueFull:
+            connection.dropped += 1
             connection.closed.set()
 
     def _hold_ended(self, event: BrowserHoldEnd) -> None:
@@ -231,6 +245,7 @@ class BrowserChannel:
                     hold = self.holds.accept_handover(click.request_id, connection.admission.link)
                 code = "accepted" if hold is not None else "declined"
                 store.settle(db, click.request_id, code)
+                _touch_link(db, connection.admission, now)
             return code, hold, (request["session_id"], request["run_chain_id"])
         except BaseException:
             # A failed commit never leaves a B0 hold usable or an accepted frame visible.
@@ -338,7 +353,19 @@ def _admit_bearer(credential: str) -> Admission:
         registry.require_pairing(row, owner)
         # The B1 channel speaks only version 1. Per-capability negotiation belongs to the manifest.
         link = BrowserLink(row["subject"], row["device_id"], row["epoch"], 1)
-        return Admission(owner, link, row["credential_hash"])
+        admission = Admission(owner, link, row["credential_hash"])
+        _touch_link(db, admission, now)
+        return admission
+
+
+def _touch_link(db, admission, now):
+    link = admission.link
+    db.execute(registry.links.update().where(
+        registry.scoped(registry.links, admission.owner, link.device_id, link_subject=link.account_id),
+        registry.links.c.epoch == link.link_epoch,
+        registry.links.c.credential_hash == admission.credential_hash,
+        registry.links.c.last_seen < now,
+    ).values(last_seen=now))
 
 
 def _link_change(db, admission, config, now):

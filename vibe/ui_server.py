@@ -256,8 +256,9 @@ app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
 if device_channel_release.SHIPS_V1:
     from vibe.ui_device_channel_routes import register_device_channel_routes
     register_device_channel_routes(app)
-    from vibe.ui_browser_channel_routes import register_browser_channel_routes
-    register_browser_channel_routes(app)
+    if device_channel_release.SHIPS_BROWSER_CONNECTION:
+        from vibe.ui_browser_channel_routes import register_browser_channel_routes
+        register_browser_channel_routes(app)
 register_mobile_routes(app)
 register_connection_routes(app)
 register_assistant_routes(app)

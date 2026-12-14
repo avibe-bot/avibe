@@ -29,12 +29,14 @@ async def _events(service, ticket):
         return
     try:
         yield _frame({"type": "ready", "device_id": connection.admission.link.device_id, "connection_id": connection.id})
-        while not connection.closed.is_set():
+        while True:
             next_frame = asyncio.create_task(connection.frames.get())
             closed = asyncio.create_task(connection.closed.wait())
             try:
                 await asyncio.wait((next_frame, closed), return_when=asyncio.FIRST_COMPLETED)
                 if closed.done():
+                    if service.dropped_count(connection):
+                        yield _frame({"type": "error", "code": "event_stream_overflow"})
                     break
                 frame = next_frame.result()
             finally:

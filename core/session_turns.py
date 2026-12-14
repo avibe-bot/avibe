@@ -3502,12 +3502,9 @@ class SessionTurnManager:
         else:
             result = await self._admit_p0(request, backend, resolved_context)
         browser = getattr(self, "browser_channel", None)
-        if browser is not None and content_present and request.source == "user" and request.author == "user":
-            if result.admission == "steered" and result.turn_id:
-                from core.caller_context import CallerContext
-                await browser.resume_reply(CallerContext(request.session_id, turn_id=result.turn_id))
-            elif result.state in ENQUEUED_SUBMISSION_STATES:
-                await browser.queue_reply(request.session_id)
+        if (browser is not None and content_present and request.source == "user" and request.author == "user"
+                and result.state in ENQUEUED_SUBMISSION_STATES):
+            await browser.queue_reply(request.session_id)
         return result
 
     async def _admit_p3(
@@ -4285,6 +4282,8 @@ class SessionTurnManager:
         target_turn_id = ""
         session_id = ""
         caught_cancel = False
+        browser = getattr(self, "browser_channel", None)
+        human_reply = False
 
         def _persist_steer_receipt() -> tuple[
             DeliveryResult | None,
@@ -4297,7 +4296,7 @@ class SessionTurnManager:
             str,
             str,
         ]:
-            nonlocal session_id
+            nonlocal human_reply, session_id
             tx_should_drain = False
             tx_materialized = False
             tx_carried_late = False
@@ -4391,6 +4390,11 @@ class SessionTurnManager:
                     tx_carried_late = self._flush_late_carry_notices(conn, tx_session_id)
                     tx_saved = accepted_rows[0]
                     tx_materialized = True
+                    if browser is not None:
+                        human_reply = any(
+                            payload.get("source") == "user" and payload.get("author") == "user"
+                            for payload in map(delivery_store.delivery_payload, attempt_rows)
+                        )
                     target_turn = delivery_store.get_turn(conn, tx_target_turn_id)
                     # A receipt that lands after its Turn ended, with or without Runs:
                     # it may have queued a carry or cleared the queue's fence (#4010).
@@ -4583,6 +4587,9 @@ class SessionTurnManager:
             )
 
         if materialized:
+            if human_reply and terminal_target is None:
+                from core.caller_context import CallerContext
+                await browser.resume_reply(CallerContext(session_id, turn_id=target_turn_id))
             self._attach_accepted_agent_runs(
                 session_id=session_id,
                 turn_id=target_turn_id,

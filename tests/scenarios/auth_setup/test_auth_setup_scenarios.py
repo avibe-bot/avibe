@@ -24,6 +24,7 @@ import yaml
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import rsa
 from tests.codex_generation_support import init_generation_state, install_codex_transport
+from tests.test_browser_channel import browser as browser_channel_origin  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -7971,3 +7972,23 @@ def test_database_migrating_readiness_and_auth_setup_recovery_closed_loop(monkey
     assert config_fresh.status_code == 200
     assert config_fresh.get_json()["setup_state"]["needs_setup"] is True
 
+
+
+def test_browser_instance_admission_to_live_connection(browser_channel_origin):
+    """Scenario: AUTH-SETUP-942. Connect starting from an issued browser admission."""
+    from fastapi import WebSocketDisconnect
+    from tests.test_browser_channel import _connect, _protocols
+    from vibe import remote_access
+
+    browser = browser_channel_origin
+    protocols = _protocols(browser)
+    with pytest.raises(WebSocketDisconnect) as refusal, _connect(
+        browser, protocols=protocols, headers={"Cookie": f"{remote_access.SESSION_COOKIE_NAME}=other-login"},
+    ):
+        pytest.fail("the instance accepted a Web cookie on the browser channel")
+    assert refusal.value.code == 1008
+    with _connect(browser, protocols=protocols) as socket:
+        assert socket.receive_json() == {"type": "ready", "device_id": "browser"}
+    with pytest.raises(WebSocketDisconnect) as replay, _connect(browser, protocols=protocols):
+        pytest.fail("the instance accepted a second use of the channel ticket")
+    assert replay.value.code == 1008
