@@ -4702,10 +4702,11 @@ def _require_standard_upgrade_root_and_factors(
     *,
     rp_id: str,
 ) -> tuple[str, list[dict[str, str]]]:
-    """Require a durable shared Passkey Vault setup root and at least one active Passkey factor.
+    """Require an authenticated durable shared Passkey setup root with active matching factors.
 
-    Never falls back to mutable legacy record metadata so a Member-created Protected record
-    cannot dictate the conversion root.
+    Never falls back to mutable legacy record metadata or unreconciled `source="legacy-record"`
+    rows preserved by record deletion so a Member-created Protected record cannot dictate the
+    conversion root.
     """
     try:
         setup = _read_vault_setup(conn)
@@ -4724,10 +4725,24 @@ def _require_standard_upgrade_root_and_factors(
             "Set up your Vault Passkey before moving secrets to Protected",
             status=409,
         )
+    if (
+        setup.get("source") != "setup"
+        or not isinstance(setup.get("factor_id"), str)
+        or not setup["factor_id"].strip()
+        or not isinstance(setup.get("registration_sha256"), str)
+        or not setup["registration_sha256"].strip()
+    ):
+        raise StandardUpgradeError(
+            "factor_unavailable",
+            "Stored shared Vault root lacks authenticated Passkey setup provenance",
+            status=409,
+        )
     wrap_meta = str(setup["wrap_meta"])
     try:
+        base = vault_setup.base_wrap_meta(wrap_meta)
         vault_protected_hd.root_meta(wrap_meta)
-    except ValueError as exc:
+        root_cred_ids = vault_setup.credential_ids(base)
+    except (ValueError, vault_setup.SetupMetadataError) as exc:
         raise StandardUpgradeError("factor_unavailable", "Stored shared Vault root is not usable", status=409) from exc
     try:
         factors = _signing_policy_factors(conn, rp_id=rp_id)
@@ -4740,7 +4755,18 @@ def _require_standard_upgrade_root_and_factors(
                 status=409,
             ) from exc
         raise StandardUpgradeError(short, str(exc), status=exc.status) from exc
-    return wrap_meta, factors
+    matching_factors = [
+        factor
+        for factor in factors
+        if vault_webauthn.b64decode(factor["credentialId"]) in root_cred_ids
+    ]
+    if not matching_factors:
+        raise StandardUpgradeError(
+            "factor_unavailable",
+            "Stored shared Vault root has no active matching authorization factor",
+            status=409,
+        )
+    return wrap_meta, matching_factors
 
 
 def create_standard_upgrade_challenge(
@@ -4992,6 +5018,21 @@ def _decode_canonical_b64(value: Any, *, exact_len: int | None = None, min_len: 
     return raw
 
 
+def _parse_json_no_duplicate_keys(raw: str) -> Any:
+    if len(raw.encode("utf-8")) > vault_protected_hd.MAX_WRAP_BYTES:
+        raise ValueError("JSON payload exceeds maximum allowed size")
+
+    def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+
+    return json.loads(raw, object_pairs_hook=_reject_duplicates)
+
+
 def _validate_protected_upgrade_envelope(
     conn: Connection,
     *,
@@ -5003,9 +5044,12 @@ def _validate_protected_upgrade_envelope(
     """Validate one Protected replacement envelope against the active VMK root and AES-GCM record schema.
 
     Requires the complete Protected record wrapper (`scheme == "machine-aesgcm-v1"`, 12-byte
-    `dek_nonce`, 48-byte `wrapped_dek`, and `record_meta` bound to `(v=1, kind="static", name=record_name)`),
-    rejects incomplete root-only metadata, and rejects any reused Standard ciphertext independently of nonce.
+    `dek_nonce`, 48-byte `wrapped_dek`, and exact `record_meta == {"kind": "static"}` matching
+    `vault-sandbox`'s `packProtectedRecord`), rejects duplicate JSON keys or extra properties,
+    rejects reused Standard ciphertext independently of nonce, and persists only a validated
+    reconstruction built from the authenticated durable root plus the four validated record fields.
     """
+    _ = (conn, record_name)
     if not isinstance(raw_envelope, dict) or set(raw_envelope) != {"ciphertext", "nonce", "wrap_meta"}:
         raise StandardUpgradeError("envelope_invalid", "Protected envelope must contain ciphertext, nonce, and wrap_meta", status=400)
     ciphertext = raw_envelope.get("ciphertext")
@@ -5017,36 +5061,41 @@ def _validate_protected_upgrade_envelope(
     _decode_canonical_b64(nonce, exact_len=12)
     if ct_bytes in old_ciphertexts:
         raise StandardUpgradeError("envelope_invalid", "Replacement envelope matches previous Standard ciphertext", status=400)
-    sealed = Sealed(ciphertext=ciphertext, nonce=nonce, wrap_meta=wrap_meta)
-    if not _envelope_allows_record_kind(sealed, "static"):
-        raise StandardUpgradeError("envelope_invalid", "Protected envelope record kind must be static", status=400)
     try:
-        parsed_wrap = json.loads(wrap_meta)
+        parsed_wrap = _parse_json_no_duplicate_keys(wrap_meta)
     except (ValueError, TypeError, RecursionError) as exc:
         raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta is not valid JSON", status=400) from exc
     if not isinstance(parsed_wrap, dict):
         raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta must be a JSON object", status=400)
     if parsed_wrap.get("scheme") != "machine-aesgcm-v1":
         raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta scheme is missing or unsupported", status=400)
-    _decode_canonical_b64(parsed_wrap.get("dek_nonce"), exact_len=12)
-    _decode_canonical_b64(parsed_wrap.get("wrapped_dek"), exact_len=48)
+    dek_nonce = parsed_wrap.get("dek_nonce")
+    wrapped_dek = parsed_wrap.get("wrapped_dek")
+    _decode_canonical_b64(dek_nonce, exact_len=12)
+    _decode_canonical_b64(wrapped_dek, exact_len=48)
     record_meta = parsed_wrap.get("record_meta")
-    if (
-        not isinstance(record_meta, dict)
-        or type(record_meta.get("v")) is not int
-        or record_meta.get("v") != 1
-        or record_meta.get("kind") != "static"
-        or record_meta.get("name") != record_name
-    ):
-        raise StandardUpgradeError("envelope_invalid", "Protected envelope record_meta must bind static record name", status=400)
+    if not isinstance(record_meta, dict) or set(record_meta) != {"kind"} or record_meta.get("kind") != "static":
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope record_meta must be exact static metadata", status=400)
     try:
         if not vault_protected_hd.same_root(current_root_wrap_meta, wrap_meta):
             raise StandardUpgradeError("root_mismatch", "Protected envelope does not match the active Vault root", status=409)
+        current_root_base = vault_protected_hd.root_meta(current_root_wrap_meta)
     except StandardUpgradeError:
         raise
     except ValueError as exc:
         raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta is not a valid Passkey root envelope", status=400) from exc
-    return sealed
+    canonical_wrap_meta = json.dumps(
+        {
+            **current_root_base,
+            "scheme": "machine-aesgcm-v1",
+            "record_meta": {"kind": "static"},
+            "dek_nonce": dek_nonce,
+            "wrapped_dek": wrapped_dek,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return Sealed(ciphertext=ciphertext, nonce=nonce, wrap_meta=canonical_wrap_meta)
 
 
 def commit_standard_upgrade(

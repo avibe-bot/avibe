@@ -537,7 +537,8 @@
       "state_changed": "The secret changed during conversion. It is still Standard; refresh and try again.",
       "setup_required": "Set up your Vault Passkey before moving secrets to Protected.",
       "legacy_registration_missing": "This Passkey cannot be verified by the server. Register a Passkey in Vault settings to continue.",
-      "factor_unavailable": "The saved Passkey is unavailable. Check Vault settings and try again."
+      "factor_unavailable": "The saved Passkey is unavailable. Check Vault settings and try again.",
+      "owner_only": "Only the instance owner can perform this Vault action."
     },
     "hd": {
       "addressCheckFailed": "The wallet was not saved because account #0 does not match the browser-derived addresses. Do not send funds; keep your backup and resolve the mismatch before retrying.",

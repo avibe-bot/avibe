@@ -6404,9 +6404,7 @@ def vault_authz_webauthn_options_post():
 
     context, session_binding = _vault_owner_session_binding()
     if session_binding is None:
-        resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 403
+        return _vault_owner_only_response()
     try:
         return jsonify(
             api.create_vault_authz_webauthn_options(
@@ -6424,9 +6422,7 @@ def vault_authz_webauthn_register_post():
 
     context, session_binding = _vault_owner_session_binding()
     if session_binding is None:
-        resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
-        resp.headers["Cache-Control"] = "no-store"
-        return resp, 403
+        return _vault_owner_only_response()
     try:
         return jsonify(
             api.register_vault_authz_webauthn_factor(
@@ -6446,9 +6442,7 @@ async def vault_setup_post(starlette_request: FastAPIRequest):
 
         context, session_binding = _vault_owner_session_binding()
         if session_binding is None:
-            resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
-            resp.headers["Cache-Control"] = "no-store"
-            return resp, 403
+            return _vault_owner_only_response()
         try:
             return jsonify(await asyncio.to_thread(
                 api.complete_vault_setup, request.json,
@@ -6539,11 +6533,14 @@ async def vault_standard_reveal_post(name: str, starlette_request: FastAPIReques
 
 
 def _vault_owner_session_binding() -> tuple[Any, str | None]:
-    """Resolve authenticated Owner context and session binding for Standard->Protected conversion.
+    """Resolve authenticated Owner context and session binding for Owner-only Vault writes.
 
-    Distinguishes direct local loopback Owner from authenticated remote Owner sessions
-    (bound to sub + browser_session_id + claims_issued_at), and rejects unsigned synthetic
-    remote Owner contexts fail-closed.
+    Admits:
+    - Authenticated remote Owner sessions (bound to sub + browser_session_id + claims_issued_at),
+    - Direct local loopback or trusted Docker loopback connections, and
+    - Explicitly declared trusted proxy / public-origin local requests configured by the operator.
+
+    Rejects unbound LAN setup-host peers and unsigned synthetic Owner contexts fail-closed.
     """
     context = getattr(g, "authorization_context", None)
     if context is None or not getattr(context, "is_instance_owner", False):
@@ -6558,7 +6555,26 @@ def _vault_owner_session_binding() -> tuple[Any, str | None]:
         return context, hashlib.sha256(raw.encode("utf-8")).hexdigest()
     if _is_direct_loopback_connection() or _is_trusted_docker_loopback_request():
         return context, "local:owner"
+    config = _load_remote_access_config()
+    if _trusted_public_origin_local_request(config):
+        proxy_origin = declared_proxy.forwarded_origin(request.headers) or _effective_normalized_host()
+        raw = f"trusted-proxy:{proxy_origin}"
+        return context, hashlib.sha256(raw.encode("utf-8")).hexdigest()
     return context, None
+
+
+def _vault_owner_only_response():
+    from core.services import settings as settings_service
+
+    resp = jsonify(
+        {
+            "ok": False,
+            "code": "vault_secret_access_denied",
+            "message": t("vault.standard_upgrade.owner_only", settings_service.load_config_or_default().language),
+        }
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, 403
 
 
 def _vault_no_store_error(exc: ValueError):
@@ -6574,9 +6590,7 @@ async def vault_standard_upgrade_challenge_post(name: str, starlette_request: Fa
 
         context, session_binding = _vault_owner_session_binding()
         if session_binding is None:
-            resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
-            resp.headers["Cache-Control"] = "no-store"
-            return resp, 403
+            return _vault_owner_only_response()
         try:
             resp = jsonify(
                 await asyncio.to_thread(
@@ -6602,9 +6616,7 @@ async def vault_standard_upgrade_rebox_post(name: str, starlette_request: FastAP
 
         context, session_binding = _vault_owner_session_binding()
         if session_binding is None:
-            resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
-            resp.headers["Cache-Control"] = "no-store"
-            return resp, 403
+            return _vault_owner_only_response()
         try:
             resp = jsonify(
                 await asyncio.to_thread(
@@ -6631,9 +6643,7 @@ async def vault_standard_upgrade_commit_post(name: str, starlette_request: FastA
 
         context, session_binding = _vault_owner_session_binding()
         if session_binding is None:
-            resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
-            resp.headers["Cache-Control"] = "no-store"
-            return resp, 403
+            return _vault_owner_only_response()
         try:
             resp = jsonify(
                 await asyncio.to_thread(
@@ -6643,6 +6653,30 @@ async def vault_standard_upgrade_commit_post(name: str, starlette_request: FastA
                     origin=_vault_sandbox_webauthn_origin(),
                     user_context=context,
                     owner_session_binding=session_binding,
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_no_store_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/upgrade-protection/cleanup", include_in_schema=False)
+async def vault_standard_upgrade_cleanup_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.cleanup_vault_standard_upgrade_wal,
+                    name,
+                    user_context=context,
                 )
             )
             resp.headers["Cache-Control"] = "no-store"
@@ -6671,9 +6705,7 @@ def vault_secrets_post():
     if isinstance(payload, dict) and payload.get("establishing_vmk"):
         _, session_binding = _vault_owner_session_binding()
         if session_binding is None:
-            resp = jsonify({"ok": False, "code": "vault_secret_access_denied", "message": "Only the instance owner can perform this Vault action."})
-            resp.headers["Cache-Control"] = "no-store"
-            return resp, 403
+            return _vault_owner_only_response()
     try:
         return jsonify(
             api.create_vault_secret(

@@ -4517,6 +4517,27 @@ def commit_vault_standard_upgrade(
     }
 
 
+def cleanup_vault_standard_upgrade_wal(
+    name: str,
+    *,
+    user_context: Any = None,
+) -> dict:
+    """Retry SQLite WAL checkpoint truncation after a Standard->Protected conversion."""
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    _ = name
+    completed = _truncate_vault_wal(_vault_engine())
+    return {
+        "ok": True,
+        "wal_checkpoint_completed": completed,
+        "verified_standard_removed": completed,
+    }
+
+
 def complete_vault_setup(payload: dict, *, origin: str | None = None, user_context: Any = None) -> dict:
     from storage import vault_service
 

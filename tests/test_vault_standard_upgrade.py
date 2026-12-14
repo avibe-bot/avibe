@@ -52,12 +52,13 @@ def _std_sealed(label: str) -> Sealed:
 
 
 def _protected_envelope_dict(cred: WebAuthnTestCredential, record_name: str, label: str) -> dict[str, str]:
+    _ = record_name
     raw_meta = cred.wrap_meta()
     base = dict(raw_meta) if isinstance(raw_meta, dict) else json.loads(raw_meta)
     base["scheme"] = "machine-aesgcm-v1"
     base["wrapped_dek"] = base64.b64encode(bytes([7]) * 48).decode("ascii")
     base["dek_nonce"] = base64.b64encode(bytes([8]) * 12).decode("ascii")
-    base["record_meta"] = {"v": 1, "kind": "static", "name": record_name}
+    base["record_meta"] = {"kind": "static"}
     raw_ct = f"PROT-CIPHERTEXT-{label}-9876543210".encode("utf-8")
     raw_nonce = hashlib.sha256(f"prot-nonce-{label}".encode("utf-8")).digest()[:12]
     return {
@@ -880,13 +881,15 @@ def test_http_routes_enforce_no_store_owner_only_and_reject_unsigned_remote_owne
     )
     assert forwarded_res.status_code in (401, 403, 503)
 
-    # Synthetic Owner (non-loopback, no remote_session_identity) is rejected 403 on ALL root writes!
+    # Synthetic Owner (non-loopback, no remote_session_identity, no declared proxy) is rejected 403 on ALL root writes!
     monkeypatch.setattr(ui_server, "_is_direct_loopback_connection", lambda: False)
     monkeypatch.setattr(ui_server, "_is_trusted_docker_loopback_request", lambda: False)
+    monkeypatch.setattr(ui_server, "_trusted_public_origin_local_request", lambda _cfg: False)
     for path, body in (
         ("/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/challenge", {"recipient_public_key": SANDBOX_PUBKEY}),
         ("/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/rebox", {}),
         ("/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/commit", {}),
+        ("/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/cleanup", {}),
         ("/api/vault/setup", {"wrap_meta": json.dumps(cred.wrap_meta()), "authz_factor_registration": {}}),
         ("/api/vault/authz/factors/webauthn/options", {}),
         ("/api/vault/authz/factors/webauthn", {}),
@@ -895,13 +898,38 @@ def test_http_routes_enforce_no_store_owner_only_and_reject_unsigned_remote_owne
         synthetic_res = client.post(path, base_url=base_url, json=body, headers=headers)
         assert synthetic_res.status_code == 403, f"expected 403 for synthetic Owner on {path}, got {synthetic_res.status_code}"
         assert synthetic_res.headers.get("cache-control") == "no-store"
+
+    # Localized Chinese owner-only denial message when configured UI language is zh.
+    from core.services import settings as settings_service
+
+    monkeypatch.setattr(settings_service, "load_config_or_default", lambda: type("_Cfg", (), {"language": "zh"})())
+    zh_res = client.post(
+        "/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/challenge",
+        base_url=base_url,
+        json={"recipient_public_key": SANDBOX_PUBKEY},
+        headers=headers,
+    )
+    assert zh_res.status_code == 403
+    assert "实例所有者" in zh_res.get_json()["message"]
+
+    # Explicitly declared trusted proxy / public origin preserves Owner access.
+    monkeypatch.setattr(ui_server, "_trusted_public_origin_local_request", lambda _cfg: True)
+    proxy_res = client.post(
+        "/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/challenge",
+        base_url=base_url,
+        json={"recipient_public_key": SANDBOX_PUBKEY},
+        headers=headers,
+    )
+    assert proxy_res.status_code == 200, proxy_res.get_json()
+    assert proxy_res.headers.get("cache-control") == "no-store"
+
     monkeypatch.undo()
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
     monkeypatch.setattr(ui_server, "_vault_sandbox_webauthn_origin", lambda: ORIGIN)
 
-    # Direct loopback Owner flow: challenge -> rebox -> commit, all returning Cache-Control: no-store.
+    # Direct loopback Owner flow: challenge -> rebox -> commit -> cleanup, all returning Cache-Control: no-store.
     ch_res = client.post(
         "/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/challenge",
         base_url=base_url,
@@ -943,6 +971,16 @@ def test_http_routes_enforce_no_store_owner_only_and_reject_unsigned_remote_owne
     assert cm_res.get_json()["secret"]["protection"] == "protected"
     assert cm_res.get_json()["verified_standard_removed"] is True
 
+    cleanup_res = client.post(
+        "/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/cleanup",
+        base_url=base_url,
+        json={},
+        headers=headers,
+    )
+    assert cleanup_res.status_code == 200, cleanup_res.get_json()
+    assert cleanup_res.headers.get("cache-control") == "no-store"
+    assert cleanup_res.get_json()["wal_checkpoint_completed"] is True
+
 
 def test_rejects_incomplete_protected_envelopes_retained_ciphertext_and_reports_pinned_wal(tmp_path, monkeypatch):
     import sqlite3
@@ -973,8 +1011,15 @@ def test_rejects_incomplete_protected_envelopes_retained_ciphertext_and_reports_
     bad_dek = {**good, "wrap_meta": json.dumps(bad_dek_wrap)}
     # 3. Exact old Standard ciphertext with a brand-new nonce -> rejected 400.
     reused_ct = {**good, "ciphertext": std_env.ciphertext}
+    # 4. Extra record_meta property smuggling the previous Standard envelope -> rejected 400.
+    smuggled_meta_wrap = json.loads(good["wrap_meta"])
+    smuggled_meta_wrap["record_meta"] = {"kind": "static", "leaked": std_env.ciphertext}
+    smuggled_meta = {**good, "wrap_meta": json.dumps(smuggled_meta_wrap)}
+    # 5. Duplicate JSON key in wrap_meta -> rejected 400.
+    dup_key_wrap = good["wrap_meta"][:-1] + ',"record_meta":{"kind":"static"}}'
+    dup_key_env = {**good, "wrap_meta": dup_key_wrap}
 
-    for bad_env in (root_only, bad_dek, reused_ct):
+    for bad_env in (root_only, bad_dek, reused_ct, smuggled_meta, dup_key_env):
         with pytest.raises(api.VaultApiError) as err:
             api.commit_vault_standard_upgrade(
                 "STRICT_ENV",
@@ -988,8 +1033,9 @@ def test_rejects_incomplete_protected_envelopes_retained_ciphertext_and_reports_
             )
         assert err.value.code == "vault_standard_upgrade_envelope_invalid"
 
-    # 4. Commit while a second SQLite reader pins the WAL -> reports wal_checkpoint_completed=False
-    #    and verified_standard_removed=False honestly (while verified_standard_row_removed=True).
+    # 6. Commit while a second SQLite reader pins the WAL -> reports wal_checkpoint_completed=False
+    #    and verified_standard_removed=False honestly (while verified_standard_row_removed=True),
+    #    then retry cleanup succeeds once the reader closes.
     db_path = Path(str(api._vault_engine().url.database))
     pin_conn = sqlite3.connect(str(db_path))
     try:
@@ -1012,6 +1058,53 @@ def test_rejects_incomplete_protected_envelopes_retained_ciphertext_and_reports_
     finally:
         pin_conn.rollback()
         pin_conn.close()
+    retried = api.cleanup_vault_standard_upgrade_wal("STRICT_ENV")
+    assert retried["ok"] is True
+    assert retried["wal_checkpoint_completed"] is True
+    assert retried["verified_standard_removed"] is True
+
+
+def test_rejects_unreconciled_legacy_record_setup_preserved_after_member_create_delete(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    owner_cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"owner-legacy-cred-id")
+    member_cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"member-crafted-cred-id")
+    member_ctx = _member_context()
+    with api._vault_engine().begin() as conn:
+        # Legacy state: Owner has an enrolled factor, no durable vault.setup.v1 row yet.
+        options = vault_service.create_webauthn_registration_options(conn, rp_id=RP, origin=ORIGIN)
+        reg = owner_cred.registration_payload(
+            challenge_id=options["challenge_id"],
+            challenge_b64=options["webauthn"]["challenge"],
+        )
+        vault_service.register_webauthn_factor(conn, reg, rp_id=RP, origin=ORIGIN, establishment=True)
+        vault_service.create_secret(
+            conn, name="TARGET_STD", kind="static", protection="standard", sealed=_std_sealed("TARGET_STD")
+        )
+        # Member creates and deletes a Protected secret, which invokes _preserve_legacy_vault_setup
+        # with source="legacy-record" and factor_id=None.
+        vault_service.create_secret(
+            conn,
+            name="MEMBER_TEMP_PROT",
+            kind="static",
+            protection="protected",
+            sealed=_protected_sealed(member_cred, "MEMBER_TEMP_PROT", "m1"),
+            user_context=member_ctx,
+        )
+        vault_service.delete_secret(conn, "MEMBER_TEMP_PROT", user_context=member_ctx)
+        preserved = vault_service._read_vault_setup(conn)
+        assert preserved is not None
+        assert preserved.get("source") == "legacy-record"
+
+        # Upgrade challenge MUST reject the unreconciled legacy-record setup root.
+        with pytest.raises(vault_service.StandardUpgradeError) as err:
+            vault_service.create_standard_upgrade_challenge(
+                conn,
+                "TARGET_STD",
+                {"recipient_public_key": SANDBOX_PUBKEY},
+                rp_id=RP,
+                origin=ORIGIN,
+            )
+        assert err.value.code == "vault_standard_upgrade_factor_unavailable"
 
 
 def test_standard_upgrade_backend_i18n_keys_resolve_in_en_and_zh():
@@ -1038,6 +1131,7 @@ def test_standard_upgrade_backend_i18n_keys_resolve_in_en_and_zh():
         "setup_required",
         "legacy_registration_missing",
         "factor_unavailable",
+        "owner_only",
     )
     for lang in ("en", "zh"):
         for short in short_codes:

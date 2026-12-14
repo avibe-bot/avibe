@@ -7647,7 +7647,12 @@
       "confirm": "改为保护档",
       "working": "正在改为保护档…",
       "cancel": "取消",
+      "close": "关闭",
       "done": "{{name}} 已改为保护档",
+      "cleanupIncomplete": "「{{name}}」已改为保护档，但数据库日志文件暂时忙碌，旧的标准档密文尚未清理完毕。点击重试清理，或重启 Avibe 服务完成清理；要彻底，请同时更换密钥值。",
+      "retryCleanup": "重试清理",
+      "retryingCleanup": "正在清理…",
+      "cleanupDone": "「{{name}}」旧的标准档副本已清理完毕。",
       "refusedSigning": "签名密钥不支持改为保护档，请新建保护档密钥。",
       "refusedTemporary": "临时密钥到期自动删除，不支持改为保护档。",
       "errors": {

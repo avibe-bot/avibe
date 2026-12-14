@@ -7647,7 +7647,12 @@
       "confirm": "Move to Protected",
       "working": "Moving to Protected…",
       "cancel": "Cancel",
+      "close": "Close",
       "done": "{{name}} moved to Protected",
+      "cleanupIncomplete": "{{name}} is now Protected, but the database log was busy so cleanup of the old Standard ciphertext did not finish. Retry cleanup or restart Avibe to finish; rotate the value too for a clean break.",
+      "retryCleanup": "Retry cleanup",
+      "retryingCleanup": "Cleaning up…",
+      "cleanupDone": "Finished cleaning up the old Standard copy for {{name}}.",
       "refusedSigning": "Signing keys cannot be moved to Protected. Create a new Protected signing key instead.",
       "refusedTemporary": "Temporary secrets delete on expiry and cannot be moved to Protected.",
       "errors": {

@@ -521,7 +521,7 @@ _OWNER_ONLY_VAULT_HTTP_RULES = tuple(
         ("POST", r"^/api/vault/setup$"),
         ("POST", r"^/api/vault/authz/factors/webauthn/options$"),
         ("POST", r"^/api/vault/authz/factors/webauthn$"),
-        ("POST", r"^/api/vault/secrets/[^/]+/upgrade-protection/(?:challenge|rebox|commit)$"),
+        ("POST", r"^/api/vault/secrets/[^/]+/upgrade-protection/(?:challenge|rebox|commit|cleanup)$"),
     )
 )
 _VIEWER_HTTP_NAMESPACES = (

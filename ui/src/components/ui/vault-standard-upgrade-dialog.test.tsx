@@ -74,6 +74,28 @@ describe('VaultStandardUpgradeDialog and Desktop ?upgrade handoff', () => {
     expect(screen.getByRole('alert').textContent).toContain('仍为标准档');
   });
 
+  it('surfaces incomplete WAL cleanup warning and invokes retry handler', () => {
+    const onRetryCleanup = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <VaultStandardUpgradeDialog
+        open
+        secretName="BUSY_WAL_SECRET"
+        fieldCount={1}
+        cleanupIncomplete
+        onConfirm={vi.fn()}
+        onRetryCleanup={onRetryCleanup}
+        onClose={onClose}
+      />,
+    );
+    expect(screen.getByRole('alert').textContent).toContain('BUSY_WAL_SECRET');
+    expect(screen.getByRole('alert').textContent).toContain('尚未清理完毕');
+    fireEvent.click(screen.getByRole('button', { name: '重试清理' }));
+    expect(onRetryCleanup).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('parses and strips ?upgrade=<name>&from=desktop handoff params cleanly', () => {
     const params = new URLSearchParams('upgrade=AWS_DEPLOY&from=desktop&session=ses_abc123');
     expect(readVaultBrowserStep(params)).toEqual({ kind: 'upgrade', secretName: 'AWS_DEPLOY' });

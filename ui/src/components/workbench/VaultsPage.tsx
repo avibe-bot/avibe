@@ -1029,7 +1029,7 @@ export const VaultsPage: React.FC = () => {
       if (hidden) for (const key of ['q', 'tag', 'skill', 'filter']) next.delete(key);
       return next;
     }, { replace: true });
-  }, [canManageVaultSecrets, canUseVaultSecrets, isInstanceOwner, step, secretsByName, visibleSecretNames, setSearchParams]);
+  }, [canManageVaultSecrets, canUseVaultSecrets, isInstanceOwner, step, desktopHandoff?.step.kind, secretsByName, visibleSecretNames, setSearchParams]);
 
   const activeSkillsRef = useLatestRef(activeSkills);
   const activeTagsRef = useLatestRef(activeTags);
@@ -1153,6 +1153,7 @@ export const VaultsPage: React.FC = () => {
     secret: VaultSecret;
     busy: boolean;
     needsSetup: boolean;
+    cleanupIncomplete?: boolean;
     error: string | null;
     desktopHandoff?: boolean;
   } | null>(null);
@@ -1237,11 +1238,26 @@ export const VaultsPage: React.FC = () => {
         authorizationWindow?.id,
       );
       if (outcome.ok) {
+        setPinnedSecretName(outcome.secret.name);
+        refresh();
+        if (!outcome.verifiedStandardRemoved) {
+          setStandardUpgrade((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  secret: outcome.secret,
+                  busy: false,
+                  needsSetup: false,
+                  cleanupIncomplete: true,
+                  error: null,
+                }
+              : prev,
+          );
+          return;
+        }
         if (active.desktopHandoff) setDesktopHandoffDone(true);
         setStandardUpgrade(null);
-        setPinnedSecretName(outcome.secret.name);
         showToast(t('vaults.standardUpgrade.done', { name: outcome.secret.name }), 'success');
-        refresh();
         return;
       }
       if (outcome.reason === 'cancelled') {
@@ -1273,6 +1289,41 @@ export const VaultsPage: React.FC = () => {
       authorizationWindow?.close();
     }
   }, [api, refresh, showToast, standardUpgrade, t, vaultRef]);
+  const retryStandardUpgradeCleanup = useCallback(async () => {
+    const active = standardUpgrade;
+    if (!active || active.busy) return;
+    setStandardUpgrade((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
+    try {
+      const res = await api.cleanupVaultStandardUpgradeWal(active.secret.name);
+      if (res.ok && res.wal_checkpoint_completed) {
+        if (active.desktopHandoff) setDesktopHandoffDone(true);
+        setStandardUpgrade(null);
+        showToast(t('vaults.standardUpgrade.cleanupDone', { name: active.secret.name }), 'success');
+        return;
+      }
+      setStandardUpgrade((prev) =>
+        prev
+          ? {
+              ...prev,
+              busy: false,
+              cleanupIncomplete: true,
+              error: res.message ?? null,
+            }
+          : prev,
+      );
+    } catch (err: unknown) {
+      setStandardUpgrade((prev) =>
+        prev
+          ? {
+              ...prev,
+              busy: false,
+              cleanupIncomplete: true,
+              error: vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed')),
+            }
+          : prev,
+      );
+    }
+  }, [api, showToast, standardUpgrade, t]);
   if (!canManageVaultSecrets && (standardReveal !== null || standardRevealSetup !== null)) {
     if (standardReveal !== null) setStandardReveal(null);
     if (standardRevealSetup !== null) setStandardRevealSetup(null);
@@ -1660,9 +1711,11 @@ export const VaultsPage: React.FC = () => {
           hasTotp={vaultTotpFields(standardUpgrade.secret).length > 0}
           tags={standardUpgrade.secret.tags ?? []}
           needsSetup={standardUpgrade.needsSetup}
+          cleanupIncomplete={Boolean(standardUpgrade.cleanupIncomplete)}
           busy={standardUpgrade.busy}
           error={standardUpgrade.error}
           onConfirm={() => { void confirmUpgradeStandard(); }}
+          onRetryCleanup={() => { void retryStandardUpgradeCleanup(); }}
           onClose={() => { if (!standardUpgrade.busy) setStandardUpgrade(null); }}
         />
       ) : null}

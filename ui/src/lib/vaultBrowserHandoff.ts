@@ -79,7 +79,7 @@ const NOT_WHERE_IT_RUNS = new Set([
   'sandbox_integrity_failed', 'sandbox_unreachable', 'sandbox_offline', 'sandbox_build_mismatch', 'sandbox_capability_mismatch', 'build_hash_mismatch',
   'passkey_not_configured', 'passkey_multiple_not_supported', 'parent_value_seal_disabled',
   'policy_downgrade_unavailable', 'protected_hd_unavailable', 'standard_upgrade_unavailable', 'sandbox_curve_unsupported',
-  'authorization_window_timeout', 'sandbox_not_visible',
+  'sandbox_not_visible',
   'sandbox_browser_required', 'sandbox_entry_unavailable', 'sandbox_browser_unavailable',
 ]);
 const notWhereItRuns = (code: string): boolean =>

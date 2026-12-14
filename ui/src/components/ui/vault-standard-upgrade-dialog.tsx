@@ -16,9 +16,11 @@ export interface VaultStandardUpgradeDialogProps {
   hasTotp?: boolean;
   tags?: string[];
   needsSetup?: boolean;
+  cleanupIncomplete?: boolean;
   busy?: boolean;
   error?: string | null;
   onConfirm: () => void;
+  onRetryCleanup?: () => void;
   onClose: () => void;
 }
 
@@ -29,9 +31,11 @@ export function VaultStandardUpgradeDialog({
   hasTotp = false,
   tags = [],
   needsSetup = false,
+  cleanupIncomplete = false,
   busy = false,
   error = null,
   onConfirm,
+  onRetryCleanup,
   onClose,
 }: VaultStandardUpgradeDialogProps) {
   const { t } = useTranslation();
@@ -73,17 +77,26 @@ export function VaultStandardUpgradeDialog({
             </div>
           ) : null}
 
-          <div className="rounded-xl border border-gold/35 bg-gold-soft/60 p-3.5 text-xs leading-relaxed text-foreground">
-            <div className="flex items-start gap-2.5">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
-              <div className="space-y-2">
-                <p>{t('vaults.standardUpgrade.irreversibleNote')}</p>
-                <p>{t('vaults.standardUpgrade.backupNote')}</p>
+          {cleanupIncomplete ? (
+            <div role="alert" className="rounded-xl border border-gold/35 bg-gold-soft/60 p-3.5 text-xs leading-relaxed text-foreground">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+                <p>{t('vaults.standardUpgrade.cleanupIncomplete', { name: secretName })}</p>
               </div>
             </div>
-          </div>
+          ) : (
+            <div className="rounded-xl border border-gold/35 bg-gold-soft/60 p-3.5 text-xs leading-relaxed text-foreground">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+                <div className="space-y-2">
+                  <p>{t('vaults.standardUpgrade.irreversibleNote')}</p>
+                  <p>{t('vaults.standardUpgrade.backupNote')}</p>
+                </div>
+              </div>
+            </div>
+          )}
 
-          {needsSetup ? (
+          {!cleanupIncomplete && needsSetup ? (
             <p className="rounded-lg border border-edge bg-field px-3 py-2 text-xs text-muted">
               {t('vaults.standardUpgrade.setupHint')}
             </p>
@@ -98,12 +111,19 @@ export function VaultStandardUpgradeDialog({
 
         <DialogFooter className="gap-2 sm:gap-2">
           <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
-            {t('vaults.standardUpgrade.cancel')}
+            {cleanupIncomplete ? t('vaults.standardUpgrade.close') : t('vaults.standardUpgrade.cancel')}
           </Button>
-          <Button type="button" disabled={busy} onClick={onConfirm} className="gap-1.5">
-            {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
-            {busy ? t('vaults.standardUpgrade.working') : t('vaults.standardUpgrade.confirm')}
-          </Button>
+          {cleanupIncomplete ? (
+            <Button type="button" disabled={busy} onClick={onRetryCleanup} className="gap-1.5">
+              {busy ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />}
+              {busy ? t('vaults.standardUpgrade.retryingCleanup') : t('vaults.standardUpgrade.retryCleanup')}
+            </Button>
+          ) : (
+            <Button type="button" disabled={busy} onClick={onConfirm} className="gap-1.5">
+              {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
+              {busy ? t('vaults.standardUpgrade.working') : t('vaults.standardUpgrade.confirm')}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

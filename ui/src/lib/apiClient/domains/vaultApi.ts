@@ -271,6 +271,20 @@ export function createVaultApi(transport: ApiTransport) {
         payload,
         { handleError: false },
       ),
+    cleanupVaultStandardUpgradeWal: (
+      name: string,
+    ): Promise<{
+      ok: boolean;
+      wal_checkpoint_completed?: boolean;
+      verified_standard_removed?: boolean;
+      code?: string;
+      message?: string;
+    }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/upgrade-protection/cleanup`,
+        {},
+        { handleError: false },
+      ),
     prepareVaultBitcoinAddressTypes: (
       name: string,
       opts?: { handleError?: boolean },
