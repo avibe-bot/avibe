@@ -83,17 +83,22 @@ class MessageHandlerUserInfoTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_workbench_sender_uses_admitted_identity_not_account_details(self):
         cases = (
-            ("local", None, None, ""),
-            ("remote:a", "owner", None, ""),
-            ("remote:a", "member", None, "[<remote:a>]\n"),
-            ("remote:a", "member", "Alex", "[Alex<remote:a>]\n"),
-            ("remote:b", "owner", None, "[<remote:b>]\n"),  # Different subject.
-            ("remote:a", None, None, "[<remote:a>]\n"),
+            ("local", None, None, None, ""),
+            ("remote:a", "owner", "owner", None, ""),
+            ("remote:a", "owner", "email", None, "[<remote:a>]\n"),  # Maintenance access.
+            ("remote:a", "owner", None, None, "[<remote:a>]\n"),
+            ("remote:a", "member", "email", None, "[<remote:a>]\n"),
+            ("remote:a", "member", "email", "Alex", "[Alex<remote:a>]\n"),
+            ("remote:b", "owner", "owner", None, "[<remote:b>]\n"),  # Different subject.
+            ("remote:a", None, None, None, "[<remote:a>]\n"),
         )
-        for uid, role, name, prefix in cases:
-            with self.subTest(uid=uid, role=role, name=name):
+        for uid, role, access, name, prefix in cases:
+            with self.subTest(uid=uid, role=role, access=access, name=name):
                 handler = MessageHandler(_StubController({"name": uid}))
-                snapshot = {"sub": "a", "vibe_instance_role": role, "email": "private@example.test"}
+                snapshot = {
+                    "sub": "a", "vibe_instance_role": role, "vibe_instance_access_source": access,
+                    "email": "private@example.test",
+                }
                 context = MessageContext(user_id=uid, channel_id="C1", platform="avibe", platform_specific={
                     "author_id": uid, "author_name": name,
                     "message_metadata": {"resource_user_context": snapshot} if role else {},

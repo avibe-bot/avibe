@@ -167,7 +167,10 @@ def is_workbench_owner(platform: str | None, user_id: str | None, metadata: Any)
     if user_id == "local":
         return True
     principal = metadata.get("resource_user_context") if isinstance(metadata, Mapping) else None
+    # Maintenance access can grant the owner role without being the owner's own login.
     if not isinstance(principal, Mapping) or principal.get("vibe_instance_role") != "owner":
+        return False
+    if principal.get("vibe_instance_access_source") != "owner":
         return False
     subject = principal.get("sub")
     return isinstance(subject, str) and bool(subject) and user_id == f"remote:{subject}"
