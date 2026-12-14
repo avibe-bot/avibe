@@ -78,10 +78,17 @@ _MAX_RAW_BUFFERED_LINE_CHARS = 65536
 # support and ext4 relatime st_atime_ns preservation; Linux 6.x /dev/shm tmpfs
 # alters st_atime_ns on reads even when user.* xattrs are supported).
 DISK_TMP_REQUIRED_TEST_FILES = frozenset({"tests/test_mobile_health.py"})
-# Test files whose primary cost is a process-wide repository scan/collection
-# repeated in every interpreter; splitting them multiplies CPU without reducing
-# wall-clock time.
-UNSPLITTABLE_TEST_FILES = frozenset({"tests/scenarios/test_catalog_citations.py"})
+# Test files that must run whole in a single process rather than concurrent
+# sub-file batches:
+# - test_catalog_citations.py: primary cost is a process-wide repository scan
+#   repeated in every interpreter.
+# - test_ios_design_frames_workflow.py: exercises the workflow capture step
+#   which binds hardcoded 127.0.0.1:8765, so concurrent batches collide on that
+#   loopback port.
+UNSPLITTABLE_TEST_FILES = frozenset({
+    "tests/scenarios/test_catalog_citations.py",
+    "tests/test_ios_design_frames_workflow.py",
+})
 
 # Verified stub-free third-party packages pre-imported once before os.fork().
 # Repository modules (core, modules, vibe, storage, config, tests) and optional

@@ -457,19 +457,23 @@ def test_subfile_splitting_skips_non_stragglers_on_saturated_shards_and_unsplitt
     assert len(balanced_batches) == 10
     assert all(t.batch_count == 1 for t in balanced_batches)
 
-    # Unsplittable whole-repo scan file never splits even as the sole file on a 4-lane shard.
-    cat_rel = "tests/scenarios/test_catalog_citations.py"
-    (tmp_path / cat_rel).write_text("def test_ok(): pass\n", encoding="utf-8")
-    (tmp_path / "scripts/ci_unit_test_timings.json").write_text(
-        json.dumps({"durations_seconds": {cat_rel: 160.0}}),
-        encoding="utf-8",
-    )
-    cat_tasks = lanes_mod._expand_and_order_tasks(
-        [lanes_mod._PlannedFile(path=cat_rel, budget=1280, baseline="160")],
-        lanes=4,
-    )
-    assert len(cat_tasks) == 1
-    assert cat_tasks[0].batch_count == 1
+    # Unsplittable files (whole-repo scan or fixed loopback port) never split
+    # even as the sole file on a 4-lane shard.
+    for unsplittable_rel in (
+        "tests/scenarios/test_catalog_citations.py",
+        "tests/test_ios_design_frames_workflow.py",
+    ):
+        (tmp_path / unsplittable_rel).write_text("def test_ok(): pass\n", encoding="utf-8")
+        (tmp_path / "scripts/ci_unit_test_timings.json").write_text(
+            json.dumps({"durations_seconds": {unsplittable_rel: 160.0}}),
+            encoding="utf-8",
+        )
+        unsplittable_tasks = lanes_mod._expand_and_order_tasks(
+            [lanes_mod._PlannedFile(path=unsplittable_rel, budget=1280, baseline="160")],
+            lanes=4,
+        )
+        assert len(unsplittable_tasks) == 1
+        assert unsplittable_tasks[0].batch_count == 1
 
 
 def test_shared_tagged_device_seed_preserves_sibling_release_tree(tmp_path: Path, monkeypatch) -> None:
