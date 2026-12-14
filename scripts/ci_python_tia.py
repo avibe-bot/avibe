@@ -18,7 +18,7 @@ Non-negotiable fail-closed invariants:
 - A deleted `tests/**/test_*.py` file is eligible only if it has zero reverse
   importers/references in the repository and zero scenario-catalog citations;
   a deleted eligible `ui/` file fails closed if cited in any scenario catalog.
-- Zero selected files, > 80 selected files, > 520s estimated weight, or any
+- Zero selected files, > 80 selected files, > 900s estimated weight, or any
   AST parse error ALWAYS fails closed to `mode="full"`.
 
 Stdlib-only: executed inside the `changes` job before third-party dependencies
@@ -45,10 +45,11 @@ from scripts.ci_unit_test_shards import (
 )
 
 MAX_SELECTED_FILES = 80
-# 520s cumulative file weight across 4 parallel prefork lanes is ~130s wall time
-# on 1 runner (still ~3x faster than an 8-shard full run, with headroom above
-# the refreshed post-Wave-4 36-file iOS contract suite at ~404s and UI i18n closures).
-MAX_SELECTED_WEIGHT_SECONDS = 520.0
+# 900s cumulative file weight across 4 parallel prefork lanes is ~225s wall time
+# on 1 runner (still faster than a 12-shard full PR run at ~275s/shard while
+# using 1 runner instead of 12, with ~144s headroom above the refreshed 38-file
+# iOS contract suite at ~756s and UI i18n closures).
+MAX_SELECTED_WEIGHT_SECONDS = 900.0
 DEFAULT_UNMEASURED_SCALE = 0.02
 
 RUNTIME_MAP_SCHEMA_VERSION = 1

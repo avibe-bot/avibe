@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path
 
 import pytest
-
-import json
 
 from scripts.ci_unit_test_shards import (
     DEFAULT_PLANNING_WEIGHTS_PATH,
@@ -72,6 +72,20 @@ def test_measured_plan_runs_every_discovered_file_exactly_once(shard_total: int)
     for weights in (load_timings(), load_timings(DEFAULT_PLANNING_WEIGHTS_PATH)):
         shards = plan_shards(files, shard_total, weights)
         assert sorted(path for _, selected in shards for path in selected) == files
+
+
+def test_planning_weights_snapshot_is_well_formed() -> None:
+    payload = json.loads(DEFAULT_PLANNING_WEIGHTS_PATH.read_text(encoding="utf-8"))
+    assert isinstance(payload, dict)
+    assert isinstance(payload.get("source"), str) and payload["source"].strip()
+    durations = payload.get("durations_seconds")
+    assert isinstance(durations, dict) and durations
+    keys = list(durations.keys())
+    assert keys == sorted(keys)
+    for key, value in durations.items():
+        assert isinstance(key, str) and key.endswith(".py") and "\\" not in key
+        assert isinstance(value, (int, float)) and not isinstance(value, bool)
+        assert math.isfinite(value) and value >= 1.0
 
 
 def test_watchdog_budget_scales_with_the_file_own_recorded_cost(tmp_path: Path) -> None:
