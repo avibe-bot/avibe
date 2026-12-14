@@ -604,3 +604,150 @@ def test_f8_picker_inventory_attributes_opencode_go_only_when_opencode_api_key_i
     scope_with = picker_inventory._scope(str(cwd))
     assert set(scope_with.providers) == {"openai", "opencode", "opencode-go"}
     assert scope_with.providers["opencode"] == scope_with.providers["opencode-go"]
+
+
+# ---------------------------------------------------------------------------
+# V2 URL-only save, stale V1 auth.json isolation, and version selection
+# ---------------------------------------------------------------------------
+
+
+def _setup_auth_save_case(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    cli_version: str | None,
+    enabled: bool = False,
+    v2_rows: list[tuple[str, str, int, str | None, str | None, str]] = (),
+    legacy_auth: dict | None = None,
+    server: object | None = None,
+) -> tuple[Path, AsyncMock]:
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=enabled)
+    cli_payload = (
+        {"found": True, "status": "ok", "version": cli_version, "path": "opencode"}
+        if cli_version is not None
+        else {"found": False, "status": "missing", "version": None, "path": None}
+    )
+    monkeypatch.setattr(api, "detect_cli_async", AsyncMock(return_value=cli_payload))
+    if v2_rows:
+        _write_v2_credential_db(db_path, v2_rows)
+    if legacy_auth is not None:
+        auth_path = opencode_config.get_opencode_auth_path()
+        auth_path.parent.mkdir(parents=True, exist_ok=True)
+        auth_path.write_text(json.dumps(legacy_auth), encoding="utf-8")
+    lease_ret = SimpleNamespace(server=server, release=AsyncMock()) if server is not None else None
+    lease = AsyncMock(return_value=lease_ret)
+    monkeypatch.setattr(api, "_opencode_lease", lease)
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True})
+    monkeypatch.setattr(api, "_refresh_opencode_provider_catalog_async", AsyncMock(return_value={}))
+    return db_path, lease
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "cli_version", "pid", "static_key", "custom", "has_v2", "legacy_key", "expect_ok", "expect_key"),
+    [
+        ("v2_active_only", "2.0.32", "openai", None, False, True, None, True, None),
+        ("v2_active_with_stale_auth", "2.0.32", "openai", None, False, True, "sk-stale-v1", True, None),
+        ("v2_custom_with_stale_auth", "2.0.32", "demo-route", None, True, False, "sk-stale-v1", True, None),
+        ("unknown_cli_custom_with_stale_auth", None, "demo-route", None, True, False, "sk-stale-v1", True, None),
+        ("v2_static_and_active_coexist", "2.0.32", "openai", "sk-static", False, True, None, True, "sk-static"),
+        ("v2_unconfigured_only_stale_auth", "2.0.32", "anthropic", None, False, False, "sk-stale-v1", False, None),
+        ("unknown_cli_unconfigured_only_stale_auth", None, "anthropic", None, False, False, "sk-stale-v1", False, None),
+    ],
+)
+async def test_v2_url_only_save_preserves_credentials_and_ignores_stale_auth_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+    cli_version: str | None,
+    pid: str,
+    static_key: str | None,
+    custom: bool,
+    has_v2: bool,
+    legacy_key: str | None,
+    expect_ok: bool,
+    expect_key: str | None,
+) -> None:
+    _ = case
+    v2_rows = [("cred_1", pid, 1, None, None, '{"type":"key","key":"SYNTH_V2"}')] if has_v2 else []
+    legacy = {pid: {"type": "api", "key": legacy_key}} if legacy_key else None
+    _, lease = _setup_auth_save_case(
+        monkeypatch, tmp_path, cli_version=cli_version, v2_rows=v2_rows, legacy_auth=legacy
+    )
+    if custom:
+        opencode_config.upsert_opencode_custom_provider(pid, "Demo", "openai-compatible", "https://old.example/v1")
+    if static_key:
+        opencode_config.upsert_opencode_provider_auth_settings(pid, api_key=static_key, base_url="https://old.example/v1")
+
+    res = await api.save_opencode_provider_auth_async(pid, {"base_url": "https://new.example/v1"})
+    assert res["ok"] is expect_ok
+    assert lease.await_count == 0
+    if not expect_ok:
+        assert res["message"] == "api_key is required"
+        return
+    cfg = opencode_config.load_first_opencode_user_config().config or {}
+    opts = cfg["provider"][pid]["options"]
+    assert opts["baseURL"] == "https://new.example/v1"
+    assert opts.get("apiKey") == expect_key
+    assert "sk-stale-v1" not in json.dumps(cfg)
+
+
+@pytest.mark.asyncio
+async def test_v2_explicit_replacement_scopes_cleanup_and_protects_shared_aliases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Stale V1 auth.json alone never triggers V2 daemon cleanup on explicit key replacement.
+    db_path, lease = _setup_auth_save_case(
+        monkeypatch, tmp_path, cli_version="2.0.32", legacy_auth={"openai": {"type": "api", "key": "sk-stale-v1"}}
+    )
+    assert (await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-fresh-v2"}))["ok"] is True
+    assert lease.await_count == 0
+
+    # Active V2 credential keeps scoped V2 cleanup and shared-integration protection.
+    _write_v2_credential_db(db_path, [("cred_1", "openai", 1, None, None, '{"type":"key","key":"SYNTH_V2"}')])
+    for remove_mock in (
+        AsyncMock(return_value=True),
+        AsyncMock(side_effect=OpenCodeSharedIntegrationError("shared integration")),
+    ):
+        srv = SimpleNamespace(protocol=PROTOCOL_V2, remove_provider_auth=remove_mock)
+        monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv, release=AsyncMock())))
+        assert (await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-replaced"}))["ok"] is True
+        remove_mock.assert_awaited_once_with("openai")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("custom", "legacy_key"),
+    [
+        (False, "sk-v1-deepseek"),
+        (True, None),
+        (True, "sk-v1-custom"),
+    ],
+)
+async def test_v1_cli_version_preserves_url_only_repair_and_custom_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, custom: bool, legacy_key: str | None
+) -> None:
+    pid = "custom-v1" if custom else "deepseek"
+    srv = SimpleNamespace(protocol="v1", remove_provider_auth=AsyncMock(return_value=True))
+    _setup_auth_save_case(
+        monkeypatch,
+        tmp_path,
+        cli_version="1.19.6",
+        enabled=True,
+        v2_rows=[("cred_unused", pid, 1, None, None, '{"type":"key","key":"SYNTH_UNUSED"}')],
+        legacy_auth={pid: {"type": "api", "key": legacy_key}} if legacy_key else None,
+        server=srv,
+    )
+    if custom:
+        opencode_config.upsert_opencode_custom_provider(pid, "Custom V1", "openai-compatible", "https://old.example/v1")
+
+    res = await api.save_opencode_provider_auth_async(pid, {"base_url": "https://api.example/v1"})
+    assert res["ok"] is True
+    cfg = opencode_config.load_first_opencode_user_config().config or {}
+    assert cfg["provider"][pid]["options"]["baseURL"] == "https://api.example/v1"
+    if legacy_key is None:
+        srv.remove_provider_auth.assert_not_awaited()
+        assert "apiKey" not in cfg["provider"][pid]["options"]
+    else:
+        srv.remove_provider_auth.assert_awaited_once_with(pid)
+        assert cfg["provider"][pid]["options"]["apiKey"] == legacy_key
