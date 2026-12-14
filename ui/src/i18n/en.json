@@ -7155,8 +7155,8 @@
         "approximate": "Possibly this call's rewrite · View diff",
         "blockedExact": "Blocked · View log",
         "blockedApproximate": "Possibly this call was blocked · View log",
-        "passedExact": "Not rewritten · View log",
-        "passedApproximate": "Possibly this call wasn't rewritten · View log"
+        "passedExact": "Rewrite failed, original passed · View log",
+        "passedApproximate": "Possibly this call's rewrite failed, original passed · View log"
       },
       "hosted": {
         "keylessKeenable": "Keenable (free)",

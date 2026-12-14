@@ -1,6 +1,7 @@
 // Tool-row source-filter outcome marks inside an expanded execution process:
-// rewritten (mint), failed_blocked (warning), failed_passed (warning), and
-// unchanged (unmarked), spanning both hosted tool rows and standard tool rows.
+// rewritten (mint), failed_blocked (warning), failed_passed exact + approximate
+// (warning, verifying narrow-viewport wrap), and unchanged (unmarked), spanning
+// both hosted tool rows and standard tool rows.
 import { frames } from '../../frame';
 import hosted from '@/lib/hostedActivity.fixture.json';
 import fetches from '@/lib/hostedFetchActivity.fixture.json';
@@ -25,10 +26,11 @@ const ask = userSays('查一下 OpenAI 这周的公告和定价说明，再核�
 const rowRewritten = hostedCall(hosted.native_web_search, 21.8);
 const rowBlocked = hostedCall(fetches.tavily.activity, 21.6);
 const rowPassed = toolCall('Read', { file_path: '/Users/demo/research/openai_timeline_2026.md' }, 21.4);
+const rowPassedApprox = hostedCall(hosted.proxy_x_search, 21.3);
 const rowUnchanged = toolCall('Bash', { command: 'rg -n "2026-10" /Users/demo/research/openai_timeline_2026.md', description: '核对 10 月条目' }, 21.2);
 
 const reply = agentSays(
-  '已核对完可见来源：`openai.com` 的发布清单和本地 10 月时间线一致；`example.com/blog/launch` 的正文被改写策略拦截，未纳入本次结论。',
+  '已核对完可见来源：`openai.com` 的发布清单和本地 10 月时间线一致；`example.com/blog/launch` 的正文被改写策略拦下，未纳入本次结论。',
   20.8,
 );
 
@@ -43,12 +45,13 @@ function byCallKey(tool: string, callRef: string, atIso: string): string {
 
 function logResponse(
   id: string,
-  tool: 'web_search' | 'web_fetch' | 'read' | 'bash',
+  tool: 'web_search' | 'web_fetch' | 'x_search' | 'read' | 'bash',
   hook: 'after_search' | 'after_fetch' | 'after_read' | 'after_bash',
-  callRef: string,
+  callRef: string | null,
   atIso: string,
   outcome: 'rewritten' | 'failed_blocked' | 'failed_passed' | 'unchanged',
   reason: string | null = null,
+  match: 'exact' | 'approximate' = 'exact',
 ) {
   return {
     ok: true,
@@ -69,7 +72,7 @@ function logResponse(
       usage: null,
       truncated: false,
     },
-    match: 'exact' as const,
+    match,
   };
 }
 
@@ -86,7 +89,7 @@ const rewriteMarksFixture = chatFixtures({
             scope: 'all',
             session_ids: [],
             simple: {
-              tools: ['web_search', 'web_fetch', 'read', 'bash'],
+              tools: ['web_search', 'web_fetch', 'x_search', 'read', 'bash'],
               model: 'deepseek-v4-flash',
               effort: 'low',
               prompt: '移除情绪化形容与未核实推测，仅保留事实与数据。',
@@ -107,6 +110,7 @@ const rewriteMarksFixture = chatFixtures({
         rowRewritten,
         rowBlocked,
         rowPassed,
+        rowPassedApprox,
         rowUnchanged,
       ],
       { duration_ms: 34_000 },
@@ -139,6 +143,16 @@ const rewriteMarksFixture = chatFixtures({
       'failed_passed',
       'upstream_error',
     ),
+    [byCallKey('x_search', hosted.proxy_x_search.call_id, rowPassedApprox.created_at ?? '')]: logResponse(
+      'log_mark_passed_approx',
+      'x_search',
+      'after_search',
+      null,
+      rowPassedApprox.created_at ?? '',
+      'failed_passed',
+      'timeout',
+      'approximate',
+    ),
     [byCallKey('bash', rowUnchanged.id, rowUnchanged.created_at ?? '')]: logResponse(
       'log_mark_unchanged',
       'bash',
@@ -153,9 +167,9 @@ const rewriteMarksFixture = chatFixtures({
 const designFrames = frames([
   {
     name: 'desktop',
-    title: '执行过程 · 工具行改写状态（已改写 / 已拦截 / 未改写 / 未改动）',
+    title: '执行过程 · 工具行改写状态（已改写 / 已拦下 / 放行原文 / 未改动）',
     width: 1192,
-    height: 820,
+    height: 860,
     status: 'shipped',
     route: chatRoute(),
     fixtures: rewriteMarksFixture,
@@ -166,7 +180,7 @@ const designFrames = frames([
     name: 'phone',
     title: '执行过程 · 工具行改写状态 · 手机',
     width: 390,
-    height: 844,
+    height: 920,
     status: 'shipped',
     route: chatRoute(),
     fixtures: rewriteMarksFixture,

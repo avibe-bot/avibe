@@ -328,14 +328,14 @@ describe('ToolRewriteLink', () => {
     lng: 'zh' | 'en';
     expectedLabel: string;
   }>([
-    { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'exact', lng: 'zh', expectedLabel: '已拦截 · 查看日志' },
+    { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'exact', lng: 'zh', expectedLabel: '已拦下 · 查看日志' },
     { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'exact', lng: 'en', expectedLabel: 'Blocked · View log' },
-    { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'approximate', lng: 'zh', expectedLabel: '可能是这次调用被拦截 · 查看日志' },
+    { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'approximate', lng: 'zh', expectedLabel: '可能是这次调用被拦下 · 查看日志' },
     { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'approximate', lng: 'en', expectedLabel: 'Possibly this call was blocked · View log' },
-    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'exact', lng: 'zh', expectedLabel: '未改写 · 查看日志' },
-    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'exact', lng: 'en', expectedLabel: 'Not rewritten · View log' },
-    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'approximate', lng: 'zh', expectedLabel: '可能是这次调用未改写 · 查看日志' },
-    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'approximate', lng: 'en', expectedLabel: "Possibly this call wasn't rewritten · View log" },
+    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'exact', lng: 'zh', expectedLabel: '改写失败，已放行原文 · 查看日志' },
+    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'exact', lng: 'en', expectedLabel: 'Rewrite failed, original passed · View log' },
+    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'approximate', lng: 'zh', expectedLabel: '可能是这次调用改写失败，已放行原文 · 查看日志' },
+    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'approximate', lng: 'en', expectedLabel: "Possibly this call's rewrite failed, original passed · View log" },
   ])('renders warning mark for $outcome ($match, $lng)', async ({ outcome, expectedOutcomeAttr, match, lng, expectedLabel }) => {
     const entryId = `log_${expectedOutcomeAttr}_${match}_${lng}`;
     apiFetch.mockResolvedValueOnce(jsonResponse({
@@ -386,8 +386,8 @@ describe('ToolRewriteLink', () => {
     if (!card) return;
 
     for (const [outcome, expectedAttr, expectedLabel] of [
-      ['failed_blocked', 'blocked', '已拦截 · 查看日志'],
-      ['failed_passed', 'passed', '未改写 · 查看日志'],
+      ['failed_blocked', 'blocked', '已拦下 · 查看日志'],
+      ['failed_passed', 'passed', '改写失败，已放行原文 · 查看日志'],
     ] as const) {
       apiFetch.mockResolvedValueOnce(jsonResponse({
         ok: true,

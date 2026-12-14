@@ -252,15 +252,17 @@ export const ToolRewriteLink: React.FC<{
       <Link
         to={`/settings/experimental/source-filter/log/${encodeURIComponent(matchView.entryId)}`}
         className={clsx(
-          'inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium transition hover:underline',
+          'inline-flex min-h-7 max-w-full items-start gap-1 rounded-md px-1.5 py-1.5 text-xs leading-4 font-medium transition hover:underline',
           isWarning
             ? 'text-gold-ink hover:bg-gold-soft'
             : 'text-mint-ink hover:bg-mint-soft',
         )}
       >
-        <Icon className="size-3 shrink-0" aria-hidden="true" />
-        <span>{label}</span>
-        <ArrowUpRight className="size-3 shrink-0" aria-hidden="true" />
+        <Icon className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 [text-wrap:balance]">
+          {label}
+          <ArrowUpRight className="ml-1 inline-block size-3 shrink-0 align-text-bottom" aria-hidden="true" />
+        </span>
       </Link>
     </div>
   );
