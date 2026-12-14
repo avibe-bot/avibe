@@ -1038,6 +1038,33 @@ def _normalize_reasoning_variants(
     return variants
 
 
+def normalize_opencode_model_variants(raw_variants: Any) -> Dict[str, Dict[str, Any]]:
+    """Normalize V1 dict and V2 list model variants into ``{variant_id: variant_dict}``."""
+    if isinstance(raw_variants, dict):
+        return {
+            vid.strip(): (dict(info) if isinstance(info, dict) else {})
+            for vid, info in raw_variants.items()
+            if isinstance(vid, str) and vid.strip()
+        }
+    if isinstance(raw_variants, list):
+        out: Dict[str, Dict[str, Any]] = {}
+        for item in raw_variants:
+            if isinstance(item, dict):
+                vid = item.get("id")
+                if isinstance(vid, str) and vid.strip():
+                    out[vid.strip()] = dict(item)
+        return out
+    return {}
+
+
+def normalize_opencode_model_entry(model_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a shallow copy of a model entry with V2 list variants normalized to a dict."""
+    entry = dict(model_info)
+    if "variants" in entry and isinstance(entry["variants"], (dict, list)):
+        entry["variants"] = normalize_opencode_model_variants(entry["variants"])
+    return entry
+
+
 def _is_vibe_user_model(model_id: str, model_info: Dict[str, Any]) -> bool:
     meta = model_info.get(_CUSTOM_PROVIDER_META_KEY)
     if isinstance(meta, dict) and meta.get("user_model") is True:
@@ -1082,7 +1109,7 @@ def read_opencode_provider_user_models(
         if not isinstance(model_id, str) or not isinstance(model_info, dict):
             continue
         if _is_vibe_user_model(model_id, model_info):
-            out[model_id] = model_info
+            out[model_id] = normalize_opencode_model_entry(model_info)
     return out
 
 

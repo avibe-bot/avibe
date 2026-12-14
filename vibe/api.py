@@ -16588,7 +16588,7 @@ async def _read_opencode_user_model_index() -> dict[str, dict[str, dict]]:
 
     if opencode_probe is None or not isinstance(opencode_probe.config, dict):
         return {}
-    from vibe.opencode_config import iter_opencode_config_providers
+    from vibe.opencode_config import iter_opencode_config_providers, normalize_opencode_model_entry
 
     provider_block = iter_opencode_config_providers(opencode_probe.config)
     if not provider_block:
@@ -16602,7 +16602,7 @@ async def _read_opencode_user_model_index() -> dict[str, dict[str, dict]]:
         if not isinstance(models, dict):
             continue
         user_models = {
-            model_id: model_info
+            model_id: normalize_opencode_model_entry(model_info)
             for model_id, model_info in models.items()
             if isinstance(model_id, str) and isinstance(model_info, dict)
         }
@@ -16681,15 +16681,27 @@ async def _read_opencode_config_api_key(provider_id: str) -> str | None:
 
 
 def _custom_opencode_provider_row(provider_id: str, provider_config: dict) -> dict:
+    from vibe.opencode_config import normalize_opencode_model_entry
+
     meta = provider_config.get("vibe_remote")
     adapter_label = ""
     if isinstance(meta, dict):
         adapter_label = str(meta.get("adapter_label") or "")
+    raw_models = provider_config.get("models")
+    models = (
+        {
+            model_id: normalize_opencode_model_entry(model_info)
+            for model_id, model_info in raw_models.items()
+            if isinstance(model_id, str) and isinstance(model_info, dict)
+        }
+        if isinstance(raw_models, dict)
+        else {}
+    )
     return {
         "id": provider_id,
         "name": provider_config.get("name") or provider_id,
         "description": adapter_label,
-        "models": provider_config.get("models") if isinstance(provider_config.get("models"), dict) else {},
+        "models": models,
     }
 
 
@@ -16789,7 +16801,11 @@ async def _get_opencode_providers_async() -> dict:
     custom_provider_index: dict[str, dict] = {}
     config_api_key_mask_index: dict[str, str] = {}
     if opencode_probe is not None and isinstance(opencode_probe.config, dict):
-        from vibe.opencode_config import iter_opencode_config_providers, opencode_provider_settings
+        from vibe.opencode_config import (
+            iter_opencode_config_providers,
+            normalize_opencode_model_entry,
+            opencode_provider_settings,
+        )
 
         provider_block = iter_opencode_config_providers(opencode_probe.config)
         for pid_key, pid_config in provider_block.items():
@@ -16806,7 +16822,7 @@ async def _get_opencode_providers_async() -> dict:
             models = pid_config.get("models")
             if isinstance(models, dict):
                 user_model_index[pid_key] = {
-                    model_id: model_info
+                    model_id: normalize_opencode_model_entry(model_info)
                     for model_id, model_info in models.items()
                     if isinstance(model_id, str) and isinstance(model_info, dict)
                 }
@@ -17408,10 +17424,10 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
 _BASE_URL_UNCHANGED: object = object()
 
 
-def _has_v2_opencode_credential_for(provider_id: str) -> bool:
+def _has_any_v2_opencode_credentials() -> bool:
     from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
 
-    return any(row.get("integration_id") == provider_id for row in read_v2_credential_metadata_sync())
+    return bool(read_v2_credential_metadata_sync())
 
 
 async def _save_opencode_provider_auth_async(
@@ -17462,10 +17478,10 @@ async def _save_opencode_provider_auth_async(
                 read_opencode_provider_auth_entries,
                 logger_instance=logger,
             )
-            has_v2_cred = await asyncio.to_thread(_has_v2_opencode_credential_for, provider_id)
-            if provider_id in auth_entries or has_v2_cred:
+            has_v2_creds = await asyncio.to_thread(_has_any_v2_opencode_credentials)
+            if provider_id in auth_entries or has_v2_creds:
                 auth_cleanup = await _delete_opencode_provider_auth_async(provider_id)
-                if not auth_cleanup.get("ok"):
+                if not auth_cleanup.get("ok") and not auth_cleanup.get("shared_integration"):
                     return {
                         "ok": False,
                         "message": auth_cleanup.get("message")
@@ -17647,6 +17663,8 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
 
 
 async def _delete_opencode_provider_auth_async(provider_id: str) -> dict:
+    from modules.agents.opencode.v2_client import OpenCodeSharedIntegrationError
+
     try:
         lease = await _opencode_lease("provider auth removal")
     except Exception as exc:
@@ -17655,10 +17673,12 @@ async def _delete_opencode_provider_auth_async(provider_id: str) -> dict:
     if lease is None:
         return {"ok": False, "message": "OpenCode is disabled in V2Config"}
     try:
-        await lease.server.remove_provider_auth(provider_id)
+        removed = await lease.server.remove_provider_auth(provider_id)
+    except OpenCodeSharedIntegrationError as exc:
+        return {"ok": False, "shared_integration": True, "message": str(exc)}
     finally:
         await lease.release()
-    return {"ok": True}
+    return {"ok": True, "removed": removed is not False}
 
 
 def _clear_opencode_default_provider_if(provider_id: str) -> None:
@@ -17726,13 +17746,20 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             logger_instance=logger,
         )
         config_api_key_provider_ids = await _read_opencode_config_api_key_provider_ids()
-        result = {"ok": True}
+        has_config_key = pid in config_api_key_provider_ids
+        result: dict = {"ok": True}
         removed_auth = False
-        has_v2_cred = await asyncio.to_thread(_has_v2_opencode_credential_for, pid)
-        if pid in auth_entries or has_v2_cred:
+        has_v2_creds = await asyncio.to_thread(_has_any_v2_opencode_credentials)
+        if pid in auth_entries or has_v2_creds:
             result = await _delete_opencode_provider_auth_async(pid)
-            removed_auth = bool(result.get("ok"))
-        if pid in config_api_key_provider_ids:
+            if result.get("ok"):
+                removed_auth = bool(result.get("removed", True))
+            elif result.get("shared_integration") and has_config_key:
+                # Removing this alias's own opencode.json key must not revoke another provider's shared integration.
+                result = {"ok": True}
+            elif result.get("shared_integration"):
+                return {"ok": False, "message": result.get("message") or "Shared OpenCode integration cannot be revoked from an alias"}
+        if has_config_key:
             await asyncio.to_thread(
                 remove_opencode_provider_api_key,
                 pid,

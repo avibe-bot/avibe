@@ -111,6 +111,7 @@ from .server import (
 from .session import (
     OpenCodeResumeUnavailableError,
     OpenCodeSessionManager,
+    newest_native_message_id,
     read_continuity_checkpoint,
     requires_message_order_repair,
     verify_session_continuity,
@@ -118,6 +119,7 @@ from .session import (
 )
 from .v2_client import (
     PROTOCOL_V1,
+    PROTOCOL_V2,
     OpenCodeForkBoundaryUnavailableError,
     OpenCodeHistoryContinuityError,
     OpenCodePluginNotReadyError,
@@ -1313,6 +1315,44 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         except Exception:
             logger.debug("Failed to persist OpenCode continuity checkpoint for %s", native_session_id, exc_info=True)
 
+    async def _capture_stopped_turn_continuity_evidence(
+        self,
+        *,
+        agent_session_id: Optional[str],
+        native_session_id: str,
+        directory: str,
+        server: Any,
+        baseline_message_ids: set[str],
+    ) -> None:
+        """Best-effort V2 continuity capture before retiring a cancelled/stopped turn."""
+        if (
+            not agent_session_id
+            or not native_session_id
+            or server is None
+            or getattr(server, "protocol", PROTOCOL_V1) != PROTOCOL_V2
+        ):
+            return
+        try:
+            messages = await asyncio.wait_for(
+                list_session_messages(
+                    server,
+                    native_session_id,
+                    directory,
+                    stop_at_ids=baseline_message_ids or None,
+                ),
+                timeout=2.0,
+            )
+        except Exception:
+            logger.debug(
+                "Could not capture V2 continuity evidence on stop for %s",
+                native_session_id,
+                exc_info=True,
+            )
+            return
+        native_id = newest_native_message_id(messages, baseline_message_ids)
+        if native_id:
+            self._record_continuity_checkpoint(agent_session_id, native_session_id, server, native_id)
+
     def _server_start_error_display_text(
         self,
         error: BaseException,
@@ -2190,6 +2230,21 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         except asyncio.CancelledError:
             logger.info(f"OpenCode request cancelled for {request.base_session_id}")
+            if (
+                session_id
+                and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+                and native_start_phase != "before_write"
+            ):
+                await self._capture_stopped_turn_continuity_evidence(
+                    agent_session_id=(
+                        self._session_manager.get_agent_session_id(request.base_session_id)
+                        or _target_agent_session_id(request)
+                    ),
+                    native_session_id=session_id,
+                    directory=request.working_path,
+                    server=server,
+                    baseline_message_ids=baseline_message_ids,
+                )
             # A /stop is silent by design, so the ⏹️ replacing the 👀 is the only
             # thing that tells the user this turn ended on their command. Every
             # other cancellation (shutdown, clear_sessions, supersede) leaves the
@@ -2748,6 +2803,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 opencode_session_id = req_info[0]
             # Read before the task settles: its cleanup unbinds the generation.
             generation = self._bound_generation(request.base_session_id)
+            active_poll_before_stop = None
+            stop_baseline_ids: set[str] = set()
+            stop_agent_session_id: Optional[str] = None
+            stop_directory = req_info[1] if req_info and len(req_info) >= 2 else request.working_path
+            if opencode_session_id and getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
+                get_polls = getattr(self.sessions, "get_all_active_polls", None)
+                active_poll_before_stop = (get_polls() or {}).get(opencode_session_id) if callable(get_polls) else None
+                if active_poll_before_stop is not None:
+                    stop_baseline_ids = set(getattr(active_poll_before_stop, "baseline_message_ids", None) or ())
+                    stop_agent_session_id = (
+                        self._session_manager.get_agent_session_id(request.base_session_id)
+                        or self._restored_poll_agent_session_id(active_poll_before_stop)
+                        or _target_agent_session_id(request)
+                    )
             # Claimed BEFORE the abort: the request coroutine is what owns the 👀,
             # and its cancellation handler is the only place that trades it for the
             # ⏹️ receipt. The helper waits for any already-started steering write,
@@ -2784,6 +2853,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # Only reached with the intent still set if something above raised
                 # past the handlers; a claimed intent is already gone.
                 self._user_stopped_sessions.discard(request.base_session_id)
+
+            if opencode_session_id and generation is not None and active_poll_before_stop is not None:
+                await self._capture_stopped_turn_continuity_evidence(
+                    agent_session_id=stop_agent_session_id,
+                    native_session_id=opencode_session_id,
+                    directory=stop_directory,
+                    server=generation,
+                    baseline_message_ids=stop_baseline_ids,
+                )
 
             if (
                 opencode_session_id
@@ -3539,6 +3617,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         steer_state.closing = True
                     if self._steering_states.get(poll_info.base_session_id) is steer_state:
                         self._steering_states.pop(poll_info.base_session_id, None)
+                if interrupted and server is not None:
+                    await self._capture_stopped_turn_continuity_evidence(
+                        agent_session_id=self._restored_poll_agent_session_id(poll_info),
+                        native_session_id=poll_info.opencode_session_id,
+                        directory=poll_info.working_path,
+                        server=server,
+                        baseline_message_ids=set(poll_info.baseline_message_ids or ()),
+                    )
                 if (terminal_poll_cleanup or interrupted) and server is not None:
                     await self._retire_active_poll(
                         server,

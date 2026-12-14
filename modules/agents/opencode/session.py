@@ -636,6 +636,21 @@ def is_native_opencode_message_id(message_id: object) -> bool:
     return bool(value) and not value.startswith("avibe-")
 
 
+def newest_native_message_id(
+    messages: list[Dict[str, Any]],
+    baseline_message_ids: Optional[set[str]] = None,
+) -> Optional[str]:
+    """Return the newest real native post-baseline message ID from *messages*, if any."""
+    baseline = baseline_message_ids or set()
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        msg_id = str((message.get("info") or {}).get("id") or "").strip()
+        if msg_id and msg_id not in baseline and is_native_opencode_message_id(msg_id):
+            return msg_id
+    return None
+
+
 def write_continuity_checkpoint(
     sessions: Any,
     agent_session_id: Optional[str],

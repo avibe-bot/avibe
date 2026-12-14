@@ -22,6 +22,7 @@ import psutil
 
 from config.atomic_io import write_atomic
 from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+from vibe.opencode_config import normalize_opencode_model_variants
 from .server import (
     DEFAULT_OPENCODE_HOST,
     DIRECTORY_BOOTSTRAP_TIMEOUT,
@@ -77,6 +78,10 @@ class OpenCodeHistoryContinuityError(RuntimeError):
 
 class OpenCodeForkBoundaryUnavailableError(RuntimeError):
     """An exact running-turn fork boundary could not be resolved on OpenCode 2.x."""
+
+
+class OpenCodeSharedIntegrationError(ValueError):
+    """Deleting an aliased provider would revoke a native credential shared with other providers."""
 
     def __init__(self, source_session_id: str, detail: str = "") -> None:
         self.source_session_id = source_session_id
@@ -1179,10 +1184,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if not pid or not mid:
                 continue
             provider_entry = by_id.setdefault(pid, {"id": pid, "name": pid, "models": {}, "connected": False})
-            raw_variants = model.get("variants") if isinstance(model.get("variants"), list) else []
-            variants = {
-                str(v["id"]): v for v in raw_variants if isinstance(v, dict) and isinstance(v.get("id"), str) and v["id"]
-            }
+            variants = normalize_opencode_model_variants(model.get("variants"))
             provider_entry["models"][mid] = {
                 "id": mid,
                 "name": str(model.get("name") or mid),
@@ -1296,12 +1298,49 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             logger.warning("Failed to get OpenCode V2 providers: %s", e)
             return {}
 
+    async def _list_v2_provider_integrations(self) -> tuple[Dict[str, str], Dict[str, List[str]]]:
+        """Return ``(provider_id -> integration_id, integration_id -> [provider_ids])``."""
+        resp = await self._request_json("GET", "/api/provider")
+        items = resp.get("data") if isinstance(resp, dict) else resp
+        provider_to_integration: Dict[str, str] = {}
+        integration_to_providers: Dict[str, List[str]] = {}
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("id") or "").strip()
+            if not pid:
+                continue
+            iid = str(item.get("integrationID") or pid).strip() or pid
+            provider_to_integration[pid] = iid
+            providers = integration_to_providers.setdefault(iid, [])
+            if pid not in providers:
+                providers.append(pid)
+        return provider_to_integration, integration_to_providers
+
+    async def _resolve_integration_id(self, provider_id: str) -> tuple[str, List[str]]:
+        """Resolve a provider ID to its V2 integration ID and every provider ID sharing it."""
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return "", []
+        try:
+            provider_to_integration, integration_to_providers = await self._list_v2_provider_integrations()
+        except Exception as exc:
+            logger.debug("Failed to resolve V2 integrationID for %s via /api/provider: %s", pid, exc)
+            return pid, [pid]
+        iid = provider_to_integration.get(pid, pid)
+        siblings = list(integration_to_providers.get(iid) or [pid])
+        return iid, siblings
+
     async def get_provider_auth(self) -> Dict[str, Any]:
         try:
             resp = await self._request_json("GET", "/api/integration")
         except Exception as e:
             logger.warning("Failed to get OpenCode V2 provider/auth: %s", e)
             return {}
+        try:
+            _, integration_to_providers = await self._list_v2_provider_integrations()
+        except Exception:
+            integration_to_providers = {}
         items = resp.get("data") if isinstance(resp, dict) else []
         methods_by_provider: Dict[str, List[Dict[str, Any]]] = {}
         for item in items if isinstance(items, list) else []:
@@ -1323,22 +1362,39 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 )
             if methods:
                 methods_by_provider[iid] = methods
+                for pid in integration_to_providers.get(iid, ()):
+                    methods_by_provider.setdefault(pid, methods)
         return methods_by_provider
 
     async def set_api_key_auth(self, provider_id: str, api_key: str) -> None:
-        encoded = _url_quote(provider_id, safe="")
+        integration_id, _ = await self._resolve_integration_id(provider_id)
+        encoded = _url_quote(integration_id, safe="")
         await self._request_json("POST", f"/api/integration/{encoded}/connect/key", json_body={"key": api_key})
 
-    async def remove_provider_auth(self, provider_id: str) -> None:
+    async def remove_provider_auth(self, provider_id: str) -> bool:
+        pid = str(provider_id or "").strip()
+        integration_id, siblings = await self._resolve_integration_id(pid)
         resp = await self._request_json("GET", "/api/credential")
         creds = resp.get("data") if isinstance(resp, dict) else []
-        for cred in creds if isinstance(creds, list) else []:
-            if not isinstance(cred, dict) or str(cred.get("integrationID") or "") != provider_id:
-                continue
-            cred_id = str(cred.get("id") or "").strip()
-            if cred_id:
-                encoded = _url_quote(cred_id, safe="")
-                await self._request_json("DELETE", f"/api/credential/{encoded}", allow_404=True)
+        matching_cred_ids = [
+            str(cred.get("id") or "").strip()
+            for cred in (creds if isinstance(creds, list) else [])
+            if isinstance(cred, dict)
+            and str(cred.get("integrationID") or "").strip() == integration_id
+            and str(cred.get("id") or "").strip()
+        ]
+        if not matching_cred_ids:
+            return False
+        other_siblings = [s for s in siblings if s != pid]
+        if pid != integration_id and other_siblings:
+            raise OpenCodeSharedIntegrationError(
+                f"Provider '{pid}' shares OpenCode integration '{integration_id}' with "
+                f"{', '.join(other_siblings)}; disconnect '{integration_id}' directly to remove the shared credential."
+            )
+        for cred_id in matching_cred_ids:
+            encoded = _url_quote(cred_id, safe="")
+            await self._request_json("DELETE", f"/api/credential/{encoded}", allow_404=True)
+        return True
 
     async def start_provider_oauth(
         self,
@@ -1348,12 +1404,13 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         prompt_answers: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         _ = prompt_answers
+        integration_id, _ = await self._resolve_integration_id(provider_id)
         auth_map = await self.get_provider_auth()
-        methods = auth_map.get(provider_id) or []
+        methods = auth_map.get(provider_id) or auth_map.get(integration_id) or []
         if method < 0 or method >= len(methods):
             raise RuntimeError(f"OpenCode V2 OAuth method index {method} not found for {provider_id}")
         method_id = str(methods[method].get("methodID") or "").strip()
-        encoded = _url_quote(provider_id, safe="")
+        encoded = _url_quote(integration_id, safe="")
         resp = await self._request_json(
             "POST",
             f"/api/integration/{encoded}/connect/oauth",
@@ -1380,7 +1437,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         _ = (method, prompt_answers)
         if not attempt_id:
             raise RuntimeError("OpenCode V2 OAuth attempt ID is required")
-        encoded_pid = _url_quote(provider_id, safe="")
+        integration_id, _ = await self._resolve_integration_id(provider_id)
+        encoded_pid = _url_quote(integration_id, safe="")
         encoded_aid = _url_quote(attempt_id, safe="")
         headers = self._auth_headers()
         async with aiohttp.ClientSession() as session:
@@ -1423,7 +1481,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     async def cancel_provider_oauth(self, provider_id: str, attempt_id: str) -> None:
         if not attempt_id:
             return
-        encoded_pid = _url_quote(provider_id, safe="")
+        integration_id, _ = await self._resolve_integration_id(provider_id)
+        encoded_pid = _url_quote(integration_id, safe="")
         encoded_aid = _url_quote(attempt_id, safe="")
         await self._request_json(
             "DELETE",
