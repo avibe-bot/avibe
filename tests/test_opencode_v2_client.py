@@ -1962,3 +1962,394 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
 
     asyncio.run(_run())
 
+
+def test_restore_active_polls_delivers_completed_v2_turn_with_moved_checkpoint_and_separates_boundary_from_checkpoint(
+    monkeypatch,
+):
+    """Contract: restore_active_polls reads back to the pre-turn baseline (separate from moved-forward or older continuity checkpoints) and delivers an idle completed V2 turn exactly once without calling reconcile_start_attempt_not_written.
+    Regression: _verify_restored_poll_messages stopped at a moved-forward assistant checkpoint, hiding the turn's user message (with delivery_start_attempt_id) and causing restore_active_polls to discard the completed reply as not written.
+    Gap: Existing restore tests did not exercise an idle completed V2 turn whose continuity checkpoint moved forward during polling, an empty first-turn baseline, or a checkpoint older than the baseline.
+    """
+    from types import SimpleNamespace
+    from config.v2_sessions import ActivePollInfo
+    from modules.agents.opencode.agent import OpenCodeAgent
+    from modules.agents.opencode.poll_loop import OpenCodePollLoop
+    from modules.agents.opencode.session import write_continuity_checkpoint
+    from tests.opencode_generation_fakes import serve_opencode_agent
+
+    attempt_id = "atm_" + ("a1b2c3d4" * 4)
+    attempt_msg_id = "msg_" + ("a1b2c3d4" * 4)
+
+    for case_name, baseline_ids, checkpoint_id, server_rows_asc, expected_reply in (
+        (
+            "moved_forward_checkpoint_subsequent_turn",
+            ["msg_prev"],
+            "msg_asst_done",
+            [
+                {"id": "msg_prev", "type": "assistant", "time": {"created": 1000, "completed": 1001}, "content": [{"type": "text", "text": "prev"}]},
+                {"id": attempt_msg_id, "type": "user", "time": {"created": 2000}, "text": "run", "metadata": {"avibeAttempt": attempt_id}},
+                {"id": "msg_asst_done", "type": "assistant", "finish": "stop", "time": {"created": 2001, "completed": 2002}, "content": [{"type": "text", "text": "Restored V2 reply"}]},
+            ],
+            "Restored V2 reply",
+        ),
+        (
+            "empty_baseline_first_turn",
+            [],
+            "msg_asst_first",
+            [
+                {"id": attempt_msg_id, "type": "user", "time": {"created": 2000}, "text": "first", "metadata": {"avibeAttempt": attempt_id}},
+                {"id": "msg_asst_first", "type": "assistant", "finish": "stop", "time": {"created": 2001, "completed": 2002}, "content": [{"type": "text", "text": "First turn reply"}]},
+            ],
+            "First turn reply",
+        ),
+        (
+            "checkpoint_older_than_baseline",
+            ["msg_prev_2"],
+            "msg_older_cp",
+            [
+                {"id": "msg_older_cp", "type": "assistant", "time": {"created": 900, "completed": 901}, "content": [{"type": "text", "text": "old"}]},
+                {"id": "msg_prev_2", "type": "assistant", "time": {"created": 1000, "completed": 1001}, "content": [{"type": "text", "text": "prev2"}]},
+                {"id": attempt_msg_id, "type": "user", "time": {"created": 2000}, "text": "run", "metadata": {"avibeAttempt": attempt_id}},
+                {"id": "msg_asst_done", "type": "assistant", "finish": "stop", "time": {"created": 2001, "completed": 2002}, "content": [{"type": "text", "text": "Older cp reply"}]},
+            ],
+            "Older cp reply",
+        ),
+    ):
+        desc_rows = list(reversed(server_rows_asc))
+
+        async def handle_messages(req, rows=desc_rows):
+            # Return 1 row per page so pagination stops IMMEDIATELY at stop_at_ids and catches any premature stop!
+            cursor = req.query.get("cursor")
+            start = int(cursor) if cursor else 0
+            page = rows[start : start + 1]
+            next_idx = start + 1
+            cursor_obj = {"next": str(next_idx)} if next_idx < len(rows) else {}
+            return web.json_response({"data": page, "cursor": cursor_obj})
+
+        async def handle_active(_req):
+            return web.json_response({"data": {}})
+
+        async def handle_inbox(_req):
+            return web.json_response({"data": []})
+
+        routes = [
+            ("GET", "/api/session/oc_restore/message", handle_messages),
+            ("GET", "/api/session/active", handle_active),
+            ("GET", "/api/session/oc_restore/inbox", handle_inbox),
+        ]
+
+        async def _run_case():
+            runner, base_url, _port = await _start_test_http_server(routes)
+            client = OpenCodeV2ServerClient(base_url, auth_secret="secret")
+            try:
+                store: dict[tuple[str, str, str, str], dict] = {}
+                poll = ActivePollInfo(
+                    opencode_session_id="oc_restore",
+                    base_session_id="ses_wb",
+                    channel_id="c1",
+                    thread_id="t1",
+                    settings_key="k1",
+                    working_path="/tmp/work",
+                    platform="avibe",
+                    baseline_message_ids=list(baseline_ids),
+                    processing_indicator={
+                        "platform": "avibe",
+                        "channel_id": "c1",
+                        "user_id": "u1",
+                        "opencode_generation_id": "ocg_test",
+                        "delivery_start_attempt_id": attempt_id,
+                        "opencode_native_steering": {
+                            "target_session_id": "ses_wb",
+                            "logical_turn_id": "turn_restore_1",
+                        },
+                    },
+                )
+                polls = {"oc_restore": poll}
+                removed: list[str] = []
+                not_written_calls: list[tuple] = []
+                delivered: list[str] = []
+                emitted_notices: list[object] = []
+
+                sessions = SimpleNamespace(
+                    get_all_active_polls=lambda: dict(polls),
+                    remove_active_poll=lambda oid: (removed.append(oid), polls.pop(oid, None)),
+                    update_active_poll_state=lambda oid, **kw: None,
+                    get_agent_session_runtime_marker=lambda sid, *, backend, native_session_id, key: store.get(
+                        (sid, backend, native_session_id, key)
+                    ),
+                    set_agent_session_runtime_marker=lambda sid, *, backend, native_session_id, key, value: store.__setitem__(
+                        (sid, backend, native_session_id, key), dict(value)
+                    )
+                    or True,
+                )
+                write_continuity_checkpoint(
+                    sessions,
+                    "ses_wb",
+                    "oc_restore",
+                    protocol=PROTOCOL_V2,
+                    last_completed_message_id=checkpoint_id,
+                )
+
+                class _FakeHandle:
+                    def __init__(self, ctx):
+                        self.context = ctx
+                        self.ack_message_id = None
+                        self.ack_reaction_message_id = None
+                        self.ack_reaction_emoji = None
+                        self.terminal_reaction_message_id = None
+                        self.typing_indicator_active = False
+
+                class _FakePI:
+                    def handle_from_snapshot(self, snap):
+                        from modules.im import MessageContext
+
+                        return _FakeHandle(
+                            MessageContext(
+                                user_id=str(snap.get("user_id") or "u1"),
+                                channel_id=str(snap.get("channel_id") or "c1"),
+                                platform=str(snap.get("platform") or "avibe"),
+                                platform_specific={"platform": "avibe", "agent_session_id": "ses_wb"},
+                            )
+                        )
+
+                session_turns = SimpleNamespace(
+                    reconcile_start_attempt_not_written=lambda *a, **k: not_written_calls.append((a, k)) or True,
+                    restore_running=lambda *_a, **_k: None,
+                )
+
+                agent = OpenCodeAgent.__new__(OpenCodeAgent)
+                agent.name = "opencode"
+                agent.controller = SimpleNamespace(
+                    config=SimpleNamespace(language="en"),
+                    processing_indicator=_FakePI(),
+                    session_turns=session_turns,
+                    set_agent_status=lambda *_a, **_k: None,
+                    agent_service=SimpleNamespace(agents={"opencode": agent}, _turn_gates={}),
+                )
+                agent.sessions = sessions
+                agent._poll_loop = OpenCodePollLoop(agent)
+                lock = asyncio.Lock()
+                agent._session_manager = SimpleNamespace(
+                    get_session_lock=lambda _b: lock,
+                    set_request_session=lambda *_a, **_k: None,
+                    pop_request_session=lambda *_a, **_k: None,
+                    get_request_session=lambda _b: ("oc_restore", "/tmp/work", "avibe::ses_wb"),
+                    get_agent_session_id=lambda _b: "ses_wb",
+                    set_agent_session_id=lambda *_a, **_k: None,
+                )
+                agent._active_requests = {}
+                agent._user_stopped_sessions = set()
+                agent._steering_states = {}
+                agent._restored_poll_servers = {}
+                agent._settling_request_tasks = set()
+                agent._restore_lock = asyncio.Lock()
+                agent._polls_awaiting_restore = set()
+                agent._session_generations = {}
+
+                async def _emit_result(_ctx, text, **_kw):
+                    delivered.append(text)
+
+                async def _noop_async(*_a, **_k):
+                    return None
+
+                agent.emit_result_message = _emit_result
+                agent._remove_ack_reaction = _noop_async
+                monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_output", lambda _c, _ctx, item: (emitted_notices.append(item), asyncio.sleep(0))[1])
+                monkeypatch.setattr("modules.agents.opencode.agent.bind_caller_context_session", lambda *_a, **_k: False)
+                monkeypatch.setattr("modules.agents.opencode.agent.unbind_caller_context_session", lambda *_a, **_k: False)
+
+                # Attach real OpenCodeV2ServerClient via the standard generation helper.
+                client.generation_id = "ocg_test"
+                client.active_run_sessions = {"oc_restore"}
+                client.mark_run_active = _noop_async
+                client.mark_run_inactive = _noop_async
+                client.is_healthy = lambda: asyncio.sleep(0, result=True)
+                client.ensure_directory_ready = _noop_async
+                client.wait_for_migration = _noop_async
+                client.caller_context_binding_path = lambda: None
+                serve_opencode_agent(agent, client)
+
+                restored = await agent.restore_active_polls()
+                assert restored == 1, case_name
+                if agent._active_requests:
+                    await asyncio.gather(*agent._active_requests.values())
+
+                assert not_written_calls == [], case_name
+                assert delivered == [expected_reply], case_name
+                assert "oc_restore" in removed, case_name
+            finally:
+                await client.close_http_session()
+                await runner.cleanup()
+
+        asyncio.run(_run_case())
+
+
+def test_v2_uncheckpointed_imported_history_establishes_bounded_baseline_across_control_rows_and_fails_closed_before_send(
+    monkeypatch,
+):
+    """Contract: Uncheckpointed V2 sessions read the newest usable page across control rows without hitting the 50-page cap, fail closed if >50 pages of control rows or transport failure prevent establishing a baseline, and never submit prompt_async when baseline preflight fails.
+    Regression: Resuming a >10,000-row V2 session with no checkpoint called unbounded list_messages, swallowed the cap error with empty baseline_message_ids, and submitted prompt_async anyway.
+    Gap: Existing pagination tests always passed an explicit stop_at_ids and did not cover uncheckpointed large imported sessions or control-only top pages.
+    """
+    from types import SimpleNamespace
+    from modules.agents.base import AgentRequest
+    from modules.agents.opencode.agent import OpenCodeAgent
+    from modules.agents.opencode.server import list_session_messages
+    from modules.im import MessageContext
+
+    page_calls: list[tuple[str, str | None]] = []
+
+    async def handle_big_session(req):
+        cursor = req.query.get("cursor")
+        page_calls.append(("oc_big", cursor))
+        page_idx = int(cursor) if cursor else 0
+        if page_idx == 0:
+            # Page 0: 200 pure control rows (idle complete / compaction) — zero usable user/assistant rows.
+            rows = [{"id": f"ctl_{i}", "type": "idle", "outcome": "complete"} for i in range(200)]
+            return web.json_response({"data": rows, "cursor": {"next": "1"}})
+        if page_idx == 1:
+            # Page 1: contains usable assistant + user messages, followed by 60 more historical pages.
+            rows = [
+                {"id": "msg_imported_newest", "type": "assistant", "finish": "stop", "time": {"created": 5000, "completed": 5001}, "content": [{"type": "text", "text": "imported"}]},
+                {"id": "msg_imported_user", "type": "user", "time": {"created": 4999}, "text": "hi"},
+            ]
+            return web.json_response({"data": rows, "cursor": {"next": "2"}})
+        # Pages 2..65: >10,000 historical rows.
+        return web.json_response(
+            {"data": [{"id": f"msg_old_{page_idx}", "type": "user", "text": "old"}], "cursor": {"next": str(page_idx + 1)}}
+        )
+
+    async def handle_ctrl_only(req):
+        cursor = req.query.get("cursor")
+        page_idx = int(cursor) if cursor else 0
+        rows = [{"id": f"ctl_{page_idx}_{i}", "type": "compaction"} for i in range(5)]
+        return web.json_response({"data": rows, "cursor": {"next": str(page_idx + 1)}})
+
+    routes = [
+        ("GET", "/api/session/oc_big/message", handle_big_session),
+        ("GET", "/api/session/oc_ctrl_only/message", handle_ctrl_only),
+    ]
+
+    async def _run_http():
+        runner, base_url, _port = await _start_test_http_server(routes)
+        client = OpenCodeV2ServerClient(base_url, auth_secret="secret")
+        try:
+            # 1) Uncheckpointed >10,000-row session with control-only page 0 -> stops on page 1 (2 requests total).
+            tail_msgs = await list_session_messages(client, "oc_big", "/tmp/work", tail_only=True)
+            assert [m["info"]["id"] for m in tail_msgs] == ["msg_imported_user", "msg_imported_newest"]
+            assert len(page_calls) == 2
+
+            # 2) Subsequent poll bounded by that baseline stops within 2 pages without scanning the 60 older pages.
+            page_calls.clear()
+            poll_msgs = await list_session_messages(
+                client, "oc_big", "/tmp/work", stop_at_ids={"msg_imported_newest"}
+            )
+            assert [m["info"]["id"] for m in poll_msgs] == ["msg_imported_newest"]
+            assert len(page_calls) == 2
+
+            # 3) >50 pages of pure control rows with has_more=True fails closed rather than returning [].
+            with pytest.raises(RuntimeError, match="exceeded pagination limit"):
+                await list_session_messages(client, "oc_ctrl_only", "/tmp/work", tail_only=True)
+        finally:
+            await client.close_http_session()
+            await runner.cleanup()
+
+    asyncio.run(_run_http())
+
+    # 4) Preflight baseline failure in _run_turn on V2 with NO checkpoint -> MUST NOT call prompt_async or add_active_poll!
+    prompt_calls: list[dict] = []
+    added_polls: list[str] = []
+    aborts: list[str] = []
+    failures: list[str] = []
+
+    class _FailingBaselineV2Server:
+        protocol = PROTOCOL_V2
+        generation_id = "ocg_v2"
+        identity = None
+
+        async def ensure_directory_ready(self, _d):
+            return None
+
+        def get_default_agent_from_config(self):
+            return None
+
+        def get_agent_reasoning_effort_from_config(self, _a):
+            return None
+
+        async def get_available_models(self, _d):
+            return {"providers": [], "default": {}}
+
+        async def list_messages(self, session_id, directory, *, stop_at_ids=None, tail_only=False):
+            assert tail_only is True
+            assert stop_at_ids is None
+            raise RuntimeError("V2 baseline read failed")
+
+        async def prompt_async(self, **kwargs):
+            prompt_calls.append(kwargs)
+
+        async def abort_session(self, sid, _d):
+            aborts.append(sid)
+
+    server = _FailingBaselineV2Server()
+    agent = OpenCodeAgent.__new__(OpenCodeAgent)
+    agent.name = "opencode"
+    agent.controller = SimpleNamespace(
+        config=SimpleNamespace(language="en", platform="avibe"),
+        model_hub_runtime=None,
+        get_opencode_overrides=lambda _ctx: (None, "openai/gpt-5", None),
+    )
+    agent.sessions = SimpleNamespace(
+        get_agent_session_runtime_marker=lambda *_a, **_k: None,
+        add_active_poll=lambda **kw: added_polls.append(kw.get("opencode_session_id", "")),
+        remove_active_poll=lambda *_a, **_k: None,
+    )
+    agent._runtime = SimpleNamespace(
+        acquire=lambda _spec: asyncio.sleep(0, result=SimpleNamespace(generation=SimpleNamespace(runtime=server))),
+        release=lambda _b: asyncio.sleep(0),
+    )
+    agent._session_generations = {}
+    agent._session_manager = SimpleNamespace(
+        ensure_working_dir=lambda _d: asyncio.sleep(0),
+        get_or_create_session_id=lambda _r, _s: asyncio.sleep(0, result="oc_v2_fail"),
+        set_request_session=lambda *_a, **_k: None,
+        set_agent_session_id=lambda *_a, **_k: None,
+        get_agent_session_id=lambda _b: "ses_wb",
+        pop_request_session=lambda *_a, **_k: None,
+    )
+    agent._prepare_launch = lambda _ctx: asyncio.sleep(
+        0, result=(None, None, SimpleNamespace(), SimpleNamespace(default_provider=None, default_reasoning_effort=None))
+    )
+    agent._delete_ack = lambda _r: asyncio.sleep(0)
+    agent._remove_ack_reaction = lambda _r, **_k: asyncio.sleep(0)
+    agent.record_model_hub_native_failure = lambda *_a, **_k: asyncio.sleep(0)
+    agent._resource_failure_for_server = lambda _s: None
+    agent._resource_failure_suffix = lambda _f: ""
+    agent._release_binding = lambda _b: asyncio.sleep(0)
+    agent._stop_caller_context_binding_renewal = lambda _t: asyncio.sleep(0)
+
+    async def _fake_emit_failure(_ctrl, _ctx, _backend, err_text, **_kw):
+        failures.append(err_text)
+
+    monkeypatch.setattr("modules.agents.opencode.agent.emit_backend_failure", _fake_emit_failure)
+
+    req = AgentRequest(
+        context=MessageContext(
+            user_id="u1",
+            channel_id="c1",
+            platform="avibe",
+            platform_specific={"agent_session_id": "ses_wb"},
+        ),
+        message="hello",
+        user_message="hello",
+        working_path="/tmp/work",
+        base_session_id="ses_wb",
+        composite_session_id="ses_wb:/tmp/work",
+        session_key="avibe::ses_wb",
+    )
+    turn = SimpleNamespace(binding=None)
+    asyncio.run(agent._run_turn(req, turn))
+
+    assert prompt_calls == []
+    assert added_polls == []
+    assert aborts == []
+    assert any("baseline" in f.lower() for f in failures)

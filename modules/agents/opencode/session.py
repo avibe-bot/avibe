@@ -448,7 +448,7 @@ class OpenCodeSessionManager:
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             try:
-                messages = await server.list_messages(session_id, directory)
+                messages = await list_session_messages(server, session_id, directory, tail_only=True)
             except Exception as err:
                 logger.debug(f"Failed to poll OpenCode session {session_id} for idle: {err}")
                 await asyncio.sleep(1.0)
@@ -527,26 +527,27 @@ class OpenCodeSessionManager:
                     )
                     if source_checkpoint is not None:
                         expected_id = str(source_checkpoint.get("last_completed_message_id") or "").strip()
-                        try:
-                            source_messages = await list_session_messages(
-                                server,
+                        if expected_id:
+                            try:
+                                source_messages = await list_session_messages(
+                                    server,
+                                    fork_source,
+                                    request.working_path,
+                                    stop_at_ids={expected_id},
+                                )
+                            except Exception as err:
+                                raise OpenCodeHistoryContinuityError(
+                                    "unavailable",
+                                    f"Failed to verify source OpenCode session {fork_source} continuity before fork: {err}",
+                                ) from err
+                            verify_session_continuity(
+                                sessions,
+                                source_session_id,
                                 fork_source,
-                                request.working_path,
-                                stop_at_ids={expected_id} if expected_id else None,
+                                server,
+                                source_messages,
+                                backend=self._agent_name,
                             )
-                        except Exception as err:
-                            raise OpenCodeHistoryContinuityError(
-                                "unavailable",
-                                f"Failed to verify source OpenCode session {fork_source} continuity before fork: {err}",
-                            ) from err
-                        verify_session_continuity(
-                            sessions,
-                            source_session_id,
-                            fork_source,
-                            server,
-                            source_messages,
-                            backend=self._agent_name,
-                        )
                     should_fork, message_id = await self._resolve_running_fork_point(
                         server,
                         fork_source,

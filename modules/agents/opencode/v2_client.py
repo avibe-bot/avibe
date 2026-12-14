@@ -931,17 +931,23 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         directory: str,
         *,
         stop_at_ids: Optional[set[str]] = None,
+        tail_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """Read messages newest-first, deduplicating overlaps and stopping at *stop_at_ids*.
 
-        Raises if pagination hits the page cap before exhausting history or reaching
-        *stop_at_ids*, so truncated evidence never silently settles a turn.
+        When *tail_only* is True, stops after the newest page that contains at least
+        one usable normalized ``user``/``assistant`` message (skipping pages that
+        consist solely of control rows). Raises if pagination hits the page cap
+        before exhausting history, reaching *stop_at_ids*, or finding a usable
+        message, so truncated evidence never silently settles a turn or leaves an
+        empty baseline on a large imported session.
         """
         boundary = {str(mid) for mid in (stop_at_ids or ()) if mid}
         desc_rows: List[Dict[str, Any]] = []
         seen_ids: set[str] = set()
         cursor: Optional[str] = None
         reached_boundary = False
+        has_usable_message = False
         has_more = False
 
         for _page in range(_MESSAGE_MAX_PAGES):
@@ -964,11 +970,13 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         continue
                     if row_id:
                         seen_ids.add(row_id)
+                        if item.get("type") in ("user", "assistant"):
+                            has_usable_message = True
                     desc_rows.append(item)
                     if boundary and row_id in boundary:
                         reached_boundary = True
                         break
-            if reached_boundary:
+            if reached_boundary or (tail_only and has_usable_message):
                 has_more = False
                 break
             cursor_obj = resp.get("cursor") if isinstance(resp, dict) else None

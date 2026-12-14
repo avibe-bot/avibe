@@ -256,9 +256,12 @@ async def list_session_messages(
     directory: str,
     *,
     stop_at_ids: Optional[set[str]] = None,
+    tail_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Read session messages, bounding V2 newest-first pagination to *stop_at_ids* when available."""
+    """Read session messages, bounding V2 newest-first pagination to *stop_at_ids* or the newest usable page."""
     if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
+        if tail_only:
+            return await server.list_messages(session_id, directory, stop_at_ids=stop_at_ids, tail_only=True)
         return await server.list_messages(session_id, directory, stop_at_ids=stop_at_ids)
     return await server.list_messages(session_id, directory)
 
