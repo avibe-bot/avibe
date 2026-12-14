@@ -10,14 +10,20 @@ in the system browser. Back uses the immediate instance history entry, then
 returns to Instances when there is no same-origin entry. The WebView owns
 cookies. Browser mode keeps the Web sign-in and chat flow available.
 
-The build uses Android SDK platform 36, Build Tools 35.0.0, JDK 17 or 21, and
-Gradle 8.13. The Gradle minimum SDK is a development setting pending the device
-matrix. The provisional package is `bot.avibe.android`, with `.debug` and
-`.fixture` suffixes for local builds. System WebView is the only Web runtime.
+The build uses Android SDK platform 36 and Build Tools 35.0.0. The wrapper
+pins Gradle 8.13 for Android Gradle Plugin 8.13.2 and Kotlin Gradle Plugin
+2.3.10. JDK 17 or JDK 18 can run this combination. See the
+[Android Gradle Plugin release notes](https://developer.android.com/build/releases/agp-8-13-0-release-notes),
+[Gradle Java compatibility table](https://docs.gradle.org/8.13/userguide/compatibility.html#java_runtime),
+and [Kotlin Gradle Plugin compatibility table](https://kotlinlang.org/docs/gradle-configure-project.html).
+API 26 is the development floor for the WebView renderer recovery callback.
+The device matrix will establish the supported Android and WebView versions.
+The provisional package is `bot.avibe.android`, with `.debug` and `.fixture`
+suffixes for local builds. System WebView is the only Web runtime.
 
 ```sh
 cd android
-gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleFixture
+./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleFixture
 node --test tests/native-bridge.test.mjs
 ```
 

@@ -9,7 +9,7 @@ const script = readFileSync(new URL('../app/src/main/assets/native-bridge.js', i
   .replace('__AVIBE_ORIGIN__', JSON.stringify(origin))
   .replace('__AVIBE_METADATA__', JSON.stringify(metadata));
 
-function documentFor({ pageOrigin = origin, mainFrame = true, hasPort = true } = {}) {
+function documentFor({ pageOrigin = origin, mainFrame = true, hasPort = true, logError = () => {} } = {}) {
   const messages = [];
   const events = new EventTarget();
   const window = {
@@ -19,7 +19,7 @@ function documentFor({ pageOrigin = origin, mainFrame = true, hasPort = true } =
     avibeNativePort: hasPort ? { postMessage: (data) => messages.push(JSON.parse(data)) } : undefined,
   };
   window.top = mainFrame ? window : {};
-  runInNewContext(script, { window, location: { origin: pageOrigin } });
+  runInNewContext(script, { window, location: { origin: pageOrigin }, console: { error: logError } });
   return { window, messages, events, send: (reply) => window.avibeNativePort.onmessage({ data: JSON.stringify(reply) }) };
 }
 
@@ -63,5 +63,16 @@ test('document restore registers its own event proxy and unsubscription stops de
   send({ event: 'app.foreground', payload: null });
   off();
   send({ event: 'app.foreground', payload: null });
+  assert.deepEqual(foregrounds, [null]);
+});
+
+test('an event handler failure never logs values from the page and does not stop other handlers', () => {
+  const logs = [];
+  const { window, send } = documentFor({ logError: (...args) => logs.push(args) });
+  const foregrounds = [];
+  window.avibeNative.on('app.foreground', () => { throw new Error('fixture-private-value'); });
+  window.avibeNative.on('app.foreground', (payload) => foregrounds.push(payload));
+  send({ event: 'app.foreground', payload: null });
+  assert.deepEqual(logs, [['An Avibe native event handler failed.']]);
   assert.deepEqual(foregrounds, [null]);
 });

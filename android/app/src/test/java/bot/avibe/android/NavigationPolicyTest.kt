@@ -8,43 +8,53 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NavigationPolicyTest {
-    private val origin = requireNotNull(WebOrigin.configured("https://instance.example"))
+    private val origin = requireNotNull(WebOrigin.configured("https://instance.avibe.bot"))
     private val policy = NavigationPolicy(origin)
 
     @Test
     fun `trust records only a complete and normalized HTTPS origin`() {
-        assertEquals(origin, WebOrigin.configured(" HTTPS://Instance.EXAMPLE:443/ "))
-        assertNotNull(WebOrigin.configured("https://instance.example:8443"))
+        assertEquals(origin, WebOrigin.configured(" HTTPS://Instance.AVIBE.BOT:443/ "))
+        assertNotNull(WebOrigin.configured("https://instance.avibe.bot:8443"))
         for (address in listOf(
-            "instance.example", "http://instance.example", "https://instance.example:0",
-            "https://instance.example:65536", "https://instance.example/?token=test",
-            "https://instance.example/#test", "https://instance.example/session",
-            "https://person@instance.example", "https://instance.example@other.example",
-            "https://instance.example\\@other.example", "https://instance%2eexample",
+            "instance.avibe.bot", "http://instance.avibe.bot", "https://instance.avibe.bot:0",
+            "https://instance.avibe.bot:65536", "https://instance.avibe.bot/?token=test",
+            "https://instance.avibe.bot/#test", "https://instance.avibe.bot/session",
+            "https://person@instance.avibe.bot", "https://instance.avibe.bot@other.example",
+            "https://instance.avibe.bot\\@other.example", "https://instance%2eexample",
         )) assertNull(address, WebOrigin.configured(address))
     }
 
     @Test
     fun `only selected instance and exact authentication origins qualify for embedded main frame navigation`() {
-        assertEquals(Destination.INSTANCE, policy.destination("https://INSTANCE.example:443/chat"))
-        for (auth in NavigationPolicy.productionAuthentication) {
-            assertEquals(Destination.AUTHENTICATION, policy.destination("${auth.url}/auth/callback?code=fixture"))
-            assertEquals(Destination.EXTERNAL, policy.destination("${auth.url}.other.example/"))
+        val cases = listOf(
+            "https://INSTANCE.AVIBE.BOT:443/chat" to Destination.INSTANCE,
+            "https://user@instance.avibe.bot/chat" to Destination.BLOCKED,
+            "https://instance.avibe.bot:8443/chat" to Destination.EXTERNAL,
+            "https://instance.avibe.bot.evil.example/chat" to Destination.EXTERNAL,
+            "https://other.example/" to Destination.EXTERNAL,
+            "http://instance.avibe.bot/chat" to Destination.EXTERNAL,
+            "intent://example/" to Destination.BLOCKED,
+            "file:///storage/example" to Destination.BLOCKED,
+            "javascript:void(0)" to Destination.BLOCKED,
+            "about:blank" to Destination.BLOCKED,
+            "data:text/html,fixture" to Destination.BLOCKED,
+            "blob:https://instance.avibe.bot/fixture" to Destination.BLOCKED,
+            "https://github.com/login/oauth/authorize?redirect_uri=" +
+                "https%253A%252F%252Fauth.avibe.bot%252Fauth%252Fv1%252Fcallback" to Destination.EXTERNAL,
+        ) + NavigationPolicy.productionAuthentication.flatMap { auth ->
+            listOf(
+                "${auth.url}/auth/callback?code=fixture" to Destination.AUTHENTICATION,
+                "${auth.url}.other.example/" to Destination.EXTERNAL,
+            )
         }
-        for (url in listOf(
-            "https://instance.example.other.example/chat", "https://other.example/",
-            "https://instance.example:8443/chat", "http://instance.example/chat",
-        )) assertEquals(url, Destination.EXTERNAL, policy.destination(url))
-        for (url in listOf("intent://example/", "file:///storage/example", "javascript:void(0)", "about:blank")) {
-            assertEquals(url, Destination.BLOCKED, policy.destination(url))
-        }
+        for ((url, expected) in cases) assertEquals(url, expected, policy.destination(url))
     }
 
     @Test
     fun `same-instance main frame is the sole bridge caller`() {
-        assertTrue(policy.allowsBridge("https://instance.example:443", true))
-        assertFalse(policy.allowsBridge("https://instance.example", false))
-        assertFalse(policy.allowsBridge("https://instance.example:8443", true))
+        assertTrue(policy.allowsBridge("https://instance.avibe.bot:443", true))
+        assertFalse(policy.allowsBridge("https://instance.avibe.bot", false))
+        assertFalse(policy.allowsBridge("https://instance.avibe.bot:8443", true))
         assertFalse(policy.allowsBridge("https://auth.avibe.bot", true))
         assertFalse(policy.allowsBridge("https://other.example", true))
         assertFalse(policy.allowsBridge("null", true))

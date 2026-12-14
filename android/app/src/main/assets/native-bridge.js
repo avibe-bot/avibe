@@ -24,8 +24,8 @@
           if (handlers.has(handler)) {
             try {
               handler(reply.payload);
-            } catch (error) {
-              console.error(error);
+            } catch {
+              console.error('An Avibe native event handler failed.');
             }
           }
         }
