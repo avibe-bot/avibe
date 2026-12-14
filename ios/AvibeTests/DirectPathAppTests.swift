@@ -1950,7 +1950,10 @@ final class DirectPathAppTests: XCTestCase {
             let runtime = try await select("instance-1", in: app)
             // The fixture owns its document: no real load of the instance's
             // HTTPS address races it.
-            let page = try await showRuntimePage(app, runtime, fixtureDocumentOnly: true)
+            let steps = ScheduleSteps(route: route)
+            let page = try await showRuntimePage(app, runtime, fixtureDocumentOnly: true,
+                onScheduleDelivery: { _ in steps.note("JS cancel delivered") })
+            steps.note("document loaded")
             defer { platform.releasePermission(); page.close() }
             let origin = try XCTUnwrap(WebOrigin(url: runtime.instance.url))
             let admission = try XCTUnwrap(app.captureSystemScheduleAdmission(origin: origin))
@@ -1964,16 +1967,20 @@ final class DirectPathAppTests: XCTestCase {
             // bridge route's cancel below goes through the page.
             let requestA = try XCTUnwrap(SystemScheduleRequest.parse(scheduleParams(
                 requestID: "create-A", operationID: "operation-A", now: now)))
-            var createEnded = false
+            let createEnded = CurrentValueSubject<Bool, Never>(false)
             let create = Task { @MainActor () -> [String: Any] in
-                let receipt = await app.requestSystemSchedule(requestA, admission: admission)
-                createEnded = true
-                return receipt
+                defer { createEnded.send(true) }
+                return await app.requestSystemSchedule(requestA, admission: admission)
             }
-            try await eventually { app.systemScheduleConfirmation != nil || createEnded }
-            XCTAssertFalse(createEnded, "A's create ended before any confirmation was shown")
+            try await steps.wait("confirmation published",
+                for: app.$systemScheduleConfirmation.map { $0 != nil }, or: createEnded)
+            XCTAssertFalse(createEnded.value, "A's create ended before any confirmation was shown")
             app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
-            try await eventually { platform.isWaitingForPermission }
+            try await steps.wait("permission held",
+                for: platform.$permissionContinuation.map { $0 != nil }, or: createEnded)
+            guard platform.isWaitingForPermission else {
+                return XCTFail("\(route): A's create ended before reaching permission")
+            }
             let otherRequest = try XCTUnwrap(SystemScheduleRequest.parse(scheduleParams(
                 requestID: "create-B", operationID: "operation-B", now: now)))
             var otherRecord = cleanupPendingRecord(request: otherRequest, owner: context.owner,
@@ -2000,8 +2007,10 @@ final class DirectPathAppTests: XCTestCase {
             XCTAssertNotNil(app.systemScheduleConfirmation)
             XCTAssertNil(app.captureSystemScheduleAdmission(
                 origin: try XCTUnwrap(WebOrigin.parseConfigured("https://untrusted.example"))))
-            var cancelReturned = false
+            let cancelEnded = CurrentValueSubject<Bool, Never>(false)
             let cancel = Task { @MainActor () throws -> [String: Any] in
+                steps.note("cancel started")
+                defer { cancelEnded.send(true) }
                 let receipt: [String: Any]
                 if route == "captured" {
                     let result = await app.cancelSystemSchedule(.init(requestID: "cancel-A",
@@ -2011,16 +2020,21 @@ final class DirectPathAppTests: XCTestCase {
                     receipt = try jsonObject(try await page.systemScheduleCancel(
                         requestID: "cancel-A", operationID: "operation-A", kind: "alarm"))
                 }
-                cancelReturned = true
                 return receipt
             }
-            try await eventually(diagnostic: {
-                "route=\(route) terminated=\(page.webContentProcessTerminated) "
-                    + "trusted=\(page.hasTrustedScheduleSource(origin: origin))"
-            }) { cancelReturned || app.systemScheduleConfirmation == nil }
+            do {
+                try await steps.wait("confirmation cleared",
+                    for: app.$systemScheduleConfirmation.map { $0 == nil }, or: cancelEnded)
+            } catch {
+                steps.note("terminated=\(page.webContentProcessTerminated) "
+                    + "trusted=\(page.hasTrustedScheduleSource(origin: origin))")
+                throw error
+            }
             XCTAssertNil(app.systemScheduleConfirmation, route)
             platform.releasePermission()
+            try await steps.wait("create receipt", for: createEnded)
             let createReceipt = await create.value
+            try await steps.wait("cancel receipt", for: cancelEnded)
             let cancelReceipt = try await cancel.value
             XCTAssertEqual(createReceipt["requestId"] as? String, "create-A")
             XCTAssertEqual(cancelReceipt["requestId"] as? String, "cancel-A")
@@ -2774,12 +2788,17 @@ final class DirectPathAppTests: XCTestCase {
         )
         let runtime = try await select("instance-1", in: app)
         let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
+        let steps = ScheduleSteps(route: "same-origin")
         let page = try await showRuntimePage(app, runtime, recording: record, fixtureDocumentOnly: true,
-            reportingNavigationFor: attemptID)
+            reportingNavigationFor: attemptID, onScheduleDelivery: { _ in steps.note("JS request delivered") })
+        steps.note("document loaded")
         defer { page.close() }
 
+        let requestEnded = CurrentValueSubject<Bool, Never>(false)
         let request = Task { @MainActor in
-            try await page.systemScheduleRequest(
+            steps.note("JS request started")
+            defer { requestEnded.send(true) }
+            return try await page.systemScheduleRequest(
                 scheduleParams(
                     requestID: "request-same-origin-return",
                     operationID: "operation-same-origin-return",
@@ -2787,8 +2806,11 @@ final class DirectPathAppTests: XCTestCase {
                 )
             )
         }
-        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
-            app.systemScheduleConfirmation != nil
+        try await steps.wait("confirmation published",
+            for: app.$systemScheduleConfirmation.map { $0 != nil }, or: requestEnded)
+        if requestEnded.value {
+            _ = try await request.value // Propagate a lost process to onceMoreIfItsPageProcessEnded.
+            return XCTFail("The JS request returned before provisional revocation")
         }
         let revokedConfirmation = try XCTUnwrap(app.systemScheduleConfirmation)
 
@@ -2801,6 +2823,7 @@ final class DirectPathAppTests: XCTestCase {
             app.confirmSystemSchedule(id: revokedConfirmation.id)
             return
         }
+        try await steps.wait("revocation receipt", for: requestEnded)
         let receipt = try jsonObject(try await request.value)
         XCTAssertEqual(receipt["state"] as? String, "stale_context")
 
@@ -9704,10 +9727,11 @@ final class DirectPathAppTests: XCTestCase {
         _ runtime: MobileRuntimeContext,
         recording record: RuntimePageRecord? = nil,
         fixtureDocumentOnly: Bool = false,
-        reportingNavigationFor attemptID: Int? = nil
+        reportingNavigationFor attemptID: Int? = nil,
+        onScheduleDelivery: ((SystemScheduleAdmission) -> Void)? = nil
     ) async throws -> RuntimePage {
         let controller = try makeRuntimeController(app, runtime, fixtureDocumentOnly: fixtureDocumentOnly,
-            reportingNavigationFor: attemptID)
+            reportingNavigationFor: attemptID, onScheduleDelivery: onScheduleDelivery)
         app.registerRuntimeController(controller, for: runtime)
         let page = try RuntimePage(controller: controller)
         // Recorded before its first load, which is also the page's.
@@ -10106,7 +10130,7 @@ private final class RendezvousRequests {
 /// Runtime that requested it has already been replaced.
 @MainActor
 private final class RuntimeSystemSchedulePlatform: SystemSchedulePlatforming {
-    private var permissionContinuation: CheckedContinuation<Void, Never>?
+    @Published private(set) var permissionContinuation: CheckedContinuation<Void, Never>?
     private var creationResultContinuation: CheckedContinuation<Void, Never>?
     private var cancelContinuation: CheckedContinuation<Void, Never>?
     var holdCancelIdentifier: String?
@@ -10264,6 +10288,55 @@ private final class SessionChecks {
 @MainActor
 private final class RuntimePageRecord {
     var page: RuntimePage?
+}
+
+/// Observe the event on the main actor, not on the next wake of a sleeping
+/// poll (which can be minutes late on CI). Current values also cover a call
+/// that ended before subscription. The caller still checks the actual state.
+@MainActor
+private struct ScheduleSteps {
+    let route: String
+    private let started = ContinuousClock.now
+    private let history = Recorder<String>()
+
+    private struct Timeout: Error, CustomStringConvertible {
+        let route: String
+        let stage: String
+        let history: Recorder<String>
+
+        var description: String {
+            "\(route): waiting for \(stage); observed: \(history.values.joined(separator: "; "))"
+        }
+    }
+
+    func note(_ stage: String) {
+        let entry = "\(stage) elapsed=\(started.duration(to: .now))"
+        history.record(entry)
+        print("[iOS fixture] route=\(route) stage=\(entry)")
+    }
+
+    func wait(
+        _ stage: String,
+        for event: some Publisher<Bool, Never>,
+        or ended: CurrentValueSubject<Bool, Never>? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        var observation: AnyCancellable?
+        var terminal: AnyCancellable?
+        defer { observation?.cancel(); terminal?.cancel() }
+        let reached: Bool = try await WebKitReadiness.withinLaunch(
+            budget: .seconds(30), onTimeout: Timeout(route: route, stage: stage, history: history),
+            file: file, line: line
+        ) { answer in
+            observation = event.first(where: { $0 }).sink { _ in
+                note(stage)
+                answer(true)
+            }
+            terminal = ended?.first(where: { $0 }).sink { _ in answer(false) }
+        }
+        if !reached { note("call ended before \(stage)") }
+    }
 }
 
 /// One runtime controller in a window, and its primary WebView.
