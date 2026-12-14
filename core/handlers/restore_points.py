@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 # Release floor: see docs/plans/vibey-restore-points.md. No setting, request
 # or environment override. Reads must honor existing returns in either build.
-RESTORE_POINT_RETURN_ENABLED = False
+RESTORE_POINT_RETURN_ENABLED = True
 
 
 def _estimate(conn, sid: str, tokens: int, *, context_tokens: int | None = None) -> float | None:
@@ -52,8 +52,13 @@ def _estimate(conn, sid: str, tokens: int, *, context_tokens: int | None = None)
     return max(0, rate.input - cached) * tokens / 1_000_000
 
 
+def return_available(session) -> bool:
+    """Advertise only writable Vibey targets after the Owner and Experimental checks."""
+    return RESTORE_POINT_RETURN_ENABLED and session["agent_backend"] == "vibey" and session["status"] == "active"
+
+
 def _read(conn, sid, point_id, busy):
-    store.target(conn, sid)
+    session = store.target(conn, sid)
     rows = store.points(conn, sid)
     target = next((row for row in rows if row["id"] == point_id), None)
     if point_id and not target:
@@ -72,6 +77,10 @@ def _read(conn, sid, point_id, busy):
         row["current"] = bool(current and current.matches(row["version_id"]))
     result = {"present_is_point": any(row["current"] for row in rows), "busy_reason": "busy" if busy else None}
     if not target:
+        # target() already checked Experimental. Retained Sessions can open
+        # the panel after enabling it without fetching a fresh bootstrap.
+        if return_available(session):
+            result["return_available"] = True
         return {**result, "points": rows}
     version_id = target["version_id"]
     body = conn.exec_driver_sql("SELECT body FROM context_versions WHERE id=?", (version_id,)).scalar_one()

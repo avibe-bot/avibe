@@ -11917,11 +11917,13 @@ def _read_session_bootstrap(session_id, authorization_context):
         context_rewrite_payload = None
         if authorization_context and authorization_context.is_instance_owner:
             try:
+                from core.handlers.restore_points import return_available
                 from storage import restore_points as restore_points_store
 
+                enabled = bool(restore_points_store.enabled(conn))
                 restore_points_payload = {
-                    "enabled": bool(restore_points_store.enabled(conn)),
-                    "return_available": False,
+                    "enabled": enabled,
+                    "return_available": enabled and return_available(session),
                 }
             except Exception:
                 restore_points_payload = {"enabled": False, "return_available": False}

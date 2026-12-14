@@ -125,7 +125,7 @@ condensing must preserve the chosen units; the queued input must run against
 the winning state. Detached wire bytes must match on all three protocols;
 no return operation can be dispatched on B1. This is not the B2 end-to-end gate.
 
-## Conversation reads and the dormant route (B2)
+## Conversation reads and the return route (B2–B3)
 
 `POST /api/sessions/{session_id}/restore-points/return` accepts only
 `{"point_id":"…","save_present":true}` (or an explicit `false`). It uses the
@@ -184,17 +184,18 @@ Inherited context is not a fork's local message list.
 
 ## ROLLBACK FLOOR
 
-FLOOR_TAG: TBD
+FLOOR_TAG: gh-v3.2.13rc8
 
-The floor is the **first published release containing both B1 and B2**
-(an RC counts). B1 has no callable return. B2 must read and mask returned
-Sessions, but refuses writes with `feature_off` behind the internal constant
-`RESTORE_POINT_RETURN_ENABLED = False`, independent of the Experimental setting.
-Exercise the enabled path only on a test guest. The one-line B3 flip may ship
-only in a **later** release. The lead replaces TBD with the tag exactly as
-published (`gh-v3.x.yrcN` or `v3.x.y`). **Release lane: stop if the field is
-still TBD or the tag does not exist. Do not cut the flip candidate.** No
-compatibility epoch change.
+The published floor (`005ed6fd27d9d186856cbbef0e62b6855e1ea16e`) includes
+B1, B2 and B2.1. It reads existing returns but refuses new ones. **Release
+lane: do not cut a flip candidate if the field is missing, the tag does not
+exist or it does not resolve to this published commit.** No epoch change.
+
+B3 ships only in a later release. `RESTORE_POINT_RETURN_ENABLED = True`
+still requires the default-off Experimental setting. Owner bootstrap and the
+point list signal `return_available` only when both are on. The separate UI
+change owns the rollback sentence beside the Settings → Experimental switch
+(`settings.experimental.restorePoints.description`).
 
 Never roll back below the floor once a return exists. A pre-B1 binary ignores
 or cannot decode `context_return`, lacks the mask and may collect referenced
@@ -209,13 +210,16 @@ must always count active and fork roots, even without labels or with writes off.
 Release lane proofs (record each version, commit SHA, wheel SHA-256, message
 IDs, return event ID and sequence, version IDs and recomputed body hashes):
 
-1. **Floor.** Open a candidate DB **with a return event** in the floor
-   binary. Read the Session, run one Turn and tick maintenance.
-   **Pass:** the same messages appear on open, the Turn completes and the
-   referenced version IDs and hashes remain unchanged after maintenance.
-2. **Flip.** Upgrade a floor home to the flip release, return once and use
-   the launcher to roll back to the floor. **Pass:** the restored message
-   list and prepared bytes match, and the floor proof above passes.
+1. **Floor.** Open the candidate DB **with a return event** in published
+   rc8. The Session must show the restored messages and prepare the same
+   request bytes. A new return must fail with `feature_off`, but one new Turn
+   must send the restored context plus its input, never the discarded Turn,
+   and finish. Maintenance must preserve the root, version IDs and hashes.
+2. **Flip.** Upgrade an rc8 home to the enabled candidate, return once, then
+   use the launcher to roll back to rc8. Require the floor proof above and
+   a successful re-upgrade with the accepted suffix intact. The 3.2.12 probe
+   refused a Turn with zero provider requests and recovered on re-upgrade;
+   that refusal is **not** a pass for rc8.
 3. **Below floor (unsupported).** Follow steps 2 and 4 below, separately
    for `stable` (3.2.12) and `rc6`. Save, add a distinct Turn and return once
    with the default save. On launcher rollback record:
@@ -241,9 +245,8 @@ IDs, return event ID and sequence, version IDs and recomputed body hashes):
    for slimming without root protection. The installed-wheel cases below
    deliberately keep both labels; they are not proof of these edge cases.
 2. Record the commit/tag and SHA-256 of every wheel. Use the normal candidate
-   wheel from this head for `forward`, a second fresh installation of that
-   same dormant wheel for `reader` in the floor rehearsal, and verified
-   published wheels for `v3.2.12` and `gh-v3.2.13rc6`. Example for each:
+   wheel from this head for `forward`, the published rc8 wheel for `reader`,
+   and verified published wheels for `v3.2.12` and `gh-v3.2.13rc6`. Example for each:
 
    ```sh
    uv venv --python 3.12 /proof/forward
@@ -261,24 +264,19 @@ IDs, return event ID and sequence, version IDs and recomputed body hashes):
 
    ```sh
    umask 077
-   python3 scripts/restore_point_guest.py roundtrip --simulate-flip \
+   python3 scripts/restore_point_guest.py roundtrip \
      --forward /proof/forward /src/head VERSION >roundtrip.out 2>roundtrip.err; echo $?
-   python3 scripts/restore_point_guest.py floor --simulate-flip \
-     --forward /proof/forward /src/head VERSION --reader /proof/reader /src/head VERSION >floor.out 2>floor.err; echo $?
-   python3 scripts/restore_point_guest.py stable --simulate-flip \
+   python3 scripts/restore_point_guest.py floor \
+     --forward /proof/forward /src/head VERSION --reader /proof/reader /src/rc8 3.2.13rc8 >floor.out 2>floor.err; echo $?
+   python3 scripts/restore_point_guest.py stable \
      --forward /proof/forward /src/head VERSION --reader /proof/stable /src/stable 3.2.12 >stable.out 2>stable.err; echo $?
-   python3 scripts/restore_point_guest.py rc6 --simulate-flip \
+   python3 scripts/restore_point_guest.py rc6 \
      --forward /proof/forward /src/head VERSION --reader /proof/rc6 /src/rc6 3.2.13rc6 >rc6.out 2>rc6.err; echo $?
    ```
 
-   `--simulate-flip` is a test-runner patch scoped to the forward scenario
-   in a throwaway worker. It verifies the installed default is false first;
-   neither the wheel nor any configuration is edited. No instance can opt
-   in by argument, environment, HTTP, IPC or setting. The script is not in
-   the wheel. For the actual **flip** release omit `--simulate-flip` and use
-   its enabled candidate and the published `FLOOR_TAG` reader in `floor`.
-   That single run exercises both floor and flip proofs above. Two installs
-   of one head are a rehearsal, **not** a published floor.
+   `floor` exercises both release proofs. Never pass `--simulate-flip` for
+   the enabled candidate. That test-only worker patch is for a pre-flip
+   rehearsal on a dormant wheel, not evidence of the shipped default.
 3. **Round trip.** The fixture uses the main Bot's permanent `ses_main`, real
    Delivery claim and Vibey adapter, a scripted model, test tool and Turn
    owner, Web test client and in-process controller ASGI. No network sends.
@@ -295,6 +293,9 @@ IDs, return event ID and sequence, version IDs and recomputed body hashes):
    create no duplicate. Verify printed lengths and hashes; do not
    publish the private request files. In the output `A` and `returned A`
    have `earlier-alpha`; `B` and `returned B` also have `abandoned-beta`.
+   Separately verify Activity with activity-producing Turns: at each cut,
+   compare groups with Chat, expand every listed group (HTTP 200) and check
+   the discarded group is absent from both reads until restored.
 4. **Rollbacks.** Seed a permanent Bot home in the reader. Use the atomic
    launcher selection for each generation, an isolated interpreter, service
    registry preparation and an actual launcher CLI read. Run through the
