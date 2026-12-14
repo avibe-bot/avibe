@@ -24,3 +24,9 @@ before the fix. Start, progress, retirement, missing-start settlement and
 generation rebind measured 20–22 ms after the change. The write itself still
 waits for durability. The focused OpenCode, delivery, stop and SQLite suites
 passed (1,067 tests and 30 subtests).
+
+A forced successor during missing-start settlement reproduced a stale poll delete
+even when the original generation survived. Reuse the existing session admission
+lock and delete before releasing it. The same interleaving now preserves the next
+poll. Dual-version isolated Web checks passed for Direct, Hub, cancellation, fork,
+steering, controller restart and interrupted native execution.

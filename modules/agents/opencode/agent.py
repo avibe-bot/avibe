@@ -3022,7 +3022,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         foreign_records = await asyncio.to_thread(other_runtimes_live_records)
 
         restored_count = 0
-        stale_poll_ids = []
 
         for session_id, poll_info in active_polls.items():
             poll_platform = restored_platform_from_poll_info(poll_info)
@@ -3200,11 +3199,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     and getattr(server, "generation_id", None) != poll_generation_id
                 )
 
-                if is_replacement_for_lost_owner and not native_status_is_active:
-                    # The original OpenCode generation is gone and this replacement
-                    # has no active execution evidence for the session. Use it for
-                    # read-only settlement only: never rewrite durable ownership,
-                    # mark it active, expose steer targets, or replay input.
+                # A missing start can release a successor on the same native ID.
+                # Retire the old poll under the same admission lock as read-only
+                # replacement settlement, even when the original process survived.
+                readonly_replacement = is_replacement_for_lost_owner and not native_status_is_active
+                missing_start = not session_still_active and not (readonly_replacement and last_completed_is_terminal)
+                if missing_start or readonly_replacement:
                     if status_unknown:
                         logger.warning(
                             "Deferring replacement OpenCode generation %s for %s until status and history can be verified",
@@ -3220,14 +3220,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         if existing_task is not None and not existing_task.done():
                             await self._release_binding(binding)
                             continue
-                        if not last_completed_is_terminal and not session_still_active:
+                        if missing_start:
                             if await self._retire_missing_restored_poll(
                                 poll_info,
                                 binding=binding,
                                 server=server,
                                 start_attempt_id=start_attempt_id,
                                 logical_turn_id=logical_turn_id,
-                                clear_run_marker=False,
+                                clear_run_marker=not readonly_replacement,
                             ):
                                 await self._remove_active_poll_off_loop(session_id)
                             continue
@@ -3357,18 +3357,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         await self._release_binding(binding)
                         await self._remove_active_poll_off_loop(session_id)
                         continue
-
-                if not session_still_active:
-                    if await self._retire_missing_restored_poll(
-                        poll_info,
-                        binding=binding,
-                        server=server,
-                        start_attempt_id=start_attempt_id,
-                        logical_turn_id=logical_turn_id,
-                        clear_run_marker=True,
-                    ):
-                        stale_poll_ids.append(session_id)
-                    continue
 
                 if binding is not None:
                     try:
@@ -3532,8 +3520,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     poll_info.base_session_id,
                     self._workbench_session_id_for_poll(poll_info),
                 )
-        for session_id in stale_poll_ids:
-            await self._remove_active_poll_off_loop(session_id)
 
         if restoration_results:
             registered = await asyncio.gather(
@@ -3555,8 +3541,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         if restored_count > 0:
             logger.info(f"Restored {restored_count} active poll loop(s)")
-        if stale_poll_ids:
-            logger.info(f"Removed {len(stale_poll_ids)} stale active poll(s)")
 
         return restored_count
 
