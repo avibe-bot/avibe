@@ -460,10 +460,13 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                   type="button"
                   data-rp-row-select={point.id}
                   onClick={() => setSelectedId((prev) => (prev === point.id ? null : point.id))}
-                  className="flex min-w-0 flex-1 flex-col gap-0.5 py-1.5 text-left"
+                  className="@container flex min-w-0 flex-1 flex-col gap-0.5 py-1.5 text-left"
                 >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate text-sm font-semibold text-foreground">
+                  <span className="flex w-full min-w-0 items-center gap-1.5">
+                    <span
+                      title={rowName}
+                      className="truncate text-sm font-semibold text-foreground"
+                    >
                       {rowName}
                     </span>
                     {hasCustomLabel && (
@@ -482,10 +485,15 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                       </Badge>
                     )}
                   </span>
-                  <span className="flex items-center gap-1.5 text-xs tabular-nums text-muted">
-                    <span>{timeText}</span>
-                    <MetaDot />
-                    <span>{tokensText}</span>
+                  <span
+                    data-rp-row-meta={point.id}
+                    className="flex w-full min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-xs tabular-nums text-muted"
+                  >
+                    <span className="min-w-0 truncate whitespace-nowrap">{timeText}</span>
+                    <span className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap @[12.5rem]:inline-flex">
+                      <MetaDot />
+                      <span>{tokensText}</span>
+                    </span>
                   </span>
                 </button>
 
@@ -522,11 +530,12 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                   </span>
                 ) : (
                   <span
+                    data-rp-row-actions={point.id}
                     className={clsx(
-                      'flex shrink-0 items-center gap-0.5 transition-opacity',
+                      'absolute right-1.5 top-1/2 z-10 flex -translate-y-1/2 items-center gap-0.5 rounded-lg border border-edge/80 bg-surface/95 px-1 py-0.5 shadow-elevation-1 backdrop-blur-md transition-opacity',
                       isSelected
-                        ? 'opacity-100'
-                        : 'opacity-0 focus-within:opacity-100 group-hover:opacity-100',
+                        ? 'pointer-events-auto opacity-100'
+                        : 'pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100',
                     )}
                   >
                     {showReturn && (

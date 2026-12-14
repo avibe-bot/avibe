@@ -4408,13 +4408,13 @@ export const ChatPage: React.FC = () => {
     }, { replace: true });
   };
   const handleRestorePointReturned = (
-    _result: RestorePointReturnResult,
+    result: RestorePointReturnResult,
     targetLabel: string,
     savedLabel: string | null,
   ) => {
     if (!session) return;
-    const message = savedLabel
-      ? t('chat.restorePoints.returnToastWithBackup', { target: targetLabel, saved: savedLabel })
+    const message = (result.saved_point_id || savedLabel)
+      ? t('chat.restorePoints.returnToastWithBackup', { target: targetLabel })
       : t('chat.restorePoints.returnToast', { target: targetLabel });
     setRestoreReturnToast({ sessionId: session.id, message });
     void reloadLatestMessages();
