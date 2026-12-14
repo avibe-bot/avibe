@@ -9303,7 +9303,47 @@ def _opencode_permission_grants_all(node) -> bool:
     return False
 
 
-def opencode_permission_allowed(probe) -> bool:
+def _opencode_policies_grant_all(policies: Any) -> bool:
+    """Return True when OpenCode 2.x ``policies`` grant full ``tool.use`` ``*`` ``allow`` without narrower overrides."""
+    if not isinstance(policies, list) or not policies:
+        return False
+    has_full_tool_allow = False
+    for rule in policies:
+        if not isinstance(rule, dict):
+            return False
+        action = rule.get("action")
+        resource = rule.get("resource")
+        effect = rule.get("effect")
+        if not (isinstance(action, str) and isinstance(resource, str) and isinstance(effect, str)):
+            return False
+        action = action.strip()
+        resource = resource.strip()
+        effect = effect.strip()
+        if not action or not resource or effect not in {"allow", "ask", "deny"}:
+            return False
+        if action == "tool.use":
+            if effect != "allow":
+                return False
+            if resource == "*":
+                has_full_tool_allow = True
+    return has_full_tool_allow
+
+
+def _is_opencode_v2_cli_sync() -> bool:
+    from modules.agents.opencode.v2_client import PROTOCOL_V2, protocol_for_version
+
+    try:
+        config = load_config()
+        opencode_cfg = getattr(getattr(config, "agents", None), "opencode", None)
+        cli_path = getattr(opencode_cfg, "cli_path", None) or default_cli_for_backend("opencode") or "opencode"
+        cli_health = detect_cli(cli_path, "opencode")
+        cli_version = cli_health.get("version") if isinstance(cli_health, dict) else None
+    except Exception:
+        cli_version = None
+    return protocol_for_version(cli_version, allow_unknown_as_v1=True) == PROTOCOL_V2
+
+
+def opencode_permission_allowed(probe, *, allow_v2_policies: bool = False) -> bool:
     """Whether an OpenCode config probe already grants full tool-call permission.
 
     Single source of truth for the "Allow tool calls" state. Without a config
@@ -9311,20 +9351,25 @@ def opencode_permission_allowed(probe) -> bool:
     Remote can't answer the prompt, so both the Settings provider page and the
     setup wizard hide the write-allow affordance once this returns True.
 
-    Accepts both forms OpenCode documents: the ``"permission": "allow"`` string
-    shorthand and the granular object form — evaluated recursively via
-    :func:`_opencode_permission_grants_all` so any config that already avoids all
-    approval prompts (including nested ``allow`` rules) isn't gated or nagged to
-    overwrite, while a partial config that can still prompt keeps the button.
+    Accepts V1 ``"permission"`` forms (``"allow"`` shorthand and granular object
+    form). When ``allow_v2_policies`` is True (OpenCode 2.x), also accepts V2
+    ``"policies"`` rules granting full ``tool.use`` ``*`` ``allow`` without
+    partial, malformed, or narrower ``ask``/``deny`` overrides.
     """
     config = getattr(probe, "config", None)
     if not isinstance(config, dict):
         return False
+    if allow_v2_policies and config.get("policies") is not None:
+        if not _opencode_policies_grant_all(config.get("policies")):
+            return False
+        if config.get("permission") is not None and not _opencode_permission_grants_all(config.get("permission")):
+            return False
+        return True
     return _opencode_permission_grants_all(config.get("permission"))
 
 
-def opencode_permission_status() -> dict:
-    """Cheaply report whether ``opencode.json`` already grants ``permission: "allow"``.
+def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict:
+    """Cheaply report whether ``opencode.json`` already grants full tool-call permission.
 
     Reads (and JSONC-parses) the user's OpenCode config only — it never starts
     the OpenCode server — so the setup wizard can decide whether to surface the
@@ -9352,9 +9397,10 @@ def opencode_permission_status() -> dict:
             "message": f"Existing OpenCode config could not be parsed: {error_message}",
         }
     config_path = probe.path if probe.path is not None else (config_paths[0] if config_paths else None)
+    use_v2_policies = _is_opencode_v2_cli_sync() if allow_v2_policies is None else allow_v2_policies
     return {
         "ok": True,
-        "permission_allowed": opencode_permission_allowed(probe),
+        "permission_allowed": opencode_permission_allowed(probe, allow_v2_policies=use_v2_policies),
         "config_path": str(config_path) if config_path is not None else "",
     }
 
@@ -9379,7 +9425,7 @@ def setup_opencode_permission() -> dict:
     probe = load_first_opencode_user_config(home=Path.home(), logger_instance=logger)
 
     if probe.config is not None and probe.path is not None:
-        if opencode_permission_allowed(probe):
+        if opencode_permission_allowed(probe, allow_v2_policies=_is_opencode_v2_cli_sync()):
             return {
                 "ok": True,
                 "message": "Permission already set",
@@ -17423,7 +17469,7 @@ async def _get_opencode_providers_async() -> dict:
     # already ``allow`` — and strengthen the copy when it isn't, since a
     # missing/blocking setting silently makes every tool call wait for an
     # approval prompt that avibe can't reply to.
-    permission_allowed = opencode_permission_allowed(opencode_probe)
+    permission_allowed = opencode_permission_allowed(opencode_probe, allow_v2_policies=is_v2_server)
 
     return {
         "ok": True,
@@ -18148,15 +18194,19 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     return result
 
 
-async def _delete_opencode_provider_auth_async(provider_id: str) -> dict:
+async def _delete_opencode_provider_auth_async(provider_id: str, *, allow_unavailable: bool = False) -> dict:
     from modules.agents.opencode.v2_client import OpenCodeSharedIntegrationError
 
     try:
         lease = await _opencode_lease("provider auth removal")
     except Exception as exc:
+        if allow_unavailable:
+            return {"ok": True, "removed": False}
         logger.warning("No OpenCode generation to remove %s auth: %s", provider_id, exc)
         return {"ok": False, "message": f"OpenCode is unavailable: {exc}"}
     if lease is None:
+        if allow_unavailable:
+            return {"ok": True, "removed": False}
         return {"ok": False, "message": "OpenCode is disabled in V2Config"}
     try:
         removed = await lease.server.remove_provider_auth(provider_id)
@@ -18235,13 +18285,25 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
         has_config_key = pid in config_api_key_provider_ids
         result: dict = {"ok": True}
         removed_auth = False
-        has_v2_creds = await asyncio.to_thread(
+        has_scoped_v2_creds = await asyncio.to_thread(
             _has_active_v2_opencode_credential,
             pid,
-            include_any_active=not has_config_key,
+            include_any_active=False,
         )
-        if pid in auth_entries or has_v2_creds:
-            result = await _delete_opencode_provider_auth_async(pid)
+        has_any_v2_creds = (
+            False
+            if (has_config_key or has_scoped_v2_creds)
+            else await asyncio.to_thread(
+                _has_active_v2_opencode_credential,
+                pid,
+                include_any_active=True,
+            )
+        )
+        if pid in auth_entries or has_scoped_v2_creds or has_any_v2_creds:
+            if pid in auth_entries or has_scoped_v2_creds:
+                result = await _delete_opencode_provider_auth_async(pid)
+            else:
+                result = await _delete_opencode_provider_auth_async(pid, allow_unavailable=True)
             if result.get("ok"):
                 removed_auth = bool(result.get("removed", True))
             elif result.get("shared_integration") and has_config_key:

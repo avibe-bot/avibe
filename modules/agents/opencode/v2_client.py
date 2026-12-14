@@ -1281,6 +1281,9 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         # In Hub mode, provider.transform removes native providers from /api/provider.
         # Supplement with /api/config provider integrationID declarations and
         # /api/integration canonical IDs so alias-to-integration ownership stays intact.
+        # Always query /api/integration (even in Direct mode) so a cold V2 server
+        # initializes its integration registry before connect/key or OAuth calls.
+        api_config_provider_ids: set[str] = set()
         try:
             from vibe.opencode_config import iter_opencode_config_providers
 
@@ -1289,24 +1292,71 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             for pid, pcfg in iter_opencode_config_providers(merged_cfg).items():
                 if not isinstance(pcfg, dict):
                     continue
+                api_config_provider_ids.add(pid)
                 declared_iid = str(pcfg.get("integrationID") or "").strip()
                 if declared_iid:
                     _register(pid, declared_iid)
         except Exception:
             logger.debug("Could not supplement V2 provider integrations from /api/config", exc_info=True)
 
-        if runtime_ids:
-            try:
-                int_resp = await self._request_json("GET", "/api/integration")
-                int_items = int_resp.get("data") if isinstance(int_resp, dict) else int_resp
-                for item in int_items if isinstance(int_items, list) else []:
-                    if not isinstance(item, dict):
-                        continue
-                    iid = str(item.get("id") or "").strip()
-                    if iid:
+        known_integration_ids: set[str] = set()
+        canonical_builtin_ids: set[str] = set()
+        try:
+            int_resp = await self._request_json("GET", "/api/integration")
+            int_items = int_resp.get("data") if isinstance(int_resp, dict) else int_resp
+            for item in int_items if isinstance(int_items, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                iid = str(item.get("id") or "").strip()
+                if iid:
+                    known_integration_ids.add(iid)
+                    methods = item.get("methods") if isinstance(item.get("methods"), list) else []
+                    if any(
+                        isinstance(m, dict) and str(m.get("type") or "").strip() in {"oauth", "env"}
+                        for m in methods
+                    ):
+                        canonical_builtin_ids.add(iid)
+                    has_connections = isinstance(item.get("connections"), list) and bool(item.get("connections"))
+                    if runtime_ids or has_connections:
                         _register(iid, iid)
+        except Exception:
+            logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
+
+        # OpenCode 2.x GET /api/config strips provider `integrationID` fields.
+        # Supplement declared aliases from the user's opencode.json only when the
+        # live server loaded that provider, it is not a built-in canonical integration,
+        # and the target integrationID exists in /api/integration.
+        if api_config_provider_ids:
+            try:
+                from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
+
+                probe = await asyncio.to_thread(load_first_opencode_user_config)
+                if probe is not None and isinstance(probe.config, dict):
+                    for pid, pcfg in iter_opencode_config_providers(probe.config).items():
+                        if not isinstance(pcfg, dict) or not pid or pid in runtime_ids:
+                            continue
+                        if pid not in api_config_provider_ids or pid in canonical_builtin_ids:
+                            continue
+                        declared_iid = str(pcfg.get("integrationID") or "").strip()
+                        if not declared_iid or declared_iid == pid:
+                            continue
+                        if known_integration_ids and declared_iid not in known_integration_ids:
+                            continue
+                        existing_iid = provider_to_integration.get(pid)
+                        if existing_iid is not None and existing_iid != pid:
+                            continue
+                        if existing_iid == pid:
+                            old_siblings = integration_to_providers.get(pid)
+                            if old_siblings and pid in old_siblings:
+                                old_siblings.remove(pid)
+                                if not old_siblings:
+                                    integration_to_providers.pop(pid, None)
+                        provider_to_integration[pid] = declared_iid
+                        providers = integration_to_providers.setdefault(declared_iid, [])
+                        if pid not in providers:
+                            providers.append(pid)
             except Exception:
-                logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
+                logger.debug("Could not supplement V2 provider aliases from user opencode.json", exc_info=True)
 
         return provider_to_integration, integration_to_providers
 

@@ -751,3 +751,255 @@ async def test_v1_cli_version_preserves_url_only_repair_and_custom_provider(
     else:
         srv.remove_provider_auth.assert_awaited_once_with(pid)
         assert cfg["provider"][pid]["options"]["apiKey"] == legacy_key
+
+
+# ---------------------------------------------------------------------------
+# Round 2 auth & settings regressions: F2, F3-5B, F3-5C, F7.1
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safely(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "openai-alias": {"integrationID": "openai", "settings": {"baseURL": "http://127.0.0.1:9/v1"}},
+                    "openai": {"integrationID": "anthropic"},
+                    "bogus-alias": {"integrationID": "nonexistent"},
+                    "unloaded-alias": {"integrationID": "openai"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state = {"warmed": False, "connected": [], "creds": [{"id": "c_oa", "integrationID": "openai"}]}
+
+    async def handle_provider(_req):
+        return web.json_response({"data": [{"id": "openai-alias", "name": "OpenAI Alias"}]})
+
+    async def handle_config(_req):
+        # Mirror real OpenCode 2.0.32 stripping integrationID from /api/config.
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "info": {
+                            "providers": {
+                                "openai-alias": {"name": "OpenAI Alias"},
+                                "openai": {"name": "OpenAI"},
+                                "bogus-alias": {"name": "Bogus"},
+                            }
+                        }
+                    }
+                ]
+            }
+        )
+
+    async def handle_integration(_req):
+        state["warmed"] = True
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "openai",
+                        "methods": [{"type": "key"}, {"type": "oauth", "id": "oa", "label": "OAuth"}],
+                        "connections": [{"type": "credential", "id": "c_oa"}],
+                    },
+                    {"id": "anthropic", "methods": [{"type": "key"}, {"type": "env", "names": ["ANTHROPIC_API_KEY"]}]},
+                    {"id": "openai-alias", "methods": [{"type": "key", "label": "Manually enter API Key"}]},
+                    {"id": "bogus-alias", "methods": [{"type": "key", "label": "Manually enter API Key"}]},
+                ]
+            }
+        )
+
+    async def handle_connect_key(req):
+        if not state["warmed"]:
+            return web.json_response({"error": "Integration not found"}, status=404)
+        state["connected"].append(req.match_info["iid"])
+        return web.json_response({"data": {"ok": True}})
+
+    async def handle_credential(_req):
+        return web.json_response({"data": state["creds"]})
+
+    runner, base_url = await _start_mock_v2_server(
+        {
+            "routes": [
+                ("GET", "/api/provider", handle_provider),
+                ("GET", "/api/config", handle_config),
+                ("GET", "/api/integration", handle_integration),
+                ("POST", "/api/integration/{iid}/connect/key", handle_connect_key),
+                ("GET", "/api/credential", handle_credential),
+            ]
+        }
+    )
+    client = OpenCodeV2ServerClient(base_url, request_timeout_seconds=5, auth_secret="test-secret")
+    try:
+        # Cold Direct set_api_key_auth warms GET /api/integration before POST /connect/key.
+        await client.set_api_key_auth("anthropic", "sk-cold")
+        assert state["warmed"] is True
+        assert state["connected"] == ["anthropic"]
+
+        # Valid declared alias resolves to openai and blocks shared-credential removal.
+        iid, siblings = await client._resolve_integration_id("openai-alias")
+        assert iid == "openai" and set(siblings) == {"openai", "openai-alias"}
+        with pytest.raises(OpenCodeSharedIntegrationError):
+            await client.remove_provider_auth("openai-alias")
+
+        # Arbitrary overrides are rejected (built-in canonical hijack, unknown target, unloaded entry).
+        assert (await client._resolve_integration_id("openai"))[0] == "openai"
+        assert (await client._resolve_integration_id("bogus-alias"))[0] == "bogus-alias"
+        assert (await client._resolve_integration_id("unloaded-alias"))[0] == "unloaded-alias"
+    finally:
+        await client.close_http_session()
+        await runner.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("stdout", "provider", "expected"),
+    [
+        ("Hugging Face  Hugging Face                stored\nOpenAI        OpenAI                      stored\n", None, True),
+        ("Hugging Face  Hugging Face                stored\nOpenAI        OpenAI                      stored\n", "huggingface", True),
+        ("Hugging Face  Hugging Face                stored\nOpenAI        OpenAI                      stored\n", "openai", True),
+        ("Hugging Face  Hugging Face                stored\n", "anthropic", False),
+        ("No credentials stored\n", None, False),
+        ("OpenAI  OpenAI  not stored\n", "openai", False),
+        ("", None, False),
+        ("● OpenAI (openai) — 1 credential\n", "openai", True),
+        ("● OpenAI (openai) — 0 credentials\n", "openai", False),
+        ("Credentials: 1 credential\n", None, True),
+    ],
+)
+def test_f2_verify_opencode_auth_list_output_supports_v2_and_preserves_v1(
+    stdout: str, provider: str | None, expected: bool
+) -> None:
+    from core.agent_auth_service import verify_opencode_auth_list_output
+
+    assert verify_opencode_auth_list_output(stdout, provider) is expected
+
+
+@pytest.mark.asyncio
+async def test_f3_5b_offline_url_only_delete_ignores_unrelated_v2_creds_but_keeps_relevant_and_alias_guards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=False)
+    _write_v2_credential_db(
+        db_path,
+        [("cred_ant", "anthropic", 1, None, None, '{"type":"key","key":"SYNTH_ANT"}')],
+    )
+    opencode_config.upsert_opencode_provider_base_url("openai", "https://api.openai.com/v1")
+    lease = AsyncMock(return_value=None)
+    monkeypatch.setattr(api, "_opencode_lease", lease)
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True})
+
+    # Unrelated active V2 cred must not fail deleting URL-only openai when disabled or daemon unavailable.
+    res = await api.delete_opencode_provider_auth_async("openai")
+    assert res["ok"] is True
+
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(side_effect=RuntimeError("daemon down")))
+    res_unavail = await api.delete_opencode_provider_auth_async("openai")
+    assert res_unavail["ok"] is True
+
+    # Relevant active V2 cred for openai still fails closed when OpenCode is disabled or unavailable.
+    _write_v2_credential_db(
+        db_path,
+        [("cred_oa", "openai", 1, None, None, '{"type":"key","key":"SYNTH_OA"}')],
+    )
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
+    res_relevant = await api.delete_opencode_provider_auth_async("openai")
+    assert res_relevant["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_f3_5c_hub_mode_native_provider_probe_returns_direct_required_without_requests() -> None:
+    from core.agent_auth_service import AgentAuthService
+
+    server = SimpleNamespace(
+        model_hub_provider_ids=("avibe-openai-chat",),
+        ensure_directory_ready=AsyncMock(),
+        get_native_available_models=AsyncMock(),
+        create_session=AsyncMock(),
+    )
+    svc = AgentAuthService(controller=SimpleNamespace(config=SimpleNamespace(language="en")))
+    for model in (None, "gpt-4o-mini"):
+        res = await svc._probe_opencode_provider(server, "openai", model=model, timeout=5.0)
+        assert res["ok"] is False
+        assert res["error"] == "native_auth_hub_owned"
+        assert res["reauth_channel"] == "hub"
+        assert "Direct" in res["detail"]
+    server.ensure_directory_ready.assert_not_awaited()
+    server.get_native_available_models.assert_not_awaited()
+    server.create_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cli_version", "config_doc", "expected_allowed"),
+    [
+        ("2.0.32", {"policies": [{"action": "tool.use", "resource": "*", "effect": "allow"}]}, True),
+        ("1.19.6", {"policies": [{"action": "tool.use", "resource": "*", "effect": "allow"}]}, False),
+        ("2.0.32", {"policies": [{"action": "*", "resource": "*", "effect": "allow"}]}, False),
+        (
+            "2.0.32",
+            {
+                "policies": [
+                    {"action": "tool.use", "resource": "*", "effect": "allow"},
+                    {"action": "integration.use", "resource": "mcp:*", "effect": "deny"},
+                ]
+            },
+            True,
+        ),
+        ("2.0.32", {"policies": [{"action": "tool.use", "resource": "read", "effect": "allow"}]}, False),
+        (
+            "2.0.32",
+            {
+                "policies": [
+                    {"action": "tool.use", "resource": "*", "effect": "allow"},
+                    {"action": "tool.use", "resource": "bash", "effect": "ask"},
+                ]
+            },
+            False,
+        ),
+        ("2.0.32", {"policies": [{"action": "tool.use", "effect": "allow"}]}, False),
+        ("2.0.32", {"policies": "allow"}, False),
+        ("2.0.32", {"policies": []}, False),
+        ("1.19.6", {"permission": "allow"}, True),
+        ("2.0.32", {"permission": "allow"}, True),
+    ],
+)
+async def test_f7_1_v2_policies_readiness_and_settings_permission_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli_version: str, config_doc: dict, expected_allowed: bool
+) -> None:
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    _write_v2_credential_db(db_path, [("cred_1", "openai", 1, None, None, '{"type":"key","key":"SYNTH_V2"}')])
+    if cli_version.startswith("1."):
+        auth_path = opencode_config.get_opencode_auth_path()
+        auth_path.parent.mkdir(parents=True, exist_ok=True)
+        auth_path.write_text(json.dumps({"openai": {"type": "api", "key": "sk-v1"}}), encoding="utf-8")
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(config_doc), encoding="utf-8")
+
+    cli_payload = {"found": True, "status": "ok", "version": cli_version, "path": "opencode"}
+    monkeypatch.setattr(api, "detect_cli", lambda *_a, **_kw: cli_payload)
+    monkeypatch.setattr(api, "detect_cli_async", AsyncMock(return_value=cli_payload))
+    monkeypatch.setattr(
+        internal_client,
+        "backend_application",
+        AsyncMock(return_value={"status_code": 200, "body": {"ok": True, "state": "applied"}}),
+    )
+
+    status = api.opencode_permission_status()
+    assert status["ok"] is True
+    assert status["permission_allowed"] is expected_allowed
+
+    conn = await api.get_backend_connection("opencode")
+    assert conn["permission_required"] is (not expected_allowed)
+    assert conn["ready"] is expected_allowed
+    assert conn["entry_eligible"] is expected_allowed
