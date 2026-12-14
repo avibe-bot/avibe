@@ -28,6 +28,7 @@ PRE_TURN = "pre-turn"
 POST_TURN = "post-turn"
 ADOPT = "adopt"
 MAX_COMMITS = 500
+MIN_CHECKPOINTS = 5
 MAX_GITDIR_BYTES = 200 * 1024 * 1024
 STALE_INDEX_LOCK_SECONDS = 5 * 60
 GIT_COMMAND_TIMEOUT_SECONDS = 60
@@ -610,24 +611,94 @@ class ShowGitRepository:
         if commit_count <= MAX_COMMITS and self._gitdir_size_at_most(MAX_GITDIR_BYTES):
             return
 
+        if self._has_remote():
+            self._collect_history(prune=False)
+        else:
+            self._trim_local_history()
+
+    def _has_remote(self) -> bool:
         # The bundled Git disables `remote`. Read all remote subsections, including
         # repository includes and worktree config (global/system config is scrubbed).
         remotes = self._run(["config", "--name-only", "--get-regexp", r"^remote\..+\."], check=False)
-        if remotes.returncode == 1:
-            # A size or count threshold alone is not permission to discard restore history.
-            return
-        if remotes.returncode != 0:
+        if remotes.returncode not in (0, 1):
             raise ShowGitError(remotes.stderr.strip() or "failed to check Show Page checkpoint remotes")
+        return remotes.returncode == 0
 
+    def _collect_history(self, *, prune: bool) -> None:
         self._run_checked(
             [
                 "-c", "gc.reflogExpire=never",
                 "-c", "gc.reflogExpireUnreachable=never",
                 "-c", "gc.worktreePruneExpire=never",
-                "gc", "--no-prune",
+                "gc", "--prune=now" if prune else "--no-prune",
             ],
             timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
         )
+
+    def _trim_local_history(self) -> None:
+        # Only linear checkpoint chains can be rebuilt without losing merge semantics.
+        main = "refs/heads/main"
+        limit = max(MAX_COMMITS, MIN_CHECKPOINTS)
+        ids = self._run_checked(["rev-list", f"--max-count={limit + 1}", main]).stdout.splitlines()
+        if len(ids) <= MIN_CHECKPOINTS:
+            return
+        tip = ids[0]
+        if self._run_checked(["rev-list", "--min-parents=2", "--max-count=1", tip]).stdout:
+            return
+
+        # --no-walk counts the specified commits and their distinct trees/blobs,
+        # not the ancestors we would drop. Disk usage is an estimate before repacking.
+        low, high = MIN_CHECKPOINTS, min(limit, len(ids))
+        while low < high:
+            count = (low + high + 1) // 2
+            usage = self._run_checked(["rev-list", "--objects", "--disk-usage", "--no-walk", *ids[:count]])
+            if int(usage.stdout) <= MAX_GITDIR_BYTES:
+                low = count
+            else:
+                high = count - 1
+        if low == len(ids):
+            return
+
+        new_tip = self._rebuild_tail(tip, low)
+        if self._has_remote():  # One may have been added during the rebuild.
+            return
+        # Publish together: a crash between independent writes could cause recovery
+        # to move main back to the pre-trim chain at the next checkpoint.
+        self._run_checked(
+            ["update-ref", "--stdin"],
+            input_text=f"update {main} {new_tip} {tip}\nupdate {_MAIN_ANCHOR_REF} {new_tip}\n",
+        )
+        for ref in ("HEAD", main, _MAIN_ANCHOR_REF):
+            if self._run(["reflog", "exists", ref], check=False).returncode == 0:
+                self._run_checked(["reflog", "expire", "--expire=never", "--expire-unreachable=now", ref])
+        self._collect_history(prune=True)
+
+    def _rebuild_tail(self, tip: str, count: int) -> str:
+        # Git commit fields cannot contain NUL. Keep multiline messages and their
+        # trailing newlines; the oldest retained checkpoint has no parent.
+        log = self._run_checked(
+            [
+                "log", "--no-show-signature", "--no-notes", "--reverse", "-z", f"--max-count={count}",
+                "--format=%T%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B", tip,
+            ]
+        )
+        fields = log.stdout.removesuffix("\0").split("\0")
+        if len(fields) != count * 8:
+            raise ShowGitError("failed to read Show Page checkpoint history")
+        parent = ""
+        for first in range(0, len(fields), 8):
+            tree, author, email, date, committer, contact, timestamp, message = fields[first:first + 8]
+            command = ["commit-tree", tree]
+            if parent:
+                command.extend(["-p", parent])
+            parent = self._run(
+                command, check=True, input_text=message,
+                commit_env={
+                    "GIT_AUTHOR_NAME": author, "GIT_AUTHOR_EMAIL": email, "GIT_AUTHOR_DATE": date,
+                    "GIT_COMMITTER_NAME": committer, "GIT_COMMITTER_EMAIL": contact, "GIT_COMMITTER_DATE": timestamp,
+                },
+            ).stdout.strip()
+        return parent
 
     def _gitdir_size_at_most(self, limit: int) -> bool:
         total = 0
@@ -665,6 +736,7 @@ class ShowGitRepository:
         *,
         timeout: int,
         input_text: str | None = None,
+        commit_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         try:
             return subprocess.run(
@@ -676,7 +748,7 @@ class ShowGitRepository:
                 # silently miss a remote, and its key need not decode as UTF-8.
                 errors="surrogateescape",
                 input=input_text,
-                env={**_git_environment(), "LC_ALL": "C"},
+                env={**_git_environment(), "LC_ALL": "C", **(commit_env or {})},
                 timeout=timeout,
             )
         except (OSError, subprocess.SubprocessError) as exc:
@@ -689,11 +761,13 @@ class ShowGitRepository:
         check: bool,
         timeout: int = GIT_COMMAND_TIMEOUT_SECONDS,
         input_text: str | None = None,
+        commit_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         result = self._run_raw(
             [f"--git-dir={self.gitdir}", f"--work-tree={self.workspace}", *args],
             timeout=timeout,
             input_text=input_text,
+            commit_env=commit_env,
         )
         if check and result.returncode != 0:
             detail = result.stderr.strip() or result.stdout.strip() or f"git {' '.join(args)} failed"

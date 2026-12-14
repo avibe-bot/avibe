@@ -409,6 +409,71 @@ def test_dangling_managed_pointer_reinitializes_and_adopts(resolved_git, tmp_pat
     assert _platform_git(repo, "log", "-1", "--format=%s").stdout.strip() == "adopt existing workspace"
 
 
+@pytest.mark.parametrize(("limit", "keep"), [("count", 6), ("size", 6), ("floor", 5)])
+def test_trim_keeps_newest_restore_points_and_metadata(resolved_git, monkeypatch, limit, keep):
+    workspace = _workspace()
+    repo = _repo("ses_show_git", resolved_git)
+    target = workspace / "asset.bin"
+    versions = [os.urandom(16384) for _ in range(8)]
+    for index, content in enumerate(versions):
+        target.write_bytes(content)
+        repo.checkpoint(POST_TURN, message=f"change {index}", run_id=f"run-{index}")
+    # Force a distinct author date so replaying with today's clock cannot pass.
+    _platform_git(
+        repo, "-c", "user.name=Editor", "-c", "user.email=editor@example.test", "commit",
+        "--amend", "--no-edit", "--date=2020-01-02T03:04:05+0530",
+    )
+    before = _platform_git(repo, "rev-parse", "HEAD").stdout
+    _platform_git(repo, "tag", "saved", "HEAD~7")
+    _platform_git(repo, "update-ref", "refs/avibe/other", "HEAD~7")
+    _platform_git(repo, "update-ref", "refs/avibe/checkpoint-main", "HEAD~1")
+    metadata = ["log", "-z", "--format=%T%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B"]
+    expected = _platform_git(repo, *metadata, f"-{keep}").stdout
+    if limit == "count":
+        monkeypatch.setattr(show_git, "MAX_COMMITS", 6)
+    else:
+        # Six distinct 16 KiB blobs and their trees fit 104 KiB, seven cannot.
+        monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 104 * 1024 if limit == "size" else 1)
+
+    assert not repo.checkpoint(PRE_TURN)
+    assert _commit_count(repo) == keep
+    assert _platform_git(repo, *metadata).stdout == expected
+    assert target.read_bytes() == versions[-1]
+    head = _platform_git(repo, "rev-parse", "HEAD").stdout
+    assert head != before
+    assert _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout == head
+    assert _platform_git(repo, "rev-parse", "saved").stdout == _platform_git(repo, "rev-parse", "refs/avibe/other").stdout
+    assert not repo.checkpoint(PRE_TURN)
+    assert _platform_git(repo, "rev-parse", "HEAD").stdout == head
+    _platform_git(repo, "restore", f"--source=HEAD~{keep - 1}", "--", "asset.bin")
+    assert target.read_bytes() == versions[-keep]
+
+
+@pytest.mark.parametrize("failure", ["commit-tree", "gc"])
+def test_trim_failure_keeps_anchor_and_current_files(resolved_git, monkeypatch, failure):
+    workspace = _workspace()
+    repo = _repo("ses_show_git", resolved_git)
+    monkeypatch.setattr(show_git, "MAX_COMMITS", 5)
+    for index in range(5):
+        (workspace / "page.txt").write_text(str(index))
+        repo.checkpoint(POST_TURN)
+    (workspace / "page.txt").write_text("latest")
+    run = repo._run_raw
+
+    def fail_command(args, **kwargs):
+        if failure in args:
+            return subprocess.CompletedProcess(args, 128, "", "trim failed")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(repo, "_run_raw", fail_command)
+    with pytest.raises(show_git.ShowGitError, match="trim failed"):
+        repo.checkpoint(POST_TURN)
+    assert _commit_count(repo) == (6 if failure == "commit-tree" else 5)
+    assert (workspace / "page.txt").read_text() == "latest"
+    assert _platform_git(repo, "show", "refs/avibe/checkpoint-main:page.txt").stdout == "latest"
+    assert _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout == _platform_git(repo, "rev-parse", "HEAD").stdout
+
+
 def test_commit_limit_keeps_existing_checkpoints_without_remote(resolved_git, monkeypatch):
     monkeypatch.setattr(show_git, "MAX_COMMITS", 2)
     session_id = "ses_prune"
@@ -438,6 +503,7 @@ def test_commit_limit_keeps_existing_checkpoints_without_remote(resolved_git, mo
     [("url", "https://example.invalid/show.git"), ("pushurl", "backup"), ("fetch", "refs/heads/main"), ("tagopt", "--no-tags")],
 )
 def test_remote_freezes_history_rewrite_but_allows_gc(resolved_git, monkeypatch, key, value):
+    monkeypatch.setattr(show_git, "MIN_CHECKPOINTS", 1)
     monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
     session_id = "ses_remote_freeze"
     workspace = _workspace(session_id)
@@ -479,6 +545,7 @@ def test_remote_maintenance_preserves_offline_worktree(resolved_git, monkeypatch
 def test_non_utf8_remote_preserves_ancestry_and_tags(resolved_git, monkeypatch):
     # Git accepts byte names. A locale-sensitive regexp can silently miss this remote.
     monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    monkeypatch.setattr(show_git, "MIN_CHECKPOINTS", 1)
     monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
     workspace = _workspace()
     repo = _repo("ses_show_git", resolved_git)

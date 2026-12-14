@@ -29,6 +29,28 @@ branch to the existing worktree at each session turn boundary.
   the hardened runtime proxy, and publish ownership-gated Git guidance from the
   running checkpoint service's startup-latched capability state.
 
+## Local checkpoint retention
+
+The bundled Git cannot run `remote`. Fixing just that probe would activate a
+one-root rewrite on machines where it had never succeeded. The independent
+no-rewrite fix landed in #5478. Retention is a separate policy:
+
+- Keep the newest consecutive main checkpoints that fit 500 commits and an
+  estimated 200 MiB of distinct Git objects, always keeping the newest five
+  when available. Rewrite only if some older checkpoint must go. Do not trim
+  published or merged histories. Never delete unrelated refs or check out files.
+- Build the retained chain oldest first, reusing trees, messages, identities and
+  both timestamps. Publish main and its recovery anchor together, checking the
+  old tip. A pre-publication failure leaves the original chain recoverable.
+- Commit IDs change when ancestry changes. `vibe show status` stores no ID;
+  restore points reference context versions, not Git. The Show Pages Skill owns
+  the native Git restore path and guidance for an unavailable ID. Never silently
+  pick another version. No new database, CLI restore command or mapping table.
+- Check both caps, minimum retention, metadata, unrelated refs, anchor failure,
+  remote detection and restore from a rebuilt chain on isolated repositories.
+  The object budget is not a physical disk limit: metadata, other refs, packing
+  and the latest five can keep the gitdir larger. No live repository migration.
+
 ## Validation
 
 - Focused unit coverage for resolution, adoption/ownership, checkpoint
