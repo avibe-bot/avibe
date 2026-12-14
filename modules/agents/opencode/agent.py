@@ -3112,14 +3112,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     messages = []
                     verification_unknown = True
 
-                if binding is not None:
-                    try:
-                        await self._record_restored_poll_generation(poll_info, binding)
-                    except _RestoredPollUnrecorded:
-                        # Still naming its old process, the poll waits for a later restore.
-                        self._polls_awaiting_restore.add(session_id)
-                        continue
-
                 baseline_message_ids = set(poll_info.baseline_message_ids)
                 start_attempt_part_id = (
                     native_part_id_for_attempt(start_attempt_id)
@@ -3151,19 +3143,21 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             verification_unknown = True
                 has_in_progress = False
                 last_assistant_finish = None
+                last_assistant_error = None
                 last_completed_assistant_index = -1
                 for index, message in enumerate(messages):
                     info = message.get("info", {})
                     if info.get("role") != "assistant":
                         continue
+                    if info.get("id") in baseline_message_ids:
+                        continue
                     time_info = info.get("time") or {}
                     if not time_info.get("completed"):
                         has_in_progress = True
                         continue
-                    if info.get("id") in baseline_message_ids:
-                        continue
                     last_completed_assistant_index = index
                     last_assistant_finish = info.get("finish")
+                    last_assistant_error = info.get("error")
 
                 has_post_assistant_user = any(
                     last_completed_assistant_index >= 0
@@ -3171,6 +3165,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     and message.get("info", {}).get("role") == "user"
                     and message.get("info", {}).get("id") not in baseline_message_ids
                     for index, message in enumerate(messages)
+                )
+                last_completed_is_terminal = (
+                    last_completed_assistant_index >= 0
+                    and not has_in_progress
+                    and not has_post_assistant_user
+                    and (bool(last_assistant_error) or last_assistant_finish != "tool-calls")
                 )
                 reconcile_after_message_ids = (
                     {
@@ -3211,39 +3211,198 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     or has_post_assistant_user
                     or start_attempt_found
                 )
-                if not session_still_active:
-                    if start_attempt_id and logical_turn_id:
+                poll_generation_id = _poll_generation_id(poll_info)
+                is_replacement_for_lost_owner = (
+                    server is not None
+                    and poll_generation_id is not None
+                    and getattr(server, "generation_id", None) != poll_generation_id
+                )
+
+                if is_replacement_for_lost_owner and not native_status_is_active:
+                    # The original OpenCode generation is gone and this replacement
+                    # has no active execution evidence for the session. Use it for
+                    # read-only settlement only: never rewrite durable ownership,
+                    # mark it active, expose steer targets, or replay input.
+                    if status_unknown:
+                        logger.warning(
+                            "Deferring replacement OpenCode generation %s for %s until status and history can be verified",
+                            server.generation_id,
+                            session_id,
+                        )
+                        await self._release_binding(binding)
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
+                    session_lock = self._session_manager.get_session_lock(poll_info.base_session_id)
+                    async with session_lock:
+                        existing_task = self._active_requests.get(poll_info.base_session_id)
+                        if existing_task is not None and not existing_task.done():
+                            await self._release_binding(binding)
+                            continue
+                        if not last_completed_is_terminal and not session_still_active:
+                            if await self._retire_missing_restored_poll(
+                                poll_info,
+                                binding=binding,
+                                server=server,
+                                start_attempt_id=start_attempt_id,
+                                logical_turn_id=logical_turn_id,
+                                clear_run_marker=False,
+                            ):
+                                await self._remove_active_poll_off_loop(session_id)
+                            continue
                         try:
-                            self.controller.session_turns.reconcile_start_attempt_not_written(
-                                logical_turn_id,
-                                start_attempt_id,
-                                backend="opencode",
+                            start_reconciled = await self._reconcile_readonly_start_acceptance(
+                                poll_info,
+                                logical_turn_id=logical_turn_id,
+                                start_attempt_id=start_attempt_id,
+                                start_attempt_found=start_attempt_found,
+                            )
+                            steers_reconciled = (
+                                await self._reconcile_readonly_steer_attempts(
+                                    poll_info,
+                                    server=server,
+                                    messages=messages,
+                                    logical_turn_id=logical_turn_id,
+                                )
+                                if start_reconciled
+                                else False
                             )
                         except Exception:
                             logger.exception(
-                                "Failed to persist definitive missing OpenCode start "
-                                "attempt for Turn=%s",
+                                "Failed to reconcile durable start/steer receipts for Turn=%s before read-only settlement; preserving poll",
                                 logical_turn_id,
                             )
                             await self._release_binding(binding)
                             self._polls_awaiting_restore.add(session_id)
                             continue
-                    logger.info(f"OpenCode session {session_id} has completed, removing from active polls")
-                    try:
-                        await server.mark_run_inactive(poll_info.opencode_session_id)
-                    except Exception:
-                        logger.exception(
-                            "Failed to clear OpenCode run marker for session=%s; "
-                            "preserving its active poll and continuing restoration",
-                            poll_info.opencode_session_id,
+                        if not start_reconciled or not steers_reconciled:
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
+                        if last_completed_is_terminal:
+                            logger.info(
+                                "Settling offline-completed OpenCode session %s read-only via replacement generation %s",
+                                session_id,
+                                server.generation_id,
+                            )
+                            try:
+                                await self._poll_loop.settle_restored_readonly_completed(
+                                    poll_info,
+                                    server,
+                                    messages,
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "Failed to deliver offline-completed OpenCode session %s; preserving poll for retry",
+                                    session_id,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
+                            if logical_turn_id:
+                                try:
+                                    settled_status = await self._read_durable_turn_status(logical_turn_id)
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to confirm durable Turn=%s terminal settlement; preserving poll",
+                                        logical_turn_id,
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
+                                if settled_status is not None and settled_status[0] in {"starting", "active"}:
+                                    logger.warning(
+                                        "Preserving OpenCode poll %s because durable Turn=%s remained %s after offline settlement",
+                                        session_id,
+                                        logical_turn_id,
+                                        settled_status[0],
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
+                            await self._release_binding(binding)
+                            await self._remove_active_poll_off_loop(session_id)
+                            continue
+                        logger.warning(
+                            "Settling interrupted OpenCode session %s read-only: original generation %s is gone and replacement %s is idle",
+                            session_id,
+                            poll_generation_id,
+                            server.generation_id,
                         )
+                        display_model_dict = processing_snapshot.get(_MODEL_HUB_DISPLAY_MODEL_KEY)
+                        if not isinstance(display_model_dict, dict):
+                            display_model_dict = poll_info.model_dict
+                        interrupted_message = self._idle_reconciliation_message(
+                            display_model_dict,
+                            poll_info.reasoning_effort,
+                        )
+                        try:
+                            await self._poll_loop.settle_restored_readonly_interrupted(
+                                poll_info,
+                                server,
+                                messages,
+                                error_text="NativeSessionEndedBeforeResult - original OpenCode process exited before completion",
+                                display_text=interrupted_message,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to settle interrupted OpenCode session %s; preserving poll for retry",
+                                session_id,
+                            )
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
+                        if logical_turn_id:
+                            fail_turn_async = getattr(
+                                self.controller.session_turns,
+                                "fail_restored_backend_turn_async",
+                                None,
+                            )
+                            if callable(fail_turn_async):
+                                try:
+                                    await fail_turn_async(
+                                        logical_turn_id,
+                                        backend="opencode",
+                                        reason="original_generation_lost",
+                                    )
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to terminalize interrupted OpenCode Turn=%s after read-only settlement; preserving poll",
+                                        logical_turn_id,
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
                         await self._release_binding(binding)
+                        await self._remove_active_poll_off_loop(session_id)
+                        continue
+
+                if not session_still_active:
+                    if await self._retire_missing_restored_poll(
+                        poll_info,
+                        binding=binding,
+                        server=server,
+                        start_attempt_id=start_attempt_id,
+                        logical_turn_id=logical_turn_id,
+                        clear_run_marker=True,
+                    ):
+                        stale_poll_ids.append(session_id)
+                    continue
+
+                if binding is not None:
+                    try:
+                        await self._record_restored_poll_generation(poll_info, binding)
+                    except _RestoredPollUnrecorded:
+                        # Still naming its old process, the poll waits for a later restore.
                         self._polls_awaiting_restore.add(session_id)
                         continue
-                    await self._release_binding(binding)
-                    await self._poll_loop.remove_restored_ack(poll_info)
-                    stale_poll_ids.append(session_id)
-                    continue
+
+                if (
+                    not native_status_is_active
+                    and not status_unknown
+                    and not last_completed_is_terminal
+                    and reconcile_after_message_ids is None
+                ):
+                    reconcile_after_message_ids = set(baseline_message_ids)
 
                 logger.info(
                     f"Restoring poll loop for OpenCode session {session_id} "
@@ -3391,7 +3550,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     self._workbench_session_id_for_poll(poll_info),
                 )
         for session_id in stale_poll_ids:
-            self.sessions.remove_active_poll(session_id)
+            await self._remove_active_poll_off_loop(session_id)
 
         if restoration_results:
             registered = await asyncio.gather(
@@ -3454,7 +3613,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         await self._release_binding(generation_binding)
                         generation_binding = None
                     if generation_binding is None:
-                        generation_binding = await self._bind_restored_poll(poll_info)
+                        generation_binding = await self._bind_restored_poll(
+                            poll_info,
+                            require_replacement_active=True,
+                        )
                     server = generation_binding.generation.runtime
                     self._session_generations[poll_info.base_session_id] = server
                     await server.mark_run_active(poll_info.opencode_session_id)
@@ -3725,6 +3887,214 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 if restoration_ready is not None and not restoration_ready.done():
                     restoration_ready.set_result(False)
 
+    async def _remove_active_poll_off_loop(self, session_id: str) -> None:
+        """Delete one active poll off the controller loop, landing the delete even on cancel."""
+
+        from core.runtime_work import land_step
+
+        step, cancelled = await land_step(
+            asyncio.to_thread(self.sessions.remove_active_poll, session_id)
+        )
+        try:
+            step.result()
+        finally:
+            if cancelled:
+                raise asyncio.CancelledError
+
+    async def _reconcile_readonly_steer_attempts(
+        self,
+        poll_info,
+        *,
+        server: OpenCodeGeneration,
+        messages: list[Dict[str, Any]],
+        logical_turn_id: str,
+    ) -> bool:
+        """Reconcile unresolved steer receipts for a read-only restored Turn from native evidence."""
+
+        if not logical_turn_id:
+            return True
+        reconcile_steers = getattr(
+            self.controller.session_turns,
+            "reconcile_restored_steer_attempts_async",
+            None,
+        )
+        if not callable(reconcile_steers):
+            return True
+
+        async def _resolve_attempt(attempt_id: str) -> SteerResult:
+            native_part_id = native_part_id_for_attempt(attempt_id)
+            find_pending = getattr(server, "find_pending_attempt", None)
+            if callable(find_pending):
+                try:
+                    pending_id = await find_pending(
+                        poll_info.opencode_session_id,
+                        poll_info.working_path,
+                        attempt_id,
+                    )
+                except Exception:
+                    pending_id = None
+                if pending_id:
+                    return steer_result(
+                        SteerOutcome.ACCEPTED,
+                        reason="native_attempt_inbox_found",
+                        backend=self.name,
+                        native_message_id=str(pending_id),
+                        native_part_id=native_part_id,
+                    )
+            for message in messages:
+                info = message.get("info") if isinstance(message, dict) else None
+                parts = message.get("parts") if isinstance(message, dict) else None
+                if (
+                    isinstance(info, dict)
+                    and info.get("role") == "user"
+                    and isinstance(parts, list)
+                    and any(
+                        isinstance(part, dict)
+                        and str(part.get("id") or "") == native_part_id
+                        for part in parts
+                    )
+                ):
+                    return steer_result(
+                        SteerOutcome.ACCEPTED,
+                        reason="native_attempt_part_found",
+                        backend=self.name,
+                        native_message_id=str(info.get("id") or ""),
+                        native_part_id=native_part_id,
+                    )
+            return steer_result(
+                SteerOutcome.UNKNOWN,
+                reason="untrusted_attempt_evidence",
+                backend=self.name,
+            )
+
+        workbench_session_id = self._workbench_session_id_for_poll(poll_info)
+        return bool(
+            await reconcile_steers(
+                workbench_session_id,
+                target_turn_id=logical_turn_id,
+                resolve_attempt=_resolve_attempt,
+            )
+        )
+
+    async def _reconcile_readonly_start_acceptance(
+        self,
+        poll_info,
+        *,
+        logical_turn_id: str,
+        start_attempt_id: str,
+        start_attempt_found: bool,
+    ) -> bool:
+        """Reconcile proven native start acceptance off-loop before read-only settlement."""
+
+        if not logical_turn_id:
+            return True
+        schedule_start = getattr(
+            self.controller.session_turns,
+            "schedule_native_start",
+            None,
+        )
+        if callable(schedule_start) and (start_attempt_found or not start_attempt_id):
+            restored_context = restored_context_from_poll_info(poll_info)
+            start_task = schedule_start(
+                restored_context,
+                backend=self.name,
+                runtime_key=f"{poll_info.base_session_id}:{poll_info.working_path}",
+                runtime_turn_id=poll_info.opencode_session_id,
+            )
+            if start_task is not None:
+                await start_task
+        durable_status = await self._read_durable_turn_status(logical_turn_id)
+        if (
+            durable_status is not None
+            and durable_status[0] == "starting"
+            and durable_status[1] != "accepted"
+        ):
+            logger.warning(
+                "Deferring read-only settlement for OpenCode session %s because durable Turn=%s start acceptance is unproven",
+                poll_info.opencode_session_id,
+                logical_turn_id,
+            )
+            return False
+        return True
+
+    async def _read_durable_turn_status(
+        self,
+        logical_turn_id: str,
+    ) -> tuple[str, str | None] | None:
+        """Read ``(state, start_receipt_outcome)`` for a durable Turn off-loop, or ``None``."""
+
+        if not logical_turn_id:
+            return None
+        session_turns = getattr(self.controller, "session_turns", None)
+        schema_available = getattr(session_turns, "_durable_schema_available", None)
+        sqlite_engine = getattr(session_turns, "_sqlite_engine", None)
+        if not (callable(schema_available) and callable(sqlite_engine)):
+            return None
+        def _query() -> tuple[str, str | None] | None:
+            if not schema_available():
+                return None
+            from storage import message_deliveries as delivery_store
+
+            with sqlite_engine().connect() as conn:
+                turn = delivery_store.get_turn(conn, logical_turn_id)
+            if turn is None:
+                return None
+            return str(turn.get("state") or ""), turn.get("start_receipt_outcome")
+
+        return await asyncio.to_thread(_query)
+
+    async def _retire_missing_restored_poll(
+        self,
+        poll_info,
+        *,
+        binding: RuntimeBinding | None,
+        server: OpenCodeGeneration | None,
+        start_attempt_id: str,
+        logical_turn_id: str,
+        clear_run_marker: bool,
+    ) -> bool:
+        """Reconcile a definitively missing start attempt and retire its stale poll."""
+
+        session_id = poll_info.opencode_session_id
+        if start_attempt_id and logical_turn_id:
+            try:
+                self.controller.session_turns.reconcile_start_attempt_not_written(
+                    logical_turn_id,
+                    start_attempt_id,
+                    backend="opencode",
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to persist definitive missing OpenCode start "
+                    "attempt for Turn=%s",
+                    logical_turn_id,
+                )
+                await self._release_binding(binding)
+                self._polls_awaiting_restore.add(session_id)
+                return False
+        if clear_run_marker and server is not None:
+            logger.info(f"OpenCode session {session_id} has completed, removing from active polls")
+            try:
+                await server.mark_run_inactive(session_id)
+            except Exception:
+                logger.exception(
+                    "Failed to clear OpenCode run marker for session=%s; "
+                    "preserving its active poll and continuing restoration",
+                    session_id,
+                )
+                await self._release_binding(binding)
+                self._polls_awaiting_restore.add(session_id)
+                return False
+        else:
+            logger.info(
+                "OpenCode session %s has no active execution on replacement generation %s; removing stale poll",
+                session_id,
+                getattr(server, "generation_id", None),
+            )
+        await self._release_binding(binding)
+        await self._poll_loop.remove_restored_ack(poll_info)
+        return True
+
     def _restored_poll_continuity_checkpoint(self, poll_info) -> dict[str, Any] | None:
         return read_continuity_checkpoint(
             self.sessions,
@@ -3813,19 +4183,42 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
                 raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
 
-    async def _bind_restored_poll(self, poll_info) -> RuntimeBinding:
+    async def _bind_restored_poll(
+        self,
+        poll_info,
+        *,
+        require_replacement_active: bool = False,
+    ) -> RuntimeBinding:
         """Bind a restored poll to a live generation, verifying continuity before rewriting ownership."""
 
         binding = await self._acquire_restored_poll_binding(poll_info)
+        server = binding.generation.runtime
+        poll_generation_id = _poll_generation_id(poll_info)
+        is_replacement = bool(
+            poll_generation_id is not None
+            and getattr(server, "generation_id", None) != poll_generation_id
+        )
         if await asyncio.to_thread(self._restored_poll_continuity_checkpoint, poll_info) is not None:
             try:
-                await self._verify_restored_poll_messages(poll_info, binding.generation.runtime)
+                await self._verify_restored_poll_messages(poll_info, server)
             except OpenCodeHistoryContinuityError:
                 await self._release_binding(binding)
                 raise
             except Exception as exc:
                 await self._release_binding(binding)
                 raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
+        if require_replacement_active and is_replacement:
+            try:
+                status = await server.get_session_status(
+                    poll_info.opencode_session_id,
+                    poll_info.working_path,
+                )
+            except Exception as exc:
+                await self._release_binding(binding)
+                raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
+            if not (status is not None and status.get("type") in {"busy", "retry"}):
+                await self._release_binding(binding)
+                raise _RestoredPollUnrecorded(poll_info.opencode_session_id)
         await self._record_restored_poll_generation(poll_info, binding)
         return binding
 

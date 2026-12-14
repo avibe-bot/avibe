@@ -9268,6 +9268,86 @@ class SessionTurnManager:
                 recovered.append(str(attempt["session_id"]))
         return recovered
 
+    async def reconcile_restored_steer_attempts_async(
+        self,
+        session_id: str | None,
+        *,
+        target_turn_id: str,
+        resolve_attempt: Callable[[str], Awaitable[SteerResult]],
+    ) -> bool:
+        """Reconcile unresolved steer attempts for one Turn from read-only backend evidence.
+
+        Runs the initial SQLite read off-loop and settles each attempt via the existing
+        off-loop ``_finish_steer`` boundary without requiring a live steer target.
+        Returns ``True`` when no ``steering`` or ``reconciling_steer`` delivery for
+        ``target_turn_id`` remains unresolved.
+        """
+
+        if not target_turn_id:
+            return True
+
+        def _load_unresolved() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            if not self._durable_schema_available():
+                return [], []
+            with self._sqlite_engine().connect() as conn:
+                unresolved = delivery_store.unresolved_deliveries(conn, session_id)
+                accepted: list[dict[str, Any]] = []
+                pending: list[dict[str, Any]] = []
+                seen_attempt_ids: set[str] = set()
+                for attempt in unresolved:
+                    if attempt["state"] not in {"steering", "reconciling_steer"}:
+                        continue
+                    attempt_id = str(attempt.get("current_attempt_id") or "")
+                    attempt_target = str(attempt.get("current_target_turn_id") or "")
+                    if (
+                        not attempt_id
+                        or attempt_id in seen_attempt_ids
+                        or attempt_target != target_turn_id
+                    ):
+                        continue
+                    seen_attempt_ids.add(attempt_id)
+                    if (
+                        attempt["state"] == "reconciling_steer"
+                        and attempt.get("current_receipt_outcome") == "accepted"
+                    ):
+                        accepted.append(attempt)
+                    else:
+                        pending.append(attempt)
+                return accepted, pending
+
+        accepted_attempts, pending_attempts = await asyncio.to_thread(_load_unresolved)
+        all_resolved = True
+
+        for attempt in accepted_attempts:
+            result = await self._finish_steer(
+                str(attempt["id"]),
+                _accepted_steer_receipt(attempt),
+                context=None,
+            )
+            if result.state in {"steering", "reconciling_steer"}:
+                all_resolved = False
+
+        for attempt in pending_attempts:
+            attempt_id = str(attempt["current_attempt_id"])
+            receipt = await resolve_attempt(attempt_id)
+            outcome = getattr(receipt, "outcome", SteerOutcome.UNKNOWN)
+            if (
+                str(getattr(outcome, "value", outcome)) == SteerOutcome.UNKNOWN.value
+                and attempt["state"] == "reconciling_steer"
+            ):
+                all_resolved = False
+                continue
+            result = await self._finish_steer(
+                str(attempt["id"]),
+                receipt,
+                context=None,
+                expected_attempt_id=attempt_id,
+            )
+            if result.state in {"steering", "reconciling_steer"}:
+                all_resolved = False
+
+        return all_resolved
+
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
         """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
 
@@ -11276,6 +11356,53 @@ class SessionTurnManager:
                 turn_id,
             )
         return bool(terminal.get("changed"))
+
+    async def fail_restored_backend_turn_async(
+        self,
+        turn_id: str,
+        *,
+        backend: str,
+        reason: str,
+    ) -> bool:
+        """Nonblocking terminal-fail for an exact durable owner whose backend restore failed."""
+
+        if not turn_id:
+            return False
+        pending = self._pending_terminals.get(turn_id)
+        if pending is None:
+            def _read_observed() -> dict[str, Any] | None:
+                if not self._durable_schema_available():
+                    return None
+                with self._sqlite_engine().connect() as conn:
+                    return delivery_store.get_turn(conn, turn_id)
+
+            observed_turn = await asyncio.to_thread(_read_observed)
+            if observed_turn is None or observed_turn["state"] == "terminal":
+                return False
+            pending = self._pending_terminals.setdefault(
+                turn_id,
+                _PendingDurableTerminal(
+                    session_id=str(observed_turn.get("session_id") or ""),
+                    turn_id=turn_id,
+                    outcome="failed",
+                    settled_by=SETTLED_BY_BACKEND_REFRESH,
+                    evidence_kind="backend_restore_failed",
+                    evidence={"backend": backend, "reason": reason},
+                    abandon_unaccepted_start=True,
+                    is_delivered_outcome=False,
+                ),
+            )
+        result = await self._join_terminal_cleanup(turn_id)
+        if self._pending_terminals.get(turn_id) is pending:
+            raise RuntimeError(f"durable terminal completion is unresolved: {turn_id}")
+        if result.get("changed"):
+            logger.error(
+                "Failed restored %s Turn=%s after backend registration error",
+                backend,
+                turn_id,
+            )
+            return True
+        return False
 
     async def cancel(
         self,
