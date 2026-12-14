@@ -730,42 +730,16 @@ struct DirectIrohInterfaceAddress: Hashable, Sendable {
     /// Every IPv4 and IPv6 address of every interface that is up, from
     /// `getifaddrs`. Empty if the system does not answer.
     static func system() -> [DirectIrohInterfaceAddress] {
-        var first: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&first) == 0, let first else {
-            return []
-        }
-        defer {
-            freeifaddrs(first)
-        }
-        var found: [DirectIrohInterfaceAddress] = []
-        var cursor: UnsafeMutablePointer<ifaddrs>? = first
-        while let entry = cursor {
-            cursor = entry.pointee.ifa_next
-            guard
-                Int32(entry.pointee.ifa_flags) & IFF_UP != 0,
-                let address = entry.pointee.ifa_addr
-            else {
-                continue
+        DirectLocalInterface.system().compactMap { entry in
+            guard entry.isUp else {
+                return nil
             }
-            let name = String(cString: entry.pointee.ifa_name)
-            switch Int32(address.pointee.sa_family) {
-            case AF_INET:
-                let bytes = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { pointer in
-                    var raw = pointer.pointee.sin_addr
-                    return withUnsafeBytes(of: &raw) { Array($0) }
-                }
-                found.append(DirectIrohInterfaceAddress(interface: name, family: .ipv4, bytes: bytes))
-            case AF_INET6:
-                let bytes = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { pointer in
-                    var raw = pointer.pointee.sin6_addr
-                    return withUnsafeBytes(of: &raw) { Array($0) }
-                }
-                found.append(DirectIrohInterfaceAddress(interface: name, family: .ipv6, bytes: bytes))
-            default:
-                break
-            }
+            return DirectIrohInterfaceAddress(
+                interface: entry.name,
+                family: entry.family == .ipv4 ? .ipv4 : .ipv6,
+                bytes: entry.address
+            )
         }
-        return found
     }
 }
 
