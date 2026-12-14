@@ -724,7 +724,13 @@ async def verify_session_checkpoint_history(
     unbounded read / V1 server), verifies in place with zero extra HTTP calls.
     Otherwise performs a bounded ``stop_at_ids={expected_id}`` lookup and verifies it.
     """
-    checkpoint = read_continuity_checkpoint(sessions, agent_session_id, native_session_id, backend=backend)
+    checkpoint = await asyncio.to_thread(
+        read_continuity_checkpoint,
+        sessions,
+        agent_session_id,
+        native_session_id,
+        backend=backend,
+    )
     if not checkpoint:
         return already_read_messages
     expected_id = str(checkpoint.get("last_completed_message_id") or "").strip()

@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 import aiohttp
 import psutil
 
+from core.backend_restart import finish_native_operation
 from config import paths
 from config.atomic_io import write_atomic
 from core.handlers.model_hub.identifiers import OPENCODE_PROVIDER_BY_NATIVE_PROTOCOL
@@ -1733,6 +1734,16 @@ class _OpenCodeGenerationLifecycle:
             ),
         }
 
+    def _defer_record_error(self, change: str) -> None:
+        log = logger.debug if self.record_stale else logger.warning
+        self.record_stale = True
+        log(
+            "Could not persist %s for OpenCode generation %s; a sweep retries",
+            change,
+            self.generation_id,
+            exc_info=True,
+        )
+
     def write_record(self) -> None:
         """Persist this record now, raising when it cannot be written."""
         if self._record_removed:
@@ -1746,25 +1757,43 @@ class _OpenCodeGenerationLifecycle:
             if not self._supersedes.exists():
                 self._supersedes = None
 
-    def write_record_or_defer(self, change: str) -> None:
-        """Persist a change that has already taken effect, or leave it to a sweep."""
+    async def _write_record_locked(self) -> None:
+        """Run ``write_record`` off-loop while holding ``self._get_lock()``."""
         try:
-            self.write_record()
-        except Exception:
-            log = logger.debug if self.record_stale else logger.warning
+            await finish_native_operation(asyncio.to_thread(self.write_record))
+        except asyncio.CancelledError:
+            # The in-flight disk write settled before cancellation unwound; callers
+            # that roll back in-memory state need a follow-up flush.
             self.record_stale = True
-            log(
-                "Could not persist %s for OpenCode generation %s; a sweep retries",
-                change,
-                self.generation_id,
-                exc_info=True,
-            )
+            raise
+
+    async def _write_record_or_defer_locked(self, change: str) -> None:
+        try:
+            await self._write_record_locked()
+        except Exception:
+            self._defer_record_error(change)
+
+    async def write_record_async(self) -> None:
+        async with self._get_lock():
+            await self._write_record_locked()
+
+    async def write_record_or_defer_async(self, change: str) -> None:
+        """Persist a change off-loop under the generation lock, or leave it to a sweep."""
+        async with self._get_lock():
+            await self._write_record_or_defer_locked(change)
 
     def flush_record(self) -> None:
         if self.record_stale or self._supersedes is not None:
-            self.write_record_or_defer("an earlier change")
+            try:
+                self.write_record()
+            except Exception:
+                self._defer_record_error("an earlier change")
 
-    def _change_run_marker(self, session_id: str, *, active: bool) -> None:
+    async def flush_record_async(self) -> None:
+        if self.record_stale or self._supersedes is not None:
+            await self.write_record_or_defer_async("an earlier change")
+
+    async def _change_run_marker_async(self, session_id: str, *, active: bool) -> None:
         previous = set(self.active_run_sessions)
         if active:
             self.active_run_sessions.add(session_id)
@@ -1773,32 +1802,34 @@ class _OpenCodeGenerationLifecycle:
         if self.active_run_sessions == previous:
             return
         try:
-            self.write_record()
-        except Exception:
+            await self._write_record_locked()
+        except BaseException:
             self.active_run_sessions = previous
             raise
 
     async def mark_run_active(self, session_id: str) -> None:
         """Record a native run on this process before its first native write."""
         async with self._get_lock():
-            self._change_run_marker(session_id, active=True)
+            await self._change_run_marker_async(session_id, active=True)
 
     async def mark_run_inactive(self, session_id: str) -> None:
         async with self._get_lock():
-            self._change_run_marker(session_id, active=False)
+            await self._change_run_marker_async(session_id, active=False)
 
-    def set_lease(self, lease_id: str, expires_at: float) -> None:
-        previous = dict(self.leases)
-        self.leases[lease_id] = expires_at
-        try:
-            self.write_record()
-        except Exception:
-            self.leases = previous
-            raise
+    async def set_lease(self, lease_id: str, expires_at: float) -> None:
+        async with self._get_lock():
+            previous = dict(self.leases)
+            self.leases[lease_id] = expires_at
+            try:
+                await self._write_record_locked()
+            except BaseException:
+                self.leases = previous
+                raise
 
-    def drop_lease(self, lease_id: str) -> None:
-        if self.leases.pop(lease_id, None) is not None:
-            self.write_record_or_defer(f"the release of lease {lease_id}")
+    async def drop_lease(self, lease_id: str) -> None:
+        async with self._get_lock():
+            if self.leases.pop(lease_id, None) is not None:
+                await self._write_record_or_defer_locked(f"the release of lease {lease_id}")
 
     def is_drained(self) -> bool:
         """Whether no request or native run of this process is in flight."""
@@ -1978,8 +2009,8 @@ async def _wait_until_ready(generation: OpenCodeGeneration, process: Process) ->
             return "exited"
         # Verify listener ownership before sending any authenticated probe so a
         # foreign process that won the port never receives generation credentials.
-        if _pid_listens_on(process.pid, generation.port):
-            if await generation.is_healthy() and _pid_listens_on(process.pid, generation.port):
+        if await asyncio.to_thread(_pid_listens_on, process.pid, generation.port):
+            if await generation.is_healthy() and await asyncio.to_thread(_pid_listens_on, process.pid, generation.port):
                 return "ready"
             if getattr(generation, "_protocol_conflict_version", None) is not None:
                 return "protocol_conflict"
@@ -2119,7 +2150,7 @@ async def start_generation(
             try:
                 # Written before readiness, so a controller that dies during
                 # the start leaves a record its successor cleans up.
-                generation.write_record()
+                await generation.write_record_async()
                 apply_resource_governance(resource_governor, process.pid)
                 outcome = await _wait_until_ready(generation, process)
             except BaseException:
@@ -2202,6 +2233,13 @@ def _disown_ended_start(generation: OpenCodeGeneration) -> None:
     _remove_quietly(generation.record_path)
 
 
+def _remove_stopped_generation_files(generation: OpenCodeGeneration) -> None:
+    _remove_quietly(generation.record_path)
+    _cleanup_generation_artifacts(generation.generation_id)
+    if generation._supersedes is not None:
+        _remove_quietly(generation._supersedes)
+
+
 async def stop_generation(generation: OpenCodeGeneration) -> None:
     """Stop one generation's process tree, then remove its record.
 
@@ -2223,12 +2261,16 @@ async def stop_generation(generation: OpenCodeGeneration) -> None:
             raise RuntimeError(
                 f"OpenCode generation {generation.generation_id} pid={generation.pid} did not exit"
             )
-    generation._record_removed = True
-    _disown(generation.generation_id)
-    _remove_quietly(generation.record_path)
-    _cleanup_generation_artifacts(generation.generation_id)
-    if generation._supersedes is not None:
-        _remove_quietly(generation._supersedes)
+    get_lock = getattr(generation, "_get_lock", None)
+    if callable(get_lock):
+        async with get_lock():
+            generation._record_removed = True
+            _disown(generation.generation_id)
+            await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation))
+    else:
+        generation._record_removed = True
+        _disown(generation.generation_id)
+        await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation))
 
 
 def _read_json_object(path: Path) -> Optional[Dict[str, Any]]:
@@ -2547,7 +2589,7 @@ async def _serves_after_restart(generation: OpenCodeGeneration) -> bool:
     for attempt in range(_ADOPTION_PROBES):
         # Verify listener ownership before sending any authenticated probe so a
         # foreign process that took the port never receives generation credentials.
-        if _pid_listens_on(generation.pid, generation.port) and await generation.is_healthy():
+        if await asyncio.to_thread(_pid_listens_on, generation.pid, generation.port) and await generation.is_healthy():
             return True
         if attempt + 1 < _ADOPTION_PROBES:
             await asyncio.sleep(_ADOPTION_PROBE_INTERVAL_SECONDS)
@@ -2565,22 +2607,23 @@ async def adopt_recorded_generations(*, request_timeout_seconds: int = 60) -> li
     adopted: list[OpenCodeGeneration] = []
     adopted_processes: list[_ProcessIdentity] = []
     legacy_path = legacy_pid_file()
-    for path, info in _recorded_processes():
+    for path, info in await asyncio.to_thread(_recorded_processes):
         is_legacy = path == legacy_path
         if _owned_here(info, by_id=not is_legacy):
             # A legacy file a runtime here already converted goes once the
             # converted record is written.
             continue
-        if not _record_proves_process(info):
-            forget_record(path)
+        if not await asyncio.to_thread(_record_proves_process, info):
+            await asyncio.to_thread(forget_record, path)
             continue
-        if is_legacy and _names_one_of(int(info["pid"]), adopted_processes):
+        if is_legacy and await asyncio.to_thread(_names_one_of, int(info["pid"]), adopted_processes):
             # This pass adopted it from its converted record; a crash or a
             # failed removal after the conversion left this file behind.
-            _remove_quietly(path)
+            await asyncio.to_thread(_remove_quietly, path)
             continue
         recorded_id = info.get("generation_id")
-        generation = _generation_from_record(
+        generation = await asyncio.to_thread(
+            _generation_from_record,
             info,
             generation_id=(
                 recorded_id
@@ -2611,7 +2654,9 @@ async def adopt_recorded_generations(*, request_timeout_seconds: int = 60) -> li
         if is_legacy:
             # The legacy record goes once the generation record replacing it exists.
             generation._supersedes = path
-            generation.write_record_or_defer("the record of an adopted pre-generations server")
+            await generation.write_record_or_defer_async(
+                "the record of an adopted pre-generations server",
+            )
         logger.info("Adopted OpenCode generation %s pid=%s", generation.generation_id, generation.pid)
         adopted.append(generation)
         adopted_processes.append(generation.process_identity())

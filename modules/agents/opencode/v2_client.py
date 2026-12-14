@@ -1327,17 +1327,26 @@ class OpenCodeV2Generation(_OpenCodeGenerationLifecycle, OpenCodeV2ServerClient)
             )
             if status != 200 or not isinstance(data, dict):
                 return False
-            version = data.get("version")
-            if isinstance(version, str) and version.strip():
-                major = parse_major_version(version)
-                if major is not None and major != 2:
-                    self._protocol_conflict_version = version.strip()
+            raw_version = data.get("version")
+            if not isinstance(raw_version, str) or not raw_version.strip():
+                return False
+            reported = raw_version.strip().lstrip("vV")
+            major = parse_major_version(reported)
+            if major != 2:
+                if major is not None:
+                    self._protocol_conflict_version = raw_version.strip()
+                return False
+            expected_raw = getattr(self, "binary_version", None)
+            if isinstance(expected_raw, str) and expected_raw.strip():
+                expected = expected_raw.strip().lstrip("vV")
+                if parse_major_version(expected) == 2 and reported != expected:
+                    self._protocol_conflict_version = raw_version.strip()
                     return False
             info_pid = data.get("pid")
             if isinstance(info_pid, int) and not isinstance(info_pid, bool) and info_pid > 0:
-                if not _pid_in_tree(self.pid, info_pid):
+                if not await asyncio.to_thread(_pid_in_tree, self.pid, info_pid):
                     return False
-            return bool(data.get("version") or data.get("capabilities") or data.get("pid"))
+            return True
         except Exception as exc:
             logger.debug("OpenCode V2 health check failed: %s", exc)
             return False

@@ -169,11 +169,12 @@ def _make_poll_agent(sessions, *, on_record=None):
             self._session_manager = SimpleNamespace(get_agent_session_id=lambda _b: "ses_wb")
             self.sessions = sessions
 
-        def _record_continuity_checkpoint(self, agent_session_id, native_session_id, server, message_id):
+        async def _record_continuity_checkpoint(self, agent_session_id, native_session_id, server, message_id):
             if on_record is not None:
                 on_record(agent_session_id, native_session_id, server, message_id)
             else:
-                write_continuity_checkpoint(
+                await asyncio.to_thread(
+                    write_continuity_checkpoint,
                     self.sessions,
                     agent_session_id,
                     native_session_id,
@@ -2522,6 +2523,38 @@ def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypat
     assert names == ["write_secret", "write_plugin", "remove_secret", "remove_plugin"]
     assert all(tid != loop_thread_ids[0] for _name, tid in artifact_thread_ids)
 
+    # Also verify stop_generation offloads recursive V2 plugin/ready directory cleanup off the loop.
+    artifact_thread_ids.clear()
+    loop_thread_ids.clear()
+    gen_id = "ocg_stopoffloop01"
+    orig_write_secret(records_dir, gen_id, "stop-secret")
+    plugin_dir, ready_dir = orig_write_plugin(records_dir, gen_id)
+    (ready_dir / "sys_sample.txt").write_text("prompt", encoding="utf-8")
+    gen = v2_mod.OpenCodeV2Generation(
+        generation_id=gen_id,
+        pid=999999,
+        port=4096,
+        spec_digest="d" * 64,
+        process_created_at=None,
+        process_start_token=None,
+        binary="/nonexistent/opencode",
+        binary_version="2.0.32",
+        caller_context_path="",
+        auth_secret="stop-secret",
+        plugin_ready_dir=ready_dir,
+    )
+    gen.process_alive = lambda: False  # type: ignore[method-assign]
+
+    async def _run_stop():
+        loop_thread_ids.append(threading.get_ident())
+        await oc_server.stop_generation(gen)
+
+    asyncio.run(_run_stop())
+    assert [name for name, _tid in artifact_thread_ids] == ["remove_secret", "remove_plugin"]
+    assert all(tid != loop_thread_ids[0] for _name, tid in artifact_thread_ids)
+    assert not plugin_dir.exists()
+    assert not ready_dir.exists()
+
 
 def test_opencode_migration_inventories_v2_static_provider_keys_and_headers(tmp_path, monkeypatch):
     """Contract: Model Hub migration inventories V2 providers.<id>.settings.apiKey as importable candidates,
@@ -2604,3 +2637,393 @@ def test_opencode_migration_inventories_v2_static_provider_keys_and_headers(tmp_
     assert "apiKey" not in (after["providers"]["openai"].get("settings") or {})
     assert "baseURL" not in (after["providers"]["openai"].get("settings") or {})
     assert after["providers"]["custom-hdr"]["settings"]["apiKey"] == "sk-v2-hdr-fixture-5678"
+
+
+def test_continuity_checkpoint_persistence_runs_off_loop_across_poll_and_stop(tmp_path):
+    """Contract: Continuity checkpoint persistence from poll observation and stop capture runs awaited off the
+    controller event loop (no SQLite lock stalls, preserved write ordering, both V1 and V2).
+
+    Regression: Synchronous write_continuity_checkpoint inside _record_continuity_checkpoint stalled unrelated
+    coroutines on the controller loop for the entire SQLite write-lock wait.
+    Gap: Existing continuity tests used in-memory stubs that never contended on SQLite or checked loop thread identity.
+    """
+    import sqlite3
+    import threading
+    import time
+
+    from modules.agents.opencode.agent import OpenCodeAgent
+    from modules.agents.opencode.poll_loop import OpenCodePollLoop
+    from storage.agent_session_rows import encode_session_value
+    from storage.sessions_service import SQLiteSessionsService
+
+    db_path = tmp_path / "contended.sqlite"
+    svc = SQLiteSessionsService(db_path)
+    with sqlite3.connect(db_path) as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_sessions)") if (r[3] and r[4] is None) or r[1] == "id"]
+        vals = {
+            "id": "ses_loop",
+            "agent_backend": "opencode",
+            "native_session_id": encode_session_value("oc_loop"),
+            "metadata_json": "{}",
+            "status": "active",
+        }
+        conn.execute(
+            f"INSERT INTO agent_sessions({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+            [vals.get(k, "x") for k in cols],
+        )
+
+    agent = SimpleNamespace(sessions=svc, name="opencode")
+    agent._record_continuity_checkpoint = OpenCodeAgent._record_continuity_checkpoint.__get__(agent)
+    agent._capture_stopped_turn_continuity_evidence = OpenCodeAgent._capture_stopped_turn_continuity_evidence.__get__(agent)
+    poll = OpenCodePollLoop(agent)
+
+    async def _run():
+        # Hold SQLite BEGIN IMMEDIATE on a background thread for 0.35s while observing continuity on the loop.
+        held = threading.Event()
+        release = threading.Event()
+
+        def _hold_write_lock():
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                held.set()
+                release.wait(2.0)
+
+        holder = threading.Thread(target=_hold_write_lock)
+        holder.start()
+        await asyncio.to_thread(held.wait, 2.0)
+
+        gaps: list[float] = []
+
+        async def _heartbeat():
+            while True:
+                t0 = time.monotonic()
+                await asyncio.sleep(0.01)
+                gaps.append(time.monotonic() - t0)
+
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            async def _release_soon():
+                await asyncio.sleep(0.25)
+                release.set()
+
+            releaser = asyncio.create_task(_release_soon())
+            recorded = await poll._observe_native_continuity_evidence(
+                agent_session_id="ses_loop",
+                native_session_id="oc_loop",
+                server=SimpleNamespace(protocol=PROTOCOL_V1),
+                messages=[{"info": {"id": "msg_v1_first", "role": "assistant"}}],
+                baseline_message_ids=set(),
+                last_recorded_id=None,
+            )
+            await releaser
+        finally:
+            release.set()
+            hb.cancel()
+            await asyncio.gather(hb, return_exceptions=True)
+            await asyncio.to_thread(holder.join)
+
+        assert recorded == "msg_v1_first"
+        # Heartbeat must not stall for the 250ms SQLite lock wait.
+        assert gaps and max(gaps) < 0.15
+        cp1 = read_continuity_checkpoint(svc, "ses_loop", "oc_loop")
+        assert cp1 is not None and cp1["last_completed_message_id"] == "msg_v1_first"
+
+        # Stop path on V2 also awaits off-loop persistence in strict order, advancing over V1.
+        class _StopV2Server:
+            protocol = PROTOCOL_V2
+
+            async def list_messages(self, _sid, _dir, **_kw):
+                return [{"info": {"id": "msg_v2_stop", "role": "user"}}]
+
+        await agent._capture_stopped_turn_continuity_evidence(
+            agent_session_id="ses_loop",
+            native_session_id="oc_loop",
+            directory="/tmp",
+            server=_StopV2Server(),
+            baseline_message_ids={"msg_v1_first"},
+        )
+        cp2 = read_continuity_checkpoint(svc, "ses_loop", "oc_loop")
+        assert cp2 is not None
+        assert cp2["protocol"] == PROTOCOL_V2
+        assert cp2["last_completed_message_id"] == "msg_v2_stop"
+        assert cp2["turn_seq"] == 2
+
+    asyncio.run(_run())
+
+
+def test_v2_is_healthy_requires_valid_consistent_v2_version_and_offloads_pid_tree(monkeypatch):
+    """Contract: OpenCodeV2Generation.is_healthy requires a valid 2.x version consistent with known binary_version
+    and runs _pid_in_tree off the controller event loop.
+
+    Regression: is_healthy accepted 'unknown', missing version with capabilities/pid, or mismatched 2.x versions,
+    and called psutil-based _pid_in_tree inline on the controller loop.
+    Gap: Existing health tests only checked V1 HTML rejection and valid 2.0.32 with matching pid.
+    """
+    import threading
+    import modules.agents.opencode.v2_client as v2_mod
+
+    pid_threads: list[int] = []
+    loop_threads: list[int] = []
+    monkeypatch.setattr(
+        v2_mod,
+        "_pid_in_tree",
+        lambda _root, _pid: (pid_threads.append(threading.get_ident()) or True),
+    )
+
+    def _make_gen(payload: dict, *, binary_version: str | None = "2.0.32"):
+        gen = v2_mod.OpenCodeV2Generation(
+            generation_id="ocg_health_ver",
+            pid=4242,
+            port=4096,
+            spec_digest="d" * 64,
+            process_created_at=None,
+            binary="/fake/opencode",
+            binary_version=binary_version,
+            caller_context_path="",
+            auth_secret="sec",
+        )
+        gen._request_json = AsyncMock(return_value=(200, payload))  # type: ignore[method-assign]
+        return gen
+
+    async def _run():
+        loop_threads.append(threading.get_ident())
+        for bad in (
+            {"version": "unknown", "capabilities": {"persistentPty": True}, "pid": 4242},
+            {"version": None, "capabilities": {"persistentPty": True}, "pid": 4242},
+            {"capabilities": {"persistentPty": True}, "pid": 4242},
+            {"version": "1.19.6", "pid": 4242},
+            {"version": "3.0.0", "pid": 4242},
+            {"version": "2.0.30", "pid": 4242},
+        ):
+            g = _make_gen(bad)
+            assert await g.is_healthy() is False
+
+        g_ok = _make_gen({"version": "2.0.32", "pid": 4242, "capabilities": {}})
+        assert await g_ok.is_healthy() is True
+        g_v_prefix = _make_gen({"version": "v2.0.32", "pid": 4242})
+        assert await g_v_prefix.is_healthy() is True
+
+    asyncio.run(_run())
+    assert len(pid_threads) == 2
+    assert all(tid != loop_threads[0] for tid in pid_threads)
+
+
+def test_v2_fork_point_uses_indexed_descending_queries_and_refuses_on_locked_db(tmp_path, monkeypatch):
+    """Contract: V2 fork-point lookup uses indexed descending access without full-history payload parsing,
+    and reserve_forked_session fails fast with SessionForkError(code='session_fork_native_busy') on native DB lock.
+
+    Regression: _v2_running_fork_point scanned and parsed all historical rows and reserve_forked_session waited up to
+    5s behind a foreign opencode.db lock while holding Avibe's BEGIN IMMEDIATE write lock.
+    Gap: Existing fork tests used small unlocked databases and did not exercise native lock contention or query plan.
+    """
+    import sqlite3
+    from core.services.session_fork import SessionForkError, reserve_forked_session
+    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+    from tests.test_session_fork import _seed_source_session
+
+    home = _setup_isolated_home(tmp_path, monkeypatch, "fork_lock_home")
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    native_db = OpenCodeNativeSessionProvider.default_db_path()
+    native_db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(native_db) as conn:
+        conn.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE session_message (session_id TEXT, seq INT, id TEXT, type TEXT, data TEXT, PRIMARY KEY(session_id, seq))"
+        )
+        # First-turn session -> empty_history=True
+        conn.execute(
+            "INSERT INTO session_message VALUES ('oc-first', 0, 'msg_u0', 'user', '{\"text\":\"hi\"}')"
+        )
+        # Multi-turn session with trailing running assistant
+        conn.executemany(
+            "INSERT INTO session_message VALUES ('oc-multi', ?, ?, ?, ?)",
+            [
+                (0, "msg_0", "user", '{"text":"q0"}'),
+                (1, "msg_1", "assistant", '{"time":{"completed":1}}'),
+                (2, "msg_2", "user", '{"text":"q1"}'),
+                (3, "msg_3", "assistant", '{"time":{}}'),
+            ],
+        )
+        # Pin indexed descending access with no temp B-tree on the primary key.
+        plan = " ".join(
+            str(r[-1])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT seq, id, type, data FROM session_message "
+                "WHERE session_id = ? AND type IN ('user', 'assistant') ORDER BY seq DESC LIMIT 1",
+                ("oc-multi",),
+            ).fetchall()
+        )
+        assert "SEARCH" in plan and "TEMP B-TREE" not in plan
+
+    reader = OpenCodeNativeSessionProvider(str(native_db))
+    first_pt = reader.running_fork_point_before_latest_user("oc-first", protocol="v2")
+    assert first_pt.available is True and first_pt.empty_history is True and first_pt.message_id is None
+    multi_pt = reader.running_fork_point_before_latest_user("oc-multi", protocol="v2")
+    assert multi_pt.available is True and multi_pt.empty_history is False and multi_pt.message_id == "msg_2"
+
+    app_db = tmp_path / "app.sqlite"
+    sid = _seed_source_session(app_db, tmp_path, backend="opencode")
+    with sqlite3.connect(app_db) as conn:
+        conn.execute("UPDATE agent_sessions SET native_session_id='oc-multi' WHERE id=?", (sid,))
+
+    # Under native EXCLUSIVE lock, reserve_forked_session fails fast with actionable retry instead of waiting/falling back.
+    lock_conn = sqlite3.connect(native_db)
+    try:
+        lock_conn.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(SessionForkError) as exc_info:
+            reserve_forked_session(
+                source_session_id=sid,
+                trim_latest_running_turn=True,
+                native_turn_started=True,
+                db_path=app_db,
+            )
+        assert exc_info.value.code == "session_fork_native_busy"
+    finally:
+        lock_conn.rollback()
+        lock_conn.close()
+
+    # Once unlocked, the exact same reservation succeeds with the precise cut point.
+    res = reserve_forked_session(
+        source_session_id=sid,
+        trim_latest_running_turn=True,
+        native_turn_started=True,
+        db_path=app_db,
+    )
+    assert res.fork.opencode_fork_message_id == "msg_2"
+    assert res.fork.opencode_fork_empty_history is False
+
+
+def test_generation_record_persistence_offloads_serializes_and_prevents_stale_record_after_cancel_and_stop(
+    tmp_path, monkeypatch
+):
+    """Contract: Generation record writes (mark_run_active/inactive, set_lease/drop_lease, stop_generation)
+    run off the asyncio loop, serialize concurrent updates in order, roll back on error/cancellation, and
+    never recreate a stale record after cleanup.
+
+    Regression: Synchronous write_record/fsync stalled unrelated coroutines for ~330ms per update; unshielded
+    cancellation could release the generation lock while a thread write was still in flight.
+    Gap: Existing lifecycle tests did not exercise concurrent off-loop marker+lease writes or mid-fsync cancellation.
+    """
+    import threading
+    import time
+
+    import modules.agents.opencode.server as oc_server
+    import modules.agents.opencode.v2_client as v2_mod
+
+    records_dir = tmp_path / "generations"
+    monkeypatch.setattr(oc_server, "generation_records_dir", lambda: records_dir)
+
+    async def _run():
+        # 1) Concurrent mark_run_active + set_lease under slow write_atomic keeps heartbeat responsive & ordered.
+        for cls in (oc_server.OpenCodeGeneration, v2_mod.OpenCodeV2Generation):
+            gen = cls(
+                generation_id=f"ocg_ser_{cls.__name__}",
+                pid=999998,
+                port=4096,
+                spec_digest="d" * 64,
+                process_created_at=None,
+                binary="/fake/opencode",
+                binary_version="2.0.32" if cls is v2_mod.OpenCodeV2Generation else "1.19.6",
+                caller_context_path="",
+            )
+            gen.process_alive = lambda: False  # type: ignore[method-assign]
+            orig_write = oc_server.write_atomic
+            write_threads: list[int] = []
+            loop_tid = threading.get_ident()
+
+            def _slow_write(path, content, **kwargs):
+                write_threads.append(threading.get_ident())
+                time.sleep(0.08)
+                return orig_write(path, content, **kwargs)
+
+            monkeypatch.setattr(oc_server, "write_atomic", _slow_write)
+            gaps: list[float] = []
+
+            async def _hb():
+                while True:
+                    t0 = time.monotonic()
+                    await asyncio.sleep(0.01)
+                    gaps.append(time.monotonic() - t0)
+
+            hb = asyncio.create_task(_hb())
+            try:
+                await asyncio.gather(
+                    gen.mark_run_active("ses_concurrent"),
+                    gen.set_lease("lease_concurrent", time.time() + 60),
+                )
+            finally:
+                hb.cancel()
+                await asyncio.gather(hb, return_exceptions=True)
+                monkeypatch.setattr(oc_server, "write_atomic", orig_write)
+
+            assert len(write_threads) == 2 and all(t != loop_tid for t in write_threads)
+            assert gaps and max(gaps) < 0.06
+            persisted = json.loads(gen.record_path.read_text(encoding="utf-8"))
+            assert persisted["active_run_sessions"] == ["ses_concurrent"]
+            assert "lease_concurrent" in persisted["leases"]
+
+            # 2) Cancelling set_lease mid-write waits for the in-flight worker before releasing the lock,
+            #    rolls back in-memory lease, and concurrent stop_generation leaves NO stale record on disk.
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _gated_write(path, content, **kwargs):
+                entered.set()
+                release.wait(2.0)
+                return orig_write(path, content, **kwargs)
+
+            monkeypatch.setattr(oc_server, "write_atomic", _gated_write)
+            lease_task = asyncio.create_task(gen.set_lease("lease_cancelled", time.time() + 60))
+            await asyncio.to_thread(entered.wait, 2.0)
+            stop_task = asyncio.create_task(oc_server.stop_generation(gen))
+            await asyncio.sleep(0.02)
+            lease_task.cancel()
+            await asyncio.sleep(0.02)
+            # Stop must still be waiting on the generation lock until the in-flight write finishes.
+            assert not stop_task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await lease_task
+            await stop_task
+            monkeypatch.setattr(oc_server, "write_atomic", orig_write)
+
+            assert "lease_cancelled" not in gen.leases
+            assert not gen.record_path.exists()
+
+        # 3) Cancelling OpenCodeRuntime.release_lease mid-drop_lease still releases the binding.
+        gen_rel = v2_mod.OpenCodeV2Generation(
+            generation_id="ocg_rel_cancel",
+            pid=999997,
+            port=4096,
+            spec_digest="d" * 64,
+            process_created_at=None,
+            binary="/fake/opencode",
+            binary_version="2.0.32",
+            caller_context_path="",
+        )
+        await gen_rel.set_lease("l_cancel", time.time() + 60)
+        entered_rel = threading.Event()
+        release_rel = threading.Event()
+        orig_write = oc_server.write_atomic
+
+        def _slow_drop(path, content, **kwargs):
+            entered_rel.set()
+            release_rel.wait(2.0)
+            return orig_write(path, content, **kwargs)
+
+        binding_stub = SimpleNamespace(generation=SimpleNamespace(runtime=gen_rel), release=AsyncMock())
+        mgr_stub = SimpleNamespace(_leases={"l_cancel": (binding_stub, None)})
+        monkeypatch.setattr(oc_server, "write_atomic", _slow_drop)
+        try:
+            rel_task = asyncio.create_task(oc_client_manager.OpenCodeRuntime.release_lease(mgr_stub, "l_cancel"))
+            await asyncio.to_thread(entered_rel.wait, 2.0)
+            rel_task.cancel()
+            release_rel.set()
+            with pytest.raises(asyncio.CancelledError):
+                await rel_task
+        finally:
+            monkeypatch.setattr(oc_server, "write_atomic", orig_write)
+        assert not mgr_stub._leases
+        assert binding_stub.release.await_count == 1
+
+    asyncio.run(_run())

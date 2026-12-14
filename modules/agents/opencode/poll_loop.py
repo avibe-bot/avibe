@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -443,7 +444,7 @@ class OpenCodePollLoop:
                 return text
         return None
 
-    def _observe_native_continuity_evidence(
+    async def _observe_native_continuity_evidence(
         self,
         *,
         agent_session_id: Optional[str],
@@ -460,7 +461,9 @@ class OpenCodePollLoop:
         native_id = newest_native_message_id(messages, baseline_message_ids)
         if not native_id or native_id == last_recorded_id:
             return last_recorded_id
-        record_checkpoint(agent_session_id or None, native_session_id, server, native_id)
+        result = record_checkpoint(agent_session_id or None, native_session_id, server, native_id)
+        if inspect.isawaitable(result):
+            await result
         return native_id
 
     def _poll_agent_session_id(self, request: AgentRequest) -> Optional[str]:
@@ -605,7 +608,7 @@ class OpenCodePollLoop:
                     stop_at_ids=baseline_message_ids or None,
                 )
                 poll_failures = 0
-                last_checkpoint_id = self._observe_native_continuity_evidence(
+                last_checkpoint_id = await self._observe_native_continuity_evidence(
                     agent_session_id=self._poll_agent_session_id(request),
                     native_session_id=session_id,
                     server=server,
@@ -848,7 +851,7 @@ class OpenCodePollLoop:
                         stop_at_ids=baseline_message_ids or None,
                     )
                     poll_failures = 0
-                    last_checkpoint_id = self._observe_native_continuity_evidence(
+                    last_checkpoint_id = await self._observe_native_continuity_evidence(
                         agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
                         native_session_id=session_id,
                         server=server,

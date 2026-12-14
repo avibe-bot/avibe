@@ -1310,7 +1310,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             return i18n_t("error.opencodeForkBoundaryUnavailable", language)
         return None
 
-    def _record_continuity_checkpoint(
+    async def _record_continuity_checkpoint(
         self,
         agent_session_id: Optional[str],
         native_session_id: str,
@@ -1320,7 +1320,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         if not agent_session_id or not native_session_id or not last_completed_message_id:
             return
         try:
-            write_continuity_checkpoint(
+            await asyncio.to_thread(
+                write_continuity_checkpoint,
                 self.sessions,
                 agent_session_id,
                 native_session_id,
@@ -1367,7 +1368,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             return
         native_id = newest_native_message_id(messages, baseline_message_ids)
         if native_id:
-            self._record_continuity_checkpoint(agent_session_id, native_session_id, server, native_id)
+            await self._record_continuity_checkpoint(agent_session_id, native_session_id, server, native_id)
 
     def _server_start_error_display_text(
         self,
@@ -3096,7 +3097,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     if (
                         server is not None
                         and server.generation_id != _poll_generation_id(poll_info)
-                        and self._restored_poll_continuity_checkpoint(poll_info) is not None
+                        and await asyncio.to_thread(self._restored_poll_continuity_checkpoint, poll_info) is not None
                     ):
                         logger.warning(
                             "Deferring replacement OpenCode generation %s for %s until continuity can be verified: %s",
@@ -3758,7 +3759,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         """Bind a restored poll to a live generation, verifying continuity before rewriting ownership."""
 
         binding = await self._acquire_restored_poll_binding(poll_info)
-        if self._restored_poll_continuity_checkpoint(poll_info) is not None:
+        if await asyncio.to_thread(self._restored_poll_continuity_checkpoint, poll_info) is not None:
             try:
                 await self._verify_restored_poll_messages(poll_info, binding.generation.runtime)
             except OpenCodeHistoryContinuityError:

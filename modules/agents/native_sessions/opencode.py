@@ -19,6 +19,10 @@ from .types import BackendSessionTitle, NativeResumeSession
 logger = logging.getLogger(__name__)
 
 
+class OpenCodeNativeStoreBusyError(RuntimeError):
+    """Raised when OpenCode's SQLite store is locked and non-waiting fork reads cannot proceed."""
+
+
 @dataclass(frozen=True)
 class OpenCodeForkPoint:
     available: bool
@@ -143,7 +147,7 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
             SELECT data
             FROM session_message
             WHERE session_id = ? AND type = 'assistant'
-            ORDER BY seq DESC, id DESC
+            ORDER BY seq DESC
             LIMIT 20
             """,
             (native_session_id,),
@@ -221,29 +225,27 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         *,
         include_completed_assistant_tail: bool,
     ) -> OpenCodeForkPoint:
-        cursor = conn.execute(
+        last_row = conn.execute(
             """
-            SELECT id, type, data
+            SELECT seq, id, type, data
             FROM session_message
             WHERE session_id = ? AND type IN ('user', 'assistant')
-            ORDER BY seq ASC, id ASC
+            ORDER BY seq DESC
+            LIMIT 1
             """,
             (native_session_id,),
-        )
-        messages = [
-            (str(message_id or "").strip(), str(msg_type or "").strip(), parse_json_blob(blob))
-            for message_id, msg_type, blob in cursor.fetchall()
-        ]
-        if not messages:
+        ).fetchone()
+        if last_row is None:
             return OpenCodeForkPoint(available=False)
-        last_message_id, last_type, last_data = messages[-1]
+        last_seq, raw_last_id, raw_last_type, last_blob = last_row
+        last_message_id = str(raw_last_id or "").strip()
+        last_type = str(raw_last_type or "").strip()
         if last_type == "user":
             if not last_message_id:
                 return OpenCodeForkPoint(available=False)
-            if len(messages) == 1:
-                return OpenCodeForkPoint(available=True, message_id=None, empty_history=True)
-            return OpenCodeForkPoint(available=True, message_id=last_message_id, empty_history=False)
-        if last_type == "assistant":
+            user_seq, user_id = last_seq, last_message_id
+        elif last_type == "assistant":
+            last_data = parse_json_blob(last_blob)
             time_info = last_data.get("time") or {}
             finish_reason = last_data.get("finish")
             if (
@@ -252,15 +254,42 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                 and not include_completed_assistant_tail
             ):
                 return OpenCodeForkPoint(available=False)
-            for idx in range(len(messages) - 2, -1, -1):
-                message_id, msg_type, _data = messages[idx]
-                if msg_type == "user":
-                    if not message_id:
-                        return OpenCodeForkPoint(available=False)
-                    if idx == 0:
-                        return OpenCodeForkPoint(available=True, message_id=None, empty_history=True)
-                    return OpenCodeForkPoint(available=True, message_id=message_id, empty_history=False)
-        return OpenCodeForkPoint(available=False)
+            user_row = conn.execute(
+                """
+                SELECT seq, id
+                FROM session_message
+                WHERE session_id = ?
+                  AND type = 'user'
+                  AND seq < ?
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (native_session_id, last_seq),
+            ).fetchone()
+            if user_row is None:
+                return OpenCodeForkPoint(available=False)
+            user_seq, raw_user_id = user_row
+            user_id = str(raw_user_id or "").strip()
+            if not user_id:
+                return OpenCodeForkPoint(available=False)
+        else:
+            return OpenCodeForkPoint(available=False)
+
+        prior_row = conn.execute(
+            """
+            SELECT 1
+            FROM session_message
+            WHERE session_id = ?
+              AND type IN ('user', 'assistant')
+              AND seq < ?
+            ORDER BY seq DESC
+            LIMIT 1
+            """,
+            (native_session_id, user_seq),
+        ).fetchone()
+        if prior_row is None:
+            return OpenCodeForkPoint(available=True, message_id=None, empty_history=True)
+        return OpenCodeForkPoint(available=True, message_id=user_id, empty_history=False)
 
     @staticmethod
     def _v1_running_fork_point(
@@ -314,6 +343,8 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         *,
         include_completed_assistant_tail: bool = False,
         protocol: str | None = None,
+        busy_timeout_ms: int | None = None,
+        raise_on_busy: bool = False,
     ) -> OpenCodeForkPoint:
         """Return the immutable fork point that excludes the latest user turn."""
 
@@ -322,6 +353,8 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         normalized_protocol = str(protocol or "").strip().lower() or None
         try:
             with self._connect() as conn:
+                if busy_timeout_ms is not None:
+                    conn.execute(f"PRAGMA busy_timeout = {max(0, int(busy_timeout_ms))}")
                 tables = self._table_names(conn)
                 has_v2 = "session_v2" in tables and "session_message" in tables
                 has_v1 = "part" in tables and "message" in tables
@@ -358,6 +391,10 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                         native_session_id,
                         include_completed_assistant_tail=include_completed_assistant_tail,
                     )
+        except sqlite3.OperationalError as exc:
+            if raise_on_busy and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
+                raise OpenCodeNativeStoreBusyError(str(exc)) from exc
+            logger.warning("Failed to read OpenCode fork point for %s: %s", native_session_id, exc)
         except Exception as exc:
             logger.warning("Failed to read OpenCode fork point for %s: %s", native_session_id, exc)
         return OpenCodeForkPoint(available=False)

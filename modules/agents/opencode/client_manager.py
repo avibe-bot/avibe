@@ -19,6 +19,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping, O
 
 from config import paths
 from config.atomic_io import write_atomic
+from core.backend_restart import finish_native_operation
 from modules.agents.runtime_generations import (
     RuntimeBinding,
     RuntimeGeneration,
@@ -406,7 +407,7 @@ class OpenCodeRuntime:
                 None,
             )
             for generation in adopted:
-                self._reconcile_run_markers(generation, durable)
+                await self._reconcile_run_markers(generation, durable)
                 wrapper = await self._generations.adopt(
                     _RecordedSpec(generation.spec_digest),
                     generation,
@@ -422,7 +423,7 @@ class OpenCodeRuntime:
                 now = time.time()
                 for lease_id, expires_at in list(generation.leases.items()):
                     if expires_at <= now:
-                        generation.drop_lease(lease_id)
+                        await generation.drop_lease(lease_id)
                         continue
                     binding = await self._generations.bind(wrapper)
                     # Never longer than any lease is granted, whatever the clock did.
@@ -440,7 +441,7 @@ class OpenCodeRuntime:
             return None
 
     @staticmethod
-    def _reconcile_run_markers(
+    async def _reconcile_run_markers(
         generation: OpenCodeGeneration,
         durable: Optional[Mapping[str, Optional[str]]],
     ) -> None:
@@ -448,19 +449,20 @@ class OpenCodeRuntime:
 
         if durable is None or not generation.active_run_sessions:
             return
-        retained = {
-            session_id
-            for session_id in generation.active_run_sessions
-            if session_id in durable and durable[session_id] in (None, generation.generation_id)
-        }
-        if retained == generation.active_run_sessions:
-            return
-        logger.info(
-            "Removed %s orphaned OpenCode run marker(s) without durable polls",
-            len(generation.active_run_sessions - retained),
-        )
-        generation.active_run_sessions = retained
-        generation.write_record_or_defer("its reconciled run markers")
+        async with generation._get_lock():
+            retained = {
+                session_id
+                for session_id in generation.active_run_sessions
+                if session_id in durable and durable[session_id] in (None, generation.generation_id)
+            }
+            if retained == generation.active_run_sessions:
+                return
+            logger.info(
+                "Removed %s orphaned OpenCode run marker(s) without durable polls",
+                len(generation.active_run_sessions - retained),
+            )
+            generation.active_run_sessions = retained
+            await generation._write_record_or_defer_locked("its reconciled run markers")
 
     async def acquire(self, spec: OpenCodeLaunchSpec) -> RuntimeBinding[Any, OpenCodeGeneration]:
         """Bind new work to the generation that serves ``spec``."""
@@ -513,7 +515,7 @@ class OpenCodeRuntime:
         lease_id = f"ocl_{secrets.token_hex(12)}"
         try:
             # Persisted, so a controller restart keeps the process for its caller.
-            generation.set_lease(lease_id, time.time() + ttl)
+            await generation.set_lease(lease_id, time.time() + ttl)
         except BaseException:
             await binding.release()
             raise
@@ -543,14 +545,16 @@ class OpenCodeRuntime:
         binding, timer = held
         if timer is not None:
             timer.cancel()
-        binding.generation.runtime.drop_lease(lease_id)
-        await binding.release()
+        try:
+            await binding.generation.runtime.drop_lease(lease_id)
+        finally:
+            await finish_native_operation(binding.release())
         return True
 
     async def reap(self) -> None:
         await self._stop_start_survivors()
         for generation in self.generations():
-            generation.flush_record()
+            await generation.flush_record_async()
         await self._generations.reap()
 
     def _keep_start_survivor(self, generation: OpenCodeGeneration) -> None:
@@ -670,7 +674,7 @@ class OpenCodeRuntime:
                 # A run marker that no durable poll backs, left by an adoption
                 # that could not read the durable polls, keeps the process only
                 # until a later sweep's retry of that reconciliation succeeds.
-                self._reconcile_run_markers(generation, self._durable_polls())
+                await self._reconcile_run_markers(generation, self._durable_polls())
                 if not generation.is_drained():
                     return False
             # An Activity outlives its turn, so no binding names it any longer.
@@ -767,7 +771,7 @@ async def lease_opencode_server(
     if protocol == PROTOCOL_V2:
         records_dir = generation_records_dir()
         auth_secret = (
-            read_generation_auth_secret(records_dir, generation_id)
+            await asyncio.to_thread(read_generation_auth_secret, records_dir, generation_id)
             if generation_id
             else None
         )

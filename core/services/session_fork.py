@@ -1329,12 +1329,23 @@ def _opencode_running_fork_point(
     *,
     protocol: Optional[str] = None,
 ) -> Optional[tuple[Optional[str], bool]]:
-    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
-
-    point = OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(
-        source_native_session_id,
-        protocol=protocol,
+    from modules.agents.native_sessions.opencode import (
+        OpenCodeNativeSessionProvider,
+        OpenCodeNativeStoreBusyError,
     )
+
+    try:
+        point = OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(
+            source_native_session_id,
+            protocol=protocol,
+            busy_timeout_ms=0,
+            raise_on_busy=True,
+        )
+    except OpenCodeNativeStoreBusyError as exc:
+        raise SessionForkError(
+            "OpenCode session history is temporarily busy; retry fork in a moment",
+            code="session_fork_native_busy",
+        ) from exc
     if not point.available:
         return None
     return point.message_id, point.empty_history
