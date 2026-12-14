@@ -8583,7 +8583,7 @@ def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait
     "live-member", "different-live-turn", "accepted-before-hook-at-deadline", "terminal-commit-pending",
     "unknown-at-deadline", "unknown-lands-before-deadline", "unknown-lands-after-deadline", "pre-wait",
     "refused-then-withdrawn", "stale-hook-after-rewait", "batch", "at-wait-start", "post-deadline",
-    "steer-hook-error", "read-completes-after-rewait", "cancel-requested",
+    "steer-hook-error", "read-completes-after-rewait", "cancel-requested", "cancel-during-hook",
 ])
 def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monkeypatch, case):
     from core.browser_tab_holds import BrowserHoldError
@@ -8719,7 +8719,7 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
                 release_read.set()
                 assert (await asyncio.wait_for(pending, 3)).state == "accepted"
                 assert connection.wait is not None
-            elif case == "accepted-before-hook-at-deadline":
+            elif case in {"accepted-before-hook-at-deadline", "cancel-during-hook"}:
                 hook_entered = asyncio.Event()
                 loop = asyncio.get_running_loop()
                 original_hook = channel.resume_reply
@@ -8738,14 +8738,38 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
 
                 monkeypatch.setattr(channel, "resume_reply", delay_hook)
                 monkeypatch.setattr(browser_channel, "_reply_targets", observe_read)
+                if case == "cancel-during-hook":
+                    from core.inbox_events import bus
+
+                    run_id = "accepted-run"
+                    with writer.begin() as conn:
+                        now = delivery_store.utc_now_iso()
+                        conn.execute(agent_runs.insert().values(
+                            id=run_id, run_type="agent_run", status="running", session_id="ses_fsm",
+                            delivery_id=reply, created_at=now, updated_at=now, metadata_json="{}",
+                        ))
+                    publish = Mock(wraps=bus.publish)
+                    monkeypatch.setattr(bus, "publish", publish)
                 manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
                 pending = asyncio.create_task(send_now(reply))
                 await asyncio.wait_for(hook_entered.wait(), 3)
-                assert _row(engine, reply)["state"] == "accepted"
-                await asyncio.wait_for(clock_read.wait(), 3)
-                assert connection.hold is not None and not wait_task.done()
-                allow_hook.set()
-                assert (await asyncio.wait_for(pending, 3)).state == "accepted"
+                row = _row(engine, reply)
+                assert row["state"] == "accepted"
+                if case == "cancel-during-hook":
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    attached_runs = context.platform_specific.get("accepted_agent_run_ids", [])
+                    published_message_ids = [
+                        args[1]["id"] for args, _kwargs in publish.call_args_list if args[0] == "message.new"
+                    ]
+                    assert (attached_runs, published_message_ids) == ([run_id], [row["message_id"]])
+                    manager.in_flight.pop("ses_fsm")
+                else:
+                    await asyncio.wait_for(clock_read.wait(), 3)
+                    assert connection.hold is not None and not wait_task.done()
+                    allow_hook.set()
+                    assert (await asyncio.wait_for(pending, 3)).state == "accepted"
             else:
                 if case == "steer-hook-error":
                     monkeypatch.setattr(channel, "resume_reply", AsyncMock(side_effect=RuntimeError("hook test")))
@@ -8789,6 +8813,102 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
             await asyncio.gather(wait_task, live, *(task for task in (pending,) if task), return_exceptions=True)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("finish", ["terminal", "cancel"])
+def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers, browser_wait, finish):
+    from core.caller_context import CallerContext
+
+    manager, _other, engine, _writer, _starts = managers
+
+    async def run():
+        session_id = "ses_fsm"
+        origin_id = "waiting-origin"
+        channel, connection = await browser_wait(origin_id)
+        hold_id = connection.hold.id
+        origin = CallerContext(session_id, turn_id=origin_id)
+        await channel.wait_for_user(origin, hold_id)
+        assert connection.frames.get_nowait()["type"] == "hold.waiting_for_user"
+        waiting_task = connection.wait_task
+        holder = None
+        try:
+            context = _context()
+            assert manager.register_agent_initiated_turn(context)
+            entry = manager.in_flight[session_id]
+            turn_id = entry.logical_turn_id
+            holder = entry.task
+            manager._active_identity = lambda _backend, _session, logical_id: (logical_id, f"native-{logical_id}")
+            manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+            await asyncio.sleep(0)  # Let the real holder reach its sink wait.
+            result = await manager.deliver(DeliveryRequest(
+                session_id=session_id, priority="p1", content="done", author_id="local",
+            ), context=_context())
+            assert result.state == "accepted" and result.turn_id == turn_id
+            assert connection.frames.get_nowait() == {"type": "hold.resumed", "hold_id": hold_id}
+            assert connection.member == turn_id and connection.wait_task is None
+            if finish == "cancel":
+                holder.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(holder, 3)
+            else:
+                sink = manager.get_turn_sink(resolve_turn_sink_key(manager.controller, context))
+                sink["settled_by"] = SETTLED_BY_TERMINAL_RESULT
+                sink["done_event"].set()
+                await asyncio.wait_for(holder, 3)
+            assert session_id not in manager.in_flight
+            with engine.connect() as conn:
+                assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
+            assert connection.frames.get_nowait() == {
+                "type": "hold.ended", "hold_id": hold_id, "reason": "round_finished",
+            }
+            assert connection.hold is None and connection.frames.empty()
+        finally:
+            channel.holds.shutdown()
+            if holder is not None and not holder.done():
+                holder.cancel()
+            await asyncio.gather(waiting_task, *(task for task in (holder,) if task), return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_browser_reply_lookup_uses_bounded_plan_on_migrated_schema(tmp_path, sqlite_schema_db_factory, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import event
+
+    from core.browser_tab_holds import BrowserLink
+    from core.handlers import browser_channel
+    from storage.device_channel_registry import Owner
+
+    engine = create_sqlite_engine(sqlite_schema_db_factory(tmp_path / "browser-query-plan.sqlite"))
+    monkeypatch.setattr(browser_channel.devices, "get_cached_sqlite_engine", lambda: engine)
+    now = datetime.now(timezone.utc)
+    wait = browser_channel.ReplyWait("hold", now, now + timedelta(minutes=30))
+    admission = browser_channel.Admission(
+        Owner("binding", "instance", "owner", "epoch"), BrowserLink("owner", "browser", "epoch", 1), "digest",
+    )
+    plans = []
+
+    def explain(_conn, cursor, statement, parameters, *_):
+        if "FROM message_deliveries" in statement:
+            plans.append([row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters)])
+
+    event.listen(engine, "before_cursor_execute", explain)
+    try:
+        assert not browser_channel._reply_targets(admission, "ses_fsm", wait)
+        for role in ("initial", "steer"):
+            assert not browser_channel._reply_targets(
+                admission, "ses_fsm", wait, turn_id="turn", role=role, delivery_ids=("reply-one", "reply-two"),
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", explain)
+        engine.dispose()
+    assert len(plans) == 3, plans
+    for details in plans:
+        assert any("SEARCH message_deliveries" in detail and "ix_message_deliveries_session_state" in detail
+                   and "session_id=? AND state=? AND submitted_at>? AND submitted_at<?" in detail
+                   for detail in details), details
+        assert not any("TEMP B-TREE" in detail for detail in details), details
 
 
 @pytest.mark.parametrize("case", [

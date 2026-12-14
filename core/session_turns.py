@@ -4579,12 +4579,6 @@ class SessionTurnManager:
             )
 
         if materialized:
-            if (browser is not None and terminal_target is None
-                    and self.browser_receiving_turn_live(session_id, target_turn_id)):
-                await self._run_browser_hook(
-                    browser.resume_reply, session_id, target_turn_id, role="steer",
-                    delivery_ids=accepted_delivery_ids,
-                )
             self._attach_accepted_agent_runs(
                 session_id=session_id,
                 turn_id=target_turn_id,
@@ -4608,6 +4602,13 @@ class SessionTurnManager:
                 # startup recovery (#4010 review).
                 asyncio.create_task(
                     self._resume_post_terminal(session_id), name=f"late-receipt-resume:{session_id}",
+                )
+            # Finish the committed receipt's bookkeeping before awaiting browser continuation.
+            if (browser is not None and terminal_target is None
+                    and self.browser_receiving_turn_live(session_id, target_turn_id)):
+                await self._run_browser_hook(
+                    browser.resume_reply, session_id, target_turn_id, role="steer",
+                    delivery_ids=accepted_delivery_ids,
                 )
             if caught_cancel:
                 rearm_caught_cancellation()
@@ -12079,6 +12080,9 @@ class SessionTurnManager:
                 cancelled = True
                 raise
             finally:
+                current = self.in_flight.get(session_id)
+                if current is not None and current.task is asyncio.current_task():
+                    current.finishing = True
                 await self._join_pending_native_start(turn_token)
                 await self._join_terminal_cleanup(turn_token)
                 sink = self.get_turn_sink(session_key)
@@ -12147,6 +12151,11 @@ class SessionTurnManager:
                         )
                         durable_terminal_result = {"defer_queue_resume": True}
                 if turn is not None:
+                    browser = getattr(self, "browser_channel", None)
+                    if browser is not None:
+                        from core.caller_context import CallerContext
+
+                        await self._run_browser_hook(browser.finish_turn, CallerContext(session_id, turn_id=turn_token))
                     if self.in_flight.get(session_id) is turn:
                         self.in_flight.pop(session_id, None)
                     # After the terminal write, so its session.status precedes
