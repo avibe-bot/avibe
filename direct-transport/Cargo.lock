@@ -99,6 +99,8 @@ version = "0.1.0"
 dependencies = [
  "futures-core",
  "iroh",
+ "netdev 0.45.1",
+ "netdev 0.46.3",
  "serde",
  "serde_json",
  "tokio",
