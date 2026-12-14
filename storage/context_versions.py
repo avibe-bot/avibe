@@ -55,7 +55,11 @@ _PENDING_INPUT = text(
 
 _RECOVERING = tuple(state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.run_cancel == "turn_owner")
 _PENDING_DELIVERY = (
-    "SELECT 1 FROM message_deliveries WHERE session_id=? AND state IN (" + ",".join("?" * len(_RECOVERING)) + ") LIMIT 1"
+    # Only a terminal owner in this Session proves a start claim is stale.
+    # Steer receipts and interrupt handoffs have their own recovery paths.
+    "SELECT 1 FROM message_deliveries d WHERE d.session_id=? AND d.state IN (" + ",".join("?" * len(_RECOVERING)) + ") "
+    "AND NOT (d.state='claimed' AND EXISTS (SELECT 1 FROM session_turns t "
+    "WHERE t.id=d.turn_id AND t.session_id=d.session_id AND t.state='terminal')) LIMIT 1"
 )
 
 

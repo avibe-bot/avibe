@@ -20,7 +20,7 @@ from core.handlers import restore_points as service
 from core.internal_server import create_app
 from core.session_turns import SessionTurnManager
 from modules.agents.vibey.media import MediaSnapshots
-from storage import messages_service, migrations, restore_points as store, sqlite_slimming
+from storage import message_deliveries, messages_service, migrations, restore_points as store, sqlite_slimming
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.context_versions import PointError, _PENDING_DELIVERY, _PENDING_INPUT, _RECOVERING, capture, decode
 from storage.models import agent_sessions, messages
@@ -335,6 +335,36 @@ def test_local_price_difference_and_private_query_boundary(engine, session):
         with pytest.raises(ReadOnlyQueryError):
             run_read_only_query(f"select * from {table}", page_request=None, db_path=paths.get_sqlite_state_path(),
                                 user_context=instance_owner_context())
+
+
+def test_terminal_claim_does_not_keep_restore_points_busy(engine, session, tmp_path):
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+    point = _save(engine, session)
+    harness = _Harness(engine, tmp_path, "avibe", [])
+    pending = harness.request("refused before acceptance")
+    turn_id = pending.context.platform_specific["turn_token"]
+    with pytest.raises(PointError, match="busy"):
+        _capture(engine, session)
+
+    # Reproduce the stored downgrade fixture, not the controller's live terminal path.
+    _owner_settled(engine, pending)
+    with engine.begin() as conn:
+        messages_service.append(conn, session_id=session, scope_id=_SCOPES["avibe"], platform="avibe",
+                                author="agent", message_type="notify", text="Turn refused")
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert (turn["state"], turn["terminal_outcome"]) == ("terminal", "failed")
+        claim, = message_deliveries.deliveries_for_turn(conn, turn_id)
+        assert (claim["state"], claim["message_id"], claim["materialized_at"]) == ("claimed", None, None)
+    assert service._operate(engine, session, "preview-return", point, None, False)["busy_reason"] is None
+    assert _save(engine, session)
+    with engine.connect() as conn:
+        assert message_deliveries.get_delivery(conn, claim["id"]) == claim
+
+    # An unresolved steer has a target but no owning turn_id. It still fences capture.
+    harness.open_steer("late", turn_id, "native")
+    with pytest.raises(PointError, match="busy"):
+        _capture(engine, session)
 
 
 async def test_accepted_input_stays_busy_even_after_its_turn_ends(engine, session, tmp_path):
