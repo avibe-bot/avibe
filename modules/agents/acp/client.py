@@ -348,6 +348,14 @@ class AcpClient:
         return _capability_enabled(self._prompt_capabilities().get("image"))
 
     @property
+    def supports_audio(self) -> bool:
+        return _capability_enabled(self._prompt_capabilities().get("audio"))
+
+    @property
+    def supports_embedded_context(self) -> bool:
+        return _capability_enabled(self._prompt_capabilities().get("embeddedContext"))
+
+    @property
     def supports_additional_directories(self) -> bool:
         return _capability_enabled(self._session_capabilities().get("additionalDirectories"))
 
@@ -452,9 +460,12 @@ class AcpClient:
         *,
         mcp_servers: Sequence[Mapping[str, Any]] = (),
         additional_directories: Sequence[str] | None = None,
+        meta: Mapping[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
         params = self._session_params(cwd, mcp_servers, additional_directories, session_id)
+        if meta is not None:
+            params["_meta"] = dict(meta)
         effective_timeout = self._request_timeout if timeout is None else timeout
         return await self.send_request("session/fork", params, timeout=effective_timeout)
 

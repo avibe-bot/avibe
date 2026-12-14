@@ -112,6 +112,16 @@ def resolve_antigravity_cli_path(raw_cli_path: str | None) -> str:
     return _normalize_explicit_cli_path(selected)
 
 
+def agy_version_at_least(version: object, minimum: str) -> bool:
+    """Treat unknown CLI builds as legacy when negotiating versioned extensions."""
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        return Version(str(version)) >= Version(minimum)
+    except InvalidVersion:
+        return False
+
+
 def antigravity_acp_command(
     binary: str, *, login: bool = False, execution: bool = False, subagent_name: str | None = None,
 ) -> list[str]:

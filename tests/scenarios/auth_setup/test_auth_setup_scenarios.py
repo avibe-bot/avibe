@@ -7263,7 +7263,8 @@ def test_antigravity_auth_settings_and_passive_status_closed_loop(monkeypatch, t
     ScenarioExpect.step_history(runner, [name for name, _ in steps])
 
 
-def test_antigravity_auth_error_recovery_and_explicit_probe_closed_loop(monkeypatch, tmp_path):
+@pytest.mark.parametrize("version", ["1.5.27", "1.5.28"])
+def test_antigravity_auth_error_recovery_and_explicit_probe_closed_loop(monkeypatch, tmp_path, version):
     """Scenario: AUTH-SETUP-931 — recovery, probe, manual-link Web re-login, callback URL and catalog cutover."""
     from tests.helpers.antigravity_harness import FakeAgyAuthFixture
     from modules.im import MessageContext
@@ -7371,13 +7372,22 @@ def test_antigravity_auth_error_recovery_and_explicit_probe_closed_loop(monkeypa
         process.stdin = SimpleNamespace(
             is_closing=lambda: False, write=accept_code, drain=AsyncMock(),
         )
-        # AUTH-SETUP-931: pipes alone do not suppress agy's browser opener.
+        from vibe import cli_health
+
+        monkeypatch.setattr(cli_health, "probe_cli", AsyncMock(return_value=cli_health.CliHealth(
+            True, str(fake_agy.binary), "ok", version=version,
+        )))
+        # AUTH-SETUP-931: both versions must present a link without opening the system browser.
         async def launch(*command, **kwargs):
-            assert command == (str(fake_agy.binary), "acp", "--login", "--disable-telemetry")
+            if version == "1.5.28":
+                assert command == (str(fake_agy.binary), "login", "--no-browser")
+                assert "avibe-agy-login-" not in kwargs["env"]["PATH"]
+            else:
+                assert command == (str(fake_agy.binary), "acp", "--login", "--disable-telemetry")
             assert kwargs["stdin"] == asyncio.subprocess.PIPE
             assert kwargs["stdout"] == asyncio.subprocess.PIPE
             assert kwargs["stderr"] == asyncio.subprocess.STDOUT
-            if os.name != "nt":
+            if version == "1.5.27" and os.name != "nt":
                 from pathlib import Path
                 directory = Path(kwargs["env"]["PATH"].split(os.pathsep)[0])
                 assert directory.name.startswith("avibe-agy-login-")

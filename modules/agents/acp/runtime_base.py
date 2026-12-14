@@ -12,6 +12,7 @@ import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -163,46 +164,57 @@ class AcpRuntimeBase(BaseAgent):
         input_metadata: AgentInputMetadata | None,
         *,
         supports_images: bool,
+        supports_audio: bool = False,
+        supports_media_resources: bool = False,
     ) -> list[dict[str, Any]]:
-        image_blocks: list[dict[str, Any]] = []
+        media_blocks: list[dict[str, Any]] = []
         text_files = []
+        # agy rejects oversized media at session/prompt. Keep larger files as references.
+        remaining = 20 * 1024 * 1024
 
         for attachment in request.files or ():
-            mimetype = str(attachment.mimetype or "").strip()
-            if supports_images and mimetype.startswith("image/"):
-                raw_bytes: bytes | None = None
-                if isinstance(attachment.content, (bytes, bytearray)) and attachment.content:
-                    raw_bytes = bytes(attachment.content)
-                elif attachment.local_path:
+            mime = (attachment.mimetype or "").partition(";")[0].strip().lower()
+            if supports_images and mime.startswith("image/"):
+                kind = "image"
+            elif supports_audio and mime.startswith("audio/"):
+                kind = "audio"
+            elif supports_media_resources and (mime.startswith("video/") or mime == "application/pdf"):
+                kind = "resource"
+            else:
+                text_files.append(attachment)
+                continue
+
+            raw = attachment.content
+            if attachment.local_path:
+                try:
+                    require_non_database_file(attachment.local_path)
+                except OSError:
+                    continue  # Never forward a refused path as a textual reference either.
+                if not raw:
                     try:
-                        require_non_database_file(attachment.local_path)
+                        with Path(attachment.local_path).open("rb") as stream:
+                            raw = stream.read() if kind == "image" else stream.read(remaining + 1)
                     except OSError:
-                        continue  # Do not forward a refused attachment as a textual path either.
-                    try:
-                        raw_bytes = Path(attachment.local_path).read_bytes()
-                    except OSError as exc:
-                        logger.debug(
-                            "Failed to read image attachment %s for ACP block; falling back to path reference: %s",
-                            attachment.local_path,
-                            exc,
-                        )
-                if raw_bytes is not None:
-                    image_blocks.append(
-                        {
-                            "type": "image",
-                            "data": base64.b64encode(raw_bytes).decode("ascii"),
-                            "mimeType": mimetype,
-                        }
-                    )
-                    continue
-            text_files.append(attachment)
+                        raw = None
+            if not raw or (kind != "image" and len(raw) > remaining):
+                text_files.append(attachment)
+                continue
+            if kind != "image":
+                remaining -= len(raw)
+            data = base64.b64encode(raw).decode("ascii")
+            if kind == "resource":
+                name = quote(Path(attachment.name).name, safe="")
+                uri = f"attachment:///{len(media_blocks)}/{name}"
+                media_blocks.append({"type": kind, "resource": {"uri": uri, "mimeType": mime, "blob": data}})
+            else:
+                media_blocks.append({"type": kind, "data": data, "mimeType": mime})
 
         prompt_text = message_with_files(request.message, text_files or None)
         prompt_text = self.render_input(prompt_text, input_metadata)
         blocks: list[dict[str, Any]] = []
-        if prompt_text or not image_blocks:
+        if prompt_text or not media_blocks:
             blocks.append({"type": "text", "text": prompt_text})
-        blocks.extend(image_blocks)
+        blocks.extend(media_blocks)
         return blocks
 
     def runtime_turn_keys(self) -> set[str]:

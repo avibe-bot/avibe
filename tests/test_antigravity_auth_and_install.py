@@ -824,7 +824,8 @@ async def test_login_opener_shims_are_private_and_retired_with_flow(
     if ending == "launch_failed":
         failed = await service.start_web_setup("antigravity", auth_method="oauth-personal")
         assert failed.state == "failed" and failed.error == "fixture launch failure"
-        directory = Path(launches[0][1]["PATH"].split(os.pathsep)[0])
+        login_env = next(env for args, env in launches if "--login" in args)
+        directory = Path(login_env["PATH"].split(os.pathsep)[0])
         assert directory.name.startswith("avibe-agy-login-") and not directory.exists()
         return
 

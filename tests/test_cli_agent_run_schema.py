@@ -1268,6 +1268,35 @@ def test_agent_run_fork_session_reserves_new_session_and_persists_metadata(tmp_p
     assert row["session_anchor"] == payload["run"]["session_id"]
 
 
+def test_agent_run_earlier_antigravity_result_survives_controller_admission(tmp_path, capsys):
+    # CLI and controller have separate argument schemas. Losing the flag forks the latest turn.
+    from storage import messages_service
+    from storage.db import create_sqlite_engine
+    from tests.helpers.antigravity_harness import seed_fork_source_session
+
+    db_path, scope, source = seed_fork_source_session(
+        tmp_path, native_id="proj_agy_cli", worker_name="agy-cli", native_session_id="native", messages=[],
+    )
+    engine = create_sqlite_engine(db_path)
+    try:
+        with engine.begin() as conn:
+            for text in ("earlier", "later"):
+                row = messages_service.append(
+                    conn, scope_id=scope, session_id=source, platform="avibe", author="agent",
+                    message_type="result", text=text,
+                )
+                if text == "earlier":
+                    earlier = row["id"]
+    finally:
+        engine.dispose()
+    store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
+    args = _parse_agent_run(["--fork-session", source, "--fork-after-message", earlier, "--message", "branch"])
+    with patch("vibe.cli._task_request_store", return_value=store):
+        assert cli.cmd_agent_run(args) == 0
+    run = store.get_run(json.loads(capsys.readouterr().out)["run"]["id"])
+    assert run["metadata"]["session_fork"]["source_message_id"] == earlier
+
+
 def test_agent_run_fork_self_uses_caller_session_and_inherits_scope(tmp_path: Path, capsys) -> None:
     from sqlalchemy import select
 

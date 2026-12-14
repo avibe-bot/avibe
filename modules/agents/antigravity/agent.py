@@ -75,6 +75,7 @@ from modules.agents.acp import (
 from modules.agents.acp.runtime_base import AcpRuntimeBase
 from modules.agents.acp.permissions import managed_permission_response
 from modules.agents.antigravity.auth import (
+    agy_version_at_least,
     antigravity_acp_command,
     authenticate_antigravity_client,
     build_antigravity_auth_env,
@@ -230,6 +231,7 @@ class _ActiveTurn:
     native_session_id: str
     turn_id: str
     started_at: float
+    reply_message_id: str | None = None
     reply_chunks: list[str] = field(default_factory=list)
     thought_chunks: list[str] = field(default_factory=list)
     tool_calls: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -726,14 +728,16 @@ class AntigravityAgent(AcpRuntimeBase):
                 else:
                     resp = None
                     if pending_fork is not None and client.supports_fork:
-                        can_native_fork = await asyncio.to_thread(
-                            can_use_native_tip_fork,
-                            pending_fork,
-                        )
+                        # Older servers accept but ignore fork metadata and copy the entire tip.
+                        step = pending_fork.get("antigravity_message_id")
+                        if step:
+                            can_native_fork = agy_version_at_least(client.agent_info.get("version"), "1.5.28")
+                        else:
+                            can_native_fork = await asyncio.to_thread(can_use_native_tip_fork, pending_fork)
                         if not can_native_fork:
                             logger.info(
                                 "Skipping native Antigravity session/fork for %s because source %s "
-                                "advanced past reserved boundary %s; falling back to bounded summary handoff",
+                                "cannot be forked at boundary %s; falling back to bounded summary handoff",
                                 agent_session_id or runtime_key,
                                 pending_fork.get("source_session_id"),
                                 pending_fork.get("source_message_id"),
@@ -745,10 +749,11 @@ class AntigravityAgent(AcpRuntimeBase):
                                     request.working_path,
                                     mcp_servers=(),
                                     additional_directories=add_dirs,
+                                    meta={"jetbrains": {"air": {"fork": {"messageId": step}}}} if step else None,
                                 )
                                 fork_handoff_mode = FORK_HANDOFF_MODE_NATIVE
                             except AcpRpcError as exc:
-                                if exc.code != JSONRPC_METHOD_NOT_FOUND:
+                                if exc.code != JSONRPC_METHOD_NOT_FOUND and not (step and exc.code == -32602):
                                     raise
                                 resp = None
 
@@ -926,6 +931,9 @@ class AntigravityAgent(AcpRuntimeBase):
         if turn.cancelled and not isinstance(update, AcpMessageChunkUpdate):
             return
 
+        if isinstance(update, AcpMessageChunkUpdate):
+            step = update.raw.get("messageId")
+            turn.reply_message_id = step.strip() if isinstance(step, str) else None
         turn.prompt_accepted = True
         session.last_activity = time.monotonic()
 
@@ -1058,9 +1066,16 @@ class AntigravityAgent(AcpRuntimeBase):
             await self._settle_turn_failure(session, turn, turn.request, RuntimeError(error_message))
             return
         turn.settled = True
+        output = terminal_output_for(turn.request)
+        if turn.reply_message_id:
+            output = replace(output, metadata={
+                **output.metadata,
+                "antigravity_step": {"session": turn.native_session_id, "message": turn.reply_message_id},
+            })
         await self.emit_result_message(
             turn.request.context,
             final_text,
+            output=output,
             subtype="success",
             started_at=turn.started_at,
             request=turn.request,
@@ -1181,6 +1196,17 @@ class AntigravityAgent(AcpRuntimeBase):
             ):
                 session.current_effort = observed_effort
 
+    async def _prompt_blocks(
+        self, client: AcpClient, request: AgentRequest, input_metadata: AgentInputMetadata | None,
+    ) -> list[dict[str, Any]]:
+        # Older agy advertised embeddedContext before it accepted video and PDF alongside audio.
+        return await asyncio.to_thread(
+            self._build_prompt_blocks_sync, request, input_metadata,
+            supports_images=client.supports_images,
+            supports_audio=client.supports_audio,
+            supports_media_resources=client.supports_audio and client.supports_embedded_context,
+        )
+
     async def handle_message(self, request: AgentRequest) -> None:
         if self._shutting_down or getattr(self.antigravity_config, "enabled", True) is False:
             await self._refuse_disabled_turn(request)
@@ -1285,12 +1311,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 input_metadata = replace(input_metadata, handoff=handoff_text)
                 delivering_fork_handoff = True
 
-        prompt_blocks = await asyncio.to_thread(
-            self._build_prompt_blocks_sync,
-            request,
-            input_metadata,
-            supports_images=session.client.supports_images,
-        )
+        prompt_blocks = await self._prompt_blocks(session.client, request, input_metadata)
 
         now = time.monotonic()
         turn = _ActiveTurn(
@@ -1644,13 +1665,9 @@ class AntigravityAgent(AcpRuntimeBase):
         if not request.attempt_id:
             return steer_result(SteerOutcome.REFUSED, reason="missing_attempt_identity", backend=self.name)
         session, turn = live
-        # Use exactly the normal input renderer, including file references and image blocks.
         steered_request = replace(turn.request, message=request.text, user_message=request.text, files=list(request.files))
         try:
-            blocks = await asyncio.to_thread(
-                self._build_prompt_blocks_sync, steered_request, request.input_metadata,
-                supports_images=session.client.supports_images,
-            )
+            blocks = await self._prompt_blocks(session.client, steered_request, request.input_metadata)
         except Exception:
             return steer_result(SteerOutcome.REFUSED, reason="unsupported_content", backend=self.name)
         async with turn.steer_lock:

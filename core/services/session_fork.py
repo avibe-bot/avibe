@@ -94,6 +94,7 @@ class SessionForkSpec:
     source_message_id: Optional[str] = None
     trim_latest_running_turn: bool = False
     native_turn_started: bool = False
+    antigravity_message_id: Optional[str] = None
     opencode_fork_message_id: Optional[str] = None
     opencode_fork_empty_history: bool = False
     opencode_boundary_from_active_run: bool = False
@@ -110,6 +111,8 @@ class SessionForkSpec:
             metadata["trim_latest_running_turn"] = True
         if self.native_turn_started:
             metadata["native_turn_started"] = True
+        if self.antigravity_message_id:
+            metadata["antigravity_message_id"] = self.antigravity_message_id
         if self.opencode_fork_message_id:
             metadata["opencode_fork_message_id"] = self.opencode_fork_message_id
         if self.opencode_fork_empty_history:
@@ -197,6 +200,7 @@ def reserve_forked_session(
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     self_fork: bool = False,
     as_of: Optional[int] = None,
+    after_message_id: Optional[str] = None,
 ) -> SessionForkResult:
     """Copy an existing Agent Session row into a new pending fork target.
 
@@ -213,7 +217,8 @@ def reserve_forked_session(
     largest settled point, keeping that Turn's input and finished steps.
     ``as_of`` is internal, for system mechanisms: a settled Vibey point. No
     product surface passes it. Native backends fork by their own existing
-    logic and ignore ``self_fork``; they refuse ``as_of``.
+    logic and ignore ``self_fork``; they refuse ``as_of``. Antigravity accepts
+    ``after_message_id`` for a specific result in the authorized source.
     """
 
     context = require_instance_role(authorization_context, "member")
@@ -309,6 +314,15 @@ def reserve_forked_session(
                     )
                     effective_native_turn_started = True
             source_message_id = source_anchor.message_id
+            antigravity_message_id = None
+            if after_message_id is not None:
+                if source_backend != "antigravity":
+                    raise SessionForkError("--fork-after-message requires an Antigravity source Session")
+                source_message_id = after_message_id.strip()
+            if source_backend == "antigravity":
+                antigravity_message_id = _antigravity_fork_step(
+                    conn, source_session_id, source_native, source_message_id, explicit=after_message_id is not None,
+                )
             if agent_name:
                 # The fork will RUN AS this Agent, so selecting it needs use
                 # access to that exact resource — being enabled is not the same
@@ -384,6 +398,9 @@ def reserve_forked_session(
             target_title = _forked_session_title(source_title, title_lang)
 
             metadata = _load_metadata(row["metadata_json"])
+            metadata.pop("fork_antigravity_message_id", None)
+            if antigravity_message_id:
+                metadata["fork_antigravity_message_id"] = antigravity_message_id
             metadata.pop("fork_opencode_message_id", None)
             metadata.pop("fork_opencode_fork_empty_history", None)
             metadata.pop("fork_opencode_boundary_from_active_run", None)
@@ -501,6 +518,7 @@ def reserve_forked_session(
             source_message_id=source_message_id,
             trim_latest_running_turn=effective_trim_latest_running_turn,
             native_turn_started=effective_native_turn_started,
+            antigravity_message_id=antigravity_message_id,
             opencode_fork_message_id=opencode_fork_message_id,
             opencode_fork_empty_history=opencode_fork_empty_history,
             opencode_boundary_from_active_run=opencode_boundary_from_active_run,
@@ -540,6 +558,8 @@ def fork_metadata_from_request(metadata: dict[str, Any] | None) -> dict[str, Any
         result["trim_latest_running_turn"] = True
     if bool(fork.get("native_turn_started")):
         result["native_turn_started"] = True
+    if step := _clean_optional(fork.get("antigravity_message_id")):
+        result["antigravity_message_id"] = step
     opencode_message = _clean_optional(fork.get("opencode_fork_message_id"))
     if opencode_message:
         result["opencode_fork_message_id"] = opencode_message
@@ -572,6 +592,8 @@ def fork_metadata_from_session_metadata(metadata: dict[str, Any] | None) -> dict
         result["trim_latest_running_turn"] = True
     if bool(metadata.get("fork_native_turn_started")):
         result["native_turn_started"] = True
+    if step := _clean_optional(metadata.get("fork_antigravity_message_id")):
+        result["antigravity_message_id"] = step
     opencode_message = _clean_optional(metadata.get("fork_opencode_message_id"))
     if opencode_message:
         result["opencode_fork_message_id"] = opencode_message
@@ -1165,6 +1187,31 @@ def _emitted_micros(row_id: Any, timestamp: datetime) -> int:
 
 def _forked_session_title(source_title: str, lang: str = "en") -> str:
     return t("fork.title", lang, title=source_title) if source_title else t("fork.titleUntitled", lang)
+
+
+def _antigravity_fork_step(
+    conn: Any, session_id: str, native_session_id: str, message_id: Optional[str], *, explicit: bool,
+) -> Optional[str]:
+    """Step ids are local to one native conversation. Older replies only have a transcript boundary."""
+    from sqlalchemy import select
+
+    from storage.models import messages
+
+    row = conn.execute(
+        select(messages.c.metadata_json).where(
+            messages.c.session_id == session_id, messages.c.id == message_id,
+            messages.c.author == "agent", messages.c.type == "result",
+        )
+    ).first()
+    metadata = _load_metadata(row[0]) if row else {}
+    if not row or metadata.get("detached"):
+        if explicit:
+            raise SessionForkError("--fork-after-message needs an agent result ID from the source Session")
+        return None
+    step = metadata.get("antigravity_step")
+    if isinstance(step, dict) and step.get("session") == native_session_id:
+        return _clean_optional(step.get("message"))
+    return None
 
 
 def _latest_source_message_anchor(conn: Any, source_session_id: str) -> SourceMessageAnchor:

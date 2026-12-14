@@ -663,6 +663,11 @@ def _validate_run_session_policy(args, *, help_command: str) -> str:
             hint="Use --project to place a new Session in a named Project, or use one of the lower-level scope options.",
             help_command=help_command,
         )
+    if getattr(args, "fork_after_message", None) is not None and not fork_session:
+        raise cli.TaskCliError(
+            "--fork-after-message requires --fork-session", code="conflicting_session_policy",
+            help_command=help_command,
+        )
     if fork_self and fork_session:
         raise cli.TaskCliError(
             "use either --fork-self or --fork-session, not both",
@@ -893,6 +898,7 @@ def _reserve_forked_cli_session(
     visibility: str,
     authorization_context=None,
     self_fork: bool = False,
+    after_message_id: Optional[str] = None,
 ):
     from core.services.session_fork import (
         SESSION_AGENT_UNAVAILABLE_CODE,
@@ -913,6 +919,7 @@ def _reserve_forked_cli_session(
             db_path=cli.paths.get_sqlite_state_path(),
             authorization_context=authorization_context,
             self_fork=self_fork,
+            after_message_id=after_message_id,
         )
     except SessionForkError as exc:
         if exc.code == SESSION_AGENT_UNAVAILABLE_CODE:
@@ -990,6 +997,9 @@ def cmd_agent_run(args):
         if enabled
     )
     arguments = dict(vars(args))
+    # Older controllers reject unknown keys even when null. Preserve ordinary runs across upgrades.
+    if arguments.get("fork_after_message") is None:
+        arguments.pop("fork_after_message", None)
     if arguments.get("message_file") is not None:
         # /dev/stdin and /dev/fd/N name this process's descriptors, not the
         # service's. Materialize here, but let service admission (and Bot target
@@ -1189,6 +1199,7 @@ def _enqueue_agent_run(
                 # Only --fork-self, which resolves the source from AVIBE_SESSION_ID, is the Agent's own fork
                 # from inside its live Turn; --fork-session is a user's fork even when it names that Session.
                 self_fork=bool(getattr(args, "fork_self", False)),
+                after_message_id=getattr(args, "fork_after_message", None),
             )
             session_id = fork_result.session_id
             reserved_session_id = session_id
