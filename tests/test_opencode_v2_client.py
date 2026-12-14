@@ -2138,3 +2138,319 @@ def test_v2_uncheckpointed_imported_history_establishes_bounded_baseline_across_
     assert added_polls == []
     assert aborts == []
     assert any("baseline" in f.lower() for f in failures)
+
+
+def test_v2_prepare_turn_controls_writes_system_prompt_off_event_loop(tmp_path, monkeypatch):
+    """Contract: Per-turn system prompt persistence and cleanup run off the controller asyncio loop.
+
+    Regression: Synchronous write_atomic (with file+dir fsync) inside _prepare_turn_controls blocked the controller loop.
+    Gap: Existing turn control tests checked file contents but never asserted off-loop thread execution.
+    """
+    import hashlib
+    import threading
+
+    import modules.agents.opencode.v2_client as v2_mod
+
+    ready_dir = tmp_path / "ready"
+    client = OpenCodeV2ServerClient(
+        "http://127.0.0.1:1",
+        auth_secret="test-secret",
+        plugin_ready_dir=ready_dir,
+    )
+    loop_thread_ids: list[int] = []
+    write_thread_ids: list[int] = []
+    orig_write_atomic = v2_mod.write_atomic
+
+    def _recording_write_atomic(path, content, **kwargs):
+        write_thread_ids.append(threading.get_ident())
+        return orig_write_atomic(path, content, **kwargs)
+
+    monkeypatch.setattr(v2_mod, "write_atomic", _recording_write_atomic)
+
+    async def _run():
+        loop_thread_ids.append(threading.get_ident())
+        await client._prepare_turn_controls(
+            "ses_offloop",
+            str(tmp_path),
+            agent=None,
+            model=None,
+            reasoning_effort=None,
+            system="You are helpful.",
+        )
+        expected_path = ready_dir / f"sys_{hashlib.sha256(b'ses_offloop').hexdigest()}.txt"
+        assert expected_path.read_text(encoding="utf-8") == "You are helpful."
+        await client._prepare_turn_controls(
+            "ses_offloop",
+            str(tmp_path),
+            agent=None,
+            model=None,
+            reasoning_effort=None,
+            system=None,
+        )
+        assert not expected_path.exists()
+
+    asyncio.run(_run())
+    assert len(write_thread_ids) == 1
+    assert write_thread_ids[0] != loop_thread_ids[0]
+
+
+def test_v2_wait_for_migration_rejects_failures_retries_transient_and_allows_404(monkeypatch):
+    """Contract: wait_for_migration queries /api/experimental/migration/v1, allows 404, retries transient 5xx, and fails closed on errors/malformed responses.
+
+    Regression: 503 returned a sanitized string payload, and `not isinstance(payload, dict)` treated it as ready instead of retrying/failing.
+    Gap: Existing tests stubbed wait_for_migration directly and never exercised HTTP error/malformed status handling.
+    """
+    import modules.agents.opencode.v2_client as v2_mod
+
+    monkeypatch.setattr(v2_mod, "_MIGRATION_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(v2_mod, "_MIGRATION_WAIT_TIMEOUT_SECONDS", 0.12)
+
+    responses: list[tuple[int, str, str]] = []
+    seen_paths: list[str] = []
+
+    async def _handle_migration(request: web.Request) -> web.Response:
+        seen_paths.append(request.path)
+        status, content_type, body = responses.pop(0)
+        return web.Response(status=status, content_type=content_type, text=body)
+
+    async def _run():
+        app = web.Application()
+        app.router.add_get("/api/experimental/migration/v1", _handle_migration)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        client = OpenCodeV2ServerClient(f"http://127.0.0.1:{port}", auth_secret="test-secret")
+        try:
+            # 1) Transient 503 followed by running -> completed succeeds.
+            responses[:] = [
+                (503, "text/plain", "temporarily unavailable"),
+                (200, "application/json", json.dumps({"status": "running"})),
+                (200, "application/json", json.dumps({"status": "completed"})),
+            ]
+            await client.wait_for_migration()
+            assert seen_paths == ["/api/experimental/migration/v1"] * 3
+
+            # 2) Persistent 503 past deadline raises migration_unavailable (never silent success).
+            responses[:] = [(503, "text/plain", "down")] * 50
+            with pytest.raises(OpenCodeHistoryContinuityError) as exc_503:
+                await client.wait_for_migration()
+            assert exc_503.value.reason == "migration_unavailable"
+
+            # 3) Non-transient 403 raises migration_unavailable immediately.
+            responses[:] = [(403, "application/json", json.dumps({"error": "forbidden"}))]
+            with pytest.raises(OpenCodeHistoryContinuityError) as exc_403:
+                await client.wait_for_migration()
+            assert exc_403.value.reason == "migration_unavailable"
+
+            # 4) Malformed 200 HTML/non-dict raises migration_unavailable.
+            responses[:] = [(200, "text/html", "<html>not json</html>")]
+            with pytest.raises(OpenCodeHistoryContinuityError) as exc_html:
+                await client.wait_for_migration()
+            assert exc_html.value.reason == "migration_unavailable"
+
+            # 5) Explicit 404 compatibility exception still returns normally.
+            responses[:] = [(404, "application/json", json.dumps({"error": "not found"}))]
+            await client.wait_for_migration()
+
+            # 6) Explicit migration error fails loudly.
+            responses[:] = [(200, "application/json", json.dumps({"status": "error", "error": "boom"}))]
+            with pytest.raises(OpenCodeHistoryContinuityError) as exc_err:
+                await client.wait_for_migration()
+            assert exc_err.value.reason == "migration_failed"
+        finally:
+            await client.close_http_session()
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_opencode_native_auth_is_protocol_scoped_across_settings_options_and_readiness(
+    tmp_path, monkeypatch
+):
+    """Contract: V2 Settings, Options, and Readiness use V2 connections/SQLite only and ignore stale V1 auth.json; V1 uses auth.json only.
+
+    Regression: Legacy auth.json entries leaked into V2 Settings (masking live V2 OAuth and keeping providers configured after V2 disconnect), Options, and Readiness.
+    Gap: Existing V2 auth tests had empty auth.json and did not exercise dual-store or post-disconnect V2 profiles.
+    """
+    import sqlite3
+    import config.v2_compat as v2_compat
+    import modules.agents.opencode.client_manager as oc_client_manager
+    import vibe.api as api
+
+    home = _setup_isolated_home(tmp_path, monkeypatch, "proto_auth_home")
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    auth_path = home / ".local" / "share" / "opencode" / "auth.json"
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    auth_path.write_text(
+        json.dumps({"openai": {"type": "api", "key": "sk-legacy-v1-secret-9999"}}),
+        encoding="utf-8",
+    )
+
+    db_path = home / ".local" / "share" / "opencode" / "opencode.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE credential (id TEXT, integration_id TEXT, connector_id TEXT, method_id TEXT, active INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO credential VALUES ('cred_1', 'openai', 'openai', 'oauth', 1)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    def _make_lease(proto: str, v2_connections: dict):
+        class _FakeServer:
+            protocol = proto
+
+            async def get_available_agents(self, _cwd):
+                return []
+
+            async def get_available_models(self, _cwd, **_kw):
+                return {"providers": [{"id": "openai", "name": "OpenAI", "models": {"gpt-5": {}}}], "default": {}}
+
+            get_native_available_models = get_available_models
+
+            async def get_providers(self):
+                if proto == PROTOCOL_V2:
+                    return {
+                        "all": [{"id": "openai", "name": "OpenAI", "integrationID": "openai"}],
+                        "connected": list(v2_connections),
+                        "connections": v2_connections,
+                    }
+                return {"all": [{"id": "openai", "name": "OpenAI"}], "connected": ["openai"]}
+
+            async def get_provider_auth(self):
+                return {"openai": [{"type": "oauth"}, {"type": "api"}]}
+
+            async def get_default_config(self, _cwd):
+                return {}
+
+        class _Lease:
+            server = _FakeServer()
+
+            async def release(self):
+                return None
+
+        async def _acquire(*_a, **_k):
+            return _Lease()
+
+        return _acquire
+
+    monkeypatch.setattr(api, "_OPENCODE_OPTIONS_CACHE", {})
+    monkeypatch.setattr(api.V2Config, "load", staticmethod(lambda: object()))
+    monkeypatch.setattr(
+        v2_compat,
+        "to_app_config",
+        lambda _cfg: SimpleNamespace(
+            opencode=SimpleNamespace(binary="opencode", port=4096, request_timeout_seconds=10)
+        ),
+    )
+
+    # 1) Dual state on V2: live V2 OAuth wins over stale legacy auth.json api key.
+    v2_oauth_lease = _make_lease(PROTOCOL_V2, {"openai": {"connected": True, "auth_type": "oauth"}})
+    monkeypatch.setattr(api, "_opencode_lease", v2_oauth_lease)
+    monkeypatch.setattr(oc_client_manager, "lease_opencode_server", v2_oauth_lease)
+
+    settings_dual = asyncio.run(api._get_opencode_providers_async())
+    openai_dual = next(p for p in settings_dual["providers"] if p["id"] == "openai")
+    assert openai_dual["configured"] is True
+    assert openai_dual["has_auth"] is True
+    assert openai_dual["active_auth_type"] == "oauth"
+    assert openai_dual["api_key_masked"] is None
+
+    options_dual = asyncio.run(api.opencode_options_async("/tmp/workspace"))
+    assert [p["id"] for p in options_dual["data"]["models"]["providers"]] == ["openai"]
+
+    # 2) Post-disconnect on V2: empty V2 connections + inactive V2 DB ignores stale auth.json.
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE credential SET active = 0")
+        conn.commit()
+    finally:
+        conn.close()
+
+    api._OPENCODE_OPTIONS_CACHE.clear()
+    v2_empty_lease = _make_lease(PROTOCOL_V2, {})
+    monkeypatch.setattr(api, "_opencode_lease", v2_empty_lease)
+    monkeypatch.setattr(oc_client_manager, "lease_opencode_server", v2_empty_lease)
+
+    settings_disconnected = asyncio.run(api._get_opencode_providers_async())
+    openai_disc = next(p for p in settings_disconnected["providers"] if p["id"] == "openai")
+    assert openai_disc["configured"] is False
+    assert openai_disc["has_auth"] is False
+    assert openai_disc["active_auth_type"] is None
+    assert openai_disc["api_key_masked"] is None
+
+    options_disconnected = asyncio.run(api.opencode_options_async("/tmp/workspace"))
+    assert options_disconnected["data"]["models"]["providers"] == []
+
+    # Legacy auth.json is preserved untouched on disk.
+    assert json.loads(auth_path.read_text(encoding="utf-8"))["openai"]["type"] == "api"
+
+    # Readiness check on V2 (dual state -> subscription, disconnected -> none) vs V1 (auth.json -> api_key).
+    from config.v2_config import AgentsConfig, OpenCodeConfig, RuntimeConfig, SlackConfig, V2Config
+    from vibe import internal_client
+
+    cfg = V2Config(
+        mode="self_host",
+        version="v2",
+        slack=SlackConfig(),
+        agents=AgentsConfig(opencode=OpenCodeConfig(enabled=True, cli_path="/fake/opencode")),
+        runtime=RuntimeConfig(default_cwd="."),
+    )
+    cfg.model_hub.agents["opencode"].mode = "direct"
+    detected_version = {"v": "2.0.32"}
+
+    async def _fake_detect_cli_async(_cli_path, _name):
+        return {"found": True, "status": "ok", "version": detected_version["v"]}
+
+    async def _fake_backend_application(_name):
+        return {"status_code": 200, "body": {"ok": True, "state": "applied"}}
+
+    monkeypatch.setattr(api, "load_config", lambda: cfg)
+    monkeypatch.setattr(api, "detect_cli_async", _fake_detect_cli_async)
+    monkeypatch.setattr(internal_client, "backend_application", _fake_backend_application)
+    monkeypatch.setattr("core.backend_restart.pending_native_backends", lambda *_a, **_k: set())
+    monkeypatch.setattr(api, "opencode_permission_status", lambda: {"ok": True, "permission_allowed": True})
+
+    # Re-enable V2 OAuth briefly to verify dual-state Readiness picks V2 subscription over stale V1 api_key.
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE credential SET active = 1")
+        conn.commit()
+    finally:
+        conn.close()
+    readiness_v2_dual = asyncio.run(api.get_backend_connection("opencode"))
+    assert readiness_v2_dual["auth"] == "subscription"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE credential SET active = 0")
+        conn.commit()
+    finally:
+        conn.close()
+    readiness_v2_disc = asyncio.run(api.get_backend_connection("opencode"))
+    assert readiness_v2_disc["auth"] == "none"
+
+    # 3) On V1 (1.19.6), the preserved auth.json still authenticates Settings, Options, and Readiness.
+    api._OPENCODE_OPTIONS_CACHE.clear()
+    v1_lease = _make_lease(PROTOCOL_V1, {})
+    monkeypatch.setattr(api, "_opencode_lease", v1_lease)
+    monkeypatch.setattr(oc_client_manager, "lease_opencode_server", v1_lease)
+    detected_version["v"] = "1.19.6"
+
+    settings_v1 = asyncio.run(api._get_opencode_providers_async())
+    openai_v1 = next(p for p in settings_v1["providers"] if p["id"] == "openai")
+    assert openai_v1["configured"] is True
+    assert openai_v1["has_auth"] is True
+    assert openai_v1["active_auth_type"] == "api"
+    assert openai_v1["api_key_masked"] is not None
+
+    options_v1 = asyncio.run(api.opencode_options_async("/tmp/workspace"))
+    assert [p["id"] for p in options_v1["data"]["models"]["providers"]] == ["openai"]
+
+    readiness_v1 = asyncio.run(api.get_backend_connection("opencode"))
+    assert readiness_v1["auth"] == "api_key"

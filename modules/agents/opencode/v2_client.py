@@ -431,7 +431,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             require_hub = bool(self._active_model_hub_provider_ids())
             deadline = time.monotonic() + min(15.0, float(DIRECTORY_BOOTSTRAP_TIMEOUT))
             while time.monotonic() < deadline:
-                if verify_v2_plugin_ready(
+                if await asyncio.to_thread(
+                    verify_v2_plugin_ready,
                     self._plugin_ready_dir,
                     generation_id=self._v2_generation_id,
                     directories=directories,
@@ -443,24 +444,61 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
 
     async def wait_for_migration(self) -> None:
         deadline = time.monotonic() + _MIGRATION_WAIT_TIMEOUT_SECONDS
+        last_error: Optional[str] = None
         while time.monotonic() < deadline:
-            status_code, payload = await self._request_json(
-                "GET",
-                "/api/migration/v1",
-                timeout=aiohttp.ClientTimeout(total=10),
-                return_status=True,
-            )
-            if status_code == 404 or not isinstance(payload, dict):
+            try:
+                status_code, payload = await self._request_json(
+                    "GET",
+                    "/api/experimental/migration/v1",
+                    timeout=aiohttp.ClientTimeout(total=10),
+                    return_status=True,
+                )
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_error = type(exc).__name__
+                await asyncio.sleep(_MIGRATION_POLL_SECONDS)
+                continue
+            except (RuntimeError, ValueError) as exc:
+                raise OpenCodeHistoryContinuityError(
+                    "migration_unavailable",
+                    f"OpenCode 2.x returned a malformed migration status response: {exc}",
+                ) from exc
+            if status_code == 404:
                 return
-            state = str(payload.get("status") or "").lower()
+            if status_code in (429, 500, 502, 503, 504):
+                last_error = f"HTTP {status_code}"
+                await asyncio.sleep(_MIGRATION_POLL_SECONDS)
+                continue
+            if status_code < 200 or status_code >= 300:
+                raise OpenCodeHistoryContinuityError(
+                    "migration_unavailable",
+                    f"OpenCode 2.x migration status check failed (HTTP {status_code}).",
+                )
+            if not isinstance(payload, dict):
+                raise OpenCodeHistoryContinuityError(
+                    "migration_unavailable",
+                    "OpenCode 2.x returned a malformed migration status response.",
+                )
+            status_obj = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            state = str(status_obj.get("status") or "").strip().lower()
             if state == "completed":
                 return
-            if state == "error":
+            if state in ("error", "failed"):
                 raise OpenCodeHistoryContinuityError(
                     "migration_failed",
                     "OpenCode 2.x failed to migrate V1 session history.",
                 )
-            await asyncio.sleep(_MIGRATION_POLL_SECONDS)
+            if state in ("required", "running", "pending", "in_progress", "migrating"):
+                await asyncio.sleep(_MIGRATION_POLL_SECONDS)
+                continue
+            raise OpenCodeHistoryContinuityError(
+                "migration_unavailable",
+                "OpenCode 2.x returned an unexpected migration status.",
+            )
+        if last_error:
+            raise OpenCodeHistoryContinuityError(
+                "migration_unavailable",
+                f"OpenCode 2.x migration status remained unavailable ({last_error}).",
+            )
         raise OpenCodeHistoryContinuityError(
             "migration_incomplete",
             "OpenCode 2.x did not finish migrating V1 session history in time.",
@@ -484,6 +522,22 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             "POST", f"/api/session/{source_session_id}/fork", directory=directory, json_body=body
         )
         return dict(resp["data"]) if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else dict(resp)
+
+    @staticmethod
+    def _write_session_system_prompt(
+        plugin_ready_dir: Path,
+        session_id: str,
+        system: Optional[str],
+    ) -> None:
+        sys_path = plugin_ready_dir / f"sys_{hashlib.sha256(session_id.encode('utf-8')).hexdigest()}.txt"
+        if system and system.strip():
+            plugin_ready_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_atomic(sys_path, system, mode=0o600)
+        else:
+            try:
+                sys_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     async def _prepare_turn_controls(
         self,
@@ -514,15 +568,12 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 json_body={"model": model_payload},
             )
         if self._plugin_ready_dir is not None:
-            sys_path = self._plugin_ready_dir / f"sys_{hashlib.sha256(session_id.encode('utf-8')).hexdigest()}.txt"
-            if system and system.strip():
-                self._plugin_ready_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                write_atomic(sys_path, system, mode=0o600)
-            else:
-                try:
-                    sys_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            await asyncio.to_thread(
+                self._write_session_system_prompt,
+                self._plugin_ready_dir,
+                session_id,
+                system,
+            )
 
     async def _send_prompt(
         self,
