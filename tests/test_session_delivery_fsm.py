@@ -5083,20 +5083,19 @@ def test_second_unknown_start_retires_delivery_and_unblocks_fifo(managers, recov
     assert settlements == [([run_id], "no_terminal_result")]
 
 
-def test_exact_missing_start_attempt_requeues_only_its_own_delivery(managers) -> None:
+@pytest.mark.anyio
+async def test_exact_missing_start_attempt_requeues_only_its_own_delivery(managers) -> None:
     manager, _other, engine, _engine_b, _starts = managers
-    admitted = asyncio.run(
-        manager.deliver(
-            DeliveryRequest(session_id="ses_fsm", priority="p3", content="retry exact"),
-            context=_context(),
-        )
+    admitted = await manager.deliver(
+        DeliveryRequest(session_id="ses_fsm", priority="p3", content="retry exact"),
+        context=_context(),
     )
     with engine.connect() as conn:
         turn = delivery_store.get_turn(conn, str(admitted.turn_id))
     assert turn is not None
     attempt_id = str(turn["start_attempt_id"])
 
-    assert not manager.reconcile_start_attempt_not_written(
+    assert not await manager.reconcile_start_attempt_not_written(
         str(admitted.turn_id),
         "different-attempt",
         backend="opencode",
@@ -5105,7 +5104,7 @@ def test_exact_missing_start_attempt_requeues_only_its_own_delivery(managers) ->
         still_starting = delivery_store.get_turn(conn, str(admitted.turn_id))
     assert still_starting is not None and still_starting["state"] == "starting"
 
-    assert manager.reconcile_start_attempt_not_written(
+    assert await manager.reconcile_start_attempt_not_written(
         str(admitted.turn_id),
         attempt_id,
         backend="opencode",
@@ -5121,7 +5120,7 @@ def test_exact_missing_start_attempt_requeues_only_its_own_delivery(managers) ->
 async def test_permanent_start_rejection_retires_delivery_without_retry(managers) -> None:
     """MESSAGE-DELIVERY-020: Permanent native start rejection retires one Delivery and unblocks FIFO."""
 
-    manager, _other, engine, _engine_b, starts = managers
+    manager, _other, engine, engine_b, starts = managers
     admitted = await manager.deliver(
         DeliveryRequest(session_id="ses_fsm", priority="p3", content="invalid payload"),
         context=_context(),
@@ -5135,17 +5134,28 @@ async def test_permanent_start_rejection_retires_delivery_without_retry(managers
     assert turn is not None
     attempt_id = str(turn["start_attempt_id"])
 
-    assert manager.settle_start_attempt_invalid_input(
-        str(admitted.turn_id),
-        attempt_id,
-        backend="opencode",
-    )
+    # The terminal writer may resume FIFO before its async caller wakes. Check
+    # the actual ordering boundary: no dispatch while the commit is blocked.
+    with engine_b.connect() as blocker:
+        blocker.exec_driver_sql("BEGIN IMMEDIATE")
+        rejection = asyncio.create_task(manager.reconcile_start_attempt_not_written(
+            str(admitted.turn_id), attempt_id, backend="opencode", invalid_input=True,
+        ))
+
+        async def pending_commit():
+            while str(admitted.turn_id) not in manager._pending_terminals:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(pending_commit(), timeout=2)
+        assert len(starts) == 1
+        assert _row(engine, str(following.delivery_id))["state"] == "queued"
+        blocker.rollback()
+    assert await rejection
     delivery = _row(engine, str(admitted.delivery_id))
     assert delivery["state"] == "retired"
     history = json.loads(delivery["delivery_history_json"])["events"]
     assert history[-1]["outcome"] == "invalid_input"
     assert _row(engine, str(following.delivery_id))["state"] == "claimed"
-    assert len(starts) == 1
     with engine.connect() as conn:
         terminal = delivery_store.get_turn(conn, str(admitted.turn_id))
         assert delivery_store.claimable_fifo_head(conn, "ses_fsm") is None
@@ -5154,7 +5164,7 @@ async def test_permanent_start_rejection_retires_delivery_without_retry(managers
 
     await asyncio.sleep(0)
     assert _row(engine, str(following.delivery_id))["state"] == "claimed"
-    assert starts[-1][1] == "continue FIFO"
+    assert [text for _, text in starts] == ["invalid payload", "continue FIFO"]
 
 
 def test_pre_dispatch_hydration_failure_is_definitively_recoverable(managers) -> None:
@@ -5844,7 +5854,7 @@ async def test_send_now_no_write_preserves_existing_retry_hold(managers, permane
         if outcome == "native_start_attempt_absent":
             with engine.connect() as conn:
                 turn = delivery_store.get_turn(conn, starts[-1][0])
-            assert manager.reconcile_start_attempt_not_written(
+            assert await manager.reconcile_start_attempt_not_written(
                 turn["id"], turn["start_attempt_id"], backend="codex",
             )
         else:
@@ -10230,7 +10240,7 @@ async def test_pending_terminal_evidence_survives_timeout_and_competing_terminal
         with engine.connect() as conn:
             attempt_id = delivery_store.get_turn(conn, turn_id)["start_attempt_id"]
         assert attempt_id
-        assert not manager.reconcile_start_attempt_not_written(turn_id, attempt_id, backend="codex")
+        assert not await manager.reconcile_start_attempt_not_written(turn_id, attempt_id, backend="codex")
     elif competitor == "refresh":
         await manager.release_for_backend_refresh(backend="codex", base_session_ids={"ses_fsm"})
     else:

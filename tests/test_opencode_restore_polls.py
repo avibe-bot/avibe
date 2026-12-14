@@ -775,7 +775,7 @@ def test_restore_reconciles_definitive_missing_start_attempt() -> None:
     agent._test_server.status = {"type": "idle"}
     reconciled: list[tuple[str, str, str]] = []
 
-    def _reconcile(turn_id: str, attempt_id: str, *, backend: str) -> bool:
+    async def _reconcile(turn_id: str, attempt_id: str, *, backend: str) -> bool:
         reconciled.append((turn_id, attempt_id, backend))
         return True
 

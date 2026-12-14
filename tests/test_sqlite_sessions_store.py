@@ -86,6 +86,29 @@ def test_sessions_store_uses_sqlite_without_rewriting_legacy_json(tmp_path: Path
         reloaded.close()
 
 
+def test_poll_progress_reads_only_persisted_polls(tmp_path: Path, monkeypatch) -> None:
+    """A worker refreshing tool progress must not reload unrelated controller state.
+
+    Existing external-write tests explicitly reload first, hiding a full-state
+    refresh on the polling path and replacement of the controller's live cache.
+    """
+    store = SessionsStore(tmp_path / "sessions.json")
+    external = SQLiteSessionsService(tmp_path / "vibe.sqlite")
+    try:
+        external.upsert_active_poll(ActivePollInfo(
+            opencode_session_id="oc-external", base_session_id="base", channel_id="C1",
+            thread_id="t1", settings_key="C1", working_path="/repo", platform="slack",
+        ))
+        monkeypatch.setattr(store, "load", lambda: pytest.fail("poll read reloaded all session state"))
+        SessionsFacade(store).update_active_poll_state("oc-external", seen_tool_calls=["one"])
+        assert store.get_all_active_polls()["oc-external"].seen_tool_calls == ["one"]
+        external.delete_active_poll("oc-external")
+        assert store.get_active_poll("oc-external") is None
+    finally:
+        external.close()
+        store.close()
+
+
 def test_sessions_store_reloads_external_sqlite_writes(tmp_path: Path) -> None:
     sessions_path = tmp_path / "sessions.json"
     store = SessionsStore(sessions_path)

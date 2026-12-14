@@ -397,7 +397,7 @@ class OpenCodeRuntime:
                 ),
                 key=lambda item: item.started_at,
             )
-            durable = self._durable_polls()
+            durable = await self._durable_polls()
             serving = next(
                 (
                     generation
@@ -430,12 +430,12 @@ class OpenCodeRuntime:
                     self._hold_lease(lease_id, binding, min(expires_at - now, MAX_LEASE_SECONDS))
             self._adopted = True
 
-    def _durable_polls(self) -> Optional[Mapping[str, Optional[str]]]:
+    async def _durable_polls(self) -> Optional[Mapping[str, Optional[str]]]:
         provider = self.durable_poll_generations
         if provider is None:
             return None
         try:
-            return provider()
+            return await asyncio.to_thread(provider)
         except Exception:
             logger.warning("Could not read durable OpenCode polls to reconcile run markers", exc_info=True)
             return None
@@ -674,7 +674,7 @@ class OpenCodeRuntime:
                 # A run marker that no durable poll backs, left by an adoption
                 # that could not read the durable polls, keeps the process only
                 # until a later sweep's retry of that reconciliation succeeds.
-                await self._reconcile_run_markers(generation, self._durable_polls())
+                await self._reconcile_run_markers(generation, await self._durable_polls())
                 if not generation.is_drained():
                     return False
             # An Activity outlives its turn, so no binding names it any longer.

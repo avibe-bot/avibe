@@ -165,7 +165,7 @@ def _build_restore_harness(
             fail_restored_backend_turn_async=AsyncMock(
                 side_effect=lambda *a, **k: fail_turn_calls.append((a, k)) or True
             ),
-            reconcile_start_attempt_not_written=lambda *a, **k: not_written_calls.append((a, k)) or True,
+            reconcile_start_attempt_not_written=AsyncMock(side_effect=lambda *a, **k: not_written_calls.append((a, k)) or True),
         ),
         set_agent_status=lambda *_a, **_k: None,
         agent_service=SimpleNamespace(agents={"opencode": agent}, _turn_gates={}),
@@ -1256,11 +1256,13 @@ def test_f3_read_durable_turn_status_runs_schema_check_off_event_loop() -> None:
     assert ticks == 4
 
 
-def test_f3_interrupted_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on_error(
+@pytest.mark.parametrize("missing", [False, True], ids=["interrupted", "missing"])
+def test_f3_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on_error(
+    missing: bool,
     managers,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Read-only interrupted settlement uses fail_restored_backend_turn_async
+    """Contract: Both missing-start and interrupted settlement use a pending terminal
     (nonblocking _try_reserve_write_lock + async retry with abandon_unaccepted_start=True)
     so a competing SQLite BEGIN IMMEDIATE lock never stalls the controller event loop,
     awaits actual durable terminal outcome before removing the active poll, and preserves
@@ -1269,7 +1271,7 @@ def test_f3_interrupted_restore_nonblocking_under_sqlite_write_contention_and_pr
     Regression: Calling synchronous fail_restored_backend_turn on the controller loop
     blocked up to busy_timeout (5s) under SQLite write contention and still removed the
     active poll even when durable terminalization raised.
-    Gap: Existing F3 tests stubbed session_turns without real SQLite write contention.
+    Gap: An absent first message bypasses interrupted settlement entirely.
     """
     import sqlite3
     import threading
@@ -1322,8 +1324,9 @@ def test_f3_interrupted_restore_nonblocking_under_sqlite_write_contention_and_pr
             dispatch_text="run task",
         )
         assert claimed is not None
+        attempt = delivery_store.get_turn(conn, turn_id)["start_attempt_id"]
 
-    rows_desc = [
+    rows_desc = [] if missing else [
         {
             "id": ATTEMPT_MSG_ID,
             "type": "user",
@@ -1344,7 +1347,7 @@ def test_f3_interrupted_restore_nonblocking_under_sqlite_write_contention_and_pr
                 opencode_session_id="oc_contend",
                 base_session_id=session_id,
                 generation_id="ocg_dead_original",
-                attempt_id=ATTEMPT_ID,
+                attempt_id=attempt if missing else ATTEMPT_ID,
                 logical_turn_id=turn_id,
             )
             h = _build_restore_harness({"oc_contend": poll}, client, monkeypatch)
@@ -1368,10 +1371,7 @@ def test_f3_interrupted_restore_nonblocking_under_sqlite_write_contention_and_pr
                 finally:
                     raw.close()
 
-            orig_settle_interrupted = h.agent._poll_loop.settle_restored_readonly_interrupted
-
-            async def _settle_then_contend(*args: Any, **kwargs: Any) -> bool:
-                res = await orig_settle_interrupted(*args, **kwargs)
+            def _contend() -> None:
                 locker = threading.Thread(target=_hold_write_lock, daemon=True)
                 locker.start()
                 locker_holder.append(locker)
@@ -1379,24 +1379,45 @@ def test_f3_interrupted_restore_nonblocking_under_sqlite_write_contention_and_pr
                 loop = asyncio.get_running_loop()
                 started = time.monotonic()
                 loop.call_later(0.02, lambda: tick_ms.append((time.monotonic() - started) * 1000.0))
-                return res
 
-            h.agent._poll_loop.settle_restored_readonly_interrupted = _settle_then_contend  # type: ignore[method-assign]
+            if missing:
+                retire = h.agent._retire_missing_restored_poll
+
+                async def _contend_then_retire(*args: Any, **kwargs: Any) -> bool:
+                    _contend()
+                    return await retire(*args, **kwargs)
+
+                monkeypatch.setattr(h.agent, "_retire_missing_restored_poll", _contend_then_retire)
+            else:
+                settle = h.agent._poll_loop.settle_restored_readonly_interrupted
+
+                async def _settle_then_contend(*args: Any, **kwargs: Any) -> bool:
+                    result = await settle(*args, **kwargs)
+                    _contend()
+                    return result
+
+                monkeypatch.setattr(h.agent._poll_loop, "settle_restored_readonly_interrupted", _settle_then_contend)
 
             restored = await h.agent.restore_active_polls()
             for t in locker_holder:
-                t.join(timeout=2.0)
+                await asyncio.to_thread(t.join, timeout=2.0)
 
             assert restored == 0
             assert len(tick_ms) == 1
             assert tick_ms[0] < 200.0, f"controller loop stalled for {tick_ms[0]:.1f}ms under SQLite contention"
             assert h.removed == ["oc_contend"]
-            assert len(h.failures_emitted) == 1
+            assert len(h.failures_emitted) == (0 if missing else 1)
 
             with engine.connect() as conn:
                 final_turn = delivery_store.get_turn(conn, turn_id)
                 final_deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id)
             assert final_turn is not None
+            if missing:
+                assert final_turn["state"] == "terminal"
+                assert final_turn["terminal_outcome"] == "not_written"
+                with engine.connect() as conn:
+                    assert delivery_store.get_delivery(conn, "del_contend_1")["state"] == "queued"
+                return
             assert final_turn["start_receipt_outcome"] == "accepted"
             assert final_turn["native_turn_id"] is None
             assert final_turn["state"] == "terminal"

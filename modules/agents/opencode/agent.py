@@ -20,6 +20,7 @@ from typing import Any, AsyncIterator, Dict, Optional
 
 import aiohttp
 
+from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.inbox_events import publish_runtime_activity
 from core.backend_failure import emit_backend_failure
 from core.caller_context import (
@@ -1125,9 +1126,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         except asyncio.CancelledError:
             pass
 
-    def _active_poll_is_persisted(self, session_id: str) -> bool:
+    async def _active_poll_is_persisted(self, session_id: str) -> bool:
         try:
-            return session_id in self.sessions.get_all_active_polls()
+            return session_id in await asyncio.to_thread(self.sessions.get_all_active_polls)
         except Exception:
             logger.warning(
                 "Could not verify OpenCode active poll retention for session %s",
@@ -1552,7 +1553,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         """
         if not self._polls_awaiting_restore:
             return
-        self._polls_awaiting_restore &= set(self.sessions.get_all_active_polls())
+        self._polls_awaiting_restore &= set(await asyncio.to_thread(self.sessions.get_all_active_polls))
         restore = getattr(self.controller, "restore_polls_on_ready_transports", None)
         if self._polls_awaiting_restore and callable(restore):
             try:
@@ -2087,7 +2088,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # Persist the complete recovery address before the first native write.
             # A crash after OpenCode accepts the exact attempt part can now rebuild
             # the poll and Turn owner even if no post-prompt Python statement ran.
-            self.sessions.add_active_poll(
+            await run_owned_in_thread(
+                self.sessions.add_active_poll,
                 opencode_session_id=session_id,
                 base_session_id=request.base_session_id,
                 channel_id=request.context.channel_id,
@@ -2138,7 +2140,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     None,
                 )
                 if callable(update_active_poll):
-                    update_active_poll(
+                    await run_owned_in_thread(
+                        update_active_poll,
                         session_id,
                         prompt_started_at=prompt_started_at,
                     )
@@ -2277,34 +2280,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             if logical_turn_id and start_attempt_id:
                 session_turns = getattr(self.controller, "session_turns", None)
                 try:
-                    if e.is_permanent_input_rejection:
-                        settle_invalid = getattr(
-                            session_turns,
-                            "settle_start_attempt_invalid_input",
-                            None,
-                        )
-                        if callable(settle_invalid):
-                            poll_can_be_removed = bool(
-                                settle_invalid(
-                                    logical_turn_id,
-                                    start_attempt_id,
-                                    backend=self.name,
-                                )
-                            )
-                    else:
-                        reconcile = getattr(
-                            session_turns,
-                            "reconcile_start_attempt_not_written",
-                            None,
-                        )
-                        if callable(reconcile):
-                            poll_can_be_removed = bool(
-                                reconcile(
-                                    logical_turn_id,
-                                    start_attempt_id,
-                                    backend=self.name,
-                                )
-                            )
+                    poll_can_be_removed = await session_turns.reconcile_start_attempt_not_written(
+                        logical_turn_id,
+                        start_attempt_id,
+                        backend=self.name,
+                        invalid_input=e.is_permanent_input_rejection,
+                    )
                 except Exception:
                     logger.exception(
                         "Failed to persist definitive rejected OpenCode start "
@@ -2389,7 +2370,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     session_id,
                 )
             elif active_poll_removal_pending and session_id:
-                self.sessions.remove_active_poll(session_id)
+                await self._remove_active_poll_off_loop(session_id)
                 active_poll_persisted = False
             if (
                 caller_context_binding_session_id
@@ -2423,7 +2404,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 session_id,
             )
             return False
-        self.sessions.remove_active_poll(session_id)
+        await self._remove_active_poll_off_loop(session_id)
         # A retiring generation may have just drained.
         self._schedule_reap()
         return True
@@ -2733,7 +2714,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             get_polls = getattr(self.sessions, "get_all_active_polls", None)
             if callable(get_polls):
                 try:
-                    fallback_poll = (get_polls() or {}).get(native_session_id)
+                    fallback_poll = (await asyncio.to_thread(get_polls) or {}).get(native_session_id)
                 except Exception:
                     fallback_poll = None
         boundary_ids = _steering_read_boundary(
@@ -2813,7 +2794,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             stop_directory = req_info[1] if req_info and len(req_info) >= 2 else request.working_path
             if opencode_session_id and getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
                 get_polls = getattr(self.sessions, "get_all_active_polls", None)
-                active_poll_before_stop = (get_polls() or {}).get(opencode_session_id) if callable(get_polls) else None
+                if callable(get_polls):
+                    active_poll_before_stop = (await asyncio.to_thread(get_polls) or {}).get(opencode_session_id)
                 if active_poll_before_stop is not None:
                     stop_baseline_ids = set(getattr(active_poll_before_stop, "baseline_message_ids", None) or ())
                     stop_agent_session_id = (
@@ -2870,7 +2852,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             if (
                 opencode_session_id
                 and generation is not None
-                and self._active_poll_is_persisted(opencode_session_id)
+                and await self._active_poll_is_persisted(opencode_session_id)
             ):
                 await self._retire_active_poll(generation, opencode_session_id)
 
@@ -2908,7 +2890,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     except asyncio.CancelledError:
                         pass
                     terminated += 1
-                if generation is not None and self._active_poll_is_persisted(opencode_session_id):
+                if generation is not None and await self._active_poll_is_persisted(opencode_session_id):
                     await self._retire_active_poll(generation, opencode_session_id)
         return terminated
 
@@ -3031,7 +3013,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         platforms: set[str] | None,
         restoration_results: list["_RestoredPollHandoff"],
     ) -> int:
-        active_polls = self.sessions.get_all_active_polls()
+        active_polls = await asyncio.to_thread(self.sessions.get_all_active_polls)
         if not active_polls:
             logger.debug("No active polls to restore")
             return 0
@@ -3393,6 +3375,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         await self._record_restored_poll_generation(poll_info, binding)
                     except _RestoredPollUnrecorded:
                         # Still naming its old process, the poll waits for a later restore.
+                        await self._release_binding(binding)
                         self._polls_awaiting_restore.add(session_id)
                         continue
 
@@ -3858,8 +3841,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 elif interrupted:
                     # Interrupted before registering a run marker: only the durable
                     # record would bring the run back after a restart.
-                    self.sessions.remove_active_poll(poll_info.opencode_session_id)
-                if caller_context_binding_token and not self._active_poll_is_persisted(
+                    await self._remove_active_poll_off_loop(poll_info.opencode_session_id)
+                if caller_context_binding_token and not await self._active_poll_is_persisted(
                     poll_info.opencode_session_id
                 ):
                     try:
@@ -3890,16 +3873,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
     async def _remove_active_poll_off_loop(self, session_id: str) -> None:
         """Delete one active poll off the controller loop, landing the delete even on cancel."""
 
-        from core.runtime_work import land_step
-
-        step, cancelled = await land_step(
-            asyncio.to_thread(self.sessions.remove_active_poll, session_id)
-        )
-        try:
-            step.result()
-        finally:
-            if cancelled:
-                raise asyncio.CancelledError
+        await run_owned_in_thread(self.sessions.remove_active_poll, session_id)
 
     async def _reconcile_readonly_steer_attempts(
         self,
@@ -4058,7 +4032,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         session_id = poll_info.opencode_session_id
         if start_attempt_id and logical_turn_id:
             try:
-                self.controller.session_turns.reconcile_start_attempt_not_written(
+                await self.controller.session_turns.reconcile_start_attempt_not_written(
                     logical_turn_id,
                     start_attempt_id,
                     backend="opencode",
@@ -4167,14 +4141,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # later restart adopts that process for it and binds it there.
             indicator = poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
             try:
-                self.sessions.update_active_poll_state(
+                await run_owned_in_thread(
+                    self.sessions.update_active_poll_state,
                     poll_info.opencode_session_id,
                     processing_indicator={**indicator, _GENERATION_SNAPSHOT_KEY: bound_id},
                 )
             except Exception as exc:
                 # Never run a poll whose record still names another process: a
                 # crash would bind its next restore to the wrong server.
-                await self._release_binding(binding)
                 logger.warning(
                     "Could not record OpenCode generation %s for restored poll %s; a later restore retries it",
                     bound_id,
@@ -4198,28 +4172,23 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             poll_generation_id is not None
             and getattr(server, "generation_id", None) != poll_generation_id
         )
-        if await asyncio.to_thread(self._restored_poll_continuity_checkpoint, poll_info) is not None:
-            try:
+        try:
+            if await asyncio.to_thread(self._restored_poll_continuity_checkpoint, poll_info) is not None:
                 await self._verify_restored_poll_messages(poll_info, server)
-            except OpenCodeHistoryContinuityError:
-                await self._release_binding(binding)
-                raise
-            except Exception as exc:
-                await self._release_binding(binding)
-                raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
-        if require_replacement_active and is_replacement:
-            try:
+            if require_replacement_active and is_replacement:
                 status = await server.get_session_status(
                     poll_info.opencode_session_id,
                     poll_info.working_path,
                 )
-            except Exception as exc:
-                await self._release_binding(binding)
-                raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
-            if not (status is not None and status.get("type") in {"busy", "retry"}):
-                await self._release_binding(binding)
-                raise _RestoredPollUnrecorded(poll_info.opencode_session_id)
-        await self._record_restored_poll_generation(poll_info, binding)
+                if not (status is not None and status.get("type") in {"busy", "retry"}):
+                    raise _RestoredPollUnrecorded(poll_info.opencode_session_id)
+            await self._record_restored_poll_generation(poll_info, binding)
+        except (asyncio.CancelledError, OpenCodeHistoryContinuityError, _RestoredPollUnrecorded):
+            await self._release_binding(binding)
+            raise
+        except Exception as exc:
+            await self._release_binding(binding)
+            raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
         return binding
 
     def _prepare_message_with_files(self, request: AgentRequest) -> str:

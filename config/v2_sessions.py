@@ -797,16 +797,16 @@ class SessionsStore:
 
     def get_active_poll(self, opencode_session_id: str) -> Optional[ActivePollInfo]:
         """Get active poll info by session ID."""
-        self.maybe_reload()
-        data = self.state.active_polls.get(opencode_session_id)
+        self._ensure_service()
+        data = self._service.read_active_polls(opencode_session_id).get(opencode_session_id)
         if data:
             return ActivePollInfo.from_dict(data)
         return None
 
     def get_all_active_polls(self) -> Dict[str, ActivePollInfo]:
         """Get all active polls."""
-        self.maybe_reload()
-        return {sid: ActivePollInfo.from_dict(data) for sid, data in self.state.active_polls.items()}
+        self._ensure_service()
+        return {sid: ActivePollInfo.from_dict(data) for sid, data in self._service.read_active_polls().items()}
 
     def update_active_poll(self, poll_info: ActivePollInfo) -> None:
         """Update an existing active poll."""

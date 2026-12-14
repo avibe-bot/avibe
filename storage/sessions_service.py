@@ -2497,12 +2497,20 @@ class SQLiteSessionsService:
             )
         return result
 
-    def _load_active_polls(self, conn: Connection) -> dict[str, dict[str, Any]]:
-        rows = conn.execute(
-            select(runtime_records.c.record_key, runtime_records.c.payload_json).where(
-                runtime_records.c.record_type == "active_poll"
-            )
+    def read_active_polls(self, session_id: str | None = None) -> dict[str, dict[str, Any]]:
+        """Read the durable poll snapshot without reloading unrelated session state."""
+        with self.engine.connect() as conn:
+            return self._load_active_polls(conn, session_id)
+
+    def _load_active_polls(
+        self, conn: Connection, session_id: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        query = select(runtime_records.c.record_key, runtime_records.c.payload_json).where(
+            runtime_records.c.record_type == "active_poll"
         )
+        if session_id is not None:
+            query = query.where(runtime_records.c.record_key == session_id)
+        rows = conn.execute(query)
         result: dict[str, dict[str, Any]] = {}
         for record_key, payload_json in rows:
             payload = _json_loads(payload_json, {})

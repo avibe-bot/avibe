@@ -1929,7 +1929,7 @@ def test_restore_active_polls_delivers_completed_v2_turn_with_moved_checkpoint_a
                 from core.processing_indicator import ProcessingIndicatorService
 
                 session_turns = SimpleNamespace(
-                    reconcile_start_attempt_not_written=lambda *a, **k: not_written_calls.append((a, k)) or True,
+                    reconcile_start_attempt_not_written=AsyncMock(side_effect=lambda *a, **k: not_written_calls.append((a, k)) or True),
                     restore_running=lambda *_a, **_k: None,
                 )
 
