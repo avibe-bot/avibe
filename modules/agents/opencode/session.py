@@ -19,7 +19,7 @@ from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvide
 from modules.agents.base import AgentRequest, BaseAgent
 from vibe.message_identity import is_input_turn
 
-from .server import OpenCodeServerClient
+from .server import OpenCodeServerClient, list_session_messages
 from .v2_client import (
     PROTOCOL_V1,
     PROTOCOL_V2,
@@ -518,6 +518,35 @@ class OpenCodeSessionManager:
                     if callable(wait_mig):
                         await wait_mig()
                     fork_source = str(fork.get("source_native_session_id") or "").strip()
+                    source_session_id = str(fork.get("source_session_id") or "").strip() or None
+                    source_checkpoint = read_continuity_checkpoint(
+                        sessions,
+                        source_session_id,
+                        fork_source,
+                        backend=self._agent_name,
+                    )
+                    if source_checkpoint is not None:
+                        expected_id = str(source_checkpoint.get("last_completed_message_id") or "").strip()
+                        try:
+                            source_messages = await list_session_messages(
+                                server,
+                                fork_source,
+                                request.working_path,
+                                stop_at_ids={expected_id} if expected_id else None,
+                            )
+                        except Exception as err:
+                            raise OpenCodeHistoryContinuityError(
+                                "unavailable",
+                                f"Failed to verify source OpenCode session {fork_source} continuity before fork: {err}",
+                            ) from err
+                        verify_session_continuity(
+                            sessions,
+                            source_session_id,
+                            fork_source,
+                            server,
+                            source_messages,
+                            backend=self._agent_name,
+                        )
                     should_fork, message_id = await self._resolve_running_fork_point(
                         server,
                         fork_source,

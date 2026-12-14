@@ -791,3 +791,423 @@ def test_v2_config_layers_merge_for_default_config_and_direct_picker():
     assert merged["model"] == {"providerID": "openai", "id": "gpt-5"}
     assert merged["plugins"] == [{"package": "/gen/ocg_1.plugin"}]
     assert len(merged["policies"]) == 2
+
+
+def test_native_fork_verifies_source_continuity_before_calling_fork_session():
+    """Contract: Forking a session whose source has V2 continuity evidence on a downgraded V1 server fails loud before fork_session.
+    Regression: get_or_create_session_id called fork_session without verifying source continuity, silently copying stale V1 history.
+    Gap: Existing fork tests only exercised same-version forks without a saved V2 continuity checkpoint.
+    """
+    from modules.agents.base import AgentRequest
+    from modules.agents.opencode.session import OpenCodeSessionManager
+    from modules.im import MessageContext
+
+    store: dict[tuple[str, str, str, str], dict] = {
+        ("ses_src", "opencode", "oc_src", "opencode_continuity"): {
+            "native_session_id": "oc_src",
+            "protocol": "v2",
+            "last_completed_message_id": "msg_v2_only",
+            "turn_seq": 2,
+        }
+    }
+    sessions = SimpleNamespace(
+        get_agent_session_id=lambda *args, **kwargs: None,
+        get_agent_session_runtime_marker=lambda sid, *, backend, native_session_id, key: store.get(
+            (sid, backend, native_session_id, key)
+        ),
+        set_agent_session_runtime_marker=lambda sid, *, backend, native_session_id, key, value: store.__setitem__(
+            (sid, backend, native_session_id, key), value
+        ),
+    )
+    mgr = OpenCodeSessionManager(SimpleNamespace(sessions=sessions), "opencode")
+
+    fork_calls: list[tuple] = []
+    create_calls: list[tuple] = []
+
+    class _DowngradedV1Server:
+        protocol = PROTOCOL_V1
+
+        async def list_messages(self, session_id, directory):
+            return [{"info": {"id": "msg_v1_old", "role": "assistant"}}]
+
+        async def fork_session(self, *args, **kwargs):
+            fork_calls.append((args, kwargs))
+            return {"id": "oc_child_bad"}
+
+        async def create_session(self, *args, **kwargs):
+            create_calls.append((args, kwargs))
+            return {"id": "oc_child_bad"}
+
+    ctx = MessageContext(
+        user_id="u1",
+        channel_id="c1",
+        platform="avibe",
+        platform_specific={
+            "agent_session_id": "ses_child",
+            "agent_session_target": {
+                "id": "ses_child",
+                "agent_backend": "opencode",
+                "native_session_fork": {
+                    "source_session_id": "ses_src",
+                    "source_native_session_id": "oc_src",
+                    "source_backend": "opencode",
+                },
+            },
+        },
+    )
+    req = AgentRequest(
+        context=ctx,
+        message="hello from child",
+        user_message="hello from child",
+        working_path="/tmp/work",
+        base_session_id="ses_child",
+        composite_session_id="ses_child:/tmp/work",
+        session_key="avibe::ses_child",
+    )
+
+    with pytest.raises(OpenCodeHistoryContinuityError) as exc_info:
+        asyncio.run(mgr.get_or_create_session_id(req, _DowngradedV1Server()))
+    assert exc_info.value.reason == "downgrade"
+    assert fork_calls == []
+    assert create_calls == []
+
+
+def test_failed_native_turn_persists_continuity_checkpoint(monkeypatch):
+    """Contract: A failed terminal native turn records continuity evidence before returning so a later downgrade cannot match an older V1 ID.
+    Regression: run_prompt_poll returned early in the msg_error branch without calling _record_continuity_checkpoint.
+    Gap: Existing continuity tests only covered successful terminal turns.
+    """
+    from modules.agents.base import AgentRequest
+    from modules.agents.opencode.poll_loop import OpenCodePollLoop
+    from modules.im import MessageContext
+
+    recorded: list[tuple] = []
+
+    class _FakeAgent:
+        def __init__(self):
+            self.controller = SimpleNamespace(config=SimpleNamespace(language="en"))
+            self._session_manager = SimpleNamespace(get_agent_session_id=lambda _base: "ses_wb")
+            self.sessions = SimpleNamespace()
+
+        def _record_continuity_checkpoint(self, agent_session_id, native_session_id, server, message_id):
+            recorded.append((agent_session_id, native_session_id, server.protocol, message_id))
+
+        async def _record_model_hub_failure(self, *_args, **_kwargs):
+            return None
+
+    class _FakeV2Server:
+        protocol = PROTOCOL_V2
+
+        async def list_messages(self, session_id, directory, *, stop_at_ids=None):
+            return [
+                {
+                    "info": {
+                        "id": "msg_v2_failed",
+                        "role": "assistant",
+                        "time": {"created": 1000, "completed": 2000},
+                        "error": {"name": "APIError", "data": {"message": "upstream boom"}},
+                    },
+                    "parts": [],
+                }
+            ]
+
+    async def _fake_emit_failure(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_backend_failure", _fake_emit_failure)
+
+    loop = OpenCodePollLoop(_FakeAgent())
+    req = AgentRequest(
+        context=MessageContext(user_id="u1", channel_id="c1", platform="avibe", platform_specific={"agent_session_id": "ses_wb"}),
+        message="run tool",
+        user_message="run tool",
+        working_path="/tmp/work",
+        base_session_id="ses_wb",
+        composite_session_id="ses_wb:/tmp/work",
+        session_key="avibe::ses_wb",
+    )
+
+    final_text, should_emit = asyncio.run(
+        loop.run_prompt_poll(
+            request=req,
+            server=_FakeV2Server(),
+            session_id="oc_1",
+            baseline_message_ids={"msg_v1_old"},
+            model_dict=None,
+            reasoning_effort=None,
+        )
+    )
+    assert (final_text, should_emit) == (None, False)
+    assert recorded == [("ses_wb", "oc_1", PROTOCOL_V2, "msg_v2_failed")]
+
+
+def test_v2_plugin_rejects_expired_direct_and_inherited_caller_bindings(tmp_path):
+    """Contract: V2 plugin resolveBinding rejects expired direct and parent bindings and never climbs past a session's own expired binding.
+    Regression: V2 plugin checked only generation_id and ignored expires_at.
+    Gap: Existing caller-context plugin tests only checked active unexpired entries.
+    """
+    import os
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node runtime unavailable")
+
+    from modules.agents.opencode.v2_client import V2_PLUGIN_SOURCE
+
+    plugin_path = tmp_path / "index.mjs"
+    plugin_path.write_text(V2_PLUGIN_SOURCE, encoding="utf-8")
+    bindings_path = tmp_path / "bindings.json"
+    bindings_path.write_text(
+        json.dumps(
+            {
+                "sessions": {
+                    "ses_parent_active": {
+                        "generation_id": "ocg_1",
+                        "expires_at": "2099-01-01T00:00:00+00:00",
+                        "env": {"AVIBE_SESSION_ID": "ses_parent_active"},
+                    },
+                    "ses_direct_expired": {
+                        "generation_id": "ocg_1",
+                        "expires_at": "2020-01-01T00:00:00+00:00",
+                        "env": {"AVIBE_SESSION_ID": "ses_direct_expired"},
+                    },
+                    "ses_parent_expired": {
+                        "generation_id": "ocg_1",
+                        "expires_at": "2020-01-01T00:00:00+00:00",
+                        "env": {"AVIBE_SESSION_ID": "ses_parent_expired"},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    harness = tmp_path / "run.mjs"
+    harness.write_text(
+        f"""
+import plugin from {json.dumps(plugin_path.as_uri())};
+const shellHooks = {{}};
+const parents = {{
+  ses_direct_expired: "ses_parent_active",
+  ses_child_of_expired: "ses_parent_expired",
+  ses_child_of_active: "ses_parent_active",
+}};
+const ctx = {{
+  location: {{ directory: {json.dumps(str(tmp_path))} }},
+  client: {{
+    session: {{
+      get: async ({{ id }}) => ({{ data: {{ parentID: parents[id] || "" }} }}),
+    }},
+  }},
+  tool: {{
+    transform: async () => {{}},
+  }},
+  skill: {{
+    transform: async () => {{}},
+  }},
+  session: {{
+    hook: async () => {{}},
+  }},
+  shell: {{
+    hook: async (name, fn) => {{ shellHooks[name] = fn; }},
+  }},
+}};
+await plugin.setup(ctx);
+async function probe(sessionID) {{
+  const event = {{ sessionID, env: {{ OPENCODE_SERVER_PASSWORD: "secret-should-scrub" }} }};
+  await shellHooks["create.before"](event);
+  return event.env;
+}}
+console.log(JSON.stringify({{
+  direct_expired: await probe("ses_direct_expired"),
+  child_of_expired: await probe("ses_child_of_expired"),
+  child_of_active: await probe("ses_child_of_active"),
+}}));
+""",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "AVIBE_OPENCODE_CALLER_CONTEXT_PATH": str(bindings_path),
+        "AVIBE_OPENCODE_GENERATION_ID": "ocg_1",
+        "AVIBE_OPENCODE_PLUGIN_READY_DIR": str(tmp_path / "ready"),
+        "AVIBE_OPENCODE_MODEL_HUB": "0",
+    }
+    proc = subprocess.run([node, str(harness)], capture_output=True, text=True, env=env, timeout=15)
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout.strip())
+    assert res["direct_expired"] == {}
+    assert res["child_of_expired"] == {}
+    assert res["child_of_active"] == {"AVIBE_SESSION_ID": "ses_parent_active"}
+
+
+def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
+    """Contract: steer_active_turn and reconcile_steer_attempt bound V2 list_messages reads to the active turn boundary and check V2 inbox before unbounded scans.
+    Regression: Calling server.list_messages without stop_at_ids hit the 50-page cap on >10k-row V2 sessions.
+    Gap: Existing steering tests used small histories where unbounded list_messages never hit the page cap.
+    """
+    from core.services.agent_steering import SteerOutcome, SteerRequest
+    from modules.agents.opencode.agent import OpenCodeAgent, _OpenCodeSteerState
+
+    observed_stop_ids: list[set[str] | None] = []
+    prompt_calls: list[dict] = []
+
+    class _BoundedV2Server:
+        protocol = PROTOCOL_V2
+
+        def __init__(self, *, inbox_hit: str | None = None):
+            self.inbox_hit = inbox_hit
+
+        async def list_messages(self, session_id, directory, *, stop_at_ids=None):
+            observed_stop_ids.append(stop_at_ids)
+            if not stop_at_ids:
+                raise RuntimeError("unbounded history read exceeded page cap")
+            return [{"info": {"id": "msg_baseline", "role": "assistant"}, "parts": []}]
+
+        async def get_session_status(self, session_id, directory):
+            return {"type": "busy"}
+
+        async def prompt_async(self, **kwargs):
+            prompt_calls.append(kwargs)
+
+        async def find_pending_attempt(self, session_id, directory, attempt_id):
+            return self.inbox_hit
+
+    async def _run():
+        agent = OpenCodeAgent.__new__(OpenCodeAgent)
+        agent.name = "opencode"
+        agent.sessions = SimpleNamespace(get_all_active_polls=lambda: {})
+        agent._user_stopped_sessions = set()
+        agent._settling_request_tasks = set()
+        agent._session_manager = SimpleNamespace(
+            get_request_session=lambda _base: ("oc_1", "/tmp/work", "avibe::ses_1")
+        )
+        task = asyncio.create_task(asyncio.sleep(10))
+        try:
+            server = _BoundedV2Server(inbox_hit=None)
+            state = _OpenCodeSteerState(
+                task=task,
+                base_session_id="ses_1",
+                target_session_id="ses_1",
+                logical_turn_id="turn_1",
+                native_session_id="oc_1",
+                directory="/tmp/work",
+                agent=None,
+                model=None,
+                reasoning_effort=None,
+                system=None,
+                baseline_message_ids={"msg_baseline"},
+                generation=server,
+            )
+            agent._active_requests = {"ses_1": task}
+            agent._steering_states = {"ses_1": state}
+            agent._session_generations = {"ses_1": server}
+            agent._runtime = SimpleNamespace(current=lambda: server)
+            agent.render_input = lambda text, _meta=None: text
+
+            target = SimpleNamespace(
+                base_session_id="ses_1",
+                agent_request=SimpleNamespace(base_session_id="ses_1"),
+            )
+            req = SteerRequest(
+                target_session_id="ses_1",
+                expected_logical_turn_id="turn_1",
+                expected_native_turn_id=state.native_turn_id,
+                text="keep going",
+                attempt_id="atm_1234567890abcdef1234567890abcdef",
+            )
+            res = await agent.steer_active_turn(req, target)
+            assert res.outcome is SteerOutcome.ACCEPTED
+            assert observed_stop_ids == [{"msg_baseline"}]
+            assert len(prompt_calls) == 1
+
+            # Reconcile with history bounded by baseline_message_ids (no unbounded cap error)
+            rec = await agent.reconcile_steer_attempt(req, target)
+            assert rec.outcome is SteerOutcome.UNKNOWN
+            assert rec.reason == "untrusted_attempt_evidence"
+            assert observed_stop_ids[-1] == {"msg_baseline"}
+
+            # Reconcile when attempt is queued in V2 inbox returns ACCEPTED without needing unbounded history
+            server.inbox_hit = "inb_123"
+            rec_inbox = await agent.reconcile_steer_attempt(req, target)
+            assert rec_inbox.outcome is SteerOutcome.ACCEPTED
+            assert rec_inbox.reason == "native_attempt_inbox_found"
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(_run())
+
+
+def test_configured_opencode_provider_ids_consumes_v2_connections_and_v2_settings(tmp_path, monkeypatch):
+    """Contract: Direct /api/opencode/options and Settings share V2 active connection mapping (via integrationID) and recognize V2 providers.*.settings without trusting stale V1 connected lists.
+    Regression: _configured_opencode_provider_ids ignored V2 connections and dropped the only connected provider; config readers ignored V2 providers.*.settings.
+    Gap: Existing provider-filter tests only exercised V1 auth.json and provider.*.options shapes.
+    """
+    from vibe.api import (
+        _active_v2_connection_map,
+        _configured_opencode_provider_ids,
+        _read_opencode_config_api_key,
+        _read_opencode_config_api_key_provider_ids,
+    )
+    from vibe.opencode_config import read_opencode_custom_providers, read_opencode_provider_base_url
+
+    # V2 active connection mapped by both direct id and integrationID
+    v2_providers_raw = {
+        "all": [
+            {"id": "openai", "integrationID": "openai", "connected": True, "models": {"m": {"id": "m"}}},
+            {"id": "openai-alias", "integrationID": "openai", "connected": True, "models": {"m2": {"id": "m2"}}},
+            {"id": "anthropic", "integrationID": "anthropic", "connected": False, "models": {"c": {"id": "c"}}},
+        ],
+        "connected": ["openai", "openai-alias"],
+        "connections": {
+            "openai": {"connected": True, "auth_type": "oauth"},
+            "anthropic": {"connected": False, "auth_type": None},
+        },
+    }
+    assert set(_active_v2_connection_map(v2_providers_raw)) == {"openai", "openai-alias"}
+    assert _configured_opencode_provider_ids(providers_raw=v2_providers_raw, auth_entries={}) == {
+        "openai",
+        "openai-alias",
+    }
+
+    # Plain stale V1 connected list without connections or auth.json is still NOT trusted
+    v1_stale_raw = {
+        "all": [{"id": "openai", "models": {"m": {"id": "m"}}}],
+        "connected": ["openai"],
+    }
+    assert _active_v2_connection_map(v1_stale_raw) == {}
+    assert _configured_opencode_provider_ids(providers_raw=v1_stale_raw, auth_entries={}) == set()
+
+    # V2-only opencode.json using providers.*.settings (no legacy provider block)
+    fake_home = tmp_path / "home"
+    cfg_path = fake_home / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "my-custom-v2": {
+                        "name": "My V2 Proxy",
+                        "package": "@ai-sdk/openai-compatible",
+                        "settings": {
+                            "baseURL": "http://127.0.0.1:8080/v1",
+                            "apiKey": "sk-v2-only-fixture-key",
+                        },
+                        "models": {"m1": {"modelID": "m1"}},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+
+    assert asyncio.run(_read_opencode_config_api_key_provider_ids()) == {"my-custom-v2"}
+    assert asyncio.run(_read_opencode_config_api_key("my-custom-v2")) == "sk-v2-only-fixture-key"
+    assert read_opencode_provider_base_url("my-custom-v2", home=fake_home) == "http://127.0.0.1:8080/v1"
+    assert set(read_opencode_custom_providers(home=fake_home)) == {"my-custom-v2"}

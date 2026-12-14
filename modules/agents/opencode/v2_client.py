@@ -143,6 +143,13 @@ function readBindings(path) {
   }
 }
 
+function isBindingExpired(entry) {
+  if (!entry || typeof entry !== "object") return true
+  if (typeof entry.expires_at !== "string" || !entry.expires_at) return false
+  const expiresAt = Date.parse(entry.expires_at)
+  return !Number.isFinite(expiresAt) || Date.now() >= expiresAt
+}
+
 async function resolveBinding(ctx, sessionID) {
   const path = process.env.AVIBE_OPENCODE_CALLER_CONTEXT_PATH || ""
   if (!path || !sessionID) return null
@@ -153,6 +160,7 @@ async function resolveBinding(ctx, sessionID) {
     const entry = bindings[current]
     if (entry && typeof entry === "object" && entry.env && typeof entry.env === "object") {
       if (!entry.generation_id || !expectedGen || entry.generation_id === expectedGen) {
+        if (isBindingExpired(entry)) return null
         return entry
       }
     }

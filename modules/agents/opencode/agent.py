@@ -750,11 +750,25 @@ class _SteeringAwareOpenCodeServer:
                 session_id = str(kwargs_map.get("session_id") or "")
                 directory = str(kwargs_map.get("directory") or "")
                 if session_id and directory:
+                    stop_at_ids = (
+                        set(self._state.awaiting_after_message_ids)
+                        if self._state.awaiting_after_message_ids
+                        else (set(self._state.baseline_message_ids) if self._state.baseline_message_ids else None)
+                    )
                     try:
-                        current = await self._server.list_messages(session_id, directory)
+                        current = await list_session_messages(
+                            self._server,
+                            session_id,
+                            directory,
+                            stop_at_ids=stop_at_ids,
+                        )
                     except Exception:
                         current = []
-                    snapshot_ids = self._message_ids(current)
+                    snapshot_ids = (
+                        set(self._state.baseline_message_ids)
+                        | set(self._state.awaiting_after_message_ids or ())
+                        | self._message_ids(current)
+                    )
             if snapshot_ids is not None:
                 self._state.awaiting_after_message_ids = set(snapshot_ids)
                 self._state.awaiting_user_text = prompt_text or None
@@ -2439,8 +2453,18 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         reason="no_active_native_run",
                         backend=self.name,
                     )
+                stop_at_ids = (
+                    set(state.awaiting_after_message_ids)
+                    if state.awaiting_after_message_ids
+                    else (set(state.baseline_message_ids) if state.baseline_message_ids else None)
+                )
                 try:
-                    messages = await server.list_messages(native_session_id, directory)
+                    messages = await list_session_messages(
+                        server,
+                        native_session_id,
+                        directory,
+                        stop_at_ids=stop_at_ids,
+                    )
                     status = await server.get_session_status(native_session_id, directory)
                 except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
                     return steer_result(
@@ -2463,7 +2487,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         reason="native_session_idle",
                         backend=self.name,
                     )
-                before_insert = _SteeringAwareOpenCodeServer._message_ids(messages)
+                before_insert = (
+                    set(state.baseline_message_ids)
+                    | set(state.awaiting_after_message_ids or ())
+                    | _SteeringAwareOpenCodeServer._message_ids(messages)
+                )
                 prompt_text = self.render_input(message_with_files(request.text, request.files), request.input_metadata)
                 try:
                     prompt_kwargs = {
@@ -2625,10 +2653,42 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 backend=self.name,
             )
         native_part_id = native_part_id_for_attempt(request.attempt_id)
+        find_pending = getattr(server, "find_pending_attempt", None)
+        if callable(find_pending):
+            try:
+                pending_id = await find_pending(native_session_id, directory, request.attempt_id)
+            except Exception:
+                pending_id = None
+            if pending_id:
+                return steer_result(
+                    SteerOutcome.ACCEPTED,
+                    reason="native_attempt_inbox_found",
+                    backend=self.name,
+                    native_message_id=str(pending_id),
+                    native_part_id=native_part_id,
+                )
+        state = self._steering_states.get(base_session_id)
+        boundary_ids: set[str] = set()
+        if state is not None and state.native_session_id == native_session_id:
+            if state.baseline_message_ids:
+                boundary_ids.update(state.baseline_message_ids)
+            elif state.awaiting_after_message_ids:
+                boundary_ids.update(state.awaiting_after_message_ids)
+        if not boundary_ids:
+            get_polls = getattr(self.sessions, "get_all_active_polls", None)
+            if callable(get_polls):
+                try:
+                    poll = (get_polls() or {}).get(native_session_id)
+                    if poll is not None and getattr(poll, "baseline_message_ids", None):
+                        boundary_ids.update(poll.baseline_message_ids)
+                except Exception:
+                    pass
         try:
-            messages = await server.list_messages(
+            messages = await list_session_messages(
+                server,
                 native_session_id,
                 directory,
+                stop_at_ids=boundary_ids or None,
             )
         except Exception as exc:  # noqa: BLE001 - absence is not negative proof
             return steer_result(
@@ -2655,20 +2715,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     reason="native_attempt_part_found",
                     backend=self.name,
                     native_message_id=str(info.get("id") or ""),
-                    native_part_id=native_part_id,
-                )
-        find_pending = getattr(server, "find_pending_attempt", None)
-        if callable(find_pending):
-            try:
-                pending_id = await find_pending(native_session_id, directory, request.attempt_id)
-            except Exception:
-                pending_id = None
-            if pending_id:
-                return steer_result(
-                    SteerOutcome.ACCEPTED,
-                    reason="native_attempt_inbox_found",
-                    backend=self.name,
-                    native_message_id=str(pending_id),
                     native_part_id=native_part_id,
                 )
         return steer_result(

@@ -422,6 +422,46 @@ class OpenCodePollLoop:
                 return text
         return None
 
+    def _record_poll_continuity_checkpoint(
+        self,
+        agent_session_id: Optional[str],
+        native_session_id: str,
+        server: OpenCodeGeneration,
+        message_id: object,
+    ) -> None:
+        record_checkpoint = getattr(self._agent, "_record_continuity_checkpoint", None)
+        clean_message_id = str(message_id or "").strip()
+        if callable(record_checkpoint) and clean_message_id:
+            record_checkpoint(agent_session_id or None, native_session_id, server, clean_message_id)
+
+    def _poll_agent_session_id(self, request: AgentRequest) -> Optional[str]:
+        session_mgr = getattr(self._agent, "_session_manager", None)
+        getter = getattr(session_mgr, "get_agent_session_id", None)
+        return (
+            (getter(request.base_session_id) if callable(getter) else None)
+            or str((request.context.platform_specific or {}).get("agent_session_id") or "")
+            or None
+        )
+
+    @staticmethod
+    def _restored_poll_agent_session_id(poll_info) -> Optional[str]:
+        indicator = (
+            poll_info.processing_indicator
+            if isinstance(poll_info.processing_indicator, dict)
+            else {}
+        )
+        steering_snap = indicator.get("opencode_native_steering")
+        target = (
+            str(steering_snap.get("target_session_id") or "").strip()
+            if isinstance(steering_snap, dict)
+            else ""
+        )
+        if target:
+            return target
+        if restored_platform_from_poll_info(poll_info) == "avibe":
+            return str(getattr(poll_info, "base_session_id", "") or "").strip() or None
+        return None
+
     async def _settle_final_text(
         self,
         context: MessageContext,
@@ -614,6 +654,12 @@ class OpenCodePollLoop:
                     tool_input = tool_state.get("input") or {}
 
                     if tool_name == "question" and tool_state.get("status") != "completed":
+                        self._record_poll_continuity_checkpoint(
+                            self._poll_agent_session_id(request),
+                            session_id,
+                            server,
+                            message_id,
+                        )
                         message = self._t("error.opencodeQuestionToolDisabled")
                         logger.warning("Aborting OpenCode session %s after disabled question tool call", session_id)
                         # Terminal abort → error RESULT so the outbound chokepoint
@@ -681,6 +727,12 @@ class OpenCodePollLoop:
                 ):
                     msg_error = last_info.get("error")
                     if msg_error:
+                        self._record_poll_continuity_checkpoint(
+                            self._poll_agent_session_id(request),
+                            session_id,
+                            server,
+                            last_id,
+                        )
                         diagnostic = _opencode_error_text(msg_error)
                         hub_recovery_ended = _is_model_hub_recovery_exhausted(request.context, msg_error)
 
@@ -722,13 +774,12 @@ class OpenCodePollLoop:
                             last_message,
                             emitted_assistant_messages,
                         )
-                        record_checkpoint = getattr(self._agent, "_record_continuity_checkpoint", None)
-                        if callable(record_checkpoint):
-                            agent_session_id = (
-                                self._agent._session_manager.get_agent_session_id(request.base_session_id)
-                                or str((request.context.platform_specific or {}).get("agent_session_id") or "")
-                            )
-                            record_checkpoint(agent_session_id or None, session_id, server, last_id)
+                        self._record_poll_continuity_checkpoint(
+                            self._poll_agent_session_id(request),
+                            session_id,
+                            server,
+                            last_id,
+                        )
                         if not final_text and not msg_error:
                             logger.warning(
                                 "Last message %s has no text parts (finish=%s); "
@@ -857,6 +908,12 @@ class OpenCodePollLoop:
                         tool_input = tool_state.get("input") or {}
 
                         if tool_name == "question" and tool_state.get("status") != "completed":
+                            self._record_poll_continuity_checkpoint(
+                                self._restored_poll_agent_session_id(poll_info),
+                                session_id,
+                                server,
+                                message_id,
+                            )
                             message = self._t("error.opencodeQuestionToolDisabledRestored")
                             logger.warning(
                                 "Aborting restored OpenCode session %s after disabled question tool call",
@@ -945,6 +1002,12 @@ class OpenCodePollLoop:
                         if time_info.get("completed"):
                             msg_error = last_info.get("error")
                             if msg_error:
+                                self._record_poll_continuity_checkpoint(
+                                    self._restored_poll_agent_session_id(poll_info),
+                                    session_id,
+                                    server,
+                                    last_info.get("id"),
+                                )
                                 error_text = _opencode_error_text(msg_error)
                                 hub_recovery_ended = _is_model_hub_recovery_exhausted(context, msg_error)
                                 await self._record_model_hub_failure(context, error_text)
@@ -974,25 +1037,12 @@ class OpenCodePollLoop:
                                     last_message,
                                     emitted_assistant_messages,
                                 )
-                                record_checkpoint = getattr(self._agent, "_record_continuity_checkpoint", None)
-                                if callable(record_checkpoint):
-                                    indicator = (
-                                        poll_info.processing_indicator
-                                        if isinstance(poll_info.processing_indicator, dict)
-                                        else {}
-                                    )
-                                    steering_snap = indicator.get("opencode_native_steering")
-                                    restored_agent_sid = (
-                                        str(steering_snap.get("target_session_id") or "")
-                                        if isinstance(steering_snap, dict)
-                                        else ""
-                                    )
-                                    record_checkpoint(
-                                        restored_agent_sid or None,
-                                        session_id,
-                                        server,
-                                        str(last_info.get("id") or ""),
-                                    )
+                                self._record_poll_continuity_checkpoint(
+                                    self._restored_poll_agent_session_id(poll_info),
+                                    session_id,
+                                    server,
+                                    last_info.get("id"),
+                                )
                                 if not final_text and not msg_error:
                                     logger.warning(
                                         "Restored poll: last message %s has no text parts (finish=%s); "

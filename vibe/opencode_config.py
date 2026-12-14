@@ -821,6 +821,43 @@ def is_reserved_opencode_provider_id(provider_id: str) -> bool:
     return provider_id.strip().lower() in _RESERVED_PROVIDER_IDS
 
 
+def iter_opencode_config_providers(config: Any) -> Dict[str, Dict[str, Any]]:
+    """Return merged provider configs across V1 ``provider`` and V2 ``providers`` keys."""
+    if not isinstance(config, dict):
+        return {}
+    merged: Dict[str, Dict[str, Any]] = {}
+    for key in ("provider", "providers"):
+        block = config.get(key)
+        if not isinstance(block, dict):
+            continue
+        for pid, cfg in block.items():
+            if not isinstance(pid, str) or not isinstance(cfg, dict):
+                continue
+            prev = merged.get(pid)
+            if isinstance(prev, dict):
+                combined = {**prev, **cfg}
+                prev_opts = opencode_provider_settings(prev)
+                cur_opts = opencode_provider_settings(cfg)
+                if prev_opts or cur_opts:
+                    combined["options"] = {**prev_opts, **cur_opts}
+                merged[pid] = combined
+            else:
+                merged[pid] = dict(cfg)
+    return merged
+
+
+def opencode_provider_settings(provider_config: Any) -> Dict[str, Any]:
+    """Return merged transport/auth settings from V1 ``options`` and V2 ``settings``."""
+    if not isinstance(provider_config, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for key in ("options", "settings"):
+        block = provider_config.get(key)
+        if isinstance(block, dict):
+            out.update(block)
+    return out
+
+
 def get_opencode_custom_provider_adapter(
     provider_id: str,
     provider_config: Dict[str, Any],
@@ -844,7 +881,7 @@ def get_opencode_custom_provider_adapter(
         if isinstance(adapter, str) and adapter in _CUSTOM_PROVIDER_ADAPTERS:
             return adapter
 
-    npm = provider_config.get("npm")
+    npm = provider_config.get("npm") or provider_config.get("package")
     adapter = next(
         (
             adapter_key
@@ -855,8 +892,8 @@ def get_opencode_custom_provider_adapter(
     )
     if adapter is None:
         return None
-    options = provider_config.get("options")
-    base_url = options.get("baseURL") if isinstance(options, dict) else None
+    options = opencode_provider_settings(provider_config)
+    base_url = options.get("baseURL")
     if not isinstance(base_url, str) or not base_url.strip():
         return None
     return adapter
@@ -978,8 +1015,8 @@ def read_opencode_provider_user_models(
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
     if probe.config is None:
         return {}
-    provider_map = probe.config.get("provider")
-    if not isinstance(provider_map, dict):
+    provider_map = iter_opencode_config_providers(probe.config)
+    if not provider_map:
         return {}
     provider_config = provider_map.get(provider_id)
     if not isinstance(provider_config, dict):
@@ -1005,8 +1042,8 @@ def read_opencode_custom_providers(
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
     if probe.config is None:
         return {}
-    provider_map = probe.config.get("provider")
-    if not isinstance(provider_map, dict):
+    provider_map = iter_opencode_config_providers(probe.config)
+    if not provider_map:
         return {}
     out: Dict[str, Dict[str, Any]] = {}
     for provider_id, provider_config in provider_map.items():
@@ -1387,14 +1424,10 @@ def read_opencode_provider_base_url(
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
     if probe.config is None:
         return None
-    provider_map = probe.config.get("provider")
-    if not isinstance(provider_map, dict):
-        return None
+    provider_map = iter_opencode_config_providers(probe.config)
     provider_config = provider_map.get(provider_id)
     if not isinstance(provider_config, dict):
         return None
-    options = provider_config.get("options")
-    if not isinstance(options, dict):
-        return None
+    options = opencode_provider_settings(provider_config)
     value = options.get("baseURL")
     return value if isinstance(value, str) and value.strip() else None
