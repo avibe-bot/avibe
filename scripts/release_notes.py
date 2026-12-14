@@ -520,10 +520,10 @@ def actions_rehearsal_summary(counts, body, budget):
         marker = "\n**Preview truncated at the 1 MiB step summary limit.**\n"
         end += marker
         room -= len(marker)
-        if room < 6:
-            return counts + marker if len(counts + marker) <= budget else marker[:max(0, budget)]
         # Even a single huge backtick run must fit alongside two longer fences.
         width = min(width, room // 3 + 1)
+        if width < 3 or room - 2 * width < 2:  # No space for both fences and a full line prefix.
+            return counts + marker if len(counts + marker) <= budget else marker[:max(0, budget)]
         text = text[:room - 2 * width].removesuffix(b"\n|").removesuffix(b"\n")
     fence = "`" * width
     return f"{start}{fence}\n{text.decode('utf-8', errors='ignore')}\n{fence}{end}"

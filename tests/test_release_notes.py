@@ -122,13 +122,17 @@ def rehearsal_args(monkeypatch, repo, notes_range):
     return git, candidate
 
 
-@pytest.mark.parametrize(("notes_range", "tip", "count", "parts"), [
-    ("v3.2.12..master", "HEAD", 1, 1), ("v3.2.11..v3.2.12", "v3.2.12", 406, 13),
+@pytest.mark.parametrize(("notes_range", "tip", "count", "parts", "tag_run"), [
+    ("v3.2.12..master", "HEAD", 1, 1, False), ("v3.2.12..master", "HEAD", 1, 1, True),
+    ("v3.2.11..v3.2.12", "v3.2.12", 406, 13, False),
 ])
 def test_rehearsal_reads_exact_local_range_and_keeps_summary_metrics_only(
-    tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys, notes_range, tip, count, parts,
+    tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys, notes_range, tip, count, parts, tag_run,
 ):
     git, _ = rehearsal_args(monkeypatch, rehearsal_repo, notes_range)
+    if tag_run:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
     output = tmp_path / "preview.md"
     if tip != "HEAD":  # Rehearsing a range ending at a tag is not a tag run.
         monkeypatch.setenv("NOTES_REHEARSAL_OUT", str(output))
@@ -180,6 +184,17 @@ def test_actions_rehearsal_fences_notes_after_counts_and_bounds_summary(
     assert ("truncated" in closing) == bool(padding)
     if not padding:
         assert content.count("**Full Changelog**") == 2
+
+
+def test_nearly_full_summary_never_cuts_a_line_prefix_or_fence():
+    for budget in range(256):
+        text = notes.actions_rehearsal_summary("Counts\n", "中文\n" + "`" * 200, budget)
+        assert len(text.encode()) <= budget
+        if "<details>" in text:
+            _, block, closing = text.split("<details>", 1)[1].split("\n\n", 2)
+            fence, *lines, end = block.splitlines()
+            assert len(fence) >= 3 and fence == end and "truncated" in closing
+            assert lines and all(line.startswith("| ") for line in lines)
 
 
 @pytest.mark.parametrize(("name", "value"), [
