@@ -2816,32 +2816,39 @@ final class DirectPathAppTests: XCTestCase {
                 )
             )
         }
-        try await steps.wait("confirmation published",
-            for: app.$systemScheduleConfirmation.map { $0 != nil }, or: requestEnded,
-            budget: WebKitReadiness.launchedTransportOperation,
-            onArm: { trace.mark("confirmation-armed") }, onAnswer: { trace.mark("confirmation-answered") })
+        let outcome = try await steps.waitForSameOriginReceipt(
+            confirmation: app.$systemScheduleConfirmation.map { $0?.id }, ended: requestEnded, trace: trace
+        ) { publishedID in
+            let revokedConfirmation = try XCTUnwrap(app.systemScheduleConfirmation)
+            guard revokedConfirmation.id == publishedID else {
+                XCTFail("The published confirmation was replaced before provisional revocation")
+                return false
+            }
+
+            // Drive the production provisional delegate before the old WebKit
+            // document is replaced, so its outstanding JS call can read the
+            // native rejection. Then actually replace it with a same-origin page.
+            trace.mark("provisional-enter")
+            try page.beginPrimaryProvisionalNavigation()
+            trace.mark("provisional-exit")
+            guard app.systemScheduleConfirmation == nil else {
+                XCTFail("Provisional start did not revoke the confirmation synchronously.")
+                app.confirmSystemSchedule(id: revokedConfirmation.id)
+                return false
+            }
+            return true
+        }
         trace.mark("test-resumed")
-        if requestEnded.value {
+        let revokedID: UUID
+        switch outcome {
+        case .earlyReturn:
             _ = try await request.value // Propagate a lost process to onceMoreIfItsPageProcessEnded.
             return XCTFail("The JS request returned before provisional revocation")
+        case .failedRevocation:
+            return // Already failed at the synchronous check.
+        case .receipt(let id):
+            revokedID = id
         }
-        let revokedConfirmation = try XCTUnwrap(app.systemScheduleConfirmation)
-
-        // Drive the production provisional delegate before the old WebKit
-        // document is replaced, so its outstanding JS call can read the
-        // native rejection. Then actually replace it with a same-origin page.
-        trace.mark("provisional-enter")
-        try page.beginPrimaryProvisionalNavigation()
-        trace.mark("provisional-exit")
-        guard app.systemScheduleConfirmation == nil else {
-            XCTFail("Provisional start did not revoke the confirmation synchronously.")
-            app.confirmSystemSchedule(id: revokedConfirmation.id)
-            return
-        }
-        try await steps.wait("revocation receipt", for: requestEnded,
-            budget: WebKitReadiness.launchedTransportOperation,
-            onArm: { trace.mark("receipt-armed") }, onAnswer: { trace.mark("receipt-answered") })
-        trace.mark("receipt-resumed")
         let receipt = try jsonObject(try await request.value)
         trace.mark("receipt-read")
         XCTAssertEqual(receipt["state"] as? String, "stale_context")
@@ -2858,7 +2865,7 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(app.runtimeOpenAttempt?.id, attemptID)
         XCTAssertTrue(page.hasTrustedScheduleSource(origin: instance))
 
-        app.confirmSystemSchedule(id: revokedConfirmation.id)
+        app.confirmSystemSchedule(id: revokedID)
         XCTAssertEqual(platform.scheduleCalls, 0)
         XCTAssertEqual(platform.systemCreationCalls, 0)
     }
@@ -11120,10 +11127,8 @@ private final class RuntimePageRecord {
     var page: RuntimePage?
 }
 
-/// Run 49298311271 spent 342 s between publication and the receipt. Separate
-/// resuming the test from time inside the provisional delegate, the App's
-/// answer and the JS round trip. Keep the clocks at the end of the longest
-/// gap; one gate notice survives even a passing shard's clipped console log.
+/// Keep the clocks at the end of the longest gap so the passing shard's
+/// clipped console still shows if the delay moved to the App or JS return.
 @MainActor
 private final class SameOriginTrace {
     private let started = ContinuousClock.now
@@ -11182,14 +11187,78 @@ private struct ScheduleSteps {
         print("[iOS fixture] route=\(route) stage=\(entry)")
     }
 
+    enum SameOriginOutcome {
+        case earlyReturn, failedRevocation, receipt(UUID)
+    }
+
+    // Run 49311846976 spent 323 s waiting for the test task to run after
+    // confirmation. Drive revocation on the first main-queue turn after
+    // @Published's willSet, and wake the test only for the terminal result.
+    func waitForSameOriginReceipt(
+        confirmation: some Publisher<UUID?, Never>, ended: CurrentValueSubject<Bool, Never>,
+        trace: SameOriginTrace, revoke: @escaping @MainActor (UUID) throws -> Bool,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> SameOriginOutcome {
+        var observation: AnyCancellable?
+        var terminal: AnyCancellable?
+        defer { observation?.cancel(); terminal?.cancel() }
+        ClockBeats.start()
+        return try await withCheckedThrowingContinuation { continuation in
+            var bound: WebKitReadiness.WallClockBound?
+            var revokedID: UUID?
+
+            @MainActor func finish(_ result: Result<SameOriginOutcome, Error>) {
+                guard let active = bound else { return }
+                bound = nil
+                active.cancel()
+                continuation.resume(with: result)
+            }
+
+            @MainActor func arm(_ stage: String) {
+                bound?.cancel()
+                let started = ContinuousClock.now
+                bound = WebKitReadiness.WallClockBound(after: WebKitReadiness.launchedTransportOperation) {
+                    let error = Timeout(steps: self, stage: stage, diagnostic: nil)
+                    XCTFail("\(error) [\(ClockBeats.summary(since: started))]", file: file, line: line)
+                    finish(.failure(error))
+                }
+            }
+
+            arm("confirmation published")
+            trace.mark("confirmation-armed")
+            terminal = ended.first(where: { $0 }).sink { _ in
+                guard bound != nil else { return }
+                guard let revokedID else { return finish(.success(.earlyReturn)) }
+                note("revocation receipt")
+                trace.mark("receipt-answered")
+                finish(.success(.receipt(revokedID)))
+            }
+            observation = confirmation.compactMap { $0 }.first().sink { id in
+                guard bound != nil else { return }
+                note("confirmation published")
+                trace.mark("confirmation-published")
+                DispatchQueue.main.async {
+                    guard bound != nil, !ended.value else { return }
+                    do {
+                        guard try revoke(id) else { return finish(.success(.failedRevocation)) }
+                        guard bound != nil else { return }
+                        revokedID = id
+                        arm("revocation receipt")
+                        trace.mark("receipt-armed")
+                    } catch {
+                        finish(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
     func wait(
         _ stage: String,
         for event: some Publisher<Bool, Never>,
         or ended: CurrentValueSubject<Bool, Never>? = nil,
         budget: Duration = .seconds(30),
         diagnostic: (@MainActor @Sendable () -> String)? = nil,
-        onArm: (@MainActor () -> Void)? = nil,
-        onAnswer: (@MainActor () -> Void)? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws {
@@ -11200,11 +11269,9 @@ private struct ScheduleSteps {
             budget: budget, onTimeout: Timeout(steps: self, stage: stage, diagnostic: diagnostic),
             file: file, line: line
         ) { answer in
-            onArm?() // withinLaunch has installed the deadline, even for a replayed value.
             observation = event.first(where: { $0 }).sink { _ in
                 note(stage)
                 answer(true)
-                onAnswer?() // The deadline is disarmed, but the waiting task hasn't resumed yet.
             }
             terminal = ended?.first(where: { $0 }).sink { _ in answer(false) }
         }
