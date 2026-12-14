@@ -7978,7 +7978,20 @@ def test_opencode_v2_oauth_attempt_completion_cancellation_and_readback(monkeypa
     save_direct_auth_config(config)
     upsert_opencode_provider_api_key("test-provider", "old-v2-test-key", home=isolated)
     api.setup_opencode_permission()
+    cli_version = {"value": "2.0.32"}
     monkeypatch.setattr(api, "resolve_cli_path", lambda _: str(isolated / "bin/opencode"))
+    monkeypatch.setattr(
+        api,
+        "detect_cli_async",
+        AsyncMock(
+            side_effect=lambda *_a, **_k: {
+                "found": True,
+                "path": str(isolated / "bin/opencode"),
+                "status": "ok",
+                "version": cli_version["value"],
+            }
+        ),
+    )
     monkeypatch.setattr(api, "_backend_apply_receipts", {})
     db_path = isolated / "data" / "opencode" / "opencode.db"
     monkeypatch.setattr(OpenCodeNativeSessionProvider, "default_db_path", classmethod(lambda cls, p=db_path: p))
@@ -8144,6 +8157,14 @@ def test_opencode_v2_oauth_attempt_completion_cancellation_and_readback(monkeypa
             assert conn_state["auth"] == "subscription"
             assert conn_state["application"] == "applied"
             assert conn_state["ready"] is True
+
+            # Downgrading to OpenCode 1.x cannot use V2 SQLite-only OAuth credentials.
+            cli_version["value"] = "1.19.6"
+            v1_conn = await api.get_backend_connection("opencode")
+            assert v1_conn["auth"] == "none"
+            assert v1_conn["ready"] is False
+            assert v1_conn["entry_eligible"] is False
+            cli_version["value"] = "2.0.32"
 
             catalog = await api.get_opencode_providers_async()
             assert catalog["ok"] is True
