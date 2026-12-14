@@ -431,6 +431,9 @@ Repair backend login or provider auth through the IM flow.
 /setup code <value>
 ```
 
+- after personal Google sign-in, Avibe checks which public models the CLI offers without sending a prompt.
+  Opening a session or testing the connection refreshes the menu. If you change accounts outside Avibe,
+  sign in again through Avibe or open a new session to refresh the choices.
 - the Gemini API key and Agent Platform methods are set in Web Settings; when their sign-in fails, the reply says
   to replace the key or names the Google Cloud login command to run
 

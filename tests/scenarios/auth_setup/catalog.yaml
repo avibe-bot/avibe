@@ -1728,7 +1728,7 @@ scenarios:
       - tests/test_antigravity_auth_and_install.py::test_antigravity_auth_save_validation_uses_configured_language
       - tests/test_antigravity_auth_and_install.py::test_agent_platform_adc_detection_and_gcp_settings
   - id: AUTH-SETUP-931
-    name: Antigravity Web re-login uses native no-browser mode or isolates the legacy opener, shows a link, accepts the callback URL, and reaches account-scoped catalog cutover
+    name: Antigravity Web re-login uses native no-browser mode or isolates the legacy opener, shows a link, accepts the callback URL, and refreshes personal model choices before the first prompt
     status: covered
     kind: recovery
     layer: scenario

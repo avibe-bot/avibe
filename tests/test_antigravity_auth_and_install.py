@@ -209,17 +209,26 @@ async def test_oauth_credential_cutover_discards_previous_account_model_menu(
     Existing cache tests changed an API key/mode, so they missed this cutover.
     """
     from modules.agents.antigravity.models import (
-        auth_config_fingerprint, read_antigravity_live_models, record_antigravity_live_models,
+        auth_config_fingerprint, observation_scope, read_antigravity_live_models, record_antigravity_live_models,
     )
     from vibe.backend_model_catalog import backend_model_snapshot
 
     cfg = V2Config.load().agents.antigravity
     before_fingerprint = auth_config_fingerprint(cfg)
-    record_antigravity_live_models(cfg, {"configOptions": [{
+    prior_scope = observation_scope(cfg)
+    # The account inventory must stay private, but an unchanged public menu
+    # would still offer Flash and fail on the first prompt.
+    before = api.antigravity_models(schedule_refresh=False)["models"]
+    assert "gemini-3.8-flash" in before
+    previous = {"configOptions": [{
         "id": "model", "category": "model", "currentValue": "account-a-only",
-        "options": [{"value": "account-a-only"}],
-    }]})
+        "options": [{"value": "account-a-only"}, {"value": "gemini-4-neon", "name": "private-label"}],
+    }]}
+    record_antigravity_live_models(cfg, previous, auth_fingerprint=prior_scope)
     assert read_antigravity_live_models(cfg) is None  # OAuth mode cannot name the active account.
+    menu = api.antigravity_models(schedule_refresh=False)
+    assert menu["models"] == ["gemini-4-neon"] and "private-label" not in str(menu)
+
     service = _make_auth_service()
 
     if transition == "login":
@@ -237,6 +246,14 @@ async def test_oauth_credential_cutover_discards_previous_account_model_menu(
     assert auth_config_fingerprint(current) == before_fingerprint
     assert read_antigravity_live_models(current) is None
     assert backend_model_snapshot("antigravity", schedule_refresh=False)["authoritative"] is False
+    # An old session starting before the cutover may finish after it.
+    record_antigravity_live_models(cfg, previous, auth_fingerprint=prior_scope)
+    expected = ["gemini-4-neon", "gemini-4-carbon"] if transition == "login" else before
+    assert "session/prompt" not in fake_agy.rpc_methods()
+    fake_agy.clear_logs()
+    assert api.antigravity_models(schedule_refresh=False)["models"] == expected
+    assert [row["value"] for row in api.agent_model_options("antigravity", cached_only=True)["models"]] == expected
+    assert not fake_agy.invocations()
 
 
 def test_oauth_url_buffers_split_chunks() -> None:
