@@ -151,11 +151,33 @@ def test_a_download_without_the_pinned_team_signature_is_refused(tmp_path, monke
     assert codec.verified_library() is None
 
 
-def test_a_library_signed_by_another_team_is_refused(tmp_path, monkeypatch, fresh):
-    """A real signature that is not the pinned team's: Apple's own dylib against a team it is not."""
-    other = Path("/usr/lib/libSystem.B.dylib")
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not codec._CODESIGN.is_file(),
+    reason="macOS codesign required",
+)
+def test_a_library_signed_by_another_team_is_refused(monkeypatch, fresh):
+    """A real Apple-signed binary on disk is refused for team/requirement mismatch, not ENOENT."""
+    other = codec._CODESIGN
+    assert other.is_file()
+    baseline = codec._codesign("--verify", "--strict", str(other))
+    assert baseline is not None and baseline.returncode == 0
+
+    real_codesign = codec._codesign
+    calls = []
+
+    def recording_codesign(*arguments):
+        result = real_codesign(*arguments)
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(codec, "_codesign", recording_codesign)
     assert codec.satisfies_team(other, "0000000000") is False
+    assert len(calls) == 1 and calls[0] is not None
+    assert calls[0].returncode == 3
+    assert "failed to satisfy" in calls[0].stderr.lower()
+    assert "no such file" not in calls[0].stderr.lower()
     assert codec.satisfies_team(other, 'x" or anchor apple') is False  # Never a requirement string.
+    assert len(calls) == 1
     assert codec._TEAM_ID.fullmatch("68B2SQ6YK3")
 
 
