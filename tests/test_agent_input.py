@@ -35,6 +35,18 @@ def test_clock_and_switches_are_evaluated_for_each_native_input():
     assert metadata == AgentInputMetadata(user_id="U1", user_name="Alex")
 
 
+@pytest.mark.parametrize(("name", "expected"), [
+    (None, "[<U(1)>]"),
+    ("U[1]", "[<U(1)>]"),
+    (" U<1> ", "[<U(1)>]"),
+    ("  ", "[<U(1)>]"),
+    ("Alex", "[Alex<U(1)>]"),
+])
+def test_sender_shows_only_a_distinct_sanitized_name(name, expected):
+    metadata = AgentInputMetadata(user_id="U[1]", user_name=name)
+    assert metadata.render("hello", SimpleNamespace(include_time_info=False)) == f"{expected}\nhello"
+
+
 def _scheduler_context(tmp_path, *, trigger_kind, task_id=None, metadata=None):
     """A dispatch context exactly as the scheduler builds it for a Harness run."""
     from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, parse_session_key

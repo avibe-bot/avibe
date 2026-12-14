@@ -263,7 +263,7 @@ class OpenCodeStopIntentTests(unittest.IsolatedAsyncioTestCase):
                 return None
 
         class _Server:
-            async def list_messages(self, **_kwargs):
+            async def list_messages(self, _session_id: str = "", _directory: str = "", **_kwargs):
                 entered.set()
                 await asyncio.Event().wait()
 
@@ -297,7 +297,7 @@ class OpenCodeStopIntentTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         task = asyncio.create_task(OpenCodePollLoop(agent).run_restored_poll_loop(poll, _Server()))
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -318,7 +318,7 @@ class _StubOpenCodeServer:
     async def ensure_directory_ready(self, _directory):
         return None
 
-    async def list_messages(self, **_kwargs):
+    async def list_messages(self, _session_id: str = "", _directory: str = "", **_kwargs):
         return []
 
     async def prompt_async(self, **_kwargs):

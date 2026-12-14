@@ -1627,7 +1627,7 @@ scenarios:
       publishes no Health grant and cannot read or sync. Native link and consent
       presentation are covered by the App tests; instance consent and retry by
       test_device_health_consent.py.
-  - id: AUTH-SETUP-942
+  - id: AUTH-SETUP-943
     name: An instance redeems a browser admission and accepts a cookie-free live connection
     status: covered
     kind: authorization
@@ -1860,4 +1860,11 @@ scenarios:
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 never routes a 503 database_migrating response to /setup and enters the shell once migration finishes
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 keeps a generic 503/network failure out of /setup when GET /health reports phase=database_migrating and rechecks when phase clears even if /ready is 401
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 still routes a truly unconfigured instance (setup_state.needs_setup=true) to /setup
+  - id: AUTH-SETUP-942
+    name: OpenCode V2 OAuth propagates attemptID across code completion, cancellation, runtime apply, and Settings readback
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: opencode
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_opencode_v2_oauth_attempt_completion_cancellation_and_readback
 next_priority: []

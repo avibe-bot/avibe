@@ -1862,13 +1862,21 @@ def create_app(
         try:
             lease = await lease_generation(purpose.strip(), ttl_seconds=float(ttl_seconds))
         except Exception as exc:
+            from modules.agents.opencode.v2_client import OpenCodeUnsupportedProtocolError
+
             logger.exception("internal OpenCode generation lease failed")
+            error_code = (
+                "opencode_unsupported_protocol"
+                if isinstance(exc, OpenCodeUnsupportedProtocolError)
+                else "opencode_server_unavailable"
+            )
             return JSONResponse(
                 status_code=503,
-                content={"ok": False, "error": "opencode_server_unavailable", "detail": str(exc)},
+                content={"ok": False, "error": error_code, "detail": str(exc)},
             )
         server = lease["server"]
-        return {
+        protocol = getattr(server, "protocol", "v1")
+        body = {
             "ok": True,
             "lease_id": lease["lease_id"],
             "generation_id": server.generation_id,
@@ -1876,6 +1884,9 @@ def create_app(
             "request_timeout_seconds": server.request_timeout_seconds,
             "model_hub_provider_ids": list(server.model_hub_provider_ids),
         }
+        if protocol != "v1":
+            body["protocol"] = protocol
+        return body
 
     @app.post("/internal/opencode/generation-leases/{lease_id}/release")
     async def _release_opencode_generation_lease(lease_id: str) -> Any:

@@ -30,6 +30,8 @@ from vibe.opencode_config import get_opencode_auth_path, parse_jsonc_object
 
 from .caller_context import PLUGIN_FILENAME, PLUGIN_SOURCE
 from .client_manager import _binary_identity, _digest
+from .server import generation_records_dir
+from .v2_client import PROTOCOL_V2, read_v2_credential_metadata_sync, v2_generation_plugin_dir
 
 # These native providers have a simple environment API-key credential. Do not
 # infer a provider from an arbitrary *_TOKEN, a helper or a cloud SDK profile.
@@ -90,6 +92,8 @@ def _profile(env: Mapping[str, str]):
     if any(k.startswith("OPENCODE_") and k != "OPENCODE_API_KEY" and v for k, v in env.items()):
         raise ValueError("alternate OpenCode profile")
     home, conf, auth = _roots(env)
+    if read_v2_credential_metadata_sync(db_path=auth.parent / "opencode.db"):
+        raise ValueError("no stable native credential")
     credentials, revision = _credentials(auth)
     # Include endpoint, organization, project, etc. from the same provider
     # namespaces. Unrelated application credentials are not OpenCode accounts.
@@ -270,17 +274,41 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
         plugin_path = _roots(os.environ)[1] / "plugins" / PLUGIN_FILENAME
         plugins = actual.get("plugin", [])
         permission = actual.get("permission")
-        managed = (isinstance(tools, dict) and tools.get("skill") is False) or (
-            isinstance(permission, dict) and permission.get("skill") == "deny"
-        )
-        if (
-            not managed
-            or not isinstance(plugins, list)
-            or any(p not in (str(plugin_path), plugin_path.as_uri()) for p in plugins)
-            or actual.get("enterprise")
-            or actual.get("plugins")
-        ):
-            raise ValueError("unproven effective OpenCode config")
+        if getattr(server, "protocol", "v1") == PROTOCOL_V2:
+            expected_v2_plugin = str(v2_generation_plugin_dir(generation_records_dir(), server.generation_id))
+            v2_plugins = actual.get("plugins", [])
+            policies = actual.get("policies", [])
+            managed = isinstance(policies, list) and any(
+                isinstance(rule, dict)
+                and rule.get("action") == "tool.use"
+                and rule.get("resource") == "skill"
+                and rule.get("effect") == "deny"
+                for rule in policies
+            )
+            valid_v2_plugins = isinstance(v2_plugins, list) and all(
+                isinstance(entry, dict) and entry.get("package") == expected_v2_plugin
+                for entry in v2_plugins
+            )
+            if (
+                not managed
+                or not valid_v2_plugins
+                or bool(plugins)
+                or actual.get("enterprise")
+                or actual.get("providers")
+            ):
+                raise ValueError("unproven effective OpenCode config")
+        else:
+            managed = (isinstance(tools, dict) and tools.get("skill") is False) or (
+                isinstance(permission, dict) and permission.get("skill") == "deny"
+            )
+            if (
+                not managed
+                or not isinstance(plugins, list)
+                or any(p not in (str(plugin_path), plugin_path.as_uri()) for p in plugins)
+                or actual.get("enterprise")
+                or actual.get("plugins")
+            ):
+                raise ValueError("unproven effective OpenCode config")
         if _digest({k: actual[k] for k in _MODEL_CONFIG if k in actual}) != scope.config_digest:
             raise ValueError("different effective provider config")
         providers = await server.direct_picker_providers(scope.cwd)

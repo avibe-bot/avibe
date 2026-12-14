@@ -7973,9 +7973,247 @@ def test_database_migrating_readiness_and_auth_setup_recovery_closed_loop(monkey
     assert config_fresh.get_json()["setup_state"]["needs_setup"] is True
 
 
+def test_opencode_v2_oauth_attempt_completion_cancellation_and_readback(monkeypatch, tmp_path):
+    """AUTH-SETUP-942: OpenCode V2 OAuth attemptID -> code completion / cancel -> V2 SQLite -> apply -> Settings readback."""
+    import sqlite3
+    from core.backend_restart import BackendRestartCoordinator
+    from core.internal_server import create_app
+    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+    from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
+    from vibe import api, internal_client
+    from vibe.opencode_config import upsert_opencode_provider_api_key
+    from tests.test_backend_restart import _AgentService, _controller
+
+    isolated = tmp_path / "opencode_v2_oauth_user"
+    isolated.mkdir()
+    monkeypatch.setenv("HOME", str(isolated))
+    monkeypatch.setenv("AVIBE_HOME", str(isolated / "avibe"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(isolated / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(isolated / "data"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls, h=isolated: h))
+    config = V2Config.default()
+    config.agents.opencode.enabled = True
+    save_direct_auth_config(config)
+    upsert_opencode_provider_api_key("test-provider", "old-v2-test-key", home=isolated)
+    api.setup_opencode_permission()
+    cli_version = {"value": "2.0.32"}
+    monkeypatch.setattr(api, "resolve_cli_path", lambda _: str(isolated / "bin/opencode"))
+    monkeypatch.setattr(
+        api,
+        "detect_cli_async",
+        AsyncMock(
+            side_effect=lambda *_a, **_k: {
+                "found": True,
+                "path": str(isolated / "bin/opencode"),
+                "status": "ok",
+                "version": cli_version["value"],
+            }
+        ),
+    )
+    monkeypatch.setattr(api, "_backend_apply_receipts", {})
+    db_path = isolated / "data" / "opencode" / "opencode.db"
+    monkeypatch.setattr(OpenCodeNativeSessionProvider, "default_db_path", classmethod(lambda cls, p=db_path: p))
+
+    async def scenario():
+        service = _AgentService()
+        service.agents = {"opencode": object()}
+        service.active = True
+        controller = _controller(service)
+        renew = AsyncMock()
+        coordinator = BackendRestartCoordinator(controller, AsyncMock(), renew=renew, poll_interval=0.001)
+        controller.backend_restart_coordinator = coordinator
+        internal_app = create_app(controller)
+
+        attempts_started: list[tuple[str, dict]] = []
+        completed_calls: list[tuple[str, str, dict]] = []
+        cancelled_calls: list[tuple[str, str]] = []
+        connected_state = {"oauth_active": False}
+
+        def _write_v2_oauth_credential() -> None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS credential (
+                        id TEXT PRIMARY KEY,
+                        integration_id TEXT,
+                        active INTEGER,
+                        connector_id TEXT,
+                        method_id TEXT,
+                        value TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO credential VALUES (?, ?, ?, ?, ?, ?)",
+                    ("cred_v2_oauth_1", "test-provider", 1, "oauth", "code-oauth", "SYNTHETIC_SECRET"),
+                )
+
+        async def handle_providers(_req):
+            return web.json_response(
+                {
+                    "data": [
+                        {
+                            "id": "test-provider",
+                            "name": "Test Provider",
+                            "integrationID": "test-provider",
+                            "activation": "enabled" if connected_state["oauth_active"] else "disabled",
+                        }
+                    ]
+                }
+            )
+
+        async def handle_models(_req):
+            return web.json_response(
+                {
+                    "data": [
+                        {
+                            "id": "test-model",
+                            "name": "Test Model",
+                            "providerID": "test-provider",
+                            "variants": [{"id": "high"}],
+                        }
+                    ]
+                }
+            )
+
+        async def handle_integrations(_req):
+            conns = (
+                [{"type": "credential", "id": "cred_v2_oauth_1", "label": "OAuth", "method": "oauth"}]
+                if connected_state["oauth_active"]
+                else []
+            )
+            return web.json_response(
+                {
+                    "data": [
+                        {
+                            "id": "test-provider",
+                            "methods": [
+                                {"id": "api-key", "type": "api", "label": "API Key"},
+                                {"id": "code-oauth", "type": "oauth", "label": "OAuth Code"},
+                            ],
+                            "connections": conns,
+                        }
+                    ]
+                }
+            )
+
+        async def handle_oauth_start(req):
+            body = await req.json()
+            attempt_id = f"att_v2_{len(attempts_started) + 1}"
+            attempts_started.append((attempt_id, body))
+            return web.json_response(
+                {
+                    "data": {
+                        "attemptID": attempt_id,
+                        "url": f"https://provider.invalid/v2/{attempt_id}",
+                        "mode": "code",
+                    }
+                }
+            )
+
+        async def handle_oauth_complete(req):
+            body = await req.json()
+            iid = req.match_info["iid"]
+            aid = req.match_info["aid"]
+            completed_calls.append((iid, aid, body))
+            connected_state["oauth_active"] = True
+            _write_v2_oauth_credential()
+            return web.json_response({"data": {"status": "complete"}})
+
+        async def handle_oauth_cancel(req):
+            cancelled_calls.append((req.match_info["iid"], req.match_info["aid"]))
+            return web.Response(status=204)
+
+        upstream = web.Application()
+        upstream.router.add_get("/api/provider", handle_providers)
+        upstream.router.add_get("/api/model", handle_models)
+        upstream.router.add_get("/api/integration", handle_integrations)
+        upstream.router.add_post("/api/integration/{iid}/connect/oauth", handle_oauth_start)
+        upstream.router.add_post("/api/integration/{iid}/connect/oauth/{aid}/complete", handle_oauth_complete)
+        upstream.router.add_delete("/api/integration/{iid}/connect/oauth/{aid}", handle_oauth_cancel)
+        server = web.AppRunner(upstream)
+        await server.setup()
+        site = web.TCPSite(server, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        v2_client = OpenCodeV2ServerClient(f"http://127.0.0.1:{port}", auth_secret="v2-scenario-secret")
+
+        harness = AuthSetupScenarioHarness()
+        auth = harness.service
+        monkeypatch.setattr(auth, "_lease_opencode_server", lease_returning(v2_client))
+        monkeypatch.setattr(api, "_opencode_lease", ui_lease(AsyncMock(return_value=v2_client)))
+        monkeypatch.setattr(auth, "_refresh_backend_runtime", coordinator.request_restart)
+        monkeypatch.setattr(api, "load_config", V2Config.load)
+
+        async def projection(name):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=internal_app), base_url="http://localhost") as client:
+                response = await client.get(f"/internal/backend-application/{name}")
+                return {"status_code": response.status_code, "body": response.json()}
+
+        monkeypatch.setattr(internal_client, "backend_application", projection)
+        runner = ScenarioRunner(harness)
+
+        async def start_v2(h):
+            h.web_flow = await auth.start_web_setup("opencode", provider_id="test-provider", force_reset=False)
+            assert h.web_flow.callback_kind == "code"
+            assert h.web_flow.url == "https://provider.invalid/v2/att_v2_1"
+            assert h.web_flow.waiter_task is not None
+            assert attempts_started == [("att_v2_1", {"methodID": "code-oauth"})]
+            assert not completed_calls
+
+        async def complete_and_readback(h):
+            res = await auth.submit_web_code(h.web_flow.flow_id, "v2-consent-code")
+            assert res["ok"] is True
+            await h.web_flow.waiter_task
+            assert h.web_flow.state == "success"
+            assert completed_calls == [("test-provider", "att_v2_1", {"code": "v2-consent-code"})]
+            renew.assert_awaited_once_with("opencode", False)
+            assert await api._read_opencode_config_api_key("test-provider") is None
+
+            conn_state = await api.get_backend_connection("opencode")
+            assert conn_state["auth"] == "subscription"
+            assert conn_state["application"] == "applied"
+            assert conn_state["ready"] is True
+
+            # Downgrading to OpenCode 1.x cannot use V2 SQLite-only OAuth credentials.
+            cli_version["value"] = "1.19.6"
+            v1_conn = await api.get_backend_connection("opencode")
+            assert v1_conn["auth"] == "none"
+            assert v1_conn["ready"] is False
+            assert v1_conn["entry_eligible"] is False
+            cli_version["value"] = "2.0.32"
+
+            catalog = await api.get_opencode_providers_async()
+            assert catalog["ok"] is True
+            row = next(p for p in catalog["providers"] if p["id"] == "test-provider")
+            assert row["configured"] is True
+            assert row["has_auth"] is True
+            assert row["active_auth_type"] == "oauth"
+
+        async def cancel_second_attempt(h):
+            second = await auth.start_web_setup("opencode", provider_id="test-provider", force_reset=False)
+            assert second.url == "https://provider.invalid/v2/att_v2_2"
+            cancel_res = await auth.cancel_web_flow(second.flow_id)
+            assert cancel_res["ok"] is True
+            assert cancelled_calls == [("test-provider", "att_v2_2")]
+
+        try:
+            await runner.run(
+                ScenarioStep("start_v2", start_v2),
+                ScenarioStep("complete_and_readback", complete_and_readback),
+                ScenarioStep("cancel_second_attempt", cancel_second_attempt),
+            )
+            ScenarioExpect.step_history(runner, ["start_v2", "complete_and_readback", "cancel_second_attempt"])
+        finally:
+            await v2_client.close_http_session()
+            await server.cleanup()
+
+    asyncio.run(scenario())
+
 
 def test_browser_instance_admission_to_live_connection(browser_channel_origin):
-    """Scenario: AUTH-SETUP-942. Connect starting from an issued browser admission."""
+    """Scenario: AUTH-SETUP-943. Connect starting from an issued browser admission."""
     from fastapi import WebSocketDisconnect
     from tests.test_browser_channel import _connect, _protocols
     from vibe import remote_access

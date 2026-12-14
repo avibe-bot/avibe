@@ -19,6 +19,10 @@ from .types import BackendSessionTitle, NativeResumeSession
 logger = logging.getLogger(__name__)
 
 
+class OpenCodeNativeStoreBusyError(RuntimeError):
+    """Raised when OpenCode's SQLite store is locked and non-waiting fork reads cannot proceed."""
+
+
 @dataclass(frozen=True)
 class OpenCodeForkPoint:
     available: bool
@@ -42,67 +46,171 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
 
+    @staticmethod
+    def _table_names(conn: sqlite3.Connection) -> set[str]:
+        return {
+            str(row[0])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            if row and row[0]
+        }
+
+    @staticmethod
+    def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+        return {
+            str(row[1])
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            if len(row) > 1 and row[1]
+        }
+
+    @staticmethod
+    def _directory_candidates(working_path: str) -> tuple[str, ...]:
+        resolved = os.path.realpath(working_path)
+        return tuple(dict.fromkeys((working_path, resolved)))
+
+    def _query_session_table_metadata(
+        self,
+        conn: sqlite3.Connection,
+        table: str,
+        store: str,
+        working_path: str,
+        dir_candidates: tuple[str, ...],
+    ) -> list[NativeResumeSession]:
+        cols = self._table_columns(conn, table)
+        if "id" not in cols or "directory" not in cols:
+            return []
+        title_col = "title" if "title" in cols else "''"
+        created_col = "time_created" if "time_created" in cols else "NULL"
+        updated_col = "time_updated" if "time_updated" in cols else "NULL"
+        placeholders = ", ".join("?" for _ in dir_candidates)
+        where_clauses = [f"directory IN ({placeholders})"]
+        if "parent_id" in cols:
+            where_clauses.append("parent_id IS NULL")
+        if "time_archived" in cols:
+            where_clauses.append("time_archived IS NULL")
+        query = (
+            f"SELECT id, {title_col}, {created_col}, {updated_col} "
+            f"FROM {table} "
+            f"WHERE {' AND '.join(where_clauses)} "
+            "ORDER BY time_updated DESC, id DESC"
+            if "time_updated" in cols
+            else f"SELECT id, {title_col}, {created_col}, {updated_col} "
+            f"FROM {table} "
+            f"WHERE {' AND '.join(where_clauses)} "
+            "ORDER BY id DESC"
+        )
+        rows: list[NativeResumeSession] = []
+        for session_id, title, created_ms, updated_ms in conn.execute(query, dir_candidates).fetchall():
+            created_at = dt_from_ts(created_ms, millis=True)
+            updated_at = dt_from_ts(updated_ms, millis=True)
+            rows.append(
+                NativeResumeSession(
+                    agent="opencode",
+                    agent_prefix="oc",
+                    native_session_id=str(session_id),
+                    working_path=working_path,
+                    created_at=created_at,
+                    updated_at=updated_at,
+                    sort_ts=(updated_at or created_at).timestamp() if (updated_at or created_at) else 0.0,
+                    locator={"title": str(title or ""), "store": store},
+                )
+            )
+        return rows
+
     def list_metadata(self, working_path: str) -> list[NativeResumeSession]:
         if not self.db_path.exists():
             return []
-        rows: list[NativeResumeSession] = []
+        by_id: dict[str, NativeResumeSession] = {}
+        dir_candidates = self._directory_candidates(working_path)
         try:
             with self._connect() as conn:
-                cursor = conn.execute(
-                    """
-                    SELECT id, title, time_created, time_updated
-                    FROM session
-                    WHERE directory = ?
-                    ORDER BY time_updated DESC, id DESC
-                    """,
-                    (working_path,),
-                )
-                for session_id, title, created_ms, updated_ms in cursor.fetchall():
-                    created_at = dt_from_ts(created_ms, millis=True)
-                    updated_at = dt_from_ts(updated_ms, millis=True)
-                    rows.append(
-                        NativeResumeSession(
-                            agent="opencode",
-                            agent_prefix="oc",
-                            native_session_id=session_id,
-                            working_path=working_path,
-                            created_at=created_at,
-                            updated_at=updated_at,
-                            sort_ts=(updated_at or created_at).timestamp() if (updated_at or created_at) else 0.0,
-                            locator={"title": title or ""},
-                        )
-                    )
+                tables = self._table_names(conn)
+                if "session_v2" in tables:
+                    for item in self._query_session_table_metadata(
+                        conn, "session_v2", "v2", working_path, dir_candidates
+                    ):
+                        by_id[item.native_session_id] = item
+                if "session" in tables:
+                    for item in self._query_session_table_metadata(
+                        conn, "session", "v1", working_path, dir_candidates
+                    ):
+                        existing = by_id.get(item.native_session_id)
+                        if existing is None or item.sort_ts > existing.sort_ts:
+                            by_id[item.native_session_id] = item
         except Exception as exc:
             logger.warning("Failed to list OpenCode sessions for %s: %s", working_path, exc)
-        return rows
+        return sorted(by_id.values(), key=lambda item: (item.sort_ts, item.native_session_id), reverse=True)
+
+    @staticmethod
+    def _v2_assistant_preview(conn: sqlite3.Connection, native_session_id: str) -> str:
+        cursor = conn.execute(
+            """
+            SELECT data
+            FROM session_message
+            WHERE session_id = ? AND type = 'assistant'
+            ORDER BY seq DESC
+            LIMIT 20
+            """,
+            (native_session_id,),
+        )
+        for (blob,) in cursor.fetchall():
+            data = parse_json_blob(blob)
+            content = data.get("content")
+            if isinstance(content, list):
+                for part in reversed(content):
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        text = str(part.get("text") or "").strip()
+                        if text:
+                            return text
+            text = str(data.get("text") or "").strip()
+            if text:
+                return text
+        return ""
+
+    @staticmethod
+    def _v1_assistant_preview(conn: sqlite3.Connection, native_session_id: str) -> str:
+        cursor = conn.execute(
+            """
+            SELECT m.data, p.data
+            FROM part p
+            JOIN message m ON m.id = p.message_id
+            WHERE p.session_id = ?
+            ORDER BY p.time_created DESC, p.id DESC
+            """,
+            (native_session_id,),
+        )
+        for message_blob, part_blob in cursor.fetchall():
+            message_data = parse_json_blob(message_blob)
+            if message_data.get("role") != "assistant":
+                continue
+            part_data = parse_json_blob(part_blob)
+            if part_data.get("type") != "text":
+                continue
+            text = str(part_data.get("text") or "").strip()
+            if text:
+                return text
+        return ""
 
     def hydrate_preview(self, item: NativeResumeSession) -> NativeResumeSession:
         preview = ""
         if not self.db_path.exists():
             return item
+        store = str(item.locator.get("store") or "").strip().lower()
         try:
             with self._connect() as conn:
-                cursor = conn.execute(
-                    """
-                    SELECT m.data, p.data
-                    FROM part p
-                    JOIN message m ON m.id = p.message_id
-                    WHERE p.session_id = ?
-                    ORDER BY p.time_created DESC, p.id DESC
-                    """,
-                    (item.native_session_id,),
-                )
-                for message_blob, part_blob in cursor.fetchall():
-                    message_data = parse_json_blob(message_blob)
-                    if message_data.get("role") != "assistant":
-                        continue
-                    part_data = parse_json_blob(part_blob)
-                    if part_data.get("type") != "text":
-                        continue
-                    text = str(part_data.get("text") or "").strip()
-                    if text:
-                        preview = text
-                        break
+                tables = self._table_names(conn)
+                has_v2 = "session_message" in tables
+                has_v1 = "part" in tables and "message" in tables
+                if store == "v2":
+                    if has_v2:
+                        preview = self._v2_assistant_preview(conn, item.native_session_id)
+                elif store == "v1":
+                    if has_v1:
+                        preview = self._v1_assistant_preview(conn, item.native_session_id)
+                else:
+                    if has_v2:
+                        preview = self._v2_assistant_preview(conn, item.native_session_id)
+                    if not preview and has_v1:
+                        preview = self._v1_assistant_preview(conn, item.native_session_id)
         except Exception as exc:
             logger.warning("Failed to hydrate OpenCode session %s: %s", item.native_session_id, exc)
         item.last_agent_message = preview
@@ -110,37 +218,101 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         item.last_agent_tail = build_tail_preview(preview or fallback)
         return item
 
-    def running_fork_point_before_latest_user(
-        self,
+    @staticmethod
+    def _v2_running_fork_point(
+        conn: sqlite3.Connection,
         native_session_id: str,
         *,
-        include_completed_assistant_tail: bool = False,
+        include_completed_assistant_tail: bool,
     ) -> OpenCodeForkPoint:
-        """Return the immutable fork point that excludes the latest user turn."""
-
-        if not self.db_path.exists():
+        last_row = conn.execute(
+            """
+            SELECT seq, id, type, data
+            FROM session_message
+            WHERE session_id = ? AND type IN ('user', 'assistant')
+            ORDER BY seq DESC
+            LIMIT 1
+            """,
+            (native_session_id,),
+        ).fetchone()
+        if last_row is None:
             return OpenCodeForkPoint(available=False)
-        try:
-            with self._connect() as conn:
-                cursor = conn.execute(
-                    """
-                    SELECT m.id, m.data, MIN(p.time_created) AS first_seen
-                    FROM part p
-                    JOIN message m ON m.id = p.message_id
-                    WHERE p.session_id = ?
-                    GROUP BY m.id, m.data
-                    ORDER BY first_seen ASC, m.id ASC
-                    """,
-                    (native_session_id,),
-                )
-                messages = [
-                    (str(message_id or "").strip(), parse_json_blob(message_blob))
-                    for message_id, message_blob, _first_seen in cursor.fetchall()
-                ]
-        except Exception as exc:
-            logger.warning("Failed to read OpenCode fork point for %s: %s", native_session_id, exc)
+        last_seq, raw_last_id, raw_last_type, last_blob = last_row
+        last_message_id = str(raw_last_id or "").strip()
+        last_type = str(raw_last_type or "").strip()
+        if last_type == "user":
+            if not last_message_id:
+                return OpenCodeForkPoint(available=False)
+            user_seq, user_id = last_seq, last_message_id
+        elif last_type == "assistant":
+            last_data = parse_json_blob(last_blob)
+            time_info = last_data.get("time") or {}
+            finish_reason = last_data.get("finish")
+            if (
+                time_info.get("completed")
+                and finish_reason != "tool-calls"
+                and not include_completed_assistant_tail
+            ):
+                return OpenCodeForkPoint(available=False)
+            user_row = conn.execute(
+                """
+                SELECT seq, id
+                FROM session_message
+                WHERE session_id = ?
+                  AND type = 'user'
+                  AND seq < ?
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (native_session_id, last_seq),
+            ).fetchone()
+            if user_row is None:
+                return OpenCodeForkPoint(available=False)
+            user_seq, raw_user_id = user_row
+            user_id = str(raw_user_id or "").strip()
+            if not user_id:
+                return OpenCodeForkPoint(available=False)
+        else:
             return OpenCodeForkPoint(available=False)
 
+        prior_row = conn.execute(
+            """
+            SELECT 1
+            FROM session_message
+            WHERE session_id = ?
+              AND type IN ('user', 'assistant')
+              AND seq < ?
+            ORDER BY seq DESC
+            LIMIT 1
+            """,
+            (native_session_id, user_seq),
+        ).fetchone()
+        if prior_row is None:
+            return OpenCodeForkPoint(available=True, message_id=None, empty_history=True)
+        return OpenCodeForkPoint(available=True, message_id=user_id, empty_history=False)
+
+    @staticmethod
+    def _v1_running_fork_point(
+        conn: sqlite3.Connection,
+        native_session_id: str,
+        *,
+        include_completed_assistant_tail: bool,
+    ) -> OpenCodeForkPoint:
+        cursor = conn.execute(
+            """
+            SELECT m.id, m.data, MIN(p.time_created) AS first_seen
+            FROM part p
+            JOIN message m ON m.id = p.message_id
+            WHERE p.session_id = ?
+            GROUP BY m.id, m.data
+            ORDER BY first_seen ASC, m.id ASC
+            """,
+            (native_session_id,),
+        )
+        messages = [
+            (str(message_id or "").strip(), parse_json_blob(message_blob))
+            for message_id, message_blob, _first_seen in cursor.fetchall()
+        ]
         if not messages:
             return OpenCodeForkPoint(available=False)
         last_message_id, last_message = messages[-1]
@@ -165,6 +337,68 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                     return OpenCodeForkPoint(available=False)
         return OpenCodeForkPoint(available=False)
 
+    def running_fork_point_before_latest_user(
+        self,
+        native_session_id: str,
+        *,
+        include_completed_assistant_tail: bool = False,
+        protocol: str | None = None,
+        busy_timeout_ms: int | None = None,
+        raise_on_busy: bool = False,
+    ) -> OpenCodeForkPoint:
+        """Return the immutable fork point that excludes the latest user turn."""
+
+        if not self.db_path.exists():
+            return OpenCodeForkPoint(available=False)
+        normalized_protocol = str(protocol or "").strip().lower() or None
+        try:
+            with self._connect() as conn:
+                if busy_timeout_ms is not None:
+                    conn.execute(f"PRAGMA busy_timeout = {max(0, int(busy_timeout_ms))}")
+                tables = self._table_names(conn)
+                has_v2 = "session_v2" in tables and "session_message" in tables
+                has_v1 = "part" in tables and "message" in tables
+                if normalized_protocol == "v2":
+                    if not has_v2:
+                        return OpenCodeForkPoint(available=False)
+                    return self._v2_running_fork_point(
+                        conn,
+                        native_session_id,
+                        include_completed_assistant_tail=include_completed_assistant_tail,
+                    )
+                if normalized_protocol == "v1":
+                    if not has_v1:
+                        return OpenCodeForkPoint(available=False)
+                    return self._v1_running_fork_point(
+                        conn,
+                        native_session_id,
+                        include_completed_assistant_tail=include_completed_assistant_tail,
+                    )
+                if has_v2:
+                    has_v2_rows = conn.execute(
+                        "SELECT 1 FROM session_message WHERE session_id = ? LIMIT 1",
+                        (native_session_id,),
+                    ).fetchone()
+                    if has_v2_rows is not None:
+                        return self._v2_running_fork_point(
+                            conn,
+                            native_session_id,
+                            include_completed_assistant_tail=include_completed_assistant_tail,
+                        )
+                if has_v1:
+                    return self._v1_running_fork_point(
+                        conn,
+                        native_session_id,
+                        include_completed_assistant_tail=include_completed_assistant_tail,
+                    )
+        except sqlite3.OperationalError as exc:
+            if raise_on_busy and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
+                raise OpenCodeNativeStoreBusyError(str(exc)) from exc
+            logger.warning("Failed to read OpenCode fork point for %s: %s", native_session_id, exc)
+        except Exception as exc:
+            logger.warning("Failed to read OpenCode fork point for %s: %s", native_session_id, exc)
+        return OpenCodeForkPoint(available=False)
+
     @classmethod
     def is_ignored_title(cls, title: str) -> bool:
         return any(title.startswith(prefix) for prefix in cls._IGNORED_TITLE_PREFIXES)
@@ -178,17 +412,26 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
     ) -> BackendSessionTitle | None:
         title = ""
         if self.db_path.exists():
+            dir_candidates = self._directory_candidates(working_path)
+            placeholders = ", ".join("?" for _ in dir_candidates)
+            row = None
             try:
                 with self._connect() as conn:
-                    row = conn.execute(
-                        """
-                        SELECT title
-                        FROM session
-                        WHERE id = ? AND directory = ?
-                        LIMIT 1
-                        """,
-                        (native_session_id, working_path),
-                    ).fetchone()
+                    tables = self._table_names(conn)
+                    for table in ("session_v2", "session"):
+                        if table not in tables:
+                            continue
+                        row = conn.execute(
+                            f"""
+                            SELECT title
+                            FROM {table}
+                            WHERE id = ? AND directory IN ({placeholders})
+                            LIMIT 1
+                            """,
+                            (native_session_id, *dir_candidates),
+                        ).fetchone()
+                        if row is not None:
+                            break
             except Exception as exc:
                 logger.warning("Failed to read OpenCode session title %s: %s", native_session_id, exc)
                 row = None

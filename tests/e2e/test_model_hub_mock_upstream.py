@@ -250,6 +250,52 @@ def _opencode_generation_records(app) -> list[dict[str, Any]]:
     ]
 
 
+def _live_opencode_providers(app, pid_info: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Query the running OpenCode generation's live provider/model catalog for both V1 and V2."""
+    import asyncio
+    from modules.agents.opencode.v2_client import (
+        PROTOCOL_V2,
+        OpenCodeV2ServerClient,
+        read_generation_auth_secret,
+    )
+
+    base_url = f"http://{pid_info['host']}:{pid_info['port']}"
+    if pid_info.get("protocol") == PROTOCOL_V2:
+        records_dir = app.avibe_home / "runtime" / "opencode" / "generations"
+        secret = read_generation_auth_secret(records_dir, str(pid_info.get("generation_id") or ""))
+        assert secret, "missing OpenCode V2 generation auth secret"
+
+        async def _fetch_v2() -> dict[str, Any]:
+            client = OpenCodeV2ServerClient(
+                base_url,
+                request_timeout_seconds=10,
+                auth_secret=secret,
+            )
+            try:
+                return await client.get_native_available_models(str(app.runtime_root))
+            finally:
+                await client.close_http_session()
+
+        providers_payload = asyncio.run(_fetch_v2())
+        return {
+            provider["id"]: provider
+            for provider in providers_payload.get("providers", [])
+            if isinstance(provider, dict) and provider.get("id")
+        }
+
+    providers_status, _, providers_payload = _json_request(
+        base_url,
+        "/config/providers",
+        headers={"x-opencode-directory": str(app.runtime_root)},
+        timeout=10,
+    )
+    assert providers_status == 200, providers_payload
+    return {
+        provider["id"]: provider
+        for provider in providers_payload["providers"]
+    }
+
+
 def _send_through_opencode_gateway_engine(
     model_hub_app_factory,
     mock_llm_upstream: MockLLMUpstream,
@@ -519,17 +565,7 @@ def _send_through_opencode_gateway_engine(
         (pid_info,) = _opencode_generation_records(app)
         assert app._controller is not None
         assert psutil.Process(pid_info["pid"]).ppid() == app._controller.pid
-        providers_status, _, providers_payload = _json_request(
-            f"http://{pid_info['host']}:{pid_info['port']}",
-            "/config/providers",
-            headers={"x-opencode-directory": str(app.runtime_root)},
-            timeout=10,
-        )
-        assert providers_status == 200, providers_payload
-        live_providers = {
-            provider["id"]: provider
-            for provider in providers_payload["providers"]
-        }
+        live_providers = _live_opencode_providers(app, pid_info)
         assert set(live_providers) == {
             "avibe-openai",
             "avibe-anthropic",

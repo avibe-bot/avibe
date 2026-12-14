@@ -6,16 +6,17 @@ import logging
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
-from sqlalchemy import Connection, and_, func, select
+from sqlalchemy import Connection, Engine, and_, func, select
 
 from config import paths
 from config.json_time import json_dumps as _json_dumps, utc_now_iso as _utc_now_iso
-from storage.db import create_sqlite_engine
+from storage.db import create_sqlite_engine, sqlite_engine_scope
 from storage.migrations import guard_source_checkout_default_state_migration, run_migrations
 from storage.models import (
     agent_events,
@@ -183,6 +184,13 @@ def _engine(db_path: Path | None = None):
     return create_sqlite_engine(_ensure_sqlite(db_path))
 
 
+@contextmanager
+def _engine_scope(db_path: Path | None = None) -> Iterator[Engine]:
+    _ensure_sqlite(db_path)
+    with sqlite_engine_scope(db_path) as engine:
+        yield engine
+
+
 def _refresh_state_key(platform: str, refresh_scope: str | None = None) -> str:
     key = f"channel_refresh.{platform}"
     return f"{key}.{refresh_scope}" if refresh_scope else key
@@ -221,22 +229,16 @@ def _stable_secret_hash(value: str) -> str:
 
 
 def get_state_meta(key: str, *, db_path: Path | None = None) -> Any:
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.connect() as conn:
             value = conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == key)).scalar_one_or_none()
             return _json_load_any(value)
-    finally:
-        engine.dispose()
 
 
 def set_state_meta(key: str, value: Any, *, db_path: Path | None = None, now: str | None = None) -> None:
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.begin() as conn:
             _set_state_meta(conn, key, value, now=now or _utc_now_iso())
-    finally:
-        engine.dispose()
 
 
 def update_state_meta(
@@ -248,8 +250,7 @@ def update_state_meta(
 ) -> Any:
     """Atomically read, update, and replace one state metadata document."""
 
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.connect() as conn:
             # A deferred SQLite transaction allows two readers to observe the
             # same JSON document before either writer commits.  Acquire the
@@ -267,8 +268,6 @@ def update_state_meta(
             except Exception:
                 conn.rollback()
                 raise
-    finally:
-        engine.dispose()
 
 
 def _set_state_meta(conn: Connection, key: str, value: Any, *, now: str) -> None:
@@ -357,8 +356,7 @@ def remember_chat(
             return
 
     now = _utc_now_iso()
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.begin() as conn:
             row = _scope_row(conn, platform, CHANNEL_SCOPE_TYPE, chat_id)
             existing_metadata = _json_loads(row["metadata_json"], {}) if row else {}
@@ -400,8 +398,6 @@ def remember_chat(
                 metadata=merged_metadata,
                 now=now,
             )
-    finally:
-        engine.dispose()
     with _debounce_lock:
         _debounce_cache[debounce_key] = (monotonic_now, debounce_payload)
 
@@ -439,8 +435,7 @@ def remember_thread(
             return
 
     now = _utc_now_iso()
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.begin() as conn:
             parent_scope_id = upsert_scope(
                 conn,
@@ -464,8 +459,6 @@ def remember_thread(
                 metadata=merge_metadata(existing_metadata, normalized_metadata),
                 now=now,
             )
-    finally:
-        engine.dispose()
     with _debounce_lock:
         _debounce_cache[debounce_key] = (monotonic_now, debounce_payload)
 
@@ -477,8 +470,7 @@ def list_thread_payloads(
     db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     parent_scope_id = make_scope_id(platform, CHANNEL_SCOPE_TYPE, str(channel_id))
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.connect() as conn:
             query = (
                 select(
@@ -526,8 +518,6 @@ def list_thread_payloads(
                     item["id"],
                 ),
             )
-    finally:
-        engine.dispose()
 
 
 def list_chats(
@@ -539,8 +529,7 @@ def list_chats(
     auth_context: str | None = None,
     db_path: Path | None = None,
 ) -> list[ChannelInfo]:
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.connect() as conn:
             conditions = [scopes.c.platform == platform, scopes.c.scope_type == CHANNEL_SCOPE_TYPE]
             if not include_private:
@@ -595,8 +584,6 @@ def list_chats(
                     )
                 )
             return sorted(result, key=_channel_sort_key)
-    finally:
-        engine.dispose()
 
 
 def list_channel_payloads(platform: str, **kwargs: Any) -> list[dict[str, Any]]:
@@ -620,8 +607,7 @@ def refresh_platform(
             return RefreshResult(ok=True, refresh_state=existing_state)
 
         now = _utc_now_iso()
-        engine = _engine(db_path)
-        try:
+        with _engine_scope(db_path) as engine:
             with engine.begin() as conn:
                 _write_refresh_state(
                     conn,
@@ -634,8 +620,6 @@ def refresh_platform(
                     now=now,
                     refresh_scope=refresh_scope,
                 )
-        finally:
-            engine.dispose()
 
         try:
             rows, refreshed_parent, fetch_complete = _fetch_platform_channels(
@@ -653,8 +637,7 @@ def refresh_platform(
             return RefreshResult(ok=False, refresh_state=failed, error=error)
 
         success_at = _utc_now_iso()
-        engine = _engine(db_path)
-        try:
+        with _engine_scope(db_path) as engine:
             with engine.begin() as conn:
                 seen_ids: set[str] = set()
                 for row in rows:
@@ -708,8 +691,6 @@ def refresh_platform(
                 if platform == "slack" and bool(kwargs.get("browse_all", False)) and auth_context:
                     _write_refresh_state(conn, platform, state, now=success_at, refresh_scope=auth_context)
                 return RefreshResult(ok=True, refresh_state=state)
-        finally:
-            engine.dispose()
 
 
 def should_refresh(
@@ -953,12 +934,9 @@ def _fetch_platform_channels(
 
 def _remember_guild(platform: str, guild_id: str, *, db_path: Path | None = None) -> None:
     now = _utc_now_iso()
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.begin() as conn:
             upsert_scope(conn, platform, GUILD_SCOPE_TYPE, guild_id, now=now)
-    finally:
-        engine.dispose()
 
 
 def _mark_not_returned(
@@ -1106,8 +1084,7 @@ def delete_scope(
     from vibe.authorization import InstanceAuthorizationError, require_instance_role
 
     context = require_instance_role(user_context, "member")
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.begin() as conn:
             reserve_write_lock(conn)
             row = conn.execute(select(scopes).where(scopes.c.id == scope_id)).mappings().one_or_none()
@@ -1133,8 +1110,6 @@ def delete_scope(
                 mark_runtime_settings_changed(conn)
             _clear_scope_debounce_entries(db_path, [dict(row), *descendants])
             return outcome
-    finally:
-        engine.dispose()
 
 
 def _scope_row(conn: Connection, platform: str, scope_type: str, native_id: str):
@@ -1178,12 +1153,9 @@ def _store_refresh_state(
     db_path: Path | None = None,
 ) -> None:
     now = _utc_now_iso()
-    engine = _engine(db_path)
-    try:
+    with _engine_scope(db_path) as engine:
         with engine.begin() as conn:
             _write_refresh_state(conn, platform, state, now=now, refresh_scope=refresh_scope)
-    finally:
-        engine.dispose()
 
 
 def _schedule_refresh(platform: str, *, db_path: Path | None = None, **kwargs: Any) -> bool:

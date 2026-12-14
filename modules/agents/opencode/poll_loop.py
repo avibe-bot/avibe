@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -21,7 +22,8 @@ from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
 from .message_processor import is_empty_terminal_opencode_message
-from .server import OpenCodeGeneration
+from .server import OpenCodeGeneration, list_session_messages
+from .session import newest_native_message_id
 
 logger = logging.getLogger(__name__)
 
@@ -178,11 +180,37 @@ def _settlement_assistant_message(
 
 def restored_platform_from_poll_info(poll_info) -> str:
     snapshot = poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
-    platform = str(snapshot.get("platform") or poll_info.platform or "")
+    platform = str(snapshot.get("platform") or getattr(poll_info, "platform", "") or "")
     if platform:
         return platform
     session_key = str(getattr(poll_info, "session_key", "") or "").strip()
     return session_key.split("::", 1)[0] if "::" in session_key else ""
+
+
+def _attach_restored_session_identity(
+    platform_specific: dict[str, Any],
+    poll_info,
+    snapshot: dict[str, Any],
+    *,
+    platform: str,
+) -> None:
+    steering = snapshot.get("opencode_native_steering")
+    target_session_id = (
+        str(steering.get("target_session_id") or "").strip()
+        if isinstance(steering, dict)
+        else ""
+    )
+    if not target_session_id and platform == "avibe":
+        target_session_id = str(getattr(poll_info, "base_session_id", "") or "").strip()
+    if target_session_id:
+        platform_specific.setdefault("agent_session_id", target_session_id)
+    logical_turn_id = (
+        str(steering.get("logical_turn_id") or "").strip()
+        if isinstance(steering, dict)
+        else ""
+    )
+    if logical_turn_id:
+        platform_specific.setdefault("turn_token", logical_turn_id)
 
 
 def restored_context_from_poll_info(poll_info) -> MessageContext:
@@ -200,6 +228,7 @@ def restored_context_from_poll_info(poll_info) -> MessageContext:
         platform_specific["is_dm"] = True
     if context_token:
         platform_specific["context_token"] = context_token
+    _attach_restored_session_identity(platform_specific, poll_info, snapshot, platform=platform)
     return MessageContext(
         user_id=user_id,
         channel_id=channel_id,
@@ -222,6 +251,26 @@ def restored_session_key_from_poll_info(poll_info, *, context: Optional[MessageC
     )
 
 
+def restored_agent_session_id_from_poll_info(poll_info) -> Optional[str]:
+    """Resolve the owning Avibe session ID for a restored poll (steering snapshot > Web fallback > IM None)."""
+    indicator = (
+        poll_info.processing_indicator
+        if isinstance(poll_info.processing_indicator, dict)
+        else {}
+    )
+    steering_snap = indicator.get("opencode_native_steering")
+    target = (
+        str(steering_snap.get("target_session_id") or "").strip()
+        if isinstance(steering_snap, dict)
+        else ""
+    )
+    if target:
+        return target
+    if restored_platform_from_poll_info(poll_info) == "avibe":
+        return str(getattr(poll_info, "base_session_id", "") or "").strip() or None
+    return None
+
+
 def restored_request_from_poll_info(agent, poll_info) -> AgentRequest:
     """Rebuild the request that owns a restored poll's indicator lifecycle."""
 
@@ -237,6 +286,11 @@ def restored_request_from_poll_info(agent, poll_info) -> AgentRequest:
     }
     handle = agent.controller.processing_indicator.handle_from_snapshot(snapshot)
     context = handle.context
+    platform = restored_platform_from_poll_info(poll_info) or str(context.platform or "")
+    platform_specific = dict(context.platform_specific or {})
+    _attach_restored_session_identity(platform_specific, poll_info, snapshot, platform=platform)
+    if platform_specific:
+        context.platform_specific = platform_specific
     return AgentRequest(
         context=context,
         message="",
@@ -390,6 +444,37 @@ class OpenCodePollLoop:
                 return text
         return None
 
+    async def _observe_native_continuity_evidence(
+        self,
+        *,
+        agent_session_id: Optional[str],
+        native_session_id: str,
+        server: OpenCodeGeneration,
+        messages: list[dict[str, Any]],
+        baseline_message_ids: set[str],
+        last_recorded_id: Optional[str],
+    ) -> Optional[str]:
+        """Persist continuity as soon as any real native message of this turn is observed."""
+        record_checkpoint = getattr(self._agent, "_record_continuity_checkpoint", None)
+        if not callable(record_checkpoint):
+            return last_recorded_id
+        native_id = newest_native_message_id(messages, baseline_message_ids)
+        if not native_id or native_id == last_recorded_id:
+            return last_recorded_id
+        result = record_checkpoint(agent_session_id or None, native_session_id, server, native_id)
+        if inspect.isawaitable(result):
+            await result
+        return native_id
+
+    def _poll_agent_session_id(self, request: AgentRequest) -> Optional[str]:
+        session_mgr = getattr(self._agent, "_session_manager", None)
+        getter = getattr(session_mgr, "get_agent_session_id", None)
+        return (
+            (getter(request.base_session_id) if callable(getter) else None)
+            or str((request.context.platform_specific or {}).get("agent_session_id") or "")
+            or None
+        )
+
     async def _settle_final_text(
         self,
         context: MessageContext,
@@ -512,14 +597,25 @@ class OpenCodePollLoop:
             return self._agent._to_relative_path(path, request.working_path)
 
         poll_iter = 0
+        last_checkpoint_id: Optional[str] = None
         while True:
             poll_iter += 1
             try:
-                messages = await server.list_messages(
-                    session_id=session_id,
-                    directory=request.working_path,
+                messages = await list_session_messages(
+                    server,
+                    session_id,
+                    request.working_path,
+                    stop_at_ids=baseline_message_ids or None,
                 )
                 poll_failures = 0
+                last_checkpoint_id = await self._observe_native_continuity_evidence(
+                    agent_session_id=self._poll_agent_session_id(request),
+                    native_session_id=session_id,
+                    server=server,
+                    messages=messages,
+                    baseline_message_ids=baseline_message_ids,
+                    last_recorded_id=last_checkpoint_id,
+                )
                 if poll_iter % 5 == 0:
                     last_info = messages[-1].get("info", {}) if messages else {}
                     logger.info(
@@ -744,14 +840,25 @@ class OpenCodePollLoop:
         try:
             poll_iter = 0
             poll_failures = 0
+            last_checkpoint_id: Optional[str] = None
             while True:
                 poll_iter += 1
                 try:
-                    messages = await server.list_messages(
-                        session_id=session_id,
-                        directory=poll_info.working_path,
+                    messages = await list_session_messages(
+                        server,
+                        session_id,
+                        poll_info.working_path,
+                        stop_at_ids=baseline_message_ids or None,
                     )
                     poll_failures = 0
+                    last_checkpoint_id = await self._observe_native_continuity_evidence(
+                        agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
+                        native_session_id=session_id,
+                        server=server,
+                        messages=messages,
+                        baseline_message_ids=baseline_message_ids,
+                        last_recorded_id=last_checkpoint_id,
+                    )
                     if poll_iter % 5 == 0:
                         last_info = messages[-1].get("info", {}) if messages else {}
                         logger.info(
@@ -844,15 +951,16 @@ class OpenCodePollLoop:
                             "write",
                             "edit",
                             "bash",
+                            "shell",
                             "glob",
                             "grep",
                         ):
                             tool_summary = f"`{tool_name}`"
-                            if tool_name == "bash":
+                            if tool_name in ("bash", "shell"):
                                 cmd = tool_input.get("command", "")
                                 if cmd:
                                     cmd_preview = cmd[:50] + "..." if len(cmd) > 50 else cmd
-                                    tool_summary = f"`bash`: `{cmd_preview}`"
+                                    tool_summary = f"`{tool_name}`: `{cmd_preview}`"
                             elif tool_name in ("read", "write", "edit"):
                                 path = tool_input.get("file_path") or tool_input.get("path", "")
                                 if path:

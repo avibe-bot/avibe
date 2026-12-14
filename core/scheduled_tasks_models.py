@@ -39,7 +39,7 @@ from storage.background import (
     failure_owner_session_id,
     is_watch_failure_report,
 )
-from storage.db import create_sqlite_engine
+from storage.db import sqlite_engine_scope
 from storage.models import agent_sessions, scopes
 from storage.session_delegations import turn_took_person_input
 from vibe.i18n import t as i18n_t
@@ -803,41 +803,43 @@ def resolve_session_id_target(
         raise ValueError("session id is required")
 
     from contextlib import nullcontext
-    engine = None if _serving_conn is not None else create_sqlite_engine(
-        db_path or paths.get_sqlite_state_path(),
-        read_only=read_only,
+    engine_ctx = (
+        nullcontext(None)
+        if _serving_conn is not None
+        else sqlite_engine_scope(
+            db_path or paths.get_sqlite_state_path(),
+            read_only=read_only,
+        )
     )
-    try:
-        with (nullcontext(_serving_conn) if engine is None else engine.connect()) as conn:
-            row = conn.execute(
-                select(
-                    agent_sessions.c.id,
-                    agent_sessions.c.scope_id,
-                    agent_sessions.c.status,
-                    agent_sessions.c.visibility,
-                    agent_sessions.c.agent_id,
-                    agent_sessions.c.agent_name,
-                    agent_sessions.c.agent_backend,
-                    agent_sessions.c.agent_variant,
-                    agent_sessions.c.model,
-                    agent_sessions.c.reasoning_effort,
-                    agent_sessions.c.session_anchor,
-                    agent_sessions.c.workdir,
-                    agent_sessions.c.native_session_id,
-                    scopes.c.platform,
-                    scopes.c.scope_type,
-                    scopes.c.native_id,
-                    agent_sessions.c.metadata_json.label("session_metadata_json"),
-                )
-                .join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
-                .where(agent_sessions.c.id == raw)
-                .limit(1)
-            ).mappings().first()
-    except SQLAlchemyError as exc:
-        raise ValueError(f"agent session id not found: {raw}") from exc
-    finally:
-        if engine is not None:
-            engine.dispose()
+    with engine_ctx as engine:
+        try:
+            with (nullcontext(_serving_conn) if engine is None else engine.connect()) as conn:
+                row = conn.execute(
+                    select(
+                        agent_sessions.c.id,
+                        agent_sessions.c.scope_id,
+                        agent_sessions.c.status,
+                        agent_sessions.c.visibility,
+                        agent_sessions.c.agent_id,
+                        agent_sessions.c.agent_name,
+                        agent_sessions.c.agent_backend,
+                        agent_sessions.c.agent_variant,
+                        agent_sessions.c.model,
+                        agent_sessions.c.reasoning_effort,
+                        agent_sessions.c.session_anchor,
+                        agent_sessions.c.workdir,
+                        agent_sessions.c.native_session_id,
+                        scopes.c.platform,
+                        scopes.c.scope_type,
+                        scopes.c.native_id,
+                        agent_sessions.c.metadata_json.label("session_metadata_json"),
+                    )
+                    .join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
+                    .where(agent_sessions.c.id == raw)
+                    .limit(1)
+                ).mappings().first()
+        except SQLAlchemyError as exc:
+            raise ValueError(f"agent session id not found: {raw}") from exc
 
     if row is None:
         raise UnresolvableSessionTarget(
@@ -1287,36 +1289,36 @@ def _retire_stale_agent_run_queue_rows(
     from storage import message_deliveries
     from storage.models import agent_runs
 
-    engine = create_sqlite_engine()
-    with engine.begin() as conn:
-        reserve_write_lock(conn)
-        bindings = {
-            str(row["id"]): str(row["delivery_id"])
-            for row in
-            conn.execute(
-                select(agent_runs.c.id, agent_runs.c.delivery_id)
-                .where(agent_runs.c.id.in_(normalized_ids))
-                .where(agent_runs.c.session_id == session_id)
-                .where(agent_runs.c.delivery_id.is_not(None))
-            ).mappings()
-        }
-        retired = 0
-        for run_id, delivery_id in bindings.items():
-            delivery = message_deliveries.get_delivery(conn, str(delivery_id))
-            if delivery is None or delivery["state"] != "queued":
-                continue
-            if run_id == resubmit_execution_id:
-                retired += int(
-                    message_deliveries.retire_queued_for_resubmission(
-                        conn,
-                        session_id,
-                        str(delivery_id),
-                        expected_dedupe_key=f"avibe:agent_run:{resubmit_execution_id}",
+    with sqlite_engine_scope() as engine:
+        with engine.begin() as conn:
+            reserve_write_lock(conn)
+            bindings = {
+                str(row["id"]): str(row["delivery_id"])
+                for row in
+                conn.execute(
+                    select(agent_runs.c.id, agent_runs.c.delivery_id)
+                    .where(agent_runs.c.id.in_(normalized_ids))
+                    .where(agent_runs.c.session_id == session_id)
+                    .where(agent_runs.c.delivery_id.is_not(None))
+                ).mappings()
+            }
+            retired = 0
+            for run_id, delivery_id in bindings.items():
+                delivery = message_deliveries.get_delivery(conn, str(delivery_id))
+                if delivery is None or delivery["state"] != "queued":
+                    continue
+                if run_id == resubmit_execution_id:
+                    retired += int(
+                        message_deliveries.retire_queued_for_resubmission(
+                            conn,
+                            session_id,
+                            str(delivery_id),
+                            expected_dedupe_key=f"avibe:agent_run:{resubmit_execution_id}",
+                        )
                     )
-                )
-            else:
-                retired += int(
-                    message_deliveries.retire_queued(conn, session_id, str(delivery_id))
-                )
-        return retired
+                else:
+                    retired += int(
+                        message_deliveries.retire_queued(conn, session_id, str(delivery_id))
+                    )
+            return retired
 

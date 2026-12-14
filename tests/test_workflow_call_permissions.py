@@ -101,8 +101,12 @@ def test_release_reusable_workflow_permissions_fit_the_actual_caller():
 
 def test_even_a_disabled_nested_job_cannot_escalate_release_permissions():
     workflows = repository_workflows()
-    caller = workflows["desktop-release.yml"]["jobs"]["desktop-packages"]
-    child = caller["uses"].rsplit("/", 1)[1]
+    children = {
+        workflows["desktop-release.yml"]["jobs"][name]["uses"].rsplit("/", 1)[1]
+        for name in ("desktop-packages-macos", "desktop-packages-windows")
+    }
+    assert children == {"desktop-package.yml"}
+    child = next(iter(children))
     workflows[child]["jobs"]["disabled-signing"] = {
         "if": "${{ false }}",
         "permissions": {"contents": "read", "actions": "read"},
