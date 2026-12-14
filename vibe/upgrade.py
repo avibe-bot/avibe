@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -1950,31 +1951,161 @@ def select_latest_prerelease(
     return None if best is None else (best[1], best[2])
 
 
-# Unprompted version reads (every open page polls them) reuse one index read for
-# a while; a failed read is retried sooner. Checks always read afresh.
+# Unprompted version reads (every open page polls them) reuse recent release-index
+# and package-metadata reads; failed reads are retried sooner. Checks always read afresh.
 _RELEASE_INDEX_TTL_SECONDS = (300.0, 60.0)
+_UPDATE_METADATA_TTL_SECONDS = (300.0, 60.0)
+_REMOTE_FEED_CACHE_MAX_ENTRIES = 16
 _release_index_reads: dict[str, tuple[float, Mapping[str, object] | Exception]] = {}
+_update_metadata_reads: dict[str, tuple[float, Mapping[str, object] | Exception]] = {}
+
+
+@dataclass
+class _InFlightFeedRead:
+    event: threading.Event = field(default_factory=threading.Event)
+    value: Mapping[str, object] | None = None
+    error: BaseException | None = None
+
+
+_remote_feed_lock = threading.Lock()
+_remote_feed_inflight: dict[tuple[str, str], _InFlightFeedRead] = {}
+_remote_feed_written_seq: dict[tuple[str, str], int] = {}
+_remote_feed_seq = 0
+
+
+def _store_remote_feed(
+    cache_name: str,
+    cache: dict[str, tuple[float, Mapping[str, object] | Exception]],
+    url: str,
+    seq: int,
+    expires: float,
+    value: Mapping[str, object] | Exception,
+) -> None:
+    """Record a feed result unless a newer fetch already populated ``url``."""
+    key = (cache_name, url)
+    if url in cache and seq < _remote_feed_written_seq.get(key, 0):
+        return
+    cache.pop(url, None)
+    cache[url] = (expires, value)
+    _remote_feed_written_seq[key] = seq
+    if len(cache) > _REMOTE_FEED_CACHE_MAX_ENTRIES:
+        now = time.monotonic()
+        expired = [k for k, (exp, _val) in cache.items() if k != url and now >= exp]
+        for k in expired:
+            cache.pop(k, None)
+            _remote_feed_written_seq.pop((cache_name, k), None)
+        while len(cache) > _REMOTE_FEED_CACHE_MAX_ENTRIES:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+            _remote_feed_written_seq.pop((cache_name, oldest), None)
+
+
+def _fetch_remote_feed(
+    cache_name: str,
+    url: str,
+    *,
+    cache: dict[str, tuple[float, Mapping[str, object] | Exception]],
+    ttls: tuple[float, float],
+    invalid_message: str,
+    cached: bool = False,
+) -> Mapping[str, object]:
+    global _remote_feed_seq
+
+    flight_key = (cache_name, url)
+    wait_for: _InFlightFeedRead | None = None
+    own_flight: _InFlightFeedRead | None = None
+    seq = 0
+
+    with _remote_feed_lock:
+        if cached:
+            expires, kept = cache.get(url, (0.0, None))
+            if kept is not None and time.monotonic() < expires:
+                if isinstance(kept, Exception):
+                    raise kept
+                return kept
+            wait_for = _remote_feed_inflight.get(flight_key)
+        if wait_for is None:
+            _remote_feed_seq += 1
+            seq = _remote_feed_seq
+            own_flight = _InFlightFeedRead()
+            _remote_feed_inflight[flight_key] = own_flight
+
+    if wait_for is not None:
+        wait_for.event.wait()
+        if wait_for.error is not None:
+            raise wait_for.error
+        assert wait_for.value is not None
+        return wait_for.value
+
+    assert own_flight is not None
+    result: Mapping[str, object] | None = None
+    caught: BaseException | None = None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": PACKAGE_NAME})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(payload, Mapping):
+            raise ValueError(invalid_message)
+        result = payload
+    except BaseException as exc:
+        caught = exc
+        raise
+    finally:
+        with _remote_feed_lock:
+            try:
+                if caught is None:
+                    assert result is not None
+                    own_flight.value = result
+                    _store_remote_feed(
+                        cache_name,
+                        cache,
+                        url,
+                        seq,
+                        time.monotonic() + ttls[0],
+                        result,
+                    )
+                else:
+                    own_flight.error = caught
+                    if isinstance(caught, Exception):
+                        _store_remote_feed(
+                            cache_name,
+                            cache,
+                            url,
+                            seq,
+                            time.monotonic() + ttls[1],
+                            caught,
+                        )
+            finally:
+                if _remote_feed_inflight.get(flight_key) is own_flight:
+                    _remote_feed_inflight.pop(flight_key, None)
+                own_flight.event.set()
+
+    return result
 
 
 def _fetch_release_index(*, cached: bool = False) -> tuple[Mapping[str, object], str]:
     url = get_release_index_url()
-    if cached:
-        expires, kept = _release_index_reads.get(url, (0.0, None))
-        if kept is not None and time.monotonic() < expires:
-            if isinstance(kept, Exception):
-                raise kept
-            return kept, url
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": PACKAGE_NAME})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            index = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(index, Mapping):
-            raise ValueError("invalid release index")
-    except Exception as exc:
-        _release_index_reads[url] = (time.monotonic() + _RELEASE_INDEX_TTL_SECONDS[1], exc)
-        raise
-    _release_index_reads[url] = (time.monotonic() + _RELEASE_INDEX_TTL_SECONDS[0], index)
+    index = _fetch_remote_feed(
+        "release_index",
+        url,
+        cache=_release_index_reads,
+        ttls=_RELEASE_INDEX_TTL_SECONDS,
+        invalid_message="invalid release index",
+        cached=cached,
+    )
     return index, url
+
+
+def _fetch_update_metadata(*, cached: bool = False) -> Mapping[str, object]:
+    url = get_update_metadata_url()
+    return _fetch_remote_feed(
+        "update_metadata",
+        url,
+        cache=_update_metadata_reads,
+        ttls=_UPDATE_METADATA_TTL_SECONDS,
+        invalid_message="invalid update metadata",
+        cached=cached,
+    )
 
 
 def get_latest_version_info(
@@ -1996,7 +2127,7 @@ def get_latest_version_info(
     is unclassified; the automatic caller reads its notes before acting.
     ``listed_only`` (with ``announced_only``) is an unprompted read: it offers
     only releases the index lists as announced, and nothing while the index
-    cannot be read; it reuses a recent index read.
+    cannot be read; it reuses recent release-index and package-metadata reads.
     """
 
     result = {"current": current_version, "latest": None, "has_update": False, "error": None}
@@ -2019,10 +2150,7 @@ def get_latest_version_info(
         return not (announced_only and silent)
 
     try:
-        url = get_update_metadata_url()
-        req = urllib.request.Request(url, headers={"User-Agent": PACKAGE_NAME})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = _fetch_update_metadata(cached=listed_only)
 
         latest = select_latest_update_version(data, current_version, sees=sees)
         result["latest"] = latest
